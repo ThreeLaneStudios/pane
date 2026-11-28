@@ -242,12 +242,36 @@ async function findSmallestContainingBoundary(tauriPage: TauriPage, union: Rect)
  */
 export const FRAME_PADDING_PX = 24;
 
+// Sequential, not `Promise.all` -- `@srsholmes/tauri-playwright`'s
+// `PluginClient.send()` has no request-ID correlation at all: it writes
+// one command, then waits for the NEXT line on the socket, assuming
+// strict one-in-flight-at-a-time request/response order
+// (`node_modules/.../dist/index.js`'s `waitForLine`/`waitingForResponse`,
+// a single-slot field, not a queue keyed by request). Firing concurrent
+// commands through the same client (e.g. via `Promise.all`) corrupts that
+// single slot and hangs one or more of the calls until the test's own
+// timeout -- confirmed against a real CI run (every touched-element
+// re-measurement below, and this function's own two `evaluate()` calls,
+// used to run through `Promise.all` and hung the very first step at
+// exactly this point). Every command this file sends is therefore
+// awaited one at a time, same discipline every existing call site in
+// this repo (the journey file, `cropScreenshotToElement`, etc.) already
+// follows without ever stating it explicitly.
 async function viewportSize(tauriPage: TauriPage): Promise<{ width: number; height: number }> {
-  const [width, height] = await Promise.all([
-    tauriPage.evaluate<number>('window.innerWidth'),
-    tauriPage.evaluate<number>('window.innerHeight'),
-  ]);
+  const width = await tauriPage.evaluate<number>('window.innerWidth');
+  const height = await tauriPage.evaluate<number>('window.innerHeight');
   return { width, height };
+}
+
+/** Sequential re-measurement of every touched element -- see the header
+ * comment on `viewportSize` above for why this can never be
+ * `Promise.all(touched.map(...))`. */
+async function measureAllSequentially(touched: TouchedElement[]): Promise<(Rect | null)[]> {
+  const boxes: (Rect | null)[] = [];
+  for (const t of touched) {
+    boxes.push(await t.getBox());
+  }
+  return boxes;
 }
 
 function padAndClip(rect: Rect, paddingPx: number, viewport: { width: number; height: number }): Rect {
@@ -287,7 +311,7 @@ function boxWithinFrame(frame: Rect, box: Rect, eps = 0.5): boolean {
  * root), not a frame to silently produce full-window.
  */
 export async function deriveStepFrame(tauriPage: TauriPage, stepName: string, touched: TouchedElement[]): Promise<Rect> {
-  const firstPass = await Promise.all(touched.map((t) => t.getBox()));
+  const firstPass = await measureAllSequentially(touched);
   const realFirstPass = firstPass.filter((b): b is Rect => b !== null && b.width > 0 && b.height > 0);
   const union = unionRects(realFirstPass);
   if (!union) {
@@ -312,7 +336,7 @@ export async function deriveStepFrame(tauriPage: TauriPage, stepName: string, to
 
   // The hard gate: re-measure fresh, against the frame just derived --
   // never against the boxes collected above to build the union.
-  const secondPass = await Promise.all(touched.map((t) => t.getBox()));
+  const secondPass = await measureAllSequentially(touched);
   const failures: string[] = [];
   secondPass.forEach((box, i) => {
     if (!box || box.width <= 0 || box.height <= 0) return; // dropped -- nothing to re-check
