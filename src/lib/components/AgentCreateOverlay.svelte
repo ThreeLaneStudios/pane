@@ -668,7 +668,20 @@
 {#if step === 'seeding' && seedingPath === 'review'}
   <!-- §24.10.1c / PR 1: same Memory→Soul review step onboarding uses, full-window
        (not constrained to .agent-create-center's 540px — matches Onboarding.svelte's
-       WorkshopReview mount, which is a sibling of .onboarding-center, not nested in it). -->
+       WorkshopReview mount, which is a sibling of .onboarding-center, not nested in it).
+
+       #470 Part 2 round 2 (§25.13's new dialog-marking convention): `role="dialog"
+       aria-modal="true"` STAYS on this outer div, deliberately, unlike the sibling
+       branch below. The convention is "mark the visible container, not a backdrop
+       around it" -- there's no backdrop/card split here to fix: `justify-content:
+       stretch; align-items: stretch` (see this file's <style>, `.agent-create-
+       overlay--workshop`) means WorkshopReview's own `.workshop-frame` fills this
+       div exactly, so this div already IS the dialog's entire visible surface, not
+       a transparent backdrop around a smaller one. Moving the marking onto
+       `.workshop-frame` (WorkshopReview.svelte) would report an identical
+       `getBoundingClientRect()` and touch a component this PR doesn't otherwise
+       need to change -- "handle both consistently" means applying the SAME rule to
+       both branches, and this branch's visible container already is its outer div. -->
   <div class="agent-create-overlay agent-create-overlay--workshop" role="dialog" aria-modal="true" aria-label="Review agent seed">
     <WorkshopReview
       bind:soulContent
@@ -682,8 +695,21 @@
     />
   </div>
 {:else}
-<div class="agent-create-overlay" role="dialog" aria-modal="true" aria-label="Create agent">
-  <div class="agent-create-center">
+<!-- #470 Part 2 round 2 (Matt's ruling 1, §25.13's new dialog-marking convention):
+     `role="dialog" aria-modal="true"` moved OFF this full-bleed backdrop (it used to
+     sit here) and onto `.agent-create-center` below -- the ~540px card a reader
+     actually sees as "the dialog". This div is genuinely a backdrop: `display: flex;
+     align-items/justify-content: center` (see <style> below) centers a narrower child
+     inside a full-window div, unlike the workshop branch above. The runner's frame
+     derivation (`e2e/journeys/_frame.ts`) climbs to the nearest `[role="dialog"]
+     [aria-modal="true"]` ancestor that contains a step's touched elements; with the
+     marking here (on the backdrop), that climb landed on the whole window instead of
+     the card. No runtime behavior depended on this attribute pair being on this div --
+     no focus trap, no click-outside-to-dismiss, no other selector in src/ or e2e/
+     reads `[role="dialog"]` scoped to this component (confirmed by grep) -- so this is
+     a pure accessibility-marking move, not a behavior change. -->
+<div class="agent-create-overlay">
+  <div class="agent-create-center" role="dialog" aria-modal="true" aria-label="Create agent">
 
     <!-- Step indicator dots -->
     <div class="agent-create-steps">

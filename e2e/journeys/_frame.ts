@@ -1,0 +1,542 @@
+// #470 Part 2 round 2 (§25.13 rules 11/12, rewritten this round): the
+// runner derives every step's screenshot frame from the real elements
+// that step's `action` clicked, filled, focused, or waited for, and
+// every element its `check` asserted present -- no step names a crop any
+// more (see `_runner.ts`'s `JourneyStep` -- the `crop` field is gone).
+// This file is the mechanics: instrument the `TauriPage` handed to a
+// step's `action`/`check` so every call that resolves to a real element
+// records a fresh, re-measurable handle; union those real boxes; climb
+// outward to the smallest recognized boundary that contains the union;
+// pad; and hard-fail if the frame that measurement just produced does
+// not actually contain every one of those elements once re-measured.
+//
+// Reed's scope note (comment 7241730996, §1-4) is the design this file
+// implements -- instrumenting the real `tauriPage` proxy, rather than a
+// hand-maintained `elements: string[]` list next to `action`/`check`,
+// because a second list can drift from what the closures actually touch
+// the same way the old selector/`minBytes` mismatches drifted. This file
+// requires zero changes to any journey's `action`/`check` signatures.
+//
+// #470 Part 2 round 3 (PR 485 round 3, Matt's ruling on comment
+// 7242458419 + the diagnosis it accepted,
+// docs/audits/2026-11-28-diagnosis-485-steps-2-5.md): round 2's method
+// unioned the bounding box of every touched element unconditionally. It
+// never asked whether that element is the thing actually PAINTED at its
+// own location when the screenshot is taken -- only whether
+// `getBoundingClientRect()` returns a real, non-zero box. An element can
+// be real, laid out, non-zero-size, and STILL invisible to a reader
+// because something else (a dialog, a backdrop) is stacked on top of it
+// at that exact point. Steps 'choose-provider' and 'agent-created' each
+// touch exactly one such element -- the "+ New agent" button stays
+// mounted behind the dialog it opened; the Settings agents-list re-
+// renders a "Research Agent" row behind the dialog once the agent
+// exists -- and round 2's union spans from that buried element all the
+// way to the dialog, forcing the climb out to `.main-content`.
+//
+// Round 3's fix, Matt's one general rule, two halves, defined ONCE here
+// (`measureTouched` below) and used at every site that measures a
+// touched element -- union-building, the hard containment re-check, AND
+// a check's own pass/fail -- so there is exactly one definition of
+// "covered", never a per-step or per-journey one:
+//
+//   Half 1 (ACTION elements): an element the action touched that is
+//   gone, zero-size, OR covered by another layer at its own centre
+//   point is DROPPED -- excluded from the union, and excluded again, by
+//   the identical test, from the hard gate's re-check. Filtering only at
+//   union time and then re-checking containment against the unfiltered
+//   set would turn a correctly-dropped element into a false hard
+//   failure (Reed's scope note on this exact risk) -- so the same
+//   predicate runs at both sites, not two different ones that happen to
+//   agree today.
+//
+//   Half 2 (CHECK elements): an element a `check` touched that is real,
+//   non-zero-size, but covered by another layer is NOT dropped -- the
+//   run FAILS, loudly, naming the step and the element, because a check
+//   resolving to something a reader cannot see is an authoring bug, not
+//   routine occlusion. A check asserting ABSENCE is unaffected by this:
+//   an element that is gone or zero-size never reaches the "real,
+//   covered" branch at all (same "nothing here" shape the null-box drop
+//   already gave a negative `isVisible()` check) -- nothing about the
+//   assertion's direction (`toBe(true)`/`toBe(false)`) is inspected here,
+//   only whether a REAL box exists and is covered.
+//
+// Known limit (Reed's scope note, carried into §25.13 below): this is a
+// PAINT-ORDER test (is something else stacked on top at the centre
+// point), not a CLIPPING test. An element clipped out of view by its own
+// scrolling ancestor's `overflow: hidden` has a real, non-zero
+// `getBoundingClientRect()` and nothing else is painted over its centre
+// point, so this test does not catch it. Not exercised by this journey's
+// six steps (nothing here scrolls); flagged, not solved, here and in the
+// spec.
+import type { TauriPage } from '@srsholmes/tauri-playwright';
+
+export type Rect = { x: number; y: number; width: number; height: number };
+
+/** What `measureTouched` (the one shared "covered" definition, below)
+ * returns for a single touched element at the instant it's called. */
+export type TouchedMeasurement = {
+  box: Rect | null;
+  /**
+   * Covered AT THE ELEMENT'S OWN CENTRE POINT, computed once in
+   * `measureTouched` below -- the definition §25.13 rules 11/12 now
+   * name explicitly. `false` whenever `box` is `null` (nothing to be
+   * covered); otherwise: `document.elementFromPoint` at the box's centre
+   * resolves to something that is neither the element itself nor one of
+   * its own descendants (an icon/text node painted inside it counts as
+   * "this element", a dialog/backdrop stacked on top of it does not).
+   */
+  covered: boolean;
+};
+
+export type TouchedElement = {
+  /**
+   * Human-readable only -- used in the hard-gate/check-failure error
+   * messages below, never in the geometry. The CSS selector for a plain
+   * `TauriPage` call, or a `TauriLocator`'s own `.selector` descriptor
+   * (set even for JS-resolved locators like `getByText` -- see that
+   * method's `jsSelector` placeholder in `@srsholmes/tauri-playwright`'s
+   * `TauriPage.getByText`), so a `getByText(...)` touch still names
+   * something a human can grep for when this fires.
+   */
+  label: string;
+  /**
+   * Which phase of the step touched this element -- set once, at proxy-
+   * creation time, by which recording wrapper (`_runner.ts` makes one
+   * per phase) made the call. This is what lets the same measurement
+   * (`measure` below) be treated two different ways: dropped silently
+   * for `action`, failed loudly for `check` (Matt's ruling, both halves
+   * above).
+   */
+  kind: 'action' | 'check';
+  /**
+   * Re-measures this element's REAL, current box AND whether it's
+   * covered -- never a value cached from when `action`/`check` first
+   * touched it, and always both numbers from the SAME instant (one
+   * round trip into the webview), so "is this box real" and "is it
+   * covered" can never disagree about when they were taken. This is
+   * what makes "re-measure, don't trust the selection step's own math"
+   * (Reed's scope note §4) true by construction: an element that left
+   * the DOM after the step touched it (e.g. a dialog button that just
+   * closed the dialog) naturally resolves to a `null` box here and is
+   * dropped from both the union and the hard gate below -- the exact
+   * same "nothing to contain" treatment a `check` asserting an element
+   * is NOT visible already gets, with no special-casing for either.
+   */
+  measure: () => Promise<TouchedMeasurement>;
+};
+
+/**
+ * THE shared "is this element the thing actually painted at its own
+ * location right now" test -- §25.13 rules 11/12's single definition of
+ * "covered", called from every site in this file that measures a
+ * touched element (union-building's first pass, the hard gate's second
+ * pass, and a check's own pass/fail), never re-implemented per call
+ * site. `resolveExpr` is a JS expression (evaluated inside the webview)
+ * that yields the real element or `null` -- `document.querySelector(...)`
+ * for a plain CSS-selector touch, or the locator's own `_jsFind`
+ * expression for a JS-resolved one (e.g. `getByText`) -- so this always
+ * re-resolves the SAME element the touch itself used, never a
+ * reimplementation that could drift from it.
+ */
+async function measureTouched(
+  pageLike: { evaluate: <T>(script: string) => Promise<T> },
+  resolveExpr: string,
+): Promise<TouchedMeasurement> {
+  try {
+    const result = await pageLike.evaluate<TouchedMeasurement | null>(`(() => {
+      const el = ${resolveExpr};
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return { box: null, covered: false };
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const top = document.elementFromPoint(cx, cy);
+      const covered = !(top === el || (top && el.contains(top)));
+      return { box: { x: r.left, y: r.top, width: r.width, height: r.height }, covered };
+    })()`);
+    return result ?? { box: null, covered: false };
+  } catch {
+    return { box: null, covered: false };
+  }
+}
+
+// The element-resolving methods Reed's scope note names explicitly (§1):
+// "click, fill, focus, dispatchEvent, waitForSelector, isVisible,
+// inputValue, and the getByText/getByPlaceholder/getByTitle(...) locator
+// chains". `waitFor` is `TauriLocator`'s equivalent of `waitForSelector`
+// (used by `create-an-agent.journey.ts`'s own
+// `getByPlaceholder(...).waitFor(...)` call) -- same "proves an element is
+// there" shape, instrumented the same way.
+const DIRECT_METHODS = new Set([
+  'click',
+  'fill',
+  'focus',
+  'dispatchEvent',
+  'waitForSelector',
+  'isVisible',
+  'inputValue',
+]);
+const LOCATOR_METHODS = new Set(['click', 'fill', 'focus', 'dispatchEvent', 'isVisible', 'inputValue', 'waitFor']);
+const LOCATOR_FACTORIES = new Set([
+  'getByTestId',
+  'getByPlaceholder',
+  'getByAltText',
+  'getByTitle',
+  'getByRole',
+  'getByText',
+  'getByLabel',
+  'locator',
+]);
+
+type AnyLocator = {
+  selector?: string;
+  page: { evaluate: <T>(script: string) => Promise<T> };
+  boundingBox: () => Promise<Rect | null>;
+  /** Private in the library's own TS source, but TS `private` is
+   * compile-time only -- this is a real, readable field at runtime. Set
+   * for JS-resolved locators (`getByText` etc.); `undefined` for plain
+   * CSS-selector locators. See `measureTouched`'s own doc comment for
+   * why reading this (rather than re-deriving a selector) is what keeps
+   * the coverage test resolving the exact same element the touch did.
+   */
+  _jsFind?: string;
+  [key: string]: unknown;
+};
+
+function resolveExprFor(target: AnyLocator): string {
+  return target._jsFind ?? `document.querySelector(${JSON.stringify(target.selector)})`;
+}
+
+function wrapLocator(locator: AnyLocator, touched: TouchedElement[], kind: 'action' | 'check'): AnyLocator {
+  return new Proxy(locator, {
+    get(target, prop, _receiver) {
+      // Bound to the REAL target, never the proxy -- `@srsholmes/tauri-
+      // playwright`'s classes use plain `this.foo` (TS `private` is
+      // compile-time only, no real private fields), so forwarding every
+      // read through the real instance keeps internal calls like
+      // `this.page.evaluate(...)` working exactly as if no proxy existed.
+      const orig = Reflect.get(target, prop, target);
+      if (typeof orig !== 'function') return orig;
+      const name = String(prop);
+      if (LOCATOR_METHODS.has(name)) {
+        return async (...args: unknown[]) => {
+          const result = await (orig as (...a: unknown[]) => unknown).apply(target, args);
+          const resolveExpr = resolveExprFor(target);
+          touched.push({
+            label: String(target.selector ?? name),
+            kind,
+            measure: () => measureTouched(target.page, resolveExpr),
+          });
+          return result;
+        };
+      }
+      if (LOCATOR_FACTORIES.has(name)) {
+        return (...args: unknown[]) =>
+          wrapLocator((orig as (...a: unknown[]) => AnyLocator).apply(target, args), touched, kind);
+      }
+      return (orig as (...a: unknown[]) => unknown).bind(target);
+    },
+  });
+}
+
+/**
+ * Wraps `real` for the duration of one journey step's `action` OR
+ * `check` phase (round 3: called ONCE per phase, not once per step --
+ * see `_runner.ts` -- so every touched element carries the correct
+ * `kind` for Matt's two-halves ruling above). Every call made through
+ * the returned page that resolves to a real element (see
+ * `DIRECT_METHODS`/`LOCATOR_METHODS` above) appends a `TouchedElement`
+ * to `touched`. Journey step signatures do not change -- `action`/
+ * `check` still take a plain `TauriPage`; they just happen to receive
+ * this recording wrapper instead of the real one for the duration of
+ * `runJourney`'s per-phase call, same shape the real `TauriPage` already
+ * has.
+ */
+export function withTouchedElementRecording(
+  real: TauriPage,
+  touched: TouchedElement[],
+  kind: 'action' | 'check',
+): TauriPage {
+  return new Proxy(real, {
+    get(target, prop, _receiver) {
+      const orig = Reflect.get(target, prop, target);
+      if (typeof orig !== 'function') return orig;
+      const name = String(prop);
+      if (DIRECT_METHODS.has(name)) {
+        return async (...args: unknown[]) => {
+          const result = await (orig as (...a: unknown[]) => unknown).apply(target, args);
+          const selector = String(args[0]);
+          touched.push({
+            label: selector,
+            kind,
+            measure: () => measureTouched(target, `document.querySelector(${JSON.stringify(selector)})`),
+          });
+          return result;
+        };
+      }
+      if (LOCATOR_FACTORIES.has(name)) {
+        return (...args: unknown[]) =>
+          wrapLocator((orig as (...a: unknown[]) => AnyLocator).apply(target, args), touched, kind);
+      }
+      return (orig as (...a: unknown[]) => unknown).bind(target);
+    },
+  }) as TauriPage;
+}
+
+function unionRects(boxes: Rect[]): Rect | null {
+  // A null/zero-size box, or a real box an ACTION touched that is
+  // covered at its own centre point (round 3, Half 1 above), is dropped
+  // before this point by the caller -- nothing to union for an element
+  // a check asserted absent (same treatment the scope note gives a
+  // negative `isVisible`), and nothing to union for an element the
+  // dialog that opened after it now sits on top of.
+  if (boxes.length === 0) return null;
+  const x0 = Math.min(...boxes.map((b) => b.x));
+  const y0 = Math.min(...boxes.map((b) => b.y));
+  const x1 = Math.max(...boxes.map((b) => b.x + b.width));
+  const y1 = Math.max(...boxes.map((b) => b.y + b.height));
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+/**
+ * §25.13 rule 11 -- the only three boundary shapes this app actually
+ * uses, named explicitly so the climb never lands on a meaningless flex
+ * wrapper that happens to geometrically contain the union (Reed's scope
+ * note §2/3):
+ *
+ *   - `[role="dialog"][aria-modal="true"]` -- a floating dialog. The
+ *     marking goes on the dialog's VISIBLE container, never a full-bleed
+ *     backdrop around it (this round's `AgentCreateOverlay.svelte` fix,
+ *     §25.13's new convention line) -- that's what lets this climb land
+ *     on the tight card instead of the whole screen.
+ *   - `.app` -- the one and only window root (`src/routes/+page.svelte`
+ *     line 642).
+ *   - A panel root: an element that is a direct child of one of the
+ *     three fixed app-shell slots -- `.app`, `.main-content`, or
+ *     `.chat-panel` (`+page.svelte` lines 642-712).
+ *
+ * No "looks like a card" descent into styling/CSS to find a tighter fit
+ * -- a recognized boundary is a role or a structural position, never a
+ * visual guess, so this list is exactly what a step's elements are
+ * tested against, nothing more.
+ *
+ * Tests each candidate's own MEASURED `getBoundingClientRect()` against
+ * the union -- never an assumption from DOM nesting -- because a
+ * `position: fixed` descendant (e.g. `SearchableSelect.svelte`'s
+ * `.dropdown-list`) can render outside its DOM ancestor's visual box;
+ * trusting nesting here would silently crop it out instead of correctly
+ * forcing the climb to a bigger container.
+ */
+async function findSmallestContainingBoundary(tauriPage: TauriPage, union: Rect): Promise<Rect | null> {
+  return tauriPage.evaluate<Rect | null>(`(() => {
+    const union = ${JSON.stringify(union)};
+    const EPS = 0.5;
+    const candidates = [];
+    document.querySelectorAll('[role="dialog"][aria-modal="true"]').forEach((el) => candidates.push(el));
+    const slots = ['.app', '.main-content', '.chat-panel'];
+    slots.forEach((slotSelector) => {
+      const slot = document.querySelector(slotSelector);
+      if (!slot) return;
+      candidates.push(slot);
+      Array.from(slot.children).forEach((child) => candidates.push(child));
+    });
+    let best = null;
+    let bestArea = Infinity;
+    for (const el of candidates) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const contains =
+        r.left <= union.x + EPS &&
+        r.top <= union.y + EPS &&
+        r.right >= union.x + union.width - EPS &&
+        r.bottom >= union.y + union.height - EPS;
+      if (!contains) continue;
+      const area = r.width * r.height;
+      if (area < bestArea) {
+        bestArea = area;
+        best = { x: r.left, y: r.top, width: r.width, height: r.height };
+      }
+    }
+    return best;
+  })()`);
+}
+
+/**
+ * Padding, CSS px, added on every side of the derived boundary before
+ * cropping -- the same value the one hand-picked crop in the repo before
+ * this round already used for the create-agent dialog (the deleted
+ * `DIALOG_CROP`'s `paddingPx: 24`, `create-an-agent.journey.ts`). Not
+ * per-step any more (§25.13 rule 11 -- no step names anything about its
+ * own frame), so one constant applies everywhere a frame is derived.
+ */
+export const FRAME_PADDING_PX = 24;
+
+// Sequential, not `Promise.all` -- `@srsholmes/tauri-playwright`'s
+// `PluginClient.send()` has no request-ID correlation at all: it writes
+// one command, then waits for the NEXT line on the socket, assuming
+// strict one-in-flight-at-a-time request/response order
+// (`node_modules/.../dist/index.js`'s `waitForLine`/`waitingForResponse`,
+// a single-slot field, not a queue keyed by request). Firing concurrent
+// commands through the same client (e.g. via `Promise.all`) corrupts that
+// single slot and hangs one or more of the calls until the test's own
+// timeout -- confirmed against a real CI run (every touched-element
+// re-measurement below, and this function's own two `evaluate()` calls,
+// used to run through `Promise.all` and hung the very first step at
+// exactly this point). Every command this file sends is therefore
+// awaited one at a time, same discipline every existing call site in
+// this repo (the journey file, `cropScreenshotToElement`, etc.) already
+// follows without ever stating it explicitly.
+async function viewportSize(tauriPage: TauriPage): Promise<{ width: number; height: number }> {
+  const width = await tauriPage.evaluate<number>('window.innerWidth');
+  const height = await tauriPage.evaluate<number>('window.innerHeight');
+  return { width, height };
+}
+
+/** Sequential re-measurement of every touched element -- see the header
+ * comment on `viewportSize` above for why this can never be
+ * `Promise.all(touched.map(...))`. */
+async function measureAllSequentially(touched: TouchedElement[]): Promise<TouchedMeasurement[]> {
+  const results: TouchedMeasurement[] = [];
+  for (const t of touched) {
+    results.push(await t.measure());
+  }
+  return results;
+}
+
+/**
+ * Round 3's single classification, applied identically everywhere a
+ * measurement needs to become a decision (§25.13 rules 11/12's "same
+ * predicate, both sites"):
+ *
+ *   - no real box (gone or zero-size) -> 'drop': nothing to union,
+ *     nothing to re-check. Pre-existing behavior, unchanged.
+ *   - a real box, ACTION-touched, covered -> 'drop': Half 1. Routine --
+ *     you clicked it, then something covered it.
+ *   - a real box, CHECK-touched, covered -> 'fail': Half 2. An
+ *     authoring bug -- the assertion isn't testing what a reader sees.
+ *   - a real box, uncovered (either kind) -> 'use': contributes to the
+ *     union and must land inside the derived frame.
+ */
+function classifyTouched(t: TouchedElement, m: TouchedMeasurement): 'drop' | 'fail' | 'use' {
+  if (!m.box || m.box.width <= 0 || m.box.height <= 0) return 'drop';
+  if (!m.covered) return 'use';
+  return t.kind === 'action' ? 'drop' : 'fail';
+}
+
+function failCoveredCheck(stepName: string, t: TouchedElement, m: TouchedMeasurement): never {
+  throw new Error(
+    `journey step "${stepName}": check touched "${t.label}", but it is covered by another ` +
+    `element at its own centre point (box=${JSON.stringify(m.box)}) -- a reader would not see ` +
+    `this element on screen. Target the element that is actually visible instead (e.g. the ` +
+    `dialog's own confirmation content, not a background element it happens to be stacked on).`,
+  );
+}
+
+function padAndClip(rect: Rect, paddingPx: number, viewport: { width: number; height: number }): Rect {
+  const x0 = Math.max(0, rect.x - paddingPx);
+  const y0 = Math.max(0, rect.y - paddingPx);
+  const x1 = Math.min(viewport.width, rect.x + rect.width + paddingPx);
+  const y1 = Math.min(viewport.height, rect.y + rect.height + paddingPx);
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+function boxWithinFrame(frame: Rect, box: Rect, eps = 0.5): boolean {
+  const left = frame.x - eps;
+  const top = frame.y - eps;
+  const right = frame.x + frame.width + eps;
+  const bottom = frame.y + frame.height + eps;
+  return box.x >= left && box.y >= top && box.x + box.width <= right && box.y + box.height <= bottom;
+}
+
+/**
+ * §25.13 rule 12 -- the new, mandatory gate, replacing the old native-
+ * pixel-width ceiling as the thing that fails a run. Climbs from the
+ * real, measured union of every element `step.action`/`step.check`
+ * touched to the smallest recognized boundary containing it (see
+ * `findSmallestContainingBoundary` above), pads, clips to the viewport
+ * -- then RE-MEASURES every touched element (not the boxes collected to
+ * build the union) and hard-fails if even one of them falls outside the
+ * frame that measurement just produced. This is what makes it
+ * geometrically impossible to ship step 1 or step 6's prior-round bad
+ * frames again: the thing the frame must contain is exactly the thing a
+ * human selector excluded before.
+ *
+ * Throws, naming the step and every selector/locator that failed,
+ * rather than silently shipping a frame that doesn't show what its own
+ * caption promises. Also throws if no touched element resolved to a
+ * real box at all, or if no recognized boundary contains the union --
+ * both are authoring bugs (an element genuinely outside the window
+ * root), not a frame to silently produce full-window.
+ */
+export async function deriveStepFrame(tauriPage: TauriPage, stepName: string, touched: TouchedElement[]): Promise<Rect> {
+  const firstPass = await measureAllSequentially(touched);
+
+  // Half 2 runs first, before the union is even built: a CHECK that
+  // resolved to something real but covered is a hard failure regardless
+  // of what the union would otherwise have produced -- it must never be
+  // silently folded into "contributes nothing" the way a dropped ACTION
+  // element is.
+  touched.forEach((t, i) => {
+    if (classifyTouched(t, firstPass[i]) === 'fail') failCoveredCheck(stepName, t, firstPass[i]);
+  });
+
+  // Half 1: everything classified 'use' (real box, uncovered -- any
+  // covered CHECK already threw above, so every surviving CHECK here is
+  // real and uncovered) goes into the union. Everything 'drop' (gone,
+  // zero-size, or a covered ACTION element) contributes nothing -- the
+  // exact same test `classifyTouched` applies again below at the hard
+  // gate, so a dropped element here can never reappear as a false
+  // failure there (Reed's scope note on this exact risk).
+  const realFirstPass = touched
+    .map((t, i) => ({ t, m: firstPass[i] }))
+    .filter(({ t, m }) => classifyTouched(t, m) === 'use')
+    .map(({ m }) => m.box as Rect);
+  const union = unionRects(realFirstPass);
+  if (!union) {
+    throw new Error(
+      `journey step "${stepName}": no element its action/check touched resolved to a real, ` +
+      `on-screen, uncovered box -- nothing to derive a frame from.`,
+    );
+  }
+
+  const boundary = await findSmallestContainingBoundary(tauriPage, union);
+  if (!boundary) {
+    throw new Error(
+      `journey step "${stepName}": no recognized boundary ([role="dialog"][aria-modal="true"], ` +
+      `.app, or a panel directly under .app/.main-content/.chat-panel) contains the union of its ` +
+      `touched elements (${JSON.stringify(union)}) -- this step touches something outside the ` +
+      `window root, which is an authoring bug, not a frame to silently produce full-window.`,
+    );
+  }
+
+  const viewport = await viewportSize(tauriPage);
+  const frame = padAndClip(boundary, FRAME_PADDING_PX, viewport);
+
+  // The hard gate: re-measure fresh, against the frame just derived --
+  // never against the boxes collected above to build the union. Same
+  // `classifyTouched` predicate as the union build above: 'drop' is
+  // skipped here too (not flagged as "outside the frame"), 'fail' throws
+  // the same way Half 2 does above (nothing should have changed between
+  // passes, but if it did, a covered check still never passes silently),
+  // and only 'use' elements are actually checked for containment.
+  const secondPass = await measureAllSequentially(touched);
+  const failures: string[] = [];
+  secondPass.forEach((m, i) => {
+    const t = touched[i];
+    const classification = classifyTouched(t, m);
+    if (classification === 'drop') return;
+    if (classification === 'fail') failCoveredCheck(stepName, t, m);
+    if (!boxWithinFrame(frame, m.box as Rect)) {
+      failures.push(`${t.label} (box=${JSON.stringify(m.box)})`);
+    }
+  });
+  if (failures.length > 0) {
+    throw new Error(
+      `journey step "${stepName}": derived frame ${JSON.stringify(frame)} (padding ` +
+      `${FRAME_PADDING_PX}px included) does not contain ${failures.length} touched element(s): ` +
+      `${failures.join(', ')}`,
+    );
+  }
+
+  return frame;
+}
