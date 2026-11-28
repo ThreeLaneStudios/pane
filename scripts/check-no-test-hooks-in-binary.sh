@@ -424,10 +424,36 @@ scan_one_artifact() {
       ;;
 
     rpm)
+      # Decomposed into two separate steps, NOT a single `rpm2cpio |
+      # cpio` pipe — a pipe makes it structurally ambiguous which half
+      # failed and why (a mid-pipe SIGPIPE, or either command's own
+      # exit status under `pipefail`, can produce a failure with no
+      # usable stderr), which is exactly what happened in practice: the
+      # original single-pipe version of this script reported "rpm2cpio
+      # | cpio extraction failed: " with an empty reason. Writing
+      # rpm2cpio's output to a real file first makes each step's own
+      # success/failure and exact stderr independently inspectable, so
+      # a named failure (ruling 4) actually names something.
       local EXDIR="$exdir_base/rpm-extract"
       mkdir -p "$EXDIR"
-      if ! ( cd "$EXDIR" && rpm2cpio "$artifact" | cpio -idm --quiet ) 2>"$exdir_base/extract.err"; then
-        echo "❌ G9 FAIL: $artifact — rpm2cpio | cpio extraction failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+      local CPIO_FILE="$exdir_base/payload.cpio"
+      local step_rc=0
+
+      rpm2cpio "$artifact" > "$CPIO_FILE" 2>"$exdir_base/rpm2cpio.err"
+      step_rc=$?
+      if [[ "$step_rc" -ne 0 ]]; then
+        echo "❌ G9 FAIL: $artifact — rpm2cpio failed (exit $step_rc): $(tail -1 "$exdir_base/rpm2cpio.err" 2>/dev/null)"
+        return 1
+      fi
+      if [[ ! -s "$CPIO_FILE" ]]; then
+        echo "❌ G9 FAIL: $artifact — rpm2cpio exited 0 but produced an empty cpio payload"
+        return 1
+      fi
+
+      ( cd "$EXDIR" && cpio -idm --quiet < "$CPIO_FILE" ) 2>"$exdir_base/cpio.err"
+      step_rc=$?
+      if [[ "$step_rc" -ne 0 ]]; then
+        echo "❌ G9 FAIL: $artifact — cpio extraction failed (exit $step_rc): $(tail -1 "$exdir_base/cpio.err" 2>/dev/null)"
         return 1
       fi
       scan_tree_safe "$EXDIR" "$artifact" || return 1
