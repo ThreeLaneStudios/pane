@@ -77,6 +77,8 @@ Legitimate legacy code paths are marked with `// legacy-ok` comments. The grep e
 
 Playwright specs drive the real Pane app through `tauri-plugin-playwright`. They do not run on pull requests. Journeys (§25.13) are the end-to-end layer going forward.
 
+**Visual Smoke Check (Gate 4d).** One spec is the exception to both sentences above: `tests/e2e/c65-sidebar-overlay-visual.spec.ts` drives a real Playwright `page` against bundled WebKit (`page.setViewportSize`, `page.hover`, `expect(page).toHaveScreenshot`) — not the `tauriPage` socket-bridge fixture — and it does run on pull requests, via `.github/workflows/visual-smoke-check.yml`'s `sidebar-overlay-visual-regression` job, against six committed baselines (`c65-{narrow,medium,wide}-{rest,hover}-webkit-darwin.png`). Because it's a real browser engine rather than the socket bridge, a Playwright/WebKit version bump can shift rendered pixels with no app or CSS change involved — this is expected on any Playwright version bump, not a sign the bump itself is wrong. When that happens, the six baselines are regenerated only on a GitHub-hosted `macos-latest` runner (`npx playwright test c65-sidebar-overlay-visual.spec.ts --project=webkit --update-snapshots`) — never a local machine, which may carry a different WebKit patch level and reintroduce the same drift later — and only after an audit confirms no app change is implicated and Matt has viewed a before-and-after pair of the affected images.
+
 ### 25.3 CI Pipeline
 
 **File:** `.github/workflows/ci.yml`
