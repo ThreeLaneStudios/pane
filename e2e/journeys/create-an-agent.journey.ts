@@ -122,6 +122,9 @@ const steps: JourneyStep[] = [
     caption: `In Settings, open the Agents tab and click “+ New agent.”`,
     action: async (tauriPage) => {
       await tauriPage.getByTitle('Settings').click();
+      // Round 3 review (comment 7242458419): no overlay is open anywhere
+      // in this app yet at this point in the journey -- this touch
+      // cannot be matching behind anything. Left as-is.
       await tauriPage.getByText('Agents', { exact: true }).click();
     },
     check: async (tauriPage) => {
@@ -134,6 +137,10 @@ const steps: JourneyStep[] = [
       // animation/transition before capturing, for every step, so no
       // step needs its own paint check.
       await tauriPage.waitForSelector('[data-testid="agents-captain-crew-helper"]', 10000);
+      // Round 3 review: still no overlay open at this point (it's
+      // 'choose-provider's action, below, that opens it) -- this check's
+      // own "+ New agent" button is the real, uncovered, on-top thing on
+      // screen. Left as-is.
       expect(await tauriPage.getByText('+ New agent', { exact: true }).isVisible()).toBe(true);
     },
   },
@@ -144,6 +151,14 @@ const steps: JourneyStep[] = [
     action: async (tauriPage) => {
       // The only path to the voluntary create flow (forcedCreate=false),
       // which opens the overlay straight onto Step R, "Choose a provider".
+      // Round 3 review: this is the exact element the diagnosis names as
+      // staying mounted (merely covered, not gone) once the click below
+      // opens the dialog on top of it -- it is correctly recorded as an
+      // ACTION touch, so `_frame.ts`'s Half 1 drops it from this step's
+      // frame once it's covered, rather than stretching the union out to
+      // it. No change to this selector itself; the fix lives in how the
+      // runner treats a covered action-touched element, not in scoping
+      // this one more tightly.
       await tauriPage.getByText('+ New agent', { exact: true }).click();
       // PR #473's seeded fixture is the only connected, non-openclaw
       // runtime, so its provider card is the one and only thing to wait
@@ -241,10 +256,23 @@ const steps: JourneyStep[] = [
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('[data-testid="agent-create-seed-skip"]')).toBe(true);
-      // The confirmation heading names the just-created agent by the
-      // name typed in the previous step -- proves this is a real
-      // create_local_agent result, not a stale/default screen.
-      expect(await tauriPage.getByText('Research Agent', { exact: false }).isVisible()).toBe(true);
+      // Round 3 (PR 485, Matt's ruling on comment 7242458419): this used
+      // to be `getByText('Research Agent', { exact: false })`, which
+      // non-strict-matches the FIRST "Research Agent" text in document
+      // order -- by this point Settings' own Agents-tab list (still
+      // mounted behind the dialog) has already reactively re-rendered to
+      // include a row for the just-created agent, and that row sits
+      // earlier in the DOM than the dialog's own heading, so the old
+      // selector matched the background row, not the confirmation this
+      // step is actually about (docs/audits/2026-11-28-diagnosis-485-
+      // steps-2-5.md §1). The dialog's own heading reads
+      // "{name} is created and ready." (AgentCreateOverlay.svelte) --
+      // matching that longer, more specific substring targets the
+      // dialog's own confirmation text, which nothing in the background
+      // list shares, while still proving the just-created agent's real
+      // name appears in it (the property the original check cared
+      // about).
+      expect(await tauriPage.getByText('Research Agent is created and ready', { exact: false }).isVisible()).toBe(true);
       // This is the step that screenshot 05 ('agent-created') comes from
       // -- the known #476 case where the wrong progress dot appeared on
       // screen. Round 4 added a bespoke per-dot paint poll here that
@@ -273,6 +301,12 @@ const steps: JourneyStep[] = [
     check: async (tauriPage) => {
       // Left Settings entirely -- not just "the overlay closed," which is
       // all the old code did (it left Settings' Agents tab on screen).
+      // Round 3 review: both of these assert ABSENCE, which Matt's
+      // ruling explicitly leaves unaffected -- Settings is unmounted
+      // entirely once Home takes over, so both resolve to a null box
+      // (nothing in the DOM at all, not merely covered), the same
+      // "nothing to drop" shape the pre-existing null-box path already
+      // handles. Confirmed no change needed, not left unreviewed.
       expect(await tauriPage.isVisible('[data-testid="agents-captain-crew-helper"]')).toBe(false);
       expect(await tauriPage.getByText('+ New agent', { exact: true }).isVisible()).toBe(false);
       // Home's chat composer is open and writable, proving a real,

@@ -159,10 +159,19 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
       // isVisible/inputValue, plus the getBy*/.locator() chains) is
       // appended to `touched`. The step's own code never sees a
       // difference; `action`/`check` still take a plain `TauriPage`.
+      //
+      // Round 3: one recording page PER PHASE, not one for the whole
+      // step -- `withTouchedElementRecording`'s third argument tags
+      // every element it records with which phase made the call, so
+      // `_frame.ts`'s `deriveStepFrame` can apply Matt's two different
+      // rules (drop a covered ACTION element, fail the run on a covered
+      // CHECK element) to the correct elements. Both wrappers push into
+      // the SAME `touched` array -- the array, not the wrapper, is what
+      // `deriveStepFrame` reads.
       const touched: TouchedElement[] = [];
-      const recordingPage = withTouchedElementRecording(tauriPage, touched);
+      const actionPage = withTouchedElementRecording(tauriPage, touched, 'action');
 
-      await step.action(recordingPage);
+      await step.action(actionPage);
 
       // Hard failure, not a warning/skip: the runtime check backs up the
       // TypeScript `check` field being non-optional. A step without one is
@@ -178,7 +187,8 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
           `"each screenshot is taken after its action, so the result is visible").`
         );
       }
-      await step.check(recordingPage);
+      const checkPage = withTouchedElementRecording(tauriPage, touched, 'check');
+      await step.check(checkPage);
 
       const image = `${String(i + 1).padStart(2, '0')}-${step.name}.png`;
       // #470 Part 2 round 2 (§25.13 rules 11/12, rewritten): no step names
