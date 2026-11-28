@@ -406,7 +406,7 @@ When implementing `src-tauri/src/ai/tests/recovery_tests.rs`:
 ---
 
 ### 25.13 Journeys
-> **Status:** PLANNED
+> **Status:** PARTIAL — journeys run in CI, generate docs pages, and publish a pull request to `paneapp-ai` on a public release tag or manual dispatch (`.github/workflows/journeys.yml`). Still outstanding from #470's canonical order: the prod-safety gate (binary-symbol scan, catalog slot G9) and wiring the bump-PR trigger into `journeys.yml`.
 > **GitHub Issue:** #470
 > **Cross-references:** §25.2 Layer 5, `e2e/`, `release-publish.yml`
 
@@ -436,7 +436,7 @@ Nothing at run time depends on an AI model or a scheduled job.
 | Bump PR | Runs every journey as a test and posts a pass or fail list, before Matt's live test. No screenshots are kept. |
 | Public release tag (`vX.Y.Z`) | Runs every journey once against the released build, saves the screenshots, and rebuilds the docs pages. |
 | A PR that changes a journey, a shared helper, or the test setup (`e2e/**`) | Runs via `e2e-linux.yml`'s own `pull_request` `paths` filter, so that PR can prove itself green or honestly red before merge. |
-| Manual (`workflow_dispatch`) | Runs on demand. |
+| Manual (`workflow_dispatch`) | Runs on demand. Can also rebuild docs and open the cross-repo pull request, same as a release tag — Brit's PAT lacks `actions:write`, so only someone who holds it (e.g. Matt) can fire this, letting the first page ship without waiting for a release. |
 
 Ordinary pull requests — ones that don't touch `e2e/**` — still don't trigger journeys. A journey broken by one of those surfaces at the next bump. Dev prereleases do not rebuild the docs.
 
@@ -452,6 +452,8 @@ Ordinary pull requests — ones that don't touch `e2e/**` — still don't trigge
 8. **Each screenshot is taken after its action, so the result is visible.** A step with no way to check that is a step that shouldn't exist yet. The runner waits for the screen to be visually stable before every screenshot: all running animations and transitions have finished, and two consecutive captures are identical. Steps do not write their own timing or paint checks.
 9. **A journey ends on the outcome its title promises.** If the real destination differs from what the title implies, the journey captures the real one — it does not stop early to avoid saying so.
 10. **A fork in a flow becomes its own journey, linked from that step.** A journey follows one path start to finish; it does not branch mid-script to cover a second outcome.
+11. **Every step names its focus area.** `crop` is required, not optional: a real selector (the existing bounding-box-plus-padding primitive), or the step says `'full-window'` outright. A step that forgets to name one is a build-time error, not a quiet full-window default. Full-window is a deliberate exception, used when a step genuinely has no narrower focus area worth naming — not a step's resting state.
+12. **The runner fails the run on an illegible screenshot.** After crop, a screenshot's native pixel width must fall inside a fixed range: not so wide it displays smaller than it looks live, not so narrow it gets blown up past a legible size. Steps do not decide legibility for themselves; the runner measures it, the same posture rule 8 already takes for timing. A step marked `'full-window'` (rule 11) is exempt — by its own explicit declaration, not by missing one.
 
 #### New features
 

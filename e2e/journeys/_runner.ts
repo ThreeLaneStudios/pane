@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from '../fixtures';
-import { captureAndValidateScreenshot, type ScreenshotCropOptions } from '../helpers/screenshot';
+import { captureAndValidateScreenshot, type StepCrop } from '../helpers/screenshot';
 import type { TauriPage } from '@srsholmes/tauri-playwright';
 
 // Resolved from import.meta.url, not __dirname -- same reason
@@ -71,14 +71,14 @@ export type JourneyStep = {
    */
   check: (tauriPage: TauriPage) => Promise<void>;
   /**
-   * Optional (PR 483 round 2) -- crops this step's screenshot down to one
-   * element's real bounding box, padded (see
-   * `e2e/helpers/screenshot.ts`'s `ScreenshotCropOptions`). Omitted
-   * entirely for a step that should stay full-screen -- "Create an
-   * agent"'s opening and closing steps, both of which show the whole app
-   * window rather than a small dialog in it, set no `crop`.
+   * REQUIRED as of #470 Part 2 (§25.13 rule 11) -- names this step's
+   * focus area: either a real `ScreenshotCropOptions` selector (see
+   * `e2e/helpers/screenshot.ts`, the #483 primitive) or the literal
+   * `'full-window'`, a deliberate, visible opt-out for a step that
+   * genuinely has no narrower focus area (not a default any step falls
+   * into by omitting the field -- omitting it is now a TypeScript error).
    */
-  crop?: ScreenshotCropOptions;
+  crop: StepCrop;
   /** Optional -- see `JourneyFork` above. */
   fork?: JourneyFork;
 };
@@ -171,10 +171,10 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
       await step.check(tauriPage);
 
       const image = `${String(i + 1).padStart(2, '0')}-${step.name}.png`;
-      // `step.crop` is undefined (not an empty object) for the steps that
-      // stay full-screen, so `captureAndValidateScreenshot`'s own `if
-      // (crop)` branch is skipped for those exactly as before this field
-      // existed -- no behavior change for a step that doesn't opt in.
+      // #470 Part 2: `step.crop` is now always defined -- either a real
+      // selector or `'full-window'` -- so `captureAndValidateScreenshot`
+      // always has a `StepCrop` to act on, never an implicit "no crop"
+      // default.
       await captureAndValidateScreenshot(tauriPage, path.join(outDir, image), {}, step.crop);
       manifestSteps.push({
         index: i + 1,

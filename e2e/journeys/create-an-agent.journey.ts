@@ -101,15 +101,59 @@ const PREREQUISITE = `**Before you start:** connect a provider in Settings › A
 // mostly empty frame around a small card. One shared crop option (see
 // `e2e/helpers/screenshot.ts`'s `ScreenshotCropOptions`), reused across
 // all four of those steps since it's the same dialog on screen for each
-// -- not hardcoded per step, and not applied to 'open-agents-settings' or
-// 'just-start-chatting' below, both of which show the whole app window
-// (Settings, then Home) and stay full-screen. `.agent-create-center` is
-// the real element already in the DOM (not a guessed rectangle) -- grepped
+// -- not hardcoded per step. ('open-agents-settings' and
+// 'just-start-chatting' used to stay full-screen, unconditionally --
+// #470 Part 2 below gives both of them their own real focus-area crop
+// instead; see that comment block for why and with what trade-offs.)
+// `.agent-create-center` is the real element already in the DOM (not a guessed rectangle) -- grepped
 // against the rest of src/ (`grep -rn "agent-create-center" src/`) to
 // confirm the class is unique to this one element. 24px padding matches
 // the dialog's own horizontal padding (`.agent-create-center { padding:
 // 40px 24px; }`) rather than cutting flush to its edges.
 const DIALOG_CROP = { selector: '.agent-create-center', paddingPx: 24 };
+
+// #470 Part 2 (§25.13 rule 11): every step now names a real focus area --
+// `crop` is required, full-window is no longer the implicit default for
+// a step that sets nothing. Reed's scope doc (comment 7240629036, §B.3)
+// recommended trying a real selector for steps 1 and 6 before falling
+// back to an explicit 'full-window' exemption, "carving a by-hand
+// exception into a rule meant to eliminate by-hand judgment defeats it."
+// Both were tried and measured against the real DOM before being chosen
+// (see this PR's description for the full boundingBox() numbers).
+
+// Step 1 ('open-agents-settings'): Settings' own content column
+// (`.tab-content`, Settings.svelte:4706, `max-width: 860px`) is itself
+// WIDER than paneapp-ai's 816px CSS docs column -- any selector that
+// spans the Agents panel's full width (the `.section` block holding the
+// "AGENTS (N)" header, the "+ New agent" button, and the agent list --
+// `.section-header-row`'s `justify-content: space-between` genuinely
+// needs that full width to place the button at the panel's right edge)
+// measures 860px CSS / 1720px native, over the 1632px ceiling (§25.13
+// rule 12) -- confirmed by reading Settings.svelte's own CSS, not
+// guessed. No selector that includes BOTH the tab bar and the "+ New
+// agent" button fits under the ceiling without narrowing Settings'
+// content column itself, which is a product/layout change out of this
+// PR's scope. `.segmented-control` (Settings.svelte:4639) -- the tab
+// pill row itself -- is `display: inline-flex`, shrink-wrapped to its
+// own button content, not stretched by its container, and comfortably
+// narrower. It's the real, narrowest existing DOM element that still
+// proves this step's actual point: the Agents tab (not General) is
+// active. Trade-off, stated plainly: this crop no longer shows the "+
+// New agent" button in frame -- flagged in the PR description as a
+// product question, not decided unilaterally here.
+const AGENTS_TAB_CROP = { selector: '.segmented-control', paddingPx: 24 };
+
+// Step 6 ('just-start-chatting'): Home's chat surface
+// (`.chat-sidebar.layout-centered`, ChatSidebar.svelte:1777-1782) is the
+// real, already-existing bounded column for Home specifically --
+// `max-width: 800px; margin: 0 auto; padding: 0 24px` (box-sizing:
+// border-box globally, confirmed via src/app.css, so 800px is the
+// rendered box's own full width, padding included) -- 800px CSS / 1600px
+// native at 2x, under the 1632px ceiling with only 32px of margin. Extra
+// `paddingPx` is kept small (not the usual 24, which would push 1600 to
+// 1664 and fail the gate) specifically because this element is already
+// near the ceiling by construction.
+const HOME_SESSION_CROP = { selector: '.chat-sidebar.layout-centered', paddingPx: 4 };
 
 const steps: JourneyStep[] = [
   {
@@ -123,6 +167,7 @@ const steps: JourneyStep[] = [
     // see this PR's own description for the full old/new wording diff.
     title: `Open Settings › Agents.`,
     caption: `In Settings, open the Agents tab and click “+ New agent.”`,
+    crop: AGENTS_TAB_CROP,
     action: async (tauriPage) => {
       await tauriPage.getByTitle('Settings').click();
       await tauriPage.getByText('Agents', { exact: true }).click();
@@ -263,6 +308,7 @@ const steps: JourneyStep[] = [
   },
   {
     name: 'just-start-chatting',
+    crop: HOME_SESSION_CROP,
     // #475 fix: handleJustChat() (AgentCreateOverlay.svelte) now creates a
     // session bound to the agent just created and navigates Home onto it
     // (sessionStore.createSession + navigateTo's existing sessionId
