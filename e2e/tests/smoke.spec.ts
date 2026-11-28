@@ -37,11 +37,13 @@ test('Pane app loads and shows content', async ({ tauriPage }) => {
   // returns an empty buffer whenever a `path` is passed, see the helper's
   // own doc comment). The workflow's "Upload smoke screenshot" step
   // uploads this exact path as the pane-smoke-screenshot artifact.
-  // #470 Part 2: `crop` is required as of this PR -- this smoke test
-  // genuinely wants the whole window (proving the app loaded at all, not
-  // any one focus area), so it opts out of the legibility gate
-  // explicitly with 'full-window' rather than defaulting into it.
-  const { onDisk, variation } = await captureAndValidateScreenshot(tauriPage, SCREENSHOT_PATH, {}, 'full-window');
+  // #470 Part 2 round 2: `crop` is optional on this primitive -- this
+  // smoke test genuinely wants the whole window (proving the app loaded
+  // at all, not any one focus area), so it simply omits `crop` rather
+  // than naming a region. Journey steps are different: `_runner.ts`
+  // always derives and passes one (`_frame.ts`), but this standalone
+  // sanity test isn't a journey step.
+  const { onDisk, variation } = await captureAndValidateScreenshot(tauriPage, SCREENSHOT_PATH, {});
   // Printed from the on-disk read, not the (always-empty-when-path-is-
   // passed) buffer screenshot() returns -- this line used to read
   // "bytes: 0" on every successful run, which looked like a failure.

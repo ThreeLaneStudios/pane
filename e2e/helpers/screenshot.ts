@@ -201,38 +201,44 @@ function analyzeVariation({ width, height, channels, pixels }: { width: number; 
 
 export type ScreenshotVariation = { distinctSampledColors: number; maxChannelRange: number };
 
-export type ScreenshotCropOptions = {
-  /**
-   * CSS selector for the element whose real bounding box becomes the crop
-   * region -- a `getBoundingClientRect()` call (see the plugin's own
-   * `Command::BoundingBox` handler), not a guessed or hardcoded
-   * rectangle, so a layout change moves the crop with it instead of
-   * silently cropping the wrong area.
-   */
-  selector: string;
-  /**
-   * Padding added on every side, in CSS pixels, so the crop doesn't cut
-   * flush to the element's edges.
-   */
-  paddingPx: number;
-};
-
 /**
- * #470 Part 2 (§25.13 rules 11/12): `crop` is now REQUIRED everywhere a
- * screenshot is captured -- a journey step either names a real focus-area
- * selector (`ScreenshotCropOptions`, the #483 primitive, unchanged) or
- * explicitly marks itself `'full-window'`. Omitting it entirely is a
- * TypeScript error (`JourneyStep.crop` in `_runner.ts` is no longer
- * optional), not a silent "whole window" default -- the exact footgun
- * rule 11 exists to close. `'full-window'` is a deliberate, visible
- * opt-out from the legibility gate below (rule 12), not a default any
- * step falls into by forgetting a selector.
+ * #470 Part 2 round 2 (§25.13 rule 11, rewritten): a journey step no
+ * longer names either half of this -- the runner (`_runner.ts` +
+ * `_frame.ts`) derives both the region AND the padding from the real
+ * elements a step touched, and passes the result here as `rect`. The
+ * `selector` branch is kept as the general-purpose crop primitive this
+ * type has always been (still used by anything that wants to crop to
+ * one known element's own bounding box directly, e.g. a future non-
+ * journey caller) -- it's simply no longer how a journey step requests
+ * a frame.
  */
-export type StepCrop = ScreenshotCropOptions | 'full-window';
+export type ScreenshotCropOptions =
+  | {
+      /**
+       * CSS selector for the element whose real bounding box becomes the
+       * crop region -- a `getBoundingClientRect()` call (see the
+       * plugin's own `Command::BoundingBox` handler), not a guessed or
+       * hardcoded rectangle, so a layout change moves the crop with it
+       * instead of silently cropping the wrong area.
+       */
+      selector: string;
+      /** Padding added on every side, in CSS pixels. */
+      paddingPx: number;
+    }
+  | {
+      /**
+       * A rect already computed in CSS px (viewport coordinates) --
+       * `_frame.ts`'s derived frame, for instance. No selector lookup
+       * happens for this branch; the rect is used exactly as given.
+       */
+      rect: { x: number; y: number; width: number; height: number };
+      /** Padding added on every side, in CSS pixels. */
+      paddingPx: number;
+    };
 
 /**
- * The legibility ceiling, native px -- #470 Part 2 scope (comment
- * 7240629036), §25.13 rule 12. Derived, not guessed, against
+ * The legibility range, native px -- #470 Part 2 scope (comment
+ * 7240629036), originally §25.13 rule 12. Derived, not guessed, against
  * `paneapp-ai`'s real docs column:
  *
  *   .d-art (paneapp-ai/src/lib/styles/docs.css:178-180):
@@ -247,11 +253,16 @@ export type StepCrop = ScreenshotCropOptions | 'full-window';
  *   N <= 1632 -> scale >= 1.0 -> never shown smaller than it appeared
  *   live. N = 1632 is therefore the exact boundary, zero margin.
  *
- * Matt's call, left open per the #470 Part 2 scope doc: 1632 (the exact
- * derived boundary) vs. 1600 (a rounder number with a hair of headroom).
- * This implementation uses the derived number, 1632, and fails loudly
- * (no warning, no continue-on-error) rather than guess at headroom Matt
- * hasn't asked for. Adjust this one constant if he rules for 1600.
+ * Matt's ruling, #470 Part 2 round 2: this range is now a LOGGED NOTE,
+ * not a gate -- a derived frame (§25.13 rule 11) is sized by what the
+ * step actually needs, never hand-picked, so the failure mode this
+ * range originally guarded against (a human picking too-wide-or-narrow a
+ * selector) no longer exists to guard against. `captureAndValidateScreenshot`
+ * logs when a crop falls outside [`MIN_CROP_NATIVE_WIDTH_PX`,
+ * `MAX_CROP_NATIVE_WIDTH_PX`] for visibility, but does not fail the run
+ * on it -- §25.13 rule 12 is the containment hard-gate now (`_frame.ts`'s
+ * `deriveStepFrame`). This constant and its derivation stay for the log
+ * line's own context; adjust it if Matt wants a different number logged.
  */
 export const MAX_CROP_NATIVE_WIDTH_PX = 1632;
 
@@ -348,6 +359,12 @@ const CARET_HIDE_STYLE_ID = '__e2e-caret-hide__';
  * code, correct the comment. The element is removed again once this
  * step's capture is done so it doesn't leak into whatever the next
  * action does.
+ *
+ * #470 Part 2 round 2 (§25.13 rule 8, amended): confirmed unconditional
+ * here -- `waitForScreenStable` calls this before its try block runs for
+ * EVERY call to `captureAndValidateScreenshot`, journey or not, with no
+ * per-step/per-journey opt-out anywhere in this file. Rule 8 now says so
+ * explicitly, next to the stability wait it already documented.
  */
 async function hideCaret(tauriPage: TauriPage): Promise<void> {
   await tauriPage.evaluate(`(() => {
@@ -477,22 +494,30 @@ async function waitForScreenStable(
 
 /**
  * Crops the full-frame screenshot already written to `screenshotPath`
- * down to `crop.selector`'s real bounding box, padded by
- * `crop.paddingPx` CSS pixels on every side, and overwrites the file with
- * the smaller PNG. An option on `captureAndValidateScreenshot`, not a
- * per-step hardcoded rectangle (PR 483 round 2) -- a journey step opts in
- * by passing `crop`; a step that doesn't (the first and last step of
- * "Create an agent", both deliberately full-screen) is untouched.
+ * down to `crop`'s real region, padded by `crop.paddingPx` CSS pixels on
+ * every side, and overwrites the file with the smaller PNG. An option
+ * on `captureAndValidateScreenshot`, not a per-step hardcoded rectangle
+ * (PR 483 round 2) -- a caller opts in by passing `crop`; a caller that
+ * doesn't (e.g. `smoke.spec.ts`'s whole-window sanity screenshot) is
+ * untouched.
  *
- * `boundingBox()` reports CSS pixels (`getBoundingClientRect()`'s native
- * unit); the on-disk screenshot is captured in device pixels (e.g. 2x
- * under `e2e-linux.yml`'s `GDK_SCALE=2`). Rather than trust
- * `window.devicePixelRatio` as a second, separately-sourced assumption
- * that could drift from whatever the native capture path actually used,
- * the scale factor here is derived from the two real signals that settle
- * the question directly for THIS capture: the screenshot's own decoded
- * pixel width and the page's own `window.innerWidth` at the moment of
- * capture. Self-consistent on any platform/scale by construction.
+ * `crop` is either `{ selector, paddingPx }` (looks up the element's own
+ * bounding box, e.g. a non-journey caller that wants exactly one
+ * element) or `{ rect, paddingPx }` (a rect already computed in CSS px --
+ * #470 Part 2 round 2, `_frame.ts`'s derived frame for every journey
+ * step). Both branches end up with the same `box` shape; everything
+ * downstream treats the two identically.
+ *
+ * `boundingBox()`/a derived rect both report CSS pixels
+ * (`getBoundingClientRect()`'s native unit); the on-disk screenshot is
+ * captured in device pixels (e.g. 2x under `e2e-linux.yml`'s
+ * `GDK_SCALE=2`). Rather than trust `window.devicePixelRatio` as a
+ * second, separately-sourced assumption that could drift from whatever
+ * the native capture path actually used, the scale factor here is
+ * derived from the two real signals that settle the question directly
+ * for THIS capture: the screenshot's own decoded pixel width and the
+ * page's own `window.innerWidth` at the moment of capture.
+ * Self-consistent on any platform/scale by construction.
  */
 async function cropScreenshotToElement(
   tauriPage: TauriPage,
@@ -502,9 +527,9 @@ async function cropScreenshotToElement(
   const fullBytes = fs.readFileSync(screenshotPath);
   const decoded = decodePng(fullBytes);
 
-  const box = await tauriPage.boundingBox(crop.selector);
+  const box = 'rect' in crop ? crop.rect : await tauriPage.boundingBox(crop.selector);
   if (!box) {
-    throw new Error(`screenshot crop: no element matched selector ${JSON.stringify(crop.selector)}`);
+    throw new Error(`screenshot crop: no element matched selector ${JSON.stringify((crop as { selector: string }).selector)}`);
   }
   const innerWidthCss = Number(await tauriPage.evaluate('window.innerWidth'));
   const scale = decoded.width / innerWidthCss;
@@ -517,7 +542,7 @@ async function cropScreenshotToElement(
   const cropHeight = y1 - y0;
   if (cropWidth <= 0 || cropHeight <= 0) {
     throw new Error(
-      `screenshot crop: computed an empty region for ${JSON.stringify(crop.selector)} ` +
+      `screenshot crop: computed an empty region for ${JSON.stringify(crop)} ` +
       `(box=${JSON.stringify(box)}, scale=${scale})`,
     );
   }
@@ -545,40 +570,45 @@ async function cropScreenshotToElement(
  * tauri-plugin-playwright 0.4.1 returns empty (`Buffer.alloc(0)`)
  * unconditionally whenever a `path` is passed.
  *
- * Validation carries all five checks: file exists, on-disk size >
- * threshold, distinctSampledColors > threshold, maxChannelRange >
- * threshold, and (#470 Part 2, §25.13 rule 12) native-pixel width within
- * [`MIN_CROP_NATIVE_WIDTH_PX`, `MAX_CROP_NATIVE_WIDTH_PX`] -- the last one
- * only for the `ScreenshotCropOptions` branch; `'full-window'` is the
- * explicit, named exemption rule 11 requires before a step can skip it.
+ * Validation carries four checks: file exists, on-disk size > threshold,
+ * distinctSampledColors > threshold, maxChannelRange > threshold. The
+ * native-pixel-width range (#470 Part 2, originally §25.13 rule 12) is
+ * LOGGED, not enforced, as of Part 2 round 2 -- Matt's ruling: a derived
+ * frame (rule 11) is sized by what the step actually needs, so a human-
+ * judgment legibility gate no longer has a human judgment call to catch.
+ * §25.13 rule 12 is now the containment hard-gate in `_frame.ts`'s
+ * `deriveStepFrame`, which runs and can fail the step BEFORE this
+ * function is ever called.
  *
  * PR 480 round 2: before any of that, waits for the screen to be
  * visually stable (see `waitForScreenStable` above) -- every journey
  * step's screenshot goes through this one function, so the stability
  * wait applies everywhere without any journey file asking for it.
  *
- * PR 483 round 2 / #470 Part 2: `crop` crops the just-captured
- * full-frame PNG down to one element's real bounding box (see
+ * PR 483 round 2 / #470 Part 2: `crop`, when passed, crops the just-
+ * captured full-frame PNG down to its region (see
  * `cropScreenshotToElement` above) before any of the validation below
- * runs -- so the size-floor, blank-frame colour heuristics, and the
- * width gate are all proven against the SAME bytes a step actually
- * ships, not the full frame it was cropped from. `crop` is REQUIRED as
- * of Part 2 (`StepCrop`, above) -- a step either names a real selector
- * or explicitly opts out with `'full-window'`; there is no more
- * implicit "no crop passed" default.
+ * runs -- so the size-floor and blank-frame colour heuristics are both
+ * proven against the SAME bytes a step actually ships, not the full
+ * frame it was cropped from. `crop` is optional: omitting it captures
+ * the whole window untouched (`smoke.spec.ts`'s own sanity screenshot,
+ * which genuinely wants the whole window, does this). Every journey
+ * step always passes one -- `_runner.ts` derives it via `_frame.ts`
+ * before calling this function -- but this primitive itself doesn't
+ * require a journey to be the caller.
  */
 export async function captureAndValidateScreenshot(
   tauriPage: TauriPage,
   screenshotPath: string,
   thresholds: ScreenshotThresholds = {},
-  crop: StepCrop,
+  crop?: ScreenshotCropOptions,
 ): Promise<{ onDisk: Buffer; variation: ScreenshotVariation }> {
   const { minDistinctColors = 10, minChannelRange = 20, stabilityTimeoutMs = 10000 } = thresholds;
 
   fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
   let onDisk = await waitForScreenStable(tauriPage, screenshotPath, stabilityTimeoutMs);
 
-  if (crop !== 'full-window') {
+  if (crop !== undefined) {
     onDisk = await cropScreenshotToElement(tauriPage, screenshotPath, crop);
   }
 
@@ -590,28 +620,16 @@ export async function captureAndValidateScreenshot(
   // check, not after, is the one ordering change Part 2 makes here.
   const decoded = decodePng(onDisk);
 
-  // #470 Part 2 (§25.13 rule 12): fail the run -- no warning, no
-  // continue-on-error -- if a step that named a real focus area produced
-  // a screenshot wider or narrower than the docs column can show at a
-  // legible, non-blurry size. A step marked 'full-window' is exempt by
-  // its own explicit declaration (rule 11), not by accident.
-  if (crop !== 'full-window') {
-    if (decoded.width > MAX_CROP_NATIVE_WIDTH_PX) {
-      throw new Error(
-        `screenshot legibility gate: ${screenshotPath} is ${decoded.width}px native wide, over the ` +
-        `${MAX_CROP_NATIVE_WIDTH_PX}px ceiling (§25.13 rule 12) -- it would display smaller than it ` +
-        `appears live on the docs page. Narrow the step's crop selector, or mark the step ` +
-        `'full-window' explicitly if no narrower focus area exists.`,
-      );
-    }
-    if (decoded.width < MIN_CROP_NATIVE_WIDTH_PX) {
-      throw new Error(
-        `screenshot legibility gate: ${screenshotPath} is ${decoded.width}px native wide, under the ` +
-        `${MIN_CROP_NATIVE_WIDTH_PX}px floor (§25.13 rule 12's lower bound) -- it would be upscaled ` +
-        `more than 2x life size on the docs page and read blurry. Widen the step's crop selector ` +
-        `or its padding.`,
-      );
-    }
+  // #470 Part 2 round 2: logged for visibility, never thrown -- see this
+  // function's own doc comment above for why the gate moved to
+  // `_frame.ts`'s containment check instead.
+  if (crop !== undefined && (decoded.width > MAX_CROP_NATIVE_WIDTH_PX || decoded.width < MIN_CROP_NATIVE_WIDTH_PX)) {
+    console.log(
+      `[screenshot width note] ${screenshotPath} is ${decoded.width}px native wide, outside the ` +
+      `[${MIN_CROP_NATIVE_WIDTH_PX}, ${MAX_CROP_NATIVE_WIDTH_PX}]px range the docs column shows at ` +
+      `1x-2x life size (§25.13 rule 12's logged note, not a gate) -- the derived frame needed this ` +
+      `width for the elements this step touches.`,
+    );
   }
 
   // A sane byte size rules out an empty or truncated file. This alone does

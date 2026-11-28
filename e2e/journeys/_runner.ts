@@ -17,11 +17,20 @@
 // exactly how "Create an agent"'s first draft shipped a model-picker
 // screenshot captured before any model was selected. The check is the
 // thing that would have caught that, so it's no longer optional.
+//
+// #470 Part 2 round 2 (§25.13 rules 11/12, rewritten): a step no longer
+// names its own screenshot frame. `runJourney` wraps the `tauriPage` it
+// hands to `action`/`check` with `_frame.ts`'s recording proxy, then
+// derives the frame from the real elements that step actually touched
+// once both have run -- see `_frame.ts`'s own header comment for the
+// full method (union, climb, pad, hard-fail on anything the derived
+// frame doesn't contain).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from '../fixtures';
-import { captureAndValidateScreenshot, type StepCrop } from '../helpers/screenshot';
+import { captureAndValidateScreenshot } from '../helpers/screenshot';
+import { deriveStepFrame, withTouchedElementRecording, type TouchedElement } from './_frame';
 import type { TauriPage } from '@srsholmes/tauri-playwright';
 
 // Resolved from import.meta.url, not __dirname -- same reason
@@ -70,15 +79,6 @@ export type JourneyStep = {
    * the hard-failure enforcement).
    */
   check: (tauriPage: TauriPage) => Promise<void>;
-  /**
-   * REQUIRED as of #470 Part 2 (§25.13 rule 11) -- names this step's
-   * focus area: either a real `ScreenshotCropOptions` selector (see
-   * `e2e/helpers/screenshot.ts`, the #483 primitive) or the literal
-   * `'full-window'`, a deliberate, visible opt-out for a step that
-   * genuinely has no narrower focus area (not a default any step falls
-   * into by omitting the field -- omitting it is now a TypeScript error).
-   */
-  crop: StepCrop;
   /** Optional -- see `JourneyFork` above. */
   fork?: JourneyFork;
 };
@@ -152,7 +152,17 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
 
   for (const [i, step] of journey.steps.entries()) {
     await test.step(step.name, async () => {
-      await step.action(tauriPage);
+      // #470 Part 2 round 2 (§25.13 rule 11, rewritten): `action` and
+      // `check` both run against this recording wrapper, not the real
+      // `tauriPage`, for exactly this step -- every element either one
+      // resolves (click/fill/focus/dispatchEvent/waitForSelector/
+      // isVisible/inputValue, plus the getBy*/.locator() chains) is
+      // appended to `touched`. The step's own code never sees a
+      // difference; `action`/`check` still take a plain `TauriPage`.
+      const touched: TouchedElement[] = [];
+      const recordingPage = withTouchedElementRecording(tauriPage, touched);
+
+      await step.action(recordingPage);
 
       // Hard failure, not a warning/skip: the runtime check backs up the
       // TypeScript `check` field being non-optional. A step without one is
@@ -168,14 +178,17 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
           `"each screenshot is taken after its action, so the result is visible").`
         );
       }
-      await step.check(tauriPage);
+      await step.check(recordingPage);
 
       const image = `${String(i + 1).padStart(2, '0')}-${step.name}.png`;
-      // #470 Part 2: `step.crop` is now always defined -- either a real
-      // selector or `'full-window'` -- so `captureAndValidateScreenshot`
-      // always has a `StepCrop` to act on, never an implicit "no crop"
-      // default.
-      await captureAndValidateScreenshot(tauriPage, path.join(outDir, image), {}, step.crop);
+      // #470 Part 2 round 2 (§25.13 rules 11/12, rewritten): no step names
+      // a crop any more -- the frame is derived from exactly what this
+      // step touched (see `_frame.ts`), which also hard-fails the run if
+      // the derived frame doesn't actually contain all of it once
+      // re-measured. `paddingPx: 0` below because `deriveStepFrame`
+      // already padded (and clipped to the viewport) before returning.
+      const frame = await deriveStepFrame(tauriPage, step.name, touched);
+      await captureAndValidateScreenshot(tauriPage, path.join(outDir, image), {}, { rect: frame, paddingPx: 0 });
       manifestSteps.push({
         index: i + 1,
         name: step.name,

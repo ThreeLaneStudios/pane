@@ -94,66 +94,19 @@ import { runJourney, type JourneyStep, type Journey } from './_runner';
 // above the step list by the eventual docs template (separate PR).
 const PREREQUISITE = `**Before you start:** connect a provider in Settings › AI.`;
 
-// PR 483 round 2: steps 'choose-provider' through 'agent-created' are a
-// small ~540px-wide dialog (`.agent-create-center`, AgentCreateOverlay.
-// svelte) centered in the full app window (`.agent-create-overlay`,
-// `position: fixed; inset: 0`) -- the screenshot for each is otherwise
-// mostly empty frame around a small card. One shared crop option (see
-// `e2e/helpers/screenshot.ts`'s `ScreenshotCropOptions`), reused across
-// all four of those steps since it's the same dialog on screen for each
-// -- not hardcoded per step. ('open-agents-settings' and
-// 'just-start-chatting' used to stay full-screen, unconditionally --
-// #470 Part 2 below gives both of them their own real focus-area crop
-// instead; see that comment block for why and with what trade-offs.)
-// `.agent-create-center` is the real element already in the DOM (not a guessed rectangle) -- grepped
-// against the rest of src/ (`grep -rn "agent-create-center" src/`) to
-// confirm the class is unique to this one element. 24px padding matches
-// the dialog's own horizontal padding (`.agent-create-center { padding:
-// 40px 24px; }`) rather than cutting flush to its edges.
-const DIALOG_CROP = { selector: '.agent-create-center', paddingPx: 24 };
-
-// #470 Part 2 (§25.13 rule 11): every step now names a real focus area --
-// `crop` is required, full-window is no longer the implicit default for
-// a step that sets nothing. Reed's scope doc (comment 7240629036, §B.3)
-// recommended trying a real selector for steps 1 and 6 before falling
-// back to an explicit 'full-window' exemption, "carving a by-hand
-// exception into a rule meant to eliminate by-hand judgment defeats it."
-// Both were tried and measured against the real DOM before being chosen
-// (see this PR's description for the full boundingBox() numbers).
-
-// Step 1 ('open-agents-settings'): Settings' own content column
-// (`.tab-content`, Settings.svelte:4706, `max-width: 860px`) is itself
-// WIDER than paneapp-ai's 816px CSS docs column -- any selector that
-// spans the Agents panel's full width (the `.section` block holding the
-// "AGENTS (N)" header, the "+ New agent" button, and the agent list --
-// `.section-header-row`'s `justify-content: space-between` genuinely
-// needs that full width to place the button at the panel's right edge)
-// measures 860px CSS / 1720px native, over the 1632px ceiling (§25.13
-// rule 12) -- confirmed by reading Settings.svelte's own CSS, not
-// guessed. No selector that includes BOTH the tab bar and the "+ New
-// agent" button fits under the ceiling without narrowing Settings'
-// content column itself, which is a product/layout change out of this
-// PR's scope. `.segmented-control` (Settings.svelte:4639) -- the tab
-// pill row itself -- is `display: inline-flex`, shrink-wrapped to its
-// own button content, not stretched by its container, and comfortably
-// narrower. It's the real, narrowest existing DOM element that still
-// proves this step's actual point: the Agents tab (not General) is
-// active. Trade-off, stated plainly: this crop no longer shows the "+
-// New agent" button in frame -- flagged in the PR description as a
-// product question, not decided unilaterally here.
-const AGENTS_TAB_CROP = { selector: '.segmented-control', paddingPx: 24 };
-
-// Step 6 ('just-start-chatting'): Home's chat surface
-// (`.chat-sidebar.layout-centered`, ChatSidebar.svelte:1777-1782) is the
-// real, already-existing bounded column for Home specifically --
-// `max-width: 800px; margin: 0 auto; padding: 0 24px` (box-sizing:
-// border-box globally, confirmed via src/app.css, so 800px is the
-// rendered box's own full width, padding included) -- 800px CSS / 1600px
-// native at 2x, under the 1632px ceiling with only 32px of margin. Extra
-// `paddingPx` is kept small (not the usual 24, which would push 1600 to
-// 1664 and fail the gate) specifically because this element is already
-// near the ceiling by construction.
-const HOME_SESSION_CROP = { selector: '.chat-sidebar.layout-centered', paddingPx: 4 };
+// #470 Part 2 round 2 (§25.13 rule 11, rewritten): no step below names a
+// crop any more. `DIALOG_CROP`, `AGENTS_TAB_CROP`, and `HOME_SESSION_CROP`
+// -- the three hand-picked selectors round 1 added here -- are deleted.
+// Round 1's own `AGENTS_TAB_CROP` and `HOME_SESSION_CROP` are the direct
+// cause of the two bad images that round shipped: a human picked each
+// selector for legibility (narrow enough to clear the old width ceiling)
+// without checking it still covered what the step actually does --
+// `AGENTS_TAB_CROP` excluded the "+ New agent" button step 1's own
+// caption promises, `HOME_SESSION_CROP` excluded the sidebar step 6's
+// caption implies is still there. The runner (`_runner.ts` + `_frame.ts`)
+// now derives every step's frame from the real elements its own
+// `action`/`check` touch, and hard-fails if the derived frame doesn't
+// contain all of them -- see `_frame.ts`'s header comment for the method.
 
 const steps: JourneyStep[] = [
   {
@@ -167,7 +120,6 @@ const steps: JourneyStep[] = [
     // see this PR's own description for the full old/new wording diff.
     title: `Open Settings › Agents.`,
     caption: `In Settings, open the Agents tab and click “+ New agent.”`,
-    crop: AGENTS_TAB_CROP,
     action: async (tauriPage) => {
       await tauriPage.getByTitle('Settings').click();
       await tauriPage.getByText('Agents', { exact: true }).click();
@@ -189,7 +141,6 @@ const steps: JourneyStep[] = [
     name: 'choose-provider',
     title: `Choose a provider.`,
     caption: `Pick which connected provider this agent runs on. You can’t change it later, so choose the one you want this agent to live on.`,
-    crop: DIALOG_CROP,
     action: async (tauriPage) => {
       // The only path to the voluntary create flow (forcedCreate=false),
       // which opens the overlay straight onto Step R, "Choose a provider".
@@ -212,7 +163,6 @@ const steps: JourneyStep[] = [
     // the option yet, so "to select it" overclaimed what the screenshot
     // actually shows. Matt's exact replacement text.
     caption: `Search for a model, then click it in the list. You can change the model later in the agent’s settings.`,
-    crop: DIALOG_CROP,
     action: async (tauriPage) => {
       // Picking the provider card advances Step R → Step M and fires
       // fetch_available_models (→ GET /api/tags on the mock Ollama
@@ -251,7 +201,6 @@ const steps: JourneyStep[] = [
     name: 'name-your-agent',
     title: `Name your agent.`,
     caption: `Type a name, such as “Research Agent,” then create it. You can rename it any time.`,
-    crop: DIALOG_CROP,
     action: async (tauriPage) => {
       // Click the option the previous step's screenshot showed open and
       // visible in the list -- the real selection, once, not a round
@@ -282,7 +231,6 @@ const steps: JourneyStep[] = [
     name: 'agent-created',
     title: `Your agent is ready.`,
     caption: `Pane confirms the agent is created. From here you can upload documents, answer a few questions to shape it, or start chatting right away.`,
-    crop: DIALOG_CROP,
     action: async (tauriPage) => {
       // ADR-0059 D4: this click is the transaction boundary — the real
       // create_local_agent command runs here. It advances Step 1 → Step 2
@@ -308,7 +256,6 @@ const steps: JourneyStep[] = [
   },
   {
     name: 'just-start-chatting',
-    crop: HOME_SESSION_CROP,
     // #475 fix: handleJustChat() (AgentCreateOverlay.svelte) now creates a
     // session bound to the agent just created and navigates Home onto it
     // (sessionStore.createSession + navigateTo's existing sessionId
@@ -331,6 +278,22 @@ const steps: JourneyStep[] = [
       // Home's chat composer is open and writable, proving a real,
       // non-read-only session is active (not a missing/unresolved one).
       expect(await tauriPage.getByPlaceholder('Message your agents…').isVisible()).toBe(true);
+      // #470 Part 2 round 2 (Matt's ruling 4): this is the check round 1
+      // was missing. Before this line, nothing this step's check asserted
+      // lived anywhere in `<Sidebar>` (the nav rail) -- the derived frame
+      // was composer-only, same as the hand-picked `HOME_SESSION_CROP` it
+      // replaced, which is exactly why round 1 shipped a Home screenshot
+      // with the sidebar cropped out. `data-testid="sidebar"`
+      // (`Sidebar.svelte`'s `<aside>` root) is a real test label, not the
+      // styling class (`.chat-sidebar.layout-centered` is ChatSidebar's
+      // own root, a different component, and a class -- not a stable
+      // selector contract). With this in the union alongside the
+      // composer, the two touched elements are siblings under `.app`
+      // (`<Sidebar>` and `.chat-panel`'s `<ChatSidebar>`) with no smaller
+      // panel containing both, so the derived frame climbs to `.app` --
+      // the Home window -- proving the new agent's session really is open
+      // on Home, sidebar included.
+      expect(await tauriPage.isVisible('[data-testid="sidebar"]')).toBe(true);
     },
   },
 ];

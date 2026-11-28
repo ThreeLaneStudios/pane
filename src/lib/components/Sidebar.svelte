@@ -629,7 +629,18 @@
   class="sidebar" 
   class:collapsed={$sidebarCollapsed}
   class:expanded={sidebarExpanded}
+  data-testid="sidebar"
 >
+  <!-- #470 Part 2 round 2: a real test label for the nav rail itself, not
+       the styling class (`.sidebar` stays for CSS; a layout change to
+       that class shouldn't silently change what a journey selects). Added
+       so create-an-agent.journey.ts's "just-start-chatting" step can
+       prove the sidebar is actually on screen -- not just its own
+       composer -- per §25.13 rule 4 and the runner's derived-frame method
+       (docs/spec/testing.md §25.13). Not core-behavioral per
+       scripts/check-spec-first.sh's CORE_BEHAVIORAL_PATTERN (Sidebar.svelte
+       isn't in that list), so this is the "any docs/ change" path, covered
+       by this same PR's docs/spec/testing.md edit. -->
   <!-- Top Navigation -->
   <div class="nav-section">
     <button 
