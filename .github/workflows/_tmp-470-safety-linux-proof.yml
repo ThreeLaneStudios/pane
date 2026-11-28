@@ -1,27 +1,53 @@
 name: TEMP — #470 §25.13 G9 both-directions proof (branch-push, deleted before PR review)
 
 # =============================================================================
-# Round 3 restructure.
+# Round 4 update.
 #
-# Round 2 split one 45-minute job into 5 parallel jobs (fixing a
-# timeout). Round 3 fixes the actual original failure: run 46189608932's
-# Linux release scan died silently on `.rpm` because the script called
-# `rpm2cpio | cpio` without `cpio` ever being installed anywhere, and
-# because each artifact was scanned on its own shell line — GitHub
-# Actions' default `bash -eo pipefail` killed every later line (the
-# AppImage) the moment the `.rpm` line failed, so no verdict for it was
-# ever printed.
+# Round 3 fixed the missing-`cpio` failure (run 46189608932). The next
+# run (46195007890, then 46196325364) hit a DIFFERENT `.rpm` failure with
+# `cpio` and `rpm2cpio` both genuinely present: `rpm2cpio` itself exits 1
+# on a Tauri-built `.rpm`, because the classic cpio archive format can't
+# represent a zstd-compressed payload — Tauri's rpm bundler's own
+# default. Fixed by switching `.rpm` extraction to `rpm2archive` (same
+# `rpm` apt package, no new dependency) — see
+# scripts/check-no-test-hooks-in-binary.sh's header for the full
+# diagnosis and scripts/setup-scan-tools.sh for the tooling change.
 #
-# The fix is general (Matt's ruling), not "install cpio in this job":
-#   1. check-no-test-hooks-in-binary.sh now preflights every tool its
+# Round 4 also:
+#   - Ruling 2: every extraction failure message now carries the tool's
+#     FULL captured stderr (not just its last line), and an explicit
+#     "(no stderr output captured)" marker when a tool genuinely says
+#     nothing — closing the "(exit 1): " empty-string defect generally,
+#     not just for rpm2archive.
+#   - Ruling 3: `cancel-in-progress: true` below (reversing round 2's
+#     `false`) — a new push now cancels this branch's own in-flight
+#     proof run instead of queuing behind it. Matt had to cancel a stale
+#     run by hand because round 2's guard made a new run wait.
+#   - Ruling 4: the two MUST-FAIL jobs below now assert on the actual
+#     NAMED FINDING text ("PANE_TEST_* string in" / "tauri_plugin_
+#     playwright compiled symbol in") for every debug artifact, not just
+#     the overall fail count — a tooling/extraction failure prints a
+#     differently-worded line ("<artifact> — <step> failed: ...") and
+#     would NOT satisfy this assertion, so a broken scanner can no
+#     longer look like a working gate.
+#   - Ruling 5: the permanent regression test for the scan script's own
+#     detection logic now lives outside this temp workflow, in
+#     scripts/ci-guards/test-g9-detects-test-hooks.sh +
+#     .github/workflows/g9-scan-self-test.yml (PR-triggered, seconds,
+#     survives this temp workflow's removal).
+#
+# Round 3 restructure (kept for context): round 2 split one 45-minute
+# job into 5 parallel jobs. The fix for the original failure was
+# general, not "install cpio in this job":
+#   1. check-no-test-hooks-in-binary.sh preflights every tool its
 #      requested scan needs and fails with ONE named message if any are
 #      missing, before touching any artifact.
 #   2. scripts/setup-scan-tools.sh is the one shared place that installs
 #      that tooling — every job below calls it, none apt-get installs
 #      scan tools itself.
-#   3. check-no-test-hooks-in-binary.sh now takes every artifact for a
-#      job in ONE invocation, scans all of them, and only exits non-zero
-#      at the end if any failed — so a caller shell's own `-e` can never
+#   3. check-no-test-hooks-in-binary.sh takes every artifact for a job
+#      in ONE invocation, scans all of them, and only exits non-zero at
+#      the end if any failed — so a caller shell's own `-e` can never
 #      again hide a later artifact's verdict.
 #   4. an extraction failure is a named failure for that one artifact,
 #      never a silent exit and never a pass.
@@ -30,10 +56,10 @@ name: TEMP — #470 §25.13 G9 both-directions proof (branch-push, deleted befor
 # pass/fail COUNT the new summary block reports, so "the script exited
 # non-zero" can't be satisfied by the wrong artifact failing.
 #
-# A new `tool-preflight-demo` job demonstrates requirement 1 directly:
-# it hides `rpm2cpio`/`cpio`/`dpkg-deb`(+its `ar` fallback) from PATH and
-# shows the script naming all of them in one message, before any scan
-# line is ever printed.
+# A `tool-preflight-demo` job demonstrates requirement 1 directly: it
+# hides `rpm2archive`/`dpkg-deb`(+its `ar` fallback) from PATH and shows
+# the script naming all of them in one message, before any scan line is
+# ever printed.
 #
 # Temporary, scoped to this feature branch only (push trigger below).
 # Removed in its own commit once every job's run is captured — same
@@ -52,7 +78,16 @@ on:
 
 concurrency:
   group: tmp-470-safety-proof-${{ github.ref }}
-  cancel-in-progress: false
+  # Round 4, ruling 3: cancel a SUPERSEDED run on this same branch
+  # (keyed by github.ref) rather than queuing the new push behind it.
+  # Round 2 set this to `false` to stop two debug/release builds racing
+  # for the one self-hosted Mac runner and clobbering each other's
+  # evidence — that problem was actually fixed by splitting into
+  # independent jobs with their own timeouts, not by this flag. Leaving
+  # it `false` meant a later push had to wait behind a run on an OLDER,
+  # already-superseded commit instead of replacing it, which is what
+  # actually happened today (Matt cancelled the stale run by hand).
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -75,19 +110,19 @@ jobs:
           touch "$FAKE_DIR/fake.rpm" "$FAKE_DIR/fake.deb"
 
           # Build a PATH containing every tool on this runner EXCEPT
-          # rpm2cpio/cpio/dpkg-deb/ar — a real, not simulated, "tool
-          # missing" state for exactly the tools the original failure
-          # (run 46189608932) needed.
+          # rpm2archive/dpkg-deb/ar — a real, not simulated, "tool
+          # missing" state for the tools round 4's rpm2archive switch
+          # (and the pre-existing .deb fallback check) needs.
           HIDE_DIR="$(mktemp -d)"
           for tool in $(ls /usr/bin /bin /usr/local/bin 2>/dev/null | sort -u); do
             case "$tool" in
-              rpm2cpio|cpio|dpkg-deb|ar) continue ;;
+              rpm2archive|dpkg-deb|ar) continue ;;
             esac
             src="$(command -v "$tool" 2>/dev/null)"
             [ -n "$src" ] && ln -sf "$src" "$HIDE_DIR/$tool" 2>/dev/null
           done
 
-          echo "::group::demo: rpm2cpio, cpio, dpkg-deb, and its ar fallback all hidden from PATH"
+          echo "::group::demo: rpm2archive, dpkg-deb, and its ar fallback all hidden from PATH"
           OUT="$(mktemp)"
           PATH="$HIDE_DIR" ./scripts/check-no-test-hooks-in-binary.sh "$FAKE_DIR/fake.rpm" "$FAKE_DIR/fake.deb" > "$OUT" 2>&1
           rc=$?
@@ -97,8 +132,7 @@ jobs:
           ok=1
           [ "$rc" -eq 1 ] || { echo "❌ expected exit 1, got $rc"; ok=0; }
           grep -q 'missing required tool(s)' "$OUT" || { echo "❌ expected the named preflight header line"; ok=0; }
-          grep -q '^   - rpm2cpio' "$OUT" || { echo "❌ expected rpm2cpio named as missing"; ok=0; }
-          grep -q '^   - cpio' "$OUT" || { echo "❌ expected cpio named as missing"; ok=0; }
+          grep -q '^   - rpm2archive' "$OUT" || { echo "❌ expected rpm2archive named as missing"; ok=0; }
           grep -q '^   - dpkg-deb' "$OUT" || { echo "❌ expected dpkg-deb named as missing"; ok=0; }
           grep -q '^G9 — shipped-build safety scan' "$OUT" && { echo "❌ a scan line printed — preflight did not run before scanning"; ok=0; }
 
@@ -106,7 +140,7 @@ jobs:
             echo "❌ Job failing: ruling-1 preflight demo did not behave as required."
             exit 1
           fi
-          echo "✅ expected: ONE message named rpm2cpio, cpio, and dpkg-deb together, before any artifact was scanned."
+          echo "✅ expected: ONE message named rpm2archive and dpkg-deb together, before any artifact was scanned."
 
   # ---------------------------------------------------------------------
   # 1. Linux app bundles — DEBUG build — MUST FAIL (asserted)
@@ -149,11 +183,10 @@ jobs:
             rpm
 
       # #470 §25.13 G9 ruling 2: the one shared place that installs scan
-      # tooling (cpio — the tool whose absence caused run 46189608932's
-      # silent failure). This job installs `rpm` above for the BUILD
-      # (tauri-bundler's own .rpm packaging), not for scanning; cpio is
-      # never needed to build, only to scan, and is installed here and
-      # only here.
+      # tooling (rpm2archive — round 4; the tool whose own payload-format
+      # limitation, not its absence, caused run 46195007890's failure,
+      # and whose actual replacement — rpm2archive — ships in the same
+      # `rpm` package this job already installs above for the BUILD).
       - name: Set up scan tools (G9)
         run: ./scripts/setup-scan-tools.sh
 
@@ -167,7 +200,15 @@ jobs:
       # every one of them and only exits non-zero at the end. Asserted
       # on the exact pass/fail COUNT, not just the exit code, so the
       # wrong artifact passing clean couldn't slip through unnoticed.
-      - name: Scan DEBUG bundles — MUST FAIL (asserted, one invocation)
+      #
+      # Ruling 4 (round 4): also assert on the actual NAMED FINDING text
+      # for every debug artifact — "PANE_TEST_* string in" and
+      # "tauri_plugin_playwright compiled symbol in" — not just the
+      # fail count. A tooling/extraction failure prints a differently
+      # worded line ("<artifact> — <step> failed: ...") and would NOT
+      # satisfy these two counts, so this job can no longer pass on a
+      # crash or a broken scanner masquerading as a working gate.
+      - name: Scan DEBUG bundles — MUST FAIL (asserted, one invocation, named findings)
         run: |
           set +e
           OUT="$(mktemp)"
@@ -180,12 +221,20 @@ jobs:
           cat "$OUT"
           PASS_COUNT="$(grep -c '^  ✅ PASS:' "$OUT")"
           FAIL_COUNT="$(grep -c '^  ❌ FAIL:' "$OUT")"
-          echo "rc=$rc pass_count=$PASS_COUNT fail_count=$FAIL_COUNT"
-          if [ "$rc" -eq 0 ] || [ "$PASS_COUNT" != "0" ] || [ "$FAIL_COUNT" != "3" ]; then
-            echo "❌ Job failing: expected the single invocation to exit non-zero with 0 passes and 3 fails (one per debug artifact) — got rc=$rc pass=$PASS_COUNT fail=$FAIL_COUNT"
+          TEST_STRING_HITS="$(grep -c '❌ G9 FAIL: PANE_TEST_\* string in' "$OUT")"
+          PLAYWRIGHT_HITS="$(grep -c '❌ G9 FAIL: tauri_plugin_playwright compiled symbol in' "$OUT")"
+          echo "rc=$rc pass_count=$PASS_COUNT fail_count=$FAIL_COUNT test_string_hits=$TEST_STRING_HITS playwright_hits=$PLAYWRIGHT_HITS"
+          ok=1
+          [ "$rc" -eq 0 ] && { echo "❌ expected non-zero exit"; ok=0; }
+          [ "$PASS_COUNT" = "0" ] || { echo "❌ expected 0 passes"; ok=0; }
+          [ "$FAIL_COUNT" = "3" ] || { echo "❌ expected 3 fails (one per debug artifact)"; ok=0; }
+          [ "$TEST_STRING_HITS" -ge 3 ] || { echo "❌ expected at least 3 named PANE_TEST_* string findings (ruling 4 — not just a fail count)"; ok=0; }
+          [ "$PLAYWRIGHT_HITS" -ge 3 ] || { echo "❌ expected at least 3 named tauri_plugin_playwright symbol findings (ruling 4 — not just a fail count)"; ok=0; }
+          if [ "$ok" -ne 1 ]; then
+            echo "❌ Job failing: see above."
             exit 1
           fi
-          echo "✅ expected: all 3 debug artifacts correctly flagged, single invocation, overall exit $rc"
+          echo "✅ expected: all 3 debug artifacts correctly flagged with a NAMED finding each (PANE_TEST_* string + tauri_plugin_playwright symbol), single invocation, overall exit $rc"
 
   # ---------------------------------------------------------------------
   # 2. Linux app bundles — RELEASE build — MUST PASS (asserted)
@@ -382,7 +431,12 @@ jobs:
       # Both artifact types (the .app directory AND the .dmg file) go to
       # ONE invocation — a second demonstration of ruling 3, this time
       # mixing two different package types in the same call.
-      - name: Scan DEBUG .app + .dmg — MUST FAIL (asserted, one invocation, both arch slices)
+      #
+      # Ruling 4 (round 4): also assert on the actual NAMED FINDING text
+      # for both artifacts, the same way the Linux debug job does above
+      # — a tooling failure (e.g. a bad hdiutil mount) would NOT satisfy
+      # these two counts.
+      - name: Scan DEBUG .app + .dmg — MUST FAIL (asserted, one invocation, both arch slices, named findings)
         run: |
           set +e
           APP_PATH="src-tauri/target/universal-apple-darwin/debug/bundle/macos/Pane.app"
@@ -394,12 +448,20 @@ jobs:
           cat "$OUT"
           PASS_COUNT="$(grep -c '^  ✅ PASS:' "$OUT")"
           FAIL_COUNT="$(grep -c '^  ❌ FAIL:' "$OUT")"
-          echo "rc=$rc pass_count=$PASS_COUNT fail_count=$FAIL_COUNT"
-          if [ "$rc" -eq 0 ] || [ "$PASS_COUNT" != "0" ] || [ "$FAIL_COUNT" != "2" ]; then
-            echo "❌ Job failing: expected the single invocation to exit non-zero with 0 passes and 2 fails (.app + .dmg) — got rc=$rc pass=$PASS_COUNT fail=$FAIL_COUNT"
+          TEST_STRING_HITS="$(grep -c '❌ G9 FAIL: PANE_TEST_\* string in' "$OUT")"
+          PLAYWRIGHT_HITS="$(grep -c '❌ G9 FAIL: tauri_plugin_playwright compiled symbol in' "$OUT")"
+          echo "rc=$rc pass_count=$PASS_COUNT fail_count=$FAIL_COUNT test_string_hits=$TEST_STRING_HITS playwright_hits=$PLAYWRIGHT_HITS"
+          ok=1
+          [ "$rc" -eq 0 ] && { echo "❌ expected non-zero exit"; ok=0; }
+          [ "$PASS_COUNT" = "0" ] || { echo "❌ expected 0 passes"; ok=0; }
+          [ "$FAIL_COUNT" = "2" ] || { echo "❌ expected 2 fails (.app + .dmg)"; ok=0; }
+          [ "$TEST_STRING_HITS" -ge 2 ] || { echo "❌ expected at least 2 named PANE_TEST_* string findings (one per artifact, ruling 4)"; ok=0; }
+          [ "$PLAYWRIGHT_HITS" -ge 2 ] || { echo "❌ expected at least 2 named tauri_plugin_playwright symbol findings (one per artifact, ruling 4)"; ok=0; }
+          if [ "$ok" -ne 1 ]; then
+            echo "❌ Job failing: see above."
             exit 1
           fi
-          echo "✅ expected: both .app and .dmg correctly flagged, single invocation, overall exit $rc"
+          echo "✅ expected: both .app and .dmg correctly flagged with a NAMED finding each, single invocation, overall exit $rc"
 
   # ---------------------------------------------------------------------
   # 5. macOS universal binary — RELEASE build — MUST PASS (asserted)

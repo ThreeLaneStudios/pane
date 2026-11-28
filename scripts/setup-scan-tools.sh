@@ -18,6 +18,14 @@
 # `cpio` — is exactly what produced run 46189608932's silent .rpm
 # failure; this script is the single, auditable place that closes it.
 #
+# Round 4: `.rpm` extraction switched from `rpm2cpio | cpio` to
+# `rpm2archive` (see check-no-test-hooks-in-binary.sh's header for why —
+# rpm2cpio can't represent a zstd-compressed payload, which is what
+# Tauri's rpm bundler actually produces, in the classic cpio archive
+# format at all). `rpm2archive` ships in the SAME `rpm` apt package as
+# `rpm2cpio` — no new dependency. `cpio` is no longer installed by this
+# script for that reason (nothing else in the repo uses it for scanning).
+#
 # Idempotent and safe to call repeatedly / from a GH Actions job, a
 # self-hosted macOS runner, or a local dev machine. Exits non-zero (named
 # message) if it cannot resolve what it needs — it does not continue
@@ -31,13 +39,13 @@ case "$OS" in
   Linux)
     # strings/nm/file/ar/tar ship on every base Ubuntu image. dpkg-deb
     # comes from the essential `dpkg` package (always present on a
-    # Debian-family image). The two genuinely-absent-by-default tools on
-    # GitHub's ubuntu-22.04/24.04 images are `cpio` and (less often, since
-    # most callers already install `rpm` to build .rpm bundles)
-    # `rpm2cpio`.
+    # Debian-family image). `rpm2archive` ships in the `rpm` apt package
+    # (same one most callers already install to build .rpm bundles in
+    # the first place) — it is the genuinely-absent-by-default one on
+    # GitHub's ubuntu-22.04/24.04 images when a job hasn't already
+    # installed `rpm` for its own build step.
     MISSING_PKGS=()
-    command -v cpio >/dev/null 2>&1 || MISSING_PKGS+=("cpio")
-    command -v rpm2cpio >/dev/null 2>&1 || MISSING_PKGS+=("rpm")
+    command -v rpm2archive >/dev/null 2>&1 || MISSING_PKGS+=("rpm")
     command -v dpkg-deb >/dev/null 2>&1 || MISSING_PKGS+=("dpkg")
 
     if [[ ${#MISSING_PKGS[@]} -gt 0 ]]; then
@@ -45,7 +53,7 @@ case "$OS" in
       sudo apt-get update -qq
       sudo apt-get install -y "${MISSING_PKGS[@]}"
     else
-      echo "[setup-scan-tools] all scan tools already present (cpio, rpm2cpio, dpkg-deb, strings, nm, file, ar, tar)."
+      echo "[setup-scan-tools] all scan tools already present (rpm2archive, dpkg-deb, strings, nm, file, ar, tar)."
     fi
 
     # Verify, don't assume — if apt reports success but the binary still
@@ -53,8 +61,7 @@ case "$OS" in
     # fail named here rather than letting the scan script's own preflight
     # discover it later with a less specific message.
     STILL_MISSING=()
-    command -v cpio >/dev/null 2>&1 || STILL_MISSING+=("cpio")
-    command -v rpm2cpio >/dev/null 2>&1 || STILL_MISSING+=("rpm2cpio")
+    command -v rpm2archive >/dev/null 2>&1 || STILL_MISSING+=("rpm2archive")
     command -v dpkg-deb >/dev/null 2>&1 || STILL_MISSING+=("dpkg-deb")
     if [[ ${#STILL_MISSING[@]} -gt 0 ]]; then
       echo "❌ [setup-scan-tools] install attempted but still missing: ${STILL_MISSING[*]}" >&2

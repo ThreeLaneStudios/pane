@@ -285,8 +285,10 @@ jobs:
             > "SHA256SUMS.txt"
 
       # #470 §25.13 G9 ruling 2: the one shared place that installs scan
-      # tooling (cpio, rpm2cpio, dpkg-deb) — this job doesn't install any
-      # of that itself.
+      # tooling (rpm2archive, dpkg-deb) — this job doesn't install any
+      # of that itself. Round 4: .rpm extraction uses rpm2archive, not
+      # rpm2cpio|cpio — rpm2cpio can't represent Tauri's own default
+      # zstd-compressed .rpm payload in the classic cpio archive format.
       - name: Set up scan tools (G9)
         run: ./scripts/setup-scan-tools.sh
 

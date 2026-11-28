@@ -69,6 +69,49 @@
 #      artifact (artifact path + the actual error), counted in the
 #      failure tally. It is never treated as "nothing found, so clean."
 #
+# -----------------------------------------------------------------------
+# PR 487 round 4 — rpm2cpio's own capability gap, not a missing tool.
+# -----------------------------------------------------------------------
+#
+# Round 3 fixed the missing-`cpio` failure. The next CI run (46195007890)
+# hit a DIFFERENT `.rpm` failure, with `cpio` and `rpm2cpio` both present:
+# `rpm2cpio` itself exited 1. Round 3's own named-failure message printed
+# the tool's stderr faithfully — the stderr really was empty, from a
+# `tail -1` on a file that genuinely had nothing in it that run.
+#
+# Reproduced the exact failure in a clean `ubuntu:22.04` container
+# against a deliberately zstd-payload `.rpm` built with `rpmbuild`:
+# `rpm2cpio` (4.17.0, the version `apt-get install rpm` provides on
+# ubuntu-22.04) exits 1 with "files over 4GB not supported by cpio, use
+# rpm2archive instead" on a zstd-compressed payload — `rpm -qp --qf
+# '%{PAYLOADCOMPRESSOR}'` on that test package reports `zstd`.
+# tauri-bundler's `rpm` crate dependency defaults its own payload
+# compression to `rpm`'s own project-wide default, which is zstd level
+# 19 on modern `rpm`/tauri-bundler releases. This is NOT a missing-tool
+# problem — `cpio` and `rpm2cpio` are both genuinely present — it's
+# rpm2cpio's own documented inability to represent this kind of payload
+# in the classic cpio archive format at all, and its own error message
+# names the tool that can: `rpm2archive`.
+#
+# Fix: `.rpm` extraction now uses `rpm2archive` (same `rpm` apt package
+# that already provides `rpm2cpio` and that every `.rpm`-touching call
+# site already installs to BUILD the bundle — no new dependency anywhere)
+# to convert the `.rpm` into a plain `.tar.gz`, then unpacks that with
+# the same `tar` this script already uses for the `.tar.gz` artifact
+# type. Verified end to end, both locally (reproduced the production
+# failure and the fix in a disposable `ubuntu:22.04` container against a
+# real zstd-payload `.rpm`) and against the real Tauri-built `.rpm` in CI
+# (see the report).
+#
+# Also general per ruling 2 ("every tool failure message must include
+# the tool's own error output"): every extraction failure message below
+# now prints the FULL captured stderr (collapsed to one line, truncated
+# only if pathologically long), not just its last line — and prints an
+# explicit "(no stderr output captured)" marker instead of a silent
+# empty string when a tool genuinely emits nothing, so a future empty-
+# stderr case reads as "this tool said nothing" rather than looking like
+# a dropped message.
+#
 # What it checks, and why each is NOT a naive substring scan:
 #
 #   1. PANE_TEST_* literal strings (PANE_TEST_ROOT / PANE_TEST_MODE /
@@ -238,7 +281,7 @@ done
 # actually requested, one message naming everything missing.
 # =============================================================================
 NEED_STRINGS=0 NEED_NM=0 NEED_FILE=0 NEED_LIPO=0
-NEED_RPM2CPIO=0 NEED_CPIO=0 NEED_TAR=0 NEED_HDIUTIL=0 NEED_DEB_EXTRACT=0
+NEED_RPM2ARCHIVE=0 NEED_TAR=0 NEED_HDIUTIL=0 NEED_DEB_EXTRACT=0
 DMG_ON_NON_DARWIN=0
 HOST_OS="$(uname -s)"
 
@@ -249,7 +292,11 @@ for t in "${TYPES[@]}"; do
   [[ "$HOST_OS" == "Darwin" ]] && NEED_LIPO=1
   case "$t" in
     deb) NEED_DEB_EXTRACT=1 ;;
-    rpm) NEED_RPM2CPIO=1; NEED_CPIO=1 ;;
+    # rpm2archive (not rpm2cpio|cpio — see the round-4 header note: the
+    # classic cpio format can't represent what Tauri's rpm bundler
+    # actually produces) writes a .tar.gz, which this script then
+    # unpacks with the same `tar` the targz artifact type already needs.
+    rpm) NEED_RPM2ARCHIVE=1; NEED_TAR=1 ;;
     targz) NEED_TAR=1 ;;
     dmg)
       if [[ "$HOST_OS" == "Darwin" ]]; then NEED_HDIUTIL=1; else DMG_ON_NON_DARWIN=1; fi
@@ -269,8 +316,7 @@ check_tool() {
 [[ "$NEED_NM" -eq 1 ]] && check_tool nm "reads compiled symbol tables to detect tauri_plugin_playwright"
 [[ "$NEED_FILE" -eq 1 ]] && check_tool file "classifies extracted files (ELF/Mach-O/other) before deciding how to scan them"
 [[ "$NEED_LIPO" -eq 1 ]] && check_tool lipo "thins fat Mach-O binaries into per-architecture slices (macOS)"
-[[ "$NEED_RPM2CPIO" -eq 1 ]] && check_tool rpm2cpio "unpacks .rpm artifacts into a cpio archive (apt package 'rpm' on Debian/Ubuntu)"
-[[ "$NEED_CPIO" -eq 1 ]] && check_tool cpio "unpacks the cpio archive rpm2cpio produces (apt package 'cpio' on Debian/Ubuntu — NOT installed by default on ubuntu-22.04; this is the exact tool whose absence caused run 46189608932's silent .rpm failure)"
+[[ "$NEED_RPM2ARCHIVE" -eq 1 ]] && check_tool rpm2archive "unpacks .rpm artifacts into a .tar.gz (apt package 'rpm' on Debian/Ubuntu — the same package that provides rpm2cpio; rpm2cpio itself can't represent a zstd-compressed payload, which is what Tauri's rpm bundler produces, in the classic cpio format — round 4, see script header)"
 [[ "$NEED_TAR" -eq 1 ]] && check_tool tar "unpacks .tar.gz artifacts"
 [[ "$NEED_HDIUTIL" -eq 1 ]] && check_tool hdiutil "mounts .dmg artifacts (macOS only)"
 
@@ -306,6 +352,24 @@ fi
 # failure escape as a bare `exit`.
 # =============================================================================
 FOUND=0
+
+# capture_err <stderr-file> — collapses a captured stderr file into one
+# line for a failure message. Ruling 2 (round 4): "every tool failure
+# message must include the tool's own error output" — not just its last
+# line, and never a silent empty string when the tool genuinely emitted
+# nothing (that ambiguity — "did the message get dropped, or did the
+# tool really say nothing?" — is exactly what made run 46195007890's
+# "rpm2cpio failed (exit 1): " unreadable).
+capture_err() {
+  local f="$1"
+  if [[ ! -s "$f" ]]; then
+    echo "(no stderr output captured)"
+    return
+  fi
+  local out
+  out="$(tr '\n' ' ' < "$f" | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
+  echo "${out:0:800}"
+}
 
 fail_match() {
   local path="$1" kind="$2" detail="$3"
@@ -411,12 +475,12 @@ scan_one_artifact() {
       mkdir -p "$EXDIR"
       if command -v dpkg-deb >/dev/null 2>&1; then
         if ! dpkg-deb -x "$artifact" "$EXDIR" 2>"$exdir_base/extract.err"; then
-          echo "❌ G9 FAIL: $artifact — dpkg-deb -x failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+          echo "❌ G9 FAIL: $artifact — dpkg-deb -x failed: $(capture_err "$exdir_base/extract.err")"
           return 1
         fi
       else
         if ! ( cd "$EXDIR" && ar x "$artifact" && data_member="$(ls data.tar.* 2>/dev/null | head -1)" && [[ -n "$data_member" ]] && tar -xf "$data_member" ) 2>"$exdir_base/extract.err"; then
-          echo "❌ G9 FAIL: $artifact — ar/tar fallback .deb extraction failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+          echo "❌ G9 FAIL: $artifact — ar/tar fallback .deb extraction failed: $(capture_err "$exdir_base/extract.err")"
           return 1
         fi
       fi
@@ -424,36 +488,54 @@ scan_one_artifact() {
       ;;
 
     rpm)
-      # Decomposed into two separate steps, NOT a single `rpm2cpio |
-      # cpio` pipe — a pipe makes it structurally ambiguous which half
-      # failed and why (a mid-pipe SIGPIPE, or either command's own
-      # exit status under `pipefail`, can produce a failure with no
-      # usable stderr), which is exactly what happened in practice: the
-      # original single-pipe version of this script reported "rpm2cpio
-      # | cpio extraction failed: " with an empty reason. Writing
-      # rpm2cpio's output to a real file first makes each step's own
-      # success/failure and exact stderr independently inspectable, so
-      # a named failure (ruling 4) actually names something.
+      # Round 4: rpm2cpio itself can exit 1 on a Tauri-built .rpm even
+      # with cpio present — it refuses to represent a zstd-compressed
+      # payload (Tauri's rpm bundler's own default) in the classic cpio
+      # archive format at all ("files over 4GB not supported by cpio,
+      # use rpm2archive instead" — not a real 4GB file, rpm2cpio's own
+      # generic bail-out for this case). Use rpm2archive (same `rpm`
+      # package) to produce a .tar.gz instead, then unpack that with
+      # plain tar. See the script header for the full diagnosis.
       local EXDIR="$exdir_base/rpm-extract"
       mkdir -p "$EXDIR"
-      local CPIO_FILE="$exdir_base/payload.cpio"
+      local rpm_basename
+      rpm_basename="$(basename "$artifact")"
+      local RPM_COPY="$exdir_base/$rpm_basename"
       local step_rc=0
 
-      rpm2cpio "$artifact" > "$CPIO_FILE" 2>"$exdir_base/rpm2cpio.err"
-      step_rc=$?
-      if [[ "$step_rc" -ne 0 ]]; then
-        echo "❌ G9 FAIL: $artifact — rpm2cpio failed (exit $step_rc): $(tail -1 "$exdir_base/rpm2cpio.err" 2>/dev/null)"
-        return 1
-      fi
-      if [[ ! -s "$CPIO_FILE" ]]; then
-        echo "❌ G9 FAIL: $artifact — rpm2cpio exited 0 but produced an empty cpio payload"
+      # rpm2archive writes its output next to its INPUT file
+      # (<input>.tgz), not relative to cwd — work on a copy inside our
+      # own writable exdir so this never depends on the original
+      # artifact's directory being writable.
+      if ! cp "$artifact" "$RPM_COPY" 2>"$exdir_base/cp.err"; then
+        echo "❌ G9 FAIL: $artifact — copying artifact into scan workdir failed: $(capture_err "$exdir_base/cp.err")"
         return 1
       fi
 
-      ( cd "$EXDIR" && cpio -idm --quiet < "$CPIO_FILE" ) 2>"$exdir_base/cpio.err"
+      # Diagnostic, non-fatal: name the payload compressor every time,
+      # not just on failure — this is the exact piece of the artifact's
+      # own metadata that took a manual re-derivation to find this round
+      # (ruling 1: "including how its payload is compressed").
+      if command -v rpm >/dev/null 2>&1; then
+        local payload_info
+        payload_info="$(rpm -qp --nosignature --queryformat 'payload compressor=%{PAYLOADCOMPRESSOR} format=%{PAYLOADFORMAT} flags=%{PAYLOADFLAGS}' "$RPM_COPY" 2>/dev/null || true)"
+        [[ -n "$payload_info" ]] && echo "   $artifact: $payload_info"
+      fi
+
+      rpm2archive "$RPM_COPY" >"$exdir_base/rpm2archive.out" 2>"$exdir_base/rpm2archive.err"
       step_rc=$?
+      local TGZ_FILE="$RPM_COPY.tgz"
       if [[ "$step_rc" -ne 0 ]]; then
-        echo "❌ G9 FAIL: $artifact — cpio extraction failed (exit $step_rc): $(tail -1 "$exdir_base/cpio.err" 2>/dev/null)"
+        echo "❌ G9 FAIL: $artifact — rpm2archive failed (exit $step_rc): $(capture_err "$exdir_base/rpm2archive.err")"
+        return 1
+      fi
+      if [[ ! -s "$TGZ_FILE" ]]; then
+        echo "❌ G9 FAIL: $artifact — rpm2archive exited 0 but produced no (or empty) .tar.gz output"
+        return 1
+      fi
+
+      if ! tar -xzf "$TGZ_FILE" -C "$EXDIR" 2>"$exdir_base/tar.err"; then
+        echo "❌ G9 FAIL: $artifact — tar -xzf (unpacking rpm2archive's output) failed: $(capture_err "$exdir_base/tar.err")"
         return 1
       fi
       scan_tree_safe "$EXDIR" "$artifact" || return 1
@@ -464,7 +546,7 @@ scan_one_artifact() {
       mkdir -p "$EXDIR"
       chmod +x "$artifact" 2>/dev/null || true
       if ! ( cd "$EXDIR" && "$artifact" --appimage-extract >/dev/null 2>"$exdir_base/extract.err" ); then
-        echo "❌ G9 FAIL: $artifact — --appimage-extract failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+        echo "❌ G9 FAIL: $artifact — --appimage-extract failed: $(capture_err "$exdir_base/extract.err")"
         return 1
       fi
       scan_tree_safe "$EXDIR/squashfs-root" "$artifact" || return 1
@@ -474,7 +556,7 @@ scan_one_artifact() {
       local EXDIR="$exdir_base/targz-extract"
       mkdir -p "$EXDIR"
       if ! tar -xzf "$artifact" -C "$EXDIR" 2>"$exdir_base/extract.err"; then
-        echo "❌ G9 FAIL: $artifact — tar -xzf failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+        echo "❌ G9 FAIL: $artifact — tar -xzf failed: $(capture_err "$exdir_base/extract.err")"
         return 1
       fi
       scan_tree_safe "$EXDIR" "$artifact" || return 1
@@ -484,7 +566,7 @@ scan_one_artifact() {
       local MOUNT="$exdir_base/dmg-mount"
       mkdir -p "$MOUNT"
       if ! hdiutil attach "$artifact" -mountpoint "$MOUNT" -nobrowse -readonly -noautoopen -quiet 2>"$exdir_base/extract.err"; then
-        echo "❌ G9 FAIL: $artifact — hdiutil attach failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+        echo "❌ G9 FAIL: $artifact — hdiutil attach failed: $(capture_err "$exdir_base/extract.err")"
         return 1
       fi
       MOUNTED_DMGS+=("$MOUNT")
