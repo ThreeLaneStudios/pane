@@ -202,37 +202,47 @@ pub struct SearchResult {
 // === Helper Functions ===
 
 pub fn get_pane_root() -> PathBuf {
-    // Allow test override (§30 — Agent App Testing Infrastructure)
-    let raw = match std::env::var("PANE_TEST_ROOT") {
-        // "Empty is not zero" (#3057): a set-but-empty PANE_TEST_ROOT must be
-        // refused exactly like an unset one, not silently resolved to
-        // `PathBuf::from("")` (a CWD-dependent, unpredictable relative path).
-        Ok(test_root) if !test_root.is_empty() => PathBuf::from(test_root),
-        _ => {
-            // #3057: a test binary that reaches this chokepoint without having
-            // isolated PANE_TEST_ROOT first must refuse loudly, never silently
-            // fall through to the real `~/Pane` (the exact shape of a prior
-            // incident where an unisolated test touched real user data).
-            // This branch compiles out entirely in production (`#[cfg(test)]`),
-            // costing nothing outside the test binary.
-            #[cfg(test)]
-            panic!(
-                "PANE_TEST_ROOT is not set (or is empty) — a test reached \
-                 get_pane_root() without isolating it first. Refusing to \
-                 resolve a real path from a test binary. Set \
-                 PANE_TEST_ROOT=/tmp/<your-isolated-dir> before calling any \
-                 code path that touches the filesystem."
-            );
-            #[cfg(not(test))]
-            {
-                // Production path
-                let home = dirs::home_dir().expect("Could not find home directory");
-                home.join("Pane")
+    // Allow test override (§30 — Agent App Testing Infrastructure).
+    // Gated behind `#[cfg(debug_assertions)]` (#470 §25.13 shipped-build
+    // safety): the same convention already used for the Playwright plugin's
+    // registration (`lib.rs`). In a release build (debug_assertions = false)
+    // this entire block — the env-var read, the override, and the #3057
+    // panic-on-unisolated-test guard — compiles out completely; the function
+    // falls straight through to the production path below. In a debug/test
+    // build, behavior is unchanged from before this gate was added.
+    #[cfg(debug_assertions)]
+    {
+        match std::env::var("PANE_TEST_ROOT") {
+            // "Empty is not zero" (#3057): a set-but-empty PANE_TEST_ROOT must be
+            // refused exactly like an unset one, not silently resolved to
+            // `PathBuf::from("")` (a CWD-dependent, unpredictable relative path).
+            Ok(test_root) if !test_root.is_empty() => {
+                return resolve_pane_root_real_path(PathBuf::from(test_root));
+            }
+            _ => {
+                // #3057: a test binary that reaches this chokepoint without having
+                // isolated PANE_TEST_ROOT first must refuse loudly, never silently
+                // fall through to the real `~/Pane` (the exact shape of a prior
+                // incident where an unisolated test touched real user data).
+                // This branch compiles out entirely outside a test binary
+                // (`#[cfg(test)]`, nested under the debug_assertions gate above),
+                // costing nothing in a plain debug/dev build.
+                #[cfg(test)]
+                panic!(
+                    "PANE_TEST_ROOT is not set (or is empty) — a test reached \
+                     get_pane_root() without isolating it first. Refusing to \
+                     resolve a real path from a test binary. Set \
+                     PANE_TEST_ROOT=/tmp/<your-isolated-dir> before calling any \
+                     code path that touches the filesystem."
+                );
             }
         }
-    };
+    }
 
-    resolve_pane_root_real_path(raw)
+    // Production path (also the dev-build fallthrough when PANE_TEST_ROOT
+    // isn't set/isn't a test binary).
+    let home = dirs::home_dir().expect("Could not find home directory");
+    resolve_pane_root_real_path(home.join("Pane"))
 }
 
 /// Resolves `raw` to its real (symlink-free) path on disk — the exact same
@@ -292,7 +302,11 @@ fn resolve_pane_root_real_path(raw: PathBuf) -> PathBuf {
 }
 
 pub fn get_db_path() -> PathBuf {
-    // Check for test mode (§30 — Agent App Testing Infrastructure)
+    // Check for test mode (§30 — Agent App Testing Infrastructure).
+    // Gated behind `#[cfg(debug_assertions)]` (#470 §25.13 shipped-build
+    // safety) — compiles out entirely in a release build; a release binary
+    // has no code path that reads PANE_TEST_MODE/PANE_TEST_DB at all.
+    #[cfg(debug_assertions)]
     if let Ok(test_mode) = std::env::var("PANE_TEST_MODE") {
         if test_mode == "1" {
             if let Ok(test_db_path) = std::env::var("PANE_TEST_DB") {

@@ -96,6 +96,19 @@ fi
 echo ""
 echo "✅ Build complete"
 
+# #470 §25.13 G9: this script's own comment above ("Signed builds come
+# only from .github/workflows/release-publish.yml") is aspirational, not
+# enforced — the notarization block further down still runs and signs +
+# notarizes + staples a distributable DMG if APPLE_ID/APPLE_PASSWORD/
+# APPLE_TEAM_ID happen to be set in the caller's environment (a local dev
+# `.env` commonly has them, per build-gateway-dmg.sh's own ENV_FILE
+# sourcing). A 4th release-build call site beyond Matt's named three,
+# found by designing the item-4 general guard structurally rather than
+# as a 3-file list — flagged to Brit, scan added here to close it rather
+# than leave it as a documented residual gap.
+echo "🔎 Scanning app bundle for test hooks (G9)..."
+./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH"
+
 # =============================================================================
 # FAIL-CLOSED CLEANUP
 # =============================================================================

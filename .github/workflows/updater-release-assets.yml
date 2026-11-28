@@ -213,6 +213,13 @@ jobs:
           mkdir -p "$STAGE"
           test -d "$APP"
 
+          # #470 §25.13 G9: this is a genuinely separate compile from
+          # release-publish.yml's own app build (confirmed by Reed's audit:
+          # different Mach-O LC_UUID from the same source tag) — its own
+          # call site, not covered by any other workflow's scan. Before
+          # notarization, same as the other two callers.
+          ./scripts/check-no-test-hooks-in-binary.sh "$APP"
+
           codesign --verify --deep --strict --verbose=2 "$APP"
           ditto -c -k --keepParent "$APP" "$NOTARY_ZIP"
           xcrun notarytool submit "$NOTARY_ZIP" \

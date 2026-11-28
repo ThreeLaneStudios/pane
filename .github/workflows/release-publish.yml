@@ -284,6 +284,21 @@ jobs:
             "$GATEWAY_ARCHIVE" \
             > "SHA256SUMS.txt"
 
+      # #470 §25.13 G9: scans every finished Linux artifact for
+      # PANE_TEST_* strings and tauri_plugin_playwright compiled symbols,
+      # BEFORE upload. Hard-fails the job (no continue-on-error) — via
+      # the `needs:` graph this also blocks build-and-publish (and so
+      # every macOS artifact) from ever starting for this run.
+      - name: Scan Linux release binaries for test hooks (G9)
+        run: |
+          STAGE="$RUNNER_TEMP/linux-release"
+          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-linux-x86_64.deb"
+          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-linux-x86_64.rpm"
+          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-linux-x86_64.AppImage"
+          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-gateway-linux-x86_64.tar.gz"
+          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-gateway-linux-x86_64.deb"
+          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-gateway-linux-x86_64.rpm"
+
       - name: Upload Linux release assets
         uses: actions/upload-artifact@v4
         with:
@@ -397,6 +412,14 @@ jobs:
           echo "version=$GATEWAY_VERSION" >> "$GITHUB_OUTPUT"
           echo "dmg_path=$DMG" >> "$GITHUB_OUTPUT"
 
+      # #470 §25.13 G9: scan the notarized, stapled Gateway DMG for test
+      # hooks before it's ever referenced by the release-upload step
+      # below. (The gateway never reads PANE_TEST_*/registers Playwright
+      # by design, but it's still scanned — the check is general, not an
+      # allowlist of "files known to be risky".)
+      - name: Scan macOS Gateway DMG for test hooks (G9)
+        run: ./scripts/check-no-test-hooks-in-binary.sh "${{ steps.gateway.outputs.dmg_path }}"
+
       - name: Build signed Pane app and DMG
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -412,6 +435,20 @@ jobs:
             exit 1
           fi
           pnpm exec tauri build --target universal-apple-darwin
+
+      # #470 §25.13 G9: scan the built-but-not-yet-notarized app bundle
+      # BEFORE paying for a notarization round-trip that would be wasted
+      # if this fails. Universal binary — the script thins both
+      # architecture slices and scans each independently (the Playwright
+      # capability-ACL string is confirmed asymmetric per-slice).
+      - name: Scan macOS Pane app bundle for test hooks (G9)
+        run: |
+          APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/Pane.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "❌ Pane.app not found at $APP_PATH — build step above did not produce it."
+            exit 1
+          fi
+          ./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH"
 
       - name: Notarize and verify Pane DMG
         id: artifacts
@@ -750,6 +787,22 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm exec tauri build --target universal-apple-darwin
+
+      # #470 §25.13 G9: same scan the real publish job runs, before this
+      # test job's own notarization round-trip. This job exists to test
+      # signing/notarization in isolation, but it still produces a real
+      # release-profile build and uploads it as a CI artifact — the item-4
+      # guard (scripts/ci-guards/check-release-build-scan-coverage.sh)
+      # would otherwise flag this job's `tauri build` as an unscanned
+      # release-build invocation.
+      - name: Scan macOS Pane app bundle for test hooks (G9)
+        run: |
+          APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/Pane.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "❌ Pane.app not found at $APP_PATH — build step above did not produce it."
+            exit 1
+          fi
+          ./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH"
 
       - name: Sign, notarize, staple, and verify DMG
         id: notarize

@@ -1,0 +1,174 @@
+name: TEMP — #470 §25.13 G9 Linux both-directions proof (branch-push, deleted before PR review)
+
+# Temporary, scoped to this feature branch only. Proves scripts/check-no-test-hooks-in-binary.sh
+# fires correctly BOTH directions on every Linux package format this repo ships
+# (.deb, .rpm, AppImage for the app; .tar.gz, .deb, .rpm for the gateway),
+# in CI, where rpm2cpio actually exists (unlike the author's local macOS
+# host). Removed in its own commit once the run is captured — same pattern
+# used for #470's publishing-workflow proof (.github/workflows/_tmp-journeys-proof.yml,
+# PR #485).
+#
+# No signing, no notarization, no `gh release` calls, no secrets used —
+# this only builds, packages, and scans. Zero interaction with the real
+# release pipeline or any production artifact.
+
+on:
+  push:
+    branches:
+      - feat/470-shipped-build-safety
+
+permissions:
+  contents: read
+
+jobs:
+  linux-both-directions:
+    name: Build Linux artifacts (debug + release), prove G9 fires both ways
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri
+            src-gateway
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            dpkg-dev \
+            libayatana-appindicator3-dev \
+            libfuse2 \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf \
+            rpm
+
+      - name: Confirm rpm2cpio is present (ruling 5 — must run where the tool exists)
+        run: command -v rpm2cpio
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # ---------------------------------------------------------------
+      # DEBUG build (contains the switches — the test-build fixture)
+      # ---------------------------------------------------------------
+      - name: Build Linux bundles (DEBUG — contains PANE_TEST_*/Playwright)
+        run: pnpm exec tauri build --debug --bundles deb,rpm,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Scan DEBUG bundles — MUST FAIL (asserted)
+        run: |
+          set +e
+          FAIL_COUNT=0
+          for f in \
+            src-tauri/target/debug/bundle/deb/*.deb \
+            src-tauri/target/debug/bundle/rpm/*.rpm \
+            src-tauri/target/debug/bundle/appimage/*.AppImage; do
+            echo "::group::scanning $f (expect FAIL)"
+            ./scripts/check-no-test-hooks-in-binary.sh "$f"
+            rc=$?
+            echo "::endgroup::"
+            if [ "$rc" -eq 0 ]; then
+              echo "❌ UNEXPECTED: $f scanned CLEAN on a debug build — the proof depends on this failing."
+              FAIL_COUNT=1
+            else
+              echo "✅ expected: $f correctly flagged as containing test hooks"
+            fi
+          done
+          if [ "$FAIL_COUNT" -ne 0 ]; then
+            echo "❌ Proof job failing: debug-build scan(s) did not fail as expected."
+            exit 1
+          fi
+
+      - name: Clean debug bundles before release build
+        run: rm -rf src-tauri/target/debug/bundle src-tauri/target/release/bundle
+
+      # ---------------------------------------------------------------
+      # RELEASE build (exact release-publish.yml invocation — must be clean)
+      # ---------------------------------------------------------------
+      - name: Build Linux bundles (RELEASE)
+        run: pnpm exec tauri build --bundles deb,rpm,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Scan RELEASE bundles — MUST PASS (asserted)
+        run: |
+          for f in \
+            src-tauri/target/release/bundle/deb/*.deb \
+            src-tauri/target/release/bundle/rpm/*.rpm \
+            src-tauri/target/release/bundle/appimage/*.AppImage; do
+            echo "::group::scanning $f (expect PASS)"
+            ./scripts/check-no-test-hooks-in-binary.sh "$f"
+            echo "::endgroup::"
+          done
+
+      # ---------------------------------------------------------------
+      # Gateway — release only (never contains the switches, by design;
+      # proves the scan mechanism on its real packaged formats too)
+      # ---------------------------------------------------------------
+      - name: Build + package Gateway (release), scan — MUST PASS
+        run: |
+          cargo build --release --locked --manifest-path src-gateway/Cargo.toml
+          GATEWAY_STAGE=$(mktemp -d)
+          cp src-gateway/target/release/pane-gateway "$GATEWAY_STAGE/"
+          cp src-gateway/README.md "$GATEWAY_STAGE/README.md"
+          tar -C "$GATEWAY_STAGE" -czf /tmp/pane-gateway-linux-x86_64.tar.gz pane-gateway README.md
+
+          GATEWAY_DEB_ROOT=$(mktemp -d)
+          install -Dm755 src-gateway/target/release/pane-gateway "$GATEWAY_DEB_ROOT/usr/bin/pane-gateway"
+          mkdir -p "$GATEWAY_DEB_ROOT/DEBIAN"
+          cat > "$GATEWAY_DEB_ROOT/DEBIAN/control" <<EOF
+          Package: pane-gateway
+          Version: 0.0.0-proof
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Three Lane Studios LLC
+          Description: proof build, not for distribution
+          EOF
+          dpkg-deb --build --root-owner-group "$GATEWAY_DEB_ROOT" /tmp/pane-gateway-linux-x86_64.deb
+
+          RPM_TOPDIR=$(mktemp -d)
+          mkdir -p "$RPM_TOPDIR/BUILD" "$RPM_TOPDIR/BUILDROOT" "$RPM_TOPDIR/RPMS" "$RPM_TOPDIR/SOURCES" "$RPM_TOPDIR/SPECS" "$RPM_TOPDIR/SRPMS"
+          cat > "$RPM_TOPDIR/SPECS/pane-gateway.spec" <<EOF
+          Name: pane-gateway
+          Version: 0.0.0
+          Release: 1
+          Summary: proof build
+          License: Proprietary
+          BuildArch: x86_64
+          %description
+          proof build, not for distribution
+          %install
+          install -Dm755 %{_gateway_binary} %{buildroot}%{_bindir}/pane-gateway
+          %files
+          %{_bindir}/pane-gateway
+          EOF
+          rpmbuild -bb \
+            --define "_topdir $RPM_TOPDIR" \
+            --define "_gateway_binary $GITHUB_WORKSPACE/src-gateway/target/release/pane-gateway" \
+            "$RPM_TOPDIR/SPECS/pane-gateway.spec"
+          cp "$RPM_TOPDIR"/RPMS/x86_64/pane-gateway-*.rpm /tmp/pane-gateway-linux-x86_64.rpm
+
+          for f in /tmp/pane-gateway-linux-x86_64.tar.gz /tmp/pane-gateway-linux-x86_64.deb /tmp/pane-gateway-linux-x86_64.rpm; do
+            echo "::group::scanning $f (expect PASS)"
+            ./scripts/check-no-test-hooks-in-binary.sh "$f"
+            echo "::endgroup::"
+          done
+
+      - name: Proof summary
+        run: echo "✅ All Linux artifact-type checks behaved as expected — see job log groups above for per-artifact detail."

@@ -406,7 +406,7 @@ When implementing `src-tauri/src/ai/tests/recovery_tests.rs`:
 ---
 
 ### 25.13 Journeys
-> **Status:** PARTIAL — journeys run in CI, generate docs pages, and publish a pull request to `paneapp-ai` on a public release tag or manual dispatch (`.github/workflows/journeys.yml`). Still outstanding from #470's canonical order: the prod-safety gate (binary-symbol scan, catalog slot G9) and wiring the bump-PR trigger into `journeys.yml`.
+> **Status:** PARTIAL — journeys run in CI, generate docs pages, and publish a pull request to `paneapp-ai` on a public release tag or manual dispatch (`.github/workflows/journeys.yml`). The prod-safety gate (binary-symbol/env-var scan, catalog slot G9, `scripts/check-no-test-hooks-in-binary.sh`) is now built and wired into every release-build pipeline (see "Shipped-build safety" below). Still outstanding from #470's canonical order: wiring the bump-PR trigger into `journeys.yml`.
 > **GitHub Issue:** #470
 > **Cross-references:** §25.2 Layer 5, `e2e/`, `release-publish.yml`
 
@@ -473,7 +473,17 @@ A template turns each journey's steps into a docs page. On a public release tag,
 
 #### Shipped-build safety
 
-The Playwright plugin is registered only under `#[cfg(debug_assertions)]` (`lib.rs`). `release-publish.yml` scans the release binary for the plugin's symbols and fails the release if any are present, so the test hooks cannot reach a shipped build.
+Every `PANE_TEST_*` switch (`PANE_TEST_ROOT`, `PANE_TEST_MODE`, `PANE_TEST_DB`) is compiled out of release builds — gated behind `#[cfg(debug_assertions)]` in each of the four functions that read one (`get_pane_root()`, `get_db_path()`, `service_name()`, `get_install_uuid_path()`), the same convention already used for the Playwright plugin's own registration (`lib.rs`). A release build therefore has no code path that reads these variables at all; a debug/test build has the identical override behavior it always had.
+
+A single shared script, called from `release-publish.yml`, `updater-release-assets.yml`, `scripts/build-gateway-dmg.sh`, and `scripts/build.sh`, scans every finished artifact — the app and the gateway, on macOS and Linux, every package format (`.dmg`, `.deb`, `.rpm`, AppImage, `.tar.gz`) — for the literal string `PANE_TEST_` and fails the release the moment it finds one. Because the check matches the switches' *name*, not an enumerated list, a future switch added the same way is caught automatically, without anyone updating this check.
+
+The scan runs per architecture slice on macOS (a universal binary's two slices can differ) and against the binary extracted from each package format, not the compressed package file itself — an AppImage, for example, has to be unpacked first, or the scan sees nothing.
+
+**Known limit:** a test run built in release mode (`cargo test --release`, or a `[profile.release] debug-assertions = true` override) would not have the switches available at all — `#[cfg(debug_assertions)]` ties "can this read `PANE_TEST_*`" to the same flag that gates the Playwright plugin, not to `#[cfg(test)]` specifically. No such build exists anywhere in this repo's CI/scripts today (verified), but the coupling is real and would need to be revisited if one is ever added.
+
+A second, general guard, `scripts/ci-guards/check-release-build-scan-coverage.sh`, checks the other direction: that every release-build invocation in the repo calls the scan above in the same job or script, so a new release-build call site added later can't silently skip it the way the three originally-missed call sites could have.
+
+**Known limit:** that general guard sees release builds in workflow `run:` steps and tracked scripts, and does not see builds invoked through a composite or reusable Action, a Makefile, or a Node script. Today's repo has no release build in any of those three shapes, so the guard covers everything that currently exists — the gap is about what could be added later in one of them.
 
 #### Not covered yet
 

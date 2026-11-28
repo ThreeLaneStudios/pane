@@ -26,11 +26,17 @@ const SERVICE_NAME_TEST: &str = "com.threelane.pane.test";
 /// as a value, so swapping in `service_name()` is a drop-in replacement, not
 /// a signature change.
 fn service_name() -> String {
-    if std::env::var("PANE_TEST_ROOT").is_ok() {
-        SERVICE_NAME_TEST.to_string()
-    } else {
-        SERVICE_NAME_PROD.to_string()
+    // Gated behind `#[cfg(debug_assertions)]` (#470 §25.13 shipped-build
+    // safety) — compiles out entirely in a release build; a release binary
+    // has no code path that reads PANE_TEST_ROOT here at all, and always
+    // resolves to the production Keychain service name.
+    #[cfg(debug_assertions)]
+    {
+        if std::env::var("PANE_TEST_ROOT").is_ok() {
+            return SERVICE_NAME_TEST.to_string();
+        }
     }
+    SERVICE_NAME_PROD.to_string()
 }
 
 #[cfg(target_os = "macos")]

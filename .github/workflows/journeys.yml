@@ -42,13 +42,25 @@ on:
       - 'v*'
   workflow_dispatch:
 
+# #470 §25.13 permissions ruling: workflow-level baseline matches
+# release-publish.yml's and e2e-linux.yml's own convention; job-by-job
+# overrides below narrow further where a job needs less (classify) or
+# keep the existing explicit grant where it's already correct (publish).
+permissions:
+  contents: read
+
 jobs:
   # Mirrors release-publish.yml's own guard-tag-branch classify step
   # (same regex, same reasoning) rather than inventing a second
   # tag-shape check. Only runs for the tag-push trigger; workflow_dispatch
   # has no tag to classify and always proceeds (Matt's own dispatch is
   # the gate for that path, not a tag shape).
+  #
+  # No checkout, no `gh` call, no GITHUB_TOKEN use anywhere in this job's
+  # single step (a bash regex against $GITHUB_REF_NAME) — true minimum is
+  # zero permissions (#470 §25.13 permissions ruling).
   classify:
+    permissions: {}
     if: github.event_name == 'push'
     name: Classify tag (public vX.Y.Z only — Matt's ruling, #470)
     runs-on: ubuntu-latest

@@ -24,7 +24,11 @@ pub struct InstallUuid {
 /// Get the path to the install-uuid.json file
 /// Location: ~/Library/Application Support/Pane/install-uuid.json
 pub fn get_install_uuid_path() -> PathBuf {
-    // Allow test override
+    // Allow test override. Gated behind `#[cfg(debug_assertions)]` (#470
+    // §25.13 shipped-build safety) — compiles out entirely in a release
+    // build; a release binary has no code path that reads PANE_TEST_ROOT
+    // here at all.
+    #[cfg(debug_assertions)]
     if let Ok(test_root) = std::env::var("PANE_TEST_ROOT") {
         let path = PathBuf::from(&test_root);
         // Ensure test directory exists

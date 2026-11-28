@@ -147,6 +147,16 @@ echo "[GATEWAY-DMG] Verifying binary signature..."
 codesign --verify --verbose "$GATEWAY_BINARY_PATH"
 
 # ---------------------------------------------------------------------------
+# 2b. Scan for test hooks (#470 §25.13 G9) — before packaging, before
+#     notarization, before upload. Same shared script release-publish.yml
+#     and updater-release-assets.yml call; hard-fails (no fallback,
+#     `set -euo pipefail` at the top of this script already makes a
+#     non-zero exit here abort the whole run).
+# ---------------------------------------------------------------------------
+echo "[GATEWAY-DMG] Scanning binary for test hooks (G9)..."
+"$(dirname "${BASH_SOURCE[0]}")/check-no-test-hooks-in-binary.sh" "$GATEWAY_BINARY_PATH"
+
+# ---------------------------------------------------------------------------
 # 3. Staging directory
 # ---------------------------------------------------------------------------
 STAGING_DIR=$(mktemp -d /tmp/pane-gateway-dmg.XXXXXX)
