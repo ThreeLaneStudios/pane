@@ -284,20 +284,34 @@ jobs:
             "$GATEWAY_ARCHIVE" \
             > "SHA256SUMS.txt"
 
+      # #470 §25.13 G9 ruling 2: the one shared place that installs scan
+      # tooling (cpio, rpm2cpio, dpkg-deb) — this job doesn't install any
+      # of that itself.
+      - name: Set up scan tools (G9)
+        run: ./scripts/setup-scan-tools.sh
+
       # #470 §25.13 G9: scans every finished Linux artifact for
       # PANE_TEST_* strings and tauri_plugin_playwright compiled symbols,
       # BEFORE upload. Hard-fails the job (no continue-on-error) — via
       # the `needs:` graph this also blocks build-and-publish (and so
-      # every macOS artifact) from ever starting for this run.
+      # every macOS artifact) from ever starting for this run. All 6
+      # artifacts go to ONE invocation (ruling 3) — this script scans
+      # every one of them and only exits non-zero at the end if any
+      # failed, so one artifact's failure can never silently hide the
+      # verdict on the rest the way a missing `cpio` did in run
+      # 46189608932 (that run died mid-line, because GitHub Actions'
+      # default `bash -eo pipefail` kills every later line in a `run:`
+      # block the moment an earlier one fails).
       - name: Scan Linux release binaries for test hooks (G9)
         run: |
           STAGE="$RUNNER_TEMP/linux-release"
-          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-linux-x86_64.deb"
-          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-linux-x86_64.rpm"
-          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-linux-x86_64.AppImage"
-          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-gateway-linux-x86_64.tar.gz"
-          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-gateway-linux-x86_64.deb"
-          ./scripts/check-no-test-hooks-in-binary.sh "$STAGE/pane-gateway-linux-x86_64.rpm"
+          ./scripts/check-no-test-hooks-in-binary.sh \
+            "$STAGE/pane-linux-x86_64.deb" \
+            "$STAGE/pane-linux-x86_64.rpm" \
+            "$STAGE/pane-linux-x86_64.AppImage" \
+            "$STAGE/pane-gateway-linux-x86_64.tar.gz" \
+            "$STAGE/pane-gateway-linux-x86_64.deb" \
+            "$STAGE/pane-gateway-linux-x86_64.rpm"
 
       - name: Upload Linux release assets
         uses: actions/upload-artifact@v4
@@ -327,6 +341,15 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      # #470 §25.13 G9 ruling 2: the one shared place that installs scan
+      # tooling. On macOS this just confirms Xcode CLT's nm/strings/file/
+      # ar/tar/lipo/hdiutil are present (nothing to install — this job
+      # already needs them for the build/codesign steps below) — but
+      # this job still calls it, same as every other caller, rather than
+      # assuming.
+      - name: Set up scan tools (G9)
+        run: ./scripts/setup-scan-tools.sh
 
       - name: Import Developer ID certificate into temporary keychain
         env:
@@ -780,6 +803,11 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      # #470 §25.13 G9 ruling 2: the one shared place that installs scan
+      # tooling — same call every other job/script makes, no local setup.
+      - name: Set up scan tools (G9)
+        run: ./scripts/setup-scan-tools.sh
 
       - name: Build signed Pane DMG
         env:

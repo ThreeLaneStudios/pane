@@ -152,6 +152,11 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      # #470 §25.13 G9 ruling 2: the one shared place that installs scan
+      # tooling — same call every other job/script makes, no local setup.
+      - name: Set up scan tools (G9)
+        run: ./scripts/setup-scan-tools.sh
+
       - name: Import Developer ID certificate into temporary keychain
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}

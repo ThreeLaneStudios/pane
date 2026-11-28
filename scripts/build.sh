@@ -106,6 +106,11 @@ echo "✅ Build complete"
 # found by designing the item-4 general guard structurally rather than
 # as a 3-file list — flagged to Brit, scan added here to close it rather
 # than leave it as a documented residual gap.
+#
+# #470 §25.13 G9 ruling 2: setup-scan-tools.sh is the one shared place
+# that installs scan tooling — this script does not set up any of it on
+# its own.
+./scripts/setup-scan-tools.sh
 echo "🔎 Scanning app bundle for test hooks (G9)..."
 ./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH"
 

@@ -147,6 +147,13 @@ echo "[GATEWAY-DMG] Verifying binary signature..."
 codesign --verify --verbose "$GATEWAY_BINARY_PATH"
 
 # ---------------------------------------------------------------------------
+# 2a. Set up scan tools (#470 §25.13 G9 ruling 2) — the one shared place
+#     that installs scan tooling; this script does not set up any of it
+#     on its own.
+# ---------------------------------------------------------------------------
+"$(dirname "${BASH_SOURCE[0]}")/setup-scan-tools.sh"
+
+# ---------------------------------------------------------------------------
 # 2b. Scan for test hooks (#470 §25.13 G9) — before packaging, before
 #     notarization, before upload. Same shared script release-publish.yml
 #     and updater-release-assets.yml call; hard-fails (no fallback,

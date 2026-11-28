@@ -1,22 +1,39 @@
 name: TEMP — #470 §25.13 G9 both-directions proof (branch-push, deleted before PR review)
 
 # =============================================================================
-# Round 2 restructure.
+# Round 3 restructure.
 #
-# Round 1's single `linux-both-directions` job carried TWO full cold Tauri
-# Linux bundle builds back to back (debug, then release) inside one
-# `timeout-minutes: 45`. Run 46179508703 (head 65c9bea2, run_attempt 1,
-# 19:07:33Z → 19:52:47Z = 45m14s) was killed by that job-level timeout
-# before steps 11-16 (any of the four assertions) ever ran. GitHub reports
-# a timeout as `cancelled`, which read as an external kill — it wasn't:
-# head SHA 65c9bea2 is identical to the branch tip, so there was no later
-# push to cancel it either. One job just ran out of budget on the debug
-# half alone.
+# Round 2 split one 45-minute job into 5 parallel jobs (fixing a
+# timeout). Round 3 fixes the actual original failure: run 46189608932's
+# Linux release scan died silently on `.rpm` because the script called
+# `rpm2cpio | cpio` without `cpio` ever being installed anywhere, and
+# because each artifact was scanned on its own shell line — GitHub
+# Actions' default `bash -eo pipefail` killed every later line (the
+# AppImage) the moment the `.rpm` line failed, so no verdict for it was
+# ever printed.
 #
-# Fix: every artifact-type direction now gets its OWN job with its OWN
-# timeout, running in parallel, with no job carrying more than one full
-# build. A build that genuinely can't finish in a generous budget now fails
-# in isolation and still leaves every other job's evidence intact.
+# The fix is general (Matt's ruling), not "install cpio in this job":
+#   1. check-no-test-hooks-in-binary.sh now preflights every tool its
+#      requested scan needs and fails with ONE named message if any are
+#      missing, before touching any artifact.
+#   2. scripts/setup-scan-tools.sh is the one shared place that installs
+#      that tooling — every job below calls it, none apt-get installs
+#      scan tools itself.
+#   3. check-no-test-hooks-in-binary.sh now takes every artifact for a
+#      job in ONE invocation, scans all of them, and only exits non-zero
+#      at the end if any failed — so a caller shell's own `-e` can never
+#      again hide a later artifact's verdict.
+#   4. an extraction failure is a named failure for that one artifact,
+#      never a silent exit and never a pass.
+#
+# Every job below asserts not just the overall exit code but the exact
+# pass/fail COUNT the new summary block reports, so "the script exited
+# non-zero" can't be satisfied by the wrong artifact failing.
+#
+# A new `tool-preflight-demo` job demonstrates requirement 1 directly:
+# it hides `rpm2cpio`/`cpio`/`dpkg-deb`(+its `ar` fallback) from PATH and
+# shows the script naming all of them in one message, before any scan
+# line is ever printed.
 #
 # Temporary, scoped to this feature branch only (push trigger below).
 # Removed in its own commit once every job's run is captured — same
@@ -25,9 +42,7 @@ name: TEMP — #470 §25.13 G9 both-directions proof (branch-push, deleted befor
 #
 # No signing secrets, no notarization, no `gh release` calls — this only
 # builds, packages, and scans. Zero interaction with the real release
-# pipeline or any production artifact. (The macOS jobs do build a .app and
-# an unsigned/ad-hoc-signed .dmg to prove the Fat Mach-O per-slice scan —
-# no Apple secrets are referenced for that.)
+# pipeline or any production artifact.
 # =============================================================================
 
 on:
@@ -35,11 +50,6 @@ on:
     branches:
       - feat/470-shipped-build-safety
 
-# Cheap insurance, not a response to anything observed in round 1 (round 1
-# was a timeout, not a cancellation — confirmed above). Keyed on the ref so
-# a second push to this same branch queues behind rather than cancelling an
-# in-flight proof run and destroying its evidence. Pattern matches
-# release-publish.yml's own `group: release-publish-${{ github.ref }}`.
 concurrency:
   group: tmp-470-safety-proof-${{ github.ref }}
   cancel-in-progress: false
@@ -48,6 +58,56 @@ permissions:
   contents: read
 
 jobs:
+  # ---------------------------------------------------------------------
+  # 0. Tool preflight — demonstrates ruling 1 directly. Cheap, no build.
+  # ---------------------------------------------------------------------
+  tool-preflight-demo:
+    name: Ruling 1 demo — named preflight failure, ALL missing tools in one message
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Demonstrate preflight names every missing tool, before any scan
+        run: |
+          set +e
+          FAKE_DIR="$(mktemp -d)"
+          touch "$FAKE_DIR/fake.rpm" "$FAKE_DIR/fake.deb"
+
+          # Build a PATH containing every tool on this runner EXCEPT
+          # rpm2cpio/cpio/dpkg-deb/ar — a real, not simulated, "tool
+          # missing" state for exactly the tools the original failure
+          # (run 46189608932) needed.
+          HIDE_DIR="$(mktemp -d)"
+          for tool in $(ls /usr/bin /bin /usr/local/bin 2>/dev/null | sort -u); do
+            case "$tool" in
+              rpm2cpio|cpio|dpkg-deb|ar) continue ;;
+            esac
+            src="$(command -v "$tool" 2>/dev/null)"
+            [ -n "$src" ] && ln -sf "$src" "$HIDE_DIR/$tool" 2>/dev/null
+          done
+
+          echo "::group::demo: rpm2cpio, cpio, dpkg-deb, and its ar fallback all hidden from PATH"
+          OUT="$(mktemp)"
+          PATH="$HIDE_DIR" ./scripts/check-no-test-hooks-in-binary.sh "$FAKE_DIR/fake.rpm" "$FAKE_DIR/fake.deb" > "$OUT" 2>&1
+          rc=$?
+          cat "$OUT"
+          echo "::endgroup::"
+
+          ok=1
+          [ "$rc" -eq 1 ] || { echo "❌ expected exit 1, got $rc"; ok=0; }
+          grep -q 'missing required tool(s)' "$OUT" || { echo "❌ expected the named preflight header line"; ok=0; }
+          grep -q '^   - rpm2cpio' "$OUT" || { echo "❌ expected rpm2cpio named as missing"; ok=0; }
+          grep -q '^   - cpio' "$OUT" || { echo "❌ expected cpio named as missing"; ok=0; }
+          grep -q '^   - dpkg-deb' "$OUT" || { echo "❌ expected dpkg-deb named as missing"; ok=0; }
+          grep -q '^G9 — shipped-build safety scan' "$OUT" && { echo "❌ a scan line printed — preflight did not run before scanning"; ok=0; }
+
+          if [ "$ok" -ne 1 ]; then
+            echo "❌ Job failing: ruling-1 preflight demo did not behave as required."
+            exit 1
+          fi
+          echo "✅ expected: ONE message named rpm2cpio, cpio, and dpkg-deb together, before any artifact was scanned."
+
   # ---------------------------------------------------------------------
   # 1. Linux app bundles — DEBUG build — MUST FAIL (asserted)
   # ---------------------------------------------------------------------
@@ -88,8 +148,14 @@ jobs:
             patchelf \
             rpm
 
-      - name: Confirm rpm2cpio is present (ruling 5 — must run where the tool exists)
-        run: command -v rpm2cpio
+      # #470 §25.13 G9 ruling 2: the one shared place that installs scan
+      # tooling (cpio — the tool whose absence caused run 46189608932's
+      # silent failure). This job installs `rpm` above for the BUILD
+      # (tauri-bundler's own .rpm packaging), not for scanning; cpio is
+      # never needed to build, only to scan, and is installed here and
+      # only here.
+      - name: Set up scan tools (G9)
+        run: ./scripts/setup-scan-tools.sh
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -97,29 +163,29 @@ jobs:
       - name: Build Linux bundles (DEBUG — contains PANE_TEST_*/Playwright)
         run: pnpm exec tauri build --debug --bundles deb,rpm,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
-      - name: Scan DEBUG bundles — MUST FAIL (asserted)
+      # Ruling 3: all 3 artifacts in ONE invocation — the script scans
+      # every one of them and only exits non-zero at the end. Asserted
+      # on the exact pass/fail COUNT, not just the exit code, so the
+      # wrong artifact passing clean couldn't slip through unnoticed.
+      - name: Scan DEBUG bundles — MUST FAIL (asserted, one invocation)
         run: |
           set +e
-          FAIL_COUNT=0
-          for f in \
+          OUT="$(mktemp)"
+          ./scripts/check-no-test-hooks-in-binary.sh \
             src-tauri/target/debug/bundle/deb/*.deb \
             src-tauri/target/debug/bundle/rpm/*.rpm \
-            src-tauri/target/debug/bundle/appimage/*.AppImage; do
-            echo "::group::scanning $f (expect FAIL)"
-            ./scripts/check-no-test-hooks-in-binary.sh "$f"
-            rc=$?
-            echo "::endgroup::"
-            if [ "$rc" -eq 0 ]; then
-              echo "❌ UNEXPECTED: $f scanned CLEAN on a debug build — the proof depends on this failing."
-              FAIL_COUNT=1
-            else
-              echo "✅ expected: $f correctly flagged as containing test hooks"
-            fi
-          done
-          if [ "$FAIL_COUNT" -ne 0 ]; then
-            echo "❌ Job failing: debug-build scan(s) did not fail as expected."
+            src-tauri/target/debug/bundle/appimage/*.AppImage \
+            > "$OUT" 2>&1
+          rc=$?
+          cat "$OUT"
+          PASS_COUNT="$(grep -c '^  ✅ PASS:' "$OUT")"
+          FAIL_COUNT="$(grep -c '^  ❌ FAIL:' "$OUT")"
+          echo "rc=$rc pass_count=$PASS_COUNT fail_count=$FAIL_COUNT"
+          if [ "$rc" -eq 0 ] || [ "$PASS_COUNT" != "0" ] || [ "$FAIL_COUNT" != "3" ]; then
+            echo "❌ Job failing: expected the single invocation to exit non-zero with 0 passes and 3 fails (one per debug artifact) — got rc=$rc pass=$PASS_COUNT fail=$FAIL_COUNT"
             exit 1
           fi
+          echo "✅ expected: all 3 debug artifacts correctly flagged, single invocation, overall exit $rc"
 
   # ---------------------------------------------------------------------
   # 2. Linux app bundles — RELEASE build — MUST PASS (asserted)
@@ -161,8 +227,8 @@ jobs:
             patchelf \
             rpm
 
-      - name: Confirm rpm2cpio is present (ruling 5 — must run where the tool exists)
-        run: command -v rpm2cpio
+      - name: Set up scan tools (G9)
+        run: ./scripts/setup-scan-tools.sh
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -170,16 +236,25 @@ jobs:
       - name: Build Linux bundles (RELEASE — exact release-publish.yml invocation)
         run: pnpm exec tauri build --bundles deb,rpm,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
-      - name: Scan RELEASE bundles — MUST PASS (asserted)
+      - name: Scan RELEASE bundles — MUST PASS (asserted, one invocation)
         run: |
-          for f in \
+          set +e
+          OUT="$(mktemp)"
+          ./scripts/check-no-test-hooks-in-binary.sh \
             src-tauri/target/release/bundle/deb/*.deb \
             src-tauri/target/release/bundle/rpm/*.rpm \
-            src-tauri/target/release/bundle/appimage/*.AppImage; do
-            echo "::group::scanning $f (expect PASS)"
-            ./scripts/check-no-test-hooks-in-binary.sh "$f"
-            echo "::endgroup::"
-          done
+            src-tauri/target/release/bundle/appimage/*.AppImage \
+            > "$OUT" 2>&1
+          rc=$?
+          cat "$OUT"
+          PASS_COUNT="$(grep -c '^  ✅ PASS:' "$OUT")"
+          FAIL_COUNT="$(grep -c '^  ❌ FAIL:' "$OUT")"
+          echo "rc=$rc pass_count=$PASS_COUNT fail_count=$FAIL_COUNT"
+          if [ "$rc" -ne 0 ] || [ "$PASS_COUNT" != "3" ] || [ "$FAIL_COUNT" != "0" ]; then
+            echo "❌ Job failing: expected the single invocation to exit 0 with 3 passes and 0 fails — got rc=$rc pass=$PASS_COUNT fail=$FAIL_COUNT"
+            exit 1
+          fi
+          echo "✅ expected: all 3 release artifacts scanned clean, single invocation, overall exit $rc"
 
   # ---------------------------------------------------------------------
   # 3. Gateway (release) — build + package + scan — MUST PASS
@@ -205,10 +280,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y dpkg-dev rpm
 
-      - name: Confirm rpm2cpio is present (ruling 5 — must run where the tool exists)
-        run: command -v rpm2cpio
+      - name: Set up scan tools (G9)
+        run: ./scripts/setup-scan-tools.sh
 
-      - name: Build + package Gateway (release), scan — MUST PASS
+      - name: Build + package Gateway (release)
         run: |
           cargo build --release --locked --manifest-path src-gateway/Cargo.toml
           GATEWAY_STAGE=$(mktemp -d)
@@ -252,11 +327,25 @@ jobs:
             "$RPM_TOPDIR/SPECS/pane-gateway.spec"
           cp "$RPM_TOPDIR"/RPMS/x86_64/pane-gateway-*.rpm /tmp/pane-gateway-linux-x86_64.rpm
 
-          for f in /tmp/pane-gateway-linux-x86_64.tar.gz /tmp/pane-gateway-linux-x86_64.deb /tmp/pane-gateway-linux-x86_64.rpm; do
-            echo "::group::scanning $f (expect PASS)"
-            ./scripts/check-no-test-hooks-in-binary.sh "$f"
-            echo "::endgroup::"
-          done
+      - name: Scan Gateway artifacts — MUST PASS (asserted, one invocation)
+        run: |
+          set +e
+          OUT="$(mktemp)"
+          ./scripts/check-no-test-hooks-in-binary.sh \
+            /tmp/pane-gateway-linux-x86_64.tar.gz \
+            /tmp/pane-gateway-linux-x86_64.deb \
+            /tmp/pane-gateway-linux-x86_64.rpm \
+            > "$OUT" 2>&1
+          rc=$?
+          cat "$OUT"
+          PASS_COUNT="$(grep -c '^  ✅ PASS:' "$OUT")"
+          FAIL_COUNT="$(grep -c '^  ❌ FAIL:' "$OUT")"
+          echo "rc=$rc pass_count=$PASS_COUNT fail_count=$FAIL_COUNT"
+          if [ "$rc" -ne 0 ] || [ "$PASS_COUNT" != "3" ] || [ "$FAIL_COUNT" != "0" ]; then
+            echo "❌ Job failing: expected the single invocation to exit 0 with 3 passes and 0 fails — got rc=$rc pass=$PASS_COUNT fail=$FAIL_COUNT"
+            exit 1
+          fi
+          echo "✅ expected: all 3 gateway artifacts scanned clean, single invocation, overall exit $rc"
 
   # ---------------------------------------------------------------------
   # 4. macOS universal binary — DEBUG build — MUST FAIL (asserted)
@@ -281,52 +370,36 @@ jobs:
       - name: Add Rust toolchain to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      - name: Set up scan tools (G9)
+        run: ./scripts/setup-scan-tools.sh
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build macOS universal app + dmg (DEBUG — contains PANE_TEST_*/Playwright)
         run: pnpm exec tauri build --debug --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
-      - name: Scan DEBUG .app bundle — MUST FAIL (asserted, both arch slices)
+      # Both artifact types (the .app directory AND the .dmg file) go to
+      # ONE invocation — a second demonstration of ruling 3, this time
+      # mixing two different package types in the same call.
+      - name: Scan DEBUG .app + .dmg — MUST FAIL (asserted, one invocation, both arch slices)
         run: |
           set +e
           APP_PATH="src-tauri/target/universal-apple-darwin/debug/bundle/macos/Pane.app"
-          FAIL_COUNT=0
-          echo "::group::scanning $APP_PATH (expect FAIL)"
-          ./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH"
-          rc=$?
-          echo "::endgroup::"
-          if [ "$rc" -eq 0 ]; then
-            echo "❌ UNEXPECTED: $APP_PATH scanned CLEAN on a debug build — the proof depends on this failing."
-            FAIL_COUNT=1
-          else
-            echo "✅ expected: $APP_PATH correctly flagged as containing test hooks"
-          fi
-          if [ "$FAIL_COUNT" -ne 0 ]; then
-            echo "❌ Job failing: debug .app scan did not fail as expected."
-            exit 1
-          fi
-
-      - name: Scan DEBUG .dmg — MUST FAIL (asserted, both arch slices)
-        run: |
-          set +e
           DMG_DIR="src-tauri/target/universal-apple-darwin/debug/bundle/dmg"
           DMG_PATH=$(find "$DMG_DIR" -maxdepth 1 -name '*.dmg' -print -quit)
-          FAIL_COUNT=0
-          echo "::group::scanning $DMG_PATH (expect FAIL)"
-          ./scripts/check-no-test-hooks-in-binary.sh "$DMG_PATH"
+          OUT="$(mktemp)"
+          ./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH" "$DMG_PATH" > "$OUT" 2>&1
           rc=$?
-          echo "::endgroup::"
-          if [ "$rc" -eq 0 ]; then
-            echo "❌ UNEXPECTED: $DMG_PATH scanned CLEAN on a debug build — the proof depends on this failing."
-            FAIL_COUNT=1
-          else
-            echo "✅ expected: $DMG_PATH correctly flagged as containing test hooks"
-          fi
-          if [ "$FAIL_COUNT" -ne 0 ]; then
-            echo "❌ Job failing: debug .dmg scan did not fail as expected."
+          cat "$OUT"
+          PASS_COUNT="$(grep -c '^  ✅ PASS:' "$OUT")"
+          FAIL_COUNT="$(grep -c '^  ❌ FAIL:' "$OUT")"
+          echo "rc=$rc pass_count=$PASS_COUNT fail_count=$FAIL_COUNT"
+          if [ "$rc" -eq 0 ] || [ "$PASS_COUNT" != "0" ] || [ "$FAIL_COUNT" != "2" ]; then
+            echo "❌ Job failing: expected the single invocation to exit non-zero with 0 passes and 2 fails (.app + .dmg) — got rc=$rc pass=$PASS_COUNT fail=$FAIL_COUNT"
             exit 1
           fi
+          echo "✅ expected: both .app and .dmg correctly flagged, single invocation, overall exit $rc"
 
   # ---------------------------------------------------------------------
   # 5. macOS universal binary — RELEASE build — MUST PASS (asserted)
@@ -343,23 +416,30 @@ jobs:
       - name: Add Rust toolchain to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      - name: Set up scan tools (G9)
+        run: ./scripts/setup-scan-tools.sh
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build macOS universal app + dmg (RELEASE — exact release-publish.yml target)
         run: pnpm exec tauri build --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
-      - name: Scan RELEASE .app bundle — MUST PASS (asserted, both arch slices)
+      - name: Scan RELEASE .app + .dmg — MUST PASS (asserted, one invocation, both arch slices)
         run: |
+          set +e
           APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/Pane.app"
-          echo "::group::scanning $APP_PATH (expect PASS)"
-          ./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH"
-          echo "::endgroup::"
-
-      - name: Scan RELEASE .dmg — MUST PASS (asserted, both arch slices)
-        run: |
           DMG_DIR="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
           DMG_PATH=$(find "$DMG_DIR" -maxdepth 1 -name '*.dmg' -print -quit)
-          echo "::group::scanning $DMG_PATH (expect PASS)"
-          ./scripts/check-no-test-hooks-in-binary.sh "$DMG_PATH"
-          echo "::endgroup::"
+          OUT="$(mktemp)"
+          ./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH" "$DMG_PATH" > "$OUT" 2>&1
+          rc=$?
+          cat "$OUT"
+          PASS_COUNT="$(grep -c '^  ✅ PASS:' "$OUT")"
+          FAIL_COUNT="$(grep -c '^  ❌ FAIL:' "$OUT")"
+          echo "rc=$rc pass_count=$PASS_COUNT fail_count=$FAIL_COUNT"
+          if [ "$rc" -ne 0 ] || [ "$PASS_COUNT" != "2" ] || [ "$FAIL_COUNT" != "0" ]; then
+            echo "❌ Job failing: expected the single invocation to exit 0 with 2 passes and 0 fails (.app + .dmg) — got rc=$rc pass=$PASS_COUNT fail=$FAIL_COUNT"
+            exit 1
+          fi
+          echo "✅ expected: both .app and .dmg scanned clean, single invocation, overall exit $rc"

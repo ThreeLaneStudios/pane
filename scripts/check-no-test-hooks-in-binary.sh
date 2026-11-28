@@ -20,6 +20,55 @@
 # different mechanism for a different kind of question ("what did we
 # actually ship" vs. "what does the source say").
 #
+# -----------------------------------------------------------------------
+# PR 487 round 3 — four general hardening requirements (Matt's ruling on
+# run 46189608932: the Linux release scan died silently on a missing
+# `cpio`, and the fix has to be general, not "install cpio in that job").
+# -----------------------------------------------------------------------
+#
+#   1. TOOL PREFLIGHT. Before touching any artifact, this script computes
+#      the full set of external tools the artifacts it was actually asked
+#      to scan will need, checks every one of them, and — if any are
+#      missing — fails with ONE message naming every missing tool. Never
+#      discovers them one at a time mid-scan (which is exactly how a
+#      missing `cpio` produced a silent `exit code 1` with no verdict:
+#      `rpm2cpio` was checked and confirmed present; `cpio`, the pipe's
+#      second half, was not checked at all).
+#
+#   2. ONE PLACE INSTALLS TOOLING. This script never installs anything
+#      itself — it only detects and names what's missing. The one shared
+#      place that installs the tools this script's preflight requires is
+#      `scripts/setup-scan-tools.sh`. Every call site (release-publish.yml's
+#      `build-linux`/`build-and-publish`/`test-apple-signing` jobs,
+#      updater-release-assets.yml's `build-macos-updater`,
+#      scripts/build-gateway-dmg.sh, scripts/build.sh) runs that script
+#      before invoking this one. No caller installs scan tooling on its
+#      own — that fragmentation (one job confirming `rpm2cpio` present,
+#      nothing anywhere installing `cpio`) is exactly what produced the
+#      original failure.
+#
+#   3. COLLECT, THEN FAIL. This script accepts one or more artifact paths
+#      in a single invocation and scans every one of them — one artifact
+#      failing to unpack or scan clean does NOT stop the rest. A verdict
+#      line is printed for every artifact, a summary is printed at the
+#      end, and the script's own exit code is only non-zero if at least
+#      one artifact failed. (The original bug depended on the opposite:
+#      GitHub Actions' default `bash -eo pipefail` shell meant one
+#      `check-no-test-hooks-in-binary.sh` call failing inside a multi-line
+#      `run:` block killed every later line in that block — the AppImage
+#      was never scanned at all, not because it was clean, but because
+#      the step died before reaching it. Callers that used to invoke this
+#      script once per artifact on separate lines now pass every artifact
+#      to one invocation instead, so this guarantee holds regardless of
+#      the calling shell's own `-e` behavior.)
+#
+#   4. NAMED EXTRACTION FAILURES, NEVER A SILENT EXIT, NEVER A PASS. If an
+#      artifact can't be unpacked — a missing-but-expected tool slipping
+#      past preflight, a corrupt package, an extraction command that exits
+#      non-zero for any reason — that is a named failure for that one
+#      artifact (artifact path + the actual error), counted in the
+#      failure tally. It is never treated as "nothing found, so clean."
+#
 # What it checks, and why each is NOT a naive substring scan:
 #
 #   1. PANE_TEST_* literal strings (PANE_TEST_ROOT / PANE_TEST_MODE /
@@ -52,24 +101,41 @@
 # binary that, once extracted, contained all four PANE_TEST_* strings.
 #
 # Usage:
-#   check-no-test-hooks-in-binary.sh <artifact-path> [--type TYPE]
+#   check-no-test-hooks-in-binary.sh <artifact-path> [--type TYPE] [<artifact-path> [--type TYPE] ...]
 #
-#   TYPE auto-detected from the artifact's extension if omitted. One of:
+#   Pass one or more artifacts in a single invocation (see requirement 3
+#   above). TYPE auto-detected from each artifact's own extension if its
+#   `--type` is omitted. One of:
 #     deb | rpm | appimage | targz | dmg | raw
 #   "raw" covers a bare ELF/Mach-O executable or an app-bundle directory
 #   (e.g. Pane.app) passed directly, with no packaging to unwrap.
 #
-# Exit code: 0 = clean (no PANE_TEST_* strings, no playwright plugin
-# symbols, in any artifact/architecture-slice scanned). 1 = a disqualifying
-# match was found — reported with the exact artifact path and match.
+# Exit code: 0 = every artifact scanned clean (no PANE_TEST_* strings, no
+# playwright plugin symbols, extraction succeeded for all). 1 = at least
+# one artifact failed — a disqualifying match, OR a named extraction
+# failure. 2 = usage error (preflight tool failures also exit 1, not 2 —
+# that's a scan failure, not a usage error).
 # =============================================================================
-set -euo pipefail
+set -uo pipefail
+# No `-e`: by design. Every external command this script runs that could
+# legitimately fail (extraction, mounting) is explicitly checked with
+# `if ! cmd; then ...` so one artifact's failure can be recorded and the
+# loop can continue to the next artifact (requirement 3). `-e` would abort
+# the whole script on the first non-zero exit, which is the exact bug
+# class this round exists to remove.
 
 SCRIPT_NAME="$(basename "$0")"
 
 usage() {
   cat >&2 <<EOF
-Usage: $SCRIPT_NAME <artifact-path> [--type deb|rpm|appimage|targz|dmg|raw]
+Usage: $SCRIPT_NAME <artifact-path> [--type deb|rpm|appimage|targz|dmg|raw] [<artifact-path> [--type TYPE] ...]
+
+Pass every artifact to scan in ONE invocation — this script scans all of
+them, prints a verdict for each, and only then exits non-zero if any
+failed (#470 §25.13 ruling 3). Do not call this script once per artifact
+on separate shell lines; a caller shell with 'set -e' (GitHub Actions'
+default) will kill later lines the moment an earlier one fails, silently
+skipping every artifact after the first failure.
 EOF
 }
 
@@ -78,59 +144,167 @@ if [[ $# -lt 1 ]]; then
   exit 2
 fi
 
-ARTIFACT="$1"
-shift
-TYPE=""
+# ---------------------------------------------------------------------------
+# Parse args: one or more "<path> [--type T]" pairs.
+# ---------------------------------------------------------------------------
+ARTIFACTS=()
+ARG_TYPES=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --type)
-      TYPE="${2:-}"
-      shift 2
-      ;;
     -h|--help)
       usage
       exit 0
       ;;
-    *)
-      echo "❌ $SCRIPT_NAME: unknown argument: $1" >&2
+    --type)
+      echo "❌ $SCRIPT_NAME: '--type' must immediately follow the artifact path it applies to" >&2
       usage
       exit 2
+      ;;
+    *)
+      path="$1"
+      shift
+      t=""
+      if [[ "${1:-}" == "--type" ]]; then
+        t="${2:-}"
+        shift 2
+      fi
+      ARTIFACTS+=("$path")
+      ARG_TYPES+=("$t")
       ;;
   esac
 done
 
-if [[ ! -e "$ARTIFACT" ]]; then
-  echo "❌ $SCRIPT_NAME: artifact not found: $ARTIFACT" >&2
+if [[ ${#ARTIFACTS[@]} -eq 0 ]]; then
+  usage
   exit 2
 fi
 
-# Resolve to an absolute path before any `cd` below.
-case "$(uname -s)" in
-  Darwin) ARTIFACT="$(cd "$(dirname "$ARTIFACT")" && pwd)/$(basename "$ARTIFACT")" ;;
-  *) ARTIFACT="$(readlink -f "$ARTIFACT")" ;;
-esac
-
-if [[ -z "$TYPE" ]]; then
-  case "$ARTIFACT" in
-    *.deb) TYPE="deb" ;;
-    *.rpm) TYPE="rpm" ;;
-    *.AppImage) TYPE="appimage" ;;
-    *.tar.gz|*.tgz) TYPE="targz" ;;
-    *.dmg) TYPE="dmg" ;;
-    *) TYPE="raw" ;;
-  esac
-fi
-
 WORKDIR="$(mktemp -d)"
+MOUNTED_DMGS=()
 cleanup() {
-  if mount 2>/dev/null | grep -qF "$WORKDIR/dmg-mount"; then
-    hdiutil detach "$WORKDIR/dmg-mount" -quiet || true
-  fi
+  local m
+  for m in "${MOUNTED_DMGS[@]:-}"; do
+    [[ -n "$m" ]] || continue
+    if mount 2>/dev/null | grep -qF "$m"; then
+      hdiutil detach "$m" -quiet || true
+    fi
+  done
   rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
 
+# ---------------------------------------------------------------------------
+# Resolve each artifact to an absolute path + its type, up front, so the
+# preflight step below (which needs to know every type involved) and the
+# scan loop later both work from the same resolved list.
+# ---------------------------------------------------------------------------
+TYPES=()
+for i in "${!ARTIFACTS[@]}"; do
+  a="${ARTIFACTS[$i]}"
+  if [[ ! -e "$a" ]]; then
+    echo "❌ $SCRIPT_NAME: artifact not found: $a" >&2
+    exit 2
+  fi
+  case "$(uname -s)" in
+    Darwin) a="$(cd "$(dirname "$a")" && pwd)/$(basename "$a")" ;;
+    *) a="$(readlink -f "$a")" ;;
+  esac
+  ARTIFACTS[$i]="$a"
+
+  t="${ARG_TYPES[$i]}"
+  if [[ -z "$t" ]]; then
+    case "$a" in
+      *.deb) t="deb" ;;
+      *.rpm) t="rpm" ;;
+      *.AppImage) t="appimage" ;;
+      *.tar.gz|*.tgz) t="targz" ;;
+      *.dmg) t="dmg" ;;
+      *) t="raw" ;;
+    esac
+  fi
+  case "$t" in
+    deb|rpm|appimage|targz|dmg|raw) ;;
+    *)
+      echo "❌ $SCRIPT_NAME: unknown --type '$t' for $a" >&2
+      exit 2
+      ;;
+  esac
+  TYPES+=("$t")
+done
+
+# =============================================================================
+# REQUIREMENT 1 — tool preflight, aggregated across every artifact type
+# actually requested, one message naming everything missing.
+# =============================================================================
+NEED_STRINGS=0 NEED_NM=0 NEED_FILE=0 NEED_LIPO=0
+NEED_RPM2CPIO=0 NEED_CPIO=0 NEED_TAR=0 NEED_HDIUTIL=0 NEED_DEB_EXTRACT=0
+DMG_ON_NON_DARWIN=0
+HOST_OS="$(uname -s)"
+
+for t in "${TYPES[@]}"; do
+  NEED_STRINGS=1
+  NEED_NM=1
+  NEED_FILE=1
+  [[ "$HOST_OS" == "Darwin" ]] && NEED_LIPO=1
+  case "$t" in
+    deb) NEED_DEB_EXTRACT=1 ;;
+    rpm) NEED_RPM2CPIO=1; NEED_CPIO=1 ;;
+    targz) NEED_TAR=1 ;;
+    dmg)
+      if [[ "$HOST_OS" == "Darwin" ]]; then NEED_HDIUTIL=1; else DMG_ON_NON_DARWIN=1; fi
+      ;;
+    appimage|raw) ;;
+  esac
+done
+
+MISSING=()
+
+check_tool() {
+  local tool="$1" reason="$2"
+  command -v "$tool" >/dev/null 2>&1 || MISSING+=("$tool — $reason")
+}
+
+[[ "$NEED_STRINGS" -eq 1 ]] && check_tool strings "reads literal PANE_TEST_* strings out of every scanned binary"
+[[ "$NEED_NM" -eq 1 ]] && check_tool nm "reads compiled symbol tables to detect tauri_plugin_playwright"
+[[ "$NEED_FILE" -eq 1 ]] && check_tool file "classifies extracted files (ELF/Mach-O/other) before deciding how to scan them"
+[[ "$NEED_LIPO" -eq 1 ]] && check_tool lipo "thins fat Mach-O binaries into per-architecture slices (macOS)"
+[[ "$NEED_RPM2CPIO" -eq 1 ]] && check_tool rpm2cpio "unpacks .rpm artifacts into a cpio archive (apt package 'rpm' on Debian/Ubuntu)"
+[[ "$NEED_CPIO" -eq 1 ]] && check_tool cpio "unpacks the cpio archive rpm2cpio produces (apt package 'cpio' on Debian/Ubuntu — NOT installed by default on ubuntu-22.04; this is the exact tool whose absence caused run 46189608932's silent .rpm failure)"
+[[ "$NEED_TAR" -eq 1 ]] && check_tool tar "unpacks .tar.gz artifacts"
+[[ "$NEED_HDIUTIL" -eq 1 ]] && check_tool hdiutil "mounts .dmg artifacts (macOS only)"
+
+if [[ "$NEED_DEB_EXTRACT" -eq 1 ]] && ! command -v dpkg-deb >/dev/null 2>&1; then
+  fallback_missing=()
+  command -v ar >/dev/null 2>&1 || fallback_missing+=("ar")
+  command -v tar >/dev/null 2>&1 || fallback_missing+=("tar")
+  if [[ ${#fallback_missing[@]} -gt 0 ]]; then
+    MISSING+=("dpkg-deb — unpacks .deb artifacts (apt package 'dpkg'); its fallback (ar+tar) is ALSO unavailable here (missing: ${fallback_missing[*]})")
+  fi
+  # else: dpkg-deb absent but the ar+tar fallback is fully available —
+  # not a preflight failure, scan_one_artifact below will use the fallback.
+fi
+
+if [[ "$DMG_ON_NON_DARWIN" -eq 1 ]]; then
+  MISSING+=("hdiutil — .dmg scanning requires macOS; this host reports '$HOST_OS'")
+fi
+
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+  echo "❌ $SCRIPT_NAME: missing required tool(s) for the requested scan — refusing to scan anything:" >&2
+  for m in "${MISSING[@]}"; do
+    echo "   - $m" >&2
+  done
+  echo "" >&2
+  echo "Install these first via scripts/setup-scan-tools.sh — the one shared place every call site installs scan tooling (#470 §25.13 ruling 2). This script never installs tooling itself, and does not partially scan when a dependency is missing." >&2
+  exit 1
+fi
+
+# =============================================================================
+# Scanning machinery (per-binary / per-file / per-tree), unchanged in
+# substance from the single-artifact version of this script — now called
+# from a per-artifact wrapper (scan_one_artifact) that never lets a
+# failure escape as a bare `exit`.
+# =============================================================================
 FOUND=0
 
 fail_match() {
@@ -140,7 +314,6 @@ fail_match() {
   FOUND=1
 }
 
-# scan_binary <path-to-one-architecture-slice>
 scan_binary() {
   local bin="$1"
 
@@ -150,23 +323,12 @@ scan_binary() {
     fail_match "$bin" "PANE_TEST_* string" "$(echo "$test_hits" | tr '\n' ' ')"
   fi
 
-  # Primary: symbol table (works whether or not nm demangles; the crate
-  # path substring survives mangling either way — see header comment).
   local pw_hits
   pw_hits="$( { nm -C "$bin" 2>/dev/null || true; nm -D -C "$bin" 2>/dev/null || true; } | grep -F 'tauri_plugin_playwright' | sort -u || true)"
   if [[ -z "$pw_hits" ]]; then
-    # Secondary net: the exact crate-path substring (with `::`, not the
-    # bare word "playwright") in the raw byte strings — catches symbol
-    # data `nm` doesn't enumerate (inlined constants, debug info) without
-    # reintroducing the capability-ACL false positive.
     pw_hits="$(strings -a "$bin" 2>/dev/null | grep -F 'tauri_plugin_playwright' | sort -u || true)"
   fi
   if [[ -n "$pw_hits" ]]; then
-    # Truncate BEFORE any further processing — this list can be huge on an
-    # unstripped debug binary (thousands of generic-instantiation symbols
-    # reference the plugin indirectly); doing the newline->space swap on
-    # the full string first is slow and pointless when only a short
-    # excerpt is ever printed.
     local pw_excerpt
     pw_excerpt="$(printf '%s' "$pw_hits" | awk 'NR<=5' )"
     pw_excerpt="${pw_excerpt//$'\n'/ | }"
@@ -174,11 +336,6 @@ scan_binary() {
   fi
 }
 
-# scan_file <path> — dispatches on file(1) output; thins fat Mach-O
-# binaries into one slice per architecture and scans each slice
-# independently (confirmed necessary: the playwright capability-ACL
-# string is present on arm64 but absent on x86_64 within the SAME
-# universal binary — asymmetric, not uniform).
 scan_file() {
   local f="$1"
   local ftype
@@ -213,12 +370,16 @@ scan_file() {
   esac
 }
 
-# scan_tree <dir> — scans every regular file under dir.
-scan_tree() {
-  local root="$1"
+# scan_tree_safe <dir> <artifact-label> — scans every regular file under
+# dir. Unlike the original single-artifact script, this NEVER calls
+# `exit` — "extraction root missing" / "zero files found" are both
+# returned as a named failure (ruling 4) so the caller's per-artifact loop
+# can record it and move on to the next artifact (ruling 3).
+scan_tree_safe() {
+  local root="$1" label="$2"
   if [[ ! -d "$root" ]]; then
-    echo "❌ $SCRIPT_NAME: extraction root does not exist: $root" >&2
-    exit 1
+    echo "❌ G9 FAIL: $label — extraction root does not exist after unpacking ($root)"
+    return 1
   fi
   local saw_any=0
   while IFS= read -r -d '' f; do
@@ -226,87 +387,130 @@ scan_tree() {
     scan_file "$f"
   done < <(find "$root" -type f -print0)
   if [[ "$saw_any" -eq 0 ]]; then
-    echo "❌ $SCRIPT_NAME: extraction of $ARTIFACT produced zero files — extraction likely failed" >&2
-    exit 1
+    echo "❌ G9 FAIL: $label — extraction produced zero files (extraction likely failed silently; refusing to treat an empty result as clean)"
+    return 1
   fi
+  return 0
 }
 
-echo "G9 — shipped-build safety scan: $ARTIFACT (type: $TYPE)"
+# scan_one_artifact <artifact> <type> <index> — the per-artifact driver.
+# Returns 0 (clean) or 1 (failed — content match OR named extraction
+# failure). Never calls `exit`; every risky command is guarded with
+# `if ! cmd`.
+scan_one_artifact() {
+  local artifact="$1" type="$2" idx="$3"
+  local exdir_base="$WORKDIR/artifact-$idx"
+  mkdir -p "$exdir_base"
+  FOUND=0
 
-case "$TYPE" in
-  deb)
-    EXDIR="$WORKDIR/deb-extract"
-    mkdir -p "$EXDIR"
-    if command -v dpkg-deb >/dev/null 2>&1; then
-      dpkg-deb -x "$ARTIFACT" "$EXDIR"
-    else
-      # Portable fallback for hosts without dpkg-deb (e.g. local macOS dev
-      # runs of this script) — a .deb is an `ar` archive containing a
-      # data.tar.{gz,xz,zst} member.
-      ( cd "$EXDIR" && ar x "$ARTIFACT" && \
-        data_member="$(ls data.tar.* | head -1)" && \
-        tar -xf "$data_member" )
-    fi
-    scan_tree "$EXDIR"
-    ;;
+  echo "G9 — shipped-build safety scan: $artifact (type: $type)"
 
-  rpm)
-    if ! command -v rpm2cpio >/dev/null 2>&1; then
-      echo "❌ $SCRIPT_NAME: rpm2cpio not found — cannot extract .rpm. Refusing to pass an unscanned artifact; install rpm2cpio (the 'rpm' package) instead of skipping this check." >&2
-      exit 1
-    fi
-    EXDIR="$WORKDIR/rpm-extract"
-    mkdir -p "$EXDIR"
-    ( cd "$EXDIR" && rpm2cpio "$ARTIFACT" | cpio -idm --quiet )
-    scan_tree "$EXDIR"
-    ;;
+  case "$type" in
+    deb)
+      local EXDIR="$exdir_base/deb-extract"
+      mkdir -p "$EXDIR"
+      if command -v dpkg-deb >/dev/null 2>&1; then
+        if ! dpkg-deb -x "$artifact" "$EXDIR" 2>"$exdir_base/extract.err"; then
+          echo "❌ G9 FAIL: $artifact — dpkg-deb -x failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+          return 1
+        fi
+      else
+        if ! ( cd "$EXDIR" && ar x "$artifact" && data_member="$(ls data.tar.* 2>/dev/null | head -1)" && [[ -n "$data_member" ]] && tar -xf "$data_member" ) 2>"$exdir_base/extract.err"; then
+          echo "❌ G9 FAIL: $artifact — ar/tar fallback .deb extraction failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+          return 1
+        fi
+      fi
+      scan_tree_safe "$EXDIR" "$artifact" || return 1
+      ;;
 
-  appimage)
-    EXDIR="$WORKDIR/appimage-extract"
-    mkdir -p "$EXDIR"
-    chmod +x "$ARTIFACT"
-    ( cd "$EXDIR" && "$ARTIFACT" --appimage-extract >/dev/null )
-    scan_tree "$EXDIR/squashfs-root"
-    ;;
+    rpm)
+      local EXDIR="$exdir_base/rpm-extract"
+      mkdir -p "$EXDIR"
+      if ! ( cd "$EXDIR" && rpm2cpio "$artifact" | cpio -idm --quiet ) 2>"$exdir_base/extract.err"; then
+        echo "❌ G9 FAIL: $artifact — rpm2cpio | cpio extraction failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+        return 1
+      fi
+      scan_tree_safe "$EXDIR" "$artifact" || return 1
+      ;;
 
-  targz)
-    EXDIR="$WORKDIR/targz-extract"
-    mkdir -p "$EXDIR"
-    tar -xzf "$ARTIFACT" -C "$EXDIR"
-    scan_tree "$EXDIR"
-    ;;
+    appimage)
+      local EXDIR="$exdir_base/appimage-extract"
+      mkdir -p "$EXDIR"
+      chmod +x "$artifact" 2>/dev/null || true
+      if ! ( cd "$EXDIR" && "$artifact" --appimage-extract >/dev/null 2>"$exdir_base/extract.err" ); then
+        echo "❌ G9 FAIL: $artifact — --appimage-extract failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+        return 1
+      fi
+      scan_tree_safe "$EXDIR/squashfs-root" "$artifact" || return 1
+      ;;
 
-  dmg)
-    if [[ "$(uname -s)" != "Darwin" ]]; then
-      echo "❌ $SCRIPT_NAME: .dmg scanning requires macOS (hdiutil)." >&2
-      exit 1
-    fi
-    MOUNT="$WORKDIR/dmg-mount"
-    mkdir -p "$MOUNT"
-    hdiutil attach "$ARTIFACT" -mountpoint "$MOUNT" -nobrowse -readonly -noautoopen -quiet
-    scan_tree "$MOUNT"
-    hdiutil detach "$MOUNT" -quiet
-    ;;
+    targz)
+      local EXDIR="$exdir_base/targz-extract"
+      mkdir -p "$EXDIR"
+      if ! tar -xzf "$artifact" -C "$EXDIR" 2>"$exdir_base/extract.err"; then
+        echo "❌ G9 FAIL: $artifact — tar -xzf failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+        return 1
+      fi
+      scan_tree_safe "$EXDIR" "$artifact" || return 1
+      ;;
 
-  raw)
-    if [[ -d "$ARTIFACT" ]]; then
-      scan_tree "$ARTIFACT"
-    else
-      scan_file "$ARTIFACT"
-    fi
-    ;;
+    dmg)
+      local MOUNT="$exdir_base/dmg-mount"
+      mkdir -p "$MOUNT"
+      if ! hdiutil attach "$artifact" -mountpoint "$MOUNT" -nobrowse -readonly -noautoopen -quiet 2>"$exdir_base/extract.err"; then
+        echo "❌ G9 FAIL: $artifact — hdiutil attach failed: $(tail -1 "$exdir_base/extract.err" 2>/dev/null)"
+        return 1
+      fi
+      MOUNTED_DMGS+=("$MOUNT")
+      local tree_rc=0
+      scan_tree_safe "$MOUNT" "$artifact" || tree_rc=1
+      hdiutil detach "$MOUNT" -quiet || true
+      [[ "$tree_rc" -eq 0 ]] || return 1
+      ;;
 
-  *)
-    echo "❌ $SCRIPT_NAME: unknown --type '$TYPE'" >&2
-    exit 2
-    ;;
-esac
+    raw)
+      if [[ -d "$artifact" ]]; then
+        scan_tree_safe "$artifact" "$artifact" || return 1
+      else
+        scan_file "$artifact"
+      fi
+      ;;
+  esac
 
-if [[ "$FOUND" -ne 0 ]]; then
-  echo ""
-  echo "❌ G9 FAIL: $ARTIFACT contains test-hook material that must not reach a shipped build."
+  if [[ "$FOUND" -ne 0 ]]; then
+    echo "❌ G9 FAIL: $artifact contains test-hook material that must not reach a shipped build."
+    return 1
+  fi
+
+  echo "✅ G9 PASS: $artifact — no PANE_TEST_* strings, no tauri_plugin_playwright symbols."
+  return 0
+}
+
+# =============================================================================
+# REQUIREMENTS 3 & 4 — scan every artifact, verdict for each, exit
+# non-zero at the end if any failed. No early exit on any single
+# artifact's failure.
+# =============================================================================
+TOTAL=${#ARTIFACTS[@]}
+FAIL_COUNT=0
+SUMMARY=()
+
+for i in "${!ARTIFACTS[@]}"; do
+  if scan_one_artifact "${ARTIFACTS[$i]}" "${TYPES[$i]}" "$i"; then
+    SUMMARY+=("✅ PASS: ${ARTIFACTS[$i]}")
+  else
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    SUMMARY+=("❌ FAIL: ${ARTIFACTS[$i]}")
+  fi
+done
+
+echo ""
+echo "=== G9 summary: $TOTAL artifact(s) scanned, $FAIL_COUNT failed ==="
+for line in "${SUMMARY[@]}"; do
+  echo "  $line"
+done
+
+if [[ "$FAIL_COUNT" -gt 0 ]]; then
   exit 1
 fi
-
-echo "✅ G9 PASS: $ARTIFACT — no PANE_TEST_* strings, no tauri_plugin_playwright symbols."
 exit 0
