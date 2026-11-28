@@ -1,30 +1,60 @@
-name: TEMP — #470 §25.13 G9 Linux both-directions proof (branch-push, deleted before PR review)
+name: TEMP — #470 §25.13 G9 both-directions proof (branch-push, deleted before PR review)
 
-# Temporary, scoped to this feature branch only. Proves scripts/check-no-test-hooks-in-binary.sh
-# fires correctly BOTH directions on every Linux package format this repo ships
-# (.deb, .rpm, AppImage for the app; .tar.gz, .deb, .rpm for the gateway),
-# in CI, where rpm2cpio actually exists (unlike the author's local macOS
-# host). Removed in its own commit once the run is captured — same pattern
-# used for #470's publishing-workflow proof (.github/workflows/_tmp-journeys-proof.yml,
-# PR #485).
+# =============================================================================
+# Round 2 restructure.
 #
-# No signing, no notarization, no `gh release` calls, no secrets used —
-# this only builds, packages, and scans. Zero interaction with the real
-# release pipeline or any production artifact.
+# Round 1's single `linux-both-directions` job carried TWO full cold Tauri
+# Linux bundle builds back to back (debug, then release) inside one
+# `timeout-minutes: 45`. Run 46179508703 (head 65c9bea2, run_attempt 1,
+# 19:07:33Z → 19:52:47Z = 45m14s) was killed by that job-level timeout
+# before steps 11-16 (any of the four assertions) ever ran. GitHub reports
+# a timeout as `cancelled`, which read as an external kill — it wasn't:
+# head SHA 65c9bea2 is identical to the branch tip, so there was no later
+# push to cancel it either. One job just ran out of budget on the debug
+# half alone.
+#
+# Fix: every artifact-type direction now gets its OWN job with its OWN
+# timeout, running in parallel, with no job carrying more than one full
+# build. A build that genuinely can't finish in a generous budget now fails
+# in isolation and still leaves every other job's evidence intact.
+#
+# Temporary, scoped to this feature branch only (push trigger below).
+# Removed in its own commit once every job's run is captured — same
+# pattern used for #470's publishing-workflow proof
+# (.github/workflows/_tmp-journeys-proof.yml, PR #485).
+#
+# No signing secrets, no notarization, no `gh release` calls — this only
+# builds, packages, and scans. Zero interaction with the real release
+# pipeline or any production artifact. (The macOS jobs do build a .app and
+# an unsigned/ad-hoc-signed .dmg to prove the Fat Mach-O per-slice scan —
+# no Apple secrets are referenced for that.)
+# =============================================================================
 
 on:
   push:
     branches:
       - feat/470-shipped-build-safety
 
+# Cheap insurance, not a response to anything observed in round 1 (round 1
+# was a timeout, not a cancellation — confirmed above). Keyed on the ref so
+# a second push to this same branch queues behind rather than cancelling an
+# in-flight proof run and destroying its evidence. Pattern matches
+# release-publish.yml's own `group: release-publish-${{ github.ref }}`.
+concurrency:
+  group: tmp-470-safety-proof-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
-  linux-both-directions:
-    name: Build Linux artifacts (debug + release), prove G9 fires both ways
+  # ---------------------------------------------------------------------
+  # 1. Linux app bundles — DEBUG build — MUST FAIL (asserted)
+  # ---------------------------------------------------------------------
+  linux-debug-must-fail:
+    name: Linux debug bundle scan — MUST FAIL
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
@@ -42,9 +72,7 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            src-tauri
-            src-gateway
+          workspaces: src-tauri
 
       - name: Install Linux build dependencies
         run: |
@@ -66,9 +94,6 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      # ---------------------------------------------------------------
-      # DEBUG build (contains the switches — the test-build fixture)
-      # ---------------------------------------------------------------
       - name: Build Linux bundles (DEBUG — contains PANE_TEST_*/Playwright)
         run: pnpm exec tauri build --debug --bundles deb,rpm,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
@@ -92,17 +117,57 @@ jobs:
             fi
           done
           if [ "$FAIL_COUNT" -ne 0 ]; then
-            echo "❌ Proof job failing: debug-build scan(s) did not fail as expected."
+            echo "❌ Job failing: debug-build scan(s) did not fail as expected."
             exit 1
           fi
 
-      - name: Clean debug bundles before release build
-        run: rm -rf src-tauri/target/debug/bundle src-tauri/target/release/bundle
+  # ---------------------------------------------------------------------
+  # 2. Linux app bundles — RELEASE build — MUST PASS (asserted)
+  # ---------------------------------------------------------------------
+  linux-release-must-pass:
+    name: Linux release bundle scan — MUST PASS
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
 
-      # ---------------------------------------------------------------
-      # RELEASE build (exact release-publish.yml invocation — must be clean)
-      # ---------------------------------------------------------------
-      - name: Build Linux bundles (RELEASE)
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            dpkg-dev \
+            libayatana-appindicator3-dev \
+            libfuse2 \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf \
+            rpm
+
+      - name: Confirm rpm2cpio is present (ruling 5 — must run where the tool exists)
+        run: command -v rpm2cpio
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Linux bundles (RELEASE — exact release-publish.yml invocation)
         run: pnpm exec tauri build --bundles deb,rpm,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Scan RELEASE bundles — MUST PASS (asserted)
@@ -116,10 +181,33 @@ jobs:
             echo "::endgroup::"
           done
 
-      # ---------------------------------------------------------------
-      # Gateway — release only (never contains the switches, by design;
-      # proves the scan mechanism on its real packaged formats too)
-      # ---------------------------------------------------------------
+  # ---------------------------------------------------------------------
+  # 3. Gateway (release) — build + package + scan — MUST PASS
+  #    (no Tauri/webkit deps needed — plain cargo build)
+  # ---------------------------------------------------------------------
+  gateway-release-must-pass:
+    name: Gateway release build + package scan — MUST PASS
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-gateway
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev rpm
+
+      - name: Confirm rpm2cpio is present (ruling 5 — must run where the tool exists)
+        run: command -v rpm2cpio
+
       - name: Build + package Gateway (release), scan — MUST PASS
         run: |
           cargo build --release --locked --manifest-path src-gateway/Cargo.toml
@@ -170,5 +258,108 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Proof summary
-        run: echo "✅ All Linux artifact-type checks behaved as expected — see job log groups above for per-artifact detail."
+  # ---------------------------------------------------------------------
+  # 4. macOS universal binary — DEBUG build — MUST FAIL (asserted)
+  #    Same self-hosted runner/target release-publish.yml uses in
+  #    production (`[self-hosted, macOS, ARM64]` +
+  #    `--target universal-apple-darwin`) — a single Apple-silicon host
+  #    cross-building BOTH arch slices into one Fat Mach-O, which is
+  #    exactly what lets this prove both x86_64 and arm64 without a
+  #    second machine. Unsigned/ad-hoc (createUpdaterArtifacts disabled,
+  #    no TAURI_SIGNING_PRIVATE_KEY) — this is a scan-only proof, nothing
+  #    is distributed or notarized.
+  # ---------------------------------------------------------------------
+  macos-debug-must-fail:
+    name: macOS debug .app/.dmg scan (both arch slices) — MUST FAIL
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 75
+    env:
+      PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add Rust toolchain to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build macOS universal app + dmg (DEBUG — contains PANE_TEST_*/Playwright)
+        run: pnpm exec tauri build --debug --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Scan DEBUG .app bundle — MUST FAIL (asserted, both arch slices)
+        run: |
+          set +e
+          APP_PATH="src-tauri/target/universal-apple-darwin/debug/bundle/macos/Pane.app"
+          FAIL_COUNT=0
+          echo "::group::scanning $APP_PATH (expect FAIL)"
+          ./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH"
+          rc=$?
+          echo "::endgroup::"
+          if [ "$rc" -eq 0 ]; then
+            echo "❌ UNEXPECTED: $APP_PATH scanned CLEAN on a debug build — the proof depends on this failing."
+            FAIL_COUNT=1
+          else
+            echo "✅ expected: $APP_PATH correctly flagged as containing test hooks"
+          fi
+          if [ "$FAIL_COUNT" -ne 0 ]; then
+            echo "❌ Job failing: debug .app scan did not fail as expected."
+            exit 1
+          fi
+
+      - name: Scan DEBUG .dmg — MUST FAIL (asserted, both arch slices)
+        run: |
+          set +e
+          DMG_DIR="src-tauri/target/universal-apple-darwin/debug/bundle/dmg"
+          DMG_PATH=$(find "$DMG_DIR" -maxdepth 1 -name '*.dmg' -print -quit)
+          FAIL_COUNT=0
+          echo "::group::scanning $DMG_PATH (expect FAIL)"
+          ./scripts/check-no-test-hooks-in-binary.sh "$DMG_PATH"
+          rc=$?
+          echo "::endgroup::"
+          if [ "$rc" -eq 0 ]; then
+            echo "❌ UNEXPECTED: $DMG_PATH scanned CLEAN on a debug build — the proof depends on this failing."
+            FAIL_COUNT=1
+          else
+            echo "✅ expected: $DMG_PATH correctly flagged as containing test hooks"
+          fi
+          if [ "$FAIL_COUNT" -ne 0 ]; then
+            echo "❌ Job failing: debug .dmg scan did not fail as expected."
+            exit 1
+          fi
+
+  # ---------------------------------------------------------------------
+  # 5. macOS universal binary — RELEASE build — MUST PASS (asserted)
+  # ---------------------------------------------------------------------
+  macos-release-must-pass:
+    name: macOS release .app/.dmg scan (both arch slices) — MUST PASS
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 75
+    env:
+      PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add Rust toolchain to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build macOS universal app + dmg (RELEASE — exact release-publish.yml target)
+        run: pnpm exec tauri build --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Scan RELEASE .app bundle — MUST PASS (asserted, both arch slices)
+        run: |
+          APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/Pane.app"
+          echo "::group::scanning $APP_PATH (expect PASS)"
+          ./scripts/check-no-test-hooks-in-binary.sh "$APP_PATH"
+          echo "::endgroup::"
+
+      - name: Scan RELEASE .dmg — MUST PASS (asserted, both arch slices)
+        run: |
+          DMG_DIR="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
+          DMG_PATH=$(find "$DMG_DIR" -maxdepth 1 -name '*.dmg' -print -quit)
+          echo "::group::scanning $DMG_PATH (expect PASS)"
+          ./scripts/check-no-test-hooks-in-binary.sh "$DMG_PATH"
+          echo "::endgroup::"
