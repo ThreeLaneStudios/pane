@@ -867,7 +867,10 @@
   // Column icons removed - using colored dots instead
 </script>
 
-<div class="kanban-board">
+<!-- #502: test-support hook so e2e specs can assert "the board actually
+     rendered" directly, instead of on a weaker CSS-class/text-content
+     signal (see tests/e2e/502-sidebar-toggle-keyboard-click.spec.ts). -->
+<div class="kanban-board" data-testid="kanban-board">
   <div class="kanban-header" bind:this={kanbanHeaderEl}>
     <div class="header-left">
       <button

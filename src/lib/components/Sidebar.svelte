@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import { projects, activeProject, activeFolder, activeView, activeTag, sidebarCollapsed, activeNotebook, activeProjectTab, activeNote, activeTaskId } from '$lib/stores/app';
+  import { untrack, tick } from 'svelte';
+  import { projects, activeProject, activeFolder, activeView, activeTag, sidebarCollapsed, sidebarMenuOpen, activeNotebook, activeProjectTab, activeNote, activeTaskId } from '$lib/stores/app';
   import { get } from 'svelte/store';
   import { canvasState } from '$lib/stores/canvas';
   // probe: instrument all $activeNote write sites — investigating #2214 delete-close latch
@@ -51,7 +51,129 @@
   // Expansion state (context menu only - hover handled by CSS)
   let contextMenuOpen = $state(false);
   let panelOpen = $state(false);
-  let sidebarExpanded = $derived(contextMenuOpen || panelOpen);
+  // #502: $sidebarMenuOpen is the persisted, explicit toggle signal;
+  // isHovering is transient JS-tracked hover state (CSS :hover can no
+  // longer gate this alone - see the style block below for why);
+  // hoverSuppressed is a one-shot flag set only by the toggle's own
+  // onclick, only on the single conflicting transition (closing while
+  // the pointer is still over the sidebar), so "toggle wins" holds
+  // without a standing "hover disabled" mode. It self-clears on
+  // mouseleave so the next hover works normally.
+  let isHovering = $state(false);
+  let hoverSuppressed = $state(false);
+  let sidebarExpanded = $derived(
+    contextMenuOpen || panelOpen || $sidebarMenuOpen || (isHovering && !hoverSuppressed)
+  );
+
+  // #502 focus-management ruling (Matt): the menu manages its own focus,
+  // so Tab never matters for it. `sidebarEl` is the live DOM ref the
+  // open/close/arrow-key focus machinery below walks and focuses against
+  // (same bind:this-ref pattern as AttachmentModePicker.svelte/
+  // ShHeaderMenu.svelte's popoverEl/menuEl). `preMenuFocusEl` is a plain
+  // variable, not $state — it drives no render, only an imperative
+  // .focus() call on restore, captured only on a keyboard-triggered open
+  // (a mouse-triggered open never moves focus in the first place, so
+  // there is nothing to restore in that case).
+  let sidebarEl: HTMLElement | null = null;
+  let preMenuFocusEl: HTMLElement | null = null;
+
+  function openMenuFromKeyboard() {
+    preMenuFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    $sidebarMenuOpen = true;
+    // tick(), not a timer — the thing gating focusability is Svelte's own
+    // reactive DOM update (.projects-section's display/clip state), not a
+    // fixed external delay. tick() resolves exactly when that update has
+    // flushed.
+    tick().then(() => {
+      sidebarEl?.querySelector<HTMLButtonElement>('.projects-section .project-name-link')?.focus();
+    });
+  }
+
+  // Shared by the shortcut's own close path, the toggle button's
+  // keyboard-activated close path, and Escape - not three copies of this
+  // logic. The document.body.contains() check is the explicit handling
+  // of the "prior element is gone" case: calling .focus() on a detached
+  // element is a silent no-op in every browser, which would otherwise
+  // leave focus wherever the just-closed menu dropped it (the classic
+  // silent-<body> outcome). The toggle button is the fallback because
+  // .nav-item/.nav-section carry no display:none gate at any width, so
+  // the fallback target itself can never be the thing that's missing.
+  function closeMenuRestoringFocus() {
+    $sidebarMenuOpen = false;
+    // Same one-shot flag the toggle's own mouse-close handler already
+    // sets, reused (not a second mechanism) so a pointer still sitting
+    // over the sidebar when Escape/keyboard-close fires doesn't let hover
+    // silently reopen the menu one tick later.
+    if (isHovering) hoverSuppressed = true;
+    const target = (preMenuFocusEl && document.body.contains(preMenuFocusEl))
+      ? preMenuFocusEl
+      : sidebarEl?.querySelector<HTMLButtonElement>('.nav-item[aria-label="Toggle sidebar menu"]');
+    preMenuFocusEl = null;
+    target?.focus();
+  }
+
+  // Bound on .sidebar's own onkeydown (not svelte:window) because these
+  // keys should only act while real DOM focus is already inside the
+  // menu - .sidebar is where that focus will be. The $sidebarMenuOpen
+  // guard is belt-and-suspenders: the toggle button itself is always
+  // focusable even when the menu is closed, and arrow/Escape reaching it
+  // with the menu closed must no-op, not act.
+  function handleSidebarKeydown(e: KeyboardEvent) {
+    if (!$sidebarMenuOpen) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      // Live DOM order, not a tracked index variable.
+      const links = Array.from(
+        sidebarEl?.querySelectorAll<HTMLButtonElement>('.projects-section .project-name-link') ?? []
+      );
+      if (!links.length) return;
+      const current = links.indexOf(document.activeElement as HTMLButtonElement); // -1 if focus isn't on a project link
+      // Clamped at the ends - no wrap. Matches the only two existing
+      // precedents for arrow-driven list navigation in this codebase
+      // (QuickSwitcher.svelte, AttachmentModePicker.svelte).
+      const next = Math.max(0, Math.min(current + (e.key === 'ArrowDown' ? 1 : -1), links.length - 1));
+      links[next]?.focus();
+    } else if (e.key === 'Escape') {
+      closeMenuRestoringFocus();
+    }
+  }
+
+  // #502: write-back for $sidebarMenuOpen, same pattern as
+  // cardListCollapsed's write-back living in its own consumer
+  // (NotesBrowser.svelte) rather than in app.ts.
+  $effect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('pane-sidebar-menu-open', String($sidebarMenuOpen));
+    }
+  });
+
+  // #502: Cmd+Shift+\ toggle shortcut. NOT Cmd+\ — that combo is
+  // already bound in +page.svelte to the chat sidebar
+  // ($chatSidebarOpen), confirmed unchanged by this PR (grep below).
+  // Kept local to this component (svelte:window, not +page.svelte's
+  // own keydown handler) specifically so it shares isHovering/
+  // hoverSuppressed scope with the toggle button's onclick — pressing
+  // the shortcut while the pointer is still over the sidebar must
+  // suppress hover the exact same way a click on the button does, for
+  // "toggle wins" to hold on every path that can close the menu, not
+  // only the mouse one.
+  function handleToggleShortcut(e: KeyboardEvent) {
+    const meta = e.metaKey || e.ctrlKey;
+    // e.key for Shift+Backslash on a US layout is '|' — same e.key-
+    // based convention +page.svelte's existing Cmd+\ handler already
+    // uses (layout-dependent, like that handler; not introducing a
+    // new e.code-based convention this codebase has no other use of).
+    if (meta && e.shiftKey && e.key === '|') {
+      e.preventDefault();
+      // #502 focus-management ruling: opening via the shortcut moves
+      // focus to the first project; a second shortcut press while open
+      // closes it the same way Escape does, restoring focus - this
+      // extension to the "second press closes" path is Stia's own
+      // symmetry call (flagged in the PR's Verification section), not a
+      // transcription of Matt's literal words, which only describe
+      // opening via shortcut/keyboard and closing via Escape.
+      if ($sidebarMenuOpen) closeMenuRestoringFocus(); else openMenuFromKeyboard();
+    }
+  }
   
   let deleteConfirmProject: Project | null = $state(null);
 
@@ -624,12 +746,17 @@
   width exactly as if `.sidebar` were still the in-flow item, at every
   width band. See `.sidebar-rail-spacer` below for the full rationale.
 -->
+<svelte:window onkeydown={handleToggleShortcut} />
 <div class="sidebar-rail-spacer" aria-hidden="true"></div>
 <aside 
   class="sidebar" 
   class:collapsed={$sidebarCollapsed}
   class:expanded={sidebarExpanded}
   data-testid="sidebar"
+  bind:this={sidebarEl}
+  onmouseenter={() => { isHovering = true; }}
+  onmouseleave={() => { isHovering = false; hoverSuppressed = false; }}
+  onkeydown={handleSidebarKeydown}
 >
   <!-- #470 Part 2 round 2: a real test label for the nav rail itself, not
        the styling class (`.sidebar` stays for CSS; a layout change to
@@ -643,6 +770,45 @@
        by this same PR's docs/spec/testing.md edit. -->
   <!-- Top Navigation -->
   <div class="nav-section">
+    <!-- #502: keyboard-reachable toggle, first stop in the sidebar's
+         focus order so it never depends on width band or collapse
+         state. .nav-item/.nav-section carry no display:none gate at
+         any width (confirmed by grep against this file's own CSS),
+         unlike .projects-section - that's the property this control
+         needs and the project list itself lacks until expanded. -->
+    <button
+      class="nav-item"
+      class:active={$sidebarMenuOpen}
+      onclick={(e: MouseEvent) => {
+        // #502 focus-management ruling: event.detail === 0 is the
+        // spec-guaranteed way to distinguish a UA-synthesized click
+        // (keyboard/AT activation - Enter/Space on a focused button,
+        // detail === 0) from a real pointer click (detail >= 1). Read
+        // inside this one onclick, not a parallel onkeydown, so there's
+        // no double-fire to dedup between a keydown handler and the
+        // browser's own synthesized click.
+        if (e.detail === 0) {
+          // Keyboard/AT activation - same keyboard-aware open/close path
+          // as the Cmd+Shift+\ shortcut, so focus is never stranded.
+          if ($sidebarMenuOpen) closeMenuRestoringFocus(); else openMenuFromKeyboard();
+        } else {
+          // Real mouse click - never steals focus either direction.
+          $sidebarMenuOpen = !$sidebarMenuOpen;
+          if (!$sidebarMenuOpen && isHovering) hoverSuppressed = true;
+        }
+      }}
+      title="Toggle Menu (⌘⇧\)"
+      aria-label="Toggle sidebar menu"
+      aria-expanded={sidebarExpanded}
+    >
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="3" y1="6" x2="21" y2="6"/>
+        <line x1="3" y1="12" x2="21" y2="12"/>
+        <line x1="3" y1="18" x2="21" y2="18"/>
+      </svg>
+      <span class="nav-label">Menu</span>
+    </button>
+
     <button 
       class="nav-item" 
       class:active={$canvasState.view === 'home'} 
@@ -1172,12 +1338,19 @@
      (see above), so the same z-index applies on hover/expanded at
      every band without needing `.collapsed` as a gate — "overlaid, not
      pushed, at every width," not "at one of three." */
-  .sidebar:hover {
-    width: 220px;
-    z-index: 1500;
-  }
+  /* #502 correction: the standalone `.sidebar:hover` rule that used to
+     live here is deleted. "Toggle wins" over hover (ruling #2) cannot
+     be expressed by a pure CSS `:hover` pseudo-class — closing the
+     toggle while the pointer is still over it would keep this rule
+     matching, reopening the menu the same frame it closed. Hover is
+     now JS-tracked (`isHovering`, folded into `sidebarExpanded` above)
+     and expressed entirely through `.expanded` below; this rule would
+     otherwise be a second, independent path to the same width/z-index
+     that cannot be suppressed. */
 
-  /* Expand when context menu is open (JavaScript-based) */
+  /* Expand when context menu is open, hovered (isHovering), or
+     manually toggled ($sidebarMenuOpen) - all three are OR'd into
+     sidebarExpanded above, so this one class carries all of it. */
   .sidebar.expanded {
     width: 220px;
     z-index: 1500;
@@ -1214,7 +1387,9 @@
      Same dual-selector escape every other reveal rule in this file already
      uses (.nav-label, .ps-cat__label, etc.) - on hover or .expanded, show
      the real label list again, same as the >=1200 state. */
-  .sidebar.collapsed:hover .projects-section,
+  /* #502: dropped the `:hover` half — hover no longer has an
+     independent CSS existence here, it's folded into `.expanded` via
+     `isHovering` (see sidebarExpanded above). */
   .sidebar.collapsed.expanded .projects-section {
     display: block;
   }
@@ -1227,7 +1402,7 @@
      $sidebarCollapsed, so it stays mounted through hover/expanded - this
      CSS rule is what hides it there, the mirror image of revealing
      .projects-section in the same two states. */
-  .sidebar.collapsed:hover .ps-rail,
+  /* #502: dropped the `:hover` half, same reasoning as above. */
   .sidebar.collapsed.expanded .ps-rail {
     display: none;
   }
@@ -1316,7 +1491,7 @@
     pointer-events: none;
   }
 
-  .sidebar:hover .nav-label,
+  /* #502: dropped the `:hover` half — see sidebarExpanded above. */
   .sidebar.expanded .nav-label {
     opacity: 1;
   }
@@ -1421,7 +1596,7 @@
   }
 
   /* Show label when sidebar is expanded (hover or JS-expanded) */
-  .sidebar:hover .ps-cat__label,
+  /* #502: dropped the `:hover` half — see sidebarExpanded above. */
   .sidebar.expanded .ps-cat__label {
     opacity: 1;
   }
@@ -1551,8 +1726,10 @@
     flex-shrink: 0;
   }
 
+  /* #502: dropped the `.sidebar:hover` half — see sidebarExpanded
+     above. `.project-item:hover` is unrelated (per-item hover, not the
+     sidebar's own) and is untouched. */
   .project-item:hover .category-dot,
-  .sidebar:hover .category-dot,
   .sidebar.expanded .category-dot {
     opacity: 1;
   }
@@ -1575,7 +1752,7 @@
     min-width: 0;
   }
 
-  .sidebar:hover .project-label,
+  /* #502: dropped the `:hover` half — see sidebarExpanded above. */
   .sidebar.expanded .project-label {
     opacity: 1;
   }
@@ -1607,7 +1784,7 @@
     transition: opacity 0.3s ease;
   }
   
-  .sidebar:hover .folders-container::before,
+  /* #502: dropped the `:hover` half — see sidebarExpanded above. */
   .sidebar.expanded .folders-container::before {
     opacity: 1;
   }
@@ -1677,7 +1854,7 @@
     white-space: nowrap;
   }
   
-  .sidebar:hover .folder-label,
+  /* #502: dropped the `:hover` half — see sidebarExpanded above. */
   .sidebar.expanded .folder-label {
     opacity: 1;
   }
@@ -1764,6 +1941,15 @@
     background: transparent;
   }
 
+  /* #501/#502: was 999, below .sidebar's own .expanded z-index
+     (1500) — a click meant to land on this backdrop (to dismiss the
+     context menu) could instead land on the sidebar's own DOM
+     underneath it, triggering a nav click instead of a close. Bumped
+     to 1550: above the sidebar's 1500, below the bumped menu's own
+     1600 (preserving backdrop-under-menu), well under the app's
+     9999/10000 top-level modal tier. Used by both the project and
+     folder context-menu backdrops (both {#if} blocks above reuse this
+     one rule). */
   .context-overlay {
     position: fixed;
     top: 0;
@@ -1771,7 +1957,7 @@
     width: 100vw;
     height: 100vh;
     background: rgba(0, 0, 0, 0.3);
-    z-index: 999;
+    z-index: 1550;
   }
 
   .category-modal-overlay {

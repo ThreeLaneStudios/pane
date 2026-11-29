@@ -23,6 +23,16 @@ export const darkMode = writable<boolean>(true);
 // Note: Navigation sidebar should remain user-controlled and is NEVER auto-collapsed
 export const sidebarCollapsed = writable<boolean>(false);
 
+// #502: manual overlay open/close for the left menu, independent of
+// $sidebarCollapsed's width-band bookkeeping above (see
+// Sidebar.svelte's own $effect write-back and docs/spec/ui-layout.md's
+// "Correction (#502)" note) - same localStorage-boolean convention as
+// cardListCollapsed below. Defaults closed (false) on first launch,
+// same as every other boolean in this convention.
+export const sidebarMenuOpen = writable<boolean>(
+  typeof window !== 'undefined' ? localStorage.getItem('pane-sidebar-menu-open') === 'true' : false
+);
+
 // View types: 'today' | 'inbox' | 'project' | 'project-aggregate' | 'folder' | 'tag' | 'search'
 export const activeView = writable<string>('today');
 
