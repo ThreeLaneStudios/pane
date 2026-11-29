@@ -273,3 +273,170 @@ jobs:
             /tmp/order-b/
           retention-days: 7
           if-no-files-found: warn
+
+  # Commit 2: connect-anthropic's `enter-api-key` check is now sabotaged
+  # (wrong expected API-key value) -- its own `action` still runs for
+  # real first (clicks Continue, fills the real field), so the failure
+  # happens with the New Provider modal genuinely open on Step 2, filled
+  # in -- the same "left a dialog open" shape PR #493's real bug
+  # produced. This job runs the REAL scripts/ci/run-journeys-isolated.sh
+  # once (every journey, in its normal glob order) and asserts:
+  # connect-anthropic has NO manifest.json (failed, as sabotaged) but
+  # connect-venice AND create-an-agent both DO (passed) -- proving a
+  # journey that fails with a dialog left open does not affect the next
+  # journey, because the next one gets its own freshly started app and
+  # freshly seeded fixture regardless of what the previous attempt left
+  # on screen.
+  failure-isolation-proof:
+    name: "Prove isolation: a failed journey with a dialog left open does not affect the next journey"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file \
+            xvfb \
+            fonts-inter \
+            fonts-noto-color-emoji \
+            fontconfig
+
+      - name: Install CI fonts (Inter + emoji) and alias Apple/Microsoft stacks to Inter
+        run: |
+          sudo mkdir -p /etc/fonts
+          sudo cp e2e/ci-fonts/local.conf /etc/fonts/local.conf
+          fc-cache -f
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build frontend (populates build/, embedded via frontendDist)
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      - name: Start mock Ollama endpoint
+        run: |
+          node e2e/journeys/mock-ollama.mjs > /tmp/mock-ollama.log 2>&1 &
+          echo $! > /tmp/mock-ollama.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OLLAMA_PORT=[0-9]+' /tmp/mock-ollama.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "MOCK_OLLAMA_ENDPOINT=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "✅ mock Ollama listening on :${PORT}"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then
+            echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
+          fi
+
+      - name: Start virtual display (Xvfb)
+        run: |
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb ready on :99 after ${i}s"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ ! -e /tmp/.X11-unix/X99 ]; then
+            echo "❌ Xvfb did not start after 15s"; exit 1
+          fi
+
+      - name: Run every journey via run-journeys-isolated.sh (connect-anthropic sabotaged to fail with its dialog left open)
+        run: |
+          bash scripts/ci/run-journeys-isolated.sh
+          code=$?
+          echo "run-journeys-isolated.sh exit code: ${code} (informational -- real signal is manifest.json presence, checked next)"
+
+      - name: Stop Xvfb (and any stray Pane process)
+        if: always()
+        run: |
+          pkill -f "target/debug/pane" 2>/dev/null || true
+          rm -f /tmp/tauri-playwright.sock
+          if [ -f /tmp/xvfb.pid ]; then kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true; fi
+
+      - name: Stop mock Ollama
+        if: always()
+        run: kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
+
+      - name: "Assert isolation held: connect-anthropic failed (dialog left open), connect-venice + create-an-agent both still passed"
+        run: |
+          overall=0
+
+          if [ -f e2e/journeys-output/connect-anthropic/manifest.json ]; then
+            echo "❌ connect-anthropic: has a manifest.json -- the sabotage didn't take effect, this proof didn't run what it meant to"
+            overall=1
+          elif [ -f e2e/journeys-output/connect-anthropic/failure.json ]; then
+            echo "✅ connect-anthropic: failed as sabotaged (failure.json present, no manifest.json) --"
+            cat e2e/journeys-output/connect-anthropic/failure.json
+          else
+            echo "❌ connect-anthropic: no manifest.json AND no failure.json -- failed for some other reason than the sabotage, or never ran"
+            overall=1
+          fi
+
+          for name in connect-venice create-an-agent; do
+            if [ -f "e2e/journeys-output/${name}/manifest.json" ]; then
+              echo "✅ ${name}: passed (manifest.json present) -- unaffected by connect-anthropic's failure/left-open dialog"
+            else
+              echo "❌ ${name}: NO manifest.json -- connect-anthropic's failure leaked into this journey, isolation did NOT hold"
+              overall=1
+            fi
+          done
+
+          echo "========================================"
+          if [ "$overall" -eq 0 ]; then
+            echo "✅ FAILURE-ISOLATION PROVEN: connect-anthropic failed with its dialog left open, and neither connect-venice nor create-an-agent was affected."
+          else
+            echo "❌ FAILURE-ISOLATION PROOF FAILED -- see ❌ lines above."
+          fi
+          exit "$overall"
+
+      - name: Upload failed journey's screenshot (the left-open dialog) + every journey's output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmp-cov1-proof-isolation-failure-output
+          path: e2e/journeys-output/
+          retention-days: 7
+          if-no-files-found: warn

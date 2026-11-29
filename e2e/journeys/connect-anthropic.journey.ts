@@ -99,8 +99,15 @@ const steps: JourneyStep[] = [
       await tauriPage.fill('[aria-label="API Key"]', 'sk-ant-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');
     },
     check: async (tauriPage) => {
+      // TMP PROOF SABOTAGE (#470 cov1 journey-isolation proof) --
+      // deliberately wrong expected value, never merged. The action
+      // above already clicked Continue and filled the real field, so
+      // this fails AFTER the New Provider modal is genuinely open on
+      // Step 2 with the key filled in -- the same "failed with a dialog
+      // left open" shape PR #493's original bug produced -- proving the
+      // next journey (connect-venice) is unaffected by it.
       expect(await tauriPage.inputValue('[aria-label="API Key"]')).toBe(
-        'sk-ant-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        'TMP-PROOF-SABOTAGE-wrong-value-DOES-NOT-MATCH',
       );
       // Both buttons present and un-clicked -- proves the screen is the
       // setup screen rule 5 caps this journey at, not a result of one.
