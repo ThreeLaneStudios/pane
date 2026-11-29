@@ -279,6 +279,7 @@ jobs:
             ["connect-anthropic"]="onboard-anthropic"
             ["connect-venice"]="onboard-venice"
             ["captain-and-crew"]="captain-and-crew"
+            ["schedule-a-job"]="schedule-a-job"
           )
 
           mkdir -p /tmp/journey-status
