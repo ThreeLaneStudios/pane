@@ -1,0 +1,275 @@
+name: TMP #470 Cov1 proof — journey isolation (order-independence + failed-journey-does-not-leak)
+
+# TEMPORARY PROOF WORKFLOW -- #470 coverage PR 1, fix pass 1 (pane PR
+# #493). Exists only to prove Matt's item 5 for real against the fixed
+# `scripts/ci/run-journeys-isolated.sh` mechanism:
+#   (a) the journeys produce the SAME step images (and the same
+#       manifest.json) when run in a different order.
+#   (b) a journey that fails and leaves a dialog open does not affect
+#       the next journey.
+# Never copied into the real journeys.yml/e2e-linux.yml. Deleted before
+# PR #493 merges -- see /tmp/470-cov1-report.md for the removal
+# checklist.
+#
+# This branch gets TWO commits, each its own proof (same shape PR #495
+# already used for the multi-failure message proof):
+#   1. (this commit) `order-independence-proof` only -- every journey
+#      unmodified. Runs the real e2e/journeys/*.journey.ts set twice,
+#      once in the glob's own natural (alphabetical) order and once in
+#      the reverse order, each time through the SAME
+#      scripts/ci/run-journeys-isolated.sh the real jobs now call. Since
+#      every journey gets a freshly started app and a freshly reseeded
+#      fixture regardless of position, each journey's own manifest.json
+#      and step PNGs should be pixel-identical (compared via
+#      e2e/docs-template/compare-images.ts, the same decoded-pixel
+#      comparison journeys.yml's own unchanged-detection already uses --
+#      no new PNG-decoding code) no matter which order it ran in.
+#   2. (next commit) also adds `failure-isolation-proof`, and sabotages
+#      one check in connect-anthropic's LAST step so it fails AFTER its
+#      action has already opened the New Provider modal to Step 2 and
+#      filled the API Key field -- a real "failed with a dialog left
+#      open" state, the same shape PR #493's original bug produced. That
+#      job runs the real run-journeys-isolated.sh once and asserts
+#      connect-anthropic has no manifest.json (failed, as sabotaged) BUT
+#      connect-venice and create-an-agent both do (passed) -- proving
+#      the failure never reaches the next journey.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/_tmp-470-cov1-proof-isolation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  order-independence-proof:
+    name: "Prove order-independence: same manifest + step images regardless of run order"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file \
+            xvfb \
+            fonts-inter \
+            fonts-noto-color-emoji \
+            fontconfig
+
+      - name: Install CI fonts (Inter + emoji) and alias Apple/Microsoft stacks to Inter
+        run: |
+          sudo mkdir -p /etc/fonts
+          sudo cp e2e/ci-fonts/local.conf /etc/fonts/local.conf
+          fc-cache -f
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build frontend (populates build/, embedded via frontendDist)
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      - name: Start mock Ollama endpoint
+        run: |
+          node e2e/journeys/mock-ollama.mjs > /tmp/mock-ollama.log 2>&1 &
+          echo $! > /tmp/mock-ollama.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OLLAMA_PORT=[0-9]+' /tmp/mock-ollama.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "MOCK_OLLAMA_ENDPOINT=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "✅ mock Ollama listening on :${PORT}"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then
+            echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
+          fi
+
+      - name: Start virtual display (Xvfb)
+        run: |
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb ready on :99 after ${i}s"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ ! -e /tmp/.X11-unix/X99 ]; then
+            echo "❌ Xvfb did not start after 15s"; exit 1
+          fi
+
+      # ORDER A: the glob's own natural order (alphabetical --
+      # connect-anthropic, connect-venice, create-an-agent). This is the
+      # SAME scripts/ci/run-journeys-isolated.sh the real jobs call --
+      # not a reimplementation -- so this proof exercises the actual
+      # fixed mechanism, not a stand-in for it.
+      - name: "ORDER A: run every journey via run-journeys-isolated.sh (natural glob order)"
+        run: |
+          bash scripts/ci/run-journeys-isolated.sh
+          code=$?
+          echo "ORDER A exit code: ${code} (informational)"
+          mkdir -p /tmp/order-a
+          cp -r e2e/journeys-output/. /tmp/order-a/
+          echo "ORDER A output saved. Contents:"
+          ls -la /tmp/order-a/
+
+      # ORDER B: same three journeys, reverse order. Achieved with
+      # numerically-prefixed COPIES of the real journey files, placed
+      # directly alongside the originals in e2e/journeys/ (so their
+      # existing relative imports, `'../fixtures'`/`'./_runner'`, still
+      # resolve correctly -- a subdirectory would break those) and
+      # removed again at the end of this step. Content is byte-identical
+      # to e2e/journeys/*.ts (`diff` asserts this below) -- only the
+      # FILENAME differs, which is all that changes which order the
+      # shell glob and Playwright's own file discovery visit them in;
+      # each file's own `journey.name` field, and therefore its
+      # e2e/journeys-output/<name>/ directory, is unaffected by its
+      # filename. The REAL script (e2e/journeys/*.journey.ts, no reorder
+      # parameter) is never modified by this proof -- this step drives
+      # the same seed/launch/run/stop sequence inline instead.
+      - name: "ORDER B: run every journey, reverse order"
+        run: |
+          set -e
+          cp e2e/journeys/create-an-agent.journey.ts e2e/journeys/1-create-an-agent.journey.ts
+          cp e2e/journeys/connect-venice.journey.ts e2e/journeys/2-connect-venice.journey.ts
+          cp e2e/journeys/connect-anthropic.journey.ts e2e/journeys/3-connect-anthropic.journey.ts
+          diff e2e/journeys/create-an-agent.journey.ts e2e/journeys/1-create-an-agent.journey.ts
+          diff e2e/journeys/connect-venice.journey.ts e2e/journeys/2-connect-venice.journey.ts
+          diff e2e/journeys/connect-anthropic.journey.ts e2e/journeys/3-connect-anthropic.journey.ts
+          echo "✅ renamed copies are byte-identical to the real journey files -- only filenames (and therefore glob order) differ"
+
+          rm -rf e2e/journeys-output
+          for journey_file in e2e/journeys/1-create-an-agent.journey.ts e2e/journeys/2-connect-venice.journey.ts e2e/journeys/3-connect-anthropic.journey.ts; do
+            name=$(basename "$journey_file" .journey.ts | sed -E "s/^[0-9]+-//")
+            echo "=== ORDER B: ${name} ==="
+            rm -rf "$PANE_TEST_ROOT"; mkdir -p "$PANE_TEST_ROOT"
+            (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture)
+            rm -f /tmp/tauri-playwright.sock
+            ./src-tauri/target/debug/pane > "/tmp/pane-order-b-${name}.log" 2>&1 &
+            echo $! > /tmp/pane.pid
+            ready=0
+            for i in $(seq 1 90); do
+              if [ -e /tmp/tauri-playwright.sock ]; then ready=1; break; fi
+              sleep 1
+            done
+            if [ "$ready" -ne 1 ]; then
+              echo "❌ ${name}: socket never came up"; tail -150 "/tmp/pane-order-b-${name}.log"; exit 1
+            fi
+            npx playwright test --config=e2e/playwright.config.ts --project=journeys "$journey_file"
+            kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+            rm -f /tmp/pane.pid /tmp/tauri-playwright.sock
+          done
+          mkdir -p /tmp/order-b
+          cp -r e2e/journeys-output/. /tmp/order-b/
+          echo "ORDER B output saved. Contents:"
+          ls -la /tmp/order-b/
+
+          # Cleanup: remove the renamed copies now that order B has run --
+          # nothing after this step should ever see them.
+          rm -f e2e/journeys/1-create-an-agent.journey.ts e2e/journeys/2-connect-venice.journey.ts e2e/journeys/3-connect-anthropic.journey.ts
+
+      - name: "Compare: each journey's own manifest.json + step images, order A vs order B"
+        run: |
+          overall=0
+          for name in connect-anthropic connect-venice create-an-agent; do
+            echo "--- ${name} ---"
+            a_manifest="/tmp/order-a/${name}/manifest.json"
+            b_manifest="/tmp/order-b/${name}/manifest.json"
+            if [ ! -f "$a_manifest" ] || [ ! -f "$b_manifest" ]; then
+              echo "❌ ${name}: manifest.json missing in order A and/or order B (did the journey fail?)"
+              overall=1
+              continue
+            fi
+            if diff -q "$a_manifest" "$b_manifest" > /dev/null; then
+              echo "✅ ${name}: manifest.json byte-identical regardless of run order"
+            else
+              echo "❌ ${name}: manifest.json DIFFERS between order A and order B"
+              diff "$a_manifest" "$b_manifest" || true
+              overall=1
+            fi
+            for img in "/tmp/order-a/${name}"/*.png; do
+              base=$(basename "$img")
+              b_img="/tmp/order-b/${name}/${base}"
+              if [ ! -f "$b_img" ]; then
+                echo "❌ ${name}/${base}: missing from order B"
+                overall=1
+                continue
+              fi
+              if node e2e/docs-template/compare-images.ts "$img" "$b_img"; then
+                echo "✅ ${name}/${base}: pixel-identical regardless of run order"
+              else
+                echo "❌ ${name}/${base}: DIFFERS between order A and order B"
+                overall=1
+              fi
+            done
+          done
+          echo "========================================"
+          if [ "$overall" -eq 0 ]; then
+            echo "✅ ORDER-INDEPENDENCE PROVEN: every journey produced the same manifest and the same step images in both run orders."
+          else
+            echo "❌ ORDER-INDEPENDENCE PROOF FAILED -- see ❌ lines above."
+          fi
+          exit "$overall"
+
+      - name: Stop Xvfb (and any stray Pane process)
+        if: always()
+        run: |
+          pkill -f "target/debug/pane" 2>/dev/null || true
+          rm -f /tmp/tauri-playwright.sock
+          if [ -f /tmp/xvfb.pid ]; then kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true; fi
+
+      - name: Stop mock Ollama
+        if: always()
+        run: kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
+
+      - name: Upload both orders' journey output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmp-cov1-proof-isolation-order-output
+          path: |
+            /tmp/order-a/
+            /tmp/order-b/
+          retention-days: 7
+          if-no-files-found: warn
