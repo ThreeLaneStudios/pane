@@ -597,8 +597,8 @@ jobs:
       # #470 Coverage PR 2 fix 3: generalized from a single hardcoded
       # `create-an-agent`-only artifact to a glob over the whole
       # e2e/journeys-output/ parent directory -- every journey this repo
-      # has today (create-an-agent, connect-anthropic, connect-venice,
-      # create-a-sheet) or ever adds lands in this one artifact with no
+      # has today (create-an-agent, connect-anthropic, connect-venice)
+      # or ever adds lands in this one artifact with no
       # per-journey `name:`/`path:` entry anywhere in this file.
       # `run-journeys-isolated.sh` (which this job already calls) writes
       # one subdirectory per journey under this exact parent, discovered
