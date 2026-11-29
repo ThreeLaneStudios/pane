@@ -163,6 +163,9 @@
   let newSessionBtnEl: HTMLButtonElement | null = $state(null);
 
   async function handleNewSession() {
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation.
+    console.log(`[PROOF503][FE][SessionsDrawer.handleNewSession] invoked (New Session button) ts=${Date.now()}`);
     try {
       const [agents, connections] = await Promise.all([getAgents(), listRuntimeConnections()]);
       pickerAgents = filterConnectedAgents(agents, connections);
@@ -173,9 +176,16 @@
   }
 
   async function handleAgentPicked(agentId: string, crewAgentIds: string[]) {
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation. This is onConfirm from
+    // NewSessionSheet -- the sheet's own handleStart() log is the FIRST
+    // trigger point; this one confirms the call actually reached the
+    // create path's FE entry.
+    console.log(`[PROOF503][FE][SessionsDrawer.handleAgentPicked] invoked ts=${Date.now()} agentId=${agentId} crewCount=${crewAgentIds.length}`);
     agentPickerOpen = false;
     try {
       const session = await apiCreateSessionWithCrew('workspace', agentId, crewAgentIds);
+      console.log(`[PROOF503][FE][SessionsDrawer.handleAgentPicked] apiCreateSessionWithCrew resolved ts=${Date.now()} sessionId=${session.id}`);
       await Promise.all([loadAllSessions(), loadAllAgents()]);
       onSessionSwitch(session);  // required — no optional chain (#395 fix)
     } catch (e) {

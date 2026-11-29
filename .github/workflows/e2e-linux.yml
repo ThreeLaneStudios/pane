@@ -570,6 +570,23 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+      # TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- NOT part
+      # of the permanent pipeline; remove this step with the rest of this
+      # PR's instrumentation. run-journeys-isolated.sh (unchanged by this
+      # PR) writes one backend log PER journey PER attempt to
+      # /tmp/pane-test-<journey>-attempt<N>.log -- those files otherwise
+      # never leave the runner (only the single smoke-step /tmp/pane-test.log
+      # above is uploaded). This is the only way the `[PROOF503][BE]` eprintln!
+      # lines (chat.rs) survive long enough to read after the run.
+      - name: TEMP PROOF — upload per-journey Pane process logs (pane-test-<journey>-attempt<N>.log)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof503-per-journey-pane-logs
+          path: /tmp/pane-test-*-attempt*.log
+          retention-days: 14
+          if-no-files-found: warn
+
       - name: Upload Playwright HTML report
         if: always()
         uses: actions/upload-artifact@v4

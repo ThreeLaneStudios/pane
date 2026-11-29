@@ -12451,6 +12451,13 @@ pub fn create_session(
     agent_id: String,
     db: State<'_, DbState>,
 ) -> Result<Session, String> {
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation. This command is NOT on the New
+    // Session sheet's call path (that's create_session_with_crew below) --
+    // logged anyway so a call here would be visibly attributable, not
+    // silently mistaken for the sheet's own create.
+    let proof503_ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    eprintln!("[PROOF503][BE][create_session] called ts={} project_id={} agent_id={}", proof503_ts, project_id, agent_id);
     eprintln!(
         "[create_session] called with project_id={}, agent_id={}",
         project_id, agent_id
@@ -12535,6 +12542,14 @@ pub(crate) fn create_session_internal(
         .map_err(|e| format!("create_session_internal COMMIT: {}", e))?;
 
     let session = load_session_by_id(conn, &session_id)?;
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation. The ONE real INSERT path every
+    // create_session*/get_or_create_active_session_id caller funnels through
+    // (get_or_create_active_session_id has its own separate INSERT, logged
+    // at its own call site above -- this one only covers THIS function's
+    // own INSERT, i.e. create_session / create_session_with_crew callers).
+    let proof503_ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    eprintln!("[PROOF503][BE][create_session_internal] INSERT committed ts={} session_id={} origin={} promote={} project_id={}", proof503_ts, session_id, origin, promote, project_id);
     eprintln!(
         "[create_session_internal] Created session id={} origin={} promote={} for surface={}",
         session_id, origin, promote, project_id
@@ -12579,6 +12594,12 @@ pub fn create_session_with_crew(
     crew_agent_ids: Vec<String>,
     db: State<'_, DbState>,
 ) -> Result<Session, String> {
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation. THIS is the New Session sheet's own
+    // Start-button create path (SessionsDrawer.svelte handleAgentPicked ->
+    // api.createSessionWithCrew -> here).
+    let proof503_ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    eprintln!("[PROOF503][BE][create_session_with_crew] called (Start-session button path) ts={} project_id={} agent_id={} crew_count={}", proof503_ts, project_id, agent_id, crew_agent_ids.len());
     eprintln!(
         "[create_session_with_crew] called with project_id={}, agent_id={}, crew_count={}",
         project_id, agent_id, crew_agent_ids.len()
@@ -12938,6 +12959,15 @@ pub(crate) fn get_or_create_active_session_id(
     conn: &rusqlite::Connection,
     project_id: &str,
 ) -> Result<String, String> {
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation. This is the single most important
+    // instrumentation point for Matt's objection: this function is a
+    // get-OR-CREATE lazy safety net, called from `get_active_session`
+    // (invoked by Home's own `ChatSidebar.resolveHomeBoundAgent` load path,
+    // NOT just the Start-session button) -- it is the live alternative
+    // hypothesis for a session appearing before the button is ever clicked.
+    let proof503_ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    eprintln!("[PROOF503][BE][get_or_create_active_session_id] called ts={} project_id={}", proof503_ts, project_id);
     // Try to find the existing active session
     let existing: Option<String> = conn
         .query_row(
@@ -12949,6 +12979,8 @@ pub(crate) fn get_or_create_active_session_id(
         .map_err(|e| format!("get_or_create_active_session_id query: {}", e))?;
 
     if let Some(id) = existing {
+        let proof503_ts2 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        eprintln!("[PROOF503][BE][get_or_create_active_session_id] FOUND existing active session, no create -- ts={} project_id={} session_id={}", proof503_ts2, project_id, id);
         return Ok(id);
     }
 
@@ -12981,6 +13013,11 @@ pub(crate) fn get_or_create_active_session_id(
     conn.execute("COMMIT", [])
         .map_err(|e| format!("get_or_create_active_session_id COMMIT: {}", e))?;
 
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation.
+    let proof503_ts3 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    eprintln!("[PROOF503][BE][get_or_create_active_session_id] CREATED new session (no existing active row found) -- ts={} project_id={} new_session_id={} bound_to_default_agent={:?}", proof503_ts3, project_id, new_id, default_agent_id);
+
     Ok(new_id)
 }
 
@@ -12989,6 +13026,8 @@ pub(crate) fn get_or_create_active_session_id(
 /// This replaces get_or_create_thread. NEVER returns nothing.
 #[tauri::command]
 pub fn get_active_session(project_id: String, db: State<'_, DbState>) -> Result<Session, String> {
+    let proof503_ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    eprintln!("[PROOF503][BE][get_active_session] called ts={} project_id={}", proof503_ts, project_id);
     eprintln!("[get_active_session] called with project_id={}", project_id);
     let conn =
         db.0.lock()

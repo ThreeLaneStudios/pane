@@ -225,6 +225,10 @@
   });
 
   onMount(() => {
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation. Marks the exact moment Home's own
+    // onMount fires, for correlating against any session-create log line.
+    console.log(`[PROOF503][FE][+page.onMount] fired ts=${Date.now()}`);
     checkOnboarding();
 
     // Listen for template shortcut from Editor (TipTap intercepts Cmd+Shift+T)
@@ -287,6 +291,7 @@
 
       try {
         // Initialize canvas to home state immediately (no filesystem reads)
+        console.log(`[PROOF503][FE][+page.onMount] calling navigateTo({view:'home'}) ts=${Date.now()}`);
         navigateTo({ view: 'home' });
       } catch (e) {
         console.error('Failed to initialize:', e);

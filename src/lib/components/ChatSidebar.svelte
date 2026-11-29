@@ -260,6 +260,12 @@
   async function resolveHomeBoundAgent(): Promise<void> {
     const threadId = $activeChatThreadId;
     const onHome = isHomeSurface;
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation. This is Home's OWN load path (fires
+    // whenever $activeChatThreadId/isHomeSurface change, including app boot
+    // nav-to-home) -- the specific alternative-create hypothesis in play,
+    // separate from the Start-session button's own handler below.
+    console.log(`[PROOF503][FE][ChatSidebar.resolveHomeBoundAgent] fired ts=${Date.now()} onHome=${onHome} threadId=${threadId}`);
     if (!onHome || !threadId) {
       homeReadOnlyState = null;
       homeBoundAgentName = null;
@@ -279,8 +285,13 @@
     // flight (same false-null-vs-not-loaded ambiguity this fix targets,
     // just on session switch instead of session open).
     homeAgentsLoaded = false;
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation. The exact get-or-create call Home's
+    // own load path makes, independent of the Start-session button.
+    console.log(`[PROOF503][FE][ChatSidebar.resolveHomeBoundAgent] about to call sessionStore.getActiveSession('workspace') ts=${Date.now()} threadId=${threadId}`);
     try {
       const session = await sessionStore.getActiveSession('workspace');
+      console.log(`[PROOF503][FE][ChatSidebar.resolveHomeBoundAgent] sessionStore.getActiveSession('workspace') returned ts=${Date.now()} sessionId=${session.id}`);
       // Staleness guard: bail if the thread changed again while this
       // resolution was in flight (rapid nav), or if the surface's active
       // session doesn't match the thread id we keyed off (race between NAV

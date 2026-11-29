@@ -113,6 +113,14 @@
   });
 
   function handleStart() {
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation. Logged FIRST, synchronously, before
+    // the defensive guard below -- this is the earliest possible point to
+    // see every actual invocation of this handler, including one a second
+    // real/synthetic click event might fire while a prior call is still
+    // in-flight (no re-entrancy guard exists today -- see PR #503's own
+    // diagnosis comment).
+    console.log(`[PROOF503][FE][NewSessionSheet.handleStart] invoked ts=${Date.now()} selectedCaptainId=${selectedCaptainId}`);
     if (!selectedCaptainId) return; // defensive guard only — Start has no `disabled` binding (always enabled, per design)
     const crewArr = isOpenClawCaptain ? [] : Array.from(selectedCrew);
     onConfirm(selectedCaptainId, crewArr);

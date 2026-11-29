@@ -1213,6 +1213,10 @@ export async function listArchivedProjects(): Promise<Project[]> {
  * required, chosen via the New Session agent picker (default preselected).
  */
 export async function createSession(projectId: string, agentId: string): Promise<Session> {
+  // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with the
+  // rest of this instrumentation. FE-side invocation log for the create_session
+  // path -- timestamp + trigger (this function's own caller chain).
+  console.log(`[PROOF503][FE][createSession] invoke start ts=${Date.now()} projectId=${projectId} agentId=${agentId}`);
   return invoke('create_session', { projectId, agentId }) as Promise<Session>;
 }
 
@@ -1225,6 +1229,10 @@ export async function createSession(projectId: string, agentId: string): Promise
  * sent (`create_session_with_crew`, `ai/chat.rs`).
  */
 export async function createSessionWithCrew(projectId: string, agentId: string, crewAgentIds: string[]): Promise<Session> {
+  // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with the
+  // rest of this instrumentation. FE-side invocation log for the
+  // create_session_with_crew path -- timestamp + trigger.
+  console.log(`[PROOF503][FE][createSessionWithCrew] invoke start ts=${Date.now()} projectId=${projectId} agentId=${agentId} crewCount=${crewAgentIds.length}`);
   return invoke('create_session_with_crew', { projectId, agentId, crewAgentIds }) as Promise<Session>;
 }
 
@@ -1278,6 +1286,13 @@ export async function renameSession(sessionId: string, title: string): Promise<v
  * Replaces getOrCreateThread. Never returns null.
  */
 export async function getActiveSession(projectId: string): Promise<Session> {
+  // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with the
+  // rest of this instrumentation. This is the "live alternative hypothesis"
+  // boundary call: get_active_session is a get-OR-CREATE lazy safety net
+  // (chat.rs get_or_create_active_session_id) -- logging every call so a
+  // Home-load-triggered call that silently creates a session is visible,
+  // not just the explicit New Session button's own create path.
+  console.log(`[PROOF503][FE][getActiveSession] invoke start ts=${Date.now()} projectId=${projectId}`);
   return invoke('get_active_session', { projectId }) as Promise<Session>;
 }
 

@@ -55,6 +55,11 @@
 // checks is the real screen the real click path reaches.
 import { test, expect } from '../fixtures';
 import { runJourney, type JourneyStep, type Journey } from './_runner';
+// TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- this import
+// and every call site below must be removed in pass 2, along with
+// _proof503-measure.ts itself. See that file's own header for the full
+// reasoning and /tmp/470-cov3-proof-report.md for the handoff.
+import { measureBoth } from './_proof503-measure';
 
 const PREREQUISITE = `**Before you start:** connect a provider in Settings › AI.`;
 
@@ -81,15 +86,38 @@ const steps: JourneyStep[] = [
     title: `Open New Session.`,
     caption: `Back on Home, open Sessions and click “New Session.” Pick a captain to run it — Scout is already selected — and add crew here too, if you have any to hand off jobs to.`,
     action: async (tauriPage) => {
+      // TEMP PROOF (PR #503 runtime session-count proof, pass 1): baseline
+      // BEFORE Home has even loaded — still on the Settings screen. If
+      // this is already non-zero, the seeded fixture itself (not Home's
+      // load, not the button) put a row there, which would be a third
+      // explanation distinct from both of Matt's and Reed's.
+      await measureBoth(tauriPage, 'T0-still-on-settings-before-home-nav');
+
       // Leave Settings — `<Sidebar>`'s own "Home" nav button is mounted
       // unconditionally (outside the view-specific main/chat area), so
       // it's reachable from any screen.
       await tauriPage.getByTitle('Home').click();
+
+      // TEMP PROOF (PR #503 runtime session-count proof, pass 1): Home has
+      // now mounted (ChatSidebar included) — this is BEFORE the Sessions
+      // drawer or the New Session sheet have been touched at all. This is
+      // the exact moment that proves or disproves the live alternative
+      // hypothesis: does Home's own load path (ChatSidebar.
+      // resolveHomeBoundAgent -> sessionStore.getActiveSession('workspace')
+      // -> get_or_create_active_session_id, chat.rs) silently create a
+      // session before the user ever opens the picker?
+      await measureBoth(tauriPage, 'T1-after-home-nav-before-sessions-drawer');
+
       // SessionsDrawer only mounts on Home, closed by default — this is
       // the real click path a reader takes to reach it.
       await tauriPage.getByTitle('Open Sessions').click();
       await tauriPage.getByTitle('New Session').click();
       await tauriPage.waitForSelector('[data-testid="ns-sheet"]', 10000);
+
+      // TEMP PROOF (PR #503 runtime session-count proof, pass 1): the sheet
+      // is open, Start has not been clicked yet — this is the count Matt's
+      // objection says must be MEASURED here, not assumed from the seed.
+      await measureBoth(tauriPage, 'T2-sheet-open-before-start-click');
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('[data-testid="ns-sheet"]')).toBe(true);
@@ -107,9 +135,29 @@ const steps: JourneyStep[] = [
     title: `Your session is ready.`,
     caption: `Click “Start session.” Pane starts a new chat with your chosen captain, shown with the session in the list.`,
     action: async (tauriPage) => {
+      // TEMP PROOF (PR #503 runtime session-count proof, pass 1): the
+      // literal "immediately before the click" measurement the brief asks
+      // for — identical moment to T2 above (re-measured here, directly
+      // adjacent to the click, in case anything happened between steps).
+      await measureBoth(tauriPage, 'A-immediately-before-start-click');
+
       await tauriPage.click('[data-testid="ns-start-btn"]');
+
+      // TEMP PROOF (PR #503 runtime session-count proof, pass 1): the
+      // instant tauriPage.click() itself resolves — the click's own
+      // synchronous handler (handleStart -> onConfirm -> handleAgentPicked)
+      // has started, but handleAgentPicked's own await apiCreateSessionWithCrew
+      // may not have resolved yet (race, logged honestly either way).
+      await measureBoth(tauriPage, 'B-immediately-after-click-returns-raw');
+
       await tauriPage.getByPlaceholder('Message your agents…').waitFor(10000);
       await tauriPage.waitForSelector('[data-testid="session-row-crew-cluster"]', 10000);
+
+      // TEMP PROOF (PR #503 runtime session-count proof, pass 1): the
+      // literal "immediately after the click" moment — the create path has
+      // settled (composer open, the new row's own crew-cluster chip
+      // rendered) — this is the state step 3's own screenshot captures.
+      await measureBoth(tauriPage, 'C-after-click-settled-composer-and-row-visible');
     },
     check: async (tauriPage) => {
       // The sheet is gone — this is the real post-start screen, not a

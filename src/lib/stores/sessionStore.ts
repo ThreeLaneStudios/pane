@@ -238,8 +238,12 @@ function createSessionStore() {
    * (lazy safety net — never returns null). Updates the store.
    */
   async function getActiveSession(projectId: string): Promise<Session> {
+    // TEMP PROOF (PR #503 runtime session-count proof, pass 1) -- remove with
+    // the rest of this instrumentation.
+    console.log(`[PROOF503][FE][sessionStore.getActiveSession] called ts=${Date.now()} projectId=${projectId}`);
     try {
       const session = await apiGetActiveSession(projectId);
+      console.log(`[PROOF503][FE][sessionStore.getActiveSession] resolved ts=${Date.now()} projectId=${projectId} sessionId=${session.id}`);
       update(s => ({
         ...s,
         activeSession: session,
