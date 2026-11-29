@@ -570,6 +570,29 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+      # #503 round 2, item 4: permanent now -- a prior TEMP PROOF branch
+      # (PR #503 pass 1's own proof commit, since discarded) added this
+      # same upload step to answer Matt's objection that PR #503's first
+      # diagnosis read seed_journey_fixture.rs instead of measuring the
+      # real app, and had nothing to measure against because per-journey
+      # Pane logs were never uploaded before that point -- only the
+      # single smoke-step log above ever left the runner.
+      # `run-journeys-isolated.sh` (unchanged by this step) already
+      # writes one backend log PER journey PER attempt to
+      # `/tmp/pane-test-<journey>-attempt<N>.log`; this just keeps all of
+      # them instead of discarding them with the runner. warn, not error
+      # -- a journey that fails before its own Pane process ever starts
+      # (e.g. the seed step failing) legitimately produces zero matching
+      # files for that journey, which must not fail this step.
+      - name: Upload per-journey Pane process logs (pane-test-<journey>-attempt<N>.log)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pane-journey-process-logs
+          path: /tmp/pane-test-*-attempt*.log
+          retention-days: 14
+          if-no-files-found: warn
+
       - name: Upload Playwright HTML report
         if: always()
         uses: actions/upload-artifact@v4

@@ -8,6 +8,13 @@
 //! REAL `create_local_agent` command, run before the app launches. No
 //! committed database file, no hand-written SQL.
 //!
+//! #503 round 2 (item 3): a second seeded agent ("Juno", a crew
+//! candidate) is added below the same way -- through `upsert_agent`, the
+//! other real, already-shipped agent-creation command, never raw SQL
+//! either. See that addition's own comment (below, where it's called) for
+//! why `upsert_agent` and not a second `create_local_agent` call: the
+//! latter would steal `is_default` away from Scout.
+//!
 //! Why this is a `#[cfg(test)]` lib unit test and not a `tests/*.rs` Cargo
 //! integration test: every `mod` in `lib.rs` is private (`mod agents;`, not
 //! `pub mod agents;`), and `lib.rs` has no `pub use` re-exports at all — so
@@ -103,7 +110,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::agents::{create_local_agent, CreateLocalAgentRequest};
+    use crate::agents::{create_local_agent, upsert_agent, CreateAgentRequest, CreateLocalAgentRequest};
     use crate::database::{self, DbState};
     use rusqlite::Connection;
     use std::path::PathBuf;
@@ -233,6 +240,71 @@ mod tests {
             "seeded agent must have a non-NULL runtime_type (onboarding gate's exact requirement)"
         );
 
+        // Step 2b (#503 round 2, item 3): a second seeded agent, a real
+        // crew candidate -- so the `captain-and-crew` journey shows an
+        // actual crew pick instead of describing an empty crew section's
+        // hypothetical "if you have any" (Matt's ruling, PR #503 round
+        // 2). Added via `upsert_agent`, never raw SQL, and deliberately
+        // NOT `create_local_agent` again: `create_local_agent_impl`'s own
+        // "Single transaction -- demote current default, INSERT new
+        // agent as default" step unconditionally demotes whichever row
+        // currently holds `is_default=1` and promotes its own new row --
+        // calling it a second time here would steal `is_default` away
+        // from Scout, which `create-an-agent`, `connect-anthropic` and
+        // `connect-venice` (every other journey sharing this one fixture)
+        // also depend on staying the pre-selected default/captain.
+        // `upsert_agent`'s INSERT never touches another row's
+        // `is_default` and defaults its own to `false` when the request
+        // omits it (`request.is_default.unwrap_or(false)`, agents.rs) --
+        // exactly "add a second agent" with no side effect on the first.
+        // `is_active` isn't in `upsert_agent`'s INSERT column list at all;
+        // it rides the `ai_agents` table's own `is_active INTEGER NOT
+        // NULL DEFAULT 1` (confirmed against the schema in this same
+        // crate's test fixtures), so the new row is active without this
+        // function writing that column itself.
+        //
+        // "Juno", not another "Scout"-adjacent name -- reads like a real
+        // second teammate in the eventual docs screenshot, same "a real
+        // user would actually give this" bar `create_local_agent`'s own
+        // "Scout" rename comment above already sets. Same runtime_type
+        // ('ollama') as Scout so it rides the exact same already-seeded
+        // connection (`ollama_endpoint`, below) and actually surfaces as a
+        // connected crew candidate in `NewSessionSheet.svelte`'s picker --
+        // a different, unconnected runtime_type would never appear there
+        // at all, defeating the point of seeding it.
+        let db_state_crew = app.state::<DbState>();
+        let crew_agent = upsert_agent(
+            CreateAgentRequest {
+                name: "Juno".to_string(),
+                role: None,
+                description: None,
+                model: Some("llama3.2".to_string()), // CI-ALLOW: hardcoded-model
+                is_default: None,
+                workspace_path: None,
+                source: Some("ai_created".to_string()),
+                runtime_type: Some("ollama".to_string()),
+            },
+            db_state_crew,
+        )
+        .expect("seed_journey_fixture: upsert_agent (crew candidate) failed");
+
+        assert!(
+            !crew_agent.is_default,
+            "crew candidate must NOT be is_default -- Scout must stay the pre-selected captain \
+             every other journey sharing this fixture also depends on"
+        );
+        assert!(
+            crew_agent.is_active,
+            "crew candidate must be is_active=1 (ai_agents table DEFAULT) so it actually appears \
+             as a connected crew candidate, not merely exist as a row"
+        );
+        assert_eq!(
+            crew_agent.runtime_type.as_deref(),
+            Some("ollama"),
+            "crew candidate must share Scout's runtime_type -- a different, unconnected runtime \
+             would never surface in NewSessionSheet's picker at all"
+        );
+
         // Step 3: ollama_endpoint -- a plain ai_settings write, the same
         // lighter-weight mechanism dozens of existing unit tests already
         // use (e.g. ai/runtime_resolution.rs, ai/scheduler.rs). The
@@ -276,6 +348,23 @@ mod tests {
             eprintln!(
                 "[seed_journey_fixture] seeded ai_agents row: id={id} name={name} is_default={is_default} \
                  is_active={is_active} runtime_type={runtime_type:?} (db={test_db})"
+            );
+
+            // Same proof-of-seed readback for the crew candidate (#503
+            // round 2, item 3) -- a CI log should show both seeded rows
+            // unconditionally, not just Scout's.
+            let (crew_id, crew_name, crew_is_default, crew_is_active, crew_runtime_type):
+                (String, String, i64, i64, Option<String>) = conn_guard
+                .query_row(
+                    "SELECT id, name, is_default, is_active, runtime_type FROM ai_agents WHERE id = ?1",
+                    [&crew_agent.id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .expect("seed_journey_fixture: readback of seeded crew ai_agents row failed");
+            eprintln!(
+                "[seed_journey_fixture] seeded crew ai_agents row: id={crew_id} name={crew_name} \
+                 is_default={crew_is_default} is_active={crew_is_active} \
+                 runtime_type={crew_runtime_type:?} (db={test_db})"
             );
         }
     }
