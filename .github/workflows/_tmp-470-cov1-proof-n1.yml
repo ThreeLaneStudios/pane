@@ -1,0 +1,500 @@
+name: TMP #470 Cov1 proof — N1 publish path (discovery/artifact-naming/template-loop/site-PR/nav-sync/unchanged-detection)
+
+# TEMPORARY PROOF WORKFLOW -- #470 coverage PR 1 (feat/470-coverage-providers).
+# Exists only to prove the N>1 publish path (journeys.yml's `publish` job)
+# for real, since triggering that job for real requires `workflow_dispatch`
+# (actions:write -- this PAT doesn't have it, confirmed: `gh workflow run
+# journeys.yml` -> 403) or a real `vX.Y.Z` release tag (which would ALSO
+# fire release-publish.yml's real build/sign/notarize pipeline -- not done
+# here). This file duplicates the `publish` job's own steps verbatim
+# (build/seed/launch, run every journey, generate pages, stage the
+# takeover, nav-sync, diff-check, open the cross-repo PR) under a
+# self-scoped `pull_request` trigger instead, so it can run without either
+# of those. It is deleted before this PR merges -- see
+# /tmp/470-cov1-report.md for the removal checklist. Never copied into the
+# real journeys.yml.
+#
+# Runs the whole sequence TWICE in one job (same already-running Pane
+# process, same paneapp-ai-site checkout, no second clone):
+#   - Pass 1: proves discovery (glob finds all 3 journeys, no list),
+#     per-journey artifact naming (distinct e2e/journeys-output/<name>/ +
+#     e2e/docs-template-output/<slug>/ dirs, no collisions), the template
+#     loop (generates 3 pages), nav-sync (ADDED for the two brand-new
+#     entries, NOACTION for create-an-agent's already-correct "Create an
+#     agent" title -- the no-op Matt named explicitly), and opens a real
+#     (clearly-marked TEST, not for merge) PR against paneapp-ai
+#     containing several new pages.
+#   - Pass 2: reruns the same journeys against the same unchanged app and
+#     regenerates pages into the SAME output paths, then stages again
+#     against the SAME local paneapp-ai-site working tree pass 1 just
+#     wrote (no new checkout) -- a page/image is "changed" only if its
+#     DECODED PIXELS differ from what's already there. Since pass 1
+#     already staged the real content and nothing in the app changed
+#     between passes, pass 2 is expected to find zero changes for ALL
+#     THREE journeys -- the "nothing changed, no page marked modified"
+#     demonstration, proved against the real compare-images.ts/sync-nav.ts
+#     code, not a mock. Also diffs pass 1's and pass 2's manifest.json
+#     files byte-for-byte (determinism, generator run twice).
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/_tmp-470-cov1-proof-n1.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: Prove N1 publish path (two passes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file \
+            xvfb \
+            fonts-inter \
+            fonts-noto-color-emoji \
+            fontconfig
+
+      - name: Install CI fonts (Inter + emoji) and alias Apple/Microsoft stacks to Inter
+        run: |
+          sudo mkdir -p /etc/fonts
+          sudo cp e2e/ci-fonts/local.conf /etc/fonts/local.conf
+          fc-cache -f
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build frontend (populates build/, embedded via frontendDist)
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      - name: Start mock Ollama endpoint
+        run: |
+          node e2e/journeys/mock-ollama.mjs > /tmp/mock-ollama.log 2>&1 &
+          echo $! > /tmp/mock-ollama.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OLLAMA_PORT=[0-9]+' /tmp/mock-ollama.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "MOCK_OLLAMA_ENDPOINT=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "✅ mock Ollama listening on :${PORT}"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then
+            echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
+          fi
+
+      - name: Seed journey fixture (so Pane starts past onboarding)
+        working-directory: src-tauri
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          cargo test --lib seed_journey_fixture -- --ignored --nocapture
+
+      - name: Start Pane under Xvfb, wait for the test socket
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          rm -f /tmp/tauri-playwright.sock
+          GDK_SCALE=2 xvfb-run --auto-servernum --server-args="-screen 0 2560x1700x24" \
+            ./src-tauri/target/debug/pane > /tmp/pane-test.log 2>&1 &
+          echo $! > /tmp/pane.pid
+          echo "Pane starting (PID $(cat /tmp/pane.pid)), waiting for test socket..."
+          for i in $(seq 1 90); do
+            if [ -e /tmp/tauri-playwright.sock ]; then
+              echo "✅ test socket ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+          if [ ! -e /tmp/tauri-playwright.sock ]; then
+            echo "❌ test socket not found after 90s"
+            tail -150 /tmp/pane-test.log
+            exit 1
+          fi
+
+      # ============================= PASS 1 =============================
+      - name: "PASS 1: Run every journey (e2e/journeys/*.journey.ts -- discovery proof)"
+        run: |
+          set +e
+          npx playwright test --config=e2e/playwright.config.ts --project=journeys --workers=1
+          code=$?
+          echo "PASS 1 Playwright journeys exit code: ${code} (informational -- real signal is manifest.json presence)"
+          ls -la e2e/journeys-output/ || true
+          exit 0
+
+      - name: "PASS 1: Generate docs pages for every journey that produced a manifest (template-loop proof)"
+        id: generate_p1
+        run: |
+          set -e
+          declare -A JOURNEY_SLUGS=(
+            ["create-an-agent"]="creating-an-agent"
+            ["connect-anthropic"]="onboard-anthropic"
+            ["connect-venice"]="onboard-venice"
+          )
+          mkdir -p /tmp/journey-status
+          : > /tmp/journey-status/built.txt
+          : > /tmp/journey-status/skipped.txt
+          for journey_file in e2e/journeys/*.journey.ts; do
+            name=$(basename "$journey_file" .journey.ts)
+            manifest="e2e/journeys-output/${name}/manifest.json"
+            if [ ! -f "$manifest" ]; then
+              echo "⏭️  ${name}: no manifest.json -- journey failed, its page is skipped"
+              echo "$name" >> /tmp/journey-status/skipped.txt
+              continue
+            fi
+            slug="${JOURNEY_SLUGS[$name]:-}"
+            if [ -z "$slug" ]; then
+              echo "❌ ${name}: produced a manifest but has no entry in JOURNEY_SLUGS"
+              exit 1
+            fi
+            echo "✅ ${name}: manifest found, generating docs page for slug '${slug}'"
+            node e2e/docs-template/generate.ts \
+              --manifest "$manifest" \
+              --slug "$slug" \
+              --out "e2e/docs-template-output/${slug}"
+            echo "${name}:${slug}" >> /tmp/journey-status/built.txt
+          done
+          built_count=$(wc -l < /tmp/journey-status/built.txt | tr -d ' ')
+          skipped_count=$(wc -l < /tmp/journey-status/skipped.txt | tr -d ' ')
+          echo "built_count=${built_count}" >> "$GITHUB_OUTPUT"
+          echo "skipped_count=${skipped_count}" >> "$GITHUB_OUTPUT"
+          echo "PASS 1 — Built: ${built_count}, skipped: ${skipped_count} (expect 3 built, 0 skipped — proves discovery + template loop)"
+
+      - name: "PASS 1: Save journeys-output + docs-template-output aside (for pass 2 determinism diff)"
+        run: |
+          mkdir -p /tmp/pass1-journeys-output /tmp/pass1-docs-template-output
+          cp -r e2e/journeys-output/. /tmp/pass1-journeys-output/
+          cp -r e2e/docs-template-output/. /tmp/pass1-docs-template-output/
+
+      - name: Mint paneapp-ai installation token (write, scoped, ephemeral)
+        id: paneapp-ai-write-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.DOCS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DOCS_APP_PRIVATE_KEY }}
+          repositories: paneapp-ai
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout paneapp-ai (release) -- write, ephemeral, branch only
+        uses: actions/checkout@v4
+        with:
+          repository: ThreeLaneStudios/paneapp-ai
+          ref: release
+          path: paneapp-ai-site
+          token: ${{ steps.paneapp-ai-write-token.outputs.token }}
+
+      - name: Compute TEST publish branch name (never the real docs-publish/* names)
+        id: branch
+        run: echo "name=test-470-cov1-proof-publish" >> "$GITHUB_OUTPUT"
+
+      - name: "PASS 1: Stage the takeover (page, images, nav.ts) -- pixel-compared"
+        working-directory: paneapp-ai-site
+        run: |
+          set -e
+          git checkout -b "${{ steps.branch.outputs.name }}"
+          : > /tmp/journey-status/changed.txt
+          : > /tmp/journey-status/unchanged.txt
+          : > /tmp/nav-entries.jsonl
+          while IFS=: read -r journey_name slug; do
+            [ -z "$journey_name" ] && continue
+            echo "Staging ${journey_name} -> docs/${slug}"
+            manifest="../e2e/journeys-output/${journey_name}/manifest.json"
+            journey_changed=0
+            mkdir -p "src/routes/docs/${slug}"
+            new_page="../e2e/docs-template-output/${slug}/+page.svelte"
+            dest_page="src/routes/docs/${slug}/+page.svelte"
+            if [ -f "$dest_page" ] && cmp -s "$new_page" "$dest_page"; then
+              echo "  +page.svelte: unchanged"
+            else
+              cp "$new_page" "$dest_page"
+              git add "$dest_page"
+              journey_changed=1
+              echo "  +page.svelte: changed, staged"
+            fi
+            mkdir -p "static/assets/tutorials/${slug}"
+            for new_image in "../e2e/docs-template-output/${slug}/images/"*.png; do
+              image_name=$(basename "$new_image")
+              dest_image="static/assets/tutorials/${slug}/${image_name}"
+              if node ../e2e/docs-template/compare-images.ts "$dest_image" "$new_image" 2>/tmp/compare-stderr.txt; then
+                echo "  ${image_name}: unchanged (same decoded pixels)"
+              else
+                compare_exit=$?
+                if [ "$compare_exit" -eq 2 ]; then
+                  echo "❌ ${image_name}: compare-images.ts hard-failed:"; cat /tmp/compare-stderr.txt; exit 1
+                fi
+                cat /tmp/compare-stderr.txt
+                cp "$new_image" "$dest_image"
+                git add "$dest_image"
+                journey_changed=1
+              fi
+            done
+            href="/docs/${slug}"
+            node -e "
+              const m = require('$manifest');
+              console.log(JSON.stringify({ href: '$href', title: m.title, docsSection: m.docsSection }));
+            " >> /tmp/nav-entries.jsonl
+            if [ "$journey_changed" = "1" ]; then
+              echo "${journey_name}:${slug}" >> /tmp/journey-status/changed.txt
+            else
+              echo "${journey_name}:${slug}" >> /tmp/journey-status/unchanged.txt
+            fi
+          done < /tmp/journey-status/built.txt
+
+          node ../e2e/docs-template/sync-nav.ts --nav src/lib/docs/nav.ts --entries /tmp/nav-entries.jsonl \
+            > /tmp/nav-sync-output.txt
+          echo "---- nav-sync output (PASS 1) ----"
+          cat /tmp/nav-sync-output.txt
+          if grep -qE '^nav\.ts: (ADDED|RENAMED)' /tmp/nav-sync-output.txt; then
+            git add src/lib/docs/nav.ts
+          fi
+
+      - name: "PASS 1: Skip the PR if nothing actually changed"
+        id: diff_check_p1
+        working-directory: paneapp-ai-site
+        run: |
+          echo "PASS 1 — changed:"; cat /tmp/journey-status/changed.txt 2>/dev/null || echo "  (none)"
+          echo "PASS 1 — unchanged:"; cat /tmp/journey-status/unchanged.txt 2>/dev/null || echo "  (none)"
+          if git diff --cached --quiet; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️  Nothing changed vs. the current release tip."
+          else
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: "PASS 1: Commit and push the TEST publish branch"
+        if: steps.diff_check_p1.outputs.has_changes == 'true'
+        working-directory: paneapp-ai-site
+        run: |
+          set -e
+          git config user.name "pane-journeys-bot (TEMP PROOF -- not for merge)"
+          git config user.email "actions@users.noreply.github.com"
+          git commit -m "TEST (not for merge): #470 coverage PR 1 N1 publish-path proof @ ${GITHUB_SHA}"
+          git push origin "${{ steps.branch.outputs.name }}" --force
+
+      - name: "PASS 1: Open or update the TEST paneapp-ai pull request"
+        if: steps.diff_check_p1.outputs.has_changes == 'true'
+        working-directory: paneapp-ai-site
+        env:
+          GH_TOKEN: ${{ steps.paneapp-ai-write-token.outputs.token }}
+        run: |
+          set -e
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          BODY="**TEST PR -- DO NOT MERGE.** Opened by a temporary proof workflow for #470 coverage PR 1 (pane PR #493), proving the N>1 publish path for real (discovery, artifact naming, template loop, nav-sync, site PR with several pages). Will be closed and its branch deleted before pane PR #493 merges.\n\n"
+          BODY="${BODY}Run: ${RUN_URL}\n\n"
+          if [ -s /tmp/journey-status/changed.txt ]; then
+            BODY="${BODY}**Rebuilt (real change):**\n"
+            while IFS=: read -r journey_name slug; do
+              [ -z "$journey_name" ] && continue
+              BODY="${BODY}- \`${journey_name}\` → \`/docs/${slug}\`\n"
+            done < /tmp/journey-status/changed.txt
+          fi
+          if [ -s /tmp/journey-status/unchanged.txt ]; then
+            BODY="${BODY}\n**Unchanged:**\n"
+            while IFS=: read -r journey_name slug; do
+              [ -z "$journey_name" ] && continue
+              BODY="${BODY}- \`${journey_name}\` → \`/docs/${slug}\` (not touched this run)\n"
+            done < /tmp/journey-status/unchanged.txt
+          fi
+          EXISTING=$(gh pr list --head "${{ steps.branch.outputs.name }}" --base release --json number --jq '.[0].number' || true)
+          if [ -n "$EXISTING" ]; then
+            gh pr edit "$EXISTING" --body "$(printf '%b' "$BODY")"
+            echo "pr_url=$(gh pr view "$EXISTING" --json url --jq .url)"
+          else
+            gh pr create \
+              --base release \
+              --head "${{ steps.branch.outputs.name }}" \
+              --title "TEST (not for merge): #470 cov1 N1 publish-path proof" \
+              --body "$(printf '%b' "$BODY")"
+          fi
+
+      # ============================= PASS 2 =============================
+      # Same app, same mock, same seed, same already-running Pane process
+      # -- rerun the journeys and regenerate pages into the SAME paths
+      # (overwriting pass 1's own e2e/journeys-output/ and
+      # e2e/docs-template-output/ in place; pass 1's copies were already
+      # saved aside above). Then stage into the SAME local paneapp-ai-site
+      # working tree pass 1 already wrote -- expected result: zero
+      # changes for all three journeys (unchanged-detection proof).
+      - name: "PASS 2: Rerun every journey (determinism + unchanged-detection proof)"
+        run: |
+          set +e
+          npx playwright test --config=e2e/playwright.config.ts --project=journeys --workers=1
+          code=$?
+          echo "PASS 2 Playwright journeys exit code: ${code}"
+          exit 0
+
+      - name: "PASS 2: Regenerate docs pages"
+        id: generate_p2
+        run: |
+          set -e
+          declare -A JOURNEY_SLUGS=(
+            ["create-an-agent"]="creating-an-agent"
+            ["connect-anthropic"]="onboard-anthropic"
+            ["connect-venice"]="onboard-venice"
+          )
+          mkdir -p /tmp/journey-status-2
+          : > /tmp/journey-status-2/built.txt
+          : > /tmp/journey-status-2/skipped.txt
+          for journey_file in e2e/journeys/*.journey.ts; do
+            name=$(basename "$journey_file" .journey.ts)
+            manifest="e2e/journeys-output/${name}/manifest.json"
+            if [ ! -f "$manifest" ]; then
+              echo "$name" >> /tmp/journey-status-2/skipped.txt
+              continue
+            fi
+            slug="${JOURNEY_SLUGS[$name]:-}"
+            node e2e/docs-template/generate.ts \
+              --manifest "$manifest" \
+              --slug "$slug" \
+              --out "e2e/docs-template-output/${slug}"
+            echo "${name}:${slug}" >> /tmp/journey-status-2/built.txt
+          done
+          echo "PASS 2 built: $(wc -l < /tmp/journey-status-2/built.txt), skipped: $(wc -l < /tmp/journey-status-2/skipped.txt)"
+
+      - name: "PASS 2: Determinism diff (pass 1 vs pass 2 manifests, byte-for-byte)"
+        run: |
+          echo "Diffing pass 1 vs pass 2 manifest.json files (expect NO diff output — timestamp-free, deterministic):"
+          for f in /tmp/pass1-journeys-output/*/manifest.json; do
+            name=$(basename "$(dirname "$f")")
+            echo "--- ${name} ---"
+            diff "$f" "e2e/journeys-output/${name}/manifest.json" && echo "  identical" || echo "  ⚠️ DIFFERS (see above)"
+          done
+
+      - name: "PASS 2: Stage the takeover again (same working tree) -- expect ZERO changes everywhere"
+        working-directory: paneapp-ai-site
+        run: |
+          set -e
+          : > /tmp/journey-status-2/changed.txt
+          : > /tmp/journey-status-2/unchanged.txt
+          : > /tmp/nav-entries-2.jsonl
+          while IFS=: read -r journey_name slug; do
+            [ -z "$journey_name" ] && continue
+            echo "Re-staging ${journey_name} -> docs/${slug} (pass 2)"
+            manifest="../e2e/journeys-output/${journey_name}/manifest.json"
+            journey_changed=0
+            new_page="../e2e/docs-template-output/${slug}/+page.svelte"
+            dest_page="src/routes/docs/${slug}/+page.svelte"
+            if [ -f "$dest_page" ] && cmp -s "$new_page" "$dest_page"; then
+              echo "  +page.svelte: unchanged"
+            else
+              cp "$new_page" "$dest_page"
+              git add "$dest_page"
+              journey_changed=1
+              echo "  +page.svelte: CHANGED (unexpected on pass 2)"
+            fi
+            for new_image in "../e2e/docs-template-output/${slug}/images/"*.png; do
+              image_name=$(basename "$new_image")
+              dest_image="static/assets/tutorials/${slug}/${image_name}"
+              if node ../e2e/docs-template/compare-images.ts "$dest_image" "$new_image" 2>/tmp/compare-stderr-2.txt; then
+                echo "  ${image_name}: unchanged (same decoded pixels)"
+              else
+                cat /tmp/compare-stderr-2.txt
+                cp "$new_image" "$dest_image"
+                git add "$dest_image"
+                journey_changed=1
+                echo "  ${image_name}: CHANGED (unexpected on pass 2)"
+              fi
+            done
+            href="/docs/${slug}"
+            node -e "
+              const m = require('$manifest');
+              console.log(JSON.stringify({ href: '$href', title: m.title, docsSection: m.docsSection }));
+            " >> /tmp/nav-entries-2.jsonl
+            if [ "$journey_changed" = "1" ]; then
+              echo "${journey_name}:${slug}" >> /tmp/journey-status-2/changed.txt
+            else
+              echo "${journey_name}:${slug}" >> /tmp/journey-status-2/unchanged.txt
+            fi
+          done < /tmp/journey-status-2/built.txt
+
+          node ../e2e/docs-template/sync-nav.ts --nav src/lib/docs/nav.ts --entries /tmp/nav-entries-2.jsonl \
+            > /tmp/nav-sync-output-2.txt
+          echo "---- nav-sync output (PASS 2 -- expect NOACTION for all three, including the two pass-1 just added) ----"
+          cat /tmp/nav-sync-output-2.txt
+
+      - name: "PASS 2: Confirm nothing changed (the unchanged-detection demonstration)"
+        working-directory: paneapp-ai-site
+        run: |
+          echo "PASS 2 — changed:"; cat /tmp/journey-status-2/changed.txt 2>/dev/null || echo "  (none)"
+          echo "PASS 2 — unchanged:"; cat /tmp/journey-status-2/unchanged.txt 2>/dev/null || echo "  (none)"
+          if git diff --quiet && [ ! -s /tmp/journey-status-2/changed.txt ]; then
+            echo "✅ PASS 2: nothing changed — no page marked modified, for any of the 3 journeys. A real run in this state would open NO pull request."
+          else
+            echo "⚠️ PASS 2 found a change — see above. This is the thing pass 2 of this proof run exists to check; report it, don't suppress it."
+          fi
+          echo "nav.ts after pass 2 (should be byte-identical to after pass 1 -- confirms NOACTION really is a no-op):"
+          git diff --stat src/lib/docs/nav.ts || true
+
+      - name: Stop Pane
+        if: always()
+        run: |
+          kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+          rm -f /tmp/tauri-playwright.sock
+
+      - name: Stop mock Ollama
+        if: always()
+        run: kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
+
+      - name: Upload Pane process log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmp-cov1-proof-pane-test-log
+          path: /tmp/pane-test.log
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload every journey's output (both passes) + nav-sync logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmp-cov1-proof-journeys-output
+          path: |
+            e2e/journeys-output/
+            /tmp/pass1-journeys-output/
+            /tmp/nav-sync-output.txt
+            /tmp/nav-sync-output-2.txt
+          retention-days: 7
+          if-no-files-found: warn
