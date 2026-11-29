@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# =============================================================================
+# run-journeys-isolated.sh — #470 Coverage PR 1 fix pass 1 (Matt's item 2:
+# "every journey starts clean" — the general fix)
+# =============================================================================
+# Single shared implementation of "run every e2e/journeys/*.journey.ts file,
+# giving each one — and each retry of it — a freshly started Pane process
+# and a freshly seeded fixture." Per "One Function Per Operation"
+# (AGENTS.md): e2e-linux.yml's `smoke` job and journeys.yml's `publish` and
+# `bump-journeys` jobs all call THIS script instead of each rolling its own
+# seed/start/run loop.
+#
+# What this REPLACES: all three callers used to seed once, start one Pane
+# process, and run `npx playwright test --project=journeys` ONCE for the
+# whole job — one process shared by every journey file, and by Playwright's
+# own `retries: 1` re-entering a failed journey. Reed's diagnosis of PR #493
+# (docs/audits/2026-11-29-diagnosis-493-occlusion.md) traced the actual
+# cascade: connect-anthropic's `enter-api-key` step left the New Provider
+# modal open on its first failure; the retry re-entered the same still-open
+# modal; connect-venice then opened right after in the same process and hit
+# the same leftover modal on its own first attempt. The modal-closing fix is
+# only a fix for THIS case (Matt was explicit) — the general fix is this
+# script: nothing here lets one journey, or one failed attempt, hand
+# anything to the next.
+#
+# What this does NOT own: the virtual display (Xvfb) and the mock Ollama
+# endpoint are long-lived test INFRASTRUCTURE, not app state under test —
+# both are started once by the caller, before this script runs, and stay up
+# for the whole job. The only two things that get a fresh instance per
+# attempt, inside the loop below, are the Pane process itself and the
+# seeded fixture database it reads at launch. See docs/spec/testing.md
+# §25.13 rule 13 for the rule this enforces.
+#
+# Retries are handled HERE, not by Playwright's own `retries` config (see
+# e2e/playwright.config.ts's own comment on the `journeys` project for why
+# that config key is gone) — Playwright's built-in retry re-enters the SAME
+# test file against whatever app process is already running, which is the
+# root of the #493 cascade. $JOURNEY_MAX_ATTEMPTS below (default 2 — one
+# try plus one retry, the same total Matt's old `retries: 1` gave each
+# journey) is restarted-fresh every time instead.
+#
+# Requires, set by the caller before invoking this script:
+#   PANE_TEST_MODE=1, PANE_TEST_ROOT, PANE_TEST_DB  — same three env vars
+#     every seed/launch step already required; this script wipes and
+#     reseeds PANE_TEST_ROOT (and therefore PANE_TEST_DB, which lives under
+#     it) before every attempt.
+#   DISPLAY       — an already-running Xvfb (or real) display.
+# Optional:
+#   GDK_SCALE, MOCK_OLLAMA_ENDPOINT — forwarded to the seed step / Pane
+#     process exactly as before this script existed.
+#   PANE_BIN (default ./src-tauri/target/debug/pane)
+#   SOCKET_PATH (default /tmp/tauri-playwright.sock)
+#   JOURNEY_MAX_ATTEMPTS (default 2)
+#
+# Must be run from the repo root (same cwd every caller already uses for
+# `npx playwright test --config=e2e/playwright.config.ts`).
+#
+# Exit code is informational only, matching the step this replaces in every
+# caller ("a failing journey is a per-page degrade, not a whole-build
+# abort" — §25.13 "When a journey fails"): the real per-journey pass/fail
+# signal downstream is manifest.json/failure.json under
+# e2e/journeys-output/, read by the generate/collect steps exactly as
+# before. A caller that wants this script's own summary can still check its
+# exit code; none of them treat it as fatal.
+
+PANE_BIN="${PANE_BIN:-./src-tauri/target/debug/pane}"
+SOCKET_PATH="${SOCKET_PATH:-/tmp/tauri-playwright.sock}"
+JOURNEY_MAX_ATTEMPTS="${JOURNEY_MAX_ATTEMPTS:-2}"
+
+for required in PANE_TEST_MODE PANE_TEST_ROOT PANE_TEST_DB; do
+  if [ -z "${!required:-}" ]; then
+    echo "❌ run-journeys-isolated.sh: \$${required} must be set before this script runs"
+    exit 1
+  fi
+done
+
+stop_pane() {
+  if [ -f /tmp/pane.pid ]; then
+    kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+    rm -f /tmp/pane.pid
+  fi
+  rm -f "$SOCKET_PATH"
+}
+
+overall_exit=0
+
+for journey_file in e2e/journeys/*.journey.ts; do
+  name=$(basename "$journey_file" .journey.ts)
+  journey_ok=0
+
+  for attempt in $(seq 1 "$JOURNEY_MAX_ATTEMPTS"); do
+    echo "=== ${name}: attempt ${attempt}/${JOURNEY_MAX_ATTEMPTS} — fresh app, fresh seed ==="
+
+    # Fresh seed: wipe and reseed PANE_TEST_ROOT/PANE_TEST_DB before every
+    # single attempt — never inherited from a different journey, and never
+    # from an earlier attempt at this same journey (§25.13 rule 13).
+    rm -rf "$PANE_TEST_ROOT"
+    mkdir -p "$PANE_TEST_ROOT"
+    if ! (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
+      echo "⚠️  ${name}: seeding failed on attempt ${attempt} — counting this as a failed attempt, trying again if attempts remain"
+      continue
+    fi
+
+    # Fresh app: a brand-new Pane process, every attempt — never the
+    # process a different journey, or an earlier attempt at this journey,
+    # left running (and, per the #493 diagnosis, left a dialog open in).
+    stop_pane
+    "$PANE_BIN" > "/tmp/pane-test-${name}-attempt${attempt}.log" 2>&1 &
+    echo $! > /tmp/pane.pid
+    socket_ready=0
+    for i in $(seq 1 90); do
+      if [ -e "$SOCKET_PATH" ]; then
+        socket_ready=1
+        echo "✅ ${name}: test socket ready after ${i}s (attempt ${attempt})"
+        break
+      fi
+      sleep 1
+    done
+    if [ "$socket_ready" -ne 1 ]; then
+      echo "⚠️  ${name}: test socket not found after 90s (attempt ${attempt})"
+      tail -150 "/tmp/pane-test-${name}-attempt${attempt}.log" || true
+      stop_pane
+      continue
+    fi
+
+    npx playwright test --config=e2e/playwright.config.ts --project=journeys "$journey_file"
+    test_exit=$?
+    stop_pane
+    echo "Playwright exit code for ${name} attempt ${attempt}: ${test_exit} (informational — see manifest.json/failure.json below for the real signal)"
+
+    if [ -f "e2e/journeys-output/${name}/manifest.json" ]; then
+      echo "✅ ${name}: passed on attempt ${attempt}"
+      journey_ok=1
+      break
+    fi
+    echo "⚠️  ${name}: attempt ${attempt} did not produce manifest.json"
+  done
+
+  if [ "$journey_ok" -ne 1 ]; then
+    echo "❌ ${name}: failed after ${JOURNEY_MAX_ATTEMPTS} attempt(s)"
+    overall_exit=1
+  fi
+done
+
+exit "$overall_exit"

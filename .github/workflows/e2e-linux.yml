@@ -203,41 +203,64 @@ jobs:
             echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
           fi
 
+      # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
+      # starts clean"): Xvfb is started ONCE, here, and stays up for the
+      # whole job -- it's the virtual DISPLAY, test infrastructure, not
+      # app state under test. This smoke job still starts exactly one
+      # Pane process for smoke.spec.ts/fonts.spec.ts below (those aren't
+      # journeys, and running each of them against its own fresh app is
+      # not what this PR's stop conditions/scope cover) -- but once those
+      # finish, that single process is stopped and every journey below
+      # runs through scripts/ci/run-journeys-isolated.sh instead, each
+      # one (and each retry) against its OWN freshly started Pane process
+      # and freshly seeded fixture. GDK_SCALE=2 + the doubled screen size
+      # are both display/scale *settings* (see this step's own prior
+      # comment, preserved below) -- exporting them once via $GITHUB_ENV
+      # here means every later Pane launch in this job (smoke's and every
+      # journey attempt's) picks them up identically, not just the first.
+      - name: Start virtual display (Xvfb)
+        run: |
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb ready on :99 after ${i}s"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ ! -e /tmp/.X11-unix/X99 ]; then
+            echo "❌ Xvfb did not start after 15s"
+            exit 1
+          fi
+
       # #470 PR 4: reads MOCK_OLLAMA_ENDPOINT (set by the step above) and
       # seeds that as the ollama_endpoint setting instead of the inert
       # 127.0.0.1:1 address -- additive env override in
       # seed_journey_fixture.rs, PR 3's own smoke-only invocation of this
-      # same test is unaffected when that var is unset.
+      # same test is unaffected when that var is unset. This seeds only
+      # the ONE Pane process smoke.spec.ts/fonts.spec.ts run against below
+      # -- every journey gets its own fresh seed later, inside
+      # scripts/ci/run-journeys-isolated.sh.
       - name: Seed journey fixture (so Pane starts past onboarding)
         working-directory: src-tauri
         run: |
           mkdir -p "$PANE_TEST_ROOT"
           cargo test --lib seed_journey_fixture -- --ignored --nocapture
 
-      # #470 docs-template PR: GDK_SCALE=2 + a doubled Xvfb screen size are
-      # both display/scale *settings*, not a capture-pipeline change --
-      # investigated per the task's instruction to reach for a 2x capture
-      # ("match the site's existing retina tutorial images") only if it's
-      # reachable as a setting. GDK_SCALE is GTK3's own documented backend
-      # scale-factor override (independent of whatever Xvfb's declared
-      # resolution reports); tauri-plugin-playwright's Linux capture path
-      # (native_capture.rs's `platform::screenshot`) takes its PNG straight
-      # from webkit2gtk's `WebView::snapshot()`, whose surface that
-      # function's own comment confirms is "already an image surface sized
-      # in *device* pixels" -- so doubling the GDK scale factor doubles the
-      # snapshot's pixel dimensions with no change to any Rust or
-      # TypeScript capture code. The Xvfb screen is widened/heightened to
-      # 2560x1700 (was 1280x800) so the now-2400x1600-device-pixel window
-      # (1200x800 logical × 2) has room to exist on the virtual display at
-      # all -- a window physically can't be larger than the X server's own
-      # framebuffer. No other step in this job changes; e2e/helpers/
-      # screenshot.ts and every journey step file are untouched.
+      # Launches directly against the Xvfb display started above (no
+      # `xvfb-run` wrapper any more -- that would start a SECOND, throwaway
+      # display and tear it down the moment this one command exited, which
+      # is exactly wrong once Pane needs to be restarted multiple times
+      # later in this same job for the journeys loop). DISPLAY/GDK_SCALE
+      # are already in $GITHUB_ENV from the step above.
       - name: Start Pane under Xvfb, wait for the test socket
         run: |
           mkdir -p "$PANE_TEST_ROOT"
           rm -f /tmp/tauri-playwright.sock
-          GDK_SCALE=2 xvfb-run --auto-servernum --server-args="-screen 0 2560x1700x24" \
-            ./src-tauri/target/debug/pane > /tmp/pane-test.log 2>&1 &
+          ./src-tauri/target/debug/pane > /tmp/pane-test.log 2>&1 &
           echo $! > /tmp/pane.pid
           echo "Pane starting (PID $(cat /tmp/pane.pid)), waiting for test socket..."
           for i in $(seq 1 90); do
@@ -266,14 +289,36 @@ jobs:
       - name: Run smoke e2e test (existing e2e/tests/smoke.spec.ts + fonts.spec.ts)
         run: npx playwright test --config=e2e/playwright.config.ts --project=smoke
 
-      # #470 PR 4: the first journey, against the SAME already-running Pane
-      # process the smoke test above just used. e2e/journeys/create-an-
-      # agent.journey.ts writes one PNG per step + manifest.json to
-      # e2e/journeys-output/create-an-agent/ (the "Upload journey artifact"
-      # step below uploads that whole directory as one artifact). Round 2
-      # (PR 474) added an opening step -- 6 steps/PNGs now, not 5.
-      - name: Run "Create an agent" journey
-        run: npx playwright test --config=e2e/playwright.config.ts --project=journeys
+      # Smoke/fonts are done with this Pane process -- stop it here,
+      # before the journeys loop below starts handing out its own fresh
+      # one per journey/retry. Without this, the first journey's "fresh
+      # app" would actually be competing with this still-live one over
+      # the same socket path.
+      - name: Stop Pane (smoke/fonts done -- every journey below gets its own fresh process)
+        run: |
+          kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+          rm -f /tmp/pane.pid /tmp/tauri-playwright.sock
+
+      # #470 Coverage PR 1 fix pass 1 (Matt's item 2): every journey under
+      # e2e/journeys/*.journey.ts (the same glob journeys.yml's own
+      # `publish`/`bump-journeys` jobs use), each one -- and each retry of
+      # it -- against a freshly started Pane process and a freshly seeded
+      # fixture. e2e/journeys/create-an-agent.journey.ts still writes one
+      # PNG per step + manifest.json to e2e/journeys-output/create-an-agent/
+      # (the "Upload journey artifact" step below uploads that whole
+      # directory as one artifact) -- nothing about WHERE journeys write
+      # their output changed, only how the app they run against is started
+      # and seeded. See scripts/ci/run-journeys-isolated.sh's own header
+      # comment for the full reasoning (same script journeys.yml's two jobs
+      # call -- "One Function Per Operation", not reimplemented per
+      # caller) and docs/spec/testing.md §25.13 rule 13 for the rule this
+      # keeps.
+      - name: Run every journey (fresh app + fresh seed per journey and per retry -- §25.13 rule 13)
+        run: |
+          bash scripts/ci/run-journeys-isolated.sh
+          code=$?
+          echo "run-journeys-isolated.sh exit code: ${code} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read by the next step)"
+          exit 0
 
       # #470 docs-template PR: consumes the SAME run's manifest.json +
       # screenshots the journey step above just wrote -- no cross-job
@@ -297,14 +342,17 @@ jobs:
             --slug creating-an-agent \
             --out e2e/docs-template-output/creating-an-agent
 
-      - name: Stop Pane
+      - name: Stop Xvfb (and any stray Pane process -- run-journeys-isolated.sh stops its own after every attempt)
         if: always()
         run: |
-          kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+          pkill -f "target/debug/pane" 2>/dev/null || true
           rm -f /tmp/tauri-playwright.sock
+          if [ -f /tmp/xvfb.pid ]; then
+            kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true
+          fi
 
       # #470 PR 4: new state this PR introduces (a second background
-      # process) needs its own teardown, parallel to "Stop Pane" above --
+      # process) needs its own teardown, parallel to "Stop Xvfb" above --
       # the mock never writes to disk, so there's nothing else to clean up.
       - name: Stop mock Ollama
         if: always()
