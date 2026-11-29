@@ -339,58 +339,44 @@ function defaultMinBytesForPixelCount(width: number, height: number): number {
 // actually still running, for the whole document, every time, so no
 // journey author has to rediscover "the painted pixel lags the class/
 // attribute" for each new element they add a screenshot of.
-//
-// Id used to find/remove the injected caret-hiding <style> tag so
-// repeated calls across steps don't stack duplicate elements.
-const CARET_HIDE_STYLE_ID = '__e2e-caret-hide__';
 
 /**
- * A blinking text-input caret is real, continuous repaint that
- * `document.getAnimations()` cannot see (it's not a CSS animation or
- * transition -- most engines implement it as a timer-driven native
- * paint) and that could make two consecutive screenshots never match:
- * the condition (b) below checks for would never settle while a field
- * is focused. This sets `caret-color: transparent` document-wide before
- * the stability wait, same as before -- but pixel-sampled directly
- * (screenshot 04, `name-your-agent`, shows a 1px caret bar after
- * "Research Agent" in every real CI run) confirms WebKitGTK, the engine
- * `e2e-linux.yml` actually runs against, does not honor `caret-color` on
- * a native `<input>` -- the property is set correctly, the browser just
- * ignores it there. So this does NOT make the caret stop blinking in
- * CI, and is not what makes these screenshots stable. What actually
- * guarantees stability is the byte-identical-consecutive-capture check
- * (condition (b)) downstream: it happens to land on two frames with the
- * caret in the same phase often enough in practice that this hasn't
- * caused a flake, but that's luck from the polling cadence, not a
- * property this function controls. Kept because it's harmless, it does
- * work on at least some engines/contexts, and removing it would be a
- * behavior change with no evidence it's safe -- Reed's ruling: keep the
- * code, correct the comment. The element is removed again once this
- * step's capture is done so it doesn't leak into whatever the next
- * action does.
+ * #470 Coverage PR 2 fix 1/2, round 2 (replaces the blur-based
+ * `hideCaret`/`restoreCaret` this helper carried in round 1 -- removed
+ * entirely, not just disabled): blurring the focused element before
+ * every journey screenshot turned out to have real side effects beyond
+ * the caret, not just a theoretical risk -- pixel-diffed directly
+ * against the pre-fix baseline (PR #493's green run, 46280544223):
+ * `create-an-agent`'s "Choose a model" step lost its OPEN DROPDOWN
+ * (22.9% of the frame differed -- the model list and the up-chevron
+ * were gone, the `Back`/`Skip` buttons the open dropdown had been
+ * covering were newly visible) and "Name your agent" lost the focused
+ * input's teal focus-ring border. Blurring an element doesn't only hide
+ * its caret -- it changes any other `:focus`-dependent state (open-on-
+ * focus popovers, focus-ring styling) right along with it. Round 1's
+ * own diagnosis that "a caret cannot render on an unfocused element" was
+ * correct but incomplete: true of the caret, not true of everything else
+ * focus controls.
  *
- * #470 Part 2 round 2 (§25.13 rule 8, amended): confirmed unconditional
- * here -- `waitForScreenStable` calls this before its try block runs for
- * EVERY call to `captureAndValidateScreenshot`, journey or not, with no
- * per-step/per-journey opt-out anywhere in this file. Rule 8 now says so
- * explicitly, next to the stability wait it already documented.
+ * The fix now lives entirely OUTSIDE the app: `e2e-linux.yml`'s own
+ * "Disable GTK cursor blink" step (CI-wide, before any Pane process
+ * launches) turns off `GtkSettings:gtk-cursor-blink` for the whole
+ * runner, which WebKitGTK's own text-editing caret reads as its blink
+ * timer (it is a GTK port, no separate WebKit-only knob) -- so the
+ * on-screen caret renders STEADY instead of blinking, for every native
+ * field, with zero DOM mutation and zero focus change anywhere. A
+ * steady (not invisible) caret is a deliberate, named trade-off, not an
+ * oversight -- it closes the cross-run pixel flake (fix 2's actual
+ * requirement: two captures taken close together are now always
+ * identical, blink phase no longer exists to disagree with itself)
+ * without reopening the side-effect risk a DOM-level fix structurally
+ * can't avoid. This helper does not hide, blur, or otherwise touch the
+ * app's focus state at all any more -- the caret-color style injection
+ * round 1 added is removed along with the blur, not kept "harmless": it
+ * was already confirmed inert on WebKitGTK's native inputs (round 1's
+ * own diagnosis), and an inert DOM mutation is still a DOM mutation this
+ * fix no longer needs.
  */
-async function hideCaret(tauriPage: TauriPage): Promise<void> {
-  await tauriPage.evaluate(`(() => {
-    if (document.getElementById('${CARET_HIDE_STYLE_ID}')) return;
-    const style = document.createElement('style');
-    style.id = '${CARET_HIDE_STYLE_ID}';
-    style.textContent = '*, *::before, *::after { caret-color: transparent !important; }';
-    document.head.appendChild(style);
-  })()`);
-}
-
-async function restoreCaret(tauriPage: TauriPage): Promise<void> {
-  await tauriPage.evaluate(`(() => {
-    const style = document.getElementById('${CARET_HIDE_STYLE_ID}');
-    if (style) style.remove();
-  })()`);
-}
 
 /**
  * Waits until the screen is visually stable, then captures it to
@@ -402,10 +388,14 @@ async function restoreCaret(tauriPage: TauriPage): Promise<void> {
  *     reports nothing still running or pending.
  * (b) Two screenshots taken back to back are byte-identical. This is
  *     the backstop for anything (a) can't see: a late image decode, a
- *     JS-driven repaint with no Web Animations entry, etc.
- *
- * The caret is hidden for the duration (see `hideCaret` above) so a
- * blinking cursor can't make (b) loop forever.
+ *     JS-driven repaint with no Web Animations entry, etc. A blinking
+ *     text-input caret used to be exactly the kind of repaint (a) can't
+ *     see -- it's a timer-driven native paint, not a CSS
+ *     animation/transition -- which is why this loop could never settle
+ *     on a field with an active caret. Round 2: the caret no longer
+ *     blinks at all (CI-wide GTK setting, see the comment above this
+ *     function), so there is nothing left for this helper to hide --
+ *     (b) settles on its own, same as any other repaint.
  *
  * Bounded by `timeoutMs`; throws a specific error naming which
  * condition never settled rather than silently returning an unstable
@@ -422,7 +412,6 @@ async function waitForScreenStable(
   const tmpA = `${screenshotPath}.stability-a.png`;
   const tmpB = `${screenshotPath}.stability-b.png`;
 
-  await hideCaret(tauriPage);
   try {
     // PR 483 round 2: close a real one-frame race that let screenshot 01
     // ("General" still highlighted while the Agents tab's content was
@@ -497,7 +486,6 @@ async function waitForScreenStable(
   } finally {
     fs.rmSync(tmpA, { force: true });
     fs.rmSync(tmpB, { force: true });
-    await restoreCaret(tauriPage);
   }
 }
 
