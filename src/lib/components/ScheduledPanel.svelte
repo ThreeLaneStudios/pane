@@ -879,7 +879,21 @@
        .modal-overlay/.modal-content nesting. stopPropagation on .modal
        keeps click-inside from bubbling into .scrim's closeModal. -->
   <div class="scrim" role="button" tabindex="-1" aria-label="Close" onclick={closeModal} onkeydown={(e) => { if (e.key === 'Escape') closeModal(); }}>
-  <div class="modal" data-testid="new-schedule-modal" onclick={(e) => e.stopPropagation()}>
+  <!-- #470 Coverage PR 5 (schedule-a-job): #486's own survey never saw this
+       dialog at all -- zero `role="dialog"`/`aria-modal` hits anywhere in this
+       file before this line, confirmed by direct grep. Same convention as
+       NewSessionSheet.svelte's own fix (#503): marks the visible .modal
+       container itself, never the .scrim backdrop above -- `_frame.ts`'s
+       dialog candidate is `[role="dialog"][aria-modal="true"]`, so without
+       this the schedule-a-job journey's climb would fall back to a wider
+       panel boundary than the dialog it's actually captioning. Confirmed by
+       grep (this PR's own audit) that nothing in src/ reads role="dialog"/
+       aria-modal behaviourally anywhere -- every existing hit is either a
+       component's own marking or a test asserting that same attribute is
+       present (e.g. NewProviderModal.test.ts), never a focus trap, Escape
+       handler, or dismissal keyed off the attribute itself. Marking only --
+       no other change to this element or its behaviour. -->
+  <div class="modal" data-testid="new-schedule-modal" role="dialog" aria-modal="true" aria-label={editingJobId ? 'Edit job' : 'New job'} onclick={(e) => e.stopPropagation()}>
     <div class="md-h">
       <!-- C21 (#3128, Matt's widened ruling): PR 3's own in-source comment
            above flagged this header as "deliberately untouched — not
