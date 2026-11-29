@@ -25,6 +25,18 @@
 // once both have run -- see `_frame.ts`'s own header comment for the
 // full method (union, climb, pad, hard-fail on anything the derived
 // frame doesn't contain).
+//
+// #470 bump-time journeys run (journeys.yml's `run-bump-journeys` job):
+// a step that throws now also writes `failure.json` next to
+// manifest.json -- `{ step: "<name>", image: "FAILED-<name>.png" | null }`
+// -- carrying the one piece of information the bump-time CI job needs
+// that manifest.json (which a failed journey never produces, by design,
+// per this file's own header above) can't give it: which step failed,
+// and a best-effort screenshot of what the app looked like at that
+// moment. This is the ONLY new per-journey file the bump-time run reads;
+// it introduces no journey list anywhere -- the CI job still discovers
+// journeys the same way the docs-generation loop already does, by
+// globbing `e2e/journeys/*.journey.ts`.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -148,6 +160,17 @@ export type Journey = {
 export async function runJourney(journey: Journey, tauriPage: TauriPage): Promise<void> {
   const outDir = path.join(JOURNEYS_DIR, '..', 'journeys-output', journey.name);
   fs.mkdirSync(outDir, { recursive: true });
+  // #470 bump-time journeys run: a retried journey (Playwright's own
+  // `retries: 1` on the `journeys` project) re-enters this function from
+  // scratch on the same `outDir` -- clear any failure.json a PRIOR
+  // attempt left behind before this attempt writes its own result, so a
+  // retry that ultimately PASSES doesn't leave a stale failure.json
+  // sitting next to the fresh manifest.json it just wrote (the bump-time
+  // CI job below treats "manifest.json present" as pass and reads
+  // failure.json only when it's the thing present instead -- a leftover
+  // failure.json from a since-fixed-by-retry attempt would misreport a
+  // passing journey as failed).
+  fs.rmSync(path.join(outDir, 'failure.json'), { force: true });
   const manifestSteps: ManifestStep[] = [];
 
   for (const [i, step] of journey.steps.entries()) {
@@ -171,45 +194,85 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
       const touched: TouchedElement[] = [];
       const actionPage = withTouchedElementRecording(tauriPage, touched, 'action');
 
-      await step.action(actionPage);
+      // #470 bump-time journeys run (§25.13 rule 3's "fail" message:
+      // "naming the step that failed, with that step's screenshot
+      // attached"): everything from here to the end of this `test.step`
+      // callback is wrapped so a thrown error from `action`, the
+      // required-check guard, `check`, `deriveStepFrame`, or
+      // `captureAndValidateScreenshot` all land in the SAME catch below --
+      // whichever one fails IS "the step that failed," and a best-effort,
+      // un-cropped, unvalidated screenshot of whatever is on screen at
+      // that instant is what ships to Matt. This screenshot is
+      // deliberately captured OUTSIDE `captureAndValidateScreenshot`'s own
+      // validation (blank-frame/size-floor checks): a failure screenshot
+      // proving "here is what the app looked like when this broke" has a
+      // different job than a passing step's screenshot proving "here is
+      // what to show in the docs," and must not itself throw if the app
+      // happens to be showing something `captureAndValidateScreenshot`
+      // would reject (e.g. a blank/transitioning frame) -- that would
+      // mask the real failure behind a screenshot-validation failure
+      // instead of reporting the original error.
+      try {
+        await step.action(actionPage);
 
-      // Hard failure, not a warning/skip: the runtime check backs up the
-      // TypeScript `check` field being non-optional. A step without one is
-      // exactly the bug that let step 2 of this journey's first draft get
-      // screenshotted before its own action had actually finished (the
-      // model picker, captured with nothing selected yet) -- the check is
-      // what proves the screen matches the caption before a single PNG
-      // byte is written.
-      if (typeof step.check !== 'function') {
-        throw new Error(
-          `journey step "${step.name}" has no check -- every step must assert the ` +
-          `screen "action" just produced before its screenshot is taken (§25.13 ` +
-          `"each screenshot is taken after its action, so the result is visible").`
+        // Hard failure, not a warning/skip: the runtime check backs up the
+        // TypeScript `check` field being non-optional. A step without one is
+        // exactly the bug that let step 2 of this journey's first draft get
+        // screenshotted before its own action had actually finished (the
+        // model picker, captured with nothing selected yet) -- the check is
+        // what proves the screen matches the caption before a single PNG
+        // byte is written.
+        if (typeof step.check !== 'function') {
+          throw new Error(
+            `journey step "${step.name}" has no check -- every step must assert the ` +
+            `screen "action" just produced before its screenshot is taken (§25.13 ` +
+            `"each screenshot is taken after its action, so the result is visible").`
+          );
+        }
+        const checkPage = withTouchedElementRecording(tauriPage, touched, 'check');
+        await step.check(checkPage);
+
+        const image = `${String(i + 1).padStart(2, '0')}-${step.name}.png`;
+        // #470 Part 2 round 2 (§25.13 rules 11/12, rewritten): no step names
+        // a crop any more -- the frame is derived from exactly what this
+        // step touched (see `_frame.ts`), which also hard-fails the run if
+        // the derived frame doesn't actually contain all of it once
+        // re-measured. `paddingPx: 0` below because `deriveStepFrame`
+        // already padded (and clipped to the viewport) before returning.
+        const frame = await deriveStepFrame(tauriPage, step.name, touched);
+        await captureAndValidateScreenshot(tauriPage, path.join(outDir, image), {}, { rect: frame, paddingPx: 0 });
+        manifestSteps.push({
+          index: i + 1,
+          name: step.name,
+          title: step.title,
+          caption: step.caption,
+          image,
+          // Carried through only when present -- same optional-field shape
+          // `prerequisite` already uses below, so a journey with no forks
+          // writes no `fork` keys at all, not `fork: undefined` ones.
+          ...(step.fork !== undefined ? { fork: step.fork } : {}),
+        });
+      } catch (err) {
+        const failureImage = `FAILED-${step.name}.png`;
+        let image: string | null = null;
+        try {
+          await tauriPage.screenshot({ path: path.join(outDir, failureImage) });
+          image = failureImage;
+        } catch (screenshotErr) {
+          // Best-effort only -- a screenshot that can't be taken (e.g. the
+          // app process already died) must not replace or hide the real
+          // failure below. Logged, not thrown.
+          console.log(
+            `[journey failure screenshot] could not capture a screenshot for failed step ` +
+            `"${step.name}": ${screenshotErr instanceof Error ? screenshotErr.message : String(screenshotErr)}`,
+          );
+        }
+        fs.writeFileSync(
+          path.join(outDir, 'failure.json'),
+          JSON.stringify({ step: step.name, image }, null, 2),
         );
+        throw err;
       }
-      const checkPage = withTouchedElementRecording(tauriPage, touched, 'check');
-      await step.check(checkPage);
-
-      const image = `${String(i + 1).padStart(2, '0')}-${step.name}.png`;
-      // #470 Part 2 round 2 (§25.13 rules 11/12, rewritten): no step names
-      // a crop any more -- the frame is derived from exactly what this
-      // step touched (see `_frame.ts`), which also hard-fails the run if
-      // the derived frame doesn't actually contain all of it once
-      // re-measured. `paddingPx: 0` below because `deriveStepFrame`
-      // already padded (and clipped to the viewport) before returning.
-      const frame = await deriveStepFrame(tauriPage, step.name, touched);
-      await captureAndValidateScreenshot(tauriPage, path.join(outDir, image), {}, { rect: frame, paddingPx: 0 });
-      manifestSteps.push({
-        index: i + 1,
-        name: step.name,
-        title: step.title,
-        caption: step.caption,
-        image,
-        // Carried through only when present -- same optional-field shape
-        // `prerequisite` already uses below, so a journey with no forks
-        // writes no `fork` keys at all, not `fork: undefined` ones.
-        ...(step.fork !== undefined ? { fork: step.fork } : {}),
-      });
     });
   }
 
