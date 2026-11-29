@@ -406,7 +406,7 @@ When implementing `src-tauri/src/ai/tests/recovery_tests.rs`:
 ---
 
 ### 25.13 Journeys
-> **Status:** PARTIAL — journeys run in CI, generate docs pages, and publish a pull request to `paneapp-ai` on a public release tag or manual dispatch (`.github/workflows/journeys.yml`). The prod-safety gate (binary-symbol/env-var scan, catalog slot G9, `scripts/check-no-test-hooks-in-binary.sh`) is now built and wired into every release-build pipeline (see "Shipped-build safety" below). Still outstanding from #470's canonical order: wiring the bump-PR trigger into `journeys.yml`.
+> **Status:** BUILT — journeys run in CI, generate docs pages, and publish a pull request to `paneapp-ai` on a public release tag or manual dispatch (`.github/workflows/journeys.yml`). The prod-safety gate (binary-symbol/env-var scan, catalog slot G9, `scripts/check-no-test-hooks-in-binary.sh`) is built and wired into every release-build pipeline (see "Shipped-build safety" below). The bump-PR trigger is now wired into `journeys.yml` too (`classify-bump`/`bump-journeys` jobs) — see "When journeys run" below. This closes #470's canonical order.
 > **GitHub Issue:** #470
 > **Cross-references:** §25.2 Layer 5, `e2e/`, `release-publish.yml`
 
@@ -433,7 +433,7 @@ Nothing at run time depends on an AI model or a scheduled job.
 
 | Trigger | What it does |
 | --- | --- |
-| Bump PR | Runs every journey as a test and posts a pass or fail list, before Matt's live test. No screenshots are kept. |
+| Bump PR | Runs every journey as a test and posts a pass or fail list, before Matt's live test — report only, permanently: a failed journey never blocks the bump. Posted to both the bump PR (a comment, the record) and Discord (the message Matt actually reads), every time. All passed: one line, `All N journeys passed.` Any failed: one line per failed journey naming the step that failed, with that step's screenshot attached to the Discord message (not the PR comment — a PR comment can't carry an inline image without hosting it); passing journeys are not listed individually when there's a failure. On a pass, no screenshots are kept. On a failure, only the failing step's screenshot is kept, uploaded as a build artifact alongside the Discord attachment — not the whole journey's screenshot set. The Discord post itself runs in its own job (`notify-bump-discord`, separate from the journey-running job above it): an unconfigured webhook secret or a real delivery failure (checked by HTTP status, not just that the request was sent) fails that step/job loudly and appends one named line, "Discord delivery failed", to the SAME bump-PR comment — but never the journey-running job itself, so report-only is unaffected. |
 | Public release tag (`vX.Y.Z`) | Runs every journey once against the released build, saves the screenshots, and rebuilds the docs pages. |
 | A PR that changes a journey, a shared helper, or the test setup (`e2e/**`) | Runs via `e2e-linux.yml`'s own `pull_request` `paths` filter, so that PR can prove itself green or honestly red before merge. |
 | Manual (`workflow_dispatch`) | Runs on demand. Can also rebuild docs and open the cross-repo pull request, same as a release tag — Brit's PAT lacks `actions:write`, so only someone who holds it (e.g. Matt) can fire this, letting the first page ship without waiting for a release. |
@@ -468,7 +468,7 @@ A template turns each journey's steps into a docs page. On a public release tag,
 #### When a journey fails
 
 - A step is retried, and a whole journey is retried once.
-- At a bump, the failure is reported in the pass or fail list.
+- At a bump, the failure is reported in the pass or fail list (see "When journeys run" above for the exact format and both surfaces). This is report only, permanently — the bump PR is never blocked from merging by a failed journey, and there is no flag or planned future change to that.
 - At release, a failing journey affects only its own page. That page stays at its last good version, the rest of the docs still rebuild, and the pull request says which page was skipped.
 
 #### Shipped-build safety

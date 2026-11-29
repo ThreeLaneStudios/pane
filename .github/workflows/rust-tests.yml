@@ -91,22 +91,25 @@ jobs:
       # #2291 red-main alert: rust-tests failing on a push to main means broken
       # tests already landed on main (post-merge, e.g. via an admin bypass per
       # Reed's audit Bug 1). Notify Discord so this doesn't sit unnoticed the
-      # way it did for #2278. Requires repo secret DISCORD_CI_WEBHOOK_URL
-      # (added by Matt after this PR merges; step is a no-op until then).
+      # way it did for #2278.
+      #
+      # #470 §25.13 PR 488 round 2, change 1: this step only ever runs when
+      # `failure()` is already true (a prior step in THIS job already failed)
+      # AND only on `push` (never `pull_request` — see the condition below) —
+      # so a red/failing result here can never be what turns a passing job
+      # into a failing one, and never runs at all on a PR (no required-check
+      # exposure from this step on this repo's bump path or any other PR).
+      # Empty-secret and real-delivery-failure are both now a named, loud
+      # failure (via the shared scripts/ci/post-discord-webhook.sh — see its
+      # header for the full "empty is not zero" rule) instead of the old
+      # silent `exit 0` skip.
       - name: Red-main alert (Discord)
         if: failure() && github.event_name == 'push'
         env:
           DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
         run: |
-          if [ -z "$DISCORD_CI_WEBHOOK_URL" ]; then
-            echo "⚠️  DISCORD_CI_WEBHOOK_URL secret not set — skipping red-main Discord alert."
-            echo "    (Expected until Matt adds the secret post-merge of #2291.)"
-            exit 0
-          fi
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          curl -sS -X POST "$DISCORD_CI_WEBHOOK_URL" \
-            -H "Content-Type: application/json" \
-            -d @- <<EOF
+          cat > /tmp/discord-payload.json <<EOF
           {
             "embeds": [{
               "title": "🔴 rust-tests failed on main (push)",
@@ -121,6 +124,7 @@ jobs:
             }]
           }
           EOF
+          bash scripts/ci/post-discord-webhook.sh /tmp/discord-payload.json
 
   # #2291 skip-canary: guards against the exact cascade-skip regression this PR
   # fixes ever silently returning. If `rust-tests` reports `skipped` on a push

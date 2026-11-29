@@ -658,12 +658,24 @@ jobs:
             --notes "Dev prerelease ${GITHUB_REF_NAME} — built from \`main\` @ ${GITHUB_SHA}. App version ${{ steps.artifacts.outputs.app_version }}; gateway version ${{ steps.gateway.outputs.version }}. Delivery is via Discord; this GitHub Release is the provenance/archive record, not the distribution channel (repo is private)." \
             --prerelease
 
+  # #470 §25.13 PR 488 round 2, change 1: this job only runs on `push`
+  # (tag push — see the `if:` below), never `pull_request`, and the actual
+  # release work already happened in the jobs it `needs:` by the time this
+  # job runs. A red/failing result here can never gate a PR merge (no PR
+  # exists on this trigger) and can never un-ship a release that already
+  # shipped — it's purely the notification, isolated in its own job, same
+  # as it always was. Empty-secret and real-delivery-failure are now both a
+  # named, loud failure (shared scripts/ci/post-discord-webhook.sh — see its
+  # header for the "empty is not zero" rule) instead of the old silent
+  # `exit 0` skip.
   notify-discord:
     name: Notify Discord of release run result
     if: always() && github.event_name == 'push'
     needs: [guard-tag-branch, build-linux, build-and-publish]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - name: Post release result to Discord
         env:
           DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
@@ -671,11 +683,6 @@ jobs:
           LINUX_RESULT: ${{ needs.build-linux.result }}
           PUBLISH_RESULT: ${{ needs.build-and-publish.result }}
         run: |
-          if [ -z "$DISCORD_CI_WEBHOOK_URL" ]; then
-            echo "⚠️  DISCORD_CI_WEBHOOK_URL not set, skipping Discord notification."
-            exit 0
-          fi
-
           CONCLUSION="success"
           FAILING_JOB=""
           if [ "$GUARD_RESULT" != "success" ]; then
@@ -705,9 +712,7 @@ jobs:
             FAILING_JOB_FIELD=", { \"name\": \"Failing job\", \"value\": \"${FAILING_JOB}\" }"
           fi
 
-          curl -sS -X POST "$DISCORD_CI_WEBHOOK_URL" \
-            -H "Content-Type: application/json" \
-            -d @- <<EOF
+          cat > /tmp/discord-payload.json <<EOF
           {
             "embeds": [{
               "title": "${TITLE}",
@@ -721,6 +726,7 @@ jobs:
             }]
           }
           EOF
+          bash scripts/ci/post-discord-webhook.sh /tmp/discord-payload.json
 
   test-apple-signing:
     if: github.event_name == 'workflow_dispatch'
