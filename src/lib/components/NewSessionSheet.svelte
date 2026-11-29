@@ -13,7 +13,9 @@
    * search always filters both the captain list AND the crew pool
    * (Ruling 3 — no 12-agent threshold; the README's "~12" was prose, not
    * a CSS/code value). DEFAULT agent pre-selected as captain. Start is
-   * always enabled (no `disabled` binding at all).
+   * disabled for the duration of a create (see the Start-button comment
+   * below) — it is NOT always enabled with no `disabled` binding, which
+   * is what this line used to say before §503 round 2 added the guard.
    *
    * Crew (optional): every other API agent (`runtime_type !== 'openclaw'`,
    * minus the chosen captain's own id) — "Crew pool: API agents only,
@@ -26,6 +28,20 @@
    * Footer reads back the choice: "<Captain> · works alone" (no crew),
    * "<Captain> + N crew" (N crew), "<Captain> · own crew" (OpenClaw) —
    * three distinct strings, not a generic template.
+   *
+   * Start button (§503 round 2, item 2 — Reed's adjudication on PR #503,
+   * accepted: the Start click itself only ever fires once in the
+   * measured run, but the finding that this button had NO re-entrancy
+   * guard at all was true and is fixed here as defense-in-depth, not as
+   * "the" fix for that measurement). `handleStart()` now sets a
+   * `starting` flag before calling `onConfirm`, and the button's own
+   * `disabled` binding reflects it — a second click (mouse or keyboard)
+   * while a create is in flight hits the disabled button first, and even
+   * if a synthetic double-fire somehow reaches `handleStart()` again
+   * before Svelte repaints, the flag itself (checked first, synchronously,
+   * before anything else in the function) still blocks the second
+   * `onConfirm` call. No other behavior changes: cancel, Escape, and focus
+   * are all untouched by this flag.
    *
    * 620px wide, covers the drawer/surface only, with a scrim — the exact
    * "covers the drawer only, not the whole window" geometry is a visual
@@ -55,6 +71,17 @@
   let search = $state('');
   let selectedCaptainId = $state(agents.find(a => a.is_default)?.id ?? agents[0]?.id ?? '');
   let selectedCrew = $state<Set<string>>(new Set());
+  // §503 round 2, item 2: true from the moment `handleStart` fires until
+  // this component unmounts (the parent closes the sheet as soon as
+  // `onConfirm` is called — see this component's own header comment).
+  // Never reset back to false on success OR failure: once a create has
+  // been kicked off, the only two outcomes are "the sheet is about to go
+  // away" (success) or "the parent's own catch logs the error and the
+  // sheet still goes away" (`SessionsDrawer.handleAgentPicked` sets
+  // `agentPickerOpen = false` unconditionally before its `try`) — there is
+  // no real-world path where this component stays mounted with
+  // `starting` true forever.
+  let starting = $state(false);
 
   let selectedCaptain = $derived(agents.find(a => a.id === selectedCaptainId) ?? null);
   let isOpenClawCaptain = $derived(selectedCaptain?.runtime_type === 'openclaw');
@@ -113,7 +140,15 @@
   });
 
   function handleStart() {
-    if (!selectedCaptainId) return; // defensive guard only — Start has no `disabled` binding (always enabled, per design)
+    // §503 round 2, item 2: checked FIRST, synchronously, before anything
+    // else below — a second call to this exact function (real double-
+    // click, or a synthetic one reaching it before the `disabled`
+    // attribute has repainted) must never reach `onConfirm` twice. This
+    // is a plain variable read, not a DOM/paint check, so it can never
+    // race the repaint the `disabled` binding itself depends on.
+    if (starting) return;
+    if (!selectedCaptainId) return; // defensive guard only
+    starting = true;
     const crewArr = isOpenClawCaptain ? [] : Array.from(selectedCrew);
     onConfirm(selectedCaptainId, crewArr);
   }
@@ -259,7 +294,7 @@
       <span data-testid="ns-footer-text">{footerText}</span>
     </span>
     <button type="button" class="ns-btn-g" onclick={onCancel}>Cancel</button>
-    <button type="button" class="ns-btn-p" onclick={handleStart} data-testid="ns-start-btn">Start session</button>
+    <button type="button" class="ns-btn-p" onclick={handleStart} disabled={starting} data-testid="ns-start-btn">Start session</button>
   </div>
 </div>
 
@@ -520,4 +555,7 @@
   }
   .ns-btn-g { background: transparent; border: 1px solid var(--border); color: var(--fg-2); }
   .ns-btn-p { background: var(--accent); border: none; color: #04202b; font-weight: 600; }
+  /* §503 round 2, item 2: visual state for the new `disabled` binding --
+     the guard's own styling, not a separate change. */
+  .ns-btn-p:disabled { opacity: 0.5; cursor: not-allowed; }
 </style>

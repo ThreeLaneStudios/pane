@@ -2,7 +2,8 @@
  * NewSessionSheet.test.ts — §36.17.4 (#3050 PR 10, Captain & Crew UI).
  *
  * Replaces AgentPickerPopover.svelte at both call sites (Ruling 1). Covers:
- *   - DEFAULT agent pre-selected as captain; Start always enabled
+ *   - DEFAULT agent pre-selected as captain; Start enabled on open, disabled
+ *     for the duration of a create (§503 round 2, item 2)
  *   - Captain-only vs. captain+crew vs. OpenClaw-captain crew-section swap
  *   - Writes crew_agent_ids exactly as chosen (0/1/2/4+ crew)
  *   - Footer summary text (works alone / + N crew / own crew)
@@ -67,7 +68,11 @@ describe('NewSessionSheet — captain pre-selection and Start', () => {
   // at all, and `querySelector('.ns-ag--on')` returns null, failing the
   // assertion above immediately (not just a wrong-agent mismatch). Reverted.
 
-  it('Start session has no disabled attribute at all — always enabled', async () => {
+  it('Start session has no disabled attribute on open — enabled until actually clicked', async () => {
+    // §503 round 2: this used to be titled "...always enabled" and
+    // asserted that forever, before the guard below existed. Still true
+    // on open (nothing has been clicked yet) — see the next `describe`
+    // block for what happens once it IS clicked.
     const agents = [mkAgent({ id: 'a1', name: 'Astro', is_default: true })];
     const { container } = render(NewSessionSheet, { agents, onConfirm: vi.fn(), onCancel: vi.fn() });
     const startBtn = container.querySelector('[data-testid="ns-start-btn"]') as HTMLButtonElement;
@@ -75,11 +80,52 @@ describe('NewSessionSheet — captain pre-selection and Start', () => {
     expect(startBtn.hasAttribute('disabled')).toBe(false);
   });
 
-  it('Start session stays enabled even with zero crew selected and zero search text', async () => {
+  it('Start session stays enabled (pre-click) even with zero crew selected and zero search text', async () => {
     const agents = [mkAgent({ id: 'a1', name: 'Astro', is_default: true }), mkAgent({ id: 'a2', name: 'Vanessa' })];
     const { container } = render(NewSessionSheet, { agents, onConfirm: vi.fn(), onCancel: vi.fn() });
     const startBtn = container.querySelector('[data-testid="ns-start-btn"]') as HTMLButtonElement;
     expect(startBtn.hasAttribute('disabled')).toBe(false);
+  });
+});
+
+describe('NewSessionSheet — §503 round 2, item 2: Start disables itself for the duration of a create, guarding a double-fire', () => {
+  it('disables itself once clicked, and does not call onConfirm a second time for a second click', async () => {
+    const agents = [mkAgent({ id: 'a1', name: 'Astro', is_default: true })];
+    const onConfirm = vi.fn();
+    const { container } = render(NewSessionSheet, { agents, onConfirm, onCancel: vi.fn() });
+    const startBtn = container.querySelector('[data-testid="ns-start-btn"]') as HTMLButtonElement;
+
+    await fireEvent.click(startBtn);
+    await tick();
+    // The `disabled` binding itself, proven after a real re-render — not
+    // inferred from onConfirm's call count alone.
+    expect(startBtn.disabled).toBe(true);
+    expect(startBtn.hasAttribute('disabled')).toBe(true);
+
+    // A second real click on the now-disabled button. jsdom (like a real
+    // browser) never dispatches a click's listeners for a disabled form
+    // control, so this alone would already prove the point — but
+    // `handleStart`'s own `starting` guard (checked first, synchronously)
+    // is what's actually being tested here, not DOM-level suppression.
+    await fireEvent.click(startBtn);
+    await tick();
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("guards a synchronous double-fire even before any re-render settles (handleStart's own flag, not DOM-disabled timing)", async () => {
+    const agents = [mkAgent({ id: 'a1', name: 'Astro', is_default: true })];
+    const onConfirm = vi.fn();
+    const { container } = render(NewSessionSheet, { agents, onConfirm, onCancel: vi.fn() });
+    const startBtn = container.querySelector('[data-testid="ns-start-btn"]') as HTMLButtonElement;
+
+    // No `tick()` between these two — back-to-back, the way two click
+    // events landing in the same task would arrive, before Svelte's own
+    // reactive update to the `disabled` attribute has necessarily run.
+    await fireEvent.click(startBtn);
+    await fireEvent.click(startBtn);
+    await tick();
+
+    expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 });
 
