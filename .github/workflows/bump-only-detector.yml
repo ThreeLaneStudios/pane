@@ -43,13 +43,13 @@ jobs:
           # The exact five-file bump set. Set equality, not reed-gate.yml's
           # `grep -E "^${path}"` prefix match — a prefix test here would
           # also match e.g. package.json.bak.
-          EXPECTED_FILES=(
-            "CHANGELOG.md"
-            "package.json"
-            "src-tauri/Cargo.lock"
-            "src-tauri/Cargo.toml"
-            "src-tauri/tauri.conf.json"
-          )
+          #
+          # #470 §25.13 PR 488 round 2, change 5: this array now comes from
+          # one shared file (scripts/ci-guards/bump-allowlist.sh), sourced
+          # here and by journeys.yml's classify-bump job, instead of being
+          # hand-duplicated in both places — see that file's own header for
+          # why. Values and the equality check below are unchanged.
+          source scripts/ci-guards/bump-allowlist.sh
 
           CHANGED_SORTED=$(echo "$CHANGED" | sort)
           EXPECTED_SORTED=$(printf '%s\n' "${EXPECTED_FILES[@]}" | sort)

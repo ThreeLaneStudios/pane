@@ -320,22 +320,27 @@ jobs:
       # Discord using the exact same webhook `release-publish.yml`'s own
       # `notify-discord` job already posts to -- no second notification
       # mechanism invented.
+      # #470 §25.13 PR 488 round 2, change 1: this step's own failure can
+      # never gate anything -- this job only ever runs on `push` (tag) or
+      # `workflow_dispatch` (see this job's `if:` above, which excludes
+      # `pull_request` entirely), and the NEXT step unconditionally
+      # (`always()`) fails the job for its own, already-correct reason
+      # regardless of whether this Discord step also went red. Empty-secret
+      # and real-delivery-failure are both now a named, loud failure (shared
+      # scripts/ci/post-discord-webhook.sh) instead of the old silent skip.
       - name: Notify Discord if every journey failed (no PR will be opened)
         if: steps.generate.outputs.built_count == '0'
         env:
           DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
         run: |
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          if [ -n "$DISCORD_CI_WEBHOOK_URL" ]; then
-            curl -sS -X POST "$DISCORD_CI_WEBHOOK_URL" -H "Content-Type: application/json" -d @- <<EOF
+          cat > /tmp/discord-payload.json <<EOF
           { "embeds": [ { "title": "❌ Docs publish: every journey failed", "description": "No journey produced a manifest this run -- nothing was staged, no pull request was opened against paneapp-ai. See the run for details.", "color": 15158332, "fields": [ { "name": "Run", "value": "${RUN_URL}" } ] } ] }
           EOF
-          else
-            echo "⚠️  DISCORD_CI_WEBHOOK_URL not set, skipping Discord notification."
-          fi
+          bash scripts/ci/post-discord-webhook.sh /tmp/discord-payload.json
 
       - name: Fail the job -- every journey failed, no PR opened
-        if: steps.generate.outputs.built_count == '0'
+        if: always() && steps.generate.outputs.built_count == '0'
         run: |
           echo "::error::Every journey failed this run (see the 'Run every journey' step above). No page was rebuilt and no pull request was opened against paneapp-ai -- opening an empty PR against a production-deploying branch would be pure noise. Fix the failing journey(s) and re-run."
           exit 1
@@ -633,15 +638,15 @@ jobs:
           CHANGED=$(git diff --name-only origin/main...HEAD)
 
           # The exact five-file bump set, set equality (not a prefix
-          # match) -- copied verbatim from bump-only-detector.yml, not
-          # re-derived, so the two allowlists cannot silently drift apart.
-          EXPECTED_FILES=(
-            "CHANGELOG.md"
-            "package.json"
-            "src-tauri/Cargo.lock"
-            "src-tauri/Cargo.toml"
-            "src-tauri/tauri.conf.json"
-          )
+          # match).
+          #
+          # #470 §25.13 PR 488 round 2, change 5: previously copied
+          # verbatim from bump-only-detector.yml with nothing keeping the
+          # two in sync (Reed's #488 audit). Both now `source` the SAME
+          # file (scripts/ci-guards/bump-allowlist.sh) instead -- one
+          # place this list is written, not two that happen to agree
+          # today. Values and the equality check below are unchanged.
+          source scripts/ci-guards/bump-allowlist.sh
 
           CHANGED_SORTED=$(echo "$CHANGED" | sort)
           EXPECTED_SORTED=$(printf '%s\n' "${EXPECTED_FILES[@]}" | sort)
@@ -683,6 +688,14 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+    # #470 §25.13 PR 488 round 2, change 1: `failed` is read by the
+    # SEPARATE `notify-bump-discord` job below to decide whether a
+    # screenshot artifact exists to download -- this job's own
+    # pass/fail-reporting behaviour (never fails on a journey failure,
+    # by design) is otherwise completely unchanged from before this
+    # round.
+    outputs:
+      failed: ${{ steps.collect.outputs.failed }}
     steps:
       - uses: actions/checkout@v4
 
@@ -906,43 +919,22 @@ jobs:
         run: |
           gh pr comment ${{ github.event.pull_request.number }} --body-file /tmp/bump-message.txt
 
-      # Discord is the message Matt actually reads (Matt's ruling 2) --
-      # same literal text as the PR comment above, sent as `content`
-      # (not an embed field), so an all-pass run really does render as
-      # exactly one line, not a title plus a description line. On a
-      # failure, a real `multipart/form-data` file part per failed
-      # journey's screenshot is attached in the SAME POST as
-      # `payload_json` -- Discord's webhook endpoint renders an attached
-      # file inline in the channel, no external image host needed
-      # (Reed's #470 scope audit, Q3). Reuses the EXISTING
-      # `DISCORD_CI_WEBHOOK_URL` secret -- no new hosting, no new
-      # secret, same webhook the `publish` job's "every journey failed"
-      # notification above already posts to.
-      - name: Post bump-time journeys result to Discord (multipart; screenshot attached on failure)
-        env:
-          DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
-        run: |
-          set -e
-          if [ -z "$DISCORD_CI_WEBHOOK_URL" ]; then
-            echo "⚠️  DISCORD_CI_WEBHOOK_URL not set, skipping Discord notification."
-            exit 0
-          fi
-
-          PAYLOAD=$(node -e "process.stdout.write(JSON.stringify({content: require('fs').readFileSync('/tmp/bump-message.txt','utf8').trimEnd()}))")
-
-          ARGS=(-sS -X POST "$DISCORD_CI_WEBHOOK_URL" -F "payload_json=${PAYLOAD};type=application/json")
-
-          i=0
-          if [ -f /tmp/bump-journey-failures.txt ]; then
-            while IFS='|' read -r name step image_path; do
-              if [ -n "$image_path" ] && [ -f "$image_path" ]; then
-                ARGS+=(-F "file${i}=@${image_path}")
-                i=$((i + 1))
-              fi
-            done < /tmp/bump-journey-failures.txt
-          fi
-
-          curl "${ARGS[@]}"
+      # #470 §25.13 PR 488 round 2, change 1: uploaded so the SEPARATE
+      # `notify-bump-discord` job (below, outside this job) can rebuild
+      # the exact same message and re-attach the exact same failing
+      # screenshot(s) without re-running a single journey. See that
+      # job's own header comment for why the Discord POST itself moved
+      # out of this job entirely.
+      - name: Upload bump-time message + failure manifest (for the Discord-notify job)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bump-journeys-message
+          path: |
+            /tmp/bump-message.txt
+            /tmp/bump-journey-failures.txt
+          retention-days: 1
+          if-no-files-found: error
 
       # #470 §25.13 screenshot rule (narrowed, not reversed): on a pass,
       # no screenshots are kept; on a failure, only the failing step's
@@ -973,3 +965,121 @@ jobs:
           path: /tmp/bump-failure-screenshots/
           retention-days: 30
           if-no-files-found: warn
+
+  # #470 §25.13 PR 488 round 2, change 1 -- "empty is not zero": the
+  # Discord POST for the bump-time result used to be the last step of
+  # `bump-journeys` itself, guarded by a silent `if -z ...; skip; exit 0`
+  # (Reed's #488 audit, comment 7249132405). That guard is gone -- an
+  # empty/unconfigured secret and a real failed delivery are now both a
+  # named, loud failure (shared scripts/ci/post-discord-webhook.sh; see
+  # its header for the exact rule) -- but `bump-journeys` is Matt's
+  # permanent report-only check: a failed journey must never fail that
+  # job, and that invariant has to survive this change untouched.
+  #
+  # The separation that makes both true at once: the POST (and the
+  # redness it can now produce) lives in THIS job, a job that did not
+  # exist before this round and therefore cannot possibly already be
+  # wired into `main`'s branch protection as a required status check --
+  # only a job name an admin has actually added there can block a merge,
+  # and nobody has added `notify-bump-discord` (this repo's branch
+  # protection is config this PR has no access to and does not touch).
+  # `bump-journeys` itself is not edited to add any new way to fail; it
+  # keeps the exact same always-succeeds-on-a-journey-failure shape it
+  # had before this round, just with its Discord step lifted out.
+  #
+  # `needs: [bump-journeys]` + `if: always() && result != 'skipped'`
+  # (rather than re-checking `classify-bump.outputs.is_bump` directly)
+  # so this job runs exactly when `bump-journeys` ran, including when
+  # `bump-journeys` somehow fails for an unrelated reason -- the bump PR
+  # still deserves a Discord/comment attempt either way -- and is
+  # skipped whenever `bump-journeys` itself was skipped (non-bump PR,
+  # non-`pull_request` trigger).
+  notify-bump-discord:
+    name: Notify Discord of bump-time journeys result (separate job -- see header comment on why a red step here can never gate the bump)
+    needs: [bump-journeys]
+    if: always() && needs.bump-journeys.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download bump-time message + failure manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: bump-journeys-message
+          path: /tmp
+
+      - name: Download failing screenshot(s), if any
+        if: needs.bump-journeys.outputs.failed != '0'
+        uses: actions/download-artifact@v4
+        with:
+          name: bump-journey-failure-screenshots
+          path: /tmp/bump-failure-screenshots
+
+      # Same literal text as the PR comment -- sent as `content`, not an
+      # embed field, so an all-pass run renders as exactly the one line
+      # Matt's ruling 3 specifies.
+      - name: Build Discord payload (content field, same literal text as the PR comment)
+        run: |
+          node -e "process.stdout.write(JSON.stringify({content: require('fs').readFileSync('/tmp/bump-message.txt','utf8').trimEnd()}))" > /tmp/discord-payload.json
+
+      # Rebuilds the same real-screenshot-file list the removed in-job
+      # step used to build inline, from the downloaded failure manifest
+      # -- one path per failed journey that actually had a screenshot.
+      - name: Collect downloaded screenshot file list
+        id: shots
+        run: |
+          : > /tmp/shot-list.txt
+          if [ -f /tmp/bump-journey-failures.txt ]; then
+            while IFS='|' read -r name step image_path; do
+              if [ -n "$image_path" ]; then
+                shot="/tmp/bump-failure-screenshots/${name}-$(basename "$image_path")"
+                if [ -f "$shot" ]; then
+                  echo "$shot" >> /tmp/shot-list.txt
+                fi
+              fi
+            done < /tmp/bump-journey-failures.txt
+          fi
+          echo "count=$(wc -l < /tmp/shot-list.txt | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+      # The real multipart POST -- payload_json + one `fileN` part per
+      # failed journey's screenshot, all in the same request (Discord
+      # then renders each inline; no external image host). On a pass,
+      # `/tmp/shot-list.txt` is empty, so this is a plain JSON post of
+      # the one-line "All N journeys passed." message. Empty-secret and
+      # a real failed delivery are both now a named, loud failure --
+      # change 1's whole point -- via the shared script; see its header
+      # for the exact rule. This step's own exit code IS this job's
+      # redness; nothing here uses `continue-on-error`.
+      - name: Post bump-time result to Discord (shared script -- see its header for the "empty is not zero" rule)
+        id: discord
+        env:
+          DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
+        run: |
+          mapfile -t SHOTS < /tmp/shot-list.txt
+          bash scripts/ci/post-discord-webhook.sh /tmp/discord-payload.json "${SHOTS[@]}"
+
+      # #470 §25.13 PR 488 round 2, change 1 ("the PR comment also gets a
+      # line saying Discord delivery failed"): only runs when the step
+      # above actually failed (`if: failure()` -- the default, no-`if:`
+      # behaviour already skips this on success, this is just explicit).
+      # `--edit-last` replaces the SAME comment `bump-journeys`'s own
+      # "Comment pass/fail result on the bump PR" step posted (same bot
+      # identity, same token) with the original message plus one
+      # appended, named line -- not a second, separate comment.
+      - name: Append "Discord delivery failed" line to the bump PR comment (failed post only)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            cat /tmp/bump-message.txt
+            echo
+            echo "⚠️ Discord delivery failed — see ${RUN_URL} for the actual HTTP status. This never blocks the bump."
+          } > /tmp/bump-message-with-discord-failure.txt
+          gh pr comment ${{ github.event.pull_request.number }} --edit-last --body-file /tmp/bump-message-with-discord-failure.txt
