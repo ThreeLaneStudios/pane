@@ -1,0 +1,303 @@
+name: TMP #470 Cov1 proof — bump-time message shape (All N passed / multi-failure Discord, report-only never blocks)
+
+# TEMPORARY PROOF WORKFLOW -- #470 coverage PR 1 (feat/470-coverage-providers).
+# Duplicates journeys.yml's `bump-journeys` + `notify-bump-discord` jobs
+# verbatim (collect pass/fail per journey by file-glob discovery, build
+# the exact "All N journeys passed." / one-line-per-failure message, post
+# it as a PR comment and a real Discord webhook delivery), but under an
+# unconditional, self-scoped `pull_request` trigger instead of the real
+# `classify-bump` five-file-exact-match gate -- proving the MESSAGE SHAPE
+# and the report-only (never-blocking) behavior doesn't require a real
+# version-bump PR. Never copied into the real journeys.yml. Deleted before
+# this PR merges -- see /tmp/470-cov1-report.md.
+#
+# This branch gets TWO commits, each its own proof:
+#   1. All three journeys intact (unmodified) -> proves the literal
+#      message "All 3 journeys passed." (not "All 1") at real N=3.
+#   2. connect-anthropic's and connect-venice's own `check` steps
+#      deliberately sabotaged (one assertion each, targeting text that
+#      doesn't exist) -> proves a Discord/PR-comment message with MORE
+#      THAN ONE failure line, and that this job's own exit code stays
+#      green throughout (report-only, permanent -- no blocking mode, no
+#      flag, confirmed by this job's `if:` never referencing the result).
+#      The sabotage commit is reverted (or the branch deleted) before
+#      merge; it never reaches feat/470-coverage-providers or main.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/_tmp-470-cov1-proof-bumpmsg.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  bump-journeys-proof:
+    name: Run journeys, report pass/fail (report-only, never blocks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      failed: ${{ steps.collect.outputs.failed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file \
+            xvfb \
+            fonts-inter \
+            fonts-noto-color-emoji \
+            fontconfig
+
+      - name: Install CI fonts (Inter + emoji) and alias Apple/Microsoft stacks to Inter
+        run: |
+          sudo mkdir -p /etc/fonts
+          sudo cp e2e/ci-fonts/local.conf /etc/fonts/local.conf
+          fc-cache -f
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build frontend (populates build/, embedded via frontendDist)
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      - name: Start mock Ollama endpoint
+        run: |
+          node e2e/journeys/mock-ollama.mjs > /tmp/mock-ollama.log 2>&1 &
+          echo $! > /tmp/mock-ollama.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OLLAMA_PORT=[0-9]+' /tmp/mock-ollama.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "MOCK_OLLAMA_ENDPOINT=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then
+            echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
+          fi
+
+      # #470 cov1 fix pass 1: updated to mirror the REAL (fixed)
+      # bump-journeys job -- Xvfb started once (display only), every
+      # journey run through the same scripts/ci/run-journeys-isolated.sh
+      # the real job now uses, each one against its own freshly started
+      # Pane process and freshly seeded fixture. This is what makes this
+      # proof PR actually prove the FIXED shape, not the old one.
+      - name: Start virtual display (Xvfb)
+        run: |
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb ready on :99 after ${i}s"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ ! -e /tmp/.X11-unix/X99 ]; then
+            echo "❌ Xvfb did not start after 15s"; exit 1
+          fi
+
+      - name: Run every journey (fresh app + fresh seed per journey and per retry)
+        run: |
+          bash scripts/ci/run-journeys-isolated.sh
+          code=$?
+          echo "run-journeys-isolated.sh exit code: ${code} (informational -- real signal is manifest.json/failure.json)"
+          exit 0
+
+      - name: Stop Xvfb (and any stray Pane process)
+        if: always()
+        run: |
+          pkill -f "target/debug/pane" 2>/dev/null || true
+          rm -f /tmp/tauri-playwright.sock
+          if [ -f /tmp/xvfb.pid ]; then kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true; fi
+
+      - name: Stop mock Ollama
+        if: always()
+        run: kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
+
+      - name: Collect per-journey pass/fail (file-glob discovery, no journey list)
+        id: collect
+        run: |
+          set -e
+          : > /tmp/bump-journey-failures.txt
+          total=0
+          failed=0
+          for journey_file in e2e/journeys/*.journey.ts; do
+            name=$(basename "$journey_file" .journey.ts)
+            total=$((total + 1))
+            manifest="e2e/journeys-output/${name}/manifest.json"
+            failure="e2e/journeys-output/${name}/failure.json"
+            if [ -f "$manifest" ]; then
+              echo "✅ ${name}: passed"
+              continue
+            fi
+            failed=$((failed + 1))
+            if [ -f "$failure" ]; then
+              step=$(node -e "const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(String(j.step))" "$failure")
+              image_rel=$(node -e "const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(j.image ? String(j.image) : '')" "$failure")
+            else
+              step="(unknown -- no failure.json written; see run log)"
+              image_rel=""
+            fi
+            image_path=""
+            if [ -n "$image_rel" ] && [ -f "e2e/journeys-output/${name}/${image_rel}" ]; then
+              image_path="e2e/journeys-output/${name}/${image_rel}"
+            fi
+            echo "❌ ${name}: step '${step}' failed"
+            printf '%s|%s|%s\n' "$name" "$step" "$image_path" >> /tmp/bump-journey-failures.txt
+          done
+          echo "total=${total}" >> "$GITHUB_OUTPUT"
+          echo "failed=${failed}" >> "$GITHUB_OUTPUT"
+          if [ "$failed" -eq 0 ]; then
+            printf 'All %s journeys passed.\n' "$total" > /tmp/bump-message.txt
+          else
+            : > /tmp/bump-message.txt
+            while IFS='|' read -r name step image_path; do
+              printf '❌ `%s` — step `%s` failed\n' "$name" "$step" >> /tmp/bump-message.txt
+            done < /tmp/bump-journey-failures.txt
+          fi
+          echo "---- proof bump-time message (total=${total}, failed=${failed}) ----"
+          cat /tmp/bump-message.txt
+
+      - name: Comment pass/fail result on this (test) PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "_(TMP proof workflow -- #470 coverage PR 1, pane PR #493. This job's own exit code never reflects a journey failure -- report-only, permanent.)_"
+            echo
+            cat /tmp/bump-message.txt
+          } > /tmp/bump-message-annotated.txt
+          gh pr comment ${{ github.event.pull_request.number }} --body-file /tmp/bump-message-annotated.txt
+
+      - name: Upload bump-time message + failure manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmp-cov1-proof-bump-message
+          path: |
+            /tmp/bump-message.txt
+            /tmp/bump-journey-failures.txt
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Stage only the failing step's screenshot(s)
+        if: steps.collect.outputs.failed != '0'
+        run: |
+          mkdir -p /tmp/bump-failure-screenshots
+          if [ -f /tmp/bump-journey-failures.txt ]; then
+            while IFS='|' read -r name step image_path; do
+              if [ -n "$image_path" ] && [ -f "$image_path" ]; then
+                cp "$image_path" "/tmp/bump-failure-screenshots/${name}-$(basename "$image_path")"
+              fi
+            done < /tmp/bump-journey-failures.txt
+          fi
+
+      - name: Upload failing step screenshot(s)
+        if: steps.collect.outputs.failed != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmp-cov1-proof-bump-failure-screenshots
+          path: /tmp/bump-failure-screenshots/
+          retention-days: 7
+          if-no-files-found: warn
+
+      # Explicit, visible confirmation this job's own result is green
+      # regardless of how many journeys failed above -- the report-only
+      # guarantee, demonstrated, not just asserted in a comment.
+      - name: Confirm this job is report-only (never blocks on a journey failure)
+        run: echo "This step runs and this job exits 0 regardless of steps.collect.outputs.failed (currently ${{ steps.collect.outputs.failed }}) -- report-only, permanent."
+
+  notify-bump-discord-proof:
+    name: Notify Discord of journeys result (separate job -- a red step here can never gate anything)
+    needs: [bump-journeys-proof]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download bump-time message + failure manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: tmp-cov1-proof-bump-message
+          path: /tmp
+
+      - name: Download failing screenshot(s), if any
+        if: needs.bump-journeys-proof.outputs.failed != '0'
+        uses: actions/download-artifact@v4
+        with:
+          name: tmp-cov1-proof-bump-failure-screenshots
+          path: /tmp/bump-failure-screenshots
+
+      - name: Build Discord payload (content field, same literal text as the PR comment)
+        run: |
+          node -e "process.stdout.write(JSON.stringify({content: '[TMP proof -- #470 cov1, PR #493] ' + require('fs').readFileSync('/tmp/bump-message.txt','utf8').trimEnd()}))" > /tmp/discord-payload.json
+
+      - name: Collect downloaded screenshot file list
+        id: shots
+        run: |
+          : > /tmp/shot-list.txt
+          if [ -f /tmp/bump-journey-failures.txt ]; then
+            while IFS='|' read -r name step image_path; do
+              if [ -n "$image_path" ]; then
+                shot="/tmp/bump-failure-screenshots/${name}-$(basename "$image_path")"
+                if [ -f "$shot" ]; then
+                  echo "$shot" >> /tmp/shot-list.txt
+                fi
+              fi
+            done < /tmp/bump-journey-failures.txt
+          fi
+          echo "count=$(wc -l < /tmp/shot-list.txt | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+      - name: Post result to Discord (shared script)
+        id: discord
+        env:
+          DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
+        run: |
+          mapfile -t SHOTS < /tmp/shot-list.txt
+          bash scripts/ci/post-discord-webhook.sh /tmp/discord-payload.json "${SHOTS[@]}"
