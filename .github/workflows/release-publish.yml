@@ -822,9 +822,11 @@ jobs:
       # test job's own notarization round-trip. This job exists to test
       # signing/notarization in isolation, but it still produces a real
       # release-profile build and uploads it as a CI artifact — the item-4
-      # guard (scripts/ci-guards/check-release-build-scan-coverage.sh)
-      # would otherwise flag this job's `tauri build` as an unscanned
-      # release-build invocation.
+      # guard (scripts/ci-guards/check-release-build-scan-coverage.sh,
+      # wired into CI via .github/workflows/release-build-scan-coverage.yml
+      # on every PR as of PR 487 round 5) would flag this job's
+      # `tauri build` as an unscanned release-build invocation if this
+      # scan step below were ever removed.
       - name: Scan macOS Pane app bundle for test hooks (G9)
         run: |
           APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/Pane.app"
