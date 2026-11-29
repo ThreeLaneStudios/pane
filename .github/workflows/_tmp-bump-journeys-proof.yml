@@ -11,9 +11,12 @@ name: "[TEMP] Bump Journeys Proof — #470, remove before merge"
 # they aren't yet (chicken-and-egg every new workflow trigger hits before
 # its own first merge).
 #
-# The one deliberate difference from production: the classify step below
-# excludes this file's OWN path, and (for the deliberately-broken-journey
-# test PR only) `e2e/journeys/create-an-agent.journey.ts`'s path, from the
+# The deliberate differences from production: the classify step below
+# excludes this file's OWN path, `e2e/journeys/create-an-agent.journey.ts`'s
+# path (for the deliberately-broken-journey test PR), and
+# `e2e/journeys/_runner.ts`'s path (the real production fix this PR ships,
+# carried onto both test branches so the proof exercises the real
+# failure.json-writing code, not main's pre-fix runner) from the
 # computed diff before comparing it to the five-file allowlist. Neither
 # exclusion touches the real `classify-bump` job in journeys.yml (a
 # completely separate file) -- they exist only so a disposable test
@@ -47,7 +50,7 @@ jobs:
         id: classify
         run: |
           set -e
-          CHANGED=$(git diff --name-only origin/main...HEAD | grep -v -E '^\.github/workflows/_tmp-bump-journeys-proof\.yml$|^e2e/journeys/create-an-agent\.journey\.ts$' || true)
+          CHANGED=$(git diff --name-only origin/main...HEAD | grep -v -E '^\.github/workflows/_tmp-bump-journeys-proof\.yml$|^e2e/journeys/create-an-agent\.journey\.ts$|^e2e/journeys/_runner\.ts$' || true)
 
           EXPECTED_FILES=(
             "CHANGELOG.md"
