@@ -1,0 +1,203 @@
+name: TEMP — #470 coverage PR 2, cursor-blink-off repeat proof (pixel-identical across iterations)
+
+# TEMPORARY — not merged. Deletes itself (this whole branch,
+# tmp/470-cov2-cursor-repeat-proof) once pass 2 has read this proof's
+# run. Proves PR #497's round-2 fix (GTK cursor-blink disabled CI-wide,
+# e2e-linux.yml's "Disable GTK cursor blink" step; see that file and
+# e2e/helpers/screenshot.ts on the real branch for the fix itself) makes
+# every screenshot deterministic across REPEATED runs, inside ONE CI job
+# — not just "passed once" (Matt's framing: "run the journeys several
+# times inside one proof run, and show the step images are pixel-
+# identical across all of them" — a manual re-run/dispatch isn't
+# available to this token, see the real branch's own report for that
+# limitation).
+#
+# `create-a-sheet.journey.ts` is deleted on THIS branch only — it cannot
+# complete in this CI environment at all (see the report: the sidebar's
+# favorited-project link is only reachable via real CSS :hover, which no
+# synthetic test primitive here can trigger), so it cannot be part of a
+# "ran N times, pixel-identical every time" proof. Its absence here is
+# this proof's own scope, not a claim that it's fixed — the real branch
+# (feat/470-coverage-pr2) keeps the journey exactly as pass 1 left it,
+# unmodified, still failing, for Matt/Reed to rule on.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/_tmp-470-cov2-cursor-repeat-proof.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  cursor-repeat-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev build-essential \
+            pkg-config curl file xvfb fonts-inter fonts-noto-color-emoji fontconfig
+
+      - name: Install CI fonts (Inter + emoji) and alias Apple/Microsoft stacks to Inter
+        run: |
+          sudo mkdir -p /etc/fonts
+          sudo cp e2e/ci-fonts/local.conf /etc/fonts/local.conf
+          fc-cache -f
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build frontend
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      - name: Start mock Ollama endpoint
+        run: |
+          node e2e/journeys/mock-ollama.mjs > /tmp/mock-ollama.log 2>&1 &
+          echo $! > /tmp/mock-ollama.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OLLAMA_PORT=[0-9]+' /tmp/mock-ollama.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "MOCK_OLLAMA_ENDPOINT=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "✅ mock Ollama listening on :${PORT}"
+              break
+            fi
+            sleep 0.5
+          done
+          [ -n "$PORT" ] || { echo "❌ mock Ollama did not report a port"; cat /tmp/mock-ollama.log; exit 1; }
+
+      # Same CI-wide GTK setting as the real branch's e2e-linux.yml —
+      # must be in place before any Pane process launches, same ordering
+      # rule as there.
+      - name: Disable GTK cursor blink (CI-wide; keeps the on-screen caret static, never touches the app)
+        run: |
+          mkdir -p "$HOME/.config/gtk-3.0"
+          cat > "$HOME/.config/gtk-3.0/settings.ini" <<'EOF'
+          [Settings]
+          gtk-cursor-blink=false
+          EOF
+
+      - name: Start virtual display (Xvfb)
+        run: |
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then echo "✅ Xvfb ready after ${i}s"; break; fi
+            sleep 0.5
+          done
+          [ -e /tmp/.X11-unix/X99 ] || { echo "❌ Xvfb did not start"; exit 1; }
+
+      # The real script (scripts/ci/run-journeys-isolated.sh), run THREE
+      # times in a row inside this one job — each call already gives
+      # every journey its own fresh Pane process + fresh seed (§25.13
+      # rule 13, unchanged); what's new here is wrapping that in an outer
+      # loop and preserving each iteration's e2e/journeys-output/ under
+      # its own iteration-tagged directory, so the comparison step below
+      # has three independent, non-overwritten captures of the same
+      # journeys to diff against each other.
+      - name: Run every (remaining) journey, 3 times in a row, fresh app + fresh seed every attempt
+        run: |
+          for iter in 1 2 3; do
+            echo "=================== ITERATION ${iter}/3 ==================="
+            rm -rf e2e/journeys-output
+            bash scripts/ci/run-journeys-isolated.sh
+            code=$?
+            echo "iteration ${iter} run-journeys-isolated.sh exit code: ${code} (informational, same as every real caller)"
+            mkdir -p "e2e/journeys-output-iter${iter}"
+            cp -r e2e/journeys-output/. "e2e/journeys-output-iter${iter}/"
+          done
+          exit 0
+
+      # Pixel comparison, not byte comparison (§25.13's own determinism
+      # rule: PNG bytes are allowed to vary run to run — anti-
+      # aliasing/encode noise — only decoded PIXELS are the real
+      # question) — reuses the SAME decoder
+      # e2e/docs-template/compare-images.ts already ships (#470 Coverage
+      # PR 1), not a new comparison tool. Compares iteration 1 against
+      # iteration 2, and iteration 2 against iteration 3, for every PNG
+      # that exists in iteration 1 (manifest.json's presence already
+      # proves the set of expected images per journey; this step doesn't
+      # re-derive that, it just diffs whatever iteration 1 actually
+      # wrote).
+      - name: Assert pixel-identical across all 3 iterations
+        run: |
+          set +e
+          FAILURES=0
+          CHECKED=0
+          for f in $(find e2e/journeys-output-iter1 -name '*.png' | sort); do
+            rel="${f#e2e/journeys-output-iter1/}"
+            f2="e2e/journeys-output-iter2/${rel}"
+            f3="e2e/journeys-output-iter3/${rel}"
+            for other in "$f2" "$f3"; do
+              CHECKED=$((CHECKED+1))
+              if [ ! -f "$other" ]; then
+                echo "❌ MISSING: ${other} (present in iteration 1, missing in a later iteration)"
+                FAILURES=$((FAILURES+1))
+                continue
+              fi
+              if ! node e2e/docs-template/compare-images.ts "$f" "$other" >/tmp/cmp-out.txt 2>&1; then
+                echo "❌ DIFFERS: ${rel} — $(cat /tmp/cmp-out.txt)"
+                FAILURES=$((FAILURES+1))
+              fi
+            done
+          done
+          echo "--- checked ${CHECKED} image-pairs across 3 iterations ---"
+          if [ "$FAILURES" -gt 0 ]; then
+            echo "❌ PROOF FAILED: ${FAILURES} image-pair(s) were not pixel-identical across repeated runs"
+            exit 1
+          fi
+          if [ "$CHECKED" -eq 0 ]; then
+            echo "❌ PROOF FAILED: zero images found to compare — something upstream didn't produce output"
+            exit 1
+          fi
+          echo "✅ PROOF PASSED: all ${CHECKED} image-pairs, across all 3 iterations, decoded to pixel-identical images."
+
+      - name: Upload all 3 iterations' output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cursor-repeat-proof-output
+          path: e2e/journeys-output-iter*/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Stop Xvfb / mock Ollama
+        if: always()
+        run: |
+          pkill -f "target/debug/pane" 2>/dev/null || true
+          rm -f /tmp/tauri-playwright.sock
+          [ -f /tmp/xvfb.pid ] && kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true
+          [ -f /tmp/mock-ollama.pid ] && kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
