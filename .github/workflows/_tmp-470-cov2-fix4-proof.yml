@@ -15,6 +15,18 @@ name: TEMP — #470 coverage PR 2, fix 4 proof (fail-then-pass leaves no FAILED 
 # #497 itself.
 on:
   workflow_dispatch:
+  # `workflow_dispatch` alone can't be triggered by name until the
+  # workflow file exists on the default branch (GitHub registers
+  # dispatchable workflows from `main`, confirmed directly — a 404
+  # "not found on the default branch" even with `--ref` pointed at
+  # this branch). This is a disposable proof branch that must never
+  # land on `main`, so `pull_request`, scoped to this file's own path,
+  # is the trigger that actually runs it: GitHub resolves a
+  # `pull_request`-triggered workflow from the PR branch's own content,
+  # with no prior registration needed.
+  pull_request:
+    paths:
+      - '.github/workflows/_tmp-470-cov2-fix4-proof.yml'
 
 permissions:
   contents: read
