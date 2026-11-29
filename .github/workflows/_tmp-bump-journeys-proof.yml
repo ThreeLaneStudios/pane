@@ -1,0 +1,421 @@
+name: TMP — bump-journeys Discord proof (round 2) — DO NOT MERGE TO MAIN
+
+# Throwaway proof workflow for PR #488 round 2 (changes 1-4: loud Discord
+# failure, real multipart delivery). Exact copy of journeys.yml's real
+# `bump-journeys` + `notify-bump-discord` jobs (post round-2 edits), minus
+# the `classify-bump` gating -- this file's own `pull_request` trigger IS
+# the gate (it only exists on this throwaway branch). Removed before merge
+# of the branch that carries it, per the existing `_tmp-*` convention
+# (scripts/ci-guards/check-no-temp-workflows-on-main.sh).
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  tmp-bump-journeys:
+    name: Run journeys at a bump, report pass/fail (report-only, never blocks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    # #470 §25.13 PR 488 round 2, change 1: `failed` is read by the
+    # SEPARATE `notify-bump-discord` job below to decide whether a
+    # screenshot artifact exists to download -- this job's own
+    # pass/fail-reporting behaviour (never fails on a journey failure,
+    # by design) is otherwise completely unchanged from before this
+    # round.
+    outputs:
+      failed: ${{ steps.collect.outputs.failed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---------------------------------------------------------------
+      # Install/build/seed/launch -- duplicated from the `publish` job
+      # above (itself duplicated from e2e-linux.yml by design; see this
+      # file's header comment). Keep these in sync by hand until a
+      # shared composite action exists (flagged there already, not this
+      # PR's job).
+      # ---------------------------------------------------------------
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file \
+            xvfb \
+            fonts-inter \
+            fonts-noto-color-emoji \
+            fontconfig
+
+      - name: Install CI fonts (Inter + emoji) and alias Apple/Microsoft stacks to Inter
+        run: |
+          sudo mkdir -p /etc/fonts
+          sudo cp e2e/ci-fonts/local.conf /etc/fonts/local.conf
+          fc-cache -f
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build frontend (populates build/, embedded via frontendDist)
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      - name: Start mock Ollama endpoint
+        run: |
+          node e2e/journeys/mock-ollama.mjs > /tmp/mock-ollama.log 2>&1 &
+          echo $! > /tmp/mock-ollama.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OLLAMA_PORT=[0-9]+' /tmp/mock-ollama.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "MOCK_OLLAMA_ENDPOINT=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "✅ mock Ollama listening on :${PORT}"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then
+            echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
+          fi
+
+      - name: Seed journey fixture (so Pane starts past onboarding)
+        working-directory: src-tauri
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          cargo test --lib seed_journey_fixture -- --ignored --nocapture
+
+      - name: Start Pane under Xvfb, wait for the test socket
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          rm -f /tmp/tauri-playwright.sock
+          GDK_SCALE=2 xvfb-run --auto-servernum --server-args="-screen 0 2560x1700x24" \
+            ./src-tauri/target/debug/pane > /tmp/pane-test.log 2>&1 &
+          echo $! > /tmp/pane.pid
+          echo "Pane starting (PID $(cat /tmp/pane.pid)), waiting for test socket..."
+          for i in $(seq 1 90); do
+            if [ -e /tmp/tauri-playwright.sock ]; then
+              echo "✅ test socket ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+          if [ ! -e /tmp/tauri-playwright.sock ]; then
+            echo "❌ test socket not found after 90s"
+            tail -150 /tmp/pane-test.log
+            exit 1
+          fi
+
+      # Same shape as the `publish` job's own "Run every journey" step
+      # above (§25.13 "When a journey fails": a failing journey is
+      # reported, never a whole-run abort) -- `set +e` / explicit
+      # `exit 0` so a failing journey never fails THIS step; the real
+      # per-journey pass/fail signal is read from manifest.json/
+      # failure.json in the next step, same as the `publish` job reads
+      # manifest.json alone.
+      - name: Run every journey (continue past a failed journey -- see §25.13 "When a journey fails")
+        run: |
+          set +e
+          npx playwright test --config=e2e/playwright.config.ts --project=journeys
+          code=$?
+          echo "Playwright journeys exit code: ${code} (informational -- the real per-journey pass/fail signal is read from manifest.json/failure.json under e2e/journeys-output/ in the next step)"
+          exit 0
+
+      - name: Stop Pane
+        if: always()
+        run: |
+          kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+          rm -f /tmp/tauri-playwright.sock
+
+      - name: Stop mock Ollama
+        if: always()
+        run: kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
+
+      # ---------------------------------------------------------------
+      # Collect pass/fail per journey. A journey is a PASS iff its
+      # manifest.json exists (runJourney's own invariant -- see
+      # e2e/journeys/_runner.ts's header comment: manifest.json is only
+      # ever written as the LAST line of a journey that completed every
+      # step). A journey with no manifest.json is a FAIL; its
+      # failure.json (written by _runner.ts's per-step catch, #470
+      # bump-time journeys run) names the step that failed and, when the
+      # app was still alive to capture one, a best-effort screenshot of
+      # that moment.
+      #
+      # Builds the EXACT message Matt's ruling 3 specifies, nothing
+      # more: all-pass is the single literal line "All N journeys
+      # passed."; any failure is one line per failed journey naming its
+      # failed step, with passing journeys NOT listed individually.
+      # ---------------------------------------------------------------
+      - name: Collect per-journey pass/fail (file-glob discovery, no journey list)
+        id: collect
+        run: |
+          set -e
+          : > /tmp/bump-journey-failures.txt
+          total=0
+          failed=0
+
+          for journey_file in e2e/journeys/*.journey.ts; do
+            name=$(basename "$journey_file" .journey.ts)
+            total=$((total + 1))
+            manifest="e2e/journeys-output/${name}/manifest.json"
+            failure="e2e/journeys-output/${name}/failure.json"
+
+            if [ -f "$manifest" ]; then
+              echo "✅ ${name}: passed"
+              continue
+            fi
+
+            failed=$((failed + 1))
+            if [ -f "$failure" ]; then
+              step=$(node -e "const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(String(j.step))" "$failure")
+              image_rel=$(node -e "const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(j.image ? String(j.image) : '')" "$failure")
+            else
+              # No failure.json at all means the journey's own test
+              # function never reached runJourney (a setup-level crash
+              # before the first step) -- still a fail, named as
+              # precisely as the evidence allows.
+              step="(unknown -- no failure.json written; see run log)"
+              image_rel=""
+            fi
+
+            image_path=""
+            if [ -n "$image_rel" ] && [ -f "e2e/journeys-output/${name}/${image_rel}" ]; then
+              image_path="e2e/journeys-output/${name}/${image_rel}"
+            fi
+
+            echo "❌ ${name}: step '${step}' failed (screenshot: ${image_path:-none})"
+            printf '%s|%s|%s\n' "$name" "$step" "$image_path" >> /tmp/bump-journey-failures.txt
+          done
+
+          echo "total=${total}" >> "$GITHUB_OUTPUT"
+          echo "failed=${failed}" >> "$GITHUB_OUTPUT"
+
+          if [ "$failed" -eq 0 ]; then
+            printf 'All %s journeys passed.\n' "$total" > /tmp/bump-message.txt
+          else
+            : > /tmp/bump-message.txt
+            while IFS='|' read -r name step image_path; do
+              printf '❌ `%s` — step `%s` failed\n' "$name" "$step" >> /tmp/bump-message.txt
+            done < /tmp/bump-journey-failures.txt
+          fi
+
+          echo "---- bump-time journeys message ----"
+          cat /tmp/bump-message.txt
+
+      # The PR comment is the record (Matt's ruling 2) -- plain text,
+      # the SAME literal message Discord's `content` gets below. A PR
+      # comment can't carry an inline image without hosting it first
+      # (Reed's #470 scope audit, Q3: committing a throwaway screenshot
+      # into the repo, or using the Issues "attachments" API, isn't a
+      # clean scripted path and isn't a write this report-only check
+      # should need) -- the failing screenshot itself goes to Discord
+      # only, via a real multipart file upload (next step). Default
+      # step condition (no `if:`) -- if an earlier required step in this
+      # job failed, this step (and the ones after it) correctly don't
+      # run and don't post a misleading result.
+      - name: Comment pass/fail result on the bump PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr comment ${{ github.event.pull_request.number }} --body-file /tmp/bump-message.txt
+
+      # #470 §25.13 PR 488 round 2, change 1: uploaded so the SEPARATE
+      # `notify-bump-discord` job (below, outside this job) can rebuild
+      # the exact same message and re-attach the exact same failing
+      # screenshot(s) without re-running a single journey. See that
+      # job's own header comment for why the Discord POST itself moved
+      # out of this job entirely.
+      - name: Upload bump-time message + failure manifest (for the Discord-notify job)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmp-bump-journeys-message
+          path: |
+            /tmp/bump-message.txt
+            /tmp/bump-journey-failures.txt
+          retention-days: 1
+          if-no-files-found: error
+
+      # #470 §25.13 screenshot rule (narrowed, not reversed): on a pass,
+      # no screenshots are kept; on a failure, only the failing step's
+      # screenshot is kept. This uploads exactly that -- the failing
+      # step's own screenshot(s), staged into their own directory, never
+      # the whole e2e/journeys-output/ tree (every step's PNG, passing
+      # journeys included) the `publish` job's own always-on artifact
+      # upload keeps for a release run. Nothing is uploaded at all on an
+      # all-pass run -- both steps below only run when `collect` counted
+      # at least one failure.
+      - name: Stage only the failing step's screenshot(s)
+        if: steps.collect.outputs.failed != '0'
+        run: |
+          mkdir -p /tmp/bump-failure-screenshots
+          if [ -f /tmp/bump-journey-failures.txt ]; then
+            while IFS='|' read -r name step image_path; do
+              if [ -n "$image_path" ] && [ -f "$image_path" ]; then
+                cp "$image_path" "/tmp/bump-failure-screenshots/${name}-$(basename "$image_path")"
+              fi
+            done < /tmp/bump-journey-failures.txt
+          fi
+
+      - name: Upload failing step screenshot(s) (bump-time run only -- §25.13 screenshot rule, narrowed)
+        if: steps.collect.outputs.failed != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmp-bump-journey-failure-screenshots
+          path: /tmp/bump-failure-screenshots/
+          retention-days: 30
+          if-no-files-found: warn
+
+  # #470 §25.13 PR 488 round 2, change 1 -- "empty is not zero": the
+  # Discord POST for the bump-time result used to be the last step of
+  # `bump-journeys` itself, guarded by a silent `if -z ...; skip; exit 0`
+  # (Reed's #488 audit, comment 7249132405). That guard is gone -- an
+  # empty/unconfigured secret and a real failed delivery are now both a
+  # named, loud failure (shared scripts/ci/post-discord-webhook.sh; see
+  # its header for the exact rule) -- but `bump-journeys` is Matt's
+  # permanent report-only check: a failed journey must never fail that
+  # job, and that invariant has to survive this change untouched.
+  #
+  # The separation that makes both true at once: the POST (and the
+  # redness it can now produce) lives in THIS job, a job that did not
+  # exist before this round and therefore cannot possibly already be
+  # wired into `main`'s branch protection as a required status check --
+  # only a job name an admin has actually added there can block a merge,
+  # and nobody has added `notify-bump-discord` (this repo's branch
+  # protection is config this PR has no access to and does not touch).
+  # `bump-journeys` itself is not edited to add any new way to fail; it
+  # keeps the exact same always-succeeds-on-a-journey-failure shape it
+  # had before this round, just with its Discord step lifted out.
+  #
+  # `needs: [tmp-bump-journeys]` + `if: always() && result != 'skipped'`
+  # (rather than re-checking `classify-bump.outputs.is_bump` directly)
+  # so this job runs exactly when `bump-journeys` ran, including when
+  # `bump-journeys` somehow fails for an unrelated reason -- the bump PR
+  # still deserves a Discord/comment attempt either way -- and is
+  # skipped whenever `bump-journeys` itself was skipped (non-bump PR,
+  # non-`pull_request` trigger).
+  tmp-notify-bump-discord:
+    name: Notify Discord of bump-time journeys result (separate job -- see header comment on why a red step here can never gate the bump)
+    needs: [tmp-bump-journeys]
+    if: always() && needs.tmp-bump-journeys.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download bump-time message + failure manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: tmp-bump-journeys-message
+          path: /tmp
+
+      - name: Download failing screenshot(s), if any
+        if: needs.tmp-bump-journeys.outputs.failed != '0'
+        uses: actions/download-artifact@v4
+        with:
+          name: tmp-bump-journey-failure-screenshots
+          path: /tmp/bump-failure-screenshots
+
+      # Same literal text as the PR comment -- sent as `content`, not an
+      # embed field, so an all-pass run renders as exactly the one line
+      # Matt's ruling 3 specifies.
+      - name: Build Discord payload (content field, same literal text as the PR comment)
+        run: |
+          node -e "process.stdout.write(JSON.stringify({content: require('fs').readFileSync('/tmp/bump-message.txt','utf8').trimEnd()}))" > /tmp/discord-payload.json
+
+      # Rebuilds the same real-screenshot-file list the removed in-job
+      # step used to build inline, from the downloaded failure manifest
+      # -- one path per failed journey that actually had a screenshot.
+      - name: Collect downloaded screenshot file list
+        id: shots
+        run: |
+          : > /tmp/shot-list.txt
+          if [ -f /tmp/bump-journey-failures.txt ]; then
+            while IFS='|' read -r name step image_path; do
+              if [ -n "$image_path" ]; then
+                shot="/tmp/bump-failure-screenshots/${name}-$(basename "$image_path")"
+                if [ -f "$shot" ]; then
+                  echo "$shot" >> /tmp/shot-list.txt
+                fi
+              fi
+            done < /tmp/bump-journey-failures.txt
+          fi
+          echo "count=$(wc -l < /tmp/shot-list.txt | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+      # The real multipart POST -- payload_json + one `fileN` part per
+      # failed journey's screenshot, all in the same request (Discord
+      # then renders each inline; no external image host). On a pass,
+      # `/tmp/shot-list.txt` is empty, so this is a plain JSON post of
+      # the one-line "All N journeys passed." message. Empty-secret and
+      # a real failed delivery are both now a named, loud failure --
+      # change 1's whole point -- via the shared script; see its header
+      # for the exact rule. This step's own exit code IS this job's
+      # redness; nothing here uses `continue-on-error`.
+      - name: Post bump-time result to Discord (shared script -- see its header for the "empty is not zero" rule)
+        id: discord
+        env:
+          DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
+        run: |
+          mapfile -t SHOTS < /tmp/shot-list.txt
+          bash scripts/ci/post-discord-webhook.sh /tmp/discord-payload.json "${SHOTS[@]}"
+
+      # #470 §25.13 PR 488 round 2, change 1 ("the PR comment also gets a
+      # line saying Discord delivery failed"): only runs when the step
+      # above actually failed (`if: failure()` -- the default, no-`if:`
+      # behaviour already skips this on success, this is just explicit).
+      # `--edit-last` replaces the SAME comment `bump-journeys`'s own
+      # "Comment pass/fail result on the bump PR" step posted (same bot
+      # identity, same token) with the original message plus one
+      # appended, named line -- not a second, separate comment.
+      - name: Append "Discord delivery failed" line to the bump PR comment (failed post only)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            cat /tmp/bump-message.txt
+            echo
+            echo "⚠️ Discord delivery failed — see ${RUN_URL} for the actual HTTP status. This never blocks the bump."
+          } > /tmp/bump-message-with-discord-failure.txt
+          gh pr comment ${{ github.event.pull_request.number }} --edit-last --body-file /tmp/bump-message-with-discord-failure.txt
