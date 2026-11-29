@@ -218,6 +218,49 @@ jobs:
       # comment, preserved below) -- exporting them once via $GITHUB_ENV
       # here means every later Pane launch in this job (smoke's and every
       # journey attempt's) picks them up identically, not just the first.
+      # #470 Coverage PR 2 fix 1/2 round 2 (Matt's ruling, replacing the
+      # blur-based approach below's predecessor): blurring the focused
+      # field before every journey screenshot (the prior fix) turned out to
+      # have real side effects beyond the caret -- confirmed directly,
+      # pixel-diffed against the pre-fix baseline (PR #493's own green run,
+      # 46280544223): `create-an-agent`'s "Choose a model" step lost its
+      # open dropdown (22.9% of the frame differed -- the model list and
+      # the up-chevron were gone, `Back`/`Skip` buttons that the open
+      # dropdown had been covering were newly visible) and "Name your
+      # agent" lost the focused input's teal focus-ring border. Blurring
+      # an element doesn't just hide its caret -- it changes real,
+      # visible app state (any `:focus`-dependent styling, any open-on-
+      # focus popover/dropdown), exactly Matt's predicted failure mode.
+      # That approach is dropped entirely (see screenshot.ts's own header
+      # comment on `hideCaret`/`restoreCaret`'s removal).
+      #
+      # The replacement: disable cursor blinking at the GTK layer, once,
+      # for the whole runner -- general across every journey and every
+      # field kind, lives in this one shared CI setup step (not a helper,
+      # not a per-step wait), and never touches the app itself (no eval,
+      # no DOM mutation, no focus change). `~/.config/gtk-3.0/settings.ini`
+      # is read by GTK at process startup for every GTK/WebKitGTK process
+      # launched afterward in this job (Pane's embedded WebKitGTK webview
+      # included) -- WebKitGTK's own text-editing caret blink timer reads
+      # this same `GtkSettings:gtk-cursor-blink` property (it is a GTK
+      # port; there is no separate WebKit-only cursor-blink setting), so
+      # disabling it here makes the caret render steadily (not flicker)
+      # for every native `<input>`/`<textarea>` in every later Pane launch
+      # in this job. A steady caret is a deliberate, named trade -- Matt's
+      # ruling: "the cursor sits still" (visible is acceptable; flaky is
+      # not) rather than chasing full invisibility again via app-side
+      # manipulation. Must run before the FIRST Pane launch in this job
+      # (the smoke step's own process, not just the journeys loop) --
+      # placed here, immediately before Xvfb starts, so it's in place for
+      # every later launch with no step ordering to get wrong.
+      - name: Disable GTK cursor blink (CI-wide; keeps the on-screen caret static, never touches the app)
+        run: |
+          mkdir -p "$HOME/.config/gtk-3.0"
+          cat > "$HOME/.config/gtk-3.0/settings.ini" <<'EOF'
+          [Settings]
+          gtk-cursor-blink=false
+          EOF
+
       - name: Start virtual display (Xvfb)
         run: |
           Xvfb :99 -screen 0 2560x1700x24 &
