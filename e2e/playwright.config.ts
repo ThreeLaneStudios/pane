@@ -39,16 +39,26 @@ export default defineConfig({
     },
     // #470 PR 4: journeys live under their own testDir (e2e/journeys/),
     // sibling to tests/ -- a journey is a *.journey.ts file, never swept
-    // into tier1/2/3 by that directory split. retries: 1 is Matt's
-    // ruling (journey-level retry limit) -- step-level flake is already
-    // absorbed by TauriPage's own auto-waiting click/fill; this is a
-    // whole-journey safety net, not a new per-step mechanism.
+    // into tier1/2/3 by that directory split.
+    //
+    // #470 Coverage PR 1 fix pass 1 (§25.13 rule 13): no `retries` here
+    // any more. Matt's original ruling (a whole-journey safety net, one
+    // retry) is unchanged in substance, but Playwright's own built-in
+    // retry re-enters a failed test file against whatever app process is
+    // STILL RUNNING -- that is exactly the mechanism that turned one real
+    // bug (connect-anthropic's missing Continue click, PR #493) into a
+    // second, unrelated-looking failure (connect-venice finding the same
+    // left-open modal). The retry now lives one layer up, in
+    // `e2e/journeys/run-isolated.sh` (every caller runs journeys through
+    // that script, never a bare `playwright test` over the whole
+    // `journeys` project any more) -- each attempt there gets a freshly
+    // started app and a freshly seeded fixture, so a retry can never
+    // inherit a prior attempt's state the way Playwright's own retry did.
     {
       name: 'journeys',
       testDir: './journeys',
       testMatch: /\.journey\.ts$/,
       timeout: 60000,
-      retries: 1,
     },
   ],
   

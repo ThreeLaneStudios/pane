@@ -203,74 +203,53 @@ jobs:
             echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
           fi
 
-      - name: Seed journey fixture (so Pane starts past onboarding)
-        working-directory: src-tauri
+      # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
+      # starts clean"): Xvfb is started ONCE, here, and stays up for the
+      # whole job -- it's the virtual DISPLAY, test infrastructure, not
+      # app state under test. What used to also start here (a single
+      # long-lived Pane process + a single seed, shared by every journey
+      # file and every retry) is gone -- see
+      # scripts/ci/run-journeys-isolated.sh's own header comment for why,
+      # and docs/spec/testing.md §25.13 rule 13 for the rule this keeps.
+      - name: Start virtual display (Xvfb)
         run: |
-          mkdir -p "$PANE_TEST_ROOT"
-          cargo test --lib seed_journey_fixture -- --ignored --nocapture
-
-      - name: Start Pane under Xvfb, wait for the test socket
-        run: |
-          mkdir -p "$PANE_TEST_ROOT"
-          rm -f /tmp/tauri-playwright.sock
-          GDK_SCALE=2 xvfb-run --auto-servernum --server-args="-screen 0 2560x1700x24" \
-            ./src-tauri/target/debug/pane > /tmp/pane-test.log 2>&1 &
-          echo $! > /tmp/pane.pid
-          echo "Pane starting (PID $(cat /tmp/pane.pid)), waiting for test socket..."
-          for i in $(seq 1 90); do
-            if [ -e /tmp/tauri-playwright.sock ]; then
-              echo "✅ test socket ready after ${i}s"
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb ready on :99 after ${i}s"
               break
             fi
-            sleep 1
+            sleep 0.5
           done
-          if [ ! -e /tmp/tauri-playwright.sock ]; then
-            echo "❌ test socket not found after 90s"
-            tail -150 /tmp/pane-test.log
+          if [ ! -e /tmp/.X11-unix/X99 ]; then
+            echo "❌ Xvfb did not start after 15s"
             exit 1
           fi
 
       # ---------------------------------------------------------------
-      # Run every journey. Per §25.13 "When a journey fails" / Reed's
-      # #470 scope audit §4: a failing journey is a per-page degrade, not
-      # a whole-build abort. The `journeys` Playwright project already
-      # retries a whole failing journey once (playwright.config.ts,
-      # Matt's ruling); by default Playwright keeps running every OTHER
-      # test file in the same invocation even after one fails (no
-      # --max-failures/fail-fast is set anywhere in this repo's config),
-      # so one invocation already covers every journey, succeeding or
-      # not. The step itself is never allowed to fail the job (no
-      # `continue-on-error:` — that YAML key is not used anywhere in this
-      # file, per this PR's own constraint); instead its real exit code
-      # is captured and logged, and the ACTUAL gate downstream is the
-      # concrete, already-true invariant _runner.ts already gives us:
-      # `runJourney` only writes manifest.json as the LAST line of a
-      # journey that completed every step — a failed journey never
-      # produces one, not a partial one. Skip decisions below key off
-      # that file's presence, not off this exit code or any new
-      # bespoke failure-detection logic.
-      - name: Run every journey (continue past a failed journey -- see §25.13 "When a journey fails")
+      # Run every journey, each one (and each retry of it) against a
+      # freshly started Pane process and a freshly seeded fixture --
+      # see scripts/ci/run-journeys-isolated.sh's own header comment for
+      # the full reasoning and what replaced ("One Function Per
+      # Operation" -- this script is also called by the `bump-journeys`
+      # job below and by e2e-linux.yml's `smoke` job, not reimplemented
+      # per caller). Per §25.13 "When a journey fails" / Reed's #470
+      # scope audit §4: a failing journey is a per-page degrade, not a
+      # whole-build abort -- this step is never allowed to fail the job
+      # (no `continue-on-error:`, not used anywhere in this file); the
+      # ACTUAL gate downstream is still the concrete, already-true
+      # invariant _runner.ts gives us: `runJourney` only writes
+      # manifest.json as the LAST line of a journey that completed every
+      # step. Skip decisions below key off that file's presence, not off
+      # this step's exit code.
+      - name: Run every journey (fresh app + fresh seed per journey and per retry -- §25.13 rule 13)
         run: |
-          set +e
-          # #470 Coverage PR 1 (first real N>1 run): `--workers=1`, found
-          # necessary by running this for real at N=3 -- every journey
-          # drives the SAME single Pane window through the SAME single
-          # `/tmp/tauri-playwright.sock` connection (one `pane` process is
-          # started once, above, for the whole job); `playwright test`'s
-          # own default worker count (CPU-core-based) would otherwise run
-          # multiple journey FILES concurrently against that one shared
-          # socket/window. `@srsholmes/tauri-playwright`'s own client has
-          # no request-ID correlation (`_frame.ts`'s header comment on
-          # this exact hazard, already true at N=1 for concurrent
-          # `evaluate()` calls within a single step) -- at N>1 the same
-          # hazard now also applies ACROSS journeys, confirmed by
-          # reproducing the hang locally before adding this flag. Never an
-          # issue at N=1 (nothing to run concurrently with); a real,
-          # previously-unexercised N>1 blocker, same category as the
-          # nav.ts generalization below.
-          npx playwright test --config=e2e/playwright.config.ts --project=journeys --workers=1
+          bash scripts/ci/run-journeys-isolated.sh
           code=$?
-          echo "Playwright journeys exit code: ${code} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read in the next step)"
+          echo "run-journeys-isolated.sh exit code: ${code} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read in the next step)"
           exit 0
 
       # ---------------------------------------------------------------
@@ -365,11 +344,14 @@ jobs:
           echo "::error::Every journey failed this run (see the 'Run every journey' step above). No page was rebuilt and no pull request was opened against paneapp-ai -- opening an empty PR against a production-deploying branch would be pure noise. Fix the failing journey(s) and re-run."
           exit 1
 
-      - name: Stop Pane
+      - name: Stop Xvfb (and any stray Pane process -- run-journeys-isolated.sh stops its own after every attempt)
         if: always()
         run: |
-          kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+          pkill -f "target/debug/pane" 2>/dev/null || true
           rm -f /tmp/tauri-playwright.sock
+          if [ -f /tmp/xvfb.pid ]; then
+            kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true
+          fi
 
       - name: Stop mock Ollama
         if: always()
@@ -888,57 +870,53 @@ jobs:
             echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
           fi
 
-      - name: Seed journey fixture (so Pane starts past onboarding)
-        working-directory: src-tauri
+      # #470 Coverage PR 1 fix pass 1 -- see the `publish` job's own
+      # "Start virtual display (Xvfb)" step above for the full reasoning.
+      # Xvfb here is test infrastructure (the display), started once for
+      # the whole job; Pane itself and its seed are no longer started
+      # here at all -- see scripts/ci/run-journeys-isolated.sh.
+      - name: Start virtual display (Xvfb)
         run: |
-          mkdir -p "$PANE_TEST_ROOT"
-          cargo test --lib seed_journey_fixture -- --ignored --nocapture
-
-      - name: Start Pane under Xvfb, wait for the test socket
-        run: |
-          mkdir -p "$PANE_TEST_ROOT"
-          rm -f /tmp/tauri-playwright.sock
-          GDK_SCALE=2 xvfb-run --auto-servernum --server-args="-screen 0 2560x1700x24" \
-            ./src-tauri/target/debug/pane > /tmp/pane-test.log 2>&1 &
-          echo $! > /tmp/pane.pid
-          echo "Pane starting (PID $(cat /tmp/pane.pid)), waiting for test socket..."
-          for i in $(seq 1 90); do
-            if [ -e /tmp/tauri-playwright.sock ]; then
-              echo "✅ test socket ready after ${i}s"
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb ready on :99 after ${i}s"
               break
             fi
-            sleep 1
+            sleep 0.5
           done
-          if [ ! -e /tmp/tauri-playwright.sock ]; then
-            echo "❌ test socket not found after 90s"
-            tail -150 /tmp/pane-test.log
+          if [ ! -e /tmp/.X11-unix/X99 ]; then
+            echo "❌ Xvfb did not start after 15s"
             exit 1
           fi
 
       # Same shape as the `publish` job's own "Run every journey" step
       # above (§25.13 "When a journey fails": a failing journey is
-      # reported, never a whole-run abort) -- `set +e` / explicit
-      # `exit 0` so a failing journey never fails THIS step; the real
-      # per-journey pass/fail signal is read from manifest.json/
-      # failure.json in the next step, same as the `publish` job reads
-      # manifest.json alone.
-      - name: Run every journey (continue past a failed journey -- see §25.13 "When a journey fails")
+      # reported, never a whole-run abort) -- the real per-journey
+      # pass/fail signal is read from manifest.json/failure.json in the
+      # next step, same as the `publish` job reads manifest.json alone.
+      # See scripts/ci/run-journeys-isolated.sh's own header comment:
+      # every journey (and every retry of it) here gets a freshly
+      # started Pane process and a freshly seeded fixture -- §25.13 rule
+      # 13.
+      - name: Run every journey (fresh app + fresh seed per journey and per retry -- §25.13 rule 13)
         run: |
-          set +e
-          # #470 Coverage PR 1: `--workers=1` -- see the `publish` job's
-          # own "Run every journey" step above for why this is required
-          # at N>1 (one shared Pane window/socket per job run), not
-          # specific to this job.
-          npx playwright test --config=e2e/playwright.config.ts --project=journeys --workers=1
+          bash scripts/ci/run-journeys-isolated.sh
           code=$?
-          echo "Playwright journeys exit code: ${code} (informational -- the real per-journey pass/fail signal is read from manifest.json/failure.json under e2e/journeys-output/ in the next step)"
+          echo "run-journeys-isolated.sh exit code: ${code} (informational -- the real per-journey pass/fail signal is read from manifest.json/failure.json under e2e/journeys-output/ in the next step)"
           exit 0
 
-      - name: Stop Pane
+      - name: Stop Xvfb (and any stray Pane process -- run-journeys-isolated.sh stops its own after every attempt)
         if: always()
         run: |
-          kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+          pkill -f "target/debug/pane" 2>/dev/null || true
           rm -f /tmp/tauri-playwright.sock
+          if [ -f /tmp/xvfb.pid ]; then
+            kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true
+          fi
 
       - name: Stop mock Ollama
         if: always()

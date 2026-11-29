@@ -34,6 +34,11 @@ const steps: JourneyStep[] = [
     action: async (tauriPage) => {
       await tauriPage.getByText('New Provider', { exact: true }).click();
       await tauriPage.getByText('Venice', { exact: true }).waitFor(10000);
+      // #470 Coverage PR 1 fix pass 1 (Reed's diagnosis, PR #493): the
+      // provider-row click belongs HERE, in the step actually named
+      // "pick Venice" -- not in `enter-api-key` below, which only needs
+      // to advance past step 1 once a provider is already chosen.
+      await tauriPage.getByText('Venice', { exact: true }).click();
     },
     check: async (tauriPage) => {
       expect(await tauriPage.getByText('Venice', { exact: true }).isVisible()).toBe(true);
@@ -47,7 +52,13 @@ const steps: JourneyStep[] = [
     title: `Enter your API key.`,
     caption: `Click “Venice,” then paste your API key. Pane tests it before saving anything — nothing is connected until you click “Test” or “Add connection.”`,
     action: async (tauriPage) => {
-      await tauriPage.getByText('Venice', { exact: true }).click();
+      // #470 Coverage PR 1 fix pass 1 (Reed's diagnosis, PR #493): this
+      // used to re-click the already-selected "Venice" row, which only
+      // calls `selectProvider()` (state only -- NewProviderModal.svelte)
+      // and never advances the modal. Advancing from step 1 to step 2 is
+      // `handleContinue()`, bound to the "Continue" button -- that's the
+      // click this step actually needs.
+      await tauriPage.getByText('Continue', { exact: true }).click();
       await tauriPage.waitForSelector('[aria-label="API Key"]', 10000);
       // Placeholder-looking, not a real credential — this journey never
       // sends it anywhere.
