@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { untrack, tick } from 'svelte';
   import { projects, activeProject, activeFolder, activeView, activeTag, sidebarCollapsed, sidebarMenuOpen, activeNotebook, activeProjectTab, activeNote, activeTaskId } from '$lib/stores/app';
   import { get } from 'svelte/store';
   import { canvasState } from '$lib/stores/canvas';
@@ -65,6 +65,78 @@
     contextMenuOpen || panelOpen || $sidebarMenuOpen || (isHovering && !hoverSuppressed)
   );
 
+  // #502 focus-management ruling (Matt): the menu manages its own focus,
+  // so Tab never matters for it. `sidebarEl` is the live DOM ref the
+  // open/close/arrow-key focus machinery below walks and focuses against
+  // (same bind:this-ref pattern as AttachmentModePicker.svelte/
+  // ShHeaderMenu.svelte's popoverEl/menuEl). `preMenuFocusEl` is a plain
+  // variable, not $state — it drives no render, only an imperative
+  // .focus() call on restore, captured only on a keyboard-triggered open
+  // (a mouse-triggered open never moves focus in the first place, so
+  // there is nothing to restore in that case).
+  let sidebarEl: HTMLElement | null = null;
+  let preMenuFocusEl: HTMLElement | null = null;
+
+  function openMenuFromKeyboard() {
+    preMenuFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    $sidebarMenuOpen = true;
+    // tick(), not a timer — the thing gating focusability is Svelte's own
+    // reactive DOM update (.projects-section's display/clip state), not a
+    // fixed external delay. tick() resolves exactly when that update has
+    // flushed.
+    tick().then(() => {
+      sidebarEl?.querySelector<HTMLButtonElement>('.projects-section .project-name-link')?.focus();
+    });
+  }
+
+  // Shared by the shortcut's own close path, the toggle button's
+  // keyboard-activated close path, and Escape - not three copies of this
+  // logic. The document.body.contains() check is the explicit handling
+  // of the "prior element is gone" case: calling .focus() on a detached
+  // element is a silent no-op in every browser, which would otherwise
+  // leave focus wherever the just-closed menu dropped it (the classic
+  // silent-<body> outcome). The toggle button is the fallback because
+  // .nav-item/.nav-section carry no display:none gate at any width, so
+  // the fallback target itself can never be the thing that's missing.
+  function closeMenuRestoringFocus() {
+    $sidebarMenuOpen = false;
+    // Same one-shot flag the toggle's own mouse-close handler already
+    // sets, reused (not a second mechanism) so a pointer still sitting
+    // over the sidebar when Escape/keyboard-close fires doesn't let hover
+    // silently reopen the menu one tick later.
+    if (isHovering) hoverSuppressed = true;
+    const target = (preMenuFocusEl && document.body.contains(preMenuFocusEl))
+      ? preMenuFocusEl
+      : sidebarEl?.querySelector<HTMLButtonElement>('.nav-item[aria-label="Toggle sidebar menu"]');
+    preMenuFocusEl = null;
+    target?.focus();
+  }
+
+  // Bound on .sidebar's own onkeydown (not svelte:window) because these
+  // keys should only act while real DOM focus is already inside the
+  // menu - .sidebar is where that focus will be. The $sidebarMenuOpen
+  // guard is belt-and-suspenders: the toggle button itself is always
+  // focusable even when the menu is closed, and arrow/Escape reaching it
+  // with the menu closed must no-op, not act.
+  function handleSidebarKeydown(e: KeyboardEvent) {
+    if (!$sidebarMenuOpen) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      // Live DOM order, not a tracked index variable.
+      const links = Array.from(
+        sidebarEl?.querySelectorAll<HTMLButtonElement>('.projects-section .project-name-link') ?? []
+      );
+      if (!links.length) return;
+      const current = links.indexOf(document.activeElement as HTMLButtonElement); // -1 if focus isn't on a project link
+      // Clamped at the ends - no wrap. Matches the only two existing
+      // precedents for arrow-driven list navigation in this codebase
+      // (QuickSwitcher.svelte, AttachmentModePicker.svelte).
+      const next = Math.max(0, Math.min(current + (e.key === 'ArrowDown' ? 1 : -1), links.length - 1));
+      links[next]?.focus();
+    } else if (e.key === 'Escape') {
+      closeMenuRestoringFocus();
+    }
+  }
+
   // #502: write-back for $sidebarMenuOpen, same pattern as
   // cardListCollapsed's write-back living in its own consumer
   // (NotesBrowser.svelte) rather than in app.ts.
@@ -92,8 +164,14 @@
     // new e.code-based convention this codebase has no other use of).
     if (meta && e.shiftKey && e.key === '|') {
       e.preventDefault();
-      $sidebarMenuOpen = !$sidebarMenuOpen;
-      if (!$sidebarMenuOpen && isHovering) hoverSuppressed = true;
+      // #502 focus-management ruling: opening via the shortcut moves
+      // focus to the first project; a second shortcut press while open
+      // closes it the same way Escape does, restoring focus - this
+      // extension to the "second press closes" path is Stia's own
+      // symmetry call (flagged in the PR's Verification section), not a
+      // transcription of Matt's literal words, which only describe
+      // opening via shortcut/keyboard and closing via Escape.
+      if ($sidebarMenuOpen) closeMenuRestoringFocus(); else openMenuFromKeyboard();
     }
   }
   
@@ -675,8 +753,10 @@
   class:collapsed={$sidebarCollapsed}
   class:expanded={sidebarExpanded}
   data-testid="sidebar"
+  bind:this={sidebarEl}
   onmouseenter={() => { isHovering = true; }}
   onmouseleave={() => { isHovering = false; hoverSuppressed = false; }}
+  onkeydown={handleSidebarKeydown}
 >
   <!-- #470 Part 2 round 2: a real test label for the nav rail itself, not
        the styling class (`.sidebar` stays for CSS; a layout change to
@@ -699,9 +779,23 @@
     <button
       class="nav-item"
       class:active={$sidebarMenuOpen}
-      onclick={() => {
-        $sidebarMenuOpen = !$sidebarMenuOpen;
-        if (!$sidebarMenuOpen && isHovering) hoverSuppressed = true;
+      onclick={(e: MouseEvent) => {
+        // #502 focus-management ruling: event.detail === 0 is the
+        // spec-guaranteed way to distinguish a UA-synthesized click
+        // (keyboard/AT activation - Enter/Space on a focused button,
+        // detail === 0) from a real pointer click (detail >= 1). Read
+        // inside this one onclick, not a parallel onkeydown, so there's
+        // no double-fire to dedup between a keydown handler and the
+        // browser's own synthesized click.
+        if (e.detail === 0) {
+          // Keyboard/AT activation - same keyboard-aware open/close path
+          // as the Cmd+Shift+\ shortcut, so focus is never stranded.
+          if ($sidebarMenuOpen) closeMenuRestoringFocus(); else openMenuFromKeyboard();
+        } else {
+          // Real mouse click - never steals focus either direction.
+          $sidebarMenuOpen = !$sidebarMenuOpen;
+          if (!$sidebarMenuOpen && isHovering) hoverSuppressed = true;
+        }
       }}
       title="Toggle Menu (⌘⇧\)"
       aria-label="Toggle sidebar menu"

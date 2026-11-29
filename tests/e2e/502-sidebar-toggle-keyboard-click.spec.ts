@@ -50,6 +50,15 @@ const now = new Date().toISOString();
 // though `display` was correctly not `none`. A non-favorited root
 // project is simply not part of the sidebar's "quick access" list at
 // all, favorited or not — orthogonal to this feature.
+// #502 focus-management ruling: a second favorited root project is
+// added here (both null-category, so `groupingActive` stays false and
+// both render in the existing flat `.project-name-link` list, sorted
+// alphabetically by name — 'Website Redesign' before 'Zeta Rollout')
+// specifically so the fourth test case below can prove real ArrowDown
+// movement between two items, not just the single-item fixture's
+// trivial "clamp against itself" case. Tests 1-3 all select via
+// `.first()`, which still resolves to 'proj_1' unchanged — adding
+// 'proj_2' does not alter their behavior.
 const MOCK_PROJECTS = [
   {
     id: 'proj_1',
@@ -58,6 +67,16 @@ const MOCK_PROJECTS = [
     is_favorite: true,
     parent_id: null,
     sort_order: 0,
+    created_at: now,
+    updated_at: now,
+  },
+  {
+    id: 'proj_2',
+    name: 'Zeta Rollout',
+    category: null,
+    is_favorite: true,
+    parent_id: null,
+    sort_order: 1,
     created_at: now,
     updated_at: now,
   },
@@ -241,5 +260,46 @@ test.describe('#502 — sidebar toggle keyboard/click path to a project board', 
     await page.mouse.click(cx, cy);
 
     await expect(page.locator('.project-name-link').first()).not.toBeVisible();
+  });
+
+  test('default keyboard only, no Alt+Tab: shortcut, Down, Enter opens the board', async ({ page }) => {
+    await setup(page);
+
+    await expect(page.locator('.project-name-link').first()).not.toBeVisible();
+
+    // The real shortcut, not a workaround — Meta+Shift+Backslash is the
+    // Playwright key-name encoding of Cmd+Shift+\ (dry-run confirmed
+    // against this exact handler in real WebKit; see the PR's
+    // Verification section).
+    await page.keyboard.press('Meta+Shift+Backslash');
+
+    // Proof focus landed on the first project — not just that the menu
+    // opened. Read from document.activeElement (Playwright's
+    // toBeFocused() matcher), not from a CSS class or a highlight state,
+    // since the behaviour under test is real DOM focus, and a test that
+    // only checked the menu's visibility would still pass if focus
+    // silently stayed on <body> and Down only "happened" to reach the
+    // right element by some other accident.
+    const firstLink = page.locator('.projects-section .project-name-link').nth(0);
+    const secondLink = page.locator('.projects-section .project-name-link').nth(1);
+    await expect(firstLink).toBeFocused();
+
+    // #502: this fixture now mocks TWO favorited projects (see
+    // MOCK_PROJECTS above) specifically so this assertion proves real
+    // movement between items, not the single-project fixture's trivial
+    // "clamp against itself" case.
+    await page.keyboard.press('ArrowDown');
+    await expect(secondLink).toBeFocused();
+
+    // Clamp-at-the-end proof: a second ArrowDown from the last project
+    // must stay on it, not wrap back to the first.
+    await page.keyboard.press('ArrowDown');
+    await expect(secondLink).toBeFocused();
+
+    await page.keyboard.press('Enter');
+
+    // "Board renders" — the same selector the other two cases in this
+    // file already rely on, not a vague visibility check:
+    await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   });
 });
