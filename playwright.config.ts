@@ -38,6 +38,7 @@ export default defineConfig({
         'c64-narrow-layout-restore.spec.ts',
         'c57-inline-list-height-cap.spec.ts',
         'c65-sidebar-overlay-visual.spec.ts',
+        '502-sidebar-toggle-keyboard-click.spec.ts',
       ],
     },
 
@@ -68,6 +69,7 @@ export default defineConfig({
         'c64-narrow-layout-restore.spec.ts',
         'c57-inline-list-height-cap.spec.ts',
         'c65-sidebar-overlay-visual.spec.ts',
+        '502-sidebar-toggle-keyboard-click.spec.ts',
       ],
     },
   ],

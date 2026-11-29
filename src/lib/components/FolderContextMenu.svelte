@@ -82,7 +82,13 @@
     border: 1px solid rgba(0, 228, 228, 0.2);
     border-radius: 8px;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
-    z-index: 1000;
+    /* #501/#502: was 1000, below Sidebar.svelte's own .expanded
+       z-index (1500) once opening this menu is what sets
+       contextMenuOpen -> sidebarExpanded in the first place — the
+       sidebar outranked its own context menu. Bumped above it;
+       see Sidebar.svelte's .context-overlay (999 -> 1550) for the
+       matching backdrop bump. */
+    z-index: 1600;
     min-width: 160px;
     overflow: visible;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;
