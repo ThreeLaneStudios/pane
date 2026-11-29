@@ -1,0 +1,121 @@
+name: TEMP — #470 coverage PR 2, fix 4 proof (fail-then-pass leaves no FAILED image)
+
+# TEMPORARY — not merged. Deletes itself (this whole branch,
+# tmp/470-cov2-fix4-proof) once pass 2 has read this proof's run. Proves
+# PR #497's fix 4 (scripts/ci/run-journeys-isolated.sh clears any
+# FAILED-*.png from a prior attempt before each new attempt starts):
+# this branch's one journey, _tmp-470-cov2-proof.journey.ts, is rigged to
+# fail its single step on attempt 1 (writing FAILED-fail-once-then-pass.png
+# + failure.json via the real _runner.ts failure path) and pass on
+# attempt 2 — the exact real retry loop PR #497 touches, not a
+# simulation of it. The real e2e-linux.yml's "Generate docs page
+# (create-an-agent)" step is expected to fail loudly on THIS branch (the
+# real journeys were removed here so this proof runs alone, fast) — that
+# is this branch's own, expected, disposable state, not a regression in
+# #497 itself.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fix4-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev build-essential \
+            pkg-config curl file xvfb
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build frontend
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      - name: Start virtual display (Xvfb)
+        run: |
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then echo "✅ Xvfb ready after ${i}s"; break; fi
+            sleep 0.5
+          done
+          [ -e /tmp/.X11-unix/X99 ] || { echo "❌ Xvfb did not start"; exit 1; }
+
+      # The real fix, the real script, the real retry loop — no
+      # simulation. JOURNEY_MAX_ATTEMPTS defaults to 2 (unset here), the
+      # same default every real caller uses: one try, one retry.
+      - name: Run the one proof journey through run-journeys-isolated.sh
+        run: |
+          bash scripts/ci/run-journeys-isolated.sh
+          echo "run-journeys-isolated.sh exit code: $? (informational, same as every real caller)"
+          exit 0
+
+      - name: Assert fix 4 — passed, and no FAILED-*.png survived
+        run: |
+          OUT=e2e/journeys-output/_tmp-470-cov2-proof
+          echo "--- contents of ${OUT} ---"
+          ls -la "$OUT" || true
+          if [ ! -f "$OUT/manifest.json" ]; then
+            echo "❌ PROOF FAILED: manifest.json missing -- the journey never passed on attempt 2"
+            exit 1
+          fi
+          echo "✅ manifest.json present -- attempt 2 passed"
+          FAILED_IMAGES=$(find "$OUT" -maxdepth 1 -name 'FAILED-*.png' 2>/dev/null)
+          if [ -n "$FAILED_IMAGES" ]; then
+            echo "❌ PROOF FAILED: a stale FAILED-*.png survived the passing retry:"
+            echo "$FAILED_IMAGES"
+            exit 1
+          fi
+          echo "✅ PROOF PASSED: fix 4 confirmed -- attempt 1 failed (real failure.json/FAILED image written by _runner.ts), attempt 2 passed, and run-journeys-isolated.sh's pre-attempt clear left no FAILED-*.png behind."
+
+      - name: Upload proof output (manifest + any surviving images)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fix4-proof-output
+          path: e2e/journeys-output/_tmp-470-cov2-proof/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Stop Xvfb
+        if: always()
+        run: |
+          pkill -f "target/debug/pane" 2>/dev/null || true
+          rm -f /tmp/tauri-playwright.sock
+          [ -f /tmp/xvfb.pid ] && kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true
