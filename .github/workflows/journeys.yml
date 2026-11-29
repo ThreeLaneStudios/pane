@@ -278,6 +278,7 @@ jobs:
             ["create-an-agent"]="creating-an-agent"
             ["connect-anthropic"]="onboard-anthropic"
             ["connect-venice"]="onboard-venice"
+            ["captain-and-crew"]="captain-and-crew"
           )
 
           mkdir -p /tmp/journey-status

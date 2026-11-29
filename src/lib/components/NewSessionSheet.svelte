@@ -133,6 +133,7 @@
 <div
   class="ns-sheet"
   role="dialog"
+  aria-modal="true"
   aria-label="New session"
   data-testid="ns-sheet"
   onclick={(e) => e.stopPropagation()}
