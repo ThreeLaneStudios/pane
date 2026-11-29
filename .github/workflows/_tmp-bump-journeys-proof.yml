@@ -1,0 +1,308 @@
+name: "[TEMP] Bump Journeys Proof — #470, remove before merge"
+
+# #470 §25.13 bump-time journeys run -- TEMPORARY proof workflow, never
+# merged to main. Exercises the EXACT classify+report logic
+# journeys.yml's real `classify-bump`/`bump-journeys` jobs carry (copied,
+# not reinvented), against disposable test PRs opened directly from
+# `origin/main` -- a real `pull_request`-triggered run is the only way to
+# prove the five-file classify step and the Discord/PR-comment report
+# actually fire end to end, and that can't happen against the real
+# journeys.yml until THIS PR's own workflow changes are on `main`, which
+# they aren't yet (chicken-and-egg every new workflow trigger hits before
+# its own first merge).
+#
+# The one deliberate difference from production: the classify step below
+# excludes this file's OWN path, and (for the deliberately-broken-journey
+# test PR only) `e2e/journeys/create-an-agent.journey.ts`'s path, from the
+# computed diff before comparing it to the five-file allowlist. Neither
+# exclusion touches the real `classify-bump` job in journeys.yml (a
+# completely separate file) -- they exist only so a disposable test
+# branch opened straight off TODAY's real `main` (which doesn't have this
+# workflow file yet) can still present a "bump-only" diff for testing
+# purposes, the same shape `main` will actually see once this PR merges
+# and journeys.yml itself is no longer part of any later bump PR's own
+# diff. Removed entirely -- this file, not edited -- before this PR
+# merges. See `scripts/ci-guards/check-no-temp-workflows-on-main.sh`.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  bump-journeys-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify bump-only diff (test-harness exclusions only -- see header comment)
+        id: classify
+        run: |
+          set -e
+          CHANGED=$(git diff --name-only origin/main...HEAD | grep -v -E '^\.github/workflows/_tmp-bump-journeys-proof\.yml$|^e2e/journeys/create-an-agent\.journey\.ts$' || true)
+
+          EXPECTED_FILES=(
+            "CHANGELOG.md"
+            "package.json"
+            "src-tauri/Cargo.lock"
+            "src-tauri/Cargo.toml"
+            "src-tauri/tauri.conf.json"
+          )
+
+          CHANGED_SORTED=$(echo "$CHANGED" | sort)
+          EXPECTED_SORTED=$(printf '%s\n' "${EXPECTED_FILES[@]}" | sort)
+
+          if [ "$CHANGED_SORTED" = "$EXPECTED_SORTED" ]; then
+            echo "is_bump=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Bump-only diff detected (exact match on the five-file set, test-harness exclusions applied):"
+            echo "$CHANGED_SORTED"
+          else
+            echo "is_bump=false" >> "$GITHUB_OUTPUT"
+            echo "⏭️  Not a bump-only PR -- proof job skipped. Changed files (after test-harness exclusions):"
+            echo "$CHANGED_SORTED"
+          fi
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        if: steps.classify.outputs.is_bump == 'true'
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        if: steps.classify.outputs.is_bump == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file \
+            xvfb \
+            fonts-inter \
+            fonts-noto-color-emoji \
+            fontconfig
+
+      - name: Install CI fonts (Inter + emoji) and alias Apple/Microsoft stacks to Inter
+        if: steps.classify.outputs.is_bump == 'true'
+        run: |
+          sudo mkdir -p /etc/fonts
+          sudo cp e2e/ci-fonts/local.conf /etc/fonts/local.conf
+          fc-cache -f
+
+      - name: Install Rust toolchain
+        if: steps.classify.outputs.is_bump == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        if: steps.classify.outputs.is_bump == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        if: steps.classify.outputs.is_bump == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        if: steps.classify.outputs.is_bump == 'true'
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        if: steps.classify.outputs.is_bump == 'true'
+        run: pnpm install
+
+      - name: Build frontend (populates build/, embedded via frontendDist)
+        if: steps.classify.outputs.is_bump == 'true'
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        if: steps.classify.outputs.is_bump == 'true'
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      - name: Start mock Ollama endpoint
+        if: steps.classify.outputs.is_bump == 'true'
+        run: |
+          node e2e/journeys/mock-ollama.mjs > /tmp/mock-ollama.log 2>&1 &
+          echo $! > /tmp/mock-ollama.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OLLAMA_PORT=[0-9]+' /tmp/mock-ollama.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "MOCK_OLLAMA_ENDPOINT=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "✅ mock Ollama listening on :${PORT}"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then
+            echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
+          fi
+
+      - name: Seed journey fixture (so Pane starts past onboarding)
+        if: steps.classify.outputs.is_bump == 'true'
+        working-directory: src-tauri
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          cargo test --lib seed_journey_fixture -- --ignored --nocapture
+
+      - name: Start Pane under Xvfb, wait for the test socket
+        if: steps.classify.outputs.is_bump == 'true'
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          rm -f /tmp/tauri-playwright.sock
+          GDK_SCALE=2 xvfb-run --auto-servernum --server-args="-screen 0 2560x1700x24" \
+            ./src-tauri/target/debug/pane > /tmp/pane-test.log 2>&1 &
+          echo $! > /tmp/pane.pid
+          echo "Pane starting (PID $(cat /tmp/pane.pid)), waiting for test socket..."
+          for i in $(seq 1 90); do
+            if [ -e /tmp/tauri-playwright.sock ]; then
+              echo "✅ test socket ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+          if [ ! -e /tmp/tauri-playwright.sock ]; then
+            echo "❌ test socket not found after 90s"
+            tail -150 /tmp/pane-test.log
+            exit 1
+          fi
+
+      - name: Run every journey (continue past a failed journey)
+        if: steps.classify.outputs.is_bump == 'true'
+        run: |
+          set +e
+          npx playwright test --config=e2e/playwright.config.ts --project=journeys
+          code=$?
+          echo "Playwright journeys exit code: ${code} (informational)"
+          exit 0
+
+      - name: Stop Pane
+        if: always() && steps.classify.outputs.is_bump == 'true'
+        run: |
+          kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+          rm -f /tmp/tauri-playwright.sock
+
+      - name: Stop mock Ollama
+        if: always() && steps.classify.outputs.is_bump == 'true'
+        run: kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
+
+      - name: Collect per-journey pass/fail (file-glob discovery, no journey list)
+        if: steps.classify.outputs.is_bump == 'true'
+        id: collect
+        run: |
+          set -e
+          : > /tmp/bump-journey-failures.txt
+          total=0
+          failed=0
+
+          for journey_file in e2e/journeys/*.journey.ts; do
+            name=$(basename "$journey_file" .journey.ts)
+            total=$((total + 1))
+            manifest="e2e/journeys-output/${name}/manifest.json"
+            failure="e2e/journeys-output/${name}/failure.json"
+
+            if [ -f "$manifest" ]; then
+              echo "✅ ${name}: passed"
+              continue
+            fi
+
+            failed=$((failed + 1))
+            if [ -f "$failure" ]; then
+              step=$(node -e "const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(String(j.step))" "$failure")
+              image_rel=$(node -e "const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(j.image ? String(j.image) : '')" "$failure")
+            else
+              step="(unknown -- no failure.json written; see run log)"
+              image_rel=""
+            fi
+
+            image_path=""
+            if [ -n "$image_rel" ] && [ -f "e2e/journeys-output/${name}/${image_rel}" ]; then
+              image_path="e2e/journeys-output/${name}/${image_rel}"
+            fi
+
+            echo "❌ ${name}: step '${step}' failed (screenshot: ${image_path:-none})"
+            printf '%s|%s|%s\n' "$name" "$step" "$image_path" >> /tmp/bump-journey-failures.txt
+          done
+
+          echo "total=${total}" >> "$GITHUB_OUTPUT"
+          echo "failed=${failed}" >> "$GITHUB_OUTPUT"
+
+          if [ "$failed" -eq 0 ]; then
+            printf 'All %s journeys passed.\n' "$total" > /tmp/bump-message.txt
+          else
+            : > /tmp/bump-message.txt
+            while IFS='|' read -r name step image_path; do
+              printf '❌ `%s` — step `%s` failed\n' "$name" "$step" >> /tmp/bump-message.txt
+            done < /tmp/bump-journey-failures.txt
+          fi
+
+          echo "---- bump-time journeys message (PROOF RUN) ----"
+          cat /tmp/bump-message.txt
+
+      - name: Comment pass/fail result on the test PR (PROOF RUN -- temp workflow)
+        if: steps.classify.outputs.is_bump == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "**[PROOF RUN — temporary workflow, not the real bump-journeys job]**"
+            echo ""
+            cat /tmp/bump-message.txt
+          } > /tmp/bump-message-annotated.txt
+          gh pr comment ${{ github.event.pull_request.number }} --body-file /tmp/bump-message-annotated.txt
+
+      - name: Post bump-time journeys result to Discord (multipart; screenshot attached on failure) (PROOF RUN)
+        if: steps.classify.outputs.is_bump == 'true'
+        env:
+          DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
+        run: |
+          set -e
+          if [ -z "$DISCORD_CI_WEBHOOK_URL" ]; then
+            echo "⚠️  DISCORD_CI_WEBHOOK_URL not set, skipping Discord notification."
+            exit 0
+          fi
+
+          {
+            echo "**[PROOF RUN — temporary workflow, not the real bump-journeys job]**"
+            cat /tmp/bump-message.txt
+          } > /tmp/bump-message-annotated.txt
+
+          PAYLOAD=$(node -e "process.stdout.write(JSON.stringify({content: require('fs').readFileSync('/tmp/bump-message-annotated.txt','utf8').trimEnd()}))")
+
+          ARGS=(-sS -X POST "$DISCORD_CI_WEBHOOK_URL" -F "payload_json=${PAYLOAD};type=application/json")
+
+          i=0
+          if [ -f /tmp/bump-journey-failures.txt ]; then
+            while IFS='|' read -r name step image_path; do
+              if [ -n "$image_path" ] && [ -f "$image_path" ]; then
+                ARGS+=(-F "file${i}=@${image_path}")
+                i=$((i + 1))
+              fi
+            done < /tmp/bump-journey-failures.txt
+          fi
+
+          curl "${ARGS[@]}"
+
+      - name: Upload every journey's output (PROOF RUN diagnostic only)
+        if: always() && steps.classify.outputs.is_bump == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-run-journeys-output
+          path: e2e/journeys-output/
+          retention-days: 7
+          if-no-files-found: warn
