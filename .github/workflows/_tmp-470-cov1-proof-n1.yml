@@ -126,40 +126,36 @@ jobs:
             echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
           fi
 
-      - name: Seed journey fixture (so Pane starts past onboarding)
-        working-directory: src-tauri
+      # #470 cov1 fix pass 1: updated to mirror the REAL (fixed) publish
+      # job -- Xvfb started once (display only), every journey run
+      # through scripts/ci/run-journeys-isolated.sh, each one against its
+      # own freshly started Pane process and freshly seeded fixture. This
+      # is what makes pass 2's rerun (below) a genuine determinism proof
+      # (independent fresh runs, not a reused cached process) rather than
+      # just "nothing changed because nothing restarted."
+      - name: Start virtual display (Xvfb)
         run: |
-          mkdir -p "$PANE_TEST_ROOT"
-          cargo test --lib seed_journey_fixture -- --ignored --nocapture
-
-      - name: Start Pane under Xvfb, wait for the test socket
-        run: |
-          mkdir -p "$PANE_TEST_ROOT"
-          rm -f /tmp/tauri-playwright.sock
-          GDK_SCALE=2 xvfb-run --auto-servernum --server-args="-screen 0 2560x1700x24" \
-            ./src-tauri/target/debug/pane > /tmp/pane-test.log 2>&1 &
-          echo $! > /tmp/pane.pid
-          echo "Pane starting (PID $(cat /tmp/pane.pid)), waiting for test socket..."
-          for i in $(seq 1 90); do
-            if [ -e /tmp/tauri-playwright.sock ]; then
-              echo "✅ test socket ready after ${i}s"
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb ready on :99 after ${i}s"
               break
             fi
-            sleep 1
+            sleep 0.5
           done
-          if [ ! -e /tmp/tauri-playwright.sock ]; then
-            echo "❌ test socket not found after 90s"
-            tail -150 /tmp/pane-test.log
-            exit 1
+          if [ ! -e /tmp/.X11-unix/X99 ]; then
+            echo "❌ Xvfb did not start after 15s"; exit 1
           fi
 
       # ============================= PASS 1 =============================
       - name: "PASS 1: Run every journey (e2e/journeys/*.journey.ts -- discovery proof)"
         run: |
-          set +e
-          npx playwright test --config=e2e/playwright.config.ts --project=journeys --workers=1
+          bash scripts/ci/run-journeys-isolated.sh
           code=$?
-          echo "PASS 1 Playwright journeys exit code: ${code} (informational -- real signal is manifest.json presence)"
+          echo "PASS 1 run-journeys-isolated.sh exit code: ${code} (informational -- real signal is manifest.json presence)"
           ls -la e2e/journeys-output/ || true
           exit 0
 
@@ -357,12 +353,11 @@ jobs:
       # saved aside above). Then stage into the SAME local paneapp-ai-site
       # working tree pass 1 already wrote -- expected result: zero
       # changes for all three journeys (unchanged-detection proof).
-      - name: "PASS 2: Rerun every journey (determinism + unchanged-detection proof)"
+      - name: "PASS 2: Rerun every journey (determinism + unchanged-detection proof -- fresh app + fresh seed again, same as every attempt)"
         run: |
-          set +e
-          npx playwright test --config=e2e/playwright.config.ts --project=journeys --workers=1
+          bash scripts/ci/run-journeys-isolated.sh
           code=$?
-          echo "PASS 2 Playwright journeys exit code: ${code}"
+          echo "PASS 2 run-journeys-isolated.sh exit code: ${code}"
           exit 0
 
       - name: "PASS 2: Regenerate docs pages"
@@ -467,11 +462,12 @@ jobs:
           echo "nav.ts after pass 2 (should be byte-identical to after pass 1 -- confirms NOACTION really is a no-op):"
           git diff --stat src/lib/docs/nav.ts || true
 
-      - name: Stop Pane
+      - name: Stop Xvfb (and any stray Pane process)
         if: always()
         run: |
-          kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+          pkill -f "target/debug/pane" 2>/dev/null || true
           rm -f /tmp/tauri-playwright.sock
+          if [ -f /tmp/xvfb.pid ]; then kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true; fi
 
       - name: Stop mock Ollama
         if: always()
