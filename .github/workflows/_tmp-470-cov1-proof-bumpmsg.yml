@@ -1,4 +1,5 @@
 name: TMP #470 Cov1 proof — bump-time message shape (All N passed / multi-failure Discord, report-only never blocks)
+# Pass 2 marker: connect-anthropic/connect-venice sabotaged in this commit.
 
 # TEMPORARY PROOF WORKFLOW -- #470 coverage PR 1 (feat/470-coverage-providers).
 # Duplicates journeys.yml's `bump-journeys` + `notify-bump-discord` jobs

@@ -75,7 +75,9 @@ const steps: JourneyStep[] = [
       await tauriPage.getByText('Anthropic', { exact: true }).click();
     },
     check: async (tauriPage) => {
-      expect(await tauriPage.getByText('Anthropic', { exact: true }).isVisible()).toBe(true);
+      // TMP PROOF SABOTAGE (#470 cov1 bump-message proof, PR #495) -- deliberately
+      // wrong text, never merged. Proves the Discord/PR-comment multi-failure line.
+      expect(await tauriPage.getByText('Anthropic-DOES-NOT-EXIST-TMP-PROOF', { exact: true }).isVisible()).toBe(true);
     },
   },
   {
