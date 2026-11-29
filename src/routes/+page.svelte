@@ -26,6 +26,7 @@
     projects,
     chatSidebarOpen,
     cardListCollapsed,
+    sidebarMenuOpen,
   } from '$lib/stores/app';
   import { canvasState } from '$lib/stores/canvas';
   import { navigateTo } from '$lib/services/navigation';
@@ -572,6 +573,7 @@
       // widen would try to undo.
       autoChatCollapsed = false;
     }
+
 
     // #3151 PR1 Commit F: Cmd+[ — the one-deep back target (job card/bell
     // entry points). A safe no-op when there's nothing to go back to
