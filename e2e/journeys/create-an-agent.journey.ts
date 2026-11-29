@@ -136,7 +136,7 @@ const steps: JourneyStep[] = [
       // shared screenshot helper now waits out every CSS
       // animation/transition before capturing, for every step, so no
       // step needs its own paint check.
-      await tauriPage.waitForSelector('[data-testid="agents-captain-crew-helper"]', 10000);
+      await tauriPage.waitForSelector('[data-testid="agents-captain-crew-helper-DELIBERATELY-BROKEN-FOR-470-PROOF"]', 10000);
       // Round 3 review: still no overlay open at this point (it's
       // 'choose-provider's action, below, that opens it) -- this check's
       // own "+ New agent" button is the real, uncovered, on-top thing on
