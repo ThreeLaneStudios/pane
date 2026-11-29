@@ -1,0 +1,55 @@
+name: CI — Release-Build Scan Coverage Guard
+
+# #470 §25.13 PR 487 round 5, ruling 1 & 2. Reed's audit (round 4 review)
+# found scripts/ci-guards/check-release-build-scan-coverage.sh — the
+# general guard that fails if a release-build invocation anywhere has no
+# check-no-test-hooks-in-binary.sh call in the same job/script — was never
+# invoked by any workflow. It existed only as a comment in
+# release-publish.yml. This workflow is the fix: it actually runs the
+# guard against the real repo, on every pull request, following the same
+# pattern already confirmed correct for
+# .github/workflows/no-temp-workflows-on-main.yml and
+# .github/workflows/g9-scan-self-test.yml (a thin workflow whose only job
+# is to `run:` the guard script directly).
+#
+# The second job runs the guard's own permanent self-test
+# (scripts/ci-guards/test-release-build-scan-coverage-guard.sh) — proof
+# that the guard's detection logic itself still works, not just that it
+# gets invoked. Both jobs run on every PR; neither has
+# `continue-on-error`.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  release-build-scan-coverage:
+    name: Every release-build invocation has a G9 scan call
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+
+      - name: Run the release-build scan coverage guard
+        run: bash scripts/ci-guards/check-release-build-scan-coverage.sh
+
+  release-build-scan-coverage-self-test:
+    name: Coverage guard self-test — detects an unscanned build, passes a scanned one
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+
+      - name: Run the coverage guard's self-test
+        run: bash scripts/ci-guards/test-release-build-scan-coverage-guard.sh

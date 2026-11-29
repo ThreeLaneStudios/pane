@@ -1,0 +1,37 @@
+name: CI — All ci-guards Scripts Are Wired
+
+# #470 §25.13 PR 487 round 5, ruling 3. The general version of Blocker 2:
+# a guard script sitting under scripts/ci-guards/ with no workflow that
+# actually calls it is dead from CI's point of view, however correct its
+# own logic is. This workflow runs the enumeration guard
+# (scripts/ci-guards/check-all-guards-wired.sh) that catches that for every
+# script in the directory, at run time — not a maintained list of today's
+# scripts, so it keeps catching this for guard scripts nobody has written
+# yet. See that script's own header comment for exactly how a real
+# invocation is distinguished from a bare textual/comment mention.
+#
+# Runs on every pull request, in well under a second — no build, just a
+# YAML parse and a regex pass over every workflow's run: text.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  ci-guards-wired:
+    name: Every scripts/ci-guards/ script is invoked by some workflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+
+      - name: Check every ci-guards script has a real workflow invocation
+        run: bash scripts/ci-guards/check-all-guards-wired.sh

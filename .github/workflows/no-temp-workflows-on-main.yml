@@ -1,0 +1,35 @@
+name: CI — No Temp Proof Workflows On Main
+
+# =============================================================================
+# #470 §25.13 ruling 3. A temp proof workflow (`_tmp-<name>.yml`) is a
+# legitimate, standard way to prove a branch's CI behavior before merge —
+# PR #485 added `_tmp-journeys-proof.yml` this way, and this PR adds
+# `_tmp-470-safety-linux-proof.yml` the same way. It is never legitimate on
+# `main`: #485's temp workflow survived that merge and sat on `main`
+# unnoticed until this PR found it.
+#
+# Scoping: `push: branches: [main]` ONLY — no `pull_request` trigger, no
+# other branches. This guard therefore never even runs against a feature
+# branch's ref, so it cannot fire on a branch with its own in-flight temp
+# proof workflow (that file simply isn't present on `main` yet). It runs
+# once `main` actually changes (including the merge commit of a PR that was
+# supposed to remove its own temp workflow before merge) and fails loudly if
+# a `_tmp-*` file is there anyway.
+# =============================================================================
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  no-temp-workflows:
+    name: Fail if a _tmp- prefixed workflow file is present on main
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for leftover temp proof workflows
+        run: ./scripts/ci-guards/check-no-temp-workflows-on-main.sh "${{ github.workspace }}"

@@ -1,0 +1,34 @@
+name: CI — G9 Scan Self-Test
+
+# #470 §25.13 PR 487 round 4, ruling 5: a small PERMANENT regression
+# test for the G9 shipped-build safety scan's own detection logic
+# (scripts/check-no-test-hooks-in-binary.sh) — distinct from the
+# temporary proof workflow (.github/workflows/_tmp-470-safety-linux-
+# proof.yml), which proves THIS PR's actual gated code against a real
+# Tauri build and is deleted before merge. Once that temp workflow is
+# gone, this is the thing that keeps catching a future regression in
+# the scan script itself.
+#
+# No Tauri, no pnpm, no Rust build — compiles two tiny throwaway C
+# binaries with the host's `cc` and runs the scan script against each.
+# Runs on every pull request, in seconds.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  g9-scan-self-test:
+    name: G9 scan detects a test-hook marker and passes a clean binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the G9 scan self-test
+        run: bash scripts/ci-guards/test-g9-detects-test-hooks.sh
