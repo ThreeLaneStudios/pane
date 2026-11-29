@@ -272,8 +272,19 @@ jobs:
       # e2e/journeys-output/create-an-agent/ (the "Upload journey artifact"
       # step below uploads that whole directory as one artifact). Round 2
       # (PR 474) added an opening step -- 6 steps/PNGs now, not 5.
-      - name: Run "Create an agent" journey
-        run: npx playwright test --config=e2e/playwright.config.ts --project=journeys
+      # #470 Coverage PR 1: `--workers=1` -- this step now runs every
+      # journey under e2e/journeys/*.journey.ts (the glob this repo's
+      # own `publish`/`bump-journeys` jobs already use), not just
+      # "Create an agent" (this step's name is historical, from when
+      # that was the only one that existed). All of them drive the SAME
+      # single Pane window over the SAME single socket connection
+      # started once, above -- `playwright test`'s own default worker
+      # count would otherwise run journey FILES concurrently against
+      # that one shared window/socket, a real hang reproduced locally
+      # while writing this PR (see journeys.yml's own "Run every
+      # journey" step for the full reasoning -- same fix, same cause).
+      - name: Run every journey (e2e/journeys/*.journey.ts)
+        run: npx playwright test --config=e2e/playwright.config.ts --project=journeys --workers=1
 
       # #470 docs-template PR: consumes the SAME run's manifest.json +
       # screenshots the journey step above just wrote -- no cross-job

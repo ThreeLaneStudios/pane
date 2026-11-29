@@ -26,8 +26,17 @@ import type { TauriPage } from '@srsholmes/tauri-playwright';
  * and this helper intentionally doesn't add one. Throws on anything it
  * doesn't understand (e.g. a 16-bit-depth or interlaced PNG) rather than
  * silently passing.
+ *
+ * #470 Coverage PR 1 (unchanged-detection, journeys.yml's "Stage the
+ * takeover" step): exported so `e2e/docs-template/compare-images.ts` can
+ * reuse this SAME decoder to compare two screenshots by decoded pixels
+ * rather than bytes -- PNG encoding carries real run-to-run noise
+ * (anti-aliasing/render-timing), confirmed by this file's own existing
+ * determinism comments elsewhere ("only the PNGs' pixel bytes are
+ * allowed to vary"). Reusing this decoder, not adding a PNG-diff
+ * dependency, keeps that "no PNG-decoding package" rule intact.
  */
-function decodePng(buf: Buffer): { width: number; height: number; channels: number; colorType: number; pixels: Buffer } {
+export function decodePng(buf: Buffer): { width: number; height: number; channels: number; colorType: number; pixels: Buffer } {
   let offset = 8; // skip the 8-byte PNG signature
   let width = 0;
   let height = 0;

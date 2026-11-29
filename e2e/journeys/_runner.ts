@@ -115,6 +115,8 @@ export type JourneyManifest = {
   journey: string;
   /** Hand-authored, human-facing page title -- see `Journey.title` below. */
   title: string;
+  /** Carried from `Journey.docsSection` below -- see that field's own comment. */
+  docsSection: string;
   prerequisite?: string;
   steps: ManifestStep[];
 };
@@ -134,6 +136,17 @@ export type Journey = {
    * renaming the journey.
    */
   title: string;
+  /**
+   * #470 Coverage PR 1 (§25.13's "every journey declares its title and
+   * docs section" -- journeys.yml's generalized nav-sync step reads this,
+   * not a hardcoded per-journey rename). The exact `title` of the
+   * `DocGroup` in `paneapp-ai`'s `src/lib/docs/nav.ts` this journey's page
+   * belongs under (e.g. `'Getting started'`, `'AI & Memory'`) -- a group
+   * that file already declares, never a group this repo invents. The
+   * nav-sync step fails loudly if a journey names a section nav.ts
+   * doesn't have; it never creates a new top-level group on its own.
+   */
+  docsSection: string;
   /**
    * Page-level front matter, NOT a step -- no action, no screenshot. Renders
    * above the step list in the eventual docs template (e.g. "Before you
@@ -283,6 +296,7 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
   const manifest: JourneyManifest = {
     journey: journey.name,
     title: journey.title,
+    docsSection: journey.docsSection,
     ...(journey.prerequisite !== undefined ? { prerequisite: journey.prerequisite } : {}),
     steps: manifestSteps,
   };

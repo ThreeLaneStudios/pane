@@ -342,6 +342,15 @@ const journey: Journey = {
   // takes over the existing hand-written one at that address once a later
   // PR publishes it). Matt's title for this journey: "Create an agent".
   title: 'Create an agent',
+  // #470 Coverage PR 1: every journey now declares its docs-sidebar
+  // section (§25.13's "every journey declares its title and docs
+  // section" -- see `_runner.ts`'s `Journey.docsSection` field comment
+  // and journeys.yml's generalized nav-sync step). This journey's page
+  // already lives under 'AI & Memory' in paneapp-ai's nav.ts
+  // (src/lib/docs/nav.ts) -- naming it here replaces the single
+  // hardcoded `'Creating an agent'` rename that step used to apply only
+  // to this one journey, which is where that one-page-only logic lived.
+  docsSection: 'AI & Memory',
   prerequisite: PREREQUISITE,
   steps,
 };

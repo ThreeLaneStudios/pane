@@ -252,7 +252,23 @@ jobs:
       - name: Run every journey (continue past a failed journey -- see §25.13 "When a journey fails")
         run: |
           set +e
-          npx playwright test --config=e2e/playwright.config.ts --project=journeys
+          # #470 Coverage PR 1 (first real N>1 run): `--workers=1`, found
+          # necessary by running this for real at N=3 -- every journey
+          # drives the SAME single Pane window through the SAME single
+          # `/tmp/tauri-playwright.sock` connection (one `pane` process is
+          # started once, above, for the whole job); `playwright test`'s
+          # own default worker count (CPU-core-based) would otherwise run
+          # multiple journey FILES concurrently against that one shared
+          # socket/window. `@srsholmes/tauri-playwright`'s own client has
+          # no request-ID correlation (`_frame.ts`'s header comment on
+          # this exact hazard, already true at N=1 for concurrent
+          # `evaluate()` calls within a single step) -- at N>1 the same
+          # hazard now also applies ACROSS journeys, confirmed by
+          # reproducing the hang locally before adding this flag. Never an
+          # issue at N=1 (nothing to run concurrently with); a real,
+          # previously-unexercised N>1 blocker, same category as the
+          # nav.ts generalization below.
+          npx playwright test --config=e2e/playwright.config.ts --project=journeys --workers=1
           code=$?
           echo "Playwright journeys exit code: ${code} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read in the next step)"
           exit 0
@@ -279,7 +295,11 @@ jobs:
         id: generate
         run: |
           set -e
-          declare -A JOURNEY_SLUGS=( ["create-an-agent"]="creating-an-agent" )
+          declare -A JOURNEY_SLUGS=(
+            ["create-an-agent"]="creating-an-agent"
+            ["connect-anthropic"]="onboard-anthropic"
+            ["connect-venice"]="onboard-venice"
+          )
 
           mkdir -p /tmp/journey-status
           : > /tmp/journey-status/built.txt
@@ -419,27 +439,69 @@ jobs:
             echo "name=docs-publish/manual" >> "$GITHUB_OUTPUT"
           fi
 
-      # Takes over the generated page's target route, deletes the 8
-      # stale images for that slug and drops in the 6 new ones, and
-      # renames the nav entry -- all three of #470 Part 1's "the site PR
-      # must contain" items, for every journey that actually built this
-      # run (today: one). Never touches a route for a journey that was
+      # Takes over the generated page's target route, drops in only the
+      # images that actually changed (pixel comparison, not bytes — see
+      # below), and syncs the nav entry — all three of #470 Part 1's "the
+      # site PR must contain" items, for every journey that actually
+      # built this run. Never touches a route for a journey that was
       # skipped above.
-      - name: Stage the takeover (page, images, nav.ts) for every built journey
+      #
+      # #470 Coverage PR 1 ("make unchanged-detection REAL"): the old
+      # version of this step copied every built journey's images
+      # unconditionally and let a single `git diff --cached --quiet`
+      # (below) decide whether to open a PR at all. Reed's batch-scope
+      # audit named why that's not a real per-PAGE check at N>1: §25.13's
+      # determinism rule only binds manifest.json, explicitly allowing
+      # PNG bytes to vary run to run (anti-aliasing/render-timing noise)
+      # -- so a byte-diff over images reports "changed" almost every run
+      # whether or not the screen actually looks any different. Each
+      # image is now compared by its DECODED PIXELS
+      # (`e2e/docs-template/compare-images.ts`, reusing
+      # `screenshot.ts`'s existing PNG decoder -- no new dependency) against
+      # whatever is already on disk at that path in `paneapp-ai`'s
+      # `release` tip; a pixel-identical image is left untouched (not
+      # copied, not `git add`ed), so only a journey with at least one
+      # REAL change ends up with anything staged at all. A journey whose
+      # page, images, AND nav entry are all unchanged contributes nothing
+      # to the diff and is listed separately in the PR body (or, if
+      # EVERY journey is unchanged, no PR is opened — see the diff-check
+      # step below, now driven by this real per-page signal instead of
+      # the old blanket byte-diff).
+      - name: Stage the takeover (page, images, nav.ts) for every built journey -- pixel-compared, not byte-compared
         working-directory: paneapp-ai-site
         run: |
           set -e
           git checkout -b "${{ steps.branch.outputs.name }}"
 
+          : > /tmp/journey-status/changed.txt
+          : > /tmp/journey-status/unchanged.txt
+          : > /tmp/nav-entries.jsonl
+
           while IFS=: read -r journey_name slug; do
             [ -z "$journey_name" ] && continue
             echo "Staging ${journey_name} -> docs/${slug}"
+            manifest="../e2e/journeys-output/${journey_name}/manifest.json"
+            journey_changed=0
 
             # 1. The generated page takes over the existing hand-written
-            #    page's address.
+            #    page's address -- but only overwrites the on-disk file if
+            #    its TEXT actually differs. `generate.ts`'s own
+            #    determinism guarantee (same manifest + images in ->
+            #    byte-identical +page.svelte out) means a plain byte
+            #    compare is correct here; the pixel-noise problem this
+            #    step addresses is specific to PNGs, not generated
+            #    TypeScript/Svelte text.
             mkdir -p "src/routes/docs/${slug}"
-            cp "../e2e/docs-template-output/${slug}/+page.svelte" \
-              "src/routes/docs/${slug}/+page.svelte"
+            new_page="../e2e/docs-template-output/${slug}/+page.svelte"
+            dest_page="src/routes/docs/${slug}/+page.svelte"
+            if [ -f "$dest_page" ] && cmp -s "$new_page" "$dest_page"; then
+              echo "  +page.svelte: unchanged"
+            else
+              cp "$new_page" "$dest_page"
+              git add "$dest_page"
+              journey_changed=1
+              echo "  +page.svelte: changed, staged"
+            fi
 
             # 2. Delete the old images for this slug before adding the
             #    new ones -- confirmed against the live repo (#470 Part 1
@@ -449,6 +511,9 @@ jobs:
             #    plain copy without this delete would leave 14 files on
             #    disk, 8 of them orphaned. `git rm` (not `rm`) so the
             #    deletion is itself a visible part of this commit's diff.
+            #    Dormant-but-harmless for any other slug (Reed's audit,
+            #    §6 item 2) -- a brand-new page has no old images to
+            #    delete, and this `if` simply does nothing for it.
             if [ "$slug" = "creating-an-agent" ]; then
               for old in 01-home-sessions 02-agents-settings 03-ai-provider \
                          04-name-agent 05-seed-options 06-memory-review \
@@ -456,53 +521,81 @@ jobs:
                 old_path="static/assets/tutorials/creating-an-agent/${old}.png"
                 if [ -f "$old_path" ]; then
                   git rm --quiet "$old_path"
-                else
-                  echo "⚠️  expected old image ${old_path} not found -- already removed?"
+                  journey_changed=1
                 fi
               done
             fi
 
-            # 3. The six new images, same commit.
+            # 3. Each new image, compared by DECODED PIXELS against
+            #    whatever is already at that exact path (if anything) --
+            #    only a real pixel change is copied + staged.
             mkdir -p "static/assets/tutorials/${slug}"
-            cp "../e2e/docs-template-output/${slug}/images/"*.png \
-              "static/assets/tutorials/${slug}/"
-            git add "static/assets/tutorials/${slug}/"*.png
-            git add "src/routes/docs/${slug}/+page.svelte"
+            for new_image in "../e2e/docs-template-output/${slug}/images/"*.png; do
+              image_name=$(basename "$new_image")
+              dest_image="static/assets/tutorials/${slug}/${image_name}"
+              if node ../e2e/docs-template/compare-images.ts "$dest_image" "$new_image" 2>/tmp/compare-stderr.txt; then
+                echo "  ${image_name}: unchanged (same decoded pixels)"
+              else
+                compare_exit=$?
+                if [ "$compare_exit" -eq 2 ]; then
+                  echo "❌ ${image_name}: compare-images.ts hard-failed:"; cat /tmp/compare-stderr.txt; exit 1
+                fi
+                cat /tmp/compare-stderr.txt
+                cp "$new_image" "$dest_image"
+                git add "$dest_image"
+                journey_changed=1
+              fi
+            done
+
+            # 4. nav.ts -- one entry per built journey, read from its own
+            #    manifest (§25.13 "every journey declares its title and
+            #    docs section", `_runner.ts`'s `Journey.docsSection`
+            #    field). Collected into one file; applied once, after
+            #    this loop, by `sync-nav.ts` (see below) -- not a
+            #    hardcoded single-journey rename.
+            href="/docs/${slug}"
+            node -e "
+              const m = require('$manifest');
+              console.log(JSON.stringify({ href: '$href', title: m.title, docsSection: m.docsSection }));
+            " >> /tmp/nav-entries.jsonl
+
+            if [ "$journey_changed" = "1" ]; then
+              echo "${journey_name}:${slug}" >> /tmp/journey-status/changed.txt
+            else
+              echo "${journey_name}:${slug}" >> /tmp/journey-status/unchanged.txt
+            fi
           done < /tmp/journey-status/built.txt
 
-          # 4. nav.ts's title string for the one slug this PR knows about
-          #    -- Reed's #470 scope audit §3: the href already targets
-          #    the right slug, only the human-facing title string
-          #    ("Creating an agent" -> "Create an agent") needs updating
-          #    to match the journey's own hand-authored title, or
-          #    DocsPrevNext's prev/next link text would disagree with the
-          #    page's own heading. A hand-maintained, single-line, exact
-          #    string replace -- not something the generator writes
-          #    (it has no reason to know about nav.ts, a file covering
-          #    20+ unrelated pages).
-          if grep -q "title: 'Creating an agent'" src/lib/docs/nav.ts 2>/dev/null; then
-            sed -i "s/title: 'Creating an agent'/title: 'Create an agent'/" src/lib/docs/nav.ts
+          # 5. Apply every built journey's nav entry in one pass --
+          #    inserts a brand-new link (no code specific to any one
+          #    journey/slug), renames an existing link's title if it
+          #    disagrees with the journey's own `title`, or no-ops if the
+          #    entry is already exactly correct (the already-landed
+          #    "Creating an agent" -> "Create an agent" rename takes this
+          #    branch). Hard-fails (per sync-nav.ts's own behavior) if a
+          #    journey names a docsSection nav.ts doesn't have.
+          node ../e2e/docs-template/sync-nav.ts --nav src/lib/docs/nav.ts --entries /tmp/nav-entries.jsonl \
+            > /tmp/nav-sync-output.txt
+          cat /tmp/nav-sync-output.txt
+          if grep -qE '^nav\.ts: (ADDED|RENAMED)' /tmp/nav-sync-output.txt; then
             git add src/lib/docs/nav.ts
-            echo "✅ nav.ts title renamed to 'Create an agent'"
-          elif grep -q "title: 'Create an agent'" src/lib/docs/nav.ts 2>/dev/null; then
-            echo "ℹ️  nav.ts title is already 'Create an agent' -- nothing to change"
-          else
-            echo "❌ nav.ts: expected 'Creating an agent' title entry not found -- check src/lib/docs/nav.ts:56 by hand"
-            exit 1
           fi
 
-      # Re-proved per the audit's own recommendation: let git's own diff
-      # decide whether this run is a true no-op, rather than inventing
-      # perceptual-diff tooling. In practice this almost never fires --
-      # screenshots are allowed to vary pixel-to-pixel every run (§25.13
-      # "docs generation must be deterministic" only binds manifest.json,
-      # not PNG bytes) -- but it's the cheap, correct guard for the rare
-      # case a rebuild against a completely frozen UI state produces
-      # byte-identical everything.
-      - name: Skip the PR if staging produced no real change
+      # Real per-page signal, not a blanket byte-diff: a journey is
+      # listed here iff staging above actually found at least one real
+      # change for it (page text, an image's decoded pixels, or its own
+      # nav.ts entry). `git diff --cached --quiet` is still the final
+      # word on whether to open a PR at all (nothing above ever
+      # `git add`s something unchanged, so this is now a real, not
+      # incidental, confirmation) -- kept as a second, independent check
+      # rather than trusting changed.txt alone, same "two signals that
+      # must agree" shape the rest of this file already uses.
+      - name: Skip the PR if nothing actually changed (pixel-real, not a blanket byte-diff)
         id: diff-check
         working-directory: paneapp-ai-site
         run: |
+          echo "Changed this run:"; cat /tmp/journey-status/changed.txt 2>/dev/null || echo "  (none)"
+          echo "Unchanged this run (built, but identical to what's already published):"; cat /tmp/journey-status/unchanged.txt 2>/dev/null || echo "  (none)"
           if git diff --cached --quiet; then
             echo "has_changes=false" >> "$GITHUB_OUTPUT"
             echo "ℹ️  Nothing changed vs. the current release tip -- skipping commit/push/PR."
@@ -550,11 +643,28 @@ jobs:
 
           BODY="Automated docs rebuild from \`pane\` @ \`${GITHUB_SHA}\` (run: ${RUN_URL}).\n\n"
           BODY="${BODY}Part of #470.\n\n"
-          BODY="${BODY}**Rebuilt:**\n"
-          while IFS=: read -r journey_name slug; do
-            [ -z "$journey_name" ] && continue
-            BODY="${BODY}- \`${journey_name}\` → \`/docs/${slug}\`\n"
-          done < /tmp/journey-status/built.txt
+          # #470 Coverage PR 1: "Rebuilt" now lists only journeys with a
+          # REAL pixel/text/nav change this run (changed.txt) -- not
+          # every journey that merely ran successfully (built.txt). A
+          # journey that ran, passed, and produced byte-different-but-
+          # pixel-identical images is real, useful information for a
+          # reviewer and gets its own section below instead of being
+          # silently folded into "Rebuilt".
+          if [ -s /tmp/journey-status/changed.txt ]; then
+            BODY="${BODY}**Rebuilt (real change):**\n"
+            while IFS=: read -r journey_name slug; do
+              [ -z "$journey_name" ] && continue
+              BODY="${BODY}- \`${journey_name}\` → \`/docs/${slug}\`\n"
+            done < /tmp/journey-status/changed.txt
+          fi
+
+          if [ -s /tmp/journey-status/unchanged.txt ]; then
+            BODY="${BODY}\n**Unchanged (ran fine, decoded pixels identical to what's already published):**\n"
+            while IFS=: read -r journey_name slug; do
+              [ -z "$journey_name" ] && continue
+              BODY="${BODY}- \`${journey_name}\` → \`/docs/${slug}\` (not touched this run)\n"
+            done < /tmp/journey-status/unchanged.txt
+          fi
 
           if [ -s /tmp/journey-status/skipped.txt ]; then
             BODY="${BODY}\n**Skipped (journey failed this run, previous version kept):**\n"
@@ -815,7 +925,11 @@ jobs:
       - name: Run every journey (continue past a failed journey -- see §25.13 "When a journey fails")
         run: |
           set +e
-          npx playwright test --config=e2e/playwright.config.ts --project=journeys
+          # #470 Coverage PR 1: `--workers=1` -- see the `publish` job's
+          # own "Run every journey" step above for why this is required
+          # at N>1 (one shared Pane window/socket per job run), not
+          # specific to this job.
+          npx playwright test --config=e2e/playwright.config.ts --project=journeys --workers=1
           code=$?
           echo "Playwright journeys exit code: ${code} (informational -- the real per-journey pass/fail signal is read from manifest.json/failure.json under e2e/journeys-output/ in the next step)"
           exit 0
