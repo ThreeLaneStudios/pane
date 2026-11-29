@@ -138,8 +138,8 @@ fn restore_backup(
 
 // ─── HTTP Embedding Backend (ADR-0048 / §5.9) ───────────────────────────────
 
-// Test-only override for the venice arm's hardcoded `https://api.venice.ai/api/v1`
-// base (#2988 PR1) — same `#[cfg(test)]` thread_local carve-out shape as
+// Test-only override for the venice arm's hardcoded production-default
+// Venice base (#2988 PR1) — same `#[cfg(test)]` thread_local carve-out shape as
 // `ai::connections::test_set_venice_validate_base` (ADR-0065 D8 live-key probe) and
 // `web::test_set_brave_api_url`. Lets the Venice embed arm be exercised against a
 // mockito server without touching the real Venice API.
@@ -165,7 +165,9 @@ fn venice_embed_base() -> String {
             return u;
         }
     }
-    "https://api.venice.ai/api/v1".to_string()
+    // #512: resolver-backed — falls through to the same debug-build-only
+    // PANE_TEST_VENICE_BASE_URL override every other Venice call site uses.
+    crate::ai::openrouter::venice_api_base()
 }
 
 /// Build an HTTP `embed_fn` closure from the configured engine and model.
@@ -238,7 +240,7 @@ pub(crate) fn build_http_embed_fn(
                         text.chars().count()
                     );
                     let resp = client
-                        .post("https://openrouter.ai/api/v1/embeddings")
+                        .post(format!("{}/embeddings", crate::ai::openrouter::openrouter_api_base()))
                         .header("Authorization", format!("Bearer {}", api_key))
                         .header("Content-Type", "application/json")
                         .json(&body)
@@ -448,7 +450,7 @@ pub(crate) fn build_http_embed_batch_fn(
                         texts.len()
                     );
                     let resp = client
-                        .post("https://openrouter.ai/api/v1/embeddings")
+                        .post(format!("{}/embeddings", crate::ai::openrouter::openrouter_api_base()))
                         .header("Authorization", format!("Bearer {}", api_key))
                         .header("Content-Type", "application/json")
                         .json(&body)

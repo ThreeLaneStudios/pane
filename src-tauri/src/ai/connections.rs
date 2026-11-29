@@ -1165,7 +1165,7 @@ fn venice_validate_base() -> String {
             return u;
         }
     }
-    super::openrouter::VENICE_API_BASE.to_string()
+    super::openrouter::venice_api_base()
 }
 
 
@@ -3166,7 +3166,11 @@ pub(crate) async fn populate_model_registry_from_provider(
 
 
 async fn fetch_anthropic_models(api_key: &str) -> Result<Vec<super::provider::ModelInfo>, String> {
-    fetch_anthropic_models_at(api_key, "https://api.anthropic.com").await
+    // #512: resolver-backed — anthropic_api_base() may return a runtime
+    // override, so it must be an owned local binding, not a temporary
+    // borrowed directly across the `.await` below.
+    let base_url = super::anthropic::anthropic_api_base();
+    fetch_anthropic_models_at(api_key, &base_url).await
 }
 
 
@@ -3263,7 +3267,9 @@ struct OpenRouterModelsResponse {
 
 
 async fn fetch_openrouter_models(api_key: &str) -> Result<Vec<super::provider::ModelInfo>, String> {
-    fetch_openrouter_models_at(api_key, "https://openrouter.ai/api/v1").await
+    // #512: resolver-backed, same reason as fetch_anthropic_models above.
+    let base_url = super::openrouter::openrouter_api_base();
+    fetch_openrouter_models_at(api_key, &base_url).await
 }
 
 
@@ -3314,8 +3320,15 @@ pub(crate) async fn fetch_openrouter_embedding_models(
     use super::provider::ModelInfo;
 
     let client = reqwest::Client::new();
+    // #512: resolver-backed — was a bare literal with no override of any
+    // kind (not even the weaker `#[cfg(test)]` seam the other Venice/
+    // OpenRouter fallbacks already had) until this PR.
+    let url = format!(
+        "{}/models?output_modalities=embeddings",
+        super::openrouter::openrouter_api_base()
+    );
     let response = client
-        .get("https://openrouter.ai/api/v1/models?output_modalities=embeddings")
+        .get(&url)
         .header("Authorization", format!("Bearer {}", api_key))
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -3446,7 +3459,7 @@ fn venice_embed_models_base() -> String {
             return u;
         }
     }
-    super::openrouter::VENICE_API_BASE.to_string()
+    super::openrouter::venice_api_base()
 }
 
 
@@ -3966,7 +3979,7 @@ fn venice_models_base() -> String {
             return u;
         }
     }
-    super::openrouter::VENICE_API_BASE.to_string()
+    super::openrouter::venice_api_base()
 }
 
 

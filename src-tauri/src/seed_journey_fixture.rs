@@ -50,7 +50,19 @@
 //! falling back to the same inert address when it's unset. Additive and
 //! backward-compatible — `e2e-linux.yml`'s own smoke-test-only invocation
 //! of this test never sets `MOCK_OLLAMA_ENDPOINT`, so it still seeds the
-//! inert fast-refusing address exactly as before. The journeys step sets
+//! inert fast-refusing address exactly as before.
+//!
+//! #512 (Matt ruling 6): `MOCK_OLLAMA_ENDPOINT` is renamed to
+//! `PANE_TEST_OLLAMA_BASE_URL` — the same `PANE_TEST_<PROVIDER>_BASE_URL`
+//! family every other hosted-provider switch in this PR uses — and routed
+//! through the same resolver (`ai::provider::resolve_test_base_url`),
+//! gated the same way (`#[cfg(debug_assertions)]`), even though this whole
+//! file already only compiles under `#[cfg(test)]` (belt-and-suspenders
+//! consistency, not a behavior change: `cargo test` builds are debug
+//! builds in every CI/script invocation this repo has today — the same
+//! known limit `docs/spec/testing.md` §25.13 already documents). The
+//! journeys workflow steps (`journeys.yml`, `e2e-linux.yml`) are updated to
+//! set the new name — see those files' own comments. The journeys step sets
 //! it to a real, locally-bound mock Ollama server (`e2e/journeys/mock-
 //! ollama.mjs`) before running this same seed step, so the voluntary
 //! create-agent flow's model picker (`fetch_available_models` ->
@@ -313,14 +325,19 @@ mod tests {
         // voluntary create-agent flow's model picker both have a real
         // address to dial.
         //
-        // #470 PR 4: additive env override. When the journeys workflow step
-        // starts the mock Ollama server first and sets MOCK_OLLAMA_ENDPOINT
-        // (e2e/journeys/mock-ollama.mjs's bound port), the seeded setting
-        // points at it. When unset (the smoke-test-only path PR 3 already
-        // exercised), falls back to the same inert, fast-refusing address
-        // as before -- behavior for that path is unchanged.
-        let ollama_endpoint = std::env::var("MOCK_OLLAMA_ENDPOINT")
-            .unwrap_or_else(|_| INERT_OLLAMA_ENDPOINT.to_string());
+        // #470 PR 4 / #512 ruling 6: additive env override, now named
+        // PANE_TEST_OLLAMA_BASE_URL (was MOCK_OLLAMA_ENDPOINT) and resolved
+        // through the same #512 resolver every other provider switch uses.
+        // When the journeys workflow step starts the mock Ollama server
+        // first and sets PANE_TEST_OLLAMA_BASE_URL (e2e/journeys/mock-
+        // ollama.mjs's bound port), the seeded setting points at it. When
+        // unset (the smoke-test-only path PR 3 already exercised), falls
+        // back to the same inert, fast-refusing address as before --
+        // behavior for that path is unchanged.
+        let ollama_endpoint = crate::ai::provider::resolve_test_base_url(
+            "PANE_TEST_OLLAMA_BASE_URL",
+            INERT_OLLAMA_ENDPOINT,
+        );
         {
             let db_state = app.state::<DbState>();
             let conn_guard = db_state.0.lock().expect("db mutex poisoned");
@@ -367,5 +384,45 @@ mod tests {
                  runtime_type={crew_runtime_type:?} (db={test_db})"
             );
         }
+    }
+
+    /// #512 Matt ruling 6 + proof requirement 3 ("a test build redirects
+    /// each provider to a local address — each, not one"), the Ollama
+    /// case. `MOCK_OLLAMA_ENDPOINT` (what the journeys workflow used to
+    /// set) is renamed to `PANE_TEST_OLLAMA_BASE_URL` and now goes through
+    /// the exact same `ai::provider::resolve_test_base_url()` every other
+    /// provider's switch uses, in place of the bare `std::env::var` read
+    /// this file had before. This test exercises that exact call
+    /// standalone (no DB/app setup needed — the surrounding integration
+    /// test above already proves the full seeded-row path; this isolates
+    /// just the env-redirect behavior the resolver is responsible for).
+    #[test]
+    #[serial_test::serial(pane_test_base_url_env)]
+    fn ollama_endpoint_seed_honors_pane_test_ollama_base_url_override() {
+        let prior = std::env::var("PANE_TEST_OLLAMA_BASE_URL").ok();
+        std::env::set_var("PANE_TEST_OLLAMA_BASE_URL", "http://127.0.0.1:18555");
+
+        let resolved = crate::ai::provider::resolve_test_base_url(
+            "PANE_TEST_OLLAMA_BASE_URL",
+            INERT_OLLAMA_ENDPOINT,
+        );
+
+        match prior {
+            Some(v) => std::env::set_var("PANE_TEST_OLLAMA_BASE_URL", v),
+            None => std::env::remove_var("PANE_TEST_OLLAMA_BASE_URL"),
+        }
+
+        assert_eq!(resolved, "http://127.0.0.1:18555");
+    }
+
+    #[test]
+    #[serial_test::serial(pane_test_base_url_env)]
+    fn ollama_endpoint_seed_falls_back_to_inert_address_when_unset() {
+        std::env::remove_var("PANE_TEST_OLLAMA_BASE_URL");
+        let resolved = crate::ai::provider::resolve_test_base_url(
+            "PANE_TEST_OLLAMA_BASE_URL",
+            INERT_OLLAMA_ENDPOINT,
+        );
+        assert_eq!(resolved, INERT_OLLAMA_ENDPOINT);
     }
 }

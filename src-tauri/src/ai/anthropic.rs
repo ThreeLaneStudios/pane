@@ -15,6 +15,18 @@ pub struct AnthropicProvider {
     api_key: String,
 }
 
+/// #512: Anthropic's base URL, resolver-backed. Unlike OpenRouter/Venice,
+/// Anthropic had NO override of any kind before this PR — not even the
+/// weaker `#[cfg(test)]` unit-test-only seam the other providers had. Honors
+/// `PANE_TEST_ANTHROPIC_BASE_URL` in debug/test builds (`#[cfg(debug_assertions)]`,
+/// via `ai::provider::resolve_test_base_url`); always the literal production
+/// default in a release build. This file is the one place this literal is
+/// allowed to live outside a test fixture — see
+/// `scripts/ci-guards/check-provider-base-url-resolver.sh`.
+pub(crate) fn anthropic_api_base() -> String {
+    super::provider::resolve_test_base_url("PANE_TEST_ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+}
+
 /// Helper to log cache metrics with formatted numbers
 fn log_cache_metrics(usage: &Value) {
     let input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
@@ -137,7 +149,7 @@ impl AnthropicProvider {
         }
         
         let req = client
-            .post("https://api.anthropic.com/v1/messages")
+            .post(format!("{}/v1/messages", anthropic_api_base()))
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json");
         
@@ -287,7 +299,7 @@ impl AnthropicProvider {
         eprintln!("[ANTHROPIC] Request body: {}", serde_json::to_string_pretty(&body).unwrap_or_default());
         
         let req = client
-            .post("https://api.anthropic.com/v1/messages")
+            .post(format!("{}/v1/messages", anthropic_api_base()))
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json");
         
@@ -489,7 +501,7 @@ pub async fn stream_anthropic<R: tauri::Runtime>(
     }));
     
     let req = client
-        .post("https://api.anthropic.com/v1/messages")
+        .post(format!("{}/v1/messages", anthropic_api_base()))
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json");
     
@@ -958,5 +970,53 @@ mod stream_error_type_tests {
         let (msg, partial) = err;
         assert!(msg.contains("credit"), "billing error must mention credits");
         assert!(partial.is_empty(), "billing error must carry empty partial text");
+    }
+}
+
+/// #512 Matt proof requirement 3 ("a test build redirects each provider to
+/// a local address — each, not one"), the Anthropic case. Anthropic had NO
+/// override of any kind before this PR, so this is the first test ever
+/// exercising a redirect here. `#[serial]`-grouped — see
+/// `ai::openrouter::per_provider_redirect_tests` for the full rationale
+/// (same real-env-var discipline).
+#[cfg(test)]
+mod per_provider_redirect_tests {
+    use super::*;
+    use serial_test::serial;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prior: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, prior }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    #[serial(pane_test_base_url_env)]
+    fn anthropic_api_base_honors_pane_test_override() {
+        let _guard = EnvVarGuard::set("PANE_TEST_ANTHROPIC_BASE_URL", "http://127.0.0.1:18333");
+        assert_eq!(anthropic_api_base(), "http://127.0.0.1:18333");
+    }
+
+    #[test]
+    #[serial(pane_test_base_url_env)]
+    fn anthropic_api_base_default_unchanged_when_unset() {
+        std::env::remove_var("PANE_TEST_ANTHROPIC_BASE_URL");
+        assert_eq!(anthropic_api_base(), "https://api.anthropic.com");
     }
 }

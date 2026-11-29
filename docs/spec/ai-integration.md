@@ -639,10 +639,23 @@ attribution headers are sent to Venice.
 
 Venice (`runtime_type = 'venice'`) dispatches on the OpenAI-shaped path in `openrouter.rs`
 through its own `AiProvider::Venice { api_key, include_system_prompt }` variant, with
-`base_url = Some(VENICE_API_BASE)` where `VENICE_API_BASE = "https://api.venice.ai/api/v1"`
-is a constant beside `OPENROUTER_API_BASE`. Bearer auth. Venice is a direct-dispatch
+`base_url = Some(venice_api_base())` where `venice_api_base()`'s production-default return
+value is `"https://api.venice.ai/api/v1"`. Bearer auth. Venice is a direct-dispatch
 runtime: the internal side of the §29 boundary, same as OpenRouter and Anthropic. Nothing
 Venice-bound is ever gateway-proxied.
+
+**#512 — resolver-backed, not a bare constant.** `venice_api_base()` (`openrouter.rs`, same
+file as `openrouter_api_base()`) is the one place Venice's literal is allowed to live; both
+wrap the shared `ai::provider::resolve_test_base_url()`, which in a debug/test build
+(`#[cfg(debug_assertions)]`) honors `PANE_TEST_VENICE_BASE_URL` when set, and otherwise — in
+every release build, unconditionally — returns the real literal above. No call site reads
+`std::env::var` or a hardcoded Venice address directly; a regrowth guard
+(`scripts/ci-guards/check-provider-base-url-resolver.sh`, §25.13) fails CI if one ever does.
+This replaces what had been a plain `const VENICE_API_BASE: &str` beside `OPENROUTER_API_BASE`
+before #512; the "Variant, not URL" rule immediately below is unaffected — resolving to a
+different *string value* in a test build changes nothing about which `base_url` dispatch
+reads to tell Venice/OpenClaw apart, because that comparison is already keyed on the enum
+variant, never on the URL's content.
 
 **Variant, not URL.** Every site on this path that today distinguishes OpenRouter from
 OpenClaw by `base_url.is_some()` MUST distinguish by variant. Known sites: the §4A.2.4

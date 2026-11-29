@@ -210,7 +210,10 @@ pub(crate) async fn fetch_openrouter_image_models_at(
 pub(crate) async fn fetch_openrouter_image_models(
     api_key: &str,
 ) -> Result<Vec<OpenRouterImageModel>, String> {
-    fetch_openrouter_image_models_at(api_key, "https://openrouter.ai/api/v1").await
+    // #512: resolver-backed, owned local binding (see fetch_anthropic_models
+    // in connections.rs for why this can't be a temporary borrowed across .await).
+    let base_url = super::openrouter::openrouter_api_base();
+    fetch_openrouter_image_models_at(api_key, &base_url).await
 }
 
 /// Tauri command: Settings -> AI -> Image generation's provider-picked
@@ -541,7 +544,9 @@ pub(crate) async fn fetch_venice_image_models_at(
 pub(crate) async fn fetch_venice_image_models(
     api_key: &str,
 ) -> Result<Vec<VeniceImageModelMeta>, String> {
-    fetch_venice_image_models_at(api_key, "https://api.venice.ai/api/v1").await
+    // #512: resolver-backed, same note as fetch_openrouter_image_models above.
+    let base_url = super::openrouter::venice_api_base();
+    fetch_venice_image_models_at(api_key, &base_url).await
 }
 
 /// Tauri command: Settings -> AI -> Image generation's Venice model
@@ -947,13 +952,22 @@ pub(crate) async fn execute_generate_image(
     turn_project_id: Option<&str>,
     own_job_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
+    // #512: resolver-backed. Before this PR, `generate_image`'s HTTP calls
+    // hardcoded these two endpoints with no override reachable from a
+    // compiled app at all — the reason coverage PR 4's `generate-an-image`
+    // journey could not be written (the mock-dependent test seam below,
+    // `execute_generate_image_at`, existed, but nothing wired a debug-build
+    // app launch to it). Owned local bindings — see
+    // `fetch_anthropic_models` (connections.rs) for why.
+    let openrouter_base = super::openrouter::openrouter_api_base();
+    let venice_base = super::openrouter::venice_api_base();
     execute_generate_image_at(
         params,
         db,
         turn_project_id,
         own_job_id,
-        "https://openrouter.ai/api/v1",
-        "https://api.venice.ai/api/v1",
+        &openrouter_base,
+        &venice_base,
     )
     .await
 }

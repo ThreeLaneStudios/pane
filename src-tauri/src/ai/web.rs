@@ -535,7 +535,10 @@ fn brave_api_url() -> String {
             return u;
         }
     }
-    BRAVE_API_URL.to_string()
+    // #512 Matt ruling 1 ("every outside service at a fixed address goes
+    // through the one resolver — Brave Search folded in now"): resolver-
+    // backed, same shape as the OpenRouter/Venice/Anthropic fallbacks.
+    super::provider::resolve_test_base_url("PANE_TEST_BRAVE_BASE_URL", BRAVE_API_URL)
 }
 
 /// Brave client (§4.6.8): `GET https://api.search.brave.com/res/v1/web/search`
@@ -1818,5 +1821,50 @@ mod tests {
         assert_eq!(clamp_search_count(Some(-3)), DEFAULT_SEARCH_COUNT);
         assert_eq!(clamp_search_count(Some(50)), MAX_SEARCH_COUNT);
         assert_eq!(clamp_search_count(Some(3)), 3);
+    }
+}
+
+/// #512 Matt ruling 1 ("Brave Search folded in now") + proof requirement 3
+/// ("a test build redirects each provider to a local address — each, not
+/// one"), the Brave case. This is a SEPARATE mechanism from the
+/// `#[cfg(test)]` `TEST_BRAVE_API_URL` thread_local above (that one is
+/// unit-test-only and invisible to a launched binary — the exact gap #512
+/// exists to close); this test deliberately does NOT set the thread_local,
+/// only the real `PANE_TEST_BRAVE_BASE_URL` env var, to prove the NEW
+/// resolver fallthrough specifically. `#[serial]`-grouped — see
+/// `ai::openrouter::per_provider_redirect_tests` for the full rationale.
+#[cfg(test)]
+mod per_provider_redirect_tests {
+    use super::*;
+    use serial_test::serial;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prior: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, prior }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    #[serial(pane_test_base_url_env)]
+    fn brave_api_url_honors_pane_test_override_when_no_thread_local_set() {
+        test_clear_brave_api_url(); // ensure the unit-test-only seam is NOT set
+        let _guard = EnvVarGuard::set("PANE_TEST_BRAVE_BASE_URL", "http://127.0.0.1:18444/search");
+        assert_eq!(brave_api_url(), "http://127.0.0.1:18444/search");
     }
 }

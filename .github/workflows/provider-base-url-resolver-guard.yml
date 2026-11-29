@@ -1,0 +1,47 @@
+name: CI — Provider Base-URL Resolver Regrowth Guard (#512)
+
+# #512 Matt ruling 7: "A guard so the list cannot regrow: CI fails if a
+# provider's address appears anywhere in app code outside the resolver.
+# General, by pattern, wired into CI, with a self-test, like the other
+# guards."
+#
+# Two steps, same shape as g9-scan-self-test.yml + the forbid-hardcoded-
+# constants.yml guard invocation:
+#   1. The guard's own permanent self-test (throwaway fixture trees,
+#      scripts/ci-guards/test-provider-base-url-resolver-guard.sh) — proves
+#      the detection logic itself still fires on a real violation and still
+#      passes every legitimate case, before trusting it against the real repo.
+#   2. The real guard, scripts/ci-guards/check-provider-base-url-resolver.sh,
+#      run against this checkout.
+#
+# No Tauri, no pnpm, no Rust build — pure ripgrep text scanning, seconds.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  provider-base-url-resolver-guard:
+    name: Provider base-URL resolver regrowth guard self-test + real scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ripgrep
+        run: |
+          if ! command -v rg &>/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep
+          fi
+          rg --version
+
+      - name: Self-test — guard detects a real violation and tolerates legitimate cases
+        run: bash scripts/ci-guards/test-provider-base-url-resolver-guard.sh
+
+      - name: Run the guard against this checkout
+        run: bash scripts/ci-guards/check-provider-base-url-resolver.sh

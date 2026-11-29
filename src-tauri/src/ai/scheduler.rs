@@ -1221,7 +1221,7 @@ pub async fn ai_synthesize_memory(
             // Memory synthesis is a background operation — no user-facing system prompt needed.
             let provider_impl = OpenRouterProvider::with_base_url(
                 api_key,
-                super::openrouter::VENICE_API_BASE.to_string(),
+                super::openrouter::venice_api_base(),
                 RequestOrigin::Venice,
             )
             .with_venice_system_prompt(false);

@@ -46,7 +46,7 @@
 #     it) before every attempt.
 #   DISPLAY       — an already-running Xvfb (or real) display.
 # Optional:
-#   GDK_SCALE, MOCK_OLLAMA_ENDPOINT — forwarded to the seed step / Pane
+#   GDK_SCALE, PANE_TEST_OLLAMA_BASE_URL — forwarded to the seed step / Pane
 #     process exactly as before this script existed.
 #   PANE_BIN (default ./src-tauri/target/debug/pane)
 #   SOCKET_PATH (default /tmp/tauri-playwright.sock)
