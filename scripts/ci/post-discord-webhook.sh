@@ -97,7 +97,15 @@ else
   # Real multipart/form-data: payload_json alongside one file part per
   # screenshot, all in the SAME POST — this is what makes Discord render
   # each image inline, no second request, no external host.
-  CURL_ARGS+=(-F "payload_json=@${PAYLOAD_FILE};type=application/json")
+  # IMPORTANT: this is "<", not "@". With "@" curl sends payload_json as
+  # a FILE UPLOAD part (filename = basename of PAYLOAD_FILE), which is
+  # exactly what made Discord render it as an attachment named
+  # discord-payload.json instead of the message text. "<" makes curl send
+  # the file's contents as a plain multipart TEXT field named
+  # payload_json -- the field name Discord's webhook endpoint actually
+  # reads the message body from. Screenshot parts below correctly keep
+  # "@" because those must be real file uploads.
+  CURL_ARGS+=(-F "payload_json=<${PAYLOAD_FILE};type=application/json")
   i=0
   for shot in "${SCREENSHOTS[@]}"; do
     if [ -f "$shot" ]; then
