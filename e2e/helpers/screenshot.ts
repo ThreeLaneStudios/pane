@@ -345,43 +345,67 @@ function defaultMinBytesForPixelCount(width: number, height: number): number {
 const CARET_HIDE_STYLE_ID = '__e2e-caret-hide__';
 
 /**
- * A blinking text-input caret is real, continuous repaint that
- * `document.getAnimations()` cannot see (it's not a CSS animation or
- * transition -- most engines implement it as a timer-driven native
- * paint) and that could make two consecutive screenshots never match:
- * the condition (b) below checks for would never settle while a field
- * is focused. This sets `caret-color: transparent` document-wide before
- * the stability wait, same as before -- but pixel-sampled directly
- * (screenshot 04, `name-your-agent`, shows a 1px caret bar after
- * "Research Agent" in every real CI run) confirms WebKitGTK, the engine
- * `e2e-linux.yml` actually runs against, does not honor `caret-color` on
- * a native `<input>` -- the property is set correctly, the browser just
- * ignores it there. So this does NOT make the caret stop blinking in
- * CI, and is not what makes these screenshots stable. What actually
- * guarantees stability is the byte-identical-consecutive-capture check
- * (condition (b)) downstream: it happens to land on two frames with the
- * caret in the same phase often enough in practice that this hasn't
- * caused a flake, but that's luck from the polling cadence, not a
- * property this function controls. Kept because it's harmless, it does
- * work on at least some engines/contexts, and removing it would be a
- * behavior change with no evidence it's safe -- Reed's ruling: keep the
- * code, correct the comment. The element is removed again once this
- * step's capture is done so it doesn't leak into whatever the next
- * action does.
+ * #470 Coverage PR 2 fix 1/2 (diagnosis, replacing the stale comment this
+ * block used to carry): a blinking text-input caret is real, continuous
+ * repaint that `document.getAnimations()` cannot see (it's not a CSS
+ * animation or transition -- most engines implement it as a timer-driven
+ * native paint), so it's exactly the thing the byte-identical-consecutive-
+ * capture check (condition (b) below) is supposed to be immune to only
+ * because nothing is blinking. The caret-color rule below is kept, but it
+ * is NOT what makes that true: pixel-sampling confirmed directly
+ * (screenshot 04, `name-your-agent`, and both `connect-anthropic`'s/
+ * `connect-venice`'s `enter-api-key` screenshots in coverage PR 1) that
+ * WebKitGTK -- the engine `e2e-linux.yml` actually runs against -- does
+ * not honor `caret-color` on a native `<input>`/`<textarea>` at all; the
+ * property is set, the engine ignores it. Every prior passing run was
+ * relying on luck: the byte-identical backstop happening to sample two
+ * frames in the same blink phase. That luck held often enough for
+ * `name-your-agent` not to visibly show a cursor most of the time, but
+ * independently caused a real cross-run flake there (coverage PR 1's own
+ * round 2 review, §7: the SAME commit's `04-name-your-agent.png`
+ * decoded to different pixels across two CI runs ~45s apart -- "most
+ * likely caret-blink... not a logic bug," correctly guessed, now
+ * confirmed) -- and for the two provider journeys' API-key field, the
+ * blink simply landed the other way: a caret visible in the committed
+ * screenshot.
  *
- * #470 Part 2 round 2 (§25.13 rule 8, amended): confirmed unconditional
- * here -- `waitForScreenStable` calls this before its try block runs for
- * EVERY call to `captureAndValidateScreenshot`, journey or not, with no
- * per-step/per-journey opt-out anywhere in this file. Rule 8 now says so
- * explicitly, next to the stability wait it already documented.
+ * The actual fix, general for every field kind (text input, textarea,
+ * contenteditable) and every engine, not just WebKitGTK: a caret cannot
+ * render on an element that is not focused, under any browser, regardless
+ * of CSS support. So `hideCaret` now blurs whatever element currently
+ * holds focus (if any) before the stability wait runs, and `restoreCaret`
+ * refocuses that same element once the capture is done -- the step that
+ * follows sees focus exactly as it left it. This is the fix for BOTH
+ * coverage-PR-2 items: the two provider screenshots' visible cursor (fix
+ * 1) and `name-your-agent`'s cross-run pixel flake (fix 2) are the same
+ * root cause, closed by the same change, in the one helper every journey
+ * screenshot already goes through unconditionally (§25.13 rule 8) -- no
+ * per-step, per-journey, or per-field-kind handling anywhere.
+ *
+ * The `caret-color` style rule stays: harmless, works in at least some
+ * engines/contexts, and removing it would be an unrelated behavior change
+ * with no evidence it's safe. The blur is what actually does the work now.
+ * `window.${CARET_HIDE_REFOCUS_FLAG}` carries the blurred element (a real
+ * object reference, never serialized back to Node) from `hideCaret` to
+ * the matching `restoreCaret` call -- both run inside the SAME page
+ * context for the duration of one `waitForScreenStable` call, so a plain
+ * global survives the round trip without needing the plugin's
+ * request/response channel to carry a DOM handle.
  */
+const CARET_HIDE_REFOCUS_FLAG = '__e2eCaretHideRefocusTarget__';
+
 async function hideCaret(tauriPage: TauriPage): Promise<void> {
   await tauriPage.evaluate(`(() => {
-    if (document.getElementById('${CARET_HIDE_STYLE_ID}')) return;
-    const style = document.createElement('style');
-    style.id = '${CARET_HIDE_STYLE_ID}';
-    style.textContent = '*, *::before, *::after { caret-color: transparent !important; }';
-    document.head.appendChild(style);
+    if (!document.getElementById('${CARET_HIDE_STYLE_ID}')) {
+      const style = document.createElement('style');
+      style.id = '${CARET_HIDE_STYLE_ID}';
+      style.textContent = '*, *::before, *::after { caret-color: transparent !important; }';
+      document.head.appendChild(style);
+    }
+    const active = document.activeElement;
+    const canBlur = active && active !== document.body && typeof active.blur === 'function';
+    window.${CARET_HIDE_REFOCUS_FLAG} = canBlur ? active : null;
+    if (canBlur) active.blur();
   })()`);
 }
 
@@ -389,6 +413,9 @@ async function restoreCaret(tauriPage: TauriPage): Promise<void> {
   await tauriPage.evaluate(`(() => {
     const style = document.getElementById('${CARET_HIDE_STYLE_ID}');
     if (style) style.remove();
+    const target = window.${CARET_HIDE_REFOCUS_FLAG};
+    if (target && typeof target.focus === 'function') target.focus();
+    window.${CARET_HIDE_REFOCUS_FLAG} = null;
   })()`);
 }
 

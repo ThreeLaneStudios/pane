@@ -91,6 +91,25 @@ for journey_file in e2e/journeys/*.journey.ts; do
   for attempt in $(seq 1 "$JOURNEY_MAX_ATTEMPTS"); do
     echo "=== ${name}: attempt ${attempt}/${JOURNEY_MAX_ATTEMPTS} — fresh app, fresh seed ==="
 
+    # #470 Coverage PR 2 fix 4: clear any FAILED-*.png this journey left
+    # behind on a PRIOR attempt, before THIS attempt starts — same place
+    # and the same generality as the fresh-seed/fresh-app work below, not
+    # a `_runner.ts`-only fix. `_runner.ts`'s own per-run clear
+    # (`fs.rmSync(failure.json, ...)` at the top of `runJourney`) only
+    # ever runs once a fresh Pane process is already up for THIS attempt
+    # — it has no reach into files a DIFFERENT, already-finished attempt
+    # left on disk, and it never touches the FAILED-<step>.png image
+    # itself at all, only failure.json. Without this, a journey that
+    # fails attempt 1 (writing e.g. FAILED-name-your-agent.png) and then
+    # PASSES on attempt 2 would leave that stale FAILED image sitting
+    # next to the passing attempt's own manifest/images — exactly the
+    # artifact a downstream Discord/PR-comment step could attach to the
+    # wrong message (flagged, not fixed, by coverage PR 1's own round 2
+    # review as a pre-existing artifact-hygiene nit). `rm -f` on a glob
+    # that matches nothing (the common case — most attempts don't fail)
+    # is a silent no-op, not an error.
+    rm -f "e2e/journeys-output/${name}"/FAILED-*.png
+
     # Fresh seed: wipe and reseed PANE_TEST_ROOT/PANE_TEST_DB before every
     # single attempt — never inherited from a different journey, and never
     # from an earlier attempt at this same journey (§25.13 rule 13).

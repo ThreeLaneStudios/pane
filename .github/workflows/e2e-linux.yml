@@ -551,21 +551,27 @@ jobs:
           # go green before PR #472's fix.
           if-no-files-found: error
 
-      # #470 PR 4: one artifact holding every step's PNG plus
-      # manifest.json -- the entire e2e/journeys-output/create-an-agent/
-      # directory, matching the per-journey-subdirectory layout the
-      # runner (_runner.ts) writes so a later second journey doesn't
-      # collide with this one's files. error (not warn): manifest.json is
-      # only ever written after every step succeeds (_runner.ts), and
-      # each step's own screenshot is already asserted to exist by
-      # captureAndValidateScreenshot -- a missing artifact here means the
-      # job should already have failed loudly before reaching this step.
-      - name: Upload journey artifact (create-an-agent)
+      # #470 Coverage PR 2 fix 3: generalized from a single hardcoded
+      # `create-an-agent`-only artifact to a glob over the whole
+      # e2e/journeys-output/ parent directory -- every journey this repo
+      # has today (create-an-agent, connect-anthropic, connect-venice,
+      # create-a-sheet) or ever adds lands in this one artifact with no
+      # per-journey `name:`/`path:` entry anywhere in this file.
+      # `run-journeys-isolated.sh` (which this job already calls) writes
+      # one subdirectory per journey under this exact parent, discovered
+      # via the SAME `e2e/journeys/*.journey.ts` glob the runner and
+      # journeys.yml's own jobs already use -- so this step never needs
+      # to know a journey's name to upload its images. error (not warn),
+      # unchanged from the old step: manifest.json/failure.json are only
+      # ever written after `_runner.ts` finishes with a journey, so a
+      # missing artifact here means the job already failed loudly before
+      # reaching this step.
+      - name: Upload journey artifacts (every journey under e2e/journeys-output/)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pane-journey-create-an-agent
-          path: e2e/journeys-output/create-an-agent/
+          name: pane-journey-screenshots
+          path: e2e/journeys-output/*
           retention-days: 30
           if-no-files-found: error
 
