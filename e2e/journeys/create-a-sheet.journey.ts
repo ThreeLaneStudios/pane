@@ -106,6 +106,41 @@
 // This journey never hovers anything — every element below is reached by
 // a real click, fill, or focus, consistent with every other journey's own
 // §25.13 known-limit line.
+//
+// PR 521 round 2: the old single 'add-a-sheet' step opened the caret AND
+// clicked through to "New Sheet" in one action — Matt's ruling: split it
+// in two so the docs page actually shows a reader where to click, instead
+// of jumping straight from the caret to the finished grid. 'open-the-
+// sheet-menu' now opens the caret and stops there, its screenshot showing
+// the real open menu with "New Sheet" in it; 'add-a-sheet' picks up from
+// that still-open menu and clicks the item. This is exactly the shape the
+// previous round's own comment already named as the enabling fact:
+// `handleNewSheetFromCaret` (`KanbanBoard.svelte:828`) closes the menu
+// SYNCHRONOUSLY on click, before `handleCreateNewSheet` even runs — so
+// stopping the action one click earlier is the only way to ever get the
+// open menu into a screenshot at all; splitting the step is not a
+// workaround for that fact, it's the direct consequence of it.
+//
+// Frame check, confirmed by direct read, not guessed: `.sheet-caret-menu`
+// (`KanbanBoard.svelte`'s `<style>` block) is `position: absolute` inside
+// `.sheet-caret-wrap` (`position: relative`), which sits inside
+// `.kanban-actions` → `.kanban-header` (`position: sticky; top: 0`) →
+// `.kanban-board`. None of those ancestors, nor `.canvas-container` /
+// `.canvas-content` above them, set `overflow: hidden` anywhere on this
+// path — `.canvas-content`'s own `overflow: auto` (`CanvasRenderer.svelte`)
+// clips only content that exceeds ITS box, and the sticky header (pinned
+// to the top of that same box, unscrolled on this journey) plus the short
+// popover beneath it never approaches that edge at this journey's
+// 1200×800 window. `.sheet-caret-overlay` (`position: fixed; inset: 0;
+// z-index: 999`) sits BEHIND the menu's own `z-index: 1000` and is itself
+// transparent, so it never covers the menu at its own centre point either.
+// `_frame.ts`'s climb still lands on `.canvas-container` (the same direct
+// child of `.main-content` every other step in this file already climbs
+// to) — the menu is a plain in-flow popover, not a portal, so it was
+// never going to force a different boundary. No `role="dialog"`/
+// `aria-modal` is added to the menu for this — it is a `role="menu"`,
+// correctly not a dialog candidate, and `_frame.ts`'s panel-root/`.app`
+// candidates already cover it without one.
 import { test, expect } from '../fixtures';
 import { runJourney, type JourneyStep, type Journey } from './_runner';
 
@@ -195,19 +230,24 @@ const steps: JourneyStep[] = [
       // ABSENT here, not a failure — asserting it was asserting
       // something true only at a wider header width than this journey
       // ever runs at. Dropped; "New Sheet" reachability is instead
-      // proven below by step 3 (`add-a-sheet`) actually driving the
-      // caret and its menu item, not by a standalone visibility check
-      // here. "New Note" stays here because it renders in every header-
-      // width mode (`KanbanBoard.svelte:906-915`, outside the
-      // `headerButtonMode` branch entirely), so it's a valid assertion
-      // regardless of width.
+      // proven below by step 3 (`open-the-sheet-menu`) and step 4
+      // (`add-a-sheet`) actually driving the caret and its menu item, not
+      // by a standalone visibility check here. "New Note" stays here
+      // because it renders in every header-width mode
+      // (`KanbanBoard.svelte:906-915`, outside the `headerButtonMode`
+      // branch entirely), so it's a valid assertion regardless of width.
       expect(await tauriPage.isVisible('[title="New Note"]')).toBe(true);
     },
   },
   {
-    name: 'add-a-sheet',
-    title: `Add a sheet.`,
-    caption: `Click “New Sheet,” or in a narrower window, the arrow beside “New Note.” Pane creates a blank sheet and opens it right there, ready to fill in.`,
+    // PR 521 round 2: this step used to click the caret AND the menu
+    // item in one action — Matt's ruling: split it so the docs page
+    // shows a reader the menu itself before the sheet exists. This step
+    // now stops right after opening it; `add-a-sheet` below picks up
+    // from here and clicks the item.
+    name: 'open-the-sheet-menu',
+    title: `Open the sheet menu.`,
+    caption: `Click “New Sheet,” or in a narrower window, the arrow beside “New Note.”`,
     action: async (tauriPage) => {
       // This journey's header width is reliably under 720px (see
       // 'open-the-project's check above and this file's header
@@ -220,9 +260,32 @@ const steps: JourneyStep[] = [
       // as every other control in this file (see header comment);
       // `onclick={() => sheetCaretOpen = !sheetCaretOpen}` flips a
       // plain `$state` boolean on the real-click branch, confirmed by
-      // direct read.
+      // direct read. Stopping here — not clicking the item too — is
+      // what gets the real open menu, with "New Sheet" in it, into this
+      // step's own screenshot at all.
       await tauriPage.click('[title="More create options"]');
       await tauriPage.waitForSelector('.sheet-caret-menu', 10000);
+    },
+    check: async (tauriPage) => {
+      // Both touched so `_frame.ts`'s Half 2 (a check-touched element
+      // that resolves real but covered is a hard failure, not a silent
+      // drop) actually proves the menu is on screen and unobstructed —
+      // see this file's header comment for why nothing covers it here.
+      expect(await tauriPage.isVisible('.sheet-caret-menu')).toBe(true);
+      // `.sheet-caret-item` is the menu's one and only item, and no
+      // flat `[title="New Sheet"]` button is rendered at the same time
+      // in this header mode (`{#if headerButtonMode !== 'menu'}` is
+      // false here) — "New Sheet" is unambiguous text at this moment.
+      expect(await tauriPage.getByText('New Sheet', { exact: true }).isVisible()).toBe(true);
+    },
+  },
+  {
+    name: 'add-a-sheet',
+    title: `Add a sheet.`,
+    caption: `Click “New Sheet” in the menu. Pane creates a blank sheet and opens it right there, ready to fill in.`,
+    action: async (tauriPage) => {
+      // Picks up with the menu still open from 'open-the-sheet-menu'
+      // above — same session, same page, nothing closed it in between.
       // `.sheet-caret-item` is the menu's one and only item ("New
       // Sheet") — unique, no text match needed. `handleNewSheetFromCaret`
       // (`KanbanBoard.svelte:828`) sets `sheetCaretOpen = false`
