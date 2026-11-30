@@ -123,7 +123,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # ---------------------------------------------------------------
       # Install/build/seed/launch -- duplicated from e2e-linux.yml by
@@ -398,7 +398,7 @@ jobs:
       # separately-handled credential. The token itself is never
       # echoed/printed anywhere in this file; no `set -x` runs near it.
       - name: Checkout paneapp-ai (release) -- write, ephemeral, branch only
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ThreeLaneStudios/paneapp-ai
           ref: release
@@ -718,7 +718,7 @@ jobs:
     outputs:
       is_bump: ${{ steps.classify.outputs.is_bump }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -791,7 +791,7 @@ jobs:
     outputs:
       failed: ${{ steps.collect.outputs.failed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # ---------------------------------------------------------------
       # Install/build/seed/launch -- duplicated from the `publish` job
@@ -1098,7 +1098,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download bump-time message + failure manifest
         uses: actions/download-artifact@v4

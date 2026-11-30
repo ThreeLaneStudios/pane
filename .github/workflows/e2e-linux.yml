@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # `runner.temp` is not available in jobs.<job_id>.env -- the `runner`
       # context only resolves inside steps. Hoisting it to job level (as a
@@ -459,7 +459,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout paneapp-ai (release) -- private repo, App-token auth, read-only, ephemeral
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ThreeLaneStudios/paneapp-ai
           ref: release

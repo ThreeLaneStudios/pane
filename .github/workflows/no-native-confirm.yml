@@ -30,7 +30,7 @@ jobs:
     name: No native confirm( in src/
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Self-check — guard unit tests (fixtures, proves it catches a planted violation)
         run: bash scripts/tests/check-no-native-confirm/run-tests.sh
