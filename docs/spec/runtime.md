@@ -894,6 +894,8 @@ A new section on the AI tab, shaped like Semantic search but with **no key field
 
 Stored as `ai_settings`: `image_provider`, `image_model`, and `max_images_per_turn` (§39.4's cap setting — #3161 PR 2). The first two are null until the user picks; `generate_image` returns a clear error ("No image model chosen — Settings → AI → Image generation") when unset. No default is chosen on the user's behalf.
 
+> **test-instrumentation (#470 PR 4, `generate-an-image` journey, §25.13 rule 4):** the Provider `<select>` now carries `data-testid="image-gen-provider-select"`; the image-model picker (the shared `SearchableModelSelect`/`SearchableSelect` component this section already reused) now passes `testId="image-gen-model-search-input"` into that existing, pre-built `testId`/`testIdForItem` prop pair (`SearchableSelect.svelte`) — the same mechanism `AgentCreateOverlay.svelte`'s own model picker already uses, not a new one. Both additions are pure test hooks: no markup structure, no behavior, and no other attribute changed. `Settings.svelte` is in `scripts/check-spec-first.sh`'s `CORE_BEHAVIORAL_PATTERN`, so this status marker — not a `spec-skip:` — is this PR's rule-4 spec touch.
+
 ## §39.3 The tool
 
 ```
