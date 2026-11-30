@@ -70,7 +70,15 @@ const MOCK_IMAGE_PNG_B64 =
 // value with nothing to escape in a journey's selector string).
 const IMAGE_MODEL_ID = 'illustrated-scenes-v1';
 const IMAGE_MODEL_NAME = 'Illustrated Scenes';
-const IMAGE_MODEL_PRICE_USD = 0.004;
+// Fix pass 1 (first real CI run, PR #547): 0.004 rounded to "$0.00/image"
+// once it reached Settings.svelte's own `price_usd.toFixed(2)` fold into
+// the picker row's display name (igSearchableModels) -- confirmed by the
+// real CI failure, not guessed: the closed-state input's real value was
+// "Illustrated Scenes ($0.00/image)", not the bare name this journey's
+// own check originally asserted. 0.04 reads like a real per-image price
+// (image_gen.rs's own test fixture uses 0.13 for the same reason) and
+// never rounds to a confusing "$0.00".
+const IMAGE_MODEL_PRICE_USD = 0.04;
 
 function sendSse(res, lines) {
   res.writeHead(200, { 'content-type': 'text/event-stream' });

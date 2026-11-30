@@ -68,6 +68,18 @@ const PREREQUISITE = `**Before you start:** connect OpenRouter or Venice in Sett
 // use, so the two files can never silently drift apart.
 const IMAGE_MODEL_TESTID = '[data-testid="model-option-illustrated-scenes-v1"]';
 const IMAGE_MODEL_NAME = 'Illustrated Scenes';
+// Fix pass 1 (first real CI run, PR #547): Settings.svelte's own
+// `igSearchableModels` derivation folds the picker's price into the row's
+// `name` field before it ever reaches SearchableModelSelect
+// (`${m.name} ($${m.price_usd.toFixed(2)}/image)`) -- there is no bare-name
+// display state in the real app once a price is present at all, confirmed
+// by a real CI failure (received "Illustrated Scenes ($0.00/image)",
+// expected the bare name this constant alone used to assert). Matches
+// mock-openrouter.mjs's own IMAGE_MODEL_PRICE_USD exactly (0.04, formatted
+// the same `toFixed(2)` way Settings.svelte itself formats it) so the two
+// files can't silently drift apart on this either.
+const IMAGE_MODEL_PRICE_USD = 0.04;
+const IMAGE_MODEL_DISPLAY_NAME = `${IMAGE_MODEL_NAME} ($${IMAGE_MODEL_PRICE_USD.toFixed(2)}/image)`;
 
 const USER_MESSAGE =
   'Generate an image of a friendly orange cat astronaut floating among the stars, then show it to me.';
@@ -139,7 +151,7 @@ const steps: JourneyStep[] = [
       await tauriPage.waitForSelector('[data-testid="image-gen-model-search-input"]', 10000);
     },
     check: async (tauriPage) => {
-      expect(await tauriPage.inputValue('[data-testid="image-gen-model-search-input"]')).toBe(IMAGE_MODEL_NAME);
+      expect(await tauriPage.inputValue('[data-testid="image-gen-model-search-input"]')).toBe(IMAGE_MODEL_DISPLAY_NAME);
     },
   },
   {
