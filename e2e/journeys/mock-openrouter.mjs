@@ -25,13 +25,15 @@
 //     spinner.
 //   POST /images — §39.1's OpenRouter image adapter:
 //     `{data:[{b64_json, media_type}], usage:{cost}}`. `b64_json` below is
-//     a REAL, decodable 32x32 PNG (see `MOCK_IMAGE_PNG_B64` below) — not a
-//     placeholder string — so `decode_image_dimensions`
-//     (`image_gen.rs`), the real `attachments` row, and the real
-//     `<img class="attachment-image">` render in `ChatPanel.svelte` all
-//     see genuine image bytes end to end. This is what "do not fake the
-//     attachment" means in practice: nothing downstream of this mock knows
-//     it isn't talking to the real OpenRouter.
+//     the REAL, decodable 512x512 PNG at `fixtures/cat-astronaut.png` (see
+//     `MOCK_IMAGE_PNG_B64` below) — not a placeholder string — so
+//     `decode_image_dimensions` (`image_gen.rs`), the real `attachments`
+//     row, and the real `<img class="attachment-image">` render in
+//     `ChatPanel.svelte` all see genuine image bytes end to end. This is
+//     what "do not fake the attachment" means in practice: nothing
+//     downstream of this mock knows it isn't talking to the real
+//     OpenRouter — the generate_image tool's result really is "a friendly
+//     orange cat astronaut floating among the stars," not a stand-in.
 //   GET /images/models — §39.2's Settings → AI → Image generation model
 //     dropdown (`fetch_openrouter_image_models_at`).
 //   GET /models — best-effort only. `lib.rs`'s eager, detached
@@ -50,16 +52,47 @@
 // one") — so there is no screenshot this mock's own localhost port could
 // leak into, unlike Ollama's "Choose a provider" screenshot.
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-// A real, decodable 32x32 PNG (warm-orange fill, darker border) — built
-// once, offline, with Python's stdlib `zlib`/`struct` (no external image
-// tooling, no binary checked in anywhere else in this repo). Deliberately
-// NOT a 1x1 transparent pixel: this is the one thing a reader's eye lands
-// on in the "the image appears in chat" screenshot, so it has to look like
-// something, however small — not prove the point (a real decodable PNG
-// would do that at 1x1 too) but read right on the generated docs page.
-const MOCK_IMAGE_PNG_B64 =
-  'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAMUlEQVR42mPYlKNEU8QAxB8WuNEIjVowasGoBaMWjFowasGoBaMWjFowasFIs4CmCAAvVg/COGP5GwAAAABJRU5ErkJggg==';
+// PR 547 fix pass 6: the original fixture here was a hand-built 32x32
+// placeholder PNG (warm-orange fill, darker border) — real, decodable
+// pixels, but far smaller than anything `ChatPanel.svelte`'s
+// `.attachment-image { max-width: 300px }` ceiling could ever downscale
+// FROM; the app has no min-width/upscale logic at all (confirmed by
+// direct read — that one rule is the entire styling block), so it
+// rendered at native 32x32 size. Matt's own diagnosis (PR #547 comment
+// 7292455448, accepted): the mock's fixture was the whole defect, not the
+// app. Replaced with the real cat-astronaut image
+// (`fixtures/cat-astronaut.png`, 512×512, the minimum width Matt named —
+// "so it renders at the app's full chat width" — downscaled and
+// pngquant-compressed from the original 1024×1024
+// `openai/gpt-image-2` generation to ~111 KiB, well under what a 1024px
+// PNG inlined raw would cost) — the exact same real attachment path as
+// before, the real bytes still flow through `decode_image_dimensions`,
+// the real `attachments` row, and the real `<img>` in `ChatPanel.svelte`.
+//
+// Carrier decision: the fixture is a checked-in BINARY FILE, not a
+// giant base64 string literal in this source file. A 111 KiB PNG as an
+// inline JS string literal would be ~150 KB of unreviewable, ungreppable
+// single-line text sitting in version control forever, diffed as one
+// opaque blob on every future touch of this file for an unrelated
+// reason — the wrong carrier for the SOURCE file, even though base64 is
+// still exactly the right (indeed, mandatory) carrier for the actual
+// HTTP response body below, which must match OpenRouter's real
+// `b64_json` response shape. Read once at module load (not per-request —
+// this mock serves one journey, one process lifetime) and base64-encoded
+// in memory; `fixtures/` sits next to this file, resolved from
+// `import.meta.url` (not `process.cwd()`) for the same reason
+// `_runner.ts`'s own `JOURNEYS_DIR` already is — correct regardless of
+// where `node e2e/journeys/mock-openrouter.mjs` is invoked from (the CI
+// workflows invoke it from the repo root; nothing else in this repo
+// assumes that). A binary image fixture checked into this repo is not a
+// new pattern — `src-tauri/icons/*.png`, `docs/design/*.png`, and
+// `docs/images/onboarding/*.png` already do exactly this.
+const FIXTURES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
+const MOCK_IMAGE_PNG_B64 = fs.readFileSync(path.join(FIXTURES_DIR, 'cat-astronaut.png')).toString('base64');
 
 // §39.2's Settings dropdown — one model, matching
 // `OpenRouterImageModelsResponseWire`/`OpenRouterImageModelWire`
