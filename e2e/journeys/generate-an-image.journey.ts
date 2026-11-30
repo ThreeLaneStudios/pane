@@ -42,9 +42,26 @@
 // `.message-attachments img.attachment-image`, inside `.messages-area` —
 // a plain direct child of `.chat-panel`, one of `_frame.ts`'s three
 // recognized panel-root slots) is not a dialog at all — no backdrop, no
-// `role="dialog"` anywhere near it. Nothing to mark. The two steps that
-// touch it ('ask-for-an-image', 'image-appears-in-chat') were traced
-// against the real DOM structure before being written, not assumed.
+// `role="dialog"` anywhere near it. Nothing to mark. The step that
+// touches it ('ask-for-an-image') was traced against the real DOM
+// structure before being written, not assumed.
+//
+// PR 547 fix pass: the original two steps here ('ask-for-an-image' +
+// 'image-appears-in-chat') are merged into this one. Diagnosed cause
+// (PR #547 comment 7292455448, accepted, not re-derived here): the old
+// step 7's wait wasn't a wait on the reply at all -- it waited for the
+// text "friendly orange cat astronaut", which exists ONLY in the user's
+// own message, rendered optimistically and synchronously before any
+// network call. That resolved instantly, so the mock's whole tool-call
+// round trip (zero artificial delay, by design -- see mock-openrouter.mjs's
+// own header) always finished inside the screenshot-stability window
+// before the "next" step ever ran, making steps 7 and 8 the same frame.
+// The fix is not a slower mock (the brief is explicit: the page must not
+// depend on timing) -- it's waiting on the REAL finished-turn signal in
+// the first place: the image element existing at all. `ChatPanel.svelte`
+// has no DOM state where `.message-attachments img.attachment-image`
+// exists before the tool call's result has actually landed, so this is a
+// real state wait, not a timing one.
 //
 // Entry point traced against `Settings.svelte`'s "AI" tab (§39.2's own
 // "IMAGE GENERATION" section, reached the same way every other AI-tab
@@ -196,32 +213,36 @@ const steps: JourneyStep[] = [
   {
     name: 'ask-for-an-image',
     title: `Ask for an image.`,
-    caption: `Type what you want, then send it. Lumen calls the generate_image tool behind the scenes.`,
+    caption: `Type what you want, then send it. Lumen calls the generate_image tool behind the scenes and the image appears right in the conversation — the real, end-to-end result, not a placeholder.`,
     action: async (tauriPage) => {
       await tauriPage.fill('textarea.message-input', USER_MESSAGE);
       await tauriPage.getByTitle('Send message').click();
-      await tauriPage.getByText('friendly orange cat astronaut', { exact: false }).waitFor(10000);
-    },
-    check: async (tauriPage) => {
-      expect(
-        await tauriPage.getByText('friendly orange cat astronaut', { exact: false }).isVisible(),
-      ).toBe(true);
-      expect(await tauriPage.inputValue('textarea.message-input')).toBe('');
-    },
-  },
-  {
-    name: 'image-appears-in-chat',
-    title: `The image appears in chat.`,
-    caption: `Pane generates the image and shows it right in the conversation — the generate_image tool's real, end-to-end result, not a placeholder.`,
-    action: async (tauriPage) => {
+      // The real finished-turn signal (see this file's header comment for
+      // why the old split's wait on the user's own echoed text was wrong):
+      // `ChatPanel.svelte` never has `.message-attachments
+      // img.attachment-image` in the DOM until the tool call's result has
+      // actually landed, so waiting for it to exist waits on the real
+      // network round trip, not on a fixed delay. The runner's own
+      // `isVisible`/image-loaded generalization (§25.13, the general
+      // "image loaded" check) is what the `check` below relies on to
+      // prove the image didn't just exist in the DOM but actually decoded
+      // — nothing in this action waits on naturalWidth itself, by design
+      // (§25.13 rule 8: a step's action drives state, its check proves
+      // it, never the other way round).
       await tauriPage.waitForSelector('.message-attachments img.attachment-image', 30000);
       await tauriPage.getByText("Here's your cat astronaut", { exact: false }).waitFor(30000);
     },
     check: async (tauriPage) => {
+      // `isVisible` on an `<img>` here is held to the runner's general
+      // "actually loaded" standard (naturalWidth > 0), not merely
+      // present-and-unhidden — see `_image.ts`. This journey opts into
+      // nothing to get that; it's the same `isVisible` call every other
+      // step in this repo already makes.
       expect(await tauriPage.isVisible('.message-attachments img.attachment-image')).toBe(true);
       expect(
         await tauriPage.getByText("Here's your cat astronaut", { exact: false }).isVisible(),
       ).toBe(true);
+      expect(await tauriPage.inputValue('textarea.message-input')).toBe('');
     },
   },
 ];
