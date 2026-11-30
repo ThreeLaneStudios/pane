@@ -371,21 +371,121 @@ jobs:
             fi
 
             # ── Extract the verdict text defensively ──
-            # jq -r on a missing/null .content[0].text does not error; by
-            # default it prints the four-byte string "null" (raw-output
-            # mode still spells out non-string scalars). The `// ""`
-            # filter normalizes that JSON-level null into an empty string
-            # instead, so "the model said the word null" and "the field
-            # was absent" both collapse to the same blank state fed into
-            # the gate below — neither one is allowed to read as valid.
-            # `|| true` catches jq itself erroring (e.g. unparseable
-            # response body) without `set -e` killing the step, and
-            # `${VERDICT_TEXT:-}` is a second, independent guard so that
-            # even an unset variable can never be read as a crash under
-            # `set -u` — three different blank/invalid states (jq null,
-            # empty string, unset var), one deliberate landing spot.
-            VERDICT_TEXT=$(jq -r '.content[0].text // ""' "$RESPONSE_FILE" 2>/dev/null || true)
+            # #543 run #7: four 200s, four invalid verdicts, every one
+            # logged as an EMPTY model response even though the ~12s per
+            # call shows the model did generate. Cause: the prior line
+            # here read ONLY `.content[0].text`, assuming the first
+            # content block is always type "text". With claude-sonnet-5-5
+            # the first block can be a different type (observed: a
+            # "thinking" block), with the actual verdict text sitting in
+            # a LATER block — so `.content[0].text` resolved to null on
+            # every one of those four calls, the model's response was
+            # fine, and the extractor was wrong. Fixed below by reading
+            # EVERY block whose "type" is "text", in array order, and
+            # concatenating their "text" fields — never just index 0.
+            #
+            # Joined with NOTHING (`join("")`), not a newline or any
+            # other separator, and this is deliberate, not an oversight:
+            # Anthropic splits one continuous textual response across
+            # multiple "text" blocks for its own internal reasons; the
+            # blocks are a partition of one character stream, not
+            # independent paragraphs, so concatenating them with nothing
+            # in between reconstructs exactly what the model would have
+            # emitted as unsplit text. The verdict gate below only ever
+            # inspects the FIRST NON-BLANK LINE of this value — a join
+            # that inserted a leading separator before reaching real
+            # content would push that content off line one and
+            # reintroduce the run #7 bug in a new shape. Concretely: if
+            # the model's first text block is an empty string followed by
+            # a second block holding the real "PASS\n..." text (a shape
+            # this PR's Verification section stubs and proves), `join("
+            # ")` would yield "\nPASS\n..." — an artificial blank line
+            # the model never produced, burying PASS on line two — while
+            # `join("")` yields "PASS\n..." untouched, PASS still on line
+            # one. Array order is preserved exactly (no sort, no filter
+            # beyond `.type == "text"`), so the first non-blank line of
+            # the join is still whichever line the model actually wrote
+            # first.
+            #
+            # Guarded so a missing `.content`, a null `.content`, or a
+            # `.content` that isn't an array all land in the "no text
+            # blocks" (empty-string) case rather than crashing the step
+            # under `set -euo pipefail`: `(.content | type) == "array"`
+            # is checked FIRST, and only that branch ever indexes into
+            # `.content[]`; every other shape falls straight to the `""`
+            # branch. Inside the array branch, `select(type == "object"
+            # and .type == "text")` means a non-object element (a bare
+            # number or string sitting in the array) is excluded by the
+            # `type == "object"` check before `.type` is ever read off
+            # it, so a malformed element can't error either. `(.text //
+            # "")` on top of that keeps a text block with a missing or
+            # null "text" field from contributing the literal string
+            # "null" to the join. Zero text blocks (every element
+            # filtered out, or the array itself empty) makes
+            # `join("")` run over an empty list, which is "" — empty, not
+            # the unset/crash states `|| true` and `${VERDICT_TEXT:-}`
+            # guard against (an unparseable response body, or the
+            # response not being a JSON object at all) and not the
+            # literal string "null" either. "Empty is not zero" from
+            # #556 still holds: an empty VERDICT_TEXT is a deliberate,
+            # legible state that lands in the invalid-verdict branch
+            # below, never a crash.
+            VERDICT_TEXT=$(jq -r '
+              if (.content | type) == "array" then
+                ([.content[] | select(type == "object" and .type == "text") | (.text // "")] | join(""))
+              else
+                ""
+              end
+            ' "$RESPONSE_FILE" 2>/dev/null || true)
             VERDICT_TEXT="${VERDICT_TEXT:-}"
+
+            # ── Block diagnostics for the invalid-verdict annotation ──
+            # Read here, from the still-live $RESPONSE_FILE, alongside
+            # VERDICT_TEXT — both the stop reason and the ordered list of
+            # content block TYPES are read now and carried in plain bash
+            # variables, because $RESPONSE_FILE is deleted immediately
+            # below and is gone by the time the invalid-verdict branch
+            # (further down this loop body) would otherwise want them.
+            # Metadata only — stop_reason and block types, never the
+            # response body's text content, a header, TRIAGE_API_KEY, the
+            # webhook URL, or the request file; the full response JSON is
+            # never dumped anywhere.
+            #
+            # STOP_REASON: `// "<missing>"` makes an absent OR a JSON
+            # `null` stop_reason print the same legible placeholder
+            # instead of a blank — never a literal blank line in the
+            # annotation. `|| true` plus the `${STOP_REASON:-<missing>}`
+            # fallback below cover a response body that isn't valid JSON
+            # at all (jq itself errors) the same way VERDICT_TEXT's
+            # guards do.
+            STOP_REASON=$(jq -r '.stop_reason // "<missing>"' "$RESPONSE_FILE" 2>/dev/null || true)
+            STOP_REASON="${STOP_REASON:-<missing>}"
+
+            # BLOCK_TYPES: the ordered list of every content block's
+            # "type", comma-joined, used only for the invalid-verdict
+            # annotation below (never for the extraction above, which
+            # has its own, separate array check). Each shape of
+            # `.content` prints something legible and distinct, not a
+            # blank: a missing key prints "<content missing>"; an
+            # explicit JSON null prints "<content null>"; any non-array
+            # value (string, number, object, bool) prints "<content not
+            # array: TYPE>" naming the actual type; an array with zero
+            # elements prints "<empty>"; and a populated array prints its
+            # elements' "type" fields in order (e.g. "thinking,text"),
+            # with a non-object element rendered as "<non-object: TYPE>"
+            # and an object missing its own "type" field rendered as
+            # "<missing type>" — so no branch of this ever reads as a
+            # blank or crashes on a malformed element.
+            BLOCK_TYPES=$(jq -r '
+              if (has("content") | not) then "<content missing>"
+              elif .content == null then "<content null>"
+              elif (.content | type) != "array" then ("<content not array: " + (.content | type) + ">")
+              elif (.content | length) == 0 then "<empty>"
+              else ([.content[] | if type == "object" then (.type // "<missing type>") else ("<non-object: " + type + ">") end] | join(","))
+              end
+            ' "$RESPONSE_FILE" 2>/dev/null || true)
+            BLOCK_TYPES="${BLOCK_TYPES:-<content not array: unknown>}"
+
             rm -f "$REQUEST_FILE" "$RESPONSE_FILE"
 
             # ── The verdict gate ──
@@ -502,7 +602,19 @@ jobs:
                 VERDICT_PREVIEW="${VERDICT_PREVIEW//$'\r'/[CR]}"
                 VERDICT_PREVIEW="${VERDICT_PREVIEW//$'\n'/[NL]}"
               fi
-              echo "::error::PR #${NUMBER} (${URL}): invalid or malformed model verdict — the normalized first line was not exactly PASS (or PASS followed only by whitespace) and did not start with FINDING. Skipping; no comment posted; will retry next scheduled run. First 300 chars of the model's raw response (newlines shown as [NL], CR as [CR]): ${VERDICT_PREVIEW}"
+              # ── #543 run #7 fix: block diagnostics next to the preview ──
+              # STOP_REASON and BLOCK_TYPES were both read off the raw
+              # response above (before $RESPONSE_FILE was deleted) for
+              # exactly this line — the run #7 symptom (four 200s, four
+              # invalid verdicts, every one logged as an empty response)
+              # was the text extraction reading the wrong block; these two
+              # fields let the NEXT such failure be diagnosed from the log
+              # alone, without re-running anything. Both are metadata read
+              # back out of the model's own response — never the request,
+              # a header, TRIAGE_API_KEY, the webhook URL, or the full
+              # response JSON (see this PR's Verification section for the
+              # secret-leak check against this exact line).
+              echo "::error::PR #${NUMBER} (${URL}): invalid or malformed model verdict — the normalized first line was not exactly PASS (or PASS followed only by whitespace) and did not start with FINDING. Skipping; no comment posted; will retry next scheduled run. First 300 chars of the model's raw response (newlines shown as [NL], CR as [CR]): ${VERDICT_PREVIEW} | stop_reason: ${STOP_REASON} | content block types (in order): ${BLOCK_TYPES}"
               INVALID_COUNT=$((INVALID_COUNT + 1))
               FAILED_PRS+=("${NUMBER} (invalid-verdict)")
               echo "::endgroup::"
