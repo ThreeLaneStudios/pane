@@ -130,6 +130,13 @@ jobs:
 
           AUDITED_COUNT=0
           SKIPPED_COUNT=0
+          INVALID_COUNT=0
+          # Numbers of PRs where an Anthropic API call or the Discord webhook
+          # call itself failed (non-2xx / curl-level) — NOT where the model
+          # answered but the verdict text didn't parse (see the gate below).
+          # Checked once at the very end of the run so the job's exit code
+          # reflects the whole batch, not just whichever PR happened last.
+          FAILED_PRS=()
 
           for NUMBER in "${PR_NUMBERS[@]}"; do
             echo "::group::PR #${NUMBER}"
@@ -176,19 +183,64 @@ jobs:
 
             if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
               echo "::error::Anthropic API call failed for PR #${NUMBER} (HTTP ${STATUS})"
+              FAILED_PRS+=("${NUMBER} (anthropic-api)")
               rm -f "$REQUEST_FILE" "$RESPONSE_FILE"
               echo "::endgroup::"
               continue
             fi
 
-            VERDICT_TEXT=$(jq -r '.content[0].text' "$RESPONSE_FILE")
+            # ── Extract the verdict text defensively ──
+            # jq -r on a missing/null .content[0].text does not error; by
+            # default it prints the four-byte string "null" (raw-output
+            # mode still spells out non-string scalars). The `// ""`
+            # filter normalizes that JSON-level null into an empty string
+            # instead, so "the model said the word null" and "the field
+            # was absent" both collapse to the same blank state fed into
+            # the gate below — neither one is allowed to read as valid.
+            # `|| true` catches jq itself erroring (e.g. unparseable
+            # response body) without `set -e` killing the step, and
+            # `${VERDICT_TEXT:-}` is a second, independent guard so that
+            # even an unset variable can never be read as a crash under
+            # `set -u` — three different blank/invalid states (jq null,
+            # empty string, unset var), one deliberate landing spot.
+            VERDICT_TEXT=$(jq -r '.content[0].text // ""' "$RESPONSE_FILE" 2>/dev/null || true)
+            VERDICT_TEXT="${VERDICT_TEXT:-}"
             rm -f "$REQUEST_FILE" "$RESPONSE_FILE"
 
-            # Short verdict word for the Discord line only.
-            VERDICT_WORD="FINDING"
+            # ── The verdict gate ──
+            # This sits between the model response above and BOTH the `gh
+            # pr comment` call and the Discord webhook call below — there
+            # is no path to either call that does not pass through this
+            # check first, and VERDICT_WORD (used in the comment marker's
+            # companion Discord line) is only ever set inside this case
+            # statement. "Starts with" is a `case` prefix match (PASS* /
+            # FINDING*), not a substring/`contains` test, so any preamble
+            # before the verdict word fails to match PASS* or FINDING* and
+            # falls into the invalid branch below — same bucket as "null",
+            # empty, and ordinary malformed prose.
+            VERDICT_WORD=""
             case "$VERDICT_TEXT" in
-              PASS*) VERDICT_WORD="PASS" ;;
+              PASS*)    VERDICT_WORD="PASS" ;;
+              FINDING*) VERDICT_WORD="FINDING" ;;
             esac
+
+            if [ -z "$VERDICT_WORD" ]; then
+              # Invalid verdict: the HTTP call succeeded (we're past the
+              # STATUS check above) but the text didn't parse. This is
+              # deliberately NOT an API-call failure and NOT a webhook
+              # failure, so it does not join FAILED_PRS and does not push
+              # the job's exit code non-zero at the end — it's a retry
+              # candidate, not a fault. No marker is ever written for this
+              # PR (we return here before COMMENT_BODY is even built), so
+              # the skip-check at the top of the loop does not see it next
+              # hour; it is retried exactly like a PR this run never
+              # reached. This is the fix for the permanent-burial gap: the
+              # old code built `marker + "null"` and posted it regardless.
+              echo "::error::PR #${NUMBER} (${URL}): invalid or malformed model verdict — did not start with PASS or FINDING. Skipping; no comment posted; will retry next scheduled run."
+              INVALID_COUNT=$((INVALID_COUNT + 1))
+              echo "::endgroup::"
+              continue
+            fi
 
             COMMENT_BODY=$(printf '%s\n%s' "$AUDIT_MARKER" "$VERDICT_TEXT")
 
@@ -206,7 +258,19 @@ jobs:
               PAYLOAD_FILE=$(mktemp)
               jq -n --arg number "${NUMBER}" --arg package "${PACKAGE}" --arg verdict "${VERDICT_WORD}" --arg url "${URL}" \
                 '{content: ("Dependabot audit — PR #" + $number + " (" + $package + "): " + $verdict + " — " + $url)}' > "$PAYLOAD_FILE"
-              scripts/ci/post-discord-webhook.sh "$PAYLOAD_FILE"
+
+              # A webhook failure is logged and the run moves on to the
+              # next PR — the `gh pr comment` call above already posted
+              # and stays posted; it is the record of this audit whether
+              # or not Discord heard about it. The `if ! ... ; then` form
+              # is the guard: a command used directly as an `if`
+              # condition is exempt from `set -e`, so a non-zero exit from
+              # the helper script lands in the branch below instead of
+              # killing the whole job mid-batch.
+              if ! scripts/ci/post-discord-webhook.sh "$PAYLOAD_FILE"; then
+                echo "::error::PR #${NUMBER}: Discord webhook post failed; audit comment above stays posted as the record."
+                FAILED_PRS+=("${NUMBER} (discord-webhook)")
+              fi
               rm -f "$PAYLOAD_FILE"
             fi
 
@@ -214,7 +278,22 @@ jobs:
             echo "::endgroup::"
           done
 
-          echo "audited=${AUDITED_COUNT} skipped=${SKIPPED_COUNT} total=${#PR_NUMBERS[@]}"
+          echo "audited=${AUDITED_COUNT} skipped=${SKIPPED_COUNT} invalid=${INVALID_COUNT} total=${#PR_NUMBERS[@]}"
+
+          # ── End-of-run failure accounting ──
+          # Ties the job's exit code to "any API call or webhook call
+          # failed", literally: the Anthropic-API-failure branch and the
+          # Discord-webhook-failure branch above are the only two places
+          # that append to FAILED_PRS. An invalid model verdict is
+          # deliberately excluded (see the gate above) — the call itself
+          # succeeded, so it is a retry candidate next hour, not a fault.
+          # Failures accumulate across the whole batch instead of aborting
+          # it, so one bad Discord POST on PR N no longer leaves every PR
+          # after N unaudited with nothing in the log saying so.
+          if [ "${#FAILED_PRS[@]}" -gt 0 ]; then
+            echo "::error::${#FAILED_PRS[@]} API/webhook call(s) failed this run, affected PR(s): ${FAILED_PRS[*]}"
+            exit 1
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
