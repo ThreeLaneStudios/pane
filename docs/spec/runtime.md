@@ -383,6 +383,8 @@ These are the Rule 20 actions (delete / move / overwrite) that need the user's O
 
 `edit_note` and `append_to_note` stay offered: edits are versioned (`maybe_save_manual_version`), so they are recoverable; the standing rule names delete/move/overwrite, and an edit is not an overwrite. (§36.14 #5.)
 
+**Connected services (§41, specced 2026-11-30, not built).** A proactive turn may call a connection tool labelled `reads`. One labelled `acts` runs only when that connection's `jobs_may_act` switch is on; one labelled `deletes` never runs on a proactive turn. A refusal writes a consent request that Pane shows as a card and a bell notification, and the turn continues to its report. Full rules: `mcp-and-secrets.md` §41.7 and §41.9.
+
 ### §36.5.2 Web taint
 
 Pane's taint protection (§4.6.3) covers every Pane-dispatched turn, proactive included, with no change: a proactive turn that fetches the web loses `MUTATE_EXISTING_TOOLS` for the rest of that turn exactly as an interactive one does — and since ADR-0064 Amendment 2026-11-09 that set includes `schedule_job`, `spawn_job`, `cancel_job`, `pause_job` and `resume_job`, so a tainted turn of any origin cannot create, alter or spawn a job; a job never starts tainted because no tainted turn can create one (Reed's #3106 C2). The guard is a property of `run_agent_loop`, not of `TurnOrigin`: any future origin that dispatches through the loop (Events, #3142) inherits it by construction and needs no line of its own; an origin that dispatched any other way would be a §36.11 violation first. **OC-dispatched turns are OC's.** Pane cannot gate tool calls it does not dispatch; #3050's "coverage across both paths" is answered by stating that boundary, not by reaching into OC.
