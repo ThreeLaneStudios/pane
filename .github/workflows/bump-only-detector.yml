@@ -67,14 +67,23 @@ jobs:
           # Idempotency: check for an existing bump-only comment before
           # posting. A re-push that re-comments turns the signal into
           # noise, so a second run on the same PR must be a no-op.
-          EXISTING=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" --paginate -q '.[] | select(.body == "bump-only, no audit") | .id' 2>/dev/null || true)
+          #
+          # #460: match on user.login == "github-actions[bot]", not on exact
+          # body text. The posted body is "bump-only, no audit\n" — echo
+          # appends the newline, --body-file - sent it raw, GitHub preserved
+          # it, so the old == "bump-only, no audit" equality could never
+          # fire (confirmed live on #509). Keying on author login instead of
+          # body text also closes the forgeability gap Reed flagged on
+          # #462, where any contributor could post the literal string and
+          # suppress a future audit.
+          EXISTING=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" --paginate -q '.[] | select(.user.login == "github-actions[bot]") | .id' 2>/dev/null || true)
 
           if [ -n "$EXISTING" ]; then
             echo "bump-only comment already present (id: $EXISTING) — skipping, already idempotent."
             exit 0
           fi
 
-          echo "bump-only, no audit" | gh pr comment ${{ github.event.pull_request.number }} --body-file -
+          gh pr comment ${{ github.event.pull_request.number }} --body "bump-only, no audit"
           echo "Posted bump-only comment."
         env:
           GH_TOKEN: ${{ github.token }}
