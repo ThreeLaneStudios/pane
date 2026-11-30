@@ -150,6 +150,70 @@ jobs:
           # just whichever PR happened last.
           FAILED_PRS=()
 
+          # Normalizes a raw model response into the single line used
+          # ONLY for the PASS/FINDING match below -- #543 run #6 (four
+          # 200s, four invalid verdicts, with nothing in the log showing
+          # why) exposed that a well-formed answer dressed up with a
+          # leading blank line, a markdown wrapper, or a human-style
+          # "Verdict:" label was being thrown away unread. The caller's
+          # own VERDICT_TEXT (unnormalized) is what gets posted as the
+          # comment body and sent to Discord -- this function's return
+          # value never touches either of those paths, only the match
+          # below.
+          normalize_verdict_line() {
+            local text="$1"
+            # Drop \r everywhere (CRLF -> LF) before splitting into lines,
+            # same CRLF handling the old code had for the PASS check,
+            # applied up front instead of after the split.
+            text="${text//$'\r'/}"
+            local candidate=""
+            local found=0
+            while IFS= read -r line || [ -n "$line" ]; do
+              # A line that is empty, or all whitespace, is a leading
+              # blank line -- skip it. The FIRST non-blank line is the
+              # only candidate; this loop never scans past it looking for
+              # something further down that looks more like a verdict --
+              # that would turn "a sentence before the verdict" into a
+              # false match, which must stay invalid.
+              if [[ -n "${line//[[:space:]]/}" ]]; then
+                candidate="$line"
+                found=1
+                break
+              fi
+            done <<< "$text"
+            if [ "$found" -eq 0 ]; then
+              # Empty or whitespace-only response: no candidate line
+              # exists. Print nothing; the caller's match against an
+              # empty string lands in the invalid branch deliberately,
+              # never a crash under set -euo pipefail.
+              return 0
+            fi
+            # Strip an optional "Verdict:" prefix, case-insensitive, with
+            # any amount of whitespace after the colon. This prefix strip
+            # is the only case-insensitive step here -- the verdict WORD
+            # itself (PASS/FINDING) stays case-sensitive below, because
+            # the brief instructs the model to answer with the literal
+            # uppercase word, and "Verdict:" is a human-style label the
+            # model was never told to use, not part of that vocabulary.
+            if [[ "$candidate" =~ ^[Vv][Ee][Rr][Dd][Ii][Cc][Tt]:[[:space:]]*(.*)$ ]]; then
+              candidate="${BASH_REMATCH[1]}"
+            fi
+            # Strip markdown wrapping left on the line: leading #'s
+            # (header markers) and leading/trailing *, _, ` (bold,
+            # italic, inline code), plus whitespace those leave behind.
+            # Bash extglob parameter expansion, not sed -E -- shellcheck's
+            # SC2016 false-positives on a single-quoted sed script ending
+            # in `$//'` (reads it as an attempted, non-expanding variable
+            # expansion), which is exactly the kind of thing that would
+            # turn this PR's own actionlint run red for no behavioral
+            # reason; this form says the same thing without tripping it.
+            shopt -s extglob
+            candidate="${candidate##+([\#\*\_\\\`[:space:]])}"
+            candidate="${candidate%%+([\*\_\\\`[:space:]])}"
+            shopt -u extglob
+            printf '%s' "$candidate"
+          }
+
           for NUMBER in "${PR_NUMBERS[@]}"; do
             echo "::group::PR #${NUMBER}"
 
@@ -351,8 +415,9 @@ jobs:
             #   reservations" is a FINDING in substance (a hedge), not a
             #   PASS, and must not silently match one.
             #
-            #   FINDING stays a loose prefix match against the FULL
-            #   response text (`FINDING*`, unchanged from before) — a
+            #   FINDING stays a loose prefix match (`FINDING*`, unchanged
+            #   from before — it was deliberately left loose last round
+            #   and this change does not silently alter that) — a
             #   preamble before it still fails to match (same "starts
             #   with", no-substring-match protection PASS always had), but
             #   a hedge like "FINDINGS:" (plural) or "FINDING -" still
@@ -372,29 +437,42 @@ jobs:
             #   that an invalid verdict also reddens the run (see below),
             #   turn a real finding into a recurring false-red instead of
             #   a posted comment — worse, not better.
+            #
+            #   Both rules above are now applied to a NORMALIZED first
+            #   line (normalize_verdict_line, defined before this loop),
+            #   not the raw response: leading blank lines are dropped,
+            #   then the first non-blank line has an optional "Verdict:"
+            #   prefix and surrounding markdown (*, _, `, leading #'s)
+            #   stripped — so `**PASS**`, `` `PASS` ``, `## PASS`,
+            #   `_PASS_`, and `Verdict: PASS` all match the same as a bare
+            #   PASS, and a leading blank line no longer buries a FINDING
+            #   on the line after it. This is matching-only: VERDICT_TEXT
+            #   itself is never touched, so COMMENT_BODY and the Discord
+            #   line below still carry the model's original, unmodified
+            #   text. Normalization never scans past the first non-blank
+            #   line looking for a better candidate, so "a sentence
+            #   before the verdict" is still invalid, exactly as before.
+            NORMALIZED_FIRST_LINE=$(normalize_verdict_line "$VERDICT_TEXT")
+
             VERDICT_WORD=""
-            FIRST_LINE="${VERDICT_TEXT%%$'\n'*}"
-            FIRST_LINE="${FIRST_LINE%$'\r'}"
-            if [[ "$FIRST_LINE" =~ ^PASS[[:blank:]]*$ ]]; then
+            if [[ "$NORMALIZED_FIRST_LINE" =~ ^PASS[[:blank:]]*$ ]]; then
               VERDICT_WORD="PASS"
-            else
-              case "$VERDICT_TEXT" in
-                FINDING*) VERDICT_WORD="FINDING" ;;
-              esac
+            elif [[ "$NORMALIZED_FIRST_LINE" == FINDING* ]]; then
+              VERDICT_WORD="FINDING"
             fi
 
             if [ -z "$VERDICT_WORD" ]; then
               # Invalid verdict: the HTTP call succeeded (we're past the
-              # STATUS check above) but the text didn't parse as an exact
-              # PASS or a FINDING-prefixed response. No marker is ever
-              # written for this PR (we return here before COMMENT_BODY is
-              # even built), so the skip-check at the top of the loop does
-              # not see it next hour; it is retried exactly like a PR this
-              # run never reached. This is the fix for the
-              # permanent-burial gap: the old code built `marker + "null"`
-              # and posted it regardless.
+              # STATUS check above) but the normalized text didn't parse
+              # as an exact PASS or a FINDING-prefixed response. No marker
+              # is ever written for this PR (we return here before
+              # COMMENT_BODY is even built), so the skip-check at the top
+              # of the loop does not see it next hour; it is retried
+              # exactly like a PR this run never reached. This is the fix
+              # for the permanent-burial gap: the old code built
+              # `marker + "null"` and posted it regardless.
               #
-              # Matt's reversal (this round): this PR number now ALSO
+              # Matt's reversal (prior round): this PR number now ALSO
               # joins FAILED_PRS, tagged "invalid-verdict" — distinct from
               # the "anthropic-api" and "discord-webhook" tags below — so
               # the run's exit code at the end of this script also goes
@@ -402,7 +480,29 @@ jobs:
               # got a verdict posted" is the bar Matt set; a PR skipped
               # here did not get a verdict posted, so a green run must not
               # describe this outcome.
-              echo "::error::PR #${NUMBER} (${URL}): invalid or malformed model verdict — first line was not exactly PASS (or PASS followed only by whitespace) and the response did not start with FINDING. Skipping; no comment posted; will retry next scheduled run."
+              #
+              # ── #543 run #6 fix: log what the model actually said ──
+              # The invalid branch used to discard VERDICT_TEXT unread, so
+              # four 200-OK-but-rejected responses in run #6 left no clue
+              # in the log. The first 300 characters of the RAW (never
+              # normalized) response go into the annotation, with \r and
+              # \n swapped for visible [CR]/[NL] markers so a leading
+              # blank line — a prime suspect for a response that is
+              # otherwise well-formed — is legible instead of invisible.
+              # Empty is not zero, same as #551's empty-body case: an
+              # empty VERDICT_TEXT gets its own explicit "<empty
+              # response>" marker rather than a blank preview. Nothing
+              # printed here is the request, a header, TRIAGE_API_KEY, the
+              # webhook URL, or the request file — only text read back out
+              # of the model's own response.
+              if [ -z "$VERDICT_TEXT" ]; then
+                VERDICT_PREVIEW="<empty response>"
+              else
+                VERDICT_PREVIEW="${VERDICT_TEXT:0:300}"
+                VERDICT_PREVIEW="${VERDICT_PREVIEW//$'\r'/[CR]}"
+                VERDICT_PREVIEW="${VERDICT_PREVIEW//$'\n'/[NL]}"
+              fi
+              echo "::error::PR #${NUMBER} (${URL}): invalid or malformed model verdict — the normalized first line was not exactly PASS (or PASS followed only by whitespace) and did not start with FINDING. Skipping; no comment posted; will retry next scheduled run. First 300 chars of the model's raw response (newlines shown as [NL], CR as [CR]): ${VERDICT_PREVIEW}"
               INVALID_COUNT=$((INVALID_COUNT + 1))
               FAILED_PRS+=("${NUMBER} (invalid-verdict)")
               echo "::endgroup::"
