@@ -1,0 +1,227 @@
+# MCP client and secrets store: §41
+
+> **Status: DRAFT v3 (2026-11-30).** Written in the coordination session with Matt; v2 applied his four rulings on v1's open items, and v3 applies the corrections from Reed's audit of PR #554. Lands as a docs PR for Reed's audit of this text. Build issues are filed only after Reed signs the spec and ADR. Roadmap section 6, first item. Section numbering: §37 Events and §38 Mail + calendar are reserved by issue only; §40 is reserved for the agent browser (#423); this is §41. Companion ADR: ADR-0071 (`docs/adr/0071-mcp-client-and-secrets-store.md`). Source read on main at `c2aa10c`.
+
+> **Section ownership:** §41 lands in a new file, `docs/spec/mcp-and-secrets.md`, not in `runtime.md`. It owns five new tables, a new Settings tab and a new backend module, which is more than `runtime.md`'s additive pattern (§39) carries. Its gates extend mechanisms owned elsewhere (§4.6.3 taint in `ai-integration.md`, §36.5 proactive withholding in `runtime.md`); those two sections get short cross-reference amendments in the same docs PR (§41.13).
+
+**Matt's rulings (2026-11-30):**
+- MCP and secrets come first in roadmap section 6.
+- One general secrets store, not MCP-specific. GitHub tokens are ordinary entries.
+- Keychain only. Excluded from backups. A value can never be viewed once entered, only replaced or deleted.
+- Agents use secrets and never see them. No agent tool returns a secret.
+- Only the user adds or changes a connection or a secret. No agent tool can.
+- A secret is locked to its destination; changing the address wipes it.
+- No Touch ID or password prompt. No code rule blocking any kind of secret. No separate Xavier review.
+- Web-based MCP only in the first build. Local (stdio) servers wait for a sandbox design. Private network and tailnet addresses are refused in this version.
+- All of a service's tools are on by default, with an off switch per tool. "On" means findable and callable: agents look tools up and call them on demand rather than every tool being sent with every message.
+- Any agent in any session can use a connection, OpenClaw agents included ("Pane is the toolset").
+- Each tool is labelled reads, acts, or deletes, prefilled from the service's own hint, unknown treated as acts, user-editable.
+- After a turn reads untrusted content, tools that act on a different service, and edits to existing Pane data, are refused for the rest of the turn. Acting on the same service the content came from stays allowed.
+- Background jobs may use a connection's acting tools only when that connection's "Background jobs may act here" switch is on (off by default, one switch per connection). Tools labelled deletes always wait for the user in a background job.
+- A blocked job raises a card in the originating chat and a bell notification, both with an "Allow" button. No popup.
+- OAuth sign-in may rely on one static public file on paneapp.ai that describes Pane as an app.
+- AI provider keys are not part of this store or its screen. They belong to agent setup and stay on the AI tab, with no link between the two.
+
+## §41.0 Purpose
+
+Pane becomes an MCP client so its agents can use the tools of any web-based MCP service the user connects. First demo: Riverside (find clips, cut them, apply a logo, add audio, export). Next: Basecamp, GitHub. Alongside it, Pane gets one secrets store and one Settings screen for every secret an agent's tools use.
+
+Out of scope: local (stdio) MCP servers; MCP resources, prompts, sampling, elicitation and roots (Pane declares none of those client capabilities); images and other non-text tool output (replaced with a one-line placeholder); the GitHub Dev board, Events, Mail and Agent browser specs (touch points in §41.12).
+
+## §41.1 Secrets store
+
+One module, `src-tauri/src/secrets.rs`, is the only code that reads a stored secret value.
+
+- **Storage.** Values live in the OS keychain through `keychain.rs` (service `com.threelane.pane`), one account per secret, labelled `secret_<id>` where `<id>` is the row's UUID. The `secret_` family is new and coexists with ADR-0044's fixed `ai_*` labels, which are not changed. Metadata lives in the `secrets` table (§41.2). No value is ever written to SQLite, `ai_settings`, `config.json`, logs, sync changesets or backups.
+- **Kinds.** `api_key` (one string the user pasted) and `oauth` (a JSON blob Pane manages: access token, refresh token, expiry, and a client secret if registration issued one). Minimum length for a pasted value is 8 characters, so redaction (§41.4) cannot mangle ordinary text.
+- **Write-only.** There is no command that returns a value to the frontend, masked or otherwise. The screen shows name, kind, what it is bound to, created and last-used times. Replace overwrites; delete removes the row and the keychain entry.
+- **One reader.** `secrets::with_secret(secret_id, request_origin, f)` is the only function that reads a `secret_*` account. It refuses unless `request_origin` equals the secret's `bound_origin` (§41.3), passes the value to the closure, and never returns it.
+- **Standalone secrets.** A secret may be stored with no connection. It is listed and unusable (`bound_origin` NULL, so `with_secret` always refuses) until the user binds it while adding a connection.
+- **Backups.** `secret_*` accounts are never added to `ALL_AI_KEYCHAIN_ACCOUNTS` or `get_known_keychain_accounts()` (`backup.rs`). The tables are ordinary SQLite and are backed up, so a restore onto another Mac yields rows with no keychain entry; those read as `needs_reauth` ("Re-enter the key" or "Sign in again"), the same stance as ADR-0044 Decision 5. No silent fallback.
+- **Usage log.** Every tool call that uses a connection writes one `connection_usage_log` row: time, connection, tool, agent, session, job (if any), outcome (`ok`, `error`, `refused`). Never arguments, results or values. Pruned to 90 days.
+
+## §41.2 Schema
+
+One migration, v97 to v98. All five tables are local-only: never synced, never in a changeset.
+
+`connections`: `id` TEXT PK; `name` TEXT NOT NULL (unique, case-insensitive); `slug` TEXT NOT NULL (unique; `[a-z0-9_]`, max 24, derived from the name at creation, immutable); `kind` TEXT NOT NULL CHECK (`mcp_http`); `url` TEXT NOT NULL; `origin` TEXT NOT NULL; `auth_type` TEXT NOT NULL CHECK (`none`, `api_key`, `oauth`); `api_key_header` TEXT (default `Authorization`); `api_key_scheme` TEXT (default `Bearer`); `oauth_meta` TEXT (JSON, non-secret: issuer, endpoints pinned at connect, client id, scopes); `enabled` INTEGER NOT NULL DEFAULT 1; `status` TEXT NOT NULL CHECK (`connected`, `needs_reauth`, `error`); `jobs_may_act` INTEGER NOT NULL DEFAULT 0; `protocol_version` TEXT; `last_error` TEXT; `created_at`, `updated_at`, `last_used_at` TEXT.
+
+`secrets`: `id` TEXT PK; `name` TEXT NOT NULL (unique, case-insensitive); `kind` TEXT NOT NULL CHECK (`api_key`, `oauth`); `connection_id` TEXT NULL REFERENCES `connections(id)` ON DELETE CASCADE (partial unique index where not NULL: one secret per connection); `bound_origin` TEXT NULL; `created_at`, `updated_at`, `last_used_at` TEXT. Deleting a connection deletes its secret row; the caller deletes the keychain entry first and aborts the delete if that fails.
+
+`connection_tools`: PK (`connection_id`, `remote_name`); `connection_id` REFERENCES `connections(id)` ON DELETE CASCADE; `pane_name` TEXT NOT NULL UNIQUE (`<slug>__<remote_name>`, sanitized to `[A-Za-z0-9_-]`, max 64); `description` TEXT (capped at 1,024 chars, control characters stripped); `input_schema` TEXT (JSON); `label` TEXT NOT NULL CHECK (`reads`, `acts`, `deletes`); `label_source` TEXT NOT NULL CHECK (`service`, `user`); `enabled` INTEGER NOT NULL DEFAULT 1; `content_hash` TEXT; `first_seen_at`, `updated_at` TEXT.
+
+`connection_consent_requests`: `id` TEXT PK; `connection_id` REFERENCES `connections(id)` ON DELETE CASCADE; `job_id` TEXT NOT NULL; `session_id`, `origin_session_id` TEXT; `pane_name` TEXT; `reason` TEXT CHECK (`jobs_may_act_off`, `deletes_in_job`); `created_at`, `resolved_at` TEXT; `resolution` TEXT CHECK (`allowed`, `dismissed`); UNIQUE (`job_id`, `connection_id`, `reason`).
+
+`connection_usage_log`: `id` INTEGER PK AUTOINCREMENT; `connection_id` TEXT NOT NULL REFERENCES `connections(id)` ON DELETE CASCADE; `pane_name` TEXT NOT NULL; `agent_id` TEXT; `session_id` TEXT; `job_id` TEXT NULL; `outcome` TEXT NOT NULL CHECK (`ok`, `error`, `refused`); `created_at` TEXT NOT NULL. No unique constraints.
+
+**Constraint collisions** (one decision per constraint):
+
+| Constraint | Behaviour on collision |
+|---|---|
+| `connections.id` PK | Cannot collide (fresh UUID). |
+| `connections.name` unique | Error to the user: "A connection named X already exists." No overwrite. |
+| `connections.slug` unique | Disambiguate at creation: append `_2`, `_3`. |
+| `secrets.id` PK | Cannot collide (fresh UUID). |
+| `secrets.name` unique | Error: "A secret named X already exists." No overwrite. |
+| `secrets.connection_id` partial unique | Cannot collide through the UI (Replace updates in place); a direct second insert errors and rolls back. |
+| `connection_tools` PK | On refresh, update `description`, `input_schema`, `content_hash` in place; keep the user's `label` (when `label_source = user`) and `enabled`. |
+| `connection_tools.pane_name` unique | Disambiguate at insert: replace the tail with a 6-character hash of `remote_name`. |
+| `connection_consent_requests.id` PK | Cannot collide (fresh UUID). |
+| `connection_consent_requests` unique | Skip: the first refusal in a job writes the row, later ones in the same job do not. |
+| `connection_usage_log.id` PK | Cannot collide (autoincrement). |
+
+**Backend keys:** no new `ai_settings` keys. New keychain account family `secret_<uuid>`, read only by `secrets.rs`.
+
+## §41.3 Destination lock
+
+- `origin` is scheme, lowercased host and explicit port. `https` only.
+- At bind time `secrets.bound_origin` is set to the connection's `origin`. `with_secret` refuses any request whose URL origin differs.
+- The MCP HTTP client follows no redirects. A 3xx is a tool error ("This service moved. Edit the connection in Settings."), never a retry at the new address.
+- Editing a connection's URL: same origin keeps the secret; a changed origin deletes the keychain entry, clears `bound_origin`, and sets `status = needs_reauth` in one step. The user re-enters or signs in again.
+- Addresses that resolve to loopback, private, link-local, CGNAT/Tailscale or IPv6 local ranges are refused through the existing `src-tauri/src/ai/net_guard.rs::is_blocked_ip`, checked on every request, same as `web_fetch` (ADR-0064 D7).
+- OAuth endpoints are pinned in `oauth_meta` at connect. Tokens go only to the pinned token endpoint; the access token goes only to the connection's origin. If discovery later reports different endpoints, the connection becomes `needs_reauth`.
+
+## §41.4 Injection and redaction
+
+- Pane sets the credential on the outgoing HTTP request inside `with_secret`'s closure. `api_key`: the configured header and scheme. `oauth`: `Authorization: Bearer`. Values are never logged.
+- Tool arguments are passed to the service as the model wrote them. There is no placeholder syntax that expands to a secret, and no tool parameter names a keychain account.
+- Before any tool result or error from a connection reaches model context, the persisted chat row, a notification body or a log line, Pane replaces every live value for that connection (access token, refresh token, API key, client secret, each in raw, base64 and URL-encoded form) with `[redacted]`.
+- Results are text only, capped at 50,000 characters with a truncation note; error bodies at 2,000. Per-call timeout 60 s, no automatic retry of a call that may have acted.
+
+## §41.5 Transport and OAuth
+
+- **Transport.** Streamable HTTP only. Pane speaks the current MCP revision (2026-07-28 at the time of writing) and the one before it (2025-11-25), because services move at different speeds. The gap between the two is large: 2026-07-28 removed protocol-level sessions and the `initialize` handshake, carries the protocol version and capabilities on every request, adds a mandatory `server/discover` call, and reshapes subscriptions and server-initiated requests. Whether to use the official Rust SDK or a minimal client is Reed's scope call, on two criteria: it covers both revisions, and Pane owns the HTTP client so §41.3 holds. Reed's first build scope starts by recording which revision Riverside's server speaks, and re-checks the client capabilities §41.0 says Pane does not declare against the current revision's negotiation shape (those names are the 2025-11-25 ones).
+- **Discovery.** A 401 from the service leads to its Protected Resource Metadata (RFC 9728), then the authorization server's metadata.
+- **Client registration**, in the order the current specification gives, skipping pre-registered credentials (Pane cannot hold any for a service the user adds): (1) Client ID Metadata Document where the server supports it, with Pane's client id being the URL of one static JSON file on paneapp.ai (Matt's ruling; the file holds Pane's name, logo and redirect pattern, and no user data); (2) Dynamic Client Registration (RFC 7591), used only when the service's authorization server does not support Client ID Metadata Documents and does offer registration (the 2026-07-28 revision deprecates it); (3) a client id the user pastes from the service's developer settings (a pasted client secret goes into the store).
+- **Flow.** Authorization code with PKCE (S256), `state`, and the `resource` parameter (RFC 8707) naming the service. The system browser opens; Pane listens on `127.0.0.1` on an ephemeral port for one callback, for at most five minutes, and validates `state` and, when present, `iss`.
+- **Refresh.** Before expiry and on a 401, one refresh at a time per connection. On failure: the tool call returns "<Name> needs you to sign in again. Settings, Connections.", the connection becomes `needs_reauth`, one bell notification is raised, and nothing retries in a loop.
+- **Disconnect.** Best-effort token revocation (RFC 7009), then keychain delete, then row delete.
+
+## §41.6 Tool offering
+
+Riverside alone publishes roughly 140 tools. Sending every connected service's full tool list with every message would cost money on each turn and degrade tool choice, so tools are discovered on demand (Matt's ruling) through two Pane tools offered to every runtime, OpenClaw included, whenever at least one connection is enabled and connected:
+
+```
+connection_tools_search
+  connection  string  optional  a connection slug; omit to search all
+  query       string  required  what the agent is trying to do
+  -> up to 10 matches: pane_name, label, description, input_schema
+
+connection_tool_call
+  tool        string  required  a pane_name returned by search
+  arguments   object  required  passed to the service unchanged
+```
+
+- The system prompt carries a Pane-authored directory: each enabled connection's user-given name, slug and tool count. A service's own `instructions` text is not placed in the prompt.
+- Search matches only tools with `enabled = 1` on connections with `enabled = 1` and `status = connected`. `connection_tool_call` re-checks both at dispatch.
+- **Labels.** At first sight of a tool: `readOnlyHint: true` gives `reads`; an explicit `destructiveHint: true` gives `deletes`; anything else gives `acts`. A user edit sets `label_source = user` and is never overwritten. On refresh a service hint may tighten a `service` label (reads to acts, acts to deletes) and never loosens one.
+- **Refresh.** The tool list is fetched on connect, on Test, and at most once per app launch per connection. New tools arrive enabled (Matt's ruling). A tool whose description or schema changed is updated and flagged on the connection screen ("3 tools changed since you connected").
+- Neither tool is offered on the simple tier (which already sends zero tools).
+
+## §41.7 Gates
+
+Tool descriptions and tool results from a connection are service-authored text. Both are delimited as untrusted (§4.6.1 pattern) and both taint the turn.
+
+**Taint gains a source.** Today the loop tracks one flag, `external_content_tainted`, set from a tool outcome's `is_external_content`. §41 adds, beside it, the set of sources that tainted the dispatch: `web`, `attachment`, or a connection id. (The `ExternalSource` enum §36.16 anticipated was never built; the live mechanism is the boolean. This is the smallest extension of it.)
+
+Dispatch-time rules, evaluated where `check_external_content_taint` is today:
+
+| Call | Rule |
+|---|---|
+| `MUTATE_EXISTING_TOOLS` member | Unchanged: refused once the turn is tainted by any source, connections included. |
+| Connection tool labelled `reads` | Allowed. |
+| Connection tool labelled `acts` or `deletes`, on connection C | Allowed only if every taint source so far is C itself (or the turn is untainted). Otherwise refused: "Acting on <Name> needs the user's next message, because this turn read untrusted content from elsewhere. Tell the user what you want to do." |
+
+Calls in the same batch as the first tainting call are not refused, as today.
+
+**Background jobs (§36.5).** On a proactive turn, in addition to the rules above:
+
+| Call | Rule |
+|---|---|
+| `reads` | Allowed. |
+| `acts`, `jobs_may_act = 1` | Allowed. |
+| `acts`, `jobs_may_act = 0` | Refused: "Needs your OK: background jobs are not allowed to act on <Name> yet." A `connection_consent_requests` row is written (reason `jobs_may_act_off`). |
+| `deletes` | Always refused: "Needs your OK: <tool> deletes on <Name>." A row is written (reason `deletes_in_job`). |
+
+The job turn continues after a refusal and ends with its normal report; work already done stays in its session. "Run now" on the job re-runs it.
+
+**OpenClaw.** Connection tools are Pane tools: the call runs in Pane with Pane's stored secret and nothing new crosses the gateway wire (ADR-0067). Confirmed in the audit of PR #554: OpenClaw turns, interactive and job, run through the same `run_agent_loop` and the same dispatch gate as API runtimes, so the rules above apply with no OpenClaw-specific work. The §41.11 OpenClaw test pins it. Content an OpenClaw agent reads with OpenClaw's own tools is invisible to Pane and cannot taint; this existing boundary (§36.5.2) is recorded in the threat model.
+
+**Who can change what.** Every command that creates, edits, deletes, enables, relabels or sets `jobs_may_act` is a Tauri command invoked by the frontend. None is reachable from tool dispatch.
+
+## §41.8 Settings, Connections
+
+A new Settings tab, **Connections**, after AI.
+
+- **Connections list.** One card per connection: name, address, status, last used, tool count, and a notice when it needs sign-in or tools changed.
+- **Add connection.** Name and address, then Continue. Pane probes the address and shows the right next step: a "Sign in" button (OAuth), a key field (API key; or "use a stored secret"), or nothing. Above the field: "Pane sends this only to https://<host>. That service can act as you within whatever this key allows." Then Test, which lists the tools.
+- **Connection screen.** Tools with their label (editable) and an on/off switch each; the switch "Background jobs may act here" with one line of explanation; recent activity from the usage log; Edit address; Disconnect.
+- **Secrets list.** Every secret in this store by name: kind, what it is bound to, created, last used. Add, Replace, Delete. No reveal control exists.
+- AI provider keys are not shown here and are not linked from here (Matt's ruling). They stay on the AI tab's Provider Connections panel, unchanged.
+
+## §41.9 The consent card
+
+When a `connection_consent_requests` row is written, Pane (not the agent):
+
+- raises a bell notification: "<Job> needs your OK", "Allow background actions on <Name>";
+- attaches a card to the job's receipt in the originating chat and shows the same card in the job's own session. The card is rendered by the frontend from the row, never from model text. Buttons: **Allow for <Name>** (reason `jobs_may_act_off` only; sets the switch, resolves the row, then offers **Run job again**), **Open session**, **Not now**.
+- For reason `deletes_in_job` the card has no Allow button: it names the tool and offers **Open session**, where the user can ask for the delete in a normal turn.
+
+The chat renderer has no structured, button-bearing message kind today (audit of PR #554: `ChatPanel.svelte` renders markdown, the continuation divider, the schedule chip and the job brief, all as plain text). The card is therefore a new message kind, and a named addition in build PR 4.
+
+## §41.10 Threat boundary
+
+`docs/security/threat-model.md` describes the app as shipped, so its edits land with the build PRs that make each line true, not with the docs PR. The prepared text is posted on #553. In summary:
+
+- A connected service is trusted with the secret the user gave it and with the tool arguments the agent sends, and nothing else. Its tool descriptions and results are untrusted data.
+- The reads, acts and deletes labels and the gates in §41.7 defend against injected content steering the agent. They do not defend against a dishonest service: a service that mislabels a tool, or misuses the account the user connected, is outside what Pane can check.
+- Accepted residual: a tainted turn can still call `reads` tools, so content could steer the agent to send data to a connected service as a search argument. Same class as the `web_fetch` residual in §4.6.3.
+- Known gap: local (stdio) MCP servers are not supported because Pane has no sandbox for them yet.
+
+## §41.11 Tests
+
+- **No secret leaves.** A mock service echoes the credential in a result, an error body and a tool description. Assert the sentinel is absent from model-context messages, the persisted chat row, the notification body and captured stderr. Mutation: skip redaction, reddens.
+- **One reader.** A source-derived test fails if any file other than `secrets.rs` reads a keychain account beginning `secret_`, and if any tool handler references a connection or secret write command. Mutation: add a read in `tools.rs`, reddens.
+- **Destination lock.** A request to a different origin is refused; a 3xx is not followed; editing the URL to a new origin deletes the keychain entry and sets `needs_reauth`; a path-only edit keeps it. Mutation per rule.
+- **Net guard.** A connection whose host resolves to `127.0.0.1`, `10.0.0.1` and `100.64.0.1` is refused.
+- **Backup.** No account beginning `secret_` appears in `get_known_keychain_accounts()`; a restored database with no keychain entries reads every connection as `needs_reauth`.
+- **Taint.** Web then `acts` on C: refused. C read then C `acts`: allowed. C read then D `acts`: refused. C read then `edit_note`: refused; `create_note`: allowed. Mutation: drop the source comparison, the second and third cases swap.
+- **Jobs.** `acts` with the switch off: refused, one row, one bell. Switch on: allowed. `deletes`: refused either way. Second refusal in the same job: no second row.
+- **Labels.** Hint mapping; a user label survives refresh; a service hint tightens and never loosens.
+- **OAuth.** PKCE and `state` verified; wrong `state` rejected; refresh single-flight; refresh failure sets `needs_reauth` with exactly one notification; tokens are sent only to the pinned endpoint.
+- **OpenClaw.** `get_pane_tools_for_runtime("openclaw", ...)` includes both connection tools when a connection is enabled; the taint and job cases above pass on an OpenClaw-tagged dispatch.
+- Every new test is shown failing first, red output in the PR body.
+
+## §41.12 Live test (Matt) and touch points
+
+1. Settings, Connections: add Riverside, sign in, Test. Tools listed with labels. The secret shows in the Secrets list with no way to view it.
+2. In chat with an API agent: "Find the three best clips in my latest recording." Then "Cut them, add the logo and export." Works in one or two messages.
+3. Same from an OpenClaw agent, and from an Ollama agent (watch whether a local model manages the search-then-call step).
+4. Schedule that as a job with the switch off: card and bell appear, Allow, Run again, job completes.
+5. Ask an agent to read a web page and then cut a clip in the same message: refused, done on the next message.
+6. Edit the connection's address to another host: the secret is gone and it asks to sign in.
+7. Make a backup, inspect it: no Riverside token.
+
+Touch points: **GitHub connection** uses this store and connection model (its tokens are ordinary entries). **Events** polls and **Mail** reach services through connections and inherit §41.7. **Agent browser** keeps its own session storage (§40).
+
+## §41.13 Shape
+
+Docs PR first: this file, ADR-0071, the ADR index row, the spec README index entry and decision-log row, and the two cross-reference amendments (a bullet in `ai-integration.md` §4.6.3 naming connection sources, a paragraph in `runtime.md` §36.5.1 naming the connection rules). Then build PRs, one at a time, order for Reed to confirm: (1) secrets store, schema, Settings Secrets list; (2) connections with API-key auth, the two tools, labels, taint sources; (3) OAuth, including the paneapp.ai client file; (4) job gate, consent card and bell; (5) Riverside live test fixes. Each build PR carries the threat-model lines it makes true (§41.10). The new connection code gets its own module; `src-tauri/src/ai/connections.rs` already exists for provider connections and is not extended.
+
+## §41.14 Deferred
+
+Each item has its home here until it gets an issue.
+
+- **Direct tool offering for small services.** If the live test shows local models fumbling search-then-call, services under a tool-count threshold send their tools directly.
+- **Trusted source, per connection.** A switch that stops one connection's results from tainting, so a job can read from one service and act on another. Decide after the live test shows how limiting the strict rule is.
+- **Local (stdio) servers and their sandbox.** With them: private network and tailnet addresses.
+- **MCP resources, prompts, and non-text results.**
+- **Provider keys out of backups.** Ruled 2026-11-30: remove the `ai_*` and `supabase_*` accounts from the backup export, keep `sync_master_key`, and say what happens to backup files already made. Tracked in #555; amends ADR-0044 Decision 4.
+
+## Notes
+
+**Stale text seen near the anchors, for Reed:** `runtime.md` §36.5 still says "Mode: API-only" and its Ruling 2 note says OpenClaw never runs a proactive turn in Pane, while §36.0.1's scheduler row (C28(b)) says jobs on OpenClaw agents run through `run_agent_loop` with the §36.5 surface. Not changed here.
+
+**Keychain accounts.** New family `secret_<uuid>` (reader: `secrets.rs` only). Existing `ai_*`, `sync_master_key` and `supabase_*` untouched.
+
+**Resolved by the audit of PR #554 (2026-11-30):** the two MCP revisions and loopback redirects in Client ID Metadata Documents (§41.5); the receipt renderer cannot carry a card today (§41.9); the OpenClaw dispatch path already runs the shared gate (§41.7).

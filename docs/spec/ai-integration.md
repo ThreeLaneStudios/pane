@@ -1714,6 +1714,13 @@ Delimiters (4.6.1) and a system-prompt rule are necessary but are discipline. Th
   gets a normal, untainted edit on the new turn.
 - Calls in the same batch as the first web call are not refused: their arguments were
   generated before the web result existed. Taint takes effect from the next iteration.
+- **Connected services (§41, specced 2026-11-30, not built).** Tool descriptions and tool
+  results from an MCP connection are external content and set the same flag. §41.7 adds,
+  beside the flag, the set of sources that tainted the dispatch (`web`, `attachment`, or a
+  connection id). `MUTATE_EXISTING_TOOLS` is refused exactly as above, whatever the source.
+  A connection tool labelled `acts` or `deletes` is refused unless every source so far is
+  that same connection. The rule and its tests live in `mcp-and-secrets.md` §41.7 and
+  §41.11; this section's mechanism is otherwise unchanged.
 
 System prompt rule (ABSOLUTE RULE 30, formerly 27 - renumbered and reworded by #3036 PR 3
 (R3), then had its first sentence replaced again by #3046 (Matt's ruling on the rule
