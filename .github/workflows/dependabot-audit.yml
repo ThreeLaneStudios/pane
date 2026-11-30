@@ -180,11 +180,81 @@ jobs:
               PACKAGE="$TITLE"
             fi
 
-            USER_TEXT=$(printf 'PR body (release notes):\n%s\n\n---DIFF---\n%s' "$BODY" "$DIFF")
+            # ── Cap model input, BEFORE either value is written anywhere ──
+            # PR body (Dependabot's release notes) capped by CHARACTER count;
+            # diff capped by LINE count — the two units are deliberately not
+            # conflated, one against the other. The `[truncated]` marker is
+            # appended ONLY when the value was actually cut, so an uncut
+            # body/diff never carries it (verified both ways in this PR's
+            # Verification section, including the exact 40000/2000 boundary).
+            # This substitution happens before BODY_CAPPED/DIFF_CAPPED are
+            # ever written to a file below, so the request jq builds two
+            # steps down can never exceed either cap — a cap applied after
+            # the write would not be a cap.
+            BODY_LEN=${#BODY}
+            if [ "$BODY_LEN" -gt 40000 ]; then
+              BODY_CAPPED="${BODY:0:40000}"$'\n'"[truncated]"
+            else
+              BODY_CAPPED="$BODY"
+            fi
+
+            DIFF_LINE_COUNT=$(printf '%s\n' "$DIFF" | wc -l)
+            if [ "$DIFF_LINE_COUNT" -gt 2000 ]; then
+              DIFF_CAPPED=$(printf '%s\n' "$DIFF" | head -n 2000)
+              DIFF_CAPPED="${DIFF_CAPPED}"$'\n'"[truncated]"
+            else
+              DIFF_CAPPED="$DIFF"
+            fi
+
+            # ── Large values go to jq via --rawfile, never --arg ──
+            # #550's 29-package Dependabot body alone exceeded Linux's
+            # 128 KB single-argument cap (MAX_ARG_STRLEN) when it was
+            # embedded as a --arg, producing exit 126 "Argument list too
+            # long" before any API call ever happened. --rawfile reads a
+            # value from a file instead of the argv list, so the (capped)
+            # body and diff can never again trip that limit here,
+            # regardless of size — proved against #550's real, uncapped
+            # body+diff in this PR's Verification section, old form
+            # failing and new form succeeding on the identical input.
+            # $ANTHROPIC_MODEL and $AUDIT_BRIEF stay on --arg: both are
+            # small and bounded (a short fixed model id; a fixed,
+            # hand-written four-question brief), never scale with a
+            # Dependabot PR's own size, and are not touched by this PR.
+            #
+            # Written with `printf '%s'`, never `echo`: `echo` appends a
+            # trailing newline that was not in the original
+            # command-substituted value ($BODY and $DIFF both came from
+            # `$(...)`, which already strips any trailing newline), so
+            # `printf '%s'` is what keeps the file's bytes identical to
+            # what --arg would have embedded on the same input — confirmed
+            # in this PR's Verification section: --arg and --rawfile
+            # produce byte-identical JSON on an uncut input. --rawfile
+            # itself does not add or strip anything either; it is the
+            # write step above, not the jq flag, that must avoid adding a
+            # newline.
+            #
+            # Guarded explicitly rather than trusting `set -e` alone to
+            # catch it: a failed mktemp or a failed write here must stop
+            # the run with a clear, named error, never silently leave an
+            # empty temp file that --rawfile would then read as a valid
+            # (but content-free) string — producing a valid-looking
+            # request that silently audits nothing.
+            BODY_FILE=$(mktemp) || { echo "::error::PR #${NUMBER}: mktemp failed for capped body file"; exit 1; }
+            printf '%s' "$BODY_CAPPED" > "$BODY_FILE" || { echo "::error::PR #${NUMBER}: failed to write capped body to temp file"; exit 1; }
+
+            DIFF_FILE=$(mktemp) || { echo "::error::PR #${NUMBER}: mktemp failed for capped diff file"; exit 1; }
+            printf '%s' "$DIFF_CAPPED" > "$DIFF_FILE" || { echo "::error::PR #${NUMBER}: failed to write capped diff to temp file"; exit 1; }
 
             REQUEST_FILE=$(mktemp)
-            jq -n --arg model "$ANTHROPIC_MODEL" --arg sys "$AUDIT_BRIEF" --arg user "$USER_TEXT" \
-              '{model: $model, max_tokens: 1024, system: $sys, messages: [{role: "user", content: $user}]}' > "$REQUEST_FILE"
+            jq -n --arg model "$ANTHROPIC_MODEL" --arg sys "$AUDIT_BRIEF" --rawfile body "$BODY_FILE" --rawfile diff "$DIFF_FILE" \
+              '{model: $model, max_tokens: 1024, system: $sys, messages: [{role: "user", content: ("PR body (release notes):\n" + $body + "\n\n---DIFF---\n" + $diff)}]}' > "$REQUEST_FILE"
+
+            # The two capped-value temp files are consumed by the jq call
+            # immediately above and are not needed again — removed here,
+            # unconditionally, right after the request is built, well
+            # before the curl call or either early-exit `continue` below
+            # can run; nothing after this line ever references them again.
+            rm -f "$BODY_FILE" "$DIFF_FILE"
 
             RESPONSE_FILE=$(mktemp)
             STATUS=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' https://api.anthropic.com/v1/messages \
