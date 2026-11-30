@@ -280,6 +280,7 @@ jobs:
             ["connect-venice"]="onboard-venice"
             ["captain-and-crew"]="captain-and-crew"
             ["schedule-a-job"]="schedule-a-job"
+            ["create-a-sheet"]="create-a-sheet"
           )
 
           mkdir -p /tmp/journey-status

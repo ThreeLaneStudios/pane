@@ -654,11 +654,26 @@ jobs:
       # matching the journey artifact above: by this point the job has
       # either already failed loudly or already wrote all of these --
       # a missing artifact here would be a silent regression.
+      # #470 coverage PR (`create-a-sheet`) fix pass: the `path:` below
+      # named only `creating-an-agent/` -- the one remaining hardcoded
+      # single-journey folder this job uploaded by name, now that the
+      # journey-screenshots artifact above ("Upload journey artifacts")
+      # already generalized the same way. Only `create-an-agent` has a
+      # "Generate docs page"/publish step wired today, so this glob's
+      # match set is unchanged in practice right now -- but it stops
+      # this step from needing its own `name:`/`path:` edit the day a
+      # second journey gets that same docs-publish treatment, the exact
+      # "no per-journey entry anywhere in this file" goal the journey-
+      # screenshots artifact's own comment above already states. The
+      # artifact's own `name:` stays `...-create-an-agent` -- Matt's
+      # ruling on THIS artifact (comment directly above) is that it
+      # keeps the name a reviewer already knows to look for; only the
+      # hardcoded folder in `path:` is what this fix generalizes.
       - name: Upload docs page + rendered-site-screenshot artifact (create-an-agent)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pane-docs-page-preview-create-an-agent
-          path: e2e/docs-template-output/creating-an-agent/
+          path: e2e/docs-template-output/*
           retention-days: 30
           if-no-files-found: error
