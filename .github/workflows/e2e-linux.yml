@@ -563,7 +563,7 @@ jobs:
 
       - name: Upload Pane process log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pane-test-log
           path: /tmp/pane-test.log
@@ -586,7 +586,7 @@ jobs:
       # files for that journey, which must not fail this step.
       - name: Upload per-journey Pane process logs (pane-test-<journey>-attempt<N>.log)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pane-journey-process-logs
           path: /tmp/pane-test-*-attempt*.log
@@ -595,7 +595,7 @@ jobs:
 
       - name: Upload Playwright HTML report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-report
           path: e2e/playwright-report/
@@ -604,7 +604,7 @@ jobs:
 
       - name: Upload smoke screenshot
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pane-smoke-screenshot
           path: e2e/test-results/smoke.png
@@ -634,7 +634,7 @@ jobs:
       # reaching this step.
       - name: Upload journey artifacts (every journey under e2e/journeys-output/)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pane-journey-screenshots
           path: e2e/journeys-output/*
@@ -671,7 +671,7 @@ jobs:
       # hardcoded folder in `path:` is what this fix generalizes.
       - name: Upload docs page + rendered-site-screenshot artifact (create-an-agent)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pane-docs-page-preview-create-an-agent
           path: e2e/docs-template-output/*

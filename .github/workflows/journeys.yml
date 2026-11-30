@@ -681,7 +681,7 @@ jobs:
 
       - name: Upload Pane process log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pane-test-log
           path: /tmp/pane-test.log
@@ -690,7 +690,7 @@ jobs:
 
       - name: Upload every journey's output (screenshots + manifest, built or skipped)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pane-journeys-output
           path: e2e/journeys-output/
@@ -1022,7 +1022,7 @@ jobs:
       # out of this job entirely.
       - name: Upload bump-time message + failure manifest (for the Discord-notify job)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bump-journeys-message
           path: |
@@ -1054,7 +1054,7 @@ jobs:
 
       - name: Upload failing step screenshot(s) (bump-time run only -- §25.13 screenshot rule, narrowed)
         if: steps.collect.outputs.failed != '0'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bump-journey-failure-screenshots
           path: /tmp/bump-failure-screenshots/

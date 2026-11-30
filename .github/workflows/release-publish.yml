@@ -316,7 +316,7 @@ jobs:
             "$STAGE/pane-gateway-linux-x86_64.rpm"
 
       - name: Upload Linux release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-release-assets
           path: ${{ runner.temp }}/linux-release/
@@ -949,7 +949,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Upload notarized Pane DMG test artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Pane-${{ steps.notarize.outputs.version }}-signed-notarized
           path: ${{ steps.notarize.outputs.dmg_path }}

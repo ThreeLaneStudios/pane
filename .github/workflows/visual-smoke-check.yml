@@ -210,7 +210,7 @@ jobs:
       # Playwright specs, just the first one with committed baselines.
       - name: Upload Playwright report (always)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: c65-sidebar-overlay-visual-report
           path: |
