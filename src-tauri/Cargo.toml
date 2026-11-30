@@ -111,7 +111,7 @@ keyring = { version = "3", features = ["sync-secret-service"] }
 tempfile = "3"
 futures-util = { version = "0.3", features = ["sink"] }
 mockito = "1.7"
-serial_test = "3"
+serial_test = "4"
 # #2775 Tier 3: real local TLS listener presenting a deliberately-mismatched
 # SPKI cert, to prove the pinned client actually rejects it (rather than the
 # request silently succeeding via a danger_accept fallback).
