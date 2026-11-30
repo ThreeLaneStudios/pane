@@ -1,13 +1,30 @@
 version: 2
 updates:
+  # #543: cargo and npm move to monthly (from weekly) and stop opening
+  # semver-major version-update PRs at all (ignore, below) — majors get
+  # audited by #543's dependabot-audit.yml workflow once they do land via
+  # some other path, but routine semver-major noise is cut at the source
+  # here instead. `schedule.day` is weekly-only in the Dependabot v2
+  # schema, so it is dropped for these two now that interval is monthly
+  # (check-jsonschema's vendor.dependabot schema rejects `day` under a
+  # monthly interval). `ignore`'s update-types value is the
+  # "version-update:semver-major" form (the prefix is required here —
+  # this is a different literal set than the `groups` update-types below,
+  # which uses the bare "major"/"minor"/"patch" form; the two are not
+  # interchangeable). Security updates are a separate Dependabot pipeline
+  # from version updates and are never subject to `ignore` — this change
+  # does not touch them.
   - package-ecosystem: "cargo"
     directory: "/src-tauri"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       minor-and-patch:
         update-types:
@@ -17,11 +34,14 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/src-gateway"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       minor-and-patch:
         update-types:
@@ -31,17 +51,25 @@ updates:
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       minor-and-patch:
         update-types:
           - "minor"
           - "patch"
 
+  # github-actions: unchanged cadence (weekly), but #543 groups ALL update
+  # types — including major — into the one PR instead of splitting majors
+  # out of the minor-and-patch group, since Actions majors are low-risk
+  # version-pin bumps this repo wants batched, not held back the way
+  # cargo/npm majors now are above.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -51,7 +79,8 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      minor-and-patch:
+      all-updates:
         update-types:
+          - "major"
           - "minor"
           - "patch"

@@ -1,0 +1,373 @@
+name: Dependabot Audit (AI)
+
+# #543: mechanizes the Dependabot review loop so it never depends on
+# anyone remembering to look at a PR. Same shape as issue-triage-ai.yml:
+# a model call via the TRIAGE_API_KEY repo secret, no OpenClaw agent at
+# run time — this runs on GitHub's own schedule (or a manual
+# workflow_dispatch) and talks to the Anthropic API directly over curl.
+#
+# Unlike issue-triage-ai.yml, this file's scope (#543) is limited to
+# exactly three files in the PR that introduced it
+# (.github/workflows/dependabot-audit.yml, .github/dependabot.yml,
+# CHANGELOG.md) — so there is no fourth scripts/ file here. The audit
+# logic lives inline in this workflow's one `run:` step instead of a
+# separate .mjs the way issue-triage-ai.yml's does.
+#
+# Trigger: `schedule` (hourly) is NOT `pull_request` or
+# `pull_request_target` on purpose. A workflow run triggered by
+# Dependabot's own PRs would receive a read-only GITHUB_TOKEN and no
+# repo secrets under GitHub's fork-PR security model, so TRIAGE_API_KEY
+# and the write this workflow needs would both be unavailable on that
+# trigger — and `pull_request_target` is the classic fork-escalation
+# shape this repo does not want anywhere near a bot-authored PR.
+# `schedule` carries the full default token and full secret access
+# because it is never attributed to the PR's (Dependabot's) identity.
+#
+# SHIPS ENABLED. Unlike issue-triage-ai.yml (which ships with its
+# `schedule:` block commented out until Matt flips it on at 5.5), this
+# workflow's schedule is live from the moment this PR merges — #543's
+# whole point is that the twenty-PR Dependabot backlog gets a first
+# audit pass without a human kicking it off.
+#
+# Permissions are job-level, not a workflow-level block, by design:
+# job-level `permissions:` REPLACES the workflow-level block rather than
+# merging with it (the same rule bump-only-detector.yml's header already
+# documents), so the one job here that both reads (listing/diffing PRs)
+# and writes (posting the audit comment) must declare both explicitly.
+# There is only one job, and it is the commenting job, so
+# `pull-requests: write` applies to it and nothing else needs it.
+#
+# This workflow never applies a label and never merges anything — no
+# label-adding call and no merge call (CLI or API) appear anywhere below
+# (see the PR's Verification section for the exact grep proving that).
+# Matt remains the button; reed-gate and CI remain the hard stops.
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (no PR comment, no Discord post). Scheduled runs are always live; this input only applies to a manual run."
+        type: boolean
+        default: true
+
+concurrency:
+  group: dependabot-audit
+  cancel-in-progress: false
+
+env:
+  # Same model id issue-triage-ai.yml uses, and the same confirmation
+  # note: claude-sonnet-5-5 is the real, Active Anthropic model id for
+  # "Sonnet 5.5" (dateless model ids from the Claude 4.6 generation
+  # onward), not a placeholder.
+  ANTHROPIC_MODEL: claude-sonnet-5-5
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit open Dependabot PRs
+        id: audit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # A scheduled run carries no workflow_dispatch inputs context at
+          # all, so github.event.inputs.dry_run resolves empty on that
+          # trigger — hardcode the schedule path to live (false) rather
+          # than let an empty string be misread as truthy or falsy by
+          # accident. Same fallback shape issue-triage-ai.yml uses for
+          # FLOOR_DATE.
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            DRY_RUN="false"
+          else
+            DRY_RUN="${DRY_RUN_INPUT}"
+          fi
+          echo "event=${GITHUB_EVENT_NAME} dry_run=${DRY_RUN}"
+
+          # ── The audit marker: defined ONCE, used at both call sites ──
+          # (the #460 lesson, and the single-definition pattern #520 just
+          # landed for BUMP_ONLY_BODY in bump-only-detector.yml). Site 1
+          # is the existing-comment match below (skip a PR already
+          # audited). Site 2 is the comment body at the bottom of this
+          # step. Nothing else in this step re-states the literal.
+          #
+          # The match here is "starts with", not equality, because the
+          # posted comment carries the marker as a prefix followed by the
+          # verdict text, not as the whole body — so the match uses jq's
+          # `startswith`, not `==`, deliberately (see the PR's
+          # Verification section for a stubbed proof of this operator
+          # choice against three comment shapes).
+          AUDIT_MARKER="<!-- dependabot-audit:v1 -->"
+
+          # ── The fixed model brief: exactly four questions, no more ──
+          AUDIT_BRIEF=$(cat <<'BRIEF_EOF'
+          You are auditing one Dependabot pull request for the ThreeLaneStudios/pane repository. You will be given the PR body (Dependabot's own release notes) and the full diff. Answer exactly these four questions, in order, and nothing else:
+
+          1. Breaking changes named in the release notes.
+          2. Paired bumps that must land together (e.g. actions/upload-artifact must move in lockstep with actions/download-artifact) — is this PR missing its pair?
+          3. Conflicts with standing rulings: no vitest 4, no SvelteKit 3 before launch; majors in src-gateway are Stia's work, not routine Dependabot territory, so a major version bump touching src-gateway is a FINDING, never a PASS, regardless of what the release notes say.
+          4. Whether the diff touches only a manifest and lockfile (e.g. Cargo.toml/Cargo.lock, package.json/package-lock.json, or a GitHub Actions workflow version pin) or touches anything else (source, config, docs, CI logic) — anything else is a FINDING.
+
+          Respond with a verdict line first: either the single word PASS, or FINDING followed by a colon and your reasons (one short sentence per reason, referencing which of the four questions above triggered it). Do not add a preamble, signature, or any text before the verdict line.
+          BRIEF_EOF
+          )
+
+          # ── List every open PR authored by dependabot[bot] ──
+          # --paginate so a PR count above one page is never silently
+          # dropped; the per_page=100 is belt-and-suspenders on top of
+          # that, not a substitute for it.
+          mapfile -t PR_NUMBERS < <(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" --jq '.[] | select(.user.login == "dependabot[bot]") | .number')
+
+          echo "open dependabot[bot] PRs: ${#PR_NUMBERS[@]}"
+          printf '%s\n' "${PR_NUMBERS[@]}"
+
+          AUDITED_COUNT=0
+          SKIPPED_COUNT=0
+          INVALID_COUNT=0
+          # Numbers of PRs that failed this run, EACH tagged with which of
+          # three distinct causes produced the failure: an Anthropic API
+          # call that itself failed (non-2xx / curl-level, tagged
+          # "anthropic-api"), a Discord webhook post that itself failed
+          # (tagged "discord-webhook"), or a model verdict that didn't
+          # parse as PASS/FINDING at all (tagged "invalid-verdict"). Matt's
+          # reversal of the prior ruling: an invalid verdict now counts
+          # toward the run's exit code too — "green run means every open
+          # Dependabot PR got a verdict posted" is the bar, and a PR that
+          # was skipped because its verdict didn't parse did NOT get a
+          # verdict posted, so green must not mean that. All three causes
+          # share this one array so one end-of-run check catches all of
+          # them, but each entry keeps its own cause tag so the three stay
+          # individually identifiable in the log — never collapsed into an
+          # undifferentiated failure count. Checked once at the very end of
+          # the run so the job's exit code reflects the whole batch, not
+          # just whichever PR happened last.
+          FAILED_PRS=()
+
+          for NUMBER in "${PR_NUMBERS[@]}"; do
+            echo "::group::PR #${NUMBER}"
+
+            PR_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${NUMBER}")
+            TITLE=$(echo "$PR_JSON" | jq -r '.title')
+            BODY=$(echo "$PR_JSON" | jq -r '.body // ""')
+            URL=$(echo "$PR_JSON" | jq -r '.html_url')
+
+            # Skip a PR that already carries a github-actions[bot] comment
+            # whose body STARTS WITH the marker (not equals — the posted
+            # body is marker + verdict, never just the marker alone).
+            EXISTING=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUMBER}/comments" --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${AUDIT_MARKER}\"))) | .id" | head -n1 || true)
+
+            if [ -n "$EXISTING" ]; then
+              echo "already audited (comment id: ${EXISTING}) — skipping."
+              SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+              echo "::endgroup::"
+              continue
+            fi
+
+            DIFF=$(gh pr diff "${NUMBER}" -R "${GITHUB_REPOSITORY}")
+
+            # Package name, best-effort, parsed from Dependabot's own
+            # title convention ("Bump X from A to B[ in /dir]") purely for
+            # the Discord line — never used for any audit decision above.
+            PACKAGE=$(echo "$TITLE" | sed -n 's/^[Bb]ump \([^ ]*\) from .*/\1/p')
+            if [ -z "$PACKAGE" ]; then
+              PACKAGE="$TITLE"
+            fi
+
+            USER_TEXT=$(printf 'PR body (release notes):\n%s\n\n---DIFF---\n%s' "$BODY" "$DIFF")
+
+            REQUEST_FILE=$(mktemp)
+            jq -n --arg model "$ANTHROPIC_MODEL" --arg sys "$AUDIT_BRIEF" --arg user "$USER_TEXT" \
+              '{model: $model, max_tokens: 1024, system: $sys, messages: [{role: "user", content: $user}]}' > "$REQUEST_FILE"
+
+            RESPONSE_FILE=$(mktemp)
+            STATUS=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' https://api.anthropic.com/v1/messages \
+              -H "x-api-key: ${TRIAGE_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "content-type: application/json" \
+              --data-binary "@${REQUEST_FILE}")
+
+            if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
+              echo "::error::Anthropic API call failed for PR #${NUMBER} (HTTP ${STATUS})"
+              FAILED_PRS+=("${NUMBER} (anthropic-api)")
+              rm -f "$REQUEST_FILE" "$RESPONSE_FILE"
+              echo "::endgroup::"
+              continue
+            fi
+
+            # ── Extract the verdict text defensively ──
+            # jq -r on a missing/null .content[0].text does not error; by
+            # default it prints the four-byte string "null" (raw-output
+            # mode still spells out non-string scalars). The `// ""`
+            # filter normalizes that JSON-level null into an empty string
+            # instead, so "the model said the word null" and "the field
+            # was absent" both collapse to the same blank state fed into
+            # the gate below — neither one is allowed to read as valid.
+            # `|| true` catches jq itself erroring (e.g. unparseable
+            # response body) without `set -e` killing the step, and
+            # `${VERDICT_TEXT:-}` is a second, independent guard so that
+            # even an unset variable can never be read as a crash under
+            # `set -u` — three different blank/invalid states (jq null,
+            # empty string, unset var), one deliberate landing spot.
+            VERDICT_TEXT=$(jq -r '.content[0].text // ""' "$RESPONSE_FILE" 2>/dev/null || true)
+            VERDICT_TEXT="${VERDICT_TEXT:-}"
+            rm -f "$REQUEST_FILE" "$RESPONSE_FILE"
+
+            # ── The verdict gate ──
+            # This sits between the model response above and BOTH the `gh
+            # pr comment` call and the Discord webhook call below — there
+            # is no path to either call that does not pass through this
+            # check first, and VERDICT_WORD (used in the comment marker's
+            # companion Discord line) is only ever set inside this block.
+            #
+            # PASS and FINDING are deliberately NOT symmetric matches —
+            # this is a considered choice, not an oversight:
+            #
+            #   PASS is tightened to an EXACT first-line match: the FIRST
+            #   LINE of the response (only — a preamble line before the
+            #   verdict still invalidates it, same standing rule as last
+            #   round) must be the literal word PASS followed by nothing
+            #   but horizontal whitespace (space or tab — [[:blank:]],
+            #   deliberately not [[:space:]], so a literal newline can
+            #   never be part of what we're calling "whitespace" here) to
+            #   end of that line. A CRLF-formatted response leaves a
+            #   trailing \r attached to the first line after splitting on
+            #   \n; that \r is stripped before the match so it can't break
+            #   an otherwise-exact "PASS". Before this change, the bare
+            #   `PASS*` shell-glob prefix test matched PASSING/PASSED/
+            #   PASSIVE/"PASS, but..." — any text starting with PASS —
+            #   which is exactly the defect being closed: "PASSING with
+            #   reservations" is a FINDING in substance (a hedge), not a
+            #   PASS, and must not silently match one.
+            #
+            #   FINDING stays a loose prefix match against the FULL
+            #   response text (`FINDING*`, unchanged from before) — a
+            #   preamble before it still fails to match (same "starts
+            #   with", no-substring-match protection PASS always had), but
+            #   a hedge like "FINDINGS:" (plural) or "FINDING -" still
+            #   matches and still posts as a finding. This is intentional,
+            #   not an inconsistency: PASS and FINDING are not symmetric
+            #   risks. A false PASS is the dangerous failure mode — it
+            #   silently tells a human "nothing to see here" about a PR
+            #   that may need one. A loose FINDING match is the safe
+            #   direction to err in: at worst it posts a finding comment a
+            #   human re-reads and the four-question brief already makes
+            #   self-explanatory, and a hedge wording still reads
+            #   unambiguously as a finding to that human. Tightening
+            #   FINDING the same way PASS was tightened would risk the
+            #   OPPOSITE failure — a genuine finding, phrased as
+            #   "FINDINGS:" instead of the brief's literal "FINDING:",
+            #   would fall into the invalid-verdict branch below and, now
+            #   that an invalid verdict also reddens the run (see below),
+            #   turn a real finding into a recurring false-red instead of
+            #   a posted comment — worse, not better.
+            VERDICT_WORD=""
+            FIRST_LINE="${VERDICT_TEXT%%$'\n'*}"
+            FIRST_LINE="${FIRST_LINE%$'\r'}"
+            if [[ "$FIRST_LINE" =~ ^PASS[[:blank:]]*$ ]]; then
+              VERDICT_WORD="PASS"
+            else
+              case "$VERDICT_TEXT" in
+                FINDING*) VERDICT_WORD="FINDING" ;;
+              esac
+            fi
+
+            if [ -z "$VERDICT_WORD" ]; then
+              # Invalid verdict: the HTTP call succeeded (we're past the
+              # STATUS check above) but the text didn't parse as an exact
+              # PASS or a FINDING-prefixed response. No marker is ever
+              # written for this PR (we return here before COMMENT_BODY is
+              # even built), so the skip-check at the top of the loop does
+              # not see it next hour; it is retried exactly like a PR this
+              # run never reached. This is the fix for the
+              # permanent-burial gap: the old code built `marker + "null"`
+              # and posted it regardless.
+              #
+              # Matt's reversal (this round): this PR number now ALSO
+              # joins FAILED_PRS, tagged "invalid-verdict" — distinct from
+              # the "anthropic-api" and "discord-webhook" tags below — so
+              # the run's exit code at the end of this script also goes
+              # non-zero for it. "Green run means every open Dependabot PR
+              # got a verdict posted" is the bar Matt set; a PR skipped
+              # here did not get a verdict posted, so a green run must not
+              # describe this outcome.
+              echo "::error::PR #${NUMBER} (${URL}): invalid or malformed model verdict — first line was not exactly PASS (or PASS followed only by whitespace) and the response did not start with FINDING. Skipping; no comment posted; will retry next scheduled run."
+              INVALID_COUNT=$((INVALID_COUNT + 1))
+              FAILED_PRS+=("${NUMBER} (invalid-verdict)")
+              echo "::endgroup::"
+              continue
+            fi
+
+            COMMENT_BODY=$(printf '%s\n%s' "$AUDIT_MARKER" "$VERDICT_TEXT")
+
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "[dry-run] would post this comment on PR #${NUMBER} (${URL}):"
+              echo "$COMMENT_BODY"
+              echo "[dry-run] no comment posted, no Discord post sent."
+            else
+              # --body, never `echo | --body-file -` — that pipe appends a
+              # trailing newline and is the exact #460 bug this workflow
+              # must not reintroduce.
+              gh pr comment "${NUMBER}" -R "${GITHUB_REPOSITORY}" --body "$COMMENT_BODY"
+              echo "posted audit comment on PR #${NUMBER}."
+
+              PAYLOAD_FILE=$(mktemp)
+              jq -n --arg number "${NUMBER}" --arg package "${PACKAGE}" --arg verdict "${VERDICT_WORD}" --arg url "${URL}" \
+                '{content: ("Dependabot audit — PR #" + $number + " (" + $package + "): " + $verdict + " — " + $url)}' > "$PAYLOAD_FILE"
+
+              # A webhook failure is logged and the run moves on to the
+              # next PR — the `gh pr comment` call above already posted
+              # and stays posted; it is the record of this audit whether
+              # or not Discord heard about it. The `if ! ... ; then` form
+              # is the guard: a command used directly as an `if`
+              # condition is exempt from `set -e`, so a non-zero exit from
+              # the helper script lands in the branch below instead of
+              # killing the whole job mid-batch.
+              if ! scripts/ci/post-discord-webhook.sh "$PAYLOAD_FILE"; then
+                echo "::error::PR #${NUMBER}: Discord webhook post failed; audit comment above stays posted as the record."
+                FAILED_PRS+=("${NUMBER} (discord-webhook)")
+              fi
+              rm -f "$PAYLOAD_FILE"
+            fi
+
+            AUDITED_COUNT=$((AUDITED_COUNT + 1))
+            echo "::endgroup::"
+          done
+
+          echo "audited=${AUDITED_COUNT} skipped=${SKIPPED_COUNT} invalid=${INVALID_COUNT} total=${#PR_NUMBERS[@]}"
+
+          # ── End-of-run failure accounting ──
+          # Ties the job's exit code to "any PR did not get a verdict
+          # posted", literally: three branches append to FAILED_PRS, each
+          # with its own tag so the three causes stay distinguishable in
+          # this one line even though all three now redden the run —
+          # "anthropic-api" (the model call itself failed),
+          # "discord-webhook" (the comment posted, but the Discord echo of
+          # it did not), and "invalid-verdict" (the model answered, but
+          # not with an exact PASS or a FINDING-prefixed response, so no
+          # comment was ever posted for that PR). Matt's reversal this
+          # round: invalid-verdict PRs used to be excluded here (treated
+          # as a quiet retry candidate); now they count, because Matt's
+          # acceptance sentence is "green run means every open Dependabot
+          # PR got a verdict posted" — total coverage, not "every PR we
+          # didn't skip." Failures accumulate across the whole batch
+          # instead of aborting it, so one bad Discord POST (or one
+          # invalid verdict) on PR N no longer leaves every PR after N
+          # unaudited with nothing in the log saying so.
+          if [ "${#FAILED_PRS[@]}" -gt 0 ]; then
+            echo "::error::${#FAILED_PRS[@]} PR(s) did not get a verdict posted this run, affected PR(s): ${FAILED_PRS[*]}"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          TRIAGE_API_KEY: ${{ secrets.TRIAGE_API_KEY }}
+          DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
+          DRY_RUN_INPUT: ${{ github.event.inputs.dry_run }}
