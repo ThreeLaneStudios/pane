@@ -606,7 +606,7 @@ jobs:
         run: rm -rf /tmp/linux-release
 
       - name: Download Linux release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-release-assets
           path: /tmp/linux-release

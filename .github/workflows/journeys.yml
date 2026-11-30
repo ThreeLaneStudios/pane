@@ -1101,14 +1101,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Download bump-time message + failure manifest
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: bump-journeys-message
           path: /tmp
 
       - name: Download failing screenshot(s), if any
         if: needs.bump-journeys.outputs.failed != '0'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: bump-journey-failure-screenshots
           path: /tmp/bump-failure-screenshots
