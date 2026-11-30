@@ -123,6 +123,7 @@
 #[cfg(test)]
 mod tests {
     use crate::agents::{create_local_agent, upsert_agent, CreateAgentRequest, CreateLocalAgentRequest};
+    use crate::ai::connections::ai_configure_and_save;
     use crate::database::{self, DbState};
     use rusqlite::Connection;
     use std::path::PathBuf;
@@ -159,9 +160,19 @@ mod tests {
     /// already use for this purpose (e.g. its `http://127.0.0.1:1` seeds).
     const INERT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:1";
 
-    #[test]
+    // #470 PR 4: `#[tokio::test]`, not `#[test]` -- the one new step this
+    // PR adds (the openrouter credential write below) calls the real
+    // `ai_configure_and_save` tauri command, which is `async fn` (it's the
+    // same command `ai/connections.rs`'s own `#[tokio::test]`-annotated
+    // tests already call this exact way, e.g.
+    // `test_venice_save_must_not_steal_default_from_foreign_provider`).
+    // Every pre-existing call in this function (`create_local_agent`,
+    // `upsert_agent`, `database::*`) is a plain sync fn -- calling a sync
+    // fn from inside an async fn body needs no `.await` and behaves
+    // identically to before; only the one new call needed the switch.
+    #[tokio::test]
     #[ignore] // Run manually / as its own CI step -- see module doc comment.
-    fn seed_journey_fixture() {
+    async fn seed_journey_fixture() {
         // This file is a lib unit test, not a `tests/*.rs` integration
         // test, so `get_pane_root()`'s own `#[cfg(test)]` panic guard
         // (database.rs) IS compiled in and active for this binary -- but
@@ -316,6 +327,140 @@ mod tests {
             "crew candidate must share Scout's runtime_type -- a different, unconnected runtime \
              would never surface in NewSessionSheet's picker at all"
         );
+
+        // Step 2c (#470 PR 4): the THIRD seeded agent, "Lumen" -- needed
+        // only by the `generate-an-image` journey. §39.2's Settings -> AI
+        // -> Image generation Provider dropdown is empty until a
+        // CONNECTED OpenRouter or Venice agent exists ("Only connected
+        // providers that offer image models are listed" --
+        // Settings.svelte); Scout/Juno are both 'ollama', which §39.1
+        // deliberately excludes (Ollama has no HTTP image API). Two parts,
+        // both via real command paths, never raw SQL:
+        //
+        //   (a) `ai_configure_and_save("openrouter", ...)` -- the SAME
+        //   command `ai_configure_and_save`'s own existing tests call
+        //   (connections.rs) and the real Save button in Settings ->
+        //   Provider Connections calls. Reed's #512 finding (PR 4 scope
+        //   doc, § "PR 4"): for "openrouter"/"anthropic" this writes the
+        //   keychain credential + a `{runtime}_configured_at` marker and
+        //   makes NO network call (`fetch_oc_agent_model` is only reached
+        //   on the "openclaw" arm) -- so the fake key below is never sent
+        //   anywhere, same safety connect-anthropic/connect-venice's own
+        //   never-click-Test/Add discipline already relies on, just
+        //   reached through a different command.
+        //
+        //   (b) `upsert_agent` with `runtime_type: "openrouter"` -- same
+        //   mechanism Juno (above) already uses for a non-default second
+        //   agent, never `create_local_agent` again (would steal Scout's
+        //   `is_default`).
+        //
+        // Deliberately NON-FATAL, unlike every seed step above: this is
+        // the FIRST fixture step in this file to need a REAL (non-mock)
+        // OS keychain round trip -- `write_provider_key`
+        // (credential_migration.rs) always goes through `RealKeychain`
+        // (`keychain.rs`'s `MockKeychain`/`KEYCHAIN_OVERRIDE` test-double
+        // path is `#[cfg(test)]`-gated OUT of a real `pane` binary, same
+        // as every other provider's credential write), which on Linux is
+        // `keyring::Entry` over the D-Bus Secret Service
+        // (`sync-secret-service`, Cargo.toml) -- a service this repo's CI
+        // has never had to start before now (Scout/Juno are both
+        // credential-free `ollama` rows). The CI workflow steps this PR
+        // adds (`.github/workflows/e2e-linux.yml`/`journeys.yml`, "Start
+        // D-Bus session + unlock a real Secret Service") start one and
+        // were verified end-to-end in a throwaway Ubuntu container before
+        // this PR shipped (see the PR description/handoff report for the
+        // exact repro) -- but a CI environment is not a guarantee the way
+        // a pure-Rust unit-tested function is, and this is the one new
+        // dependency this whole PR introduces that nothing else in the
+        // repo has ever exercised. The CI workflow steps this PR adds
+        // (`.github/workflows/e2e-linux.yml`/`journeys.yml`, "Install
+        // and start gnome-keyring") follow the exact recipe the
+        // `dbus-secret-service` crate's own CI uses (github.com/
+        // open-source-cooperative/dbus-secret-service,
+        // `.github/workflows/ci.yaml`) -- `gnome-keyring-daemon
+        // --components=secrets --daemonize --unlock`, no `dbus-launch`/
+        // `dbus-run-session` needed, since a GitHub-hosted ubuntu-latest
+        // runner already has a systemd user session bus running for
+        // `gnome-keyring-daemon` to register against. **Not yet proven
+        // against this repo's own CI at the time this comment was
+        // written** -- see this PR's own handoff report / PR thread for
+        // the actual run result once one exists; don't take this
+        // comment's existence as proof by itself. If it fails anyway
+        // (dead D-Bus session, no Secret Service registered, etc.), this
+        // step logs a clear warning and the seed step CONTINUES --
+        // Scout, Juno, and
+        // every journey that depends only on them (create-an-agent,
+        // connect-anthropic, connect-venice, captain-and-crew,
+        // create-a-sheet, schedule-a-job) must never be taken down by a
+        // problem specific to generate-an-image's own new prerequisite.
+        // `generate-an-image` itself then fails cleanly later (its own
+        // Image generation provider dropdown stays empty, same as any
+        // disconnected-provider state) -- reported like any other journey
+        // failure, never silently, and never by panicking this shared
+        // fixture.
+        match ai_configure_and_save(
+            "openrouter".to_string(),
+            // Placeholder-looking, never sent anywhere -- see (a) above.
+            Some("sk-or-test-fixture-0000000000000000".to_string()),
+            None,
+            None,
+            None,
+            app.state::<DbState>(),
+        )
+        .await
+        {
+            Ok(_) => {
+                let image_gen_agent = upsert_agent(
+                    CreateAgentRequest {
+                        name: "Lumen".to_string(),
+                        role: None,
+                        description: None,
+                        model: Some("deepseek/deepseek-chat".to_string()), // CI-ALLOW: hardcoded-model
+                        is_default: None,
+                        workspace_path: None,
+                        source: Some("ai_created".to_string()),
+                        runtime_type: Some("openrouter".to_string()),
+                    },
+                    app.state::<DbState>(),
+                )
+                .expect("seed_journey_fixture: upsert_agent (Lumen, openrouter) failed");
+
+                assert!(
+                    !image_gen_agent.is_default,
+                    "Lumen must NOT be is_default -- Scout must stay the pre-selected captain"
+                );
+                assert!(
+                    image_gen_agent.is_active,
+                    "Lumen must be is_active=1 (ai_agents table DEFAULT)"
+                );
+                assert_eq!(
+                    image_gen_agent.runtime_type.as_deref(),
+                    Some("openrouter"),
+                    "Lumen must carry runtime_type='openrouter' -- generate-an-image's whole \
+                     prerequisite"
+                );
+                eprintln!(
+                    "[seed_journey_fixture] seeded ai_agents row: id={} name={} is_default={} \
+                     is_active={} runtime_type={:?} (db={test_db}) -- openrouter connected",
+                    image_gen_agent.id,
+                    image_gen_agent.name,
+                    image_gen_agent.is_default,
+                    image_gen_agent.is_active,
+                    image_gen_agent.runtime_type,
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[seed_journey_fixture] WARNING: ai_configure_and_save(\"openrouter\") failed \
+                     -- {e}. generate-an-image's third agent (Lumen) was NOT seeded; that journey \
+                     will fail cleanly (empty Image generation provider dropdown) and is reported \
+                     like any other journey failure. Every other journey in this fixture (Scout/ \
+                     Juno-dependent) is unaffected -- this failure does not panic the shared seed \
+                     step. Likely cause on Linux CI: no reachable D-Bus Secret Service session \
+                     (see this match arm's own doc comment above)."
+                );
+            }
+        }
 
         // Step 3: ollama_endpoint -- a plain ai_settings write, the same
         // lighter-weight mechanism dozens of existing unit tests already

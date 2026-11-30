@@ -69,6 +69,8 @@
 // six steps (nothing here scrolls); flagged, not solved, here and in the
 // spec.
 import type { TauriPage } from '@srsholmes/tauri-playwright';
+import { universalFill } from './_fill';
+import { imageAwareIsVisible } from './_image';
 
 export type Rect = { x: number; y: number; width: number; height: number };
 
@@ -220,8 +222,35 @@ function wrapLocator(locator: AnyLocator, touched: TouchedElement[], kind: 'acti
       const name = String(prop);
       if (LOCATOR_METHODS.has(name)) {
         return async (...args: unknown[]) => {
-          const result = await (orig as (...a: unknown[]) => unknown).apply(target, args);
           const resolveExpr = resolveExprFor(target);
+          // #470 PR 547: `fill` is generalized here, not forwarded to the
+          // real `TauriLocator.fill` -- see `_fill.ts`'s own header for
+          // why the real one (both the plain-selector path, which hits
+          // the same broken plugin command `withTouchedElementRecording`
+          // special-cases below, AND this locator's own `_jsFind`
+          // fallback script) throws on anything that isn't an
+          // `HTMLInputElement`. `result` stays `undefined` -- `fill`'s
+          // real return type is `Promise<void>` already, so no caller
+          // observes a difference. The `touched.push` below runs exactly
+          // as it did before this PR, against the SAME `resolveExpr` --
+          // rule 3 (still recorded for frame derivation) holds unchanged.
+          // #470 PR 547: `isVisible` is generalized here too, the same
+          // way `fill` is above -- see `_image.ts`'s own header for why
+          // (a broken `<img>` is still "visible" by the plugin's real
+          // definition; `naturalWidth > 0` is the extra rule). Every
+          // non-`<img>` target's result is unchanged -- `imageAwareIsVisible`
+          // only ever narrows a `true` from the real command, and only for
+          // an `<img>`.
+          const result =
+            name === 'fill'
+              ? await universalFill(target.page, resolveExpr, String(args[0]))
+              : name === 'isVisible'
+                ? await imageAwareIsVisible(
+                    () => (orig as (...a: unknown[]) => Promise<boolean>).apply(target, args),
+                    target.page,
+                    resolveExpr,
+                  )
+                : await (orig as (...a: unknown[]) => unknown).apply(target, args);
           touched.push({
             label: String(target.selector ?? name),
             kind,
@@ -264,12 +293,36 @@ export function withTouchedElementRecording(
       const name = String(prop);
       if (DIRECT_METHODS.has(name)) {
         return async (...args: unknown[]) => {
-          const result = await (orig as (...a: unknown[]) => unknown).apply(target, args);
           const selector = String(args[0]);
+          // #470 PR 547: same generalization as `wrapLocator` above, for
+          // the plain `tauriPage.fill(selector, text)` call shape every
+          // journey today actually uses (e.g.
+          // `generate-an-image.journey.ts`'s `textarea.message-input`
+          // step) -- see `_fill.ts`'s header for the real `fill`
+          // command's `HTMLInputElement`-only bug this replaces, and why
+          // the replacement still goes through `target.evaluate` (a
+          // method this proxy doesn't otherwise intercept) rather than
+          // the real `fill`/`type_text` commands.
+          const resolveExpr = `document.querySelector(${JSON.stringify(selector)})`;
+          // #470 PR 547: same `isVisible` generalization as `wrapLocator`
+          // above, for the plain `tauriPage.isVisible(selector)` call shape
+          // -- the exact shape `generate-an-image.journey.ts`'s merged
+          // 'ask-for-an-image' check uses on
+          // `.message-attachments img.attachment-image`. See `_image.ts`.
+          const result =
+            name === 'fill'
+              ? await universalFill(target, resolveExpr, String(args[1]))
+              : name === 'isVisible'
+                ? await imageAwareIsVisible(
+                    () => (orig as (...a: unknown[]) => Promise<boolean>).apply(target, args),
+                    target,
+                    resolveExpr,
+                  )
+                : await (orig as (...a: unknown[]) => unknown).apply(target, args);
           touched.push({
             label: selector,
             kind,
-            measure: () => measureTouched(target, `document.querySelector(${JSON.stringify(selector)})`),
+            measure: () => measureTouched(target, resolveExpr),
           });
           return result;
         };

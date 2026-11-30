@@ -3339,7 +3339,11 @@
                     Connect OpenRouter or Venice to generate images.
                   </div>
                 {:else}
-                  <select class="select-input" value={igProvider}
+                  <!-- #470 PR 4 (generate-an-image journey, §25.13 rule 4
+                       spec touch -- docs/spec/runtime.md §39.2): the only
+                       `data-testid` this PR adds. No other attribute, no
+                       behavior change. -->
+                  <select class="select-input" data-testid="image-gen-provider-select" value={igProvider}
                     onchange={(e) => handleIgProviderChange((e.target as HTMLSelectElement).value)}>
                     <option value="">Select a provider...</option>
                     {#each igProviderOptions as opt}
@@ -3381,6 +3385,7 @@
                       selectedModel={igModel}
                       placeholder="Search models..."
                       onSelect={handleIgModelSelect}
+                      testId="image-gen-model-search-input"
                     />
                   {/if}
                 </div>

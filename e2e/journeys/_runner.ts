@@ -43,6 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from '../fixtures';
 import { captureAndValidateScreenshot } from '../helpers/screenshot';
 import { deriveStepFrame, withTouchedElementRecording, type TouchedElement } from './_frame';
+import { hashImageFile, assertConsecutiveImagesDiffer, type HashedStep } from './_consecutive_images';
 import type { TauriPage } from '@srsholmes/tauri-playwright';
 
 // Resolved from import.meta.url, not __dirname -- same reason
@@ -185,6 +186,12 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
   // passing journey as failed).
   fs.rmSync(path.join(outDir, 'failure.json'), { force: true });
   const manifestSteps: ManifestStep[] = [];
+  // §25.13 rule 15: tracks the immediately preceding step's screenshot
+  // hash, so each new step's own hash can be compared against it --
+  // `null` until the first step's screenshot has been written, exactly
+  // mirroring `assertConsecutiveImagesDiffer`'s own "nothing to compare
+  // against yet" first-step case (`_consecutive_images.ts`).
+  let previousStepImage: HashedStep | null = null;
 
   for (const [i, step] of journey.steps.entries()) {
     await test.step(step.name, async () => {
@@ -254,6 +261,19 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
         // already padded (and clipped to the viewport) before returning.
         const frame = await deriveStepFrame(tauriPage, step.name, touched);
         await captureAndValidateScreenshot(tauriPage, path.join(outDir, image), {}, { rect: frame, paddingPx: 0 });
+
+        // §25.13 rule 15, right after the screenshot is written (the same
+        // bytes a reader/the docs page will actually see) -- a journey
+        // never opts into this, the same posture as the general
+        // "image loaded" check (§25.13 image-loaded rule) and `fill`
+        // (rule 14). Throws, naming both steps, INSIDE this try block --
+        // same failure path as any other step error below: writes
+        // failure.json, takes a best-effort failure screenshot, and fails
+        // the run.
+        const hash = hashImageFile(fs.readFileSync(path.join(outDir, image)));
+        assertConsecutiveImagesDiffer(previousStepImage, { name: step.name, hash });
+        previousStepImage = { name: step.name, hash };
+
         manifestSteps.push({
           index: i + 1,
           name: step.name,
