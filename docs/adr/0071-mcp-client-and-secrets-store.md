@@ -31,7 +31,7 @@ If we did not decide: each integration (GitHub, Events, Mail) would invent its o
 11. **Taint remembers its source.** Service-authored text (tool descriptions and results) is untrusted and taints the turn, like a web page. A tainted turn still cannot change existing Pane data. In addition, it cannot use an acting or deleting tool on any service other than the one its untrusted content came from.
 12. **Background jobs act only where the user said they may.** One switch per connection, off by default. Tools labelled deletes always wait for the user in a background job. A blocked job raises a Pane-drawn card and a bell notification with an Allow button; there is no popup.
 13. **Any agent in any session may use a connection, OpenClaw agents included.** The call runs in Pane with Pane's secret; nothing new crosses the gateway wire (ADR-0067).
-14. **OAuth without a Pane server.** Authorization code with PKCE and a loopback redirect. Pane identifies itself with one static public file on paneapp.ai where the service supports that, and falls back to dynamic registration (deprecated upstream, kept for services on the older protocol revision), then to a client id the user pastes.
+14. **OAuth without a Pane server.** Authorization code with PKCE and a loopback redirect. Pane identifies itself with one static public file on paneapp.ai where the service supports that, and falls back to dynamic registration (deprecated upstream, used only when the service's authorization server does not support that file), then to a client id the user pastes.
 15. **No prompt on use.** No Touch ID or password prompt gates a secret; unattended jobs must be able to run. No rule in code blocks any kind of secret; what goes in is the user's choice.
 
 ## Consequences
