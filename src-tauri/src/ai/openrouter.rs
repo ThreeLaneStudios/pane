@@ -2620,7 +2620,7 @@ mod venice_tests {
 /// Each test calls the REAL provider-specific wrapper function (not the
 /// generic `resolve_test_base_url` already covered in
 /// `ai::provider::provider_base_url_resolver_tests`) — this is what proves
-/// each of the 17 call sites' own entry point, not just the shared
+/// each of the 26 call sites' own entry point, not just the shared
 /// plumbing underneath it.
 #[cfg(test)]
 mod per_provider_redirect_tests {

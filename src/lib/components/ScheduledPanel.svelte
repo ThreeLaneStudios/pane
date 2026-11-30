@@ -228,6 +228,30 @@
     frequency: 'daily' | 'hourly' | 'weekly';
     time: string;
     kind?: 'heartbeat';
+    /**
+     * #477 pass 1: required inline icon markup — one or more SVG shape
+     * elements (no outer `<svg>` wrapper), viewBox `0 0 24 24`, matching
+     * the left menu's icon family exactly: stroke-width 2, round
+     * linecap/linejoin, no fill, single colour (see Sidebar.svelte's
+     * `.nav-item svg` icons, e.g. the Calendar/Trash/Home glyphs at
+     * ~Sidebar.svelte:818-877). Rendered via `{@html preset.icon}` at
+     * BOTH render sites that iterate PRESETS (the Jobs panel empty-state
+     * tiles and the New job modal's "Start from" cards) — this field is
+     * the single source of truth; neither site hardcodes a fallback
+     * glyph of its own any more (both used to render an identical
+     * placeholder dot, `<circle cx="12" cy="12" r="3"/>`, independently).
+     * `{@html}` is safe here because the value is always one of our own
+     * compile-time string literals below, never user input — same
+     * pattern ShHeaderMenu.svelte's `typeGlyphMarkup()` already uses for
+     * its column-type glyphs.
+     *
+     * The icon chosen below per preset is PASS 1's *default* pick from
+     * the candidate set Matt is choosing between (see the #477 PR body /
+     * `/tmp/477-icons-report.md` for the full candidate list and
+     * rationale) — not yet final. Pass 2 swaps in whichever candidate
+     * Matt picks.
+     */
+    icon: string;
   }
 
   const PRESETS: Preset[] = [
@@ -239,6 +263,9 @@
         'Every morning, list what\u2019s due today and this week across my projects, flag anything overdue, and summarize what changed in my notes since yesterday. Keep it under 150 words and end with the one thing I should do first.',
       frequency: 'daily',
       time: '07:00',
+      // Candidate A (wired default) — Feather "sunrise". Alternatives:
+      // "sun" and "sunset" — see /tmp/477-icons-report.md.
+      icon: '<path d="M17 18a5 5 0 0 0-10 0"/><line x1="12" y1="2" x2="12" y2="9"/><line x1="4.22" y1="10.22" x2="5.64" y2="11.64"/><line x1="1" y1="18" x2="3" y2="18"/><line x1="21" y1="18" x2="23" y2="18"/><line x1="18.36" y1="11.64" x2="19.78" y2="10.22"/><line x1="23" y1="22" x2="1" y2="22"/><polyline points="8 6 12 2 16 6"/>',
     },
     {
       id: 'check-in',
@@ -248,6 +275,9 @@
       frequency: 'hourly',
       time: '09:00',
       kind: 'heartbeat',
+      // Candidate A (wired default) — Feather "clock". Alternatives:
+      // "watch" and "alarm-clock" — see /tmp/477-icons-report.md.
+      icon: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
     },
     {
       id: 'weekly-review',
@@ -256,6 +286,12 @@
       brief: 'Review this week: what got done, what slipped, and sketch next week\u2019s plan. Keep it concise.',
       frequency: 'weekly',
       time: '09:00',
+      // Candidate A (wired default) — Lucide "list-checks" (NOT Feather's
+      // "check-square" — that path is identical to the left menu's own
+      // "All Tasks" nav icon, which Matt's ruling bars from reuse just
+      // like the bell/calendar). Alternatives: "clipboard-list" and
+      // plain "clipboard" — see /tmp/477-icons-report.md.
+      icon: '<path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/>',
     },
     {
       id: 'custom',
@@ -264,6 +300,10 @@
       brief: '',
       frequency: 'daily',
       time: '09:00',
+      // Candidate A (wired default) — Lucide "pencil" (classic diagonal
+      // pencil). Alternatives: Feather "edit-2" and "edit-3" — see
+      // /tmp/477-icons-report.md.
+      icon: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
     },
   ];
 
@@ -656,7 +696,7 @@
       {#each PRESETS as preset (preset.id)}
         <button class="q" type="button" onclick={() => selectPreset(preset)} data-testid="preset-card-{preset.id}">
           <span class="qi">
-            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/></svg>
+            <svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{@html preset.icon}</svg>
           </span>
           <span class="q-body">
             <b>{preset.name}</b>
@@ -911,7 +951,7 @@
           <div class="presets">
             {#each PRESETS as preset (preset.id)}
               <button class="pc" class:on={selectedPresetId === preset.id} type="button" onclick={() => selectPreset(preset)} data-testid="modal-preset-{preset.id}">
-                <span class="qi"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/></svg></span>
+                <span class="qi"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{@html preset.icon}</svg></span>
                 <b>{preset.name}</b>
                 <span>{preset.subtitle}</span>
               </button>
@@ -1345,11 +1385,16 @@
   }
   .q:hover { border-color: rgba(0, 228, 228, 0.4); background: var(--surface-2); }
   .q .qi {
+    /* #477: was background var(--accent-soft)/color var(--accent) — a
+       leftover from when this held only a decorative placeholder dot.
+       Now it renders a real preset icon; Matt's ruling is "no colour",
+       "the muted colour the tiles already use" — matching .pc .qi's
+       unselected-state muted treatment below instead. */
     width: 30px;
     height: 30px;
     border-radius: 7px;
-    background: var(--accent-soft);
-    color: var(--accent);
+    background: var(--surface-3);
+    color: var(--fg-3);
     display: flex;
     align-items: center;
     justify-content: center;
