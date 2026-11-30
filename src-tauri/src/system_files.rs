@@ -937,7 +937,9 @@ fn openrouter_validate_url() -> String {
             return u;
         }
     }
-    "https://openrouter.ai/api/v1/auth/key".to_string()
+    // #512: resolver-backed — was a bare literal fallback with no debug-
+    // build override reachable from a compiled app until this PR.
+    format!("{}/auth/key", crate::ai::openrouter::openrouter_api_base())
 }
 
 #[cfg(test)]
@@ -957,7 +959,11 @@ fn anthropic_validate_url() -> String {
             return u;
         }
     }
-    "https://api.anthropic.com/v1/models?limit=1".to_string()
+    // #512: resolver-backed — same note as openrouter_validate_url above.
+    format!(
+        "{}/v1/models?limit=1",
+        crate::ai::anthropic::anthropic_api_base()
+    )
 }
 
 /// Validate OpenRouter API key by calling auth endpoint

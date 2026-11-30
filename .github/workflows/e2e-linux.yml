@@ -173,7 +173,7 @@ jobs:
       # `cargo test` sweep (ci.yml); invoked explicitly here via
       # --ignored.
       # #470 PR 4: started before the seed step (which writes
-      # MOCK_OLLAMA_ENDPOINT into the seeded ollama_endpoint setting) and
+      # PANE_TEST_OLLAMA_BASE_URL into the seeded ollama_endpoint setting) and
       # before Pane launches -- order matters so the seed step has the
       # mock's real bound port to write, and so the one unconditional
       # startup dial (lib.rs's eager ModelRegistry populate) has
@@ -193,7 +193,7 @@ jobs:
           for i in $(seq 1 20); do
             PORT=$(grep -oE 'MOCK_OLLAMA_PORT=[0-9]+' /tmp/mock-ollama.log | cut -d= -f2)
             if [ -n "$PORT" ]; then
-              echo "MOCK_OLLAMA_ENDPOINT=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "PANE_TEST_OLLAMA_BASE_URL=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
               echo "✅ mock Ollama listening on :${PORT}"
               break
             fi
@@ -279,7 +279,7 @@ jobs:
             exit 1
           fi
 
-      # #470 PR 4: reads MOCK_OLLAMA_ENDPOINT (set by the step above) and
+      # #470 PR 4: reads PANE_TEST_OLLAMA_BASE_URL (set by the step above) and
       # seeds that as the ollama_endpoint setting instead of the inert
       # 127.0.0.1:1 address -- additive env override in
       # seed_journey_fixture.rs, PR 3's own smoke-only invocation of this

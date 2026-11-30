@@ -1850,7 +1850,7 @@ mod tests {
 
         // NOTE: the base-URL override is read INSIDE the closure (at call time, not
         // build time) — clearing it must happen AFTER embed_fn() runs, or the second
-        // call falls through to the real `https://api.venice.ai` default.
+        // call falls through to the real Venice production default.
         let vec_result = embed_fn("hello venice");
         crate::test_clear_venice_embed_base();
         let vec = vec_result.expect("venice embed_fn should succeed against the mock");

@@ -7746,6 +7746,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                 // VENICE_API_BASE, RequestOrigin::Venice, and false for thread_id
                 // (no OC session persistence for Venice — §30.7.2).
                 AiProvider::Venice { api_key, include_system_prompt } => {
+                    let venice_base = super::openrouter::venice_api_base();
                     super::openrouter::stream_openrouter(
                         &app_handle,
                         &sid,
@@ -7753,7 +7754,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         &model,
                         request_messages.clone(),
                         &tools,
-                        Some(super::openrouter::VENICE_API_BASE),
+                        Some(venice_base.as_str()),
                         super::openrouter::RequestOrigin::Venice,
                         None, // No thread_id for Venice (§30.7.2)
                         None, // No DB needed — plain TLS client, no gateway lookup
@@ -7873,6 +7874,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         // (no OC session persistence for Venice — §30.7.2). Identical to
                         // the primary-dispatch arm above and the fallback-retry arm below.
                         AiProvider::Venice { api_key, include_system_prompt } => {
+                            let venice_base = super::openrouter::venice_api_base();
                             super::openrouter::stream_openrouter(
                                 &app_handle,
                                 &sid,
@@ -7880,7 +7882,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 &model,
                                 request_messages.clone(),
                                 &tools,
-                                Some(super::openrouter::VENICE_API_BASE),
+                                Some(venice_base.as_str()),
                                 super::openrouter::RequestOrigin::Venice,
                                 None, // No thread_id for Venice (§30.7.2)
                                 None, // No DB needed — plain TLS client, no gateway lookup
@@ -8024,6 +8026,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 .map(|(t, tc, sig)| (t, tc, None::<String>, sig)),
                                 // Error already carries (error_msg, partial_text) via StreamAnthropicError (#1554).
                                 AiProvider::Venice { api_key, include_system_prompt } => {
+                                    let venice_base = super::openrouter::venice_api_base();
                                     super::openrouter::stream_openrouter(
                                         &app_handle,
                                         &sid,
@@ -8031,7 +8034,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         &fallback_model,
                                         request_messages.clone(),
                                         &tools,
-                                        Some(super::openrouter::VENICE_API_BASE),
+                                        Some(venice_base.as_str()),
                                         super::openrouter::RequestOrigin::Venice,
                                         None,
                                         None,
@@ -9560,6 +9563,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                 .map(|(t, tc, sig)| (t, tc, None::<String>, sig))
                 .map_err(|e| (e, String::new())),
                 AiProvider::Venice { api_key, include_system_prompt } => {
+                    let venice_base = super::openrouter::venice_api_base();
                     super::openrouter::stream_openrouter(
                         &app_handle,
                         &sid,
@@ -9567,7 +9571,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         &model,
                         summary_messages,
                         &[],
-                        Some(super::openrouter::VENICE_API_BASE),
+                        Some(venice_base.as_str()),
                         super::openrouter::RequestOrigin::Venice,
                         None, // No thread_id (§30.7.2)
                         None,

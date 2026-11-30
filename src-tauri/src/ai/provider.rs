@@ -253,6 +253,190 @@ use crate::database::DbState;
 use std::time::Duration;
 use tokio::time::timeout;
 
+// ---------------------------------------------------------------------------
+// #512 — hosted-provider base-URL resolver
+// ---------------------------------------------------------------------------
+//
+// Root cause (Reed's audit, `docs/audits/2026-11-29-scope-provider-base-url-
+// override.md`): every existing provider test seam in this codebase is a
+// `#[cfg(test)]` thread_local carve-out — compiled only inside `cargo test`,
+// invisible to a launched `pane` binary. A journey driving the real,
+// compiled app therefore had no way to point OpenRouter/Venice/Anthropic/
+// Brave at a mock server, because the override code itself didn't exist
+// outside unit-test builds. This resolver is the other kind: a
+// `#[cfg(debug_assertions)]` env-var read, the same convention §25.13/#487
+// already established for `get_pane_root()`/`get_db_path()`/`service_name()`/
+// `get_install_uuid_path()`. It compiles into any debug build (including the
+// e2e app binary a journey launches) and compiles completely out of a
+// release build.
+//
+// This module is the resolver's home — every provider-specific wrapper
+// (`ai::openrouter::openrouter_api_base()`/`venice_api_base()`,
+// `ai::anthropic::anthropic_api_base()`, `ai::web::brave_api_url()`'s
+// fallback) calls `resolve_test_base_url()` below, never reads
+// `std::env::var` directly. Each provider's own file is the one place its
+// `PANE_TEST_*_BASE_URL` switch and production-default literal are allowed
+// to live — see `scripts/ci-guards/check-provider-base-url-resolver.sh`,
+// the regrowth guard that fails CI if a provider's hardcoded address shows
+// up anywhere else.
+
+/// Pure selection logic — no I/O, no env access. Given an optional raw
+/// override string and the provider's production default, decides which one
+/// wins. Split out from `resolve_test_base_url()` below specifically so it's
+/// unit-testable with zero `std::env::var` race risk (parallel test threads
+/// never share process env state through this function).
+///
+/// "Empty is not zero" (#3057, the same discipline `get_pane_root()` already
+/// established for `PANE_TEST_ROOT`): a *set-but-empty* override must be
+/// refused exactly like an unset one, never silently resolved to `""` — a
+/// bare `""` base would turn `format!("{}/models", base)` into a relative
+/// `/models` path instead of erroring loudly or hitting the real provider.
+pub(crate) fn select_base_url(raw_override: Option<&str>, production_default: &str) -> String {
+    match raw_override {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => production_default.to_string(),
+    }
+}
+
+/// Resolves one hosted provider's base URL/endpoint. `env_var` is that
+/// provider's own `PANE_TEST_<PROVIDER>_BASE_URL` switch name (#512 Matt
+/// ruling 4); `production_default` is the real literal this function falls
+/// through to whenever the switch is unset, empty, or compiled out.
+///
+/// Gated behind `#[cfg(debug_assertions)]` (#512 Matt ruling 3, same
+/// convention as #487/§25.13's four functions) — this whole block, env read
+/// included, compiles out of a release build. A release binary has no code
+/// path that reads any `PANE_TEST_*_BASE_URL` switch at all, and always
+/// resolves to `production_default`. Caught by the existing #487 G9 release
+/// scan (`scripts/check-no-test-hooks-in-binary.sh`) automatically — it
+/// matches on the `PANE_TEST_` name prefix, not an enumerated list, so a new
+/// switch added this same way needs no scan-script update.
+pub(crate) fn resolve_test_base_url(
+    env_var: &'static str,
+    production_default: &'static str,
+) -> String {
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(v) = std::env::var(env_var) {
+            return select_base_url(Some(&v), production_default);
+        }
+    }
+    production_default.to_string()
+}
+
+#[cfg(test)]
+mod provider_base_url_resolver_tests {
+    use super::*;
+    use serial_test::serial;
+
+    // --- select_base_url: pure, no env, no I/O ---------------------------
+
+    #[test]
+    fn select_base_url_none_returns_default() {
+        assert_eq!(
+            select_base_url(None, "https://example.com/api/v1"),
+            "https://example.com/api/v1"
+        );
+    }
+
+    #[test]
+    fn select_base_url_empty_string_returns_default_not_empty() {
+        // #3057 "empty is not zero": Some("") must NOT win.
+        assert_eq!(
+            select_base_url(Some(""), "https://example.com/api/v1"),
+            "https://example.com/api/v1"
+        );
+    }
+
+    #[test]
+    fn select_base_url_set_returns_override_verbatim() {
+        assert_eq!(
+            select_base_url(Some("http://127.0.0.1:9999"), "https://example.com/api/v1"),
+            "http://127.0.0.1:9999"
+        );
+    }
+
+    #[test]
+    fn select_base_url_override_never_trailing_slash_normalized_here() {
+        // Normalization (trim_end_matches('/')) is each call site's own job
+        // (already present at the `_at` fetch sites) — this function must
+        // return the override byte-for-byte, no smuggled-in behavior.
+        assert_eq!(
+            select_base_url(Some("http://127.0.0.1:9999/"), "https://example.com/api/v1"),
+            "http://127.0.0.1:9999/"
+        );
+    }
+
+    // --- resolve_test_base_url: the gated env-read wrapper ----------------
+    //
+    // These three touch real process env state, so they're `#[serial]`-
+    // grouped with an RAII guard that restores the prior value on panic —
+    // the same discipline `docs/spec/testing.md`'s `PANE_TEST_ROOT`-touching
+    // test group already uses, and the actual proof this PR's resolver
+    // needs: unlike every existing "unchanged default path" test (which
+    // never sets a `PANE_TEST_*_BASE_URL` and would pass identically if the
+    // resolver were reverted to a bare `&str` literal), these three WOULD
+    // fail on that revert — a literal constant can't read an env var at
+    // all, let alone override it. That's the actual regression this test
+    // group guards.
+    struct EnvVarGuard {
+        key: &'static str,
+        prior: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, prior }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    #[serial(pane_test_base_url_env)]
+    fn resolve_test_base_url_override_takes_effect() {
+        let _guard = EnvVarGuard::set("PANE_TEST_RESOLVER_SELFTEST_BASE_URL", "http://127.0.0.1:12345");
+        assert_eq!(
+            resolve_test_base_url("PANE_TEST_RESOLVER_SELFTEST_BASE_URL", "https://example.com/api/v1"),
+            "http://127.0.0.1:12345",
+            "a set override must win over the production default"
+        );
+    }
+
+    #[test]
+    #[serial(pane_test_base_url_env)]
+    fn resolve_test_base_url_empty_override_falls_through_to_default() {
+        let _guard = EnvVarGuard::set("PANE_TEST_RESOLVER_SELFTEST_BASE_URL", "");
+        assert_eq!(
+            resolve_test_base_url("PANE_TEST_RESOLVER_SELFTEST_BASE_URL", "https://example.com/api/v1"),
+            "https://example.com/api/v1",
+            "#3057: a set-but-empty override must be refused exactly like unset"
+        );
+    }
+
+    #[test]
+    #[serial(pane_test_base_url_env)]
+    fn resolve_test_base_url_unset_falls_through_to_default() {
+        std::env::remove_var("PANE_TEST_RESOLVER_SELFTEST_BASE_URL_UNSET");
+        assert_eq!(
+            resolve_test_base_url(
+                "PANE_TEST_RESOLVER_SELFTEST_BASE_URL_UNSET",
+                "https://example.com/api/v1"
+            ),
+            "https://example.com/api/v1"
+        );
+    }
+}
+
 
 // ==================== §29 Dual-Provider Routing ====================
 
@@ -505,7 +689,7 @@ pub(crate) async fn call_llm(
                 // RequestOrigin::Venice, and include_venice_system_prompt injection.
                 let provider_impl = super::openrouter::OpenRouterProvider::with_base_url(
                     api_key.clone(),
-                    super::openrouter::VENICE_API_BASE.to_string(),
+                    super::openrouter::venice_api_base(),
                     super::openrouter::RequestOrigin::Venice,
                 )
                 .with_venice_system_prompt(*include_system_prompt);

@@ -494,6 +494,25 @@ A second, general guard, `scripts/ci-guards/check-release-build-scan-coverage.sh
 
 **Known limit:** that general guard sees release builds in workflow `run:` steps and tracked scripts, and does not see builds invoked through a composite or reusable Action, a Makefile, or a Node script. Today's repo has no release build in any of those three shapes, so the guard covers everything that currently exists — the gap is about what could be added later in one of them.
 
+#### Hosted-provider base-URL resolver (#512)
+
+Before #512, a journey driving the real, compiled app had no way to point a hosted provider (OpenRouter, Venice, Anthropic, Brave Search) at a mock server: every existing provider test seam in this codebase was a `#[cfg(test)]` thread_local carve-out, compiled only inside `cargo test`, invisible to a launched `pane` binary. #512 adds the other kind — a `#[cfg(debug_assertions)]` env-var read, the same convention this section's "Shipped-build safety" subsection already established for `PANE_TEST_ROOT`/`PANE_TEST_MODE`/`PANE_TEST_DB`. It compiles into any debug build, including the e2e app binary a journey launches, and compiles completely out of a release build.
+
+One shared function, `ai::provider::resolve_test_base_url(env_var, production_default)`, is the resolver. Every hosted-provider call site reaches its base URL through a thin, provider-specific wrapper that calls it — `ai::openrouter::openrouter_api_base()` / `venice_api_base()`, `ai::anthropic::anthropic_api_base()`, `ai::web::brave_api_url()`'s fallback — never a bare literal or a direct `std::env::var` read at the call site itself. Each provider's own switch:
+
+- `PANE_TEST_OPENROUTER_BASE_URL`
+- `PANE_TEST_VENICE_BASE_URL`
+- `PANE_TEST_ANTHROPIC_BASE_URL`
+- `PANE_TEST_BRAVE_BASE_URL`
+
+A set-but-empty override is refused exactly like an unset one — never silently resolved to `""`, which would otherwise turn a `format!("{}/models", base)`-shaped call into a relative path instead of erroring loudly or hitting the real provider. Supabase is out of scope (not a chat/completion provider in this sense); Brave Search (web search) is folded in alongside the three chat providers.
+
+Gated behind `#[cfg(debug_assertions)]`: a release binary has no code path that reads any `PANE_TEST_*_BASE_URL` switch at all, and always resolves to the real literal. Caught by the existing G9 release scan (`scripts/check-no-test-hooks-in-binary.sh`) automatically, the same way as every other `PANE_TEST_*` switch — it matches on the name prefix, not an enumerated list.
+
+A regrowth guard, `scripts/ci-guards/check-provider-base-url-resolver.sh` (run by `.github/workflows/provider-base-url-resolver-guard.yml`, with its own permanent self-test, `scripts/ci-guards/test-provider-base-url-resolver-guard.sh`), fails CI if a hosted-provider address — with its request scheme, matching the exact shape a real request-URL literal has always carried in this codebase — is found anywhere in `src-tauri/src/` outside the resolver's own four files (the one place each literal is permitted to live, as the `production_default` argument to its own `resolve_test_base_url()` call) or a test file/directory. This is what stops a future call site from reintroducing a hardcoded literal with no override, the exact defect shape #512 itself fixed at several of the sites it converted.
+
+The pre-existing journeys mock-Ollama override, `MOCK_OLLAMA_ENDPOINT` (`seed_journey_fixture.rs`), is renamed to `PANE_TEST_OLLAMA_BASE_URL` for naming consistency with the family above, and now also goes through `resolve_test_base_url()`. This closes no active hole in a shipped build — `seed_journey_fixture.rs` is `#[cfg(test)]`-gated in its entirety and was never reachable from a release artifact — it's consistency and future-proofing, not a security fix. `.github/workflows/journeys.yml`, `.github/workflows/e2e-linux.yml`, and `scripts/ci/run-journeys-isolated.sh` are updated to the new name.
+
 #### Not covered yet
 
 Video walkthroughs, bots that explore the app freely, and a tool that lets an agent drive the app directly.

@@ -8,12 +8,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
-// OpenRouter API base URL (used as default for OpenRouter provider)
-const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
+// OpenRouter API base URL (used as default for OpenRouter provider).
+// #512: resolver-backed — `#[cfg(debug_assertions)]` honors
+// `PANE_TEST_OPENROUTER_BASE_URL` when set (debug/test builds only); a
+// release build always returns this literal. This file is the one place
+// this literal is allowed to live outside a test fixture — see
+// `scripts/ci-guards/check-provider-base-url-resolver.sh`.
+pub(crate) fn openrouter_api_base() -> String {
+    super::provider::resolve_test_base_url(
+        "PANE_TEST_OPENROUTER_BASE_URL",
+        "https://openrouter.ai/api/v1",
+    )
+}
 
-/// ADR-0065 D1: Venice API base URL. Stored as a constant (same shape as
-/// `OPENROUTER_API_BASE`), never in `ai_settings` — Venice's base URL is fixed.
-pub(crate) const VENICE_API_BASE: &str = "https://api.venice.ai/api/v1";
+/// ADR-0065 D1: Venice API base. Never stored in `ai_settings` — Venice's
+/// base URL is fixed, not user-configurable. #512: resolver-backed, same
+/// shape as `openrouter_api_base()` above — honors
+/// `PANE_TEST_VENICE_BASE_URL` in debug/test builds, always the literal
+/// default in a release build.
+pub(crate) fn venice_api_base() -> String {
+    super::provider::resolve_test_base_url(
+        "PANE_TEST_VENICE_BASE_URL",
+        "https://api.venice.ai/api/v1",
+    )
+}
 
 /// #2455 / ADR-0065 D1 — Routing discriminant for the OpenAI-shaped request path.
 ///
@@ -381,7 +399,7 @@ impl OpenRouterProvider {
     pub fn new(api_key: String) -> Self {
         Self {
             api_key,
-            base_url: OPENROUTER_API_BASE.to_string(),
+            base_url: openrouter_api_base(),
             origin: RequestOrigin::Other,
             model_registry: None,
             venice_include_system_prompt: false,
@@ -1018,7 +1036,15 @@ async fn stream_openrouter_inner<R: tauri::Runtime>(
         body["tool_choice"] = json!("auto");
     }
 
-    let effective_base_url = base_url.unwrap_or(OPENROUTER_API_BASE);
+    // #512: base_url is Option<&str>; openrouter_api_base() now returns an
+    // owned String (it may read PANE_TEST_OPENROUTER_BASE_URL at runtime, so
+    // it can no longer be a &'static str). map()/unwrap_or_else() instead of
+    // unwrap_or() is the minimal change that absorbs that type difference —
+    // every downstream use below (format!, .contains()) works identically
+    // on an owned String.
+    let effective_base_url = base_url
+        .map(|s| s.to_string())
+        .unwrap_or_else(openrouter_api_base);
 
     // D7: Venice 429 retry state — up to 3 attempts on Venice, once elsewhere.
     let max_venice_attempts: u32 = if origin == RequestOrigin::Venice { 3 } else { 1 };
@@ -2555,7 +2581,7 @@ mod venice_tests {
     fn test_with_venice_system_prompt_builder() {
         let p_false = OpenRouterProvider::with_base_url(
             "test-key".to_string(),
-            VENICE_API_BASE.to_string(),
+            venice_api_base(),
             RequestOrigin::Venice,
         )
         .with_venice_system_prompt(false);
@@ -2563,21 +2589,78 @@ mod venice_tests {
 
         let p_true = OpenRouterProvider::with_base_url(
             "test-key".to_string(),
-            VENICE_API_BASE.to_string(),
+            venice_api_base(),
             RequestOrigin::Venice,
         )
         .with_venice_system_prompt(true);
         assert!(p_true.venice_include_system_prompt, "flag must be true when set true");
     }
 
-    /// ADR-0065 D1: VENICE_API_BASE constant must be the correct value.
+    /// ADR-0065 D1 / #512: venice_api_base()'s default-path return value
+    /// (no PANE_TEST_VENICE_BASE_URL set) must be the correct value. This
+    /// is the "production behavior unchanged" half of #512's proof — see
+    /// `ai::provider::provider_base_url_resolver_tests` for the
+    /// override-takes-effect half, which is the one that would actually
+    /// fail if the resolver were reverted to a bare `&str` literal.
     #[test]
     fn test_venice_api_base_url_constant() {
         assert_eq!(
-            VENICE_API_BASE,
+            venice_api_base(),
             "https://api.venice.ai/api/v1",
-            "VENICE_API_BASE must match the ADR-0065 specified value"
+            "venice_api_base() must return the ADR-0065 specified value by default"
         );
+    }
+}
+
+/// #512 Matt proof requirement 3: "a test build redirects each provider to
+/// a local address — each, not one." These touch real process env state
+/// (same `std::env::var` the production code path reads), so they're
+/// `#[serial(...)]`-grouped with an RAII restore-on-panic guard, same
+/// discipline as `docs/spec/testing.md`'s `PANE_TEST_ROOT` test group.
+/// Each test calls the REAL provider-specific wrapper function (not the
+/// generic `resolve_test_base_url` already covered in
+/// `ai::provider::provider_base_url_resolver_tests`) — this is what proves
+/// each of the 17 call sites' own entry point, not just the shared
+/// plumbing underneath it.
+#[cfg(test)]
+mod per_provider_redirect_tests {
+    use super::*;
+    use serial_test::serial;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prior: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, prior }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    #[serial(pane_test_base_url_env)]
+    fn openrouter_api_base_honors_pane_test_override() {
+        let _guard = EnvVarGuard::set("PANE_TEST_OPENROUTER_BASE_URL", "http://127.0.0.1:18111");
+        assert_eq!(openrouter_api_base(), "http://127.0.0.1:18111");
+    }
+
+    #[test]
+    #[serial(pane_test_base_url_env)]
+    fn venice_api_base_honors_pane_test_override() {
+        let _guard = EnvVarGuard::set("PANE_TEST_VENICE_BASE_URL", "http://127.0.0.1:18222");
+        assert_eq!(venice_api_base(), "http://127.0.0.1:18222");
     }
 }
 
