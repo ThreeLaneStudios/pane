@@ -153,7 +153,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           # #3191 correction (C65, pass 2 follow-up): was '26', matching
           # every other Node job in this repo. On THIS job specifically —
