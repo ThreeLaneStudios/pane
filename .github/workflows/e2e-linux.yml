@@ -203,6 +203,59 @@ jobs:
             echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
           fi
 
+      # #470 PR 4 (generate-an-image): same wait-loop idiom as the mock
+      # Ollama step above, for the second mock this PR adds
+      # (e2e/journeys/mock-openrouter.mjs). Ephemeral port (`:0`), unlike
+      # Ollama's fixed 11434 -- see that file's own header comment for
+      # why (OpenRouter's connection card never displays an
+      # endpoint/base-URL anywhere, so no screenshot's correctness
+      # depends on this port's value). Routed through #515's resolver
+      # (`PANE_TEST_OPENROUTER_BASE_URL` -> `ai::provider::
+      # resolve_test_base_url` -> `ai::openrouter::openrouter_api_base()`)
+      # -- the exact same mechanism this step's own Ollama sibling above
+      # already uses for its provider, not a new one.
+      - name: Start mock OpenRouter endpoint
+        run: |
+          node e2e/journeys/mock-openrouter.mjs > /tmp/mock-openrouter.log 2>&1 &
+          echo $! > /tmp/mock-openrouter.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OPENROUTER_PORT=[0-9]+' /tmp/mock-openrouter.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "PANE_TEST_OPENROUTER_BASE_URL=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "✅ mock OpenRouter listening on :${PORT}"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then
+            echo "❌ mock OpenRouter did not report a port after 10s"; cat /tmp/mock-openrouter.log; exit 1
+          fi
+
+      # #470 PR 4 (generate-an-image): the fixture's new third seeded
+      # agent ("Lumen", seed_journey_fixture.rs) writes a credential via
+      # the real `ai_configure_and_save` command -> `RealKeychain` ->
+      # (on Linux) a Secret Service D-Bus round trip (`keyring` crate,
+      # `sync-secret-service` feature) -- nothing else this fixture has
+      # ever seeded needed one (Scout/Juno are both credential-free
+      # `ollama` rows). Recipe matches the `dbus-secret-service` crate's
+      # own CI exactly (github.com/open-source-cooperative/
+      # dbus-secret-service, .github/workflows/ci.yaml) -- no
+      # `dbus-launch`/`dbus-run-session` needed: a GitHub-hosted
+      # ubuntu-latest runner already has a systemd user session bus
+      # running, which `gnome-keyring-daemon` registers against on its
+      # own. The login password ('foobar') is arbitrary and never reused
+      # anywhere -- only that the login keyring ends up unlocked matters.
+      # Started once, here, for the whole job (daemonized, outlives this
+      # step) -- covers both the smoke job's own "Seed journey fixture"
+      # step below AND every later per-journey reseed inside
+      # run-journeys-isolated.sh, the same way Xvfb/the two mock servers
+      # above are each started once per job, not once per journey.
+      - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
+        run: |
+          sudo apt-get install -y gnome-keyring
+          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
       # starts clean"): Xvfb is started ONCE, here, and stays up for the
       # whole job -- it's the virtual DISPLAY, test infrastructure, not
@@ -400,6 +453,14 @@ jobs:
       - name: Stop mock Ollama
         if: always()
         run: kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
+
+      # #470 PR 4 (generate-an-image): parallel teardown for the second
+      # mock. gnome-keyring-daemon is not explicitly killed -- the whole
+      # runner VM is torn down with the job, same as how Xvfb's own pid
+      # file is the only process this job bothers to track by hand.
+      - name: Stop mock OpenRouter
+        if: always()
+        run: kill "$(cat /tmp/mock-openrouter.pid)" 2>/dev/null || true
 
       # ---------------------------------------------------------------
       # #470 PR 1 (publish1), round 2: build the REAL paneapp-ai site

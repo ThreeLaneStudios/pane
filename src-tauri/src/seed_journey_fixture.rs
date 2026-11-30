@@ -372,9 +372,23 @@ mod tests {
         // exact repro) -- but a CI environment is not a guarantee the way
         // a pure-Rust unit-tested function is, and this is the one new
         // dependency this whole PR introduces that nothing else in the
-        // repo has ever exercised. If it fails here anyway (dead D-Bus
-        // session, no Secret Service registered, etc.), this step logs a
-        // clear warning and the seed step CONTINUES -- Scout, Juno, and
+        // repo has ever exercised. The CI workflow steps this PR adds
+        // (`.github/workflows/e2e-linux.yml`/`journeys.yml`, "Install
+        // and start gnome-keyring") follow the exact recipe the
+        // `dbus-secret-service` crate's own CI uses (github.com/
+        // open-source-cooperative/dbus-secret-service,
+        // `.github/workflows/ci.yaml`) -- `gnome-keyring-daemon
+        // --components=secrets --daemonize --unlock`, no `dbus-launch`/
+        // `dbus-run-session` needed, since a GitHub-hosted ubuntu-latest
+        // runner already has a systemd user session bus running for
+        // `gnome-keyring-daemon` to register against. **Not yet proven
+        // against this repo's own CI at the time this comment was
+        // written** -- see this PR's own handoff report / PR thread for
+        // the actual run result once one exists; don't take this
+        // comment's existence as proof by itself. If it fails anyway
+        // (dead D-Bus session, no Secret Service registered, etc.), this
+        // step logs a clear warning and the seed step CONTINUES --
+        // Scout, Juno, and
         // every journey that depends only on them (create-an-agent,
         // connect-anthropic, connect-venice, captain-and-crew,
         // create-a-sheet, schedule-a-job) must never be taken down by a

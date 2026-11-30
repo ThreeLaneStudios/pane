@@ -203,6 +203,37 @@ jobs:
             echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
           fi
 
+      # #470 PR 4 (generate-an-image): second mock this PR adds -- see
+      # e2e-linux.yml's own identical step for the full reasoning
+      # (duplicated here by this file's own design, per its header
+      # comment).
+      - name: Start mock OpenRouter endpoint
+        run: |
+          node e2e/journeys/mock-openrouter.mjs > /tmp/mock-openrouter.log 2>&1 &
+          echo $! > /tmp/mock-openrouter.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OPENROUTER_PORT=[0-9]+' /tmp/mock-openrouter.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "PANE_TEST_OPENROUTER_BASE_URL=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "✅ mock OpenRouter listening on :${PORT}"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then
+            echo "❌ mock OpenRouter did not report a port after 10s"; cat /tmp/mock-openrouter.log; exit 1
+          fi
+
+      # #470 PR 4 (generate-an-image): see e2e-linux.yml's own identical
+      # step for the full reasoning (duplicated here by this file's own
+      # design). Started once for the whole job -- covers every
+      # per-journey reseed inside run-journeys-isolated.sh below.
+      - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
+        run: |
+          sudo apt-get install -y gnome-keyring
+          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
       # starts clean"): Xvfb is started ONCE, here, and stays up for the
       # whole job -- it's the virtual DISPLAY, test infrastructure, not
@@ -281,6 +312,7 @@ jobs:
             ["captain-and-crew"]="captain-and-crew"
             ["schedule-a-job"]="schedule-a-job"
             ["create-a-sheet"]="create-a-sheet"
+            ["generate-an-image"]="generate-an-image"
           )
 
           mkdir -p /tmp/journey-status
@@ -359,6 +391,10 @@ jobs:
       - name: Stop mock Ollama
         if: always()
         run: kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
+
+      - name: Stop mock OpenRouter
+        if: always()
+        run: kill "$(cat /tmp/mock-openrouter.pid)" 2>/dev/null || true
 
       # ---------------------------------------------------------------
       # Publish: at least one journey produced a page. Mint a WRITE
@@ -873,6 +909,37 @@ jobs:
             echo "❌ mock Ollama did not report a port after 10s"; cat /tmp/mock-ollama.log; exit 1
           fi
 
+      # #470 PR 4 (generate-an-image): see the `publish` job's own
+      # identical step above for the full reasoning (duplicated here by
+      # this file's own design).
+      - name: Start mock OpenRouter endpoint
+        run: |
+          node e2e/journeys/mock-openrouter.mjs > /tmp/mock-openrouter.log 2>&1 &
+          echo $! > /tmp/mock-openrouter.pid
+          PORT=""
+          for i in $(seq 1 20); do
+            PORT=$(grep -oE 'MOCK_OPENROUTER_PORT=[0-9]+' /tmp/mock-openrouter.log | cut -d= -f2)
+            if [ -n "$PORT" ]; then
+              echo "PANE_TEST_OPENROUTER_BASE_URL=http://127.0.0.1:${PORT}" >> "$GITHUB_ENV"
+              echo "✅ mock OpenRouter listening on :${PORT}"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then
+            echo "❌ mock OpenRouter did not report a port after 10s"; cat /tmp/mock-openrouter.log; exit 1
+          fi
+
+      # #470 PR 4 (generate-an-image): see the `publish` job's own
+      # identical step above for the full reasoning (duplicated here by
+      # this file's own design). Started once for the whole job --
+      # covers every per-journey reseed inside run-journeys-isolated.sh
+      # below.
+      - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
+        run: |
+          sudo apt-get install -y gnome-keyring
+          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+
       # #470 Coverage PR 1 fix pass 1 -- see the `publish` job's own
       # "Start virtual display (Xvfb)" step above for the full reasoning.
       # Xvfb here is test infrastructure (the display), started once for
@@ -924,6 +991,10 @@ jobs:
       - name: Stop mock Ollama
         if: always()
         run: kill "$(cat /tmp/mock-ollama.pid)" 2>/dev/null || true
+
+      - name: Stop mock OpenRouter
+        if: always()
+        run: kill "$(cat /tmp/mock-openrouter.pid)" 2>/dev/null || true
 
       # ---------------------------------------------------------------
       # Collect pass/fail per journey. A journey is a PASS iff its
