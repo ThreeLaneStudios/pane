@@ -33,6 +33,8 @@ If we did not decide: each integration (GitHub, Events, Mail) would invent its o
 13. **Any agent in any session may use a connection, OpenClaw agents included.** The call runs in Pane with Pane's secret; nothing new crosses the gateway wire (ADR-0067).
 14. **OAuth without a Pane server.** Authorization code with PKCE and a loopback redirect. Pane identifies itself with one static public file on paneapp.ai where the service supports that, and falls back to dynamic registration (deprecated upstream, used only when the service's authorization server does not support that file), then to a client id the user pastes.
 15. **No prompt on use.** No Touch ID or password prompt gates a secret; unattended jobs must be able to run. No rule in code blocks any kind of secret; what goes in is the user's choice.
+16. **Protocol support is not hand-maintained.** Pane speaks both generations of the protocol through the official Rust SDK and accepts whichever version a service negotiates within a generation. Protocol updates arrive as dependency updates, and major updates of that SDK are exempt from the repo's ignore-majors rule so they open a pull request for review. (Matt, 2026-11-30, on Reed's build scope.)
+17. **The network guard runs per connection, not per call.** A service's address is one the user chose and its secret is bound to that one origin, a narrower case than a web page the agent picks. (Matt, 2026-11-30.)
 
 ## Consequences
 
@@ -54,7 +56,7 @@ If we did not decide: each integration (GitHub, Events, Mail) would invent its o
 - **Data sent out through a reads tool.** A tainted turn can still call reads tools, so content could steer an agent to place data in a search argument. Accepted, same class as the `web_fetch` residual.
 - **Tool descriptions as an injection channel.** They are length-capped, delimited, taint the turn, and changes after connect are flagged, but the model does read them.
 - **Content an OpenClaw agent reads on its own side** is invisible to Pane and does not taint. Existing boundary (§36.5.2), now with more reachable through it.
-- **The protocol moves.** The July 2026 revision reshaped sessions and registration. The client supports the current revision and the previous one, verified at scope time.
+- **The protocol moves.** The July 2026 revision replaced the handshake and sessions. Pane follows it through the official SDK (Decision 16); a breaking revision still needs one reviewed SDK upgrade.
 
 ## Alternatives Considered
 
@@ -67,6 +69,7 @@ If we did not decide: each integration (GitHub, Events, Mail) would invent its o
 - **A switch per tool for background jobs.** Rejected in favour of one switch per connection; fewer decisions for the user, and deletes are held regardless.
 - **Touch ID or a password prompt on use.** Rejected: values are write-only so there is little to protect, not every Mac has Touch ID, and a prompt breaks unattended jobs.
 - **Ship local (stdio) servers now, unsandboxed.** Rejected: a local server runs with the user's full permissions outside `~/Pane`.
+- **A hand-built protocol client.** Rejected by Matt: Pane would be maintaining protocol versions by hand.
 
 ## References
 
