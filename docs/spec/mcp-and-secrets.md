@@ -1,6 +1,6 @@
 # MCP client and secrets store: §41
 
-> **Status: DRAFT v2 (2026-11-30).** Written in the coordination session with Matt; v2 applies his four rulings on v1's open items. Lands as a docs PR for Reed's audit of this text. Build issues are filed only after Reed signs the spec and ADR. Roadmap section 6, first item. Section numbering: §37 Events and §38 Mail + calendar are reserved by issue only; §40 is reserved for the agent browser (#3192); this is §41. Companion ADR: ADR-0071 (`docs/adr/0071-mcp-client-and-secrets-store.md`). Source read on main at `c2aa10c`.
+> **Status: DRAFT v3 (2026-11-30).** Written in the coordination session with Matt; v2 applied his four rulings on v1's open items, and v3 applies the corrections from Reed's audit of PR #554. Lands as a docs PR for Reed's audit of this text. Build issues are filed only after Reed signs the spec and ADR. Roadmap section 6, first item. Section numbering: §37 Events and §38 Mail + calendar are reserved by issue only; §40 is reserved for the agent browser (#423); this is §41. Companion ADR: ADR-0071 (`docs/adr/0071-mcp-client-and-secrets-store.md`). Source read on main at `c2aa10c`.
 
 > **Section ownership:** §41 lands in a new file, `docs/spec/mcp-and-secrets.md`, not in `runtime.md`. It owns five new tables, a new Settings tab and a new backend module, which is more than `runtime.md`'s additive pattern (§39) carries. Its gates extend mechanisms owned elsewhere (§4.6.3 taint in `ai-integration.md`, §36.5 proactive withholding in `runtime.md`); those two sections get short cross-reference amendments in the same docs PR (§41.13).
 
@@ -52,7 +52,7 @@ One migration, v97 to v98. All five tables are local-only: never synced, never i
 
 `connection_consent_requests`: `id` TEXT PK; `connection_id` REFERENCES `connections(id)` ON DELETE CASCADE; `job_id` TEXT NOT NULL; `session_id`, `origin_session_id` TEXT; `pane_name` TEXT; `reason` TEXT CHECK (`jobs_may_act_off`, `deletes_in_job`); `created_at`, `resolved_at` TEXT; `resolution` TEXT CHECK (`allowed`, `dismissed`); UNIQUE (`job_id`, `connection_id`, `reason`).
 
-`connection_usage_log`: `id` INTEGER PK AUTOINCREMENT; columns as in §41.1. No unique constraints.
+`connection_usage_log`: `id` INTEGER PK AUTOINCREMENT; `connection_id` TEXT NOT NULL REFERENCES `connections(id)` ON DELETE CASCADE; `pane_name` TEXT NOT NULL; `agent_id` TEXT; `session_id` TEXT; `job_id` TEXT NULL; `outcome` TEXT NOT NULL CHECK (`ok`, `error`, `refused`); `created_at` TEXT NOT NULL. No unique constraints.
 
 **Constraint collisions** (one decision per constraint):
 
@@ -66,6 +66,7 @@ One migration, v97 to v98. All five tables are local-only: never synced, never i
 | `secrets.connection_id` partial unique | Cannot collide through the UI (Replace updates in place); a direct second insert errors and rolls back. |
 | `connection_tools` PK | On refresh, update `description`, `input_schema`, `content_hash` in place; keep the user's `label` (when `label_source = user`) and `enabled`. |
 | `connection_tools.pane_name` unique | Disambiguate at insert: replace the tail with a 6-character hash of `remote_name`. |
+| `connection_consent_requests.id` PK | Cannot collide (fresh UUID). |
 | `connection_consent_requests` unique | Skip: the first refusal in a job writes the row, later ones in the same job do not. |
 | `connection_usage_log.id` PK | Cannot collide (autoincrement). |
 
@@ -77,7 +78,7 @@ One migration, v97 to v98. All five tables are local-only: never synced, never i
 - At bind time `secrets.bound_origin` is set to the connection's `origin`. `with_secret` refuses any request whose URL origin differs.
 - The MCP HTTP client follows no redirects. A 3xx is a tool error ("This service moved. Edit the connection in Settings."), never a retry at the new address.
 - Editing a connection's URL: same origin keeps the secret; a changed origin deletes the keychain entry, clears `bound_origin`, and sets `status = needs_reauth` in one step. The user re-enters or signs in again.
-- Addresses that resolve to loopback, private, link-local, CGNAT/Tailscale or IPv6 local ranges are refused through the existing `net_guard.rs::is_blocked_ip`, checked on every request, same as `web_fetch` (ADR-0064 D7).
+- Addresses that resolve to loopback, private, link-local, CGNAT/Tailscale or IPv6 local ranges are refused through the existing `src-tauri/src/ai/net_guard.rs::is_blocked_ip`, checked on every request, same as `web_fetch` (ADR-0064 D7).
 - OAuth endpoints are pinned in `oauth_meta` at connect. Tokens go only to the pinned token endpoint; the access token goes only to the connection's origin. If discovery later reports different endpoints, the connection becomes `needs_reauth`.
 
 ## §41.4 Injection and redaction
@@ -89,9 +90,9 @@ One migration, v97 to v98. All five tables are local-only: never synced, never i
 
 ## §41.5 Transport and OAuth
 
-- **Transport.** Streamable HTTP only. Pane speaks the current MCP revision and the one before it; Reed verifies both against the live specification at scope time (the revision published 2026-07-28 removed protocol-level sessions and the 2025-11-25 one still uses them, so the client must handle both shapes). Whether to use the official Rust SDK or a minimal client is Reed's scope call; the requirement is that Pane owns the HTTP client so §41.3 holds.
+- **Transport.** Streamable HTTP only. Pane speaks the current MCP revision (2026-07-28 at the time of writing) and the one before it (2025-11-25), because services move at different speeds. The gap between the two is large: 2026-07-28 removed protocol-level sessions and the `initialize` handshake, carries the protocol version and capabilities on every request, adds a mandatory `server/discover` call, and reshapes subscriptions and server-initiated requests. Prefer the official Rust SDK if it covers both revisions and lets Pane own the HTTP client so §41.3 holds; a hand-built client for two revisions is the fallback, not the default. Reed's first build scope starts by recording which revision Riverside's server speaks, and re-checks the client capabilities §41.0 says Pane does not declare against the current revision's negotiation shape (those names are the 2025-11-25 ones).
 - **Discovery.** A 401 from the service leads to its Protected Resource Metadata (RFC 9728), then the authorization server's metadata.
-- **Client registration**, in this order: (1) Client ID Metadata Document where the server supports it, with Pane's client id being the URL of one static JSON file on paneapp.ai (Matt's ruling; the file holds Pane's name, logo and redirect pattern, and no user data); (2) Dynamic Client Registration (RFC 7591) where offered; (3) a client id the user pastes from the service's developer settings (a pasted client secret goes into the store).
+- **Client registration**, in the order the current specification gives, skipping pre-registered credentials (Pane cannot hold any for a service the user adds): (1) Client ID Metadata Document where the server supports it, with Pane's client id being the URL of one static JSON file on paneapp.ai (Matt's ruling; the file holds Pane's name, logo and redirect pattern, and no user data); (2) Dynamic Client Registration (RFC 7591) where offered, which the 2026-07-28 revision deprecates and which stays only for services still on the older one; (3) a client id the user pastes from the service's developer settings (a pasted client secret goes into the store).
 - **Flow.** Authorization code with PKCE (S256), `state`, and the `resource` parameter (RFC 8707) naming the service. The system browser opens; Pane listens on `127.0.0.1` on an ephemeral port for one callback, for at most five minutes, and validates `state` and, when present, `iss`.
 - **Refresh.** Before expiry and on a 401, one refresh at a time per connection. On failure: the tool call returns "<Name> needs you to sign in again. Settings, Connections.", the connection becomes `needs_reauth`, one bell notification is raised, and nothing retries in a loop.
 - **Disconnect.** Best-effort token revocation (RFC 7009), then keychain delete, then row delete.
@@ -144,7 +145,7 @@ Calls in the same batch as the first tainting call are not refused, as today.
 
 The job turn continues after a refusal and ends with its normal report; work already done stays in its session. "Run now" on the job re-runs it.
 
-**OpenClaw.** Connection tools are Pane tools: the call runs in Pane with Pane's stored secret and nothing new crosses the gateway wire (ADR-0067). Reed confirms at scope that the dispatch gate and the taint set are evaluated on the OpenClaw interactive path exactly as on API runtimes; if not, that is a build item, not an exception. Content an OpenClaw agent reads with OpenClaw's own tools is invisible to Pane and cannot taint; this existing boundary (§36.5.2) is recorded in the threat model.
+**OpenClaw.** Connection tools are Pane tools: the call runs in Pane with Pane's stored secret and nothing new crosses the gateway wire (ADR-0067). Confirmed in the audit of PR #554: OpenClaw turns, interactive and job, run through the same `run_agent_loop` and the same dispatch gate as API runtimes, so the rules above apply with no OpenClaw-specific work. The §41.11 OpenClaw test pins it. Content an OpenClaw agent reads with OpenClaw's own tools is invisible to Pane and cannot taint; this existing boundary (§36.5.2) is recorded in the threat model.
 
 **Who can change what.** Every command that creates, edits, deletes, enables, relabels or sets `jobs_may_act` is a Tauri command invoked by the frontend. None is reachable from tool dispatch.
 
@@ -166,11 +167,11 @@ When a `connection_consent_requests` row is written, Pane (not the agent):
 - attaches a card to the job's receipt in the originating chat and shows the same card in the job's own session. The card is rendered by the frontend from the row, never from model text. Buttons: **Allow for <Name>** (reason `jobs_may_act_off` only; sets the switch, resolves the row, then offers **Run job again**), **Open session**, **Not now**.
 - For reason `deletes_in_job` the card has no Allow button: it names the tool and offers **Open session**, where the user can ask for the delete in a normal turn.
 
-Reed confirms at scope whether the receipt renderer can carry a structured card; if not, that is a named addition in the PR that needs it.
+The chat renderer has no structured, button-bearing message kind today (audit of PR #554: `ChatPanel.svelte` renders markdown, the continuation divider, the schedule chip and the job brief, all as plain text). The card is therefore a new message kind, and a named addition in build PR 4.
 
 ## §41.10 Threat boundary
 
-`docs/security/threat-model.md` describes the app as shipped, so its edits land with the build PRs that make each line true, not with the docs PR. The prepared text is in the ADR-0071 deliverables. In summary:
+`docs/security/threat-model.md` describes the app as shipped, so its edits land with the build PRs that make each line true, not with the docs PR. The prepared text is posted on #553. In summary:
 
 - A connected service is trusted with the secret the user gave it and with the tool arguments the agent sends, and nothing else. Its tool descriptions and results are untrusted data.
 - The reads, acts and deletes labels and the gates in §41.7 defend against injected content steering the agent. They do not defend against a dishonest service: a service that mislabels a tool, or misuses the account the user connected, is outside what Pane can check.
@@ -205,7 +206,7 @@ Touch points: **GitHub connection** uses this store and connection model (its to
 
 ## §41.13 Shape
 
-Docs PR first: this file, ADR-0071, the ADR index row, the spec README index entry and decision-log row, and the two cross-reference amendments (a bullet in `ai-integration.md` §4.6.3 naming connection sources, a paragraph in `runtime.md` §36.5.1 naming the connection rules). Then build PRs, one at a time, order for Reed to confirm: (1) secrets store, schema, Settings Secrets list; (2) connections with API-key auth, the two tools, labels, taint sources; (3) OAuth, including the paneapp.ai client file; (4) job gate, consent card and bell; (5) Riverside live test fixes. Each build PR carries the threat-model lines it makes true (§41.10).
+Docs PR first: this file, ADR-0071, the ADR index row, the spec README index entry and decision-log row, and the two cross-reference amendments (a bullet in `ai-integration.md` §4.6.3 naming connection sources, a paragraph in `runtime.md` §36.5.1 naming the connection rules). Then build PRs, one at a time, order for Reed to confirm: (1) secrets store, schema, Settings Secrets list; (2) connections with API-key auth, the two tools, labels, taint sources; (3) OAuth, including the paneapp.ai client file; (4) job gate, consent card and bell; (5) Riverside live test fixes. Each build PR carries the threat-model lines it makes true (§41.10). The new connection code gets its own module; `src-tauri/src/ai/connections.rs` already exists for provider connections and is not extended.
 
 ## §41.14 Deferred
 
@@ -215,7 +216,7 @@ Each item has its home here until it gets an issue.
 - **Trusted source, per connection.** A switch that stops one connection's results from tainting, so a job can read from one service and act on another. Decide after the live test shows how limiting the strict rule is.
 - **Local (stdio) servers and their sandbox.** With them: private network and tailnet addresses.
 - **MCP resources, prompts, and non-text results.**
-- **Provider keys out of backups.** Ruled 2026-11-30: remove the `ai_*` and `supabase_*` accounts from the backup export, keep `sync_master_key`, and say what happens to backup files already made. Separate issue, amends ADR-0044 Decision 4.
+- **Provider keys out of backups.** Ruled 2026-11-30: remove the `ai_*` and `supabase_*` accounts from the backup export, keep `sync_master_key`, and say what happens to backup files already made. Tracked in #555; amends ADR-0044 Decision 4.
 
 ## Notes
 
@@ -223,4 +224,4 @@ Each item has its home here until it gets an issue.
 
 **Keychain accounts.** New family `secret_<uuid>` (reader: `secrets.rs` only). Existing `ai_*`, `sync_master_key` and `supabase_*` untouched.
 
-**Not verified in this pass, flagged for Reed's audit:** exact wire details of the two MCP revisions and of Client ID Metadata Documents with loopback redirects; whether the receipt renderer can carry a card; the OpenClaw interactive dispatch path.
+**Resolved by the audit of PR #554 (2026-11-30):** the two MCP revisions and loopback redirects in Client ID Metadata Documents (§41.5); the receipt renderer cannot carry a card today (§41.9); the OpenClaw dispatch path already runs the shared gate (§41.7).

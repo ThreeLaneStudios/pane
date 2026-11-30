@@ -10,7 +10,7 @@
 
 Pane's agents can work on what is inside `~/Pane` and can read the web. They cannot act on the services where the user's work lives: Riverside, Basecamp, GitHub, mail. The Model Context Protocol is how those services now expose tools, and Matt ruled it the most important item after launch.
 
-Acting on a service needs a credential, and Pane has no general place to keep one. ADR-0044 put seven fixed AI credentials in the keychain; there is no store for a secret the user brings, and no screen that lists what is held.
+Acting on a service needs a credential, and Pane has no general place to keep one. ADR-0044 moved three fixed AI credentials into the keychain, and later work brought that family to seven; there is no store for a secret the user brings, and no screen that lists what is held.
 
 Two existing protections do not reach this case. The agent is confined to `~/Pane`, which says nothing about what it may do on a remote service. Content taint (ADR-0064 D4) stops untrusted content from changing existing Pane data, which says nothing about posting, sending or deleting somewhere else.
 
@@ -31,7 +31,7 @@ If we did not decide: each integration (GitHub, Events, Mail) would invent its o
 11. **Taint remembers its source.** Service-authored text (tool descriptions and results) is untrusted and taints the turn, like a web page. A tainted turn still cannot change existing Pane data. In addition, it cannot use an acting or deleting tool on any service other than the one its untrusted content came from.
 12. **Background jobs act only where the user said they may.** One switch per connection, off by default. Tools labelled deletes always wait for the user in a background job. A blocked job raises a Pane-drawn card and a bell notification with an Allow button; there is no popup.
 13. **Any agent in any session may use a connection, OpenClaw agents included.** The call runs in Pane with Pane's secret; nothing new crosses the gateway wire (ADR-0067).
-14. **OAuth without a Pane server.** Authorization code with PKCE and a loopback redirect. Pane identifies itself with one static public file on paneapp.ai where the service supports that, and falls back to dynamic registration, then to a client id the user pastes.
+14. **OAuth without a Pane server.** Authorization code with PKCE and a loopback redirect. Pane identifies itself with one static public file on paneapp.ai where the service supports that, and falls back to dynamic registration (deprecated upstream, kept for services on the older protocol revision), then to a client id the user pastes.
 15. **No prompt on use.** No Touch ID or password prompt gates a secret; unattended jobs must be able to run. No rule in code blocks any kind of secret; what goes in is the user's choice.
 
 ## Consequences
@@ -71,6 +71,6 @@ If we did not decide: each integration (GitHub, Events, Mail) would invent its o
 ## References
 
 - Spec section: §41 (`docs/spec/mcp-and-secrets.md`)
-- Related issues: #3077 (MCP scope comment, archived repo), #3192 (agent browser), #553 (docs PR tracking issue)
+- Related issues: #423 (agent browser), #553 (tracking issue), #555 (provider keys out of backups); the original MCP scope note of 2026-10-29 lives in the old repository
 - Related ADRs: ADR-0044, ADR-0064, ADR-0067, ADR-0068
 - Amends in effect: extends ADR-0064 D4's taint with a source; departs from ADR-0044 Decision 4 for the `secret_` family only
