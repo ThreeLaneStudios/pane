@@ -68,22 +68,44 @@ jobs:
           # posting. A re-push that re-comments turns the signal into
           # noise, so a second run on the same PR must be a no-op.
           #
-          # #460: match on user.login == "github-actions[bot]", not on exact
-          # body text. The posted body is "bump-only, no audit\n" — echo
-          # appends the newline, --body-file - sent it raw, GitHub preserved
-          # it, so the old == "bump-only, no audit" equality could never
-          # fire (confirmed live on #509). Keying on author login instead of
-          # body text also closes the forgeability gap Reed flagged on
-          # #462, where any contributor could post the literal string and
-          # suppress a future audit.
-          EXISTING=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" --paginate -q '.[] | select(.user.login == "github-actions[bot]") | .id' 2>/dev/null || true)
+          # #460's original fix matched on user.login == "github-actions[bot]"
+          # alone, not on exact body text, because the posted body used to be
+          # "bump-only, no audit\n" — echo appends the newline, --body-file -
+          # sent it raw, GitHub preserved it, so the old == "bump-only, no
+          # audit" equality could never fire (confirmed live on #509).
+          # Keying on author login instead of body text also closed the
+          # forgeability gap Reed flagged on #462, where any contributor
+          # could post the literal string and suppress a future audit.
+          #
+          # #518 (Reed's audit on #520): login alone isn't enough, because it
+          # isn't only this job posting as github-actions[bot] on this exact
+          # PR set. journeys.yml's bump-journeys job `source`s the same
+          # scripts/ci-guards/bump-allowlist.sh five-file allowlist this job
+          # does, triggers on the same bump-only PRs, and posts its own
+          # pass/fail comment via the same default GITHUB_TOKEN — so it also
+          # comments as github-actions[bot] on this PR. Matching login alone
+          # means bump-journeys' unrelated comment could land first and
+          # satisfy this check, silently suppressing the "bump-only, no
+          # audit" signal without ever posting it. The fix is to require
+          # BOTH user.login == "github-actions[bot]" AND body == the exact
+          # bump-only string — the newline fix above (echo/--body-file -
+          # replaced by a literal --body argument) is what makes exact body
+          # equality reliable again, so do not revert that half independent
+          # of this one; the two changes depend on each other.
+          #
+          # BUMP_ONLY_BODY is defined once and reused for both the match
+          # below and the post at the bottom of this step, so the two
+          # literals cannot drift apart from each other.
+          BUMP_ONLY_BODY="bump-only, no audit"
+
+          EXISTING=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" --paginate -q ".[] | select(.user.login == \"github-actions[bot]\" and .body == \"$BUMP_ONLY_BODY\") | .id" 2>/dev/null || true)
 
           if [ -n "$EXISTING" ]; then
             echo "bump-only comment already present (id: $EXISTING) — skipping, already idempotent."
             exit 0
           fi
 
-          gh pr comment ${{ github.event.pull_request.number }} --body "bump-only, no audit"
+          gh pr comment ${{ github.event.pull_request.number }} --body "$BUMP_ONLY_BODY"
           echo "Posted bump-only comment."
         env:
           GH_TOKEN: ${{ github.token }}
