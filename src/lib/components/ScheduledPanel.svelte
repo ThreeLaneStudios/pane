@@ -229,7 +229,7 @@
     time: string;
     kind?: 'heartbeat';
     /**
-     * #477 pass 1: required inline icon markup — one or more SVG shape
+     * #477: required inline icon markup — one or more SVG shape
      * elements (no outer `<svg>` wrapper), viewBox `0 0 24 24`, matching
      * the left menu's icon family exactly: stroke-width 2, round
      * linecap/linejoin, no fill, single colour (see Sidebar.svelte's
@@ -245,11 +245,10 @@
      * pattern ShHeaderMenu.svelte's `typeGlyphMarkup()` already uses for
      * its column-type glyphs.
      *
-     * The icon chosen below per preset is PASS 1's *default* pick from
-     * the candidate set Matt is choosing between (see the #477 PR body /
-     * `/tmp/477-icons-report.md` for the full candidate list and
-     * rationale) — not yet final. Pass 2 swaps in whichever candidate
-     * Matt picks.
+     * Final icon per preset, chosen by Matt from the candidate
+     * comparison image produced in pass 1 (see /tmp/477-icons-report.md
+     * for the full candidate history): sun (Morning brief), clock
+     * (Check in), clipboard-list (Weekly review), pencil (Custom).
      */
     icon: string;
   }
@@ -263,9 +262,8 @@
         'Every morning, list what\u2019s due today and this week across my projects, flag anything overdue, and summarize what changed in my notes since yesterday. Keep it under 150 words and end with the one thing I should do first.',
       frequency: 'daily',
       time: '07:00',
-      // Candidate A (wired default) — Feather "sunrise". Alternatives:
-      // "sun" and "sunset" — see /tmp/477-icons-report.md.
-      icon: '<path d="M17 18a5 5 0 0 0-10 0"/><line x1="12" y1="2" x2="12" y2="9"/><line x1="4.22" y1="10.22" x2="5.64" y2="11.64"/><line x1="1" y1="18" x2="3" y2="18"/><line x1="21" y1="18" x2="23" y2="18"/><line x1="18.36" y1="11.64" x2="19.78" y2="10.22"/><line x1="23" y1="22" x2="1" y2="22"/><polyline points="8 6 12 2 16 6"/>',
+      // Matt's pick: Feather "sun" (circle + 8 rays).
+      icon: '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>',
     },
     {
       id: 'check-in',
@@ -275,8 +273,7 @@
       frequency: 'hourly',
       time: '09:00',
       kind: 'heartbeat',
-      // Candidate A (wired default) — Feather "clock". Alternatives:
-      // "watch" and "alarm-clock" — see /tmp/477-icons-report.md.
+      // Matt's pick: Feather "clock" (circle + hands).
       icon: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
     },
     {
@@ -286,12 +283,11 @@
       brief: 'Review this week: what got done, what slipped, and sketch next week\u2019s plan. Keep it concise.',
       frequency: 'weekly',
       time: '09:00',
-      // Candidate A (wired default) — Lucide "list-checks" (NOT Feather's
-      // "check-square" — that path is identical to the left menu's own
-      // "All Tasks" nav icon, which Matt's ruling bars from reuse just
-      // like the bell/calendar). Alternatives: "clipboard-list" and
-      // plain "clipboard" — see /tmp/477-icons-report.md.
-      icon: '<path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/>',
+      // Matt's pick: Lucide "clipboard-list" (clipboard outline + 2
+      // lines + 2 dots). NOT Feather's "check-square" — that path is
+      // identical to the left menu's own "All Tasks" nav icon, which
+      // Matt's ruling bars from reuse just like the bell/calendar.
+      icon: '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/>',
     },
     {
       id: 'custom',
@@ -300,9 +296,7 @@
       brief: '',
       frequency: 'daily',
       time: '09:00',
-      // Candidate A (wired default) — Lucide "pencil" (classic diagonal
-      // pencil). Alternatives: Feather "edit-2" and "edit-3" — see
-      // /tmp/477-icons-report.md.
+      // Matt's pick: Lucide "pencil" (classic diagonal pencil).
       icon: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
     },
   ];

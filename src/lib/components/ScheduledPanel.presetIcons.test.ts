@@ -1,5 +1,5 @@
 /**
- * ScheduledPanel.presetIcons.test.ts — #477 pass 1.
+ * ScheduledPanel.presetIcons.test.ts — #477.
  *
  * Every preset in `PRESETS` now carries a required `icon` field (inline
  * SVG shape markup, matching the left menu's icon family — see the
@@ -90,13 +90,13 @@ beforeEach(() => {
 // The exact set of presets PRESETS must contain, and for each, the
 // shape tags its wired `icon` markup must produce — NOT the placeholder
 // dot (`circle` alone with no sibling shapes, r="3"). Listed as tag
-// sequences (not full attribute strings) so this test keeps checking
-// "a real, non-placeholder icon is wired per preset" without being
-// pinned to which exact candidate Matt ends up choosing in pass 2.
+// sequences (not full attribute strings), matching the final icons Matt
+// chose from pass 1's candidates (sun / clock / clipboard-list / pencil)
+// without pinning the test to their exact path data.
 const EXPECTED_PRESET_SHAPE_TAGS: Record<string, string[]> = {
-  'morning-brief': ['path', 'line', 'line', 'line', 'line', 'line', 'line', 'polyline'],
+  'morning-brief': ['circle', 'line', 'line', 'line', 'line', 'line', 'line', 'line', 'line'],
   'check-in': ['circle', 'polyline'],
-  'weekly-review': ['path', 'path', 'path', 'path', 'path'],
+  'weekly-review': ['rect', 'path', 'path', 'path', 'path', 'path'],
   custom: ['path', 'path'],
 };
 
@@ -113,7 +113,7 @@ function isPlaceholderDot(svg: SVGElement): boolean {
   return circle.getAttribute('r') === '3' && circle.getAttribute('cx') === '12' && circle.getAttribute('cy') === '12';
 }
 
-describe('#477 pass 1 — every PRESETS entry renders its required icon at both render sites', () => {
+describe('#477 — every PRESETS entry renders its required icon at both render sites', () => {
   it('Jobs panel empty-state quick-start tiles (data-testid="preset-card-{id}") show every preset with its own real icon, not the old placeholder dot', async () => {
     const { container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
