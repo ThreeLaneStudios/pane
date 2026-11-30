@@ -29,7 +29,7 @@ jobs:
     name: Fail if a _tmp- prefixed workflow file is present on main
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check for leftover temp proof workflows
         run: ./scripts/ci-guards/check-no-temp-workflows-on-main.sh "${{ github.workspace }}"

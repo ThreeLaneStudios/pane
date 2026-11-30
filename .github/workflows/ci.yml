@@ -38,8 +38,8 @@ jobs:
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
@@ -56,11 +56,11 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.frontend == 'true'
       
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         if: needs.changes.outputs.frontend == 'true'
         with:
           node-version: '26'
@@ -89,7 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     name: Version parity (package.json / Cargo.toml / tauri.conf.json)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check version parity
         run: bash scripts/check-version-parity.sh
 
@@ -97,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     name: Gateway version vs MIN_GATEWAY_VERSION floor
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check gateway version floor
         run: bash scripts/check-gateway-version-floor.sh
         # §22C.11A.5 — Fails only if MIN_GATEWAY_VERSION is ahead of the

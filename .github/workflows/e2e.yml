@@ -20,7 +20,7 @@ jobs:
     env:
       PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Add Rust toolchain to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -71,7 +71,7 @@ jobs:
 
       - name: Upload test results
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-results
           path: e2e/test-results/

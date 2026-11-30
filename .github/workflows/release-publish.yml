@@ -46,7 +46,7 @@ jobs:
       tag_kind: ${{ steps.classify.outputs.kind }}
       tag_version: ${{ steps.classify.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # full history — ancestor checks need it
 
@@ -119,10 +119,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -316,7 +316,7 @@ jobs:
             "$STAGE/pane-gateway-linux-x86_64.rpm"
 
       - name: Upload Linux release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-release-assets
           path: ${{ runner.temp }}/linux-release/
@@ -334,7 +334,7 @@ jobs:
     env:
       PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -606,7 +606,7 @@ jobs:
         run: rm -rf /tmp/linux-release
 
       - name: Download Linux release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-release-assets
           path: /tmp/linux-release
@@ -674,7 +674,7 @@ jobs:
     needs: [guard-tag-branch, build-linux, build-and-publish]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Post release result to Discord
         env:
@@ -736,7 +736,7 @@ jobs:
     env:
       PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -949,7 +949,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Upload notarized Pane DMG test artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Pane-${{ steps.notarize.outputs.version }}-signed-notarized
           path: ${{ steps.notarize.outputs.dmg_path }}
