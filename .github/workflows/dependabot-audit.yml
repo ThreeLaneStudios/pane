@@ -195,6 +195,41 @@ jobs:
 
             if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
               echo "::error::Anthropic API call failed for PR #${NUMBER} (HTTP ${STATUS})"
+
+              # ── Log the error body BEFORE it is deleted ──
+              # The body used to be destroyed unread (`rm -f` ran straight
+              # after the status check, with nothing in between) — the
+              # cause of a non-2xx was invisible in the log. Anthropic's
+              # error shape is `{"type":"error","error":{"type":"...",
+              # "message":"..."}}`; `.error.type // empty` and
+              # `.error.message // empty` read that shape, and `// empty`
+              # (not `// ""`) makes a missing/null field produce nothing
+              # rather than the literal string "null". `|| true` on each
+              # jq call is the fallback trigger: jq itself errors (not a
+              # `set -e` kill) on a body that is not valid JSON at all, so
+              # that case — and the case where the JSON parses but is not
+              # this shape — both land ERROR_TYPE/ERROR_MESSAGE empty and
+              # fall through to the raw-body branch below, exactly the
+              # "jq failure must take the fallback path, not crash the
+              # step" requirement. Nothing printed here is the request,
+              # a header, or a secret — only text read back out of the
+              # Anthropic response body itself.
+              ERROR_TYPE=$(jq -r '.error.type // empty' "$RESPONSE_FILE" 2>/dev/null || true)
+              ERROR_MESSAGE=$(jq -r '.error.message // empty' "$RESPONSE_FILE" 2>/dev/null || true)
+
+              if [ -n "$ERROR_TYPE" ] || [ -n "$ERROR_MESSAGE" ]; then
+                echo "::error::PR #${NUMBER}: Anthropic error type=${ERROR_TYPE:-<none>} message=${ERROR_MESSAGE:-<none>}"
+              else
+                RAW_BODY=$(cat "$RESPONSE_FILE" 2>/dev/null || true)
+                if [ -z "$RAW_BODY" ]; then
+                  # Empty is not zero: an empty response body must still
+                  # produce a legible log line, not a blank one.
+                  echo "::error::PR #${NUMBER}: Anthropic API response body was empty (HTTP ${STATUS})."
+                else
+                  echo "::error::PR #${NUMBER}: Anthropic API response body (not JSON in the expected shape; first 500 chars): ${RAW_BODY:0:500}"
+                fi
+              fi
+
               FAILED_PRS+=("${NUMBER} (anthropic-api)")
               rm -f "$REQUEST_FILE" "$RESPONSE_FILE"
               echo "::endgroup::"
