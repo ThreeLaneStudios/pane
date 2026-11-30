@@ -131,11 +131,23 @@ jobs:
           AUDITED_COUNT=0
           SKIPPED_COUNT=0
           INVALID_COUNT=0
-          # Numbers of PRs where an Anthropic API call or the Discord webhook
-          # call itself failed (non-2xx / curl-level) — NOT where the model
-          # answered but the verdict text didn't parse (see the gate below).
-          # Checked once at the very end of the run so the job's exit code
-          # reflects the whole batch, not just whichever PR happened last.
+          # Numbers of PRs that failed this run, EACH tagged with which of
+          # three distinct causes produced the failure: an Anthropic API
+          # call that itself failed (non-2xx / curl-level, tagged
+          # "anthropic-api"), a Discord webhook post that itself failed
+          # (tagged "discord-webhook"), or a model verdict that didn't
+          # parse as PASS/FINDING at all (tagged "invalid-verdict"). Matt's
+          # reversal of the prior ruling: an invalid verdict now counts
+          # toward the run's exit code too — "green run means every open
+          # Dependabot PR got a verdict posted" is the bar, and a PR that
+          # was skipped because its verdict didn't parse did NOT get a
+          # verdict posted, so green must not mean that. All three causes
+          # share this one array so one end-of-run check catches all of
+          # them, but each entry keeps its own cause tag so the three stay
+          # individually identifiable in the log — never collapsed into an
+          # undifferentiated failure count. Checked once at the very end of
+          # the run so the job's exit code reflects the whole batch, not
+          # just whichever PR happened last.
           FAILED_PRS=()
 
           for NUMBER in "${PR_NUMBERS[@]}"; do
@@ -212,32 +224,82 @@ jobs:
             # pr comment` call and the Discord webhook call below — there
             # is no path to either call that does not pass through this
             # check first, and VERDICT_WORD (used in the comment marker's
-            # companion Discord line) is only ever set inside this case
-            # statement. "Starts with" is a `case` prefix match (PASS* /
-            # FINDING*), not a substring/`contains` test, so any preamble
-            # before the verdict word fails to match PASS* or FINDING* and
-            # falls into the invalid branch below — same bucket as "null",
-            # empty, and ordinary malformed prose.
+            # companion Discord line) is only ever set inside this block.
+            #
+            # PASS and FINDING are deliberately NOT symmetric matches —
+            # this is a considered choice, not an oversight:
+            #
+            #   PASS is tightened to an EXACT first-line match: the FIRST
+            #   LINE of the response (only — a preamble line before the
+            #   verdict still invalidates it, same standing rule as last
+            #   round) must be the literal word PASS followed by nothing
+            #   but horizontal whitespace (space or tab — [[:blank:]],
+            #   deliberately not [[:space:]], so a literal newline can
+            #   never be part of what we're calling "whitespace" here) to
+            #   end of that line. A CRLF-formatted response leaves a
+            #   trailing \r attached to the first line after splitting on
+            #   \n; that \r is stripped before the match so it can't break
+            #   an otherwise-exact "PASS". Before this change, the bare
+            #   `PASS*` shell-glob prefix test matched PASSING/PASSED/
+            #   PASSIVE/"PASS, but..." — any text starting with PASS —
+            #   which is exactly the defect being closed: "PASSING with
+            #   reservations" is a FINDING in substance (a hedge), not a
+            #   PASS, and must not silently match one.
+            #
+            #   FINDING stays a loose prefix match against the FULL
+            #   response text (`FINDING*`, unchanged from before) — a
+            #   preamble before it still fails to match (same "starts
+            #   with", no-substring-match protection PASS always had), but
+            #   a hedge like "FINDINGS:" (plural) or "FINDING -" still
+            #   matches and still posts as a finding. This is intentional,
+            #   not an inconsistency: PASS and FINDING are not symmetric
+            #   risks. A false PASS is the dangerous failure mode — it
+            #   silently tells a human "nothing to see here" about a PR
+            #   that may need one. A loose FINDING match is the safe
+            #   direction to err in: at worst it posts a finding comment a
+            #   human re-reads and the four-question brief already makes
+            #   self-explanatory, and a hedge wording still reads
+            #   unambiguously as a finding to that human. Tightening
+            #   FINDING the same way PASS was tightened would risk the
+            #   OPPOSITE failure — a genuine finding, phrased as
+            #   "FINDINGS:" instead of the brief's literal "FINDING:",
+            #   would fall into the invalid-verdict branch below and, now
+            #   that an invalid verdict also reddens the run (see below),
+            #   turn a real finding into a recurring false-red instead of
+            #   a posted comment — worse, not better.
             VERDICT_WORD=""
-            case "$VERDICT_TEXT" in
-              PASS*)    VERDICT_WORD="PASS" ;;
-              FINDING*) VERDICT_WORD="FINDING" ;;
-            esac
+            FIRST_LINE="${VERDICT_TEXT%%$'\n'*}"
+            FIRST_LINE="${FIRST_LINE%$'\r'}"
+            if [[ "$FIRST_LINE" =~ ^PASS[[:blank:]]*$ ]]; then
+              VERDICT_WORD="PASS"
+            else
+              case "$VERDICT_TEXT" in
+                FINDING*) VERDICT_WORD="FINDING" ;;
+              esac
+            fi
 
             if [ -z "$VERDICT_WORD" ]; then
               # Invalid verdict: the HTTP call succeeded (we're past the
-              # STATUS check above) but the text didn't parse. This is
-              # deliberately NOT an API-call failure and NOT a webhook
-              # failure, so it does not join FAILED_PRS and does not push
-              # the job's exit code non-zero at the end — it's a retry
-              # candidate, not a fault. No marker is ever written for this
-              # PR (we return here before COMMENT_BODY is even built), so
-              # the skip-check at the top of the loop does not see it next
-              # hour; it is retried exactly like a PR this run never
-              # reached. This is the fix for the permanent-burial gap: the
-              # old code built `marker + "null"` and posted it regardless.
-              echo "::error::PR #${NUMBER} (${URL}): invalid or malformed model verdict — did not start with PASS or FINDING. Skipping; no comment posted; will retry next scheduled run."
+              # STATUS check above) but the text didn't parse as an exact
+              # PASS or a FINDING-prefixed response. No marker is ever
+              # written for this PR (we return here before COMMENT_BODY is
+              # even built), so the skip-check at the top of the loop does
+              # not see it next hour; it is retried exactly like a PR this
+              # run never reached. This is the fix for the
+              # permanent-burial gap: the old code built `marker + "null"`
+              # and posted it regardless.
+              #
+              # Matt's reversal (this round): this PR number now ALSO
+              # joins FAILED_PRS, tagged "invalid-verdict" — distinct from
+              # the "anthropic-api" and "discord-webhook" tags below — so
+              # the run's exit code at the end of this script also goes
+              # non-zero for it. "Green run means every open Dependabot PR
+              # got a verdict posted" is the bar Matt set; a PR skipped
+              # here did not get a verdict posted, so a green run must not
+              # describe this outcome.
+              echo "::error::PR #${NUMBER} (${URL}): invalid or malformed model verdict — first line was not exactly PASS (or PASS followed only by whitespace) and the response did not start with FINDING. Skipping; no comment posted; will retry next scheduled run."
               INVALID_COUNT=$((INVALID_COUNT + 1))
+              FAILED_PRS+=("${NUMBER} (invalid-verdict)")
               echo "::endgroup::"
               continue
             fi
@@ -281,17 +343,25 @@ jobs:
           echo "audited=${AUDITED_COUNT} skipped=${SKIPPED_COUNT} invalid=${INVALID_COUNT} total=${#PR_NUMBERS[@]}"
 
           # ── End-of-run failure accounting ──
-          # Ties the job's exit code to "any API call or webhook call
-          # failed", literally: the Anthropic-API-failure branch and the
-          # Discord-webhook-failure branch above are the only two places
-          # that append to FAILED_PRS. An invalid model verdict is
-          # deliberately excluded (see the gate above) — the call itself
-          # succeeded, so it is a retry candidate next hour, not a fault.
-          # Failures accumulate across the whole batch instead of aborting
-          # it, so one bad Discord POST on PR N no longer leaves every PR
-          # after N unaudited with nothing in the log saying so.
+          # Ties the job's exit code to "any PR did not get a verdict
+          # posted", literally: three branches append to FAILED_PRS, each
+          # with its own tag so the three causes stay distinguishable in
+          # this one line even though all three now redden the run —
+          # "anthropic-api" (the model call itself failed),
+          # "discord-webhook" (the comment posted, but the Discord echo of
+          # it did not), and "invalid-verdict" (the model answered, but
+          # not with an exact PASS or a FINDING-prefixed response, so no
+          # comment was ever posted for that PR). Matt's reversal this
+          # round: invalid-verdict PRs used to be excluded here (treated
+          # as a quiet retry candidate); now they count, because Matt's
+          # acceptance sentence is "green run means every open Dependabot
+          # PR got a verdict posted" — total coverage, not "every PR we
+          # didn't skip." Failures accumulate across the whole batch
+          # instead of aborting it, so one bad Discord POST (or one
+          # invalid verdict) on PR N no longer leaves every PR after N
+          # unaudited with nothing in the log saying so.
           if [ "${#FAILED_PRS[@]}" -gt 0 ]; then
-            echo "::error::${#FAILED_PRS[@]} API/webhook call(s) failed this run, affected PR(s): ${FAILED_PRS[*]}"
+            echo "::error::${#FAILED_PRS[@]} PR(s) did not get a verdict posted this run, affected PR(s): ${FAILED_PRS[*]}"
             exit 1
           fi
         env:
