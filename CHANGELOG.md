@@ -9,6 +9,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 ## [Unreleased]
 
 ### Added
+- `.github/workflows/dependabot-audit.yml` (new) — hourly scheduled workflow that audits open `dependabot[bot]` PRs via the Anthropic API and posts a marker-prefixed PASS/FINDING comment and a Discord line per PR; also runnable via `workflow_dispatch` with a `dry_run` input. Part of #543.
+- `.github/dependabot.yml` — `cargo` and `npm` updates move to a monthly schedule and ignore `semver-major` version updates; `github-actions` updates stay weekly, now grouping all update types (including major) into one PR. Part of #543.
 - `.github/dependabot.yml` adds weekly version-update PRs for `cargo` (`/src-tauri`, `/src-gateway`), `npm` (`/`), and `github-actions` (`/`), grouping minor/patch bumps per ecosystem with majors kept separate, commit prefix `chore(deps)`. Part of #518.
 - `issue-reference-check.yml` exempts PRs authored by `dependabot[bot]`, keyed on the PR author login, alongside the existing recipes-only exemption. Part of #518.
 - `bump-only-detector.yml`'s existing-comment check now posts with `--body` and matches on BOTH `user.login == "github-actions[bot]"` AND exact body text, not login alone — login alone let `journeys.yml`'s `bump-journeys` job, which comments on the same bump-only PR set under the same bot login, silently satisfy the check and suppress the signal (Reed's audit on #520). Part of #460, part of #518.

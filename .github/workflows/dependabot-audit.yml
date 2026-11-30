@@ -1,0 +1,224 @@
+name: Dependabot Audit (AI)
+
+# #543: mechanizes the Dependabot review loop so it never depends on
+# anyone remembering to look at a PR. Same shape as issue-triage-ai.yml:
+# a model call via the TRIAGE_API_KEY repo secret, no OpenClaw agent at
+# run time — this runs on GitHub's own schedule (or a manual
+# workflow_dispatch) and talks to the Anthropic API directly over curl.
+#
+# Unlike issue-triage-ai.yml, this file's scope (#543) is limited to
+# exactly three files in the PR that introduced it
+# (.github/workflows/dependabot-audit.yml, .github/dependabot.yml,
+# CHANGELOG.md) — so there is no fourth scripts/ file here. The audit
+# logic lives inline in this workflow's one `run:` step instead of a
+# separate .mjs the way issue-triage-ai.yml's does.
+#
+# Trigger: `schedule` (hourly) is NOT `pull_request` or
+# `pull_request_target` on purpose. A workflow run triggered by
+# Dependabot's own PRs would receive a read-only GITHUB_TOKEN and no
+# repo secrets under GitHub's fork-PR security model, so TRIAGE_API_KEY
+# and the write this workflow needs would both be unavailable on that
+# trigger — and `pull_request_target` is the classic fork-escalation
+# shape this repo does not want anywhere near a bot-authored PR.
+# `schedule` carries the full default token and full secret access
+# because it is never attributed to the PR's (Dependabot's) identity.
+#
+# SHIPS ENABLED. Unlike issue-triage-ai.yml (which ships with its
+# `schedule:` block commented out until Matt flips it on at 5.5), this
+# workflow's schedule is live from the moment this PR merges — #543's
+# whole point is that the twenty-PR Dependabot backlog gets a first
+# audit pass without a human kicking it off.
+#
+# Permissions are job-level, not a workflow-level block, by design:
+# job-level `permissions:` REPLACES the workflow-level block rather than
+# merging with it (the same rule bump-only-detector.yml's header already
+# documents), so the one job here that both reads (listing/diffing PRs)
+# and writes (posting the audit comment) must declare both explicitly.
+# There is only one job, and it is the commenting job, so
+# `pull-requests: write` applies to it and nothing else needs it.
+#
+# This workflow never applies a label and never merges anything — no
+# label-adding call and no merge call (CLI or API) appear anywhere below
+# (see the PR's Verification section for the exact grep proving that).
+# Matt remains the button; reed-gate and CI remain the hard stops.
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (no PR comment, no Discord post). Scheduled runs are always live; this input only applies to a manual run."
+        type: boolean
+        default: true
+
+concurrency:
+  group: dependabot-audit
+  cancel-in-progress: false
+
+env:
+  # Same model id issue-triage-ai.yml uses, and the same confirmation
+  # note: claude-sonnet-5-5 is the real, Active Anthropic model id for
+  # "Sonnet 5.5" (dateless model ids from the Claude 4.6 generation
+  # onward), not a placeholder.
+  ANTHROPIC_MODEL: claude-sonnet-5-5
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit open Dependabot PRs
+        id: audit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # A scheduled run carries no workflow_dispatch inputs context at
+          # all, so github.event.inputs.dry_run resolves empty on that
+          # trigger — hardcode the schedule path to live (false) rather
+          # than let an empty string be misread as truthy or falsy by
+          # accident. Same fallback shape issue-triage-ai.yml uses for
+          # FLOOR_DATE.
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            DRY_RUN="false"
+          else
+            DRY_RUN="${DRY_RUN_INPUT}"
+          fi
+          echo "event=${GITHUB_EVENT_NAME} dry_run=${DRY_RUN}"
+
+          # ── The audit marker: defined ONCE, used at both call sites ──
+          # (the #460 lesson, and the single-definition pattern #520 just
+          # landed for BUMP_ONLY_BODY in bump-only-detector.yml). Site 1
+          # is the existing-comment match below (skip a PR already
+          # audited). Site 2 is the comment body at the bottom of this
+          # step. Nothing else in this step re-states the literal.
+          #
+          # The match here is "starts with", not equality, because the
+          # posted comment carries the marker as a prefix followed by the
+          # verdict text, not as the whole body — so the match uses jq's
+          # `startswith`, not `==`, deliberately (see the PR's
+          # Verification section for a stubbed proof of this operator
+          # choice against three comment shapes).
+          AUDIT_MARKER="<!-- dependabot-audit:v1 -->"
+
+          # ── The fixed model brief: exactly four questions, no more ──
+          AUDIT_BRIEF=$(cat <<'BRIEF_EOF'
+          You are auditing one Dependabot pull request for the ThreeLaneStudios/pane repository. You will be given the PR body (Dependabot's own release notes) and the full diff. Answer exactly these four questions, in order, and nothing else:
+
+          1. Breaking changes named in the release notes.
+          2. Paired bumps that must land together (e.g. actions/upload-artifact must move in lockstep with actions/download-artifact) — is this PR missing its pair?
+          3. Conflicts with standing rulings: no vitest 4, no SvelteKit 3 before launch; majors in src-gateway are Stia's work, not routine Dependabot territory, so a major version bump touching src-gateway is a FINDING, never a PASS, regardless of what the release notes say.
+          4. Whether the diff touches only a manifest and lockfile (e.g. Cargo.toml/Cargo.lock, package.json/package-lock.json, or a GitHub Actions workflow version pin) or touches anything else (source, config, docs, CI logic) — anything else is a FINDING.
+
+          Respond with a verdict line first: either the single word PASS, or FINDING followed by a colon and your reasons (one short sentence per reason, referencing which of the four questions above triggered it). Do not add a preamble, signature, or any text before the verdict line.
+          BRIEF_EOF
+          )
+
+          # ── List every open PR authored by dependabot[bot] ──
+          # --paginate so a PR count above one page is never silently
+          # dropped; the per_page=100 is belt-and-suspenders on top of
+          # that, not a substitute for it.
+          mapfile -t PR_NUMBERS < <(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" --jq '.[] | select(.user.login == "dependabot[bot]") | .number')
+
+          echo "open dependabot[bot] PRs: ${#PR_NUMBERS[@]}"
+          printf '%s\n' "${PR_NUMBERS[@]}"
+
+          AUDITED_COUNT=0
+          SKIPPED_COUNT=0
+
+          for NUMBER in "${PR_NUMBERS[@]}"; do
+            echo "::group::PR #${NUMBER}"
+
+            PR_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${NUMBER}")
+            TITLE=$(echo "$PR_JSON" | jq -r '.title')
+            BODY=$(echo "$PR_JSON" | jq -r '.body // ""')
+            URL=$(echo "$PR_JSON" | jq -r '.html_url')
+
+            # Skip a PR that already carries a github-actions[bot] comment
+            # whose body STARTS WITH the marker (not equals — the posted
+            # body is marker + verdict, never just the marker alone).
+            EXISTING=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUMBER}/comments" --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${AUDIT_MARKER}\"))) | .id" | head -n1 || true)
+
+            if [ -n "$EXISTING" ]; then
+              echo "already audited (comment id: ${EXISTING}) — skipping."
+              SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+              echo "::endgroup::"
+              continue
+            fi
+
+            DIFF=$(gh pr diff "${NUMBER}" -R "${GITHUB_REPOSITORY}")
+
+            # Package name, best-effort, parsed from Dependabot's own
+            # title convention ("Bump X from A to B[ in /dir]") purely for
+            # the Discord line — never used for any audit decision above.
+            PACKAGE=$(echo "$TITLE" | sed -n 's/^[Bb]ump \([^ ]*\) from .*/\1/p')
+            if [ -z "$PACKAGE" ]; then
+              PACKAGE="$TITLE"
+            fi
+
+            USER_TEXT=$(printf 'PR body (release notes):\n%s\n\n---DIFF---\n%s' "$BODY" "$DIFF")
+
+            REQUEST_FILE=$(mktemp)
+            jq -n --arg model "$ANTHROPIC_MODEL" --arg sys "$AUDIT_BRIEF" --arg user "$USER_TEXT" \
+              '{model: $model, max_tokens: 1024, system: $sys, messages: [{role: "user", content: $user}]}' > "$REQUEST_FILE"
+
+            RESPONSE_FILE=$(mktemp)
+            STATUS=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' https://api.anthropic.com/v1/messages \
+              -H "x-api-key: ${TRIAGE_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "content-type: application/json" \
+              --data-binary "@${REQUEST_FILE}")
+
+            if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
+              echo "::error::Anthropic API call failed for PR #${NUMBER} (HTTP ${STATUS})"
+              rm -f "$REQUEST_FILE" "$RESPONSE_FILE"
+              echo "::endgroup::"
+              continue
+            fi
+
+            VERDICT_TEXT=$(jq -r '.content[0].text' "$RESPONSE_FILE")
+            rm -f "$REQUEST_FILE" "$RESPONSE_FILE"
+
+            # Short verdict word for the Discord line only.
+            VERDICT_WORD="FINDING"
+            case "$VERDICT_TEXT" in
+              PASS*) VERDICT_WORD="PASS" ;;
+            esac
+
+            COMMENT_BODY=$(printf '%s\n%s' "$AUDIT_MARKER" "$VERDICT_TEXT")
+
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "[dry-run] would post this comment on PR #${NUMBER} (${URL}):"
+              echo "$COMMENT_BODY"
+              echo "[dry-run] no comment posted, no Discord post sent."
+            else
+              # --body, never `echo | --body-file -` — that pipe appends a
+              # trailing newline and is the exact #460 bug this workflow
+              # must not reintroduce.
+              gh pr comment "${NUMBER}" -R "${GITHUB_REPOSITORY}" --body "$COMMENT_BODY"
+              echo "posted audit comment on PR #${NUMBER}."
+
+              PAYLOAD_FILE=$(mktemp)
+              jq -n --arg number "${NUMBER}" --arg package "${PACKAGE}" --arg verdict "${VERDICT_WORD}" --arg url "${URL}" \
+                '{content: ("Dependabot audit — PR #" + $number + " (" + $package + "): " + $verdict + " — " + $url)}' > "$PAYLOAD_FILE"
+              scripts/ci/post-discord-webhook.sh "$PAYLOAD_FILE"
+              rm -f "$PAYLOAD_FILE"
+            fi
+
+            AUDITED_COUNT=$((AUDITED_COUNT + 1))
+            echo "::endgroup::"
+          done
+
+          echo "audited=${AUDITED_COUNT} skipped=${SKIPPED_COUNT} total=${#PR_NUMBERS[@]}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          TRIAGE_API_KEY: ${{ secrets.TRIAGE_API_KEY }}
+          DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
+          DRY_RUN_INPUT: ${{ github.event.inputs.dry_run }}
