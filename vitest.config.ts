@@ -47,7 +47,15 @@ export default defineConfig({
     },
   },
   test: {
-    include: ['src/**/*.{test,spec}.{js,ts}'],
+    // #470 PR 547: also collects `e2e/journeys/**/*.test.ts` -- the
+    // runner's own permanent self-tests (e.g. `_fill.test.ts`, §25.13 rule
+    // 14), which need the same jsdom environment as every `src/` unit
+    // test and nothing Tauri-specific. Scoped to `journeys/`, not all of
+    // `e2e/` -- `e2e/tests/**/*.spec.ts` and `e2e/journeys/**/*.journey.ts`
+    // are Playwright specs (Playwright's own `test()`, a different runner,
+    // already collected by `e2e/playwright.config.ts`'s own projects) and
+    // must never be picked up here too.
+    include: ['src/**/*.{test,spec}.{js,ts}', 'e2e/journeys/**/*.test.ts'],
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./vitest-setup.ts'],
