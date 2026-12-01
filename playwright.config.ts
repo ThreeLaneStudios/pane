@@ -40,6 +40,7 @@ export default defineConfig({
         'c65-sidebar-overlay-visual.spec.ts',
         '502-sidebar-toggle-keyboard-click.spec.ts',
         '553-secrets-list-visual.spec.ts', // #553 (§41 PR 1): real rendered pixels, WebKit only, same reasoning as the other four
+        '553-connections-visual.spec.ts', // #553 (§41 PR 2): same reasoning, the 16 connections screens
       ],
     },
 
@@ -72,6 +73,7 @@ export default defineConfig({
         'c65-sidebar-overlay-visual.spec.ts',
         '502-sidebar-toggle-keyboard-click.spec.ts',
         '553-secrets-list-visual.spec.ts',
+        '553-connections-visual.spec.ts',
       ],
     },
   ],
