@@ -186,10 +186,22 @@ const ADDRESS_INVALID: &str = "Pane only connects to https addresses on the publ
 // ─── Listing / detail (screens 1-6) ────────────────────────────────────────
 
 #[tauri::command]
-pub fn connections_list(db: State<DbState>) -> Result<Vec<ConnectionSummary>, String> {
+pub fn connections_list(
+    db: State<DbState>,
+    runtime: State<ConnectionRuntimeState>,
+) -> Result<Vec<ConnectionSummary>, String> {
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     reconcile_missing_keychain_entries(&conn)?;
-    connections_list_impl(&conn, None)
+    // Design screen 1's "N tools changed since you connected" banner reads
+    // from the same in-memory, per-process `ConnectionRuntimeState` ruling
+    // 6 puts it in — never a DB column (`SCHEMA_VERSION` stays 98 this PR).
+    let changed_tools = runtime
+        .changed_tools
+        .lock()
+        .map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?;
+    let changed_counts: HashMap<String, usize> =
+        changed_tools.iter().map(|(id, set)| (id.clone(), set.len())).collect();
+    connections_list_impl(&conn, Some(&changed_counts))
 }
 
 /// §41.11 "Backup," second half — deferred by the PR 1 session (see
@@ -289,10 +301,63 @@ fn connections_list_impl(
 }
 
 #[tauri::command]
-pub fn connection_detail(connection_id: String, db: State<DbState>) -> Result<ConnectionDetail, String> {
+pub fn connection_detail(
+    connection_id: String,
+    db: State<DbState>,
+    runtime: State<ConnectionRuntimeState>,
+) -> Result<ConnectionDetail, String> {
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     reconcile_missing_keychain_entries(&conn)?;
-    connection_detail_impl(&conn, &connection_id, &HashSet::new())
+    let changed_tools = runtime
+        .changed_tools
+        .lock()
+        .map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?;
+    let changed = changed_tools.get(&connection_id).cloned().unwrap_or_default();
+    connection_detail_impl(&conn, &connection_id, &changed)
+}
+
+/// Design screens 1 & 3's "Mark as reviewed" link: clears this
+/// connection's changed-tool set from the in-memory runtime state (ruling
+/// 6 — not a DB write, nothing to migrate). The next refresh that finds a
+/// genuinely new content_hash change re-populates it from scratch.
+#[tauri::command]
+pub fn connection_mark_tools_reviewed(
+    connection_id: String,
+    runtime: State<ConnectionRuntimeState>,
+) -> Result<(), String> {
+    mark_tools_reviewed_impl(&runtime, &connection_id)
+}
+
+/// Factored out of the Tauri command so it's testable without constructing
+/// a real `tauri::State` (same reasoning every other `_impl` split in this
+/// module already follows).
+fn mark_tools_reviewed_impl(runtime: &ConnectionRuntimeState, connection_id: &str) -> Result<(), String> {
+    let mut changed_tools = runtime
+        .changed_tools
+        .lock()
+        .map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?;
+    changed_tools.remove(connection_id);
+    Ok(())
+}
+
+/// The accumulation half of ruling 6's "tools changed since you connected"
+/// banner: a connection's changed-tool set grows across refreshes (a
+/// second Test that changes a DIFFERENT tool must not erase the first's
+/// finding) until "Mark as reviewed" explicitly clears it. Returns the
+/// full accumulated set after merging, for the caller to fold into the
+/// `ConnectionSummary`/`ConnectionDetail` it returns in the same command.
+fn accumulate_changed_tools(
+    runtime: &ConnectionRuntimeState,
+    connection_id: &str,
+    newly_changed: HashSet<String>,
+) -> Result<HashSet<String>, String> {
+    let mut changed_tools = runtime
+        .changed_tools
+        .lock()
+        .map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?;
+    let entry = changed_tools.entry(connection_id.to_string()).or_default();
+    entry.extend(newly_changed);
+    Ok(entry.clone())
 }
 
 fn connection_detail_impl(
@@ -710,7 +775,11 @@ pub fn connection_delete(connection_id: String, db: State<DbState>) -> Result<()
 /// 18: they stay listed and editable even when the connection can't be
 /// reached).
 #[tauri::command]
-pub async fn connection_test(connection_id: String, db: State<'_, DbState>) -> Result<ConnectionSummary, String> {
+pub async fn connection_test(
+    connection_id: String,
+    db: State<'_, DbState>,
+    runtime: State<'_, ConnectionRuntimeState>,
+) -> Result<ConnectionSummary, String> {
     let (url, bearer_key) = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
         let url: String = conn
@@ -726,14 +795,18 @@ pub async fn connection_test(connection_id: String, db: State<'_, DbState>) -> R
     match mcp_transport::discover_with_rmcp(&url, bearer_key.as_deref()).await {
         Ok(discovery) => {
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false)?;
+            let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false)?;
             conn.execute(
                 "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
                  updated_at = datetime('now') WHERE id = ?2",
                 params![discovery.protocol_version, connection_id],
             )
             .map_err(|e| format!("connection_test: update failed: {}", e))?;
-            connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
+            // Design screens 1 & 3's "N tools changed since you connected"
+            // banner: accumulate across refreshes until "Mark as reviewed"
+            // explicitly clears it (ruling 6's in-memory, per-process state).
+            let all_changed = accumulate_changed_tools(&runtime, &connection_id, newly_changed)?;
+            connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
         }
         Err(e) => {
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -1189,5 +1262,41 @@ mod tests {
         let log_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
         let conn_count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
         assert_eq!((secrets_count, tools_count, log_count, conn_count), (0, 0, 0, 0));
+    }
+
+    // ── changed-tools runtime state (ruling 6, design screens 1 & 3) ─────
+
+    #[test]
+    fn accumulate_changed_tools_merges_across_refreshes_without_losing_earlier_entries() {
+        let runtime = ConnectionRuntimeState::default();
+        let first = accumulate_changed_tools(&runtime, "c1", HashSet::from(["tool_a".to_string()])).unwrap();
+        assert_eq!(first, HashSet::from(["tool_a".to_string()]));
+
+        // A second refresh that changes a DIFFERENT tool must not erase the first's finding.
+        let second = accumulate_changed_tools(&runtime, "c1", HashSet::from(["tool_b".to_string()])).unwrap();
+        assert_eq!(second, HashSet::from(["tool_a".to_string(), "tool_b".to_string()]));
+    }
+
+    #[test]
+    fn accumulate_changed_tools_keeps_connections_independent() {
+        let runtime = ConnectionRuntimeState::default();
+        accumulate_changed_tools(&runtime, "c1", HashSet::from(["tool_a".to_string()])).unwrap();
+        let c2 = accumulate_changed_tools(&runtime, "c2", HashSet::from(["tool_z".to_string()])).unwrap();
+        assert_eq!(c2, HashSet::from(["tool_z".to_string()]));
+        let c1_set = runtime.changed_tools.lock().unwrap().get("c1").cloned().unwrap();
+        assert_eq!(c1_set, HashSet::from(["tool_a".to_string()]));
+    }
+
+    #[test]
+    fn mark_tools_reviewed_clears_only_the_named_connection() {
+        let runtime = ConnectionRuntimeState::default();
+        accumulate_changed_tools(&runtime, "c1", HashSet::from(["tool_a".to_string()])).unwrap();
+        accumulate_changed_tools(&runtime, "c2", HashSet::from(["tool_z".to_string()])).unwrap();
+
+        mark_tools_reviewed_impl(&runtime, "c1").unwrap();
+
+        let changed_tools = runtime.changed_tools.lock().unwrap();
+        assert!(!changed_tools.contains_key("c1"), "reviewed connection must be cleared");
+        assert!(changed_tools.contains_key("c2"), "an unrelated connection's changed set must survive");
     }
 }

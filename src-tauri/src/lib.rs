@@ -1383,6 +1383,7 @@ pub fn run() {
             ai::mcp_connections::connection_test,
             ai::mcp_connections::connection_set_tool_label,
             ai::mcp_connections::connection_set_tool_enabled,
+            ai::mcp_connections::connection_mark_tools_reviewed,
 
             notes::get_vital_tasks,
             notes::toggle_vital,

@@ -69,6 +69,14 @@ pub struct SecretSummary {
     pub created_at: String,
     pub updated_at: String,
     pub last_used_at: Option<String>,
+    /// Build PR 2 addition (Reed's PR 2 scope audit §1.3: "SecretsPanel.svelte's
+    /// own extension to show a real `bound_to` value for the first time").
+    /// `None` for every standalone secret and for the single-row read-backs
+    /// in this file (`secrets_add`/etc. never need it — a secret only gains
+    /// a connection via `bind_secret_to_connection`, which the frontend
+    /// learns about by reloading the list, not from the add response).
+    /// Only `secrets_list_impl`'s join ever populates this.
+    pub connection_name: Option<String>,
 }
 
 fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretSummary> {
@@ -81,6 +89,7 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretSummary> {
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
         last_used_at: row.get(7)?,
+        connection_name: None,
     })
 }
 
@@ -153,14 +162,22 @@ pub fn secrets_list(db: State<DbState>) -> Result<Vec<SecretSummary>, String> {
 fn secrets_list_impl(conn: &Connection) -> Result<Vec<SecretSummary>, String> {
     // Design ruling 4: newest first, by date added. `id DESC` is a stable
     // tiebreaker for rows inserted within the same `datetime('now')` second.
+    // Build PR 2: LEFT JOIN connections so design screen 1's "Used by
+    // GitHub" line has a real name to show — PR 1 only ever had
+    // `connection_id IS NULL` rows, so this join was a no-op until now.
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {} FROM secrets ORDER BY created_at DESC, id DESC",
-            SELECT_SUMMARY_COLUMNS
+            "SELECT {}, c.name FROM secrets s LEFT JOIN connections c ON c.id = s.connection_id
+             ORDER BY s.created_at DESC, s.id DESC",
+            SELECT_SUMMARY_COLUMNS.split(',').map(|c| format!("s.{}", c.trim())).collect::<Vec<_>>().join(", ")
         ))
         .map_err(|e| format!("secrets_list: prepare failed: {}", e))?;
     let rows = stmt
-        .query_map([], row_to_summary)
+        .query_map([], |row| {
+            let mut summary = row_to_summary(row)?;
+            summary.connection_name = row.get(8)?;
+            Ok(summary)
+        })
         .map_err(|e| format!("secrets_list: query failed: {}", e))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("secrets_list: collect failed: {}", e))?;
@@ -629,10 +646,22 @@ mod tests {
                 updated_at     TEXT NOT NULL DEFAULT (datetime('now')),
                 last_used_at   TEXT,
                 UNIQUE (name)
+            );
+            -- Build PR 2: minimal sibling table for secrets_list_impl's new
+            -- LEFT JOIN (design screen 1's Used-by-connection line). Only
+            -- the one column the join reads is declared, same minimal-
+            -- schema convention this setup_db() already follows.
+            CREATE TABLE connections (
+                id   TEXT PRIMARY KEY,
+                name TEXT NOT NULL
             );",
         )
         .unwrap();
         conn
+    }
+
+    fn insert_connection_row(conn: &Connection, id: &str, name: &str) {
+        conn.execute("INSERT INTO connections (id, name) VALUES (?1, ?2)", params![id, name]).unwrap();
     }
 
     fn insert_secret(conn: &Connection, id: &str, name: &str, bound_origin: Option<&str>, created_at: &str) {
@@ -783,6 +812,21 @@ mod tests {
         let rows = secrets_list_impl(&conn).unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["s-new", "s-mid", "s-old"], "design ruling 4: newest first by date added");
+    }
+
+    #[test]
+    fn secrets_list_joins_connection_name_for_bound_secrets() {
+        let conn = setup_db();
+        insert_connection_row(&conn, "c1", "GitHub");
+        insert_secret(&conn, "s-bound", "GitHub key", Some("https://api.github.com"), "2026-11-30 00:00:00");
+        conn.execute("UPDATE secrets SET connection_id = 'c1' WHERE id = 's-bound'", []).unwrap();
+        insert_secret(&conn, "s-standalone", "X API key", None, "2026-11-29 00:00:00");
+
+        let rows = secrets_list_impl(&conn).unwrap();
+        let bound = rows.iter().find(|r| r.id == "s-bound").unwrap();
+        let standalone = rows.iter().find(|r| r.id == "s-standalone").unwrap();
+        assert_eq!(bound.connection_name, Some("GitHub".to_string()));
+        assert_eq!(standalone.connection_name, None, "a standalone secret must not show a connection name");
     }
 
     #[test]
