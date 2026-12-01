@@ -1,0 +1,48 @@
+name: CI — Tauri Crate/NPM Version Parity Guard (#570)
+
+# #570: the v1.0.90-dev release run (46704502917) failed one second into
+# "Build Linux bundles" — before any crate compiled — on the Tauri CLI's
+# own pre-build check: tauri-plugin-updater (v2.12.0) crate vs
+# @tauri-apps/plugin-updater (v2.11.0) npm package. The frontend build
+# doesn't run this check; only `tauri build`/`tauri bundle` does, at bundle
+# time, which is why the mismatch reached a release tag undetected.
+#
+# Two steps, same shape as provider-base-url-resolver-guard.yml:
+#   1. The guard's own permanent self-test (throwaway fixture trees,
+#      scripts/ci-guards/test-tauri-npm-version-parity-guard.sh) — proves
+#      the detection logic itself still fires on a real mismatch and still
+#      passes every legitimate case, before trusting it against the real
+#      repo.
+#   2. The real guard, scripts/ci-guards/check-tauri-npm-version-parity.sh,
+#      run against this checkout's actual src-tauri/Cargo.lock and
+#      pnpm-lock.yaml.
+#
+# No Rust build, no Tauri CLI invocation — pure lockfile comparison,
+# seconds. This is belt-and-braces ahead of the real `tauri build` parity
+# check; it exists so a mismatch fails on the PR instead of at tag time.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  tauri-npm-version-parity-guard:
+    name: Tauri crate/npm version parity guard self-test + real scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+
+      - name: Self-test — guard detects a real mismatch and tolerates legitimate cases
+        run: bash scripts/ci-guards/test-tauri-npm-version-parity-guard.sh
+
+      - name: Run the guard against this checkout's Cargo.lock / pnpm-lock.yaml
+        run: bash scripts/ci-guards/check-tauri-npm-version-parity.sh

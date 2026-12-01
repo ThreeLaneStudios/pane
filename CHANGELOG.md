@@ -8,6 +8,12 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+### Fixed
+- `@tauri-apps/plugin-updater` bumped from `^2.11.0` to `~2.12.0` (package.json + regenerated pnpm-lock.yaml, resolved `2.12.0`) to match the `tauri-plugin-updater` Rust crate's `2.12.0`. The mismatch (crate 2.12.0 vs npm 2.11.0) failed the `v1.0.90-dev` release run's "Build Linux bundles" step one second in, on the Tauri CLI's own pre-build parity check, before any crate compiled. Fixes #570.
+
+### Added
+- `scripts/ci-guards/check-tauri-npm-version-parity.sh` (+ self-test + `.github/workflows/tauri-npm-version-parity-guard.yml`) — a new pull-request guard that derives every `tauri`/`tauri-plugin-X` crate and its matching `@tauri-apps/api`/`@tauri-apps/plugin-X` npm package from the real `src-tauri/Cargo.lock` and `pnpm-lock.yaml`, and fails the PR if any pair's major.minor diverge (patch allowed to differ, matching the Tauri CLI's own rule) — so a future version drift like #570 fails on the PR instead of at release-tag time. The guard also refuses to report a trivial pass (exit 2, naming which side was empty) if zero pairs ever form to compare — whether because the crate side found no `tauri`/`tauri-plugin-*` entries at all, or because the crate side parsed fine but the npm side contributed zero resolved `@tauri-apps/*` entries to pair against them (a `pnpm-lock.yaml` schema change or per-dependency key rename would otherwise silently turn this guard into a no-op that still prints "PASS"). Part of #570.
+
 ## [1.0.90] - 2026-12-01
 
 ### Added
