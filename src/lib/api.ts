@@ -1,5 +1,5 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
-import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary } from '$lib/types';
+import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary } from '$lib/types';
 // #2972 stage 3 (§34.1.2): the one shared app-sender helper every app-
 // initiated mutation below dispatches the data-changed event through,
 // instead of each call site hand-rolling its own bare
@@ -445,6 +445,32 @@ export async function applyTemplate(noteId: string, templateId: string): Promise
 
 export async function listTemplatesByName(name: string): Promise<Template[]> {
   return invoke('list_templates_by_name', { name });
+}
+
+// ─── Secrets store (§41.1, §41.8, ADR-0071, build PR 1, #553) ──────────────
+// Write-only: none of these ever returns a stored value, masked or
+// otherwise — secrets_list returns metadata only, and the other four
+// return either the new row's metadata (add) or nothing but success/error
+// (replace, rename, delete).
+
+export async function secretsList(): Promise<SecretSummary[]> {
+  return invoke('secrets_list', {});
+}
+
+export async function secretsAdd(name: string, value: string): Promise<SecretSummary> {
+  return invoke('secrets_add', { name, value });
+}
+
+export async function secretsReplace(secretId: string, value: string): Promise<void> {
+  return invoke('secrets_replace', { secretId, value });
+}
+
+export async function secretsRename(secretId: string, name: string): Promise<void> {
+  return invoke('secrets_rename', { secretId, name });
+}
+
+export async function secretsDelete(secretId: string): Promise<void> {
+  return invoke('secrets_delete', { secretId });
 }
 
 export async function createNoteFromTemplate(
