@@ -13,6 +13,7 @@ Everything of yours lives in `~/Pane`. In order of how much it would hurt to los
 - **Your notes, sheets, tasks, and chat history.** A SQLite database plus markdown files in `~/Pane`. This is the product.
 - **Your agents' memory.** `MEMORY.md`, per-project `Memory.md`, and daily logs. What the agents know about you and your work, in plain text.
 - **Your provider keys.** Anthropic, OpenRouter, Venice, and OpenClaw credentials. Stored in the system keychain, never in the database or a config file.
+- **Secrets for the services you connect.** API keys and sign-in tokens for services such as Riverside. Stored in the system keychain, never in the database, a config file, a log, or a backup. Once saved, a value cannot be read back, by you or by an agent.
 - **The OpenClaw pairing token.** Issued by the gateway at pairing, kept in Pane's keychain, never logged. Holding it means being able to talk to your agent.
 - **Your prompts in flight.** The prompt and the context sent with it are the one thing that must leave the machine. Which provider sees them, and on what terms, is your choice.
 
@@ -71,6 +72,8 @@ Each row: a way a boundary could be crossed without your say-so, the control tha
 | A pull request from a fork runs code on a self-hosted build machine | Self-hosted jobs never run on `pull_request` from outside the repo; the DMG test checks `head.repo == github.repository`, e2e is manual-only. | `.github/workflows/e2e.yml`, `dmg-swap-test.yml` (#3199) | Workflow review in #3106 C1 |
 | A build or signing secret prints in a public CI log | Signing and notarization read from environment secrets; build scripts no longer echo them. | `scripts/pre-build.sh`, `scripts/build.sh` | Four echo sites across two scripts removed in #3219. No automated check covers shell scripts yet; the source-derived test covers Rust only |
 | A gateway code change ships under the old version number, so nobody can tell which gateway build they are running | Any pull request that touches `src-gateway/` must raise the gateway's version in Cargo.toml and Cargo.lock, or CI fails. | `.github/workflows/gateway-version-gate.yml`, `scripts/check-gateway-version-bump.sh` | Blocked #3219 until the bump to 1.0.4 landed |
+| A stored secret is read by any code path other than the one that attaches it to an outgoing request, or ends up in a backup (build PR 1 of 2; §41.1, §41.4, ADR-0071) | One function, `secrets::with_secret`, reads the `secret_` keychain family. The family is never added to the backup export. (The second half of this guard — a secret a connected service echoes back is replaced before the result is used — has nothing to act on yet: build PR 1 creates no connection and no tool call, so no secret ever reaches a request. That half lands with build PR 2, which is also where this row's text gains the redaction sentence.) | `src-tauri/src/secrets.rs`, `with_secret`; `src-tauri/src/backup.rs` | Source-derived one-reader test; backup enumeration test. Build PR 1 and 2 |
+| An agent stores a secret (build PR 1 of 2; §41.7, ADR-0071) | Secret add/replace/rename/delete are frontend commands. No tool handler can reach them. (Connection commands do not exist yet — build PR 2.) | The secret commands (`secrets.rs`) | Source-derived test over the tool registry. Build PR 1 and 2 |
 
 ## Things we chose not to guard
 
