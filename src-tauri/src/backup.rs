@@ -301,6 +301,17 @@ fn get_account_email(db_path: &Path) -> Option<String> {
 ///
 /// The AI credential accounts are fixed string constants so the exporter
 /// can enumerate them without runtime derivation.
+///
+/// **Deliberate, not accidental (§41.1, ADR-0071 Decision 8, build PR 1,
+/// #553): no account beginning `secret_` is ever added here.** The
+/// `secret_<uuid>` family (the general secrets store, `secrets.rs`) is
+/// excluded from every backup export by construction — this function
+/// enumerates only `ALL_AI_KEYCHAIN_ACCOUNTS` (a fixed constant array with
+/// zero `secret_*` entries), two fixed sync/Supabase literals, and an
+/// email-keyed DB query, none of which can ever produce a `secret_`-prefixed
+/// string. `test_no_secret_account_in_known_keychain_accounts` (below)
+/// mechanically pins this, with a real mutation that reddens it — this
+/// comment and that test are the "deliberate" half of §41.11's Backup test.
 fn get_known_keychain_accounts(db_path: &Path) -> Vec<String> {
     let mut accounts = Vec::new();
     
@@ -1771,6 +1782,37 @@ mod tests {
         assert!(result.is_ok());
     }
     
+    /// §41.11 "Backup", the PR-1 half (ADR-0071 Decision 8, build PR 1,
+    /// #553): no account beginning `secret_` ever appears in the backup
+    /// export's enumerated keychain accounts. True today "for free" — no
+    /// code path in `get_known_keychain_accounts` can produce a
+    /// `secret_`-prefixed string without someone deliberately adding one —
+    /// but the mutation below (manually applied, red-first, pasted in the
+    /// PR body) proves this test has teeth rather than vacuously passing an
+    /// untestable claim: temporarily push `"secret_test".to_string()` into
+    /// the function's returned `Vec` and this test reddens.
+    ///
+    /// The second half of §41.11's Backup test ("a restored database with
+    /// no keychain entries reads every connection as `needs_reauth`") needs
+    /// a `connections` row to exist, which no PR 1 code path creates
+    /// (`connections` is schema-only in PR 1) — deferred to PR 2, not
+    /// landed here as a vacuous pass.
+    #[test]
+    fn test_no_secret_account_in_known_keychain_accounts() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("test.db");
+        let _conn = create_test_db(&db_path);
+
+        let accounts = get_known_keychain_accounts(&db_path);
+        let violations: Vec<&String> = accounts.iter().filter(|a| a.starts_with("secret_")).collect();
+        assert!(
+            violations.is_empty(),
+            "Found secret_-prefixed account(s) in get_known_keychain_accounts(): {:?}. \
+             Per §41.1/ADR-0071 Decision 8, the secret_ family is NEVER exported in a backup.",
+            violations
+        );
+    }
+
     #[serial_test::serial(pane_test_root)]
     #[test]
     fn test_parse_backup_timestamp() {
@@ -3111,10 +3153,13 @@ mod tests {
         populate_system_dir(&pane_root);
 
         let db_path = temp.path().join("test.db");
-        // Baseline schema alone (via run_migrations) is already several hundred KB,
-        // so the target must comfortably exceed that floor to guarantee real note
+        // Baseline schema alone (via run_migrations) is already several hundred KB
+        // and grows with every migration that adds a table (§41.2/build PR 1
+        // pushed it to ~917 KB, confirmed by this test's own prior failure when
+        // the floor was 900_000) — the target must comfortably exceed that floor,
+        // with real headroom for future schema growth, to guarantee real note
         // rows get created below.
-        build_realistic_db_via_real_commands(&db_path, 900_000);
+        build_realistic_db_via_real_commands(&db_path, 2_000_000);
         let _uuid = crate::install_uuid::get_or_create_install_uuid().unwrap();
 
         let note_count_before: i64 = {
