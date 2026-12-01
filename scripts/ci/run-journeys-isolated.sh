@@ -74,6 +74,19 @@ for required in PANE_TEST_MODE PANE_TEST_ROOT PANE_TEST_DB; do
   fi
 done
 
+# #470 seed hardening (§25.13 rule 16, direction 2): a journey name in
+# e2e/journeys/seed-requirements.json with no matching journey file fails
+# the WHOLE RUN, by name, before a single journey starts — a typo'd key
+# would otherwise silently never match anything (every real journey looks
+# itself up by its own correct name) and validate nothing. This is a hard
+# failure, unlike this script's own exit code further down (which is
+# informational only, per this file's header) — a bad seed-requirements.json
+# is a bug in THIS PR's own plumbing, not a per-journey app degrade.
+if ! node e2e/journeys/validate-seed-requirements.ts; then
+  echo "❌ run-journeys-isolated.sh: seed-requirements.json failed validation (see above) — aborting before any journey runs"
+  exit 1
+fi
+
 stop_pane() {
   if [ -f /tmp/pane.pid ]; then
     kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
@@ -115,6 +128,41 @@ for journey_file in e2e/journeys/*.journey.ts; do
     # from an earlier attempt at this same journey (§25.13 rule 13).
     rm -rf "$PANE_TEST_ROOT"
     mkdir -p "$PANE_TEST_ROOT"
+
+    # #470 seed hardening (Piece 2): resolve THIS journey's own declared
+    # capabilities from seed-requirements.json (validated up front, above)
+    # and hand them to the Rust seed step as capability NAMES only — the
+    # seed step itself never learns this journey's name (see
+    # seed_journey_fixture.rs's own module doc comment). Empty for every
+    # journey that declares nothing extra — the common case — which keeps
+    # Lumen/openrouter unseeded for those journeys (the actual Piece 2 fix:
+    # the New Provider picker and the agents list go back to showing what
+    # a real new user would see).
+    seed_requirements=$(node -e "
+      const fs = require('node:fs');
+      const req = JSON.parse(fs.readFileSync('e2e/journeys/seed-requirements.json', 'utf8'));
+      process.stdout.write((req['${name}'] || []).join(','));
+    ")
+    export PANE_JOURNEY_SEED_REQUIREMENTS="$seed_requirements"
+
+    # #470 seed hardening (Piece 1): re-assert the Secret Service unlock
+    # immediately before the one keychain-writing seed call, scoped to
+    # only the journeys that actually need one (any declared requirement
+    # today implies the keychain — see seed-requirements.json's own only
+    # entry, "openrouter-connected"). Traced cause (run 46526241789): the
+    # daemon's own unlocked state, once lost mid-job, never recovers on
+    # its own, because nothing re-asserted it — the first dismissed-prompt
+    # write took down every later Secret Service write in that same job,
+    # including unrelated journeys. Re-sending the unlock to an
+    # already-unlocked collection is a documented no-op (gnome-keyring-daemon's
+    # own client/daemon split), so this is safe even when nothing is
+    # wrong. Proven with numbers in CI: the "keyring-unlock-proof" job
+    # (.github/workflows/e2e-linux.yml) runs this exact line 40 times in
+    # one job, each a fresh process, the same way this loop does.
+    if [ -n "$seed_requirements" ]; then
+      echo 'foobar' | gnome-keyring-daemon --unlock >/dev/null 2>&1 || true
+    fi
+
     if ! (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
       echo "⚠️  ${name}: seeding failed on attempt ${attempt} — counting this as a failed attempt, trying again if attempts remain"
       continue

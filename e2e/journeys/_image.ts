@@ -52,12 +52,26 @@ export async function imageAwareIsVisible(
   if (!visible) return false;
   // `null` means "not an <img> at all -- the extra rule doesn't apply."
   // A `number` (including `0`) means it IS an <img>, and the real
-  // `naturalWidth` the browser decoded is exactly that number.
-  const naturalWidth = await page.evaluate<number | null>(`(() => {
+  // `naturalWidth`/`naturalHeight` the browser decoded are exactly those
+  // numbers -- both read in this same `evaluate()` call (one extra,
+  // free read; "the size" reads more naturally as both dimensions than
+  // width alone).
+  const decoded = await page.evaluate<{ naturalWidth: number; naturalHeight: number } | null>(`(() => {
     const el = ${resolveExpr};
     if (!el || el.tagName !== 'IMG') return null;
-    return el.naturalWidth;
+    return { naturalWidth: el.naturalWidth, naturalHeight: el.naturalHeight };
   })()`);
-  if (naturalWidth === null) return true;
-  return naturalWidth > 0;
+  if (decoded === null) return true;
+  const result = decoded.naturalWidth > 0;
+  // #470 seed hardening (Piece 3): every real image check fires this line,
+  // pass or fail, with both dimensions -- so a CI log always shows the
+  // check fired, instead of this function's pass/fail verdict staying a
+  // pure boolean with no trace. Bracketed-tag style, matching this
+  // suite's existing convention (`_runner.ts`'s `[journey failure
+  // screenshot]`).
+  console.log(
+    `[imageAwareIsVisible] ${resolveExpr} naturalWidth=${decoded.naturalWidth} ` +
+    `naturalHeight=${decoded.naturalHeight} -> ${result ? 'pass' : 'fail'}`,
+  );
+  return result;
 }

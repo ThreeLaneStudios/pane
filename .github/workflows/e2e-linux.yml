@@ -738,3 +738,129 @@ jobs:
           path: e2e/docs-template-output/*
           retention-days: 30
           if-no-files-found: error
+
+  # #470 seed hardening, Matt's Addition 1: prove the Piece 1 re-unlock fix
+  # with numbers, in CI, in this PR -- not asserted, not traced-only.
+  # Independent of the `smoke` job above (no frontend build, no Xvfb, no
+  # Pane launch at all -- this job never needs the app, only the Rust seed
+  # step and a real Secret Service). Runs the exact keychain-writing seed
+  # call (`cargo test --lib seed_journey_fixture -- --ignored --nocapture`,
+  # forced into the "openrouter-connected" path via
+  # `PANE_JOURNEY_SEED_REQUIREMENTS`) 40 times in this one job, each a
+  # fresh process -- the same shape `run-journeys-isolated.sh`'s own loop
+  # uses for a real journey, including the SAME re-unlock-before-each-write
+  # line that script now runs (see that script's own comment for the
+  # traced cause: run 46526241789, commit 6a3c8496 -- 5 Secret Service
+  # writes succeeded, the 6th hit "unlock prompt was dismissed," and every
+  # subsequent write in that job failed too, ~1-in-8 observed). Collects
+  # every attempt's result (never stops early on one failure -- the whole
+  # point of the count is seeing how many of the 40 actually failed, not
+  # just the first) and fails the job at the end if any did, printing each
+  # failing attempt's own captured output.
+  keyring-unlock-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      # Only what compiling the crate (and the one real credential write)
+      # needs -- no xvfb, no fonts, no frontend build, no `pane` binary:
+      # this job never launches the app.
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # Only used for the small per-attempt JSON readback below (checking
+      # seed-manifest.json's own recorded outcome) -- same `node`, same
+      # version, as the `smoke` job above, not a different toolchain.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      # Same recipe as the mitigation step in the `smoke` job above (see
+      # that step's own comment for why no `dbus-launch`/`dbus-run-session`
+      # is needed on a GitHub-hosted `ubuntu-latest` runner).
+      - name: Install and start gnome-keyring (Secret Service)
+        run: |
+          sudo apt-get install -y gnome-keyring
+          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+
+      # One `cargo build` up front so every one of the 40 attempts below
+      # compiles nothing new (the crate, and the crsqlite resource copy
+      # `tauri-build`'s build script performs, both already exist) --
+      # isolates each attempt's own timing/behavior to exactly the seed
+      # step itself and the Secret Service round trip it makes, not
+      # incremental-compile noise on attempt 1.
+      - name: Pre-build the seed step once (cargo test --lib, compile only)
+        working-directory: src-tauri
+        run: cargo test --lib seed_journey_fixture --no-run
+
+      - name: Run the keychain-writing seed 40 times, each a fresh process
+        env:
+          PANE_JOURNEY_SEED_REQUIREMENTS: openrouter-connected
+        run: |
+          mkdir -p /tmp/keyring-proof-logs
+          failures=0
+          for attempt in $(seq 1 40); do
+            echo "=== keyring-unlock-proof: attempt ${attempt}/40 — fresh process ==="
+
+            # Piece 1's own fix under test: re-assert the unlock
+            # immediately before this attempt's one keychain write.
+            echo 'foobar' | gnome-keyring-daemon --unlock >/dev/null 2>&1 || true
+
+            rm -rf "$PANE_TEST_ROOT"
+            mkdir -p "$PANE_TEST_ROOT"
+
+            log="/tmp/keyring-proof-logs/attempt-${attempt}.log"
+            if (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture) > "$log" 2>&1; then
+              outcome=$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('${PANE_TEST_ROOT}/seed-manifest.json','utf8')).outcomes['openrouter-connected'].status)")
+              if [ "$outcome" = "ok" ]; then
+                echo "✅ attempt ${attempt}: ok"
+              else
+                echo "❌ attempt ${attempt}: seed test passed but capability outcome was \"${outcome}\", not \"ok\" -- see ${log}"
+                failures=$((failures + 1))
+              fi
+            else
+              echo "❌ attempt ${attempt}: cargo test failed -- see ${log}"
+              tail -40 "$log"
+              failures=$((failures + 1))
+            fi
+          done
+          echo "=== keyring-unlock-proof: ${failures}/40 attempts failed ==="
+          if [ "$failures" -ne 0 ]; then
+            echo "❌ keyring-unlock-proof: ${failures} of 40 attempts failed -- see the per-attempt logs above and the uploaded artifact. Not rerunning until diagnosed (process rule)."
+            exit 1
+          fi
+          echo "✅ keyring-unlock-proof: 0/40 attempts failed"
+
+      - name: Upload per-attempt logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyring-unlock-proof-logs
+          path: /tmp/keyring-proof-logs/*
+          retention-days: 14
+          if-no-files-found: warn

@@ -160,6 +160,68 @@ mod tests {
     /// already use for this purpose (e.g. its `http://127.0.0.1:1` seeds).
     const INERT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:1";
 
+    // #470 seed hardening (Piece 2 -- docs/spec/testing.md §25.13 rule 16):
+    // the full set of capability tokens this function recognises in
+    // `PANE_JOURNEY_SEED_REQUIREMENTS`. This is the single source of truth
+    // both the dispatch below and `validate_capability_known`'s own
+    // self-tests are checked against -- adding a capability means adding
+    // a token here AND a dispatch arm further down; neither alone is
+    // enough. The seed itself never reads a journey's NAME, only these
+    // tokens -- `run-journeys-isolated.sh` is the one place that resolves
+    // a journey name to a capability list, via
+    // `e2e/journeys/seed-requirements.json`.
+    const KNOWN_SEED_CAPABILITIES: &[&str] = &["openrouter-connected"];
+
+    /// §25.13 rule 16: the seed fails BY NAME, not a generic parse error
+    /// and not silence, when `PANE_JOURNEY_SEED_REQUIREMENTS` carries a
+    /// token this function has never heard of -- a typo in
+    /// `e2e/journeys/seed-requirements.json`, or a capability a future
+    /// journey author invents without adding its own dispatch arm, is
+    /// caught here rather than seeding nothing and failing some other,
+    /// unrelated way several steps later. See the two self-tests directly
+    /// below for both directions: every recognised capability validates,
+    /// and an unrecognised one fails naming itself.
+    fn validate_capability_known(token: &str) -> Result<(), String> {
+        if KNOWN_SEED_CAPABILITIES.contains(&token) {
+            Ok(())
+        } else {
+            Err(format!(
+                "unrecognised seed capability \"{token}\" (known: {KNOWN_SEED_CAPABILITIES:?}) \
+                 -- check e2e/journeys/seed-requirements.json for a typo, or add this token's \
+                 dispatch arm (and an entry in KNOWN_SEED_CAPABILITIES) if it's a genuinely new \
+                 capability."
+            ))
+        }
+    }
+
+    /// Non-vacuity, direction 1 (#547's own bar): every capability this
+    /// module claims to recognise must actually validate as known.
+    #[test]
+    fn validate_capability_known_accepts_every_recognised_capability() {
+        for capability in KNOWN_SEED_CAPABILITIES {
+            assert!(
+                validate_capability_known(capability).is_ok(),
+                "a capability listed in KNOWN_SEED_CAPABILITIES must itself validate as known: \
+                 {capability}"
+            );
+        }
+    }
+
+    /// Non-vacuity, direction 2: an unrecognised token fails, and fails
+    /// BY NAME -- reverting `validate_capability_known` to unconditionally
+    /// return `Ok(())` (the vacuous shape) fails exactly this assertion,
+    /// which is the point of asserting both directions rather than only
+    /// the accepting one.
+    #[test]
+    fn validate_capability_known_fails_by_name_on_an_unrecognised_token() {
+        let err = validate_capability_known("totally-bogus-capability")
+            .expect_err("an unrecognised capability must fail, not silently pass");
+        assert!(
+            err.contains("totally-bogus-capability"),
+            "the failure must name the unrecognised capability -- got: {err}"
+        );
+    }
+
     // #470 PR 4: `#[tokio::test]`, not `#[test]` -- the one new step this
     // PR adds (the openrouter credential write below) calls the real
     // `ai_configure_and_save` tauri command, which is `async fn` (it's the
@@ -200,6 +262,33 @@ mod tests {
             "PANE_TEST_DB must be set before running seed_journey_fixture -- without it, \
              database::get_db_path() silently falls back to the production DB path."
         );
+
+        // #470 seed hardening (Piece 2): the capability (never the journey
+        // name -- this function has no idea which journey, if any, is
+        // about to run) that THIS process's caller requested, resolved by
+        // `run-journeys-isolated.sh` from `e2e/journeys/seed-requirements.json`
+        // and handed across the process boundary as a plain comma-
+        // separated env var. Unset/empty (every pre-#470-seed-hardening
+        // invocation, and every journey that declares no requirement)
+        // requests nothing extra -- Scout/Juno still seed unconditionally
+        // below, unaffected.
+        let seed_requirements: Vec<String> = std::env::var("PANE_JOURNEY_SEED_REQUIREMENTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        // §25.13 rule 16: fail immediately and by name on a capability
+        // this function doesn't recognise -- before touching the
+        // database, before anything else. See `validate_capability_known`
+        // and its own two self-tests above.
+        for capability in &seed_requirements {
+            if let Err(e) = validate_capability_known(capability) {
+                panic!("seed_journey_fixture: {e}");
+            }
+        }
 
         // Step 1: the exact migration path the app itself runs on first
         // launch (`init_database` -> `init_database_with_progress` ->
@@ -328,6 +417,14 @@ mod tests {
              would never surface in NewSessionSheet's picker at all"
         );
 
+        // #470 seed hardening (Piece 2): one outcome recorded per
+        // REQUESTED capability (never per journey -- this function still
+        // has no idea which journey, if any, is running), written to
+        // `seed-manifest.json` below so `_runner.ts`'s pre-flight check
+        // can fail a journey immediately and by name instead of a UI
+        // timeout discovering the same gap several steps later.
+        let mut capability_outcomes: Vec<(String, Result<(), String>)> = Vec::new();
+
         // Step 2c (#470 PR 4): the THIRD seeded agent, "Lumen" -- needed
         // only by the `generate-an-image` journey. §39.2's Settings -> AI
         // -> Image generation Provider dropdown is empty until a
@@ -398,6 +495,19 @@ mod tests {
         // disconnected-provider state) -- reported like any other journey
         // failure, never silently, and never by panicking this shared
         // fixture.
+        //
+        // #470 seed hardening (Piece 2): this whole step is now gated on
+        // the journey that requested this process actually having
+        // declared the "openrouter-connected" capability
+        // (`PANE_JOURNEY_SEED_REQUIREMENTS`, resolved by name only, never
+        // by journey name -- see this file's module doc comment and
+        // §25.13 rule 16). Before this gate, Lumen seeded unconditionally
+        // for every journey, which is exactly what made the New Provider
+        // picker on `connect-anthropic`/`connect-venice` and the agents
+        // list on `create-an-agent`/`captain-and-crew` show a provider/
+        // agent state no real new user sharing none of those four
+        // journeys' prerequisites would ever see.
+        if seed_requirements.iter().any(|c| c == "openrouter-connected") {
         match ai_configure_and_save(
             "openrouter".to_string(),
             // Placeholder-looking, never sent anywhere -- see (a) above.
@@ -448,6 +558,7 @@ mod tests {
                     image_gen_agent.is_active,
                     image_gen_agent.runtime_type,
                 );
+                capability_outcomes.push(("openrouter-connected".to_string(), Ok(())));
             }
             Err(e) => {
                 eprintln!(
@@ -459,7 +570,24 @@ mod tests {
                      step. Likely cause on Linux CI: no reachable D-Bus Secret Service session \
                      (see this match arm's own doc comment above)."
                 );
+                // #470 seed hardening (Piece 1): recorded here, read by
+                // `_runner.ts`'s pre-flight check -- the journey that
+                // requested this capability fails IMMEDIATELY and BY
+                // NAME, naming the real reason captured right here,
+                // instead of discovering the same gap several steps and
+                // several seconds later via an indirect UI timeout.
+                capability_outcomes.push(("openrouter-connected".to_string(), Err(e.to_string())));
             }
+        }
+        } else {
+            eprintln!(
+                "[seed_journey_fixture] skipping Lumen/openrouter seed -- no journey running in \
+                 this process requested the \"openrouter-connected\" capability \
+                 (PANE_JOURNEY_SEED_REQUIREMENTS={seed_requirements:?}). Scout/Juno are unaffected; \
+                 this keeps the New Provider picker and the agents list showing exactly what a \
+                 real new user would see for every journey that doesn't need a connected \
+                 OpenRouter agent."
+            );
         }
 
         // Step 3: ollama_endpoint -- a plain ai_settings write, the same
@@ -529,6 +657,41 @@ mod tests {
                  runtime_type={crew_runtime_type:?} (db={test_db})"
             );
         }
+
+        // #470 seed hardening (Piece 1 + Piece 2, §25.13 rule 16): the
+        // cross-process signal `_runner.ts`'s pre-flight check reads --
+        // one entry per capability this process's caller actually
+        // REQUESTED (never one per journey; this function still never
+        // learns a journey's name), each `"ok"` or `"error"` with the
+        // real reason copied verbatim from whatever that capability's own
+        // dispatch arm produced above. Written unconditionally, even when
+        // `seed_requirements` is empty, so the runner's own lookup never
+        // has to treat "the file is missing" as a different case from
+        // "nothing was requested, by design" -- an absent file is always
+        // a real bug (this seed step never ran, or ran against a
+        // different `PANE_TEST_ROOT`), never a valid "no requirements"
+        // signal.
+        let manifest = serde_json::json!({
+            "requested": seed_requirements,
+            "outcomes": capability_outcomes
+                .iter()
+                .map(|(capability, outcome)| {
+                    let value = match outcome {
+                        Ok(()) => serde_json::json!({ "status": "ok" }),
+                        Err(reason) => serde_json::json!({ "status": "error", "reason": reason }),
+                    };
+                    (capability.clone(), value)
+                })
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
+        });
+        let manifest_path = std::path::Path::new(&test_root).join("seed-manifest.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest)
+                .expect("seed_journey_fixture: seed-manifest.json serialize failed"),
+        )
+        .unwrap_or_else(|e| panic!("seed_journey_fixture: writing {manifest_path:?} failed: {e}"));
+        eprintln!("[seed_journey_fixture] wrote {manifest_path:?}: {manifest}");
     }
 
     /// #512 Matt ruling 6 + proof requirement 3 ("a test build redirects
