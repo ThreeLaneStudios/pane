@@ -238,7 +238,7 @@ describe('SecretsPanel — Add dialog', () => {
 
   it('on backend failure, shows the inline form-error box with nothing stored (screen 8)', async () => {
     secretsListMock.mockResolvedValue([]);
-    secretsAddMock.mockRejectedValue(new Error("Couldn't save to your Mac's keychain. Nothing was stored. Try again."));
+    secretsAddMock.mockRejectedValue(new Error("Couldn't save to your system keychain. Nothing was stored. Try again."));
     render(SecretsPanel);
     await vi.waitFor(() => expect(screen.getByTestId('add-secret-btn-empty')).toBeTruthy());
     await fireEvent.click(screen.getByTestId('add-secret-btn-empty'));
@@ -250,7 +250,7 @@ describe('SecretsPanel — Add dialog', () => {
     await vi.waitFor(() => expect(screen.getByTestId('add-secret-form-error')).toBeTruthy());
 
     expect(screen.getByTestId('add-secret-form-error').textContent).toBe(
-      "Couldn't save to your Mac's keychain. Nothing was stored. Try again."
+      "Couldn't save to your system keychain. Nothing was stored. Try again."
     );
     // Dialog stays open — nothing stored or changed (design ruling 6).
     expect(screen.getByTestId('add-secret-dialog')).toBeTruthy();

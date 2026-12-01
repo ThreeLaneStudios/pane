@@ -219,7 +219,7 @@ test.describe('#553 secrets list — visual (design screens 1-11)', () => {
     await setupSecretsSettings(page, [secret('s1', 'GitHub token (agent)', '2026-11-30 10:00:00')]);
     await page.evaluate(() => {
       (window as any).__PANE_SECRETS_TEST__.addError =
-        "Couldn't save to your Mac's keychain. Nothing was stored. Try again.";
+        "Couldn't save to your system keychain. Nothing was stored. Try again.";
     });
     await page.waitForSelector('[data-testid="secrets-list"]');
     await page.click('[data-testid="add-secret-btn"]');

@@ -326,7 +326,7 @@
     <div class="header-text">
       <div class="eyebrow">Secrets</div>
       <div class="description">
-        Keys your agents' tools use to act on other services. Stored in your Mac's keychain.
+        Keys your agents' tools use to act on other services. Stored in your system keychain.
         Once saved, a value can't be viewed again, only replaced or deleted.
       </div>
     </div>
@@ -369,7 +369,7 @@
     </div>
   {/if}
 
-  <div class="backup-note">Secrets are never included in backups. After restoring Pane on another Mac, you add them again.</div>
+  <div class="backup-note">Secrets are never included in backups. After restoring Pane on another computer, you add them again.</div>
 </div>
 
 {#if showAdd}
@@ -520,7 +520,7 @@
   <!-- Design ruling 8: the existing ConfirmDialog, confirmColor #DC2626. -->
   <ConfirmDialog
     title={`Delete "${deleteTarget.name}"?`}
-    message="This removes the secret from your Mac's keychain. It can't be recovered."
+    message="This removes the secret from your system keychain. It can't be recovered."
     confirmLabel={deleteSaving ? 'Deleting…' : 'Delete'}
     confirmColor="#DC2626"
     error={deleteError}
