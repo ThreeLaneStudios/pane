@@ -74,6 +74,7 @@ function makeSecret(overrides: Partial<SecretSummary> = {}): SecretSummary {
     created_at: '2026-11-30 10:00:00',
     updated_at: '2026-11-30 10:00:00',
     last_used_at: null,
+    connection_name: null,
     ...overrides,
   };
 }
@@ -141,6 +142,25 @@ describe('SecretsPanel — populated list (screens 1/10)', () => {
     expect(screen.getByTestId('rename-secret-btn')).toBeTruthy();
     expect(screen.getByTestId('replace-secret-btn')).toBeTruthy();
     expect(screen.getByTestId('delete-secret-btn')).toBeTruthy();
+  });
+
+  // Build PR 2 (Reed's PR 2 scope audit §1.3): SecretsPanel's own
+  // extension to show a real bound_to value for the first time.
+  it('shows "Used by <connection> · <origin>" for a bound secret instead of the fixed PR-1 string', async () => {
+    secretsListMock.mockResolvedValue([
+      makeSecret({
+        id: 's1',
+        name: 'GitHub token (agent)',
+        connection_id: 'conn-1',
+        connection_name: 'GitHub',
+        bound_origin: 'https://api.githubcopilot.com',
+      }),
+    ]);
+    render(SecretsPanel);
+    await vi.waitFor(() => expect(screen.getByTestId('secrets-list')).toBeTruthy());
+
+    expect(screen.getByText('API key · Used by GitHub · https://api.githubcopilot.com')).toBeTruthy();
+    expect(screen.queryByText('API key · Not used by a connection yet')).toBeNull();
   });
 });
 
@@ -392,6 +412,25 @@ describe('SecretsPanel — Delete', () => {
     await vi.waitFor(() => expect(secretsDeleteMock).toHaveBeenCalledWith('s1'));
 
     await vi.waitFor(() => expect(screen.queryByText('X API key')).toBeNull());
+  });
+
+  // Design screen 16 / ruling 13: deleting a secret a connection USES is
+  // allowed — different confirmation copy, naming the connection, not a
+  // blocked action.
+  it('shows screen 16\'s copy when the secret is bound to a connection', async () => {
+    secretsListMock.mockResolvedValue([
+      makeSecret({ id: 's1', name: 'GitHub token (agent)', connection_id: 'conn-1', connection_name: 'GitHub' }),
+    ]);
+    render(SecretsPanel);
+    await vi.waitFor(() => expect(screen.getByTestId('delete-secret-btn')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('delete-secret-btn'));
+    await tick();
+
+    expect(
+      screen.getByText(
+        "GitHub uses this secret. Deleting it removes it from your system keychain, and GitHub stops working until you enter a new key. It can't be recovered."
+      )
+    ).toBeTruthy();
   });
 });
 
