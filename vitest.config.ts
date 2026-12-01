@@ -55,7 +55,16 @@ export default defineConfig({
     // are Playwright specs (Playwright's own `test()`, a different runner,
     // already collected by `e2e/playwright.config.ts`'s own projects) and
     // must never be picked up here too.
-    include: ['src/**/*.{test,spec}.{js,ts}', 'e2e/journeys/**/*.test.ts'],
+    // #470 Coverage PR 1: also collects `e2e/docs-template/**/*.test.ts` --
+    // the self-tests for `generate.ts`'s `discoverKnownJourneys` and
+    // `page.ts`'s multi-fork rendering (§25.13 rule 18), same jsdom-free,
+    // plain-Node-API shape `e2e/journeys/**/*.test.ts` was already widened
+    // for (see that glob's own comment below).
+    include: [
+      'src/**/*.{test,spec}.{js,ts}',
+      'e2e/journeys/**/*.test.ts',
+      'e2e/docs-template/**/*.test.ts',
+    ],
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./vitest-setup.ts'],
