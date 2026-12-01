@@ -1,0 +1,167 @@
+// Pane — Connections: pure-logic helpers behind the 16 connections
+// screens (§41.2, §41.8, build PR 2, #553). No Tauri/`invoke` calls live
+// here on purpose: everything in this file is a plain function of its
+// arguments, so it's testable in `connectionsHelpers.test.ts` without a
+// mocked backend, the same split `SecretsPanel.svelte`'s own inline
+// `nameCollides`/`formatDate` never had but should have (this file is
+// the PR 2 correction of that — logic here is shared by
+// `ConnectionsPanel.svelte`, `ConnectionDetail.svelte`, and
+// `AddConnectionFlow.svelte` rather than copy-pasted three times).
+//
+// Every rule mirrored here from the Rust backend (name normalization,
+// the auto-key-name preview) is a CLIENT-SIDE PREVIEW ONLY — the backend
+// re-derives and re-checks each one authoritatively (`mcp_connections.rs`'s
+// `normalize_name`/`name_taken`, `secrets.rs`'s
+// `generate_unique_secret_name`), exactly the same "local pre-check,
+// backend is the real gate" split `SecretsPanel.svelte`'s own
+// `validateAddForm` doc comment already documents for secrets.
+
+import type { ConnectionSummary, ConnectionToolRow } from './types';
+import { parseStoredTimestamp } from './utils/time';
+
+const MAX_NAME_LENGTH = 80;
+
+export type NameCheckResult = { ok: true; value: string } | { ok: false; error: string };
+
+/** Ruling 10: connection names follow the same rules as secret names —
+ *  trimmed, not empty, 80 characters at most. (Uniqueness is checked
+ *  against the already-loaded list by the caller, same split
+ *  `SecretsPanel.svelte`'s `nameCollides` already uses, not duplicated
+ *  here since it needs the caller's own list.) */
+export function normalizeConnectionName(raw: string): NameCheckResult {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, error: 'A connection needs a name.' };
+  }
+  return { ok: true, value: trimmed.slice(0, MAX_NAME_LENGTH) };
+}
+
+export interface Badge {
+  text: string;
+  bg: string;
+  border: string;
+  color: string;
+}
+
+const BADGE_CONNECTED: Badge = { text: 'Connected', bg: 'rgba(0,228,228,0.1)', border: 'rgba(0,228,228,0.3)', color: '#7df3f3' };
+const BADGE_NEEDS_KEY: Badge = { text: 'Needs key', bg: 'rgba(245,158,11,0.1)', border: 'rgba(245,158,11,0.35)', color: '#fcd34d' };
+const BADGE_ERROR: Badge = { text: 'Error', bg: 'rgba(239,68,68,0.1)', border: 'rgba(239,68,68,0.35)', color: '#fca5a5' };
+const BADGE_OFF: Badge = { text: 'Off', bg: 'rgba(255,255,255,0.05)', border: 'rgba(255,255,255,0.12)', color: '#b4b4be' };
+
+/** Ruling 9: the connection-level "Agents can use this connection" switch
+ *  is a SEPARATE axis from `status` — "Off" (design screen 1) wins over
+ *  whatever `status` currently says, because an off connection calls
+ *  nothing regardless of whether its key/tools are otherwise fine. */
+export function connectionBadge(summary: ConnectionSummary): Badge {
+  if (!summary.enabled) return BADGE_OFF;
+  switch (summary.status) {
+    case 'needs_reauth':
+      return BADGE_NEEDS_KEY;
+    case 'error':
+      return BADGE_ERROR;
+    default:
+      return BADGE_CONNECTED;
+  }
+}
+
+function formatAbsoluteDate(iso: string): string {
+  const d = parseStoredTimestamp(iso);
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+/** Design screens 1 & 3's "Last used" line: "never" when null, a relative
+ *  time under 24 hours old, an absolute date at or beyond that — matching
+ *  the two examples the design shows ("Last used 2 hours ago" vs.
+ *  "Last used Nov 12, 2026"). `now` is injectable for deterministic tests
+ *  and deterministic Playwright baselines (production omits it). */
+export function lastUsedLabel(iso: string | null, now: Date = new Date()): string {
+  if (!iso) return 'never';
+  const then = parseStoredTimestamp(iso);
+  const diffMs = now.getTime() - then.getTime();
+  const diffHours = diffMs / (1000 * 60 * 60);
+  if (diffHours < 24) {
+    const diffMins = Math.floor(diffMs / (1000 * 60));
+    if (diffMins < 60) {
+      return diffMins <= 1 ? 'just now' : `${diffMins} minutes ago`;
+    }
+    const hours = Math.floor(diffHours);
+    return `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
+  }
+  return formatAbsoluteDate(iso);
+}
+
+/** Design screen 3's "Recent activity" table: "Today, 1:42 PM" /
+ *  "Yesterday, 4:18 PM" / an absolute date+time fallback beyond that.
+ *  `now` is injectable, same reasoning as `lastUsedLabel`. */
+export function activityTimeLabel(iso: string, now: Date = new Date()): string {
+  const then = parseStoredTimestamp(iso);
+  const time = then.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  const sameDay = then.toDateString() === now.toDateString();
+  if (sameDay) return `Today, ${time}`;
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (then.toDateString() === yesterday.toDateString()) return `Yesterday, ${time}`;
+  return `${formatAbsoluteDate(iso)}, ${time}`;
+}
+
+export type QuickFilter = 'all' | 'reads' | 'acts' | 'deletes' | 'off' | 'changed';
+
+/** Ruling 19: text filter plus quick filters All/Reads/Acts/Deletes/
+ *  Off/Changed — deliberately no bulk on/off control, so this file has
+ *  no "set all tools' enabled" function at all (not merely unexposed in
+ *  the UI — there is nothing here to call). */
+export function toolMatchesQuickFilter(tool: ConnectionToolRow, filter: QuickFilter): boolean {
+  switch (filter) {
+    case 'all':
+      return true;
+    case 'reads':
+      return tool.label === 'reads';
+    case 'acts':
+      return tool.label === 'acts';
+    case 'deletes':
+      return tool.label === 'deletes';
+    case 'off':
+      return !tool.enabled;
+    case 'changed':
+      return tool.changed;
+  }
+}
+
+export function filterTools(tools: ConnectionToolRow[], query: string, filter: QuickFilter): ConnectionToolRow[] {
+  const q = query.trim().toLowerCase();
+  return tools.filter((t) => {
+    if (!toolMatchesQuickFilter(t, filter)) return false;
+    if (q.length === 0) return true;
+    return t.pane_name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q);
+  });
+}
+
+export function quickFilterCounts(tools: ConnectionToolRow[]): Record<QuickFilter, number> {
+  return {
+    all: tools.length,
+    reads: tools.filter((t) => t.label === 'reads').length,
+    acts: tools.filter((t) => t.label === 'acts').length,
+    deletes: tools.filter((t) => t.label === 'deletes').length,
+    off: tools.filter((t) => !t.enabled).length,
+    changed: tools.filter((t) => t.changed).length,
+  };
+}
+
+/** Ruling 12's client-side PREVIEW of the auto-generated secret name
+ *  ("<Connection name> key", colliding to " key 2", " key 3", ...). The
+ *  backend's `secrets::generate_unique_secret_name` is the real,
+ *  authoritative generator (re-checked against the live DB at save
+ *  time, closing any race this preview can't see) — this exists only so
+ *  design screen 10's hint line ("Saved to your system keychain as a
+ *  secret named...") can show the name BEFORE the user saves, from the
+ *  secret names already loaded into the Add-connection dialog. */
+export function autoKeyNamePreview(connectionName: string, existingSecretNames: string[]): string {
+  const base = `${connectionName.trim()} key`;
+  const lower = new Set(existingSecretNames.map((n) => n.toLowerCase()));
+  if (!lower.has(base.toLowerCase())) return base;
+  let n = 2;
+  while (lower.has(`${base} ${n}`.toLowerCase())) {
+    n += 1;
+  }
+  return `${base} ${n}`;
+}

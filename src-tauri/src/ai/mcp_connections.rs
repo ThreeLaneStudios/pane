@@ -821,6 +821,56 @@ pub async fn connection_test(
     }
 }
 
+/// Design screen 4's "Re-enter key" button. No design screen specifies
+/// this dialog's own contents — flagged in the PR body as a genuine gap
+/// (the design puts the button on screen 4 but never shows where it
+/// leads) — the frontend reuses the Add-connection key-entry step's
+/// visual shape, retitled, as the least invented option. Re-authenticates
+/// with the NEW key before writing anything (same "nothing saved until
+/// the authenticated call succeeds" ordering `connection_create` uses),
+/// then delegates the actual key storage to `secrets::rebind_key_for_
+/// connection` (handles both "a secrets row already exists, missing only
+/// its keychain entry" and "no secrets row at all" — see its own doc
+/// comment). Paste-a-new-key only (PR 2 scope); no "use a saved secret"
+/// option here — design screen 4 shows a single button, not a sub-flow.
+#[tauri::command]
+pub async fn connection_rebind_key(
+    connection_id: String,
+    value: String,
+    db: State<'_, DbState>,
+    runtime: State<'_, ConnectionRuntimeState>,
+) -> Result<ConnectionSummary, String> {
+    if value.trim().chars().count() < 8 {
+        return Err("A key must be at least 8 characters.".to_string());
+    }
+    let (url, name, origin) = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        conn.query_row(
+            "SELECT url, name, origin FROM connections WHERE id = ?1",
+            params![connection_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )
+        .map_err(|_| "Connection not found.".to_string())?
+    };
+
+    let trimmed = value.trim().to_string();
+    let discovery = mcp_transport::discover_with_rmcp(&url, Some(&trimmed))
+        .await
+        .map_err(|e| e.user_message())?;
+
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    crate::secrets::rebind_key_for_connection(&conn, &connection_id, &name, &origin, &trimmed)?;
+    let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false)?;
+    conn.execute(
+        "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
+         updated_at = datetime('now') WHERE id = ?2",
+        params![discovery.protocol_version, connection_id],
+    )
+    .map_err(|e| format!("connection_rebind_key: update failed: {}", e))?;
+    let all_changed = accumulate_changed_tools(&runtime, &connection_id, newly_changed)?;
+    connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
+}
+
 // ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────
 
 #[tauri::command]

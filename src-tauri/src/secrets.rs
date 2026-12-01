@@ -515,6 +515,65 @@ pub(crate) fn value_for_connection(conn: &Connection, connection_id: &str) -> Re
     Ok(value)
 }
 
+/// Build PR 2 addition, screen 4's "Re-enter key" button (ruling 13/17):
+/// no design screen specifies this dialog's own shape, and no PR 2 backend
+/// command existed for it at all before this — the screen cannot function
+/// without one (flagged in the PR body as a genuine gap between the
+/// design's 16 screens and a button the SAME design puts on screen 4).
+/// Restores a key for a connection that's currently `needs_reauth`. Two
+/// cases, both routed through this ONE function (task's "one function per
+/// operation" constraint) rather than two divergent call sites:
+///   - a `secrets` row already exists for this connection (the common
+///     case — a restore with no matching keychain entry, ruling
+///     `reconcile_missing_keychain_entries` detects): the value is
+///     restored under that SAME secret id/name, so the secret's identity
+///     (and anything else referencing it) doesn't change.
+///   - no `secrets` row exists at all (ruling 13's "delete a secret a
+///     connection uses" already removed it): behaves exactly like
+///     `connection_create`'s `NewKey` branch — a fresh auto-named secret
+///     (ruling 12), via the same `generate_unique_secret_name` +
+///     `bind_secret_to_connection` pair.
+/// Never returns the value; the caller (`mcp_connections.rs`) never
+/// receives or constructs a raw `secret_<id>` string either way.
+pub(crate) fn rebind_key_for_connection(
+    conn: &Connection,
+    connection_id: &str,
+    connection_name: &str,
+    origin: &str,
+    value: &str,
+) -> Result<(), String> {
+    let value = trim_value(value);
+    if value.chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
+
+    let existing_secret_id: Option<String> = conn
+        .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |row| row.get(0))
+        .optional()
+        .map_err(|e| format!("rebind_key_for_connection: lookup failed: {}", e))?;
+
+    match existing_secret_id {
+        Some(secret_id) => {
+            let account = keychain_account(&secret_id);
+            crate::keychain::store_password(&account, value).map_err(|e| {
+                eprintln!("[SECRETS] rebind_key_for_connection: keychain store failed for {}: {}", account, e);
+                SAVE_FAILED_ERROR.to_string()
+            })?;
+            conn.execute(
+                "UPDATE secrets SET bound_origin = ?1, updated_at = datetime('now') WHERE id = ?2",
+                params![origin, secret_id],
+            )
+            .map_err(|e| format!("rebind_key_for_connection: row touch failed: {}", e))?;
+            Ok(())
+        }
+        None => {
+            let secret_name = generate_unique_secret_name(conn, connection_name)?;
+            let secret_id = Uuid::new_v4().to_string();
+            bind_secret_to_connection(conn, &secret_id, &secret_name, connection_id, origin, value)
+        }
+    }
+}
+
 /// Build PR 2 addition: the raw value of a STANDALONE secret (ruling 5's
 /// "use a stored secret" picker, `connection_create`'s `ExistingSecret`
 /// branch) — needed BEFORE any connection row (and therefore any binding)
@@ -1151,6 +1210,58 @@ mod tests {
         assert!(result.is_ok(), "{:?}", result);
     }
 
+    // ── rebind_key_for_connection (screen 4's "Re-enter key") ────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn rebind_key_for_connection_restores_value_under_the_existing_secret_id() {
+        // The common case: a restore where the `secrets` row survived but
+        // its keychain entry didn't (`reconcile_missing_keychain_entries`).
+        // Re-entering the key must reuse the SAME secret id/name, not spawn
+        // a second row for the same connection.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "sec-1", "GitHub key", Some("https://api.github.com"), "2026-01-01 00:00:00");
+        conn.execute("UPDATE secrets SET connection_id = 'conn-1' WHERE id = 'sec-1'", []).unwrap();
+        // No keychain entry stored yet — simulates the post-restore gap.
+
+        rebind_key_for_connection(&conn, "conn-1", "GitHub", "https://api.github.com", "ghp_newexamplekey9999").unwrap();
+
+        let stored = crate::keychain::get_password(&keychain_account("sec-1")).unwrap();
+        assert_eq!(stored, Some("ghp_newexamplekey9999".to_string()));
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "re-entering a key must not create a second row for the same connection");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn rebind_key_for_connection_creates_a_fresh_secret_when_none_exists() {
+        // Ruling 13: deleting a secret a connection uses removes the row
+        // entirely and sets needs_reauth. Re-entering the key must then
+        // behave like a fresh bind (ruling 12's auto name), not error.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+
+        rebind_key_for_connection(&conn, "conn-1", "GitHub", "https://api.github.com", "ghp_newexamplekey9999").unwrap();
+
+        let (name, connection_id): (String, Option<String>) = conn
+            .query_row("SELECT name, connection_id FROM secrets", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(name, "GitHub key");
+        assert_eq!(connection_id, Some("conn-1".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn rebind_key_for_connection_rejects_short_value() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        let err = rebind_key_for_connection(&conn, "conn-1", "GitHub", "https://api.github.com", "short").unwrap_err();
+        assert_eq!(err, SHORT_VALUE_ERROR);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "nothing is stored on a rejected value");
+    }
+
     // ── §41.11 "One reader", the PR-1 half (Reed's PR 1 scope, §2.1) ─────
 
     /// A source-derived test that fails if any file other than `secrets.rs`
@@ -1238,6 +1349,10 @@ mod tests {
             "generate_unique_secret_name",
             "value_for_connection",
             "value_for_unbound_secret",
+            // Build PR 2, screen 4's "Re-enter key": same sanctioned-
+            // surface pattern, called from `connection_rebind_key` in
+            // `mcp_connections.rs`, never from tool dispatch.
+            "rebind_key_for_connection",
         ];
 
         // The tool-registry/dispatch tree specifically — narrower than
