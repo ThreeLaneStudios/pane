@@ -309,9 +309,25 @@ jobs:
             DIFF_FILE=$(mktemp) || { echo "::error::PR #${NUMBER}: mktemp failed for capped diff file"; exit 1; }
             printf '%s' "$DIFF_CAPPED" > "$DIFF_FILE" || { echo "::error::PR #${NUMBER}: failed to write capped diff to temp file"; exit 1; }
 
+            # ── thinking + max_tokens (#543 run #9) ──
+            # claude-sonnet-5-5 runs adaptive thinking by default; at the
+            # prior max_tokens of 1024 it spent the whole budget thinking
+            # and emitted no text block at all (confirmed by #558's own
+            # block-type diagnostics: stop_reason max_tokens, content
+            # block types "thinking" with no "text" block ever reached).
+            # `thinking: {type: "between_tools"}` — an OBJECT literal in
+            # this jq filter, never a quoted string — is deliberately NOT
+            # `disabled`: Sonnet 5.5 rejects `disabled` with a 400, and
+            # `between_tools` with no tools in this request means no
+            # up-front thinking, freeing the budget for the verdict text
+            # instead. `max_tokens` covers thinking PLUS text, so it also
+            # moves 1024 -> 4096 for headroom even with `between_tools`.
+            # Both stay jq-filter literals (an object, a bare number), not
+            # --arg values — --arg would serialize max_tokens as the
+            # STRING "4096", which Anthropic 400s on.
             REQUEST_FILE=$(mktemp)
             jq -n --arg model "$ANTHROPIC_MODEL" --arg sys "$AUDIT_BRIEF" --rawfile body "$BODY_FILE" --rawfile diff "$DIFF_FILE" \
-              '{model: $model, max_tokens: 1024, system: $sys, messages: [{role: "user", content: ("PR body (release notes):\n" + $body + "\n\n---DIFF---\n" + $diff)}]}' > "$REQUEST_FILE"
+              '{model: $model, max_tokens: 4096, thinking: {type: "between_tools"}, system: $sys, messages: [{role: "user", content: ("PR body (release notes):\n" + $body + "\n\n---DIFF---\n" + $diff)}]}' > "$REQUEST_FILE"
 
             # The two capped-value temp files are consumed by the jq call
             # immediately above and are not needed again — removed here,
