@@ -43,6 +43,7 @@ mod projects;
 // comment for why every other fixture generator inlines raw SQL instead).
 #[cfg(test)]
 mod seed_journey_fixture;
+mod secrets;
 // #2972 stage 1 (tracked on #2874, docs/spec/data-refresh.md §34): the one
 // data-change event's shared name/entity-type/reason constants and the
 // backend `emit()` helper. Used by notes.rs, projects.rs, ai/chat.rs,
@@ -1357,6 +1358,15 @@ pub fn run() {
             templates::delete_template,
             templates::apply_template,
             templates::list_templates_by_name,
+
+            // Secrets store (§41.1, §41.8, ADR-0071, build PR 1, #553).
+            // Write-only: none of these ever returns a stored value.
+            secrets::secrets_list,
+            secrets::secrets_add,
+            secrets::secrets_replace,
+            secrets::secrets_rename,
+            secrets::secrets_delete,
+
             notes::get_vital_tasks,
             notes::toggle_vital,
             notes::get_project_note_counts,

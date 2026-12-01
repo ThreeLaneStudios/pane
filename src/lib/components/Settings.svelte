@@ -21,6 +21,7 @@
   import AgentCreateOverlay from './AgentCreateOverlay.svelte';
   import AgentPickerModal from './AgentPickerModal.svelte';
   import ProviderConnectionsPanel from './ProviderConnectionsPanel.svelte';
+  import SecretsPanel from './SecretsPanel.svelte'; // §41.8, build PR 1, #553 — Connections tab, Secrets list
   import DefaultAgentPickerModal from './DefaultAgentPickerModal.svelte';
   import type { Agent } from '$lib/types';
   import { isAgentModelEditable } from '$lib/utils/agentDisplay';
@@ -2701,6 +2702,7 @@
     <div class="segmented-control">
       <button class="seg-btn" class:active={activeTab === 'general'} onclick={() => activeTab = 'general'}>General</button>
       <button class="seg-btn" class:active={activeTab === 'ai'} onclick={() => activeTab = 'ai'}>AI</button>
+      <button class="seg-btn" class:active={activeTab === 'connections'} onclick={() => activeTab = 'connections'}>Connections</button>
       <button class="seg-btn" class:active={activeTab === 'agents'} onclick={() => activeTab = 'agents'}>Agents</button>
       <button class="seg-btn" class:active={activeTab === 'templates'} onclick={() => activeTab = 'templates'}>Templates</button>
       <button class="seg-btn" class:active={activeTab === 'memories'} onclick={() => activeTab = 'memories'}>Memories</button>
@@ -3620,7 +3622,14 @@
         {/if}
 
       {/if}
-      
+
+      <!-- ==================== CONNECTIONS (§41.8, build PR 1, #553) ==================== -->
+      <!-- Build PR 1 opens this tab with the Secrets list alone (Matt, 2026-11-30,
+           ruling 5.10 + §41.8); build PR 2 adds the connections list above it. -->
+      {#if activeTab === 'connections'}
+        <SecretsPanel />
+      {/if}
+
       <!-- ==================== AGENTS ==================== -->
       <!-- #2522 Stage 6a, ADR-0063: grouped by runtime_type. The locally-created vs.
            imported-from-OpenClaw split is gone, and so is every agent disabled because
