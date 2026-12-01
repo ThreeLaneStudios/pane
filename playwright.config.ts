@@ -39,6 +39,7 @@ export default defineConfig({
         'c57-inline-list-height-cap.spec.ts',
         'c65-sidebar-overlay-visual.spec.ts',
         '502-sidebar-toggle-keyboard-click.spec.ts',
+        '553-secrets-list-visual.spec.ts', // #553 (§41 PR 1): real rendered pixels, WebKit only, same reasoning as the other four
       ],
     },
 
@@ -70,6 +71,7 @@ export default defineConfig({
         'c57-inline-list-height-cap.spec.ts',
         'c65-sidebar-overlay-visual.spec.ts',
         '502-sidebar-toggle-keyboard-click.spec.ts',
+        '553-secrets-list-visual.spec.ts',
       ],
     },
   ],

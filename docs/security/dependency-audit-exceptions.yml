@@ -43,8 +43,11 @@
     engine it gets loaded into. That needs verification via the
     fresh-install/upgrade smoke tests that exercise crsql_internal_sync_bit
     and friends, not a version-number edit inside a CI-hardening PR.
+    Renewed 2026-11-30: unchanged risk/reasoning, still no fresh-install/
+    upgrade smoke-test verification done; the libsqlite3-sys bump itself
+    stays deferred to the Dependabot audit loop, not this PR.
   added: 2026-11-10
-  review_by: 2026-12-01
+  review_by: 2027-01-15
 
 - id: RUSTSEC-2026-0429
   package: zip

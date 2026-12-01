@@ -92,6 +92,20 @@ export interface Template {
   updated_at: string;
 }
 
+/** §41.1/§41.8, ADR-0071, build PR 1 (#553) — the secrets store's list-row
+ *  shape. Never carries a value field — the backend never sends one. */
+export interface SecretSummary {
+  id: string;
+  name: string;
+  /** "api_key" | "oauth" — PR 1's Add dialog only ever creates "api_key" rows. */
+  kind: string;
+  connection_id: string | null;
+  bound_origin: string | null;
+  created_at: string;
+  updated_at: string;
+  last_used_at: string | null;
+}
+
 export interface TrashItem {
   id: string;
   title: string;

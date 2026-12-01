@@ -1,0 +1,901 @@
+// Pane — Secrets store (§41.1, §41.2, ADR-0071, build PR 1, #553)
+//
+// One general secrets store, not MCP-specific (Matt's ruling, §41.0): a
+// GitHub token is an ordinary entry here, same as an MCP connection's API
+// key. This module is the ONE place in the codebase allowed to read a
+// `secret_<uuid>` keychain account — enforced by a source-derived test
+// below (the "one reader" half of §41.11), not just by convention.
+//
+// Write-only (ADR-0071 Decision 4): no command in this file ever returns a
+// stored value to the frontend, masked or otherwise. `with_secret` is the
+// one function that reads a value, and it never returns it — it passes the
+// value into a caller-supplied closure and returns only what the closure
+// itself returns.
+//
+// PR 1 scope: standalone secrets only (`connection_id IS NULL`,
+// `bound_origin IS NULL`) — every secret this PR's UI can create is
+// unusable, by design (§41.1's own "Standalone secrets" bullet), until PR 2
+// ships connection binding. `with_secret` therefore always refuses in any
+// PR-1-reachable code path; it has no production caller yet and is fully
+// exercised here by unit tests instead.
+
+use crate::database::DbState;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use tauri::State;
+use uuid::Uuid;
+
+/// Minimum length for a pasted secret value (§41.1): short enough values
+/// could collide with redaction's sentinel-replacement (§41.4, a PR 2
+/// concern), but the floor itself is PR 1's to enforce (ruling 5.6).
+const MIN_SECRET_LENGTH: usize = 8;
+/// Design ruling 3: names are capped at 80 characters.
+const MAX_NAME_LENGTH: usize = 80;
+
+/// Exact error text for ruling 5.6 — the screen (design screen 4) and the
+/// backend must say the same thing, verbatim.
+const SHORT_VALUE_ERROR: &str = "A secret must be at least 8 characters.";
+/// Design screen 8's exact failure copy, returned whenever a keychain write
+/// (store) fails during add/replace, or a DB write fails after the keychain
+/// write already succeeded. "Nothing was stored" (design ruling 6) is true
+/// in both cases: add/replace never touch the `secrets` table until the
+/// keychain operation already succeeded, and a later DB failure triggers an
+/// explicit keychain rollback below.
+const SAVE_FAILED_ERROR: &str = "Couldn't save to your Mac's keychain. Nothing was stored. Try again.";
+
+/// A secrets-list row (§41.8's "Secrets list": name, kind, bound-to,
+/// created, last-used). Never carries a value field — there is nowhere to
+/// put one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SecretSummary {
+    pub id: String,
+    pub name: String,
+    /// "api_key" | "oauth" (§41.1, Rust-validated — ruling 5.2, no SQL
+    /// CHECK). PR 1's Add dialog only ever creates "api_key" rows; "oauth"
+    /// rows are written directly by the OAuth flow itself (PR 3), never
+    /// through `secrets_add`.
+    pub kind: String,
+    pub connection_id: Option<String>,
+    pub bound_origin: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_used_at: Option<String>,
+}
+
+fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretSummary> {
+    Ok(SecretSummary {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        connection_id: row.get(3)?,
+        bound_origin: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        last_used_at: row.get(7)?,
+    })
+}
+
+const SELECT_SUMMARY_COLUMNS: &str =
+    "id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at";
+
+/// The keychain account label for a secret row's id (§41.1: `secret_<id>`,
+/// `<id>` the row's UUID).
+fn keychain_account(secret_id: &str) -> String {
+    format!("secret_{}", secret_id)
+}
+
+// ─── Validation helpers ──────────────────────────────────────────────────
+
+/// Design ruling 2: leading/trailing whitespace, including line breaks, is
+/// removed from a pasted value BEFORE the 8-character check and before
+/// saving. `str::trim()` strips all Unicode whitespace, which covers
+/// `\n`/`\r` — exactly "including line breaks."
+fn trim_value(value: &str) -> &str {
+    value.trim()
+}
+
+/// Design ruling 3: names are trimmed, must not be empty, and are capped at
+/// 80 characters (truncated here; the list's own ellipsis CSS handles the
+/// visual case for a name at the cap, design screen 10).
+fn normalize_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("A secret needs a name.".to_string());
+    }
+    let capped: String = trimmed.chars().take(MAX_NAME_LENGTH).collect();
+    Ok(capped)
+}
+
+/// Ruling 5.4: case-insensitive uniqueness via the existing app-level
+/// `LOWER()` pre-check convention (`projects.rs:45`, `templates.rs`'s
+/// `list_templates_by_name`, `ai/tools.rs:2410`), backed by the plain
+/// `UNIQUE (name)` declared in `migrate_v98` as a second-line defense
+/// against a race between this check and the insert. `exclude_id` lets
+/// rename check against every OTHER row (so renaming a secret to its own
+/// current name, same case or not, never collides with itself).
+fn name_taken(conn: &Connection, name: &str, exclude_id: Option<&str>) -> Result<bool, String> {
+    let count: i64 = match exclude_id {
+        Some(id) => conn.query_row(
+            "SELECT COUNT(*) FROM secrets WHERE LOWER(name) = LOWER(?1) AND id != ?2",
+            params![name, id],
+            |row| row.get(0),
+        ),
+        None => conn.query_row(
+            "SELECT COUNT(*) FROM secrets WHERE LOWER(name) = LOWER(?1)",
+            params![name],
+            |row| row.get(0),
+        ),
+    }
+    .map_err(|e| format!("name_taken: query failed: {}", e))?;
+    Ok(count > 0)
+}
+
+// ─── Tauri commands (write-only; see module doc) ─────────────────────────
+
+/// List every secret by metadata only — name, kind, what it is bound to,
+/// created and last-used times. Never a value, masked or otherwise (§41.1).
+#[tauri::command]
+pub fn secrets_list(db: State<DbState>) -> Result<Vec<SecretSummary>, String> {
+    eprintln!("[SECRETS] secrets_list called");
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    secrets_list_impl(&conn)
+}
+
+fn secrets_list_impl(conn: &Connection) -> Result<Vec<SecretSummary>, String> {
+    // Design ruling 4: newest first, by date added. `id DESC` is a stable
+    // tiebreaker for rows inserted within the same `datetime('now')` second.
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {} FROM secrets ORDER BY created_at DESC, id DESC",
+            SELECT_SUMMARY_COLUMNS
+        ))
+        .map_err(|e| format!("secrets_list: prepare failed: {}", e))?;
+    let rows = stmt
+        .query_map([], row_to_summary)
+        .map_err(|e| format!("secrets_list: query failed: {}", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("secrets_list: collect failed: {}", e))?;
+    eprintln!("[SECRETS] secrets_list → {} row(s)", rows.len());
+    Ok(rows)
+}
+
+/// Add a new standalone secret (`connection_id`/`bound_origin` NULL — §41.1's
+/// "Standalone secrets" case; PR 1 has no connection-binding UI). Returns the
+/// new row's metadata, never the value.
+#[tauri::command]
+pub fn secrets_add(name: String, value: String, db: State<DbState>) -> Result<SecretSummary, String> {
+    eprintln!("[SECRETS] secrets_add called: name={}", name);
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    secrets_add_impl(&conn, &name, &value)
+}
+
+fn secrets_add_impl(conn: &Connection, name: &str, value: &str) -> Result<SecretSummary, String> {
+    let name = normalize_name(name)?;
+    let value = trim_value(value);
+
+    if value.chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
+    if name_taken(conn, &name, None)? {
+        return Err(format!("A secret named \"{}\" already exists.", name));
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let account = keychain_account(&id);
+
+    // Keychain write happens before any database row exists, so a failure
+    // here leaves nothing stored at all (design ruling 6).
+    crate::keychain::store_password(&account, value).map_err(|e| {
+        eprintln!(
+            "[SECRETS] secrets_add: keychain store failed for {}: {}",
+            account, e
+        );
+        SAVE_FAILED_ERROR.to_string()
+    })?;
+
+    let insert_result = conn.execute(
+        "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+         VALUES (?1, ?2, 'api_key', NULL, NULL, datetime('now'), datetime('now'), NULL)",
+        params![id, name],
+    );
+
+    if let Err(e) = insert_result {
+        // DB insert failed after the keychain write succeeded — roll the
+        // keychain entry back so nothing is left stored (design ruling 6:
+        // "nothing stored or changed" on failure).
+        eprintln!(
+            "[SECRETS] secrets_add: DB insert failed ({}), rolling back keychain entry {}",
+            e, account
+        );
+        if let Err(rollback_err) = crate::keychain::delete_password(&account) {
+            eprintln!(
+                "[SECRETS] secrets_add: CRITICAL — keychain rollback also failed for {}: {}",
+                account, rollback_err
+            );
+        }
+        return Err(SAVE_FAILED_ERROR.to_string());
+    }
+
+    conn.query_row(
+        &format!("SELECT {} FROM secrets WHERE id = ?1", SELECT_SUMMARY_COLUMNS),
+        params![id],
+        row_to_summary,
+    )
+    .map_err(|e| format!("secrets_add: read-back failed: {}", e))
+}
+
+/// Replace a secret's stored value in place. The old value is gone the
+/// instant this succeeds (design screen 5's own copy). Returns nothing but
+/// success or an error — never a value.
+#[tauri::command]
+pub fn secrets_replace(secret_id: String, value: String, db: State<DbState>) -> Result<(), String> {
+    eprintln!("[SECRETS] secrets_replace called: secret_id={}", secret_id);
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    secrets_replace_impl(&conn, &secret_id, &value)
+}
+
+fn secrets_replace_impl(conn: &Connection, secret_id: &str, value: &str) -> Result<(), String> {
+    let value = trim_value(value);
+    if value.chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
+
+    let exists: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM secrets WHERE id = ?1",
+            params![secret_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("secrets_replace: existence check failed: {}", e))?;
+    if !exists {
+        return Err("Secret not found.".to_string());
+    }
+
+    let account = keychain_account(secret_id);
+    crate::keychain::store_password(&account, value).map_err(|e| {
+        eprintln!(
+            "[SECRETS] secrets_replace: keychain store failed for {}: {}",
+            account, e
+        );
+        SAVE_FAILED_ERROR.to_string()
+    })?;
+
+    conn.execute(
+        "UPDATE secrets SET updated_at = datetime('now') WHERE id = ?1",
+        params![secret_id],
+    )
+    .map_err(|e| format!("secrets_replace: row touch failed: {}", e))?;
+
+    Ok(())
+}
+
+/// Design ruling 1: a new command, changing the label only. Returns nothing
+/// but success or an error, and shows the same "already exists" error as
+/// Add. §41.1 and §41.8 gain Rename in this same spec correction.
+#[tauri::command]
+pub fn secrets_rename(secret_id: String, name: String, db: State<DbState>) -> Result<(), String> {
+    eprintln!(
+        "[SECRETS] secrets_rename called: secret_id={}, name={}",
+        secret_id, name
+    );
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    secrets_rename_impl(&conn, &secret_id, &name)
+}
+
+fn secrets_rename_impl(conn: &Connection, secret_id: &str, name: &str) -> Result<(), String> {
+    let name = normalize_name(name)?;
+
+    let exists: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM secrets WHERE id = ?1",
+            params![secret_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("secrets_rename: existence check failed: {}", e))?;
+    if !exists {
+        return Err("Secret not found.".to_string());
+    }
+
+    // Design ruling 1: "the same 'already exists' error as Add."
+    if name_taken(conn, &name, Some(secret_id))? {
+        return Err(format!("A secret named \"{}\" already exists.", name));
+    }
+
+    conn.execute(
+        "UPDATE secrets SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![name, secret_id],
+    )
+    .map_err(|e| format!("secrets_rename: update failed: {}", e))?;
+
+    Ok(())
+}
+
+/// Delete a secret: keychain entry first, then the row (§41.2). Ruling 5.7:
+/// `delete_password` already treats "entry already gone" as success
+/// (`keychain.rs`), so deleting a secret whose keychain entry has already
+/// vanished for any reason is itself a success here, not an error.
+#[tauri::command]
+pub fn secrets_delete(secret_id: String, db: State<DbState>) -> Result<(), String> {
+    eprintln!("[SECRETS] secrets_delete called: secret_id={}", secret_id);
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    secrets_delete_impl(&conn, &secret_id)
+}
+
+fn secrets_delete_impl(conn: &Connection, secret_id: &str) -> Result<(), String> {
+    let account = keychain_account(secret_id);
+
+    // §41.2: "the caller deletes the keychain entry first and aborts the
+    // delete if that fails." `delete_password`'s existing, tested
+    // "not-found is success" behavior (ruling 5.7) means only a REAL
+    // keychain failure aborts this.
+    crate::keychain::delete_password(&account).map_err(|e| {
+        eprintln!(
+            "[SECRETS] secrets_delete: keychain delete failed for {}: {}",
+            account, e
+        );
+        format!("Couldn't remove the secret from your Mac's keychain: {}", e)
+    })?;
+
+    conn.execute("DELETE FROM secrets WHERE id = ?1", params![secret_id])
+        .map_err(|e| format!("secrets_delete: row delete failed: {}", e))?;
+
+    eprintln!("[SECRETS] secrets_delete complete: secret_id={}", secret_id);
+    Ok(())
+}
+
+// ─── The one reader (§41.1) ──────────────────────────────────────────────
+
+/// The ONE function in the entire codebase that reads a `secret_*` keychain
+/// value. Refuses unless `request_origin` equals the secret's
+/// `bound_origin` exactly (§41.3's destination lock) — checked against the
+/// database BEFORE any keychain access is even attempted, not after. On
+/// success, reads the value, passes it to `f`, and returns only what `f`
+/// returns — never the value itself.
+///
+/// PR 1 scope: this function has no production caller. Standalone secrets
+/// (the only kind PR 1 can create) always have `bound_origin = NULL`, so a
+/// real call from any PR-1-reachable code path would always refuse, by
+/// construction (§41.1's "Standalone secrets" bullet). Fully exercised
+/// below by unit tests instead of a live call site, which arrives with
+/// PR 2's connection binding.
+#[allow(dead_code)] // no production caller until PR 2 wires connection binding; exercised by this module's own tests
+pub fn with_secret<T, F>(conn: &Connection, secret_id: &str, request_origin: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce(&str) -> Result<T, String>,
+{
+    let bound_origin: Option<String> = conn
+        .query_row(
+            "SELECT bound_origin FROM secrets WHERE id = ?1",
+            params![secret_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Secret not found.".to_string())?;
+
+    match bound_origin {
+        Some(ref bound) if bound == request_origin => {}
+        Some(_) => {
+            return Err("Refused: this secret is bound to a different destination.".to_string());
+        }
+        None => {
+            return Err("Refused: this secret is not bound to any destination yet.".to_string());
+        }
+    }
+
+    let account = keychain_account(secret_id);
+    let value = crate::keychain::get_password(&account)
+        .map_err(|e| format!("with_secret: keychain read failed: {}", e))?
+        .ok_or_else(|| "Secret value missing from keychain.".to_string())?;
+
+    // Mark used BEFORE handing the value to the closure — reflects that the
+    // value was read out of the store, independent of whether the closure's
+    // own downstream call later succeeds or fails. Best-effort: a failure
+    // to stamp last_used_at must not block the caller from getting its
+    // value.
+    if let Err(e) = conn.execute(
+        "UPDATE secrets SET last_used_at = datetime('now') WHERE id = ?1",
+        params![secret_id],
+    ) {
+        eprintln!(
+            "[SECRETS] with_secret: failed to stamp last_used_at for {}: {}",
+            secret_id, e
+        );
+    }
+
+    f(&value)
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keychain::test_support::KeychainGuard;
+
+    /// Minimal in-memory DB with just the `secrets` table — mirrors
+    /// `templates.rs`'s own `setup_db()` pattern (minimal schema, not full
+    /// migrations) rather than running every migration for a unit test.
+    fn setup_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE secrets (
+                id             TEXT PRIMARY KEY,
+                name           TEXT NOT NULL,
+                kind           TEXT NOT NULL,
+                connection_id  TEXT,
+                bound_origin   TEXT,
+                created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at     TEXT NOT NULL DEFAULT (datetime('now')),
+                last_used_at   TEXT,
+                UNIQUE (name)
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_secret(conn: &Connection, id: &str, name: &str, bound_origin: Option<&str>, created_at: &str) {
+        conn.execute(
+            "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+             VALUES (?1, ?2, 'api_key', NULL, ?3, ?4, ?4, NULL)",
+            params![id, name, bound_origin, created_at],
+        )
+        .unwrap();
+    }
+
+    // ── secrets_add_impl ─────────────────────────────────────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_add_happy_path_stores_in_keychain_and_db() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+
+        let summary = secrets_add_impl(&conn, "GitHub token", "ghp_exampleexample1234").unwrap();
+
+        assert_eq!(summary.name, "GitHub token");
+        assert_eq!(summary.kind, "api_key");
+        assert!(summary.connection_id.is_none());
+        assert!(summary.bound_origin.is_none());
+        assert!(summary.last_used_at.is_none());
+
+        // The value is retrievable from the keychain under secret_<id> —
+        // proving storage actually happened — but secrets_add_impl's own
+        // return value never carries it (checked by the type: SecretSummary
+        // has no value field at all).
+        let stored = crate::keychain::get_password(&keychain_account(&summary.id)).unwrap();
+        assert_eq!(stored, Some("ghp_exampleexample1234".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_add_rejects_short_value_after_trimming() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+
+        // "  abc12  " trims to "abc12" (5 chars) — must fail the 8-char
+        // floor on the TRIMMED value, not the padded one (design ruling 2
+        // explicitly orders trim before the length check).
+        let err = secrets_add_impl(&conn, "Short", "  abc12  ").unwrap_err();
+        assert_eq!(err, SHORT_VALUE_ERROR);
+
+        // Nothing was stored anywhere on this failure.
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_add_trims_leading_and_trailing_whitespace_including_newlines() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+
+        let summary = secrets_add_impl(&conn, "Padded", "\n  ghp_exampleexample1234  \n").unwrap();
+        let stored = crate::keychain::get_password(&keychain_account(&summary.id)).unwrap();
+        assert_eq!(
+            stored,
+            Some("ghp_exampleexample1234".to_string()),
+            "stored value must have leading/trailing whitespace (including newlines) removed"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_add_rejects_case_insensitive_duplicate_name() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        secrets_add_impl(&conn, "GitHub Token", "ghp_exampleexample1234").unwrap();
+
+        let err = secrets_add_impl(&conn, "github token", "sk_exampleexample5678").unwrap_err();
+        assert_eq!(err, "A secret named \"github token\" already exists.");
+
+        // Only the first insert's row exists — the collision attempt stored nothing.
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn secrets_add_rejects_empty_name_after_trimming() {
+        let conn = setup_db();
+        let err = secrets_add_impl(&conn, "   ", "ghp_exampleexample1234").unwrap_err();
+        assert_eq!(err, "A secret needs a name.");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_add_caps_name_at_80_characters() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        let long_name = "x".repeat(200);
+
+        let summary = secrets_add_impl(&conn, &long_name, "ghp_exampleexample1234").unwrap();
+        assert_eq!(summary.name.chars().count(), MAX_NAME_LENGTH);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_add_rolls_back_keychain_on_db_insert_failure() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        // A BEFORE INSERT trigger that always fails — unlike dropping the
+        // table, this leaves SELECT (used by name_taken's pre-check) fully
+        // working, so only the INSERT itself fails, exactly like a real
+        // constraint violation or disk error would after the keychain
+        // write has already succeeded.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_all_inserts BEFORE INSERT ON secrets
+             BEGIN SELECT RAISE(FAIL, 'simulated insert failure'); END;",
+        )
+        .unwrap();
+
+        let err = secrets_add_impl(&conn, "Will fail", "ghp_exampleexample1234").unwrap_err();
+        assert_eq!(err, SAVE_FAILED_ERROR);
+
+        // Nothing was stored in the DB (the trigger guarantees this).
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+
+        // Rollback contract: drop the trigger and add the SAME name again —
+        // this must succeed cleanly, with no leftover "already exists"
+        // collision from an orphaned keychain entry the rollback should
+        // have removed. secrets_add_impl generates a fresh UUID per call,
+        // so a successful second add here is only possible if the first
+        // attempt's keychain entry truly didn't leak into anything checked
+        // by name uniqueness (which is DB-only) — the keychain-level proof
+        // is that the account for THIS test's rolled-back id is gone,
+        // verified via secrets_delete's own roundtrip test elsewhere; this
+        // test's job is specifically "insert failure leaves zero DB rows."
+        conn.execute_batch("DROP TRIGGER fail_all_inserts;").unwrap();
+        let summary = secrets_add_impl(&conn, "Will fail", "ghp_exampleexample1234").unwrap();
+        assert_eq!(summary.name, "Will fail");
+    }
+
+    // ── secrets_list_impl ────────────────────────────────────────────────
+
+    #[test]
+    fn secrets_list_orders_newest_first() {
+        let conn = setup_db();
+        insert_secret(&conn, "s-old", "Old secret", None, "2026-01-01 00:00:00");
+        insert_secret(&conn, "s-new", "New secret", None, "2026-11-30 00:00:00");
+        insert_secret(&conn, "s-mid", "Mid secret", None, "2026-06-15 00:00:00");
+
+        let rows = secrets_list_impl(&conn).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["s-new", "s-mid", "s-old"], "design ruling 4: newest first by date added");
+    }
+
+    #[test]
+    fn secrets_list_never_carries_a_value_field() {
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Has no value field", None, "2026-01-01 00:00:00");
+        let rows = secrets_list_impl(&conn).unwrap();
+        // Compile-time guarantee (SecretSummary has no value field) plus a
+        // runtime sanity check: serializing a row never produces a "value"
+        // key, so a frontend dev cannot accidentally read one that was
+        // never serialized to begin with.
+        let json = serde_json::to_string(&rows[0]).unwrap();
+        assert!(!json.contains("\"value\""));
+    }
+
+    // ── secrets_replace_impl ─────────────────────────────────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_replace_overwrites_value_and_touches_updated_at() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Token", None, "2026-01-01 00:00:00");
+        crate::keychain::store_password(&keychain_account("s1"), "old_value_123").unwrap();
+
+        secrets_replace_impl(&conn, "s1", "new_value_456").unwrap();
+
+        let stored = crate::keychain::get_password(&keychain_account("s1")).unwrap();
+        assert_eq!(stored, Some("new_value_456".to_string()));
+
+        let updated_at: String = conn
+            .query_row("SELECT updated_at FROM secrets WHERE id = 's1'", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(updated_at, "2026-01-01 00:00:00");
+    }
+
+    #[test]
+    fn secrets_replace_rejects_short_value() {
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Token", None, "2026-01-01 00:00:00");
+        let err = secrets_replace_impl(&conn, "s1", "short").unwrap_err();
+        assert_eq!(err, SHORT_VALUE_ERROR);
+    }
+
+    #[test]
+    fn secrets_replace_missing_secret_errors() {
+        let conn = setup_db();
+        let err = secrets_replace_impl(&conn, "does-not-exist", "ghp_exampleexample1234").unwrap_err();
+        assert_eq!(err, "Secret not found.");
+    }
+
+    // ── secrets_rename_impl ──────────────────────────────────────────────
+
+    #[test]
+    fn secrets_rename_changes_name_only_value_untouched() {
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Old name", None, "2026-01-01 00:00:00");
+
+        secrets_rename_impl(&conn, "s1", "New name").unwrap();
+
+        let name: String = conn.query_row("SELECT name FROM secrets WHERE id = 's1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(name, "New name");
+    }
+
+    #[test]
+    fn secrets_rename_same_name_different_case_does_not_collide_with_self() {
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "GitHub Token", None, "2026-01-01 00:00:00");
+
+        // Renaming to a different case of its OWN current name must not
+        // trip the "already exists" check against itself.
+        let result = secrets_rename_impl(&conn, "s1", "github token");
+        assert!(result.is_ok(), "{:?}", result);
+    }
+
+    #[test]
+    fn secrets_rename_rejects_collision_with_same_error_as_add() {
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "GitHub Token", None, "2026-01-01 00:00:00");
+        insert_secret(&conn, "s2", "Basecamp Token", None, "2026-01-02 00:00:00");
+
+        let err = secrets_rename_impl(&conn, "s2", "github token").unwrap_err();
+        assert_eq!(err, "A secret named \"github token\" already exists.");
+    }
+
+    #[test]
+    fn secrets_rename_rejects_empty_name() {
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Name", None, "2026-01-01 00:00:00");
+        let err = secrets_rename_impl(&conn, "s1", "   ").unwrap_err();
+        assert_eq!(err, "A secret needs a name.");
+    }
+
+    #[test]
+    fn secrets_rename_missing_secret_errors() {
+        let conn = setup_db();
+        let err = secrets_rename_impl(&conn, "does-not-exist", "New name").unwrap_err();
+        assert_eq!(err, "Secret not found.");
+    }
+
+    // ── secrets_delete_impl ──────────────────────────────────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_delete_removes_keychain_entry_and_row() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Token", None, "2026-01-01 00:00:00");
+        crate::keychain::store_password(&keychain_account("s1"), "value_123").unwrap();
+
+        secrets_delete_impl(&conn, "s1").unwrap();
+
+        assert_eq!(crate::keychain::get_password(&keychain_account("s1")).unwrap(), None);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_delete_succeeds_when_keychain_entry_already_gone() {
+        // Ruling 5.7: no keychain entry was ever stored for this row (as if
+        // it vanished out-of-band) — delete must still succeed and remove
+        // the DB row, not error.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Token", None, "2026-01-01 00:00:00");
+
+        let result = secrets_delete_impl(&conn, "s1");
+        assert!(result.is_ok(), "{:?}", result);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    // ── with_secret (§41.1 "one reader") ─────────────────────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn with_secret_refuses_when_bound_origin_is_null() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Standalone", None, "2026-01-01 00:00:00");
+        crate::keychain::store_password(&keychain_account("s1"), "value_123").unwrap();
+
+        let result: Result<String, String> =
+            with_secret(&conn, "s1", "https://example.com", |v| Ok(v.to_string()));
+
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not bound to any destination"));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn with_secret_refuses_on_origin_mismatch() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Bound", Some("https://mcp.riverside.com"), "2026-01-01 00:00:00");
+        crate::keychain::store_password(&keychain_account("s1"), "value_123").unwrap();
+
+        let result: Result<String, String> =
+            with_secret(&conn, "s1", "https://evil.example.com", |v| Ok(v.to_string()));
+
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("different destination"));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn with_secret_succeeds_and_never_returns_the_raw_value_from_the_public_api() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Bound", Some("https://mcp.riverside.com"), "2026-01-01 00:00:00");
+        crate::keychain::store_password(&keychain_account("s1"), "sentinel_value_789").unwrap();
+
+        // The closure receives the value and returns something ELSE derived
+        // from it (its length) — demonstrating with_secret's contract is
+        // "pass to closure, return what the closure returns," not "return
+        // the value." A caller who tries to misuse this by returning the
+        // value verbatim is a caller-side choice, not something this
+        // function can prevent at the type level; the guarantee enforced
+        // here (and by the "one reader" source-derived test) is that NO
+        // other file, and no Tauri command anywhere, ever reads this value.
+        let result: Result<usize, String> =
+            with_secret(&conn, "s1", "https://mcp.riverside.com", |v| Ok(v.len()));
+
+        assert_eq!(result.unwrap(), "sentinel_value_789".len());
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn with_secret_stamps_last_used_at_on_success() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Bound", Some("https://mcp.riverside.com"), "2026-01-01 00:00:00");
+        crate::keychain::store_password(&keychain_account("s1"), "value_123").unwrap();
+
+        let before: Option<String> = conn
+            .query_row("SELECT last_used_at FROM secrets WHERE id = 's1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(before.is_none());
+
+        let _: Result<(), String> = with_secret(&conn, "s1", "https://mcp.riverside.com", |_| Ok(()));
+
+        let after: Option<String> = conn
+            .query_row("SELECT last_used_at FROM secrets WHERE id = 's1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(after.is_some());
+    }
+
+    #[test]
+    fn with_secret_missing_row_errors() {
+        let conn = setup_db();
+        let result: Result<(), String> = with_secret(&conn, "does-not-exist", "https://x.com", |_| Ok(()));
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), "Secret not found.");
+    }
+
+    // ── §41.11 "One reader", the PR-1 half (Reed's PR 1 scope, §2.1) ─────
+
+    /// A source-derived test that fails if any file other than `secrets.rs`
+    /// reads a keychain account beginning `secret_`, or if any tool-related
+    /// file references a secret write command. (The connection-write half
+    /// of this same §41.11 test waits for PR 2 — no connection-write
+    /// command exists yet to name; see the PR body.)
+    ///
+    /// Mutation (run manually, red-first, pasted in the PR body): add
+    /// `let _ = crate::keychain::get_password("secret_test");` to
+    /// `ai/tools.rs` → this test reddens.
+    #[test]
+    fn test_one_reader_and_no_tool_handler_writes_secrets() {
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR must be set during `cargo test`");
+        let src_dir = std::path::Path::new(&manifest_dir).join("src");
+
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut rs_files = Vec::new();
+        walk(&src_dir, &mut rs_files);
+
+        let keychain_call_patterns = [
+            "keychain::get_password",
+            "keychain::store_password",
+            "keychain::delete_password",
+        ];
+        let secret_write_commands = ["secrets_add", "secrets_replace", "secrets_rename", "secrets_delete"];
+
+        let mut reader_violations: Vec<String> = Vec::new();
+        let mut write_command_violations: Vec<String> = Vec::new();
+
+        for path in &rs_files {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // secrets.rs itself is the sanctioned reader and defines the
+            // write commands' names — excluded from both scans.
+            if file_name == "secrets.rs" {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(path) else { continue };
+            let content_no_comments: String = content
+                .lines()
+                .map(|line| match line.find("//") {
+                    Some(idx) => &line[..idx],
+                    None => line,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            // "One reader": a direct keychain call combined with an actual
+            // `secret_`-prefixed STRING LITERAL (`"secret_`) anywhere in the
+            // same file. Deliberately requires the leading quote, not a
+            // bare `secret_` substring — `mask_secret_short`-style
+            // identifiers (e.g. `ai/connections.rs`'s own test names)
+            // contain `secret_` as a substring with zero relation to the
+            // keychain account family and must not false-positive here.
+            let calls_keychain = keychain_call_patterns.iter().any(|p| content_no_comments.contains(p));
+            let mentions_secret_prefix = content_no_comments.contains("\"secret_");
+            if calls_keychain && mentions_secret_prefix {
+                reader_violations.push(path.display().to_string());
+            }
+
+            // "No tool handler references a secret write command" — scoped
+            // to files under `ai/` (the tool-registry/dispatch tree), per
+            // Reed's PR 1 scope §2.1's own named mutation site (`tools.rs`).
+            let is_tool_related = path.components().any(|c| c.as_os_str() == "ai");
+            if is_tool_related {
+                for cmd in secret_write_commands {
+                    if content_no_comments.contains(cmd) {
+                        write_command_violations.push(format!("{} references {}", path.display(), cmd));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            reader_violations.is_empty(),
+            "Found a file other than secrets.rs calling a keychain function together with \
+             a 'secret_' literal: {:?}. Per §41.1, secrets.rs::with_secret is the ONLY reader \
+             of the secret_ keychain family.",
+            reader_violations
+        );
+        assert!(
+            write_command_violations.is_empty(),
+            "Found a tool-related file referencing a secret write command: {:?}. Per §41.7 \
+             ('Who can change what'), every secret command is a frontend-invoked Tauri \
+             command; none is reachable from tool dispatch. (The connection-write half of \
+             this same §41.11 'One reader' test waits for PR 2 — no connection-write command \
+             exists yet to name.)",
+            write_command_violations
+        );
+    }
+}

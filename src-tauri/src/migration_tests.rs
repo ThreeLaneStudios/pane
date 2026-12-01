@@ -1,7 +1,7 @@
 //! Tests for Canonical Schema (v0.61.0+)
 //! 
 //! Verifies Pane's canonical schema implementation:
-//! - Fresh install creates all 44 tables
+//! - Fresh install creates all 49 tables (44 + 5 §41.2 secrets/connections tables, build PR 1, #553)
 //! - Schema version stored in ai_settings (not schema_migrations)
 //! - All 60 indexes created
 //! - CRR enabled on 23 tables
@@ -91,7 +91,7 @@ mod tests {
             [], |row| row.get(0),
         ).unwrap();
         
-        assert!(count >= 44, "Should have at least 44 tables (44 user + FTS metadata), found {}", count);
+        assert!(count >= 49, "Should have at least 49 tables (44 user + 5 §41.2 secrets/connections tables + FTS metadata), found {}", count);
         
         // Verify all expected tables exist
         let expected_tables = vec![
@@ -122,6 +122,8 @@ mod tests {
             "templates",
             // System
             "category_colors", "notifications", "extensions",
+            // Secrets store & MCP connections (§41.2, build PR 1, #553)
+            "connections", "secrets", "connection_tools", "connection_consent_requests", "connection_usage_log",
         ];
         
         for table in expected_tables {
@@ -158,7 +160,7 @@ mod tests {
             [], |row| row.get(0),
         ).unwrap();
         
-        assert_eq!(count, 71, "Should have exactly 71 user-defined indexes (70 prior + 1 agent_jobs index, #3151 PR2/C24 — idx_agent_jobs_archived_at, added by migrate_v97/create_agent_jobs_table for the Done-tab archive sweep's indexed WHERE clause)");
+        assert_eq!(count, 73, "Should have exactly 73 user-defined indexes (71 prior + 2 §41.2 indexes, build PR 1/#553 — idx_secrets_one_per_connection, idx_connection_usage_log_connection, added by migrate_v98/create_secrets_and_connections_tables)");
         
         // Spot check critical indexes (sample from each major table group)
         let expected_indexes = vec![
@@ -523,9 +525,15 @@ mod tests {
         // `Some(ref old_version) if old_version == "96"` arm (migrate_v97,
         // `agent_jobs.archived_at` TEXT, nullable — NULL means visible in the
         // Done tab, a timestamp means archived) is that new migration arm.
+        // §41.2 (build PR 1, #553): bumped 97 → 98 — the new
+        // `Some(ref old_version) if old_version == "97"` arm (migrate_v98, the
+        // secrets store + MCP-connections schema: `connections`, `secrets`,
+        // `connection_tools`, `connection_consent_requests`,
+        // `connection_usage_log` tables, plus
+        // `chat_messages_local.consent_request_id`) is that new migration arm.
 
         const LOWEST_SUPPORTED_VERSION: u32 = 62;
-        const CURRENT_VERSION: u32 = 97;
+        const CURRENT_VERSION: u32 = 98;
         
         // Parse SCHEMA_VERSION from migrations.rs
         let schema_version: u32 = crate::migrations::SCHEMA_VERSION.parse().expect("SCHEMA_VERSION should parse as u32");

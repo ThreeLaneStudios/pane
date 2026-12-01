@@ -30,7 +30,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// hardcoded-per-arm assertions (which all check "lands at the current schema
 /// version", not a specific historical one) can track this constant instead of
 /// duplicating and re-drifting the literal on every bump. #2564 B1 fix, Commit 2.
-pub(crate) const SCHEMA_VERSION: &str = "97";
+pub(crate) const SCHEMA_VERSION: &str = "98";
 
 /// 27 tables with CRR enabled (must call crsql_as_crr after creation)
 pub(crate) const CRR_TABLES: [&str; 27] = [
@@ -181,7 +181,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(21, 22, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(22, 23, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(23, 24, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(24, 24, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(24, 25, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(25, 25, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -229,7 +230,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(21, 23, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(22, 23, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(23, 24, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(24, 24, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(24, 25, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(25, 25, "migrate_v98", conn, migrate_v98, app_handle)?;
 
             verify_crr_tables(conn)?;
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -270,7 +272,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(22, 23, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(23, 24, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(24, 25, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(25, 25, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(25, 26, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(26, 26, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -312,7 +315,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(22, 23, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(23, 24, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(24, 25, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(25, 25, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(25, 26, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(26, 26, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -356,7 +360,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(22, 23, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(23, 24, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(24, 25, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(25, 25, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(25, 26, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(26, 26, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -405,7 +410,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(22, 23, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(23, 24, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(24, 25, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(25, 25, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(25, 26, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(26, 26, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -460,7 +466,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(22, 23, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(23, 24, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(24, 25, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(25, 25, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(25, 26, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(26, 26, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -512,7 +519,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(22, 23, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(23, 24, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(24, 25, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(25, 25, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(25, 26, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(26, 26, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -564,7 +572,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(22, 23, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(23, 24, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(24, 25, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(25, 25, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(25, 26, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(26, 26, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -603,7 +612,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(20, 21, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(21, 22, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(22, 23, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(23, 23, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(23, 24, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(24, 24, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -646,7 +656,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(19, 20, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(20, 21, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(21, 22, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(22, 22, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(22, 23, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(23, 23, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -686,7 +697,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(19, 20, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(20, 21, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(21, 22, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(22, 22, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(22, 23, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(23, 23, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -725,7 +737,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(19, 20, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(20, 21, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(21, 22, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(22, 22, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(22, 23, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(23, 23, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -762,7 +775,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(19, 20, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(20, 21, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(21, 22, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(22, 22, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(22, 23, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(23, 23, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -798,7 +812,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(18, 19, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(19, 20, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(20, 21, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(21, 21, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(21, 22, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(22, 22, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -833,7 +848,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(17, 18, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(18, 19, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(19, 20, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(20, 20, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(20, 21, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(21, 21, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -867,7 +883,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(16, 17, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(17, 18, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(18, 19, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(19, 19, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(19, 20, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(20, 20, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -905,7 +922,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(15, 16, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(16, 17, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(17, 18, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(18, 18, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(18, 19, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(19, 19, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -937,7 +955,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(14, 15, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(15, 16, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(16, 17, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(17, 17, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(17, 18, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(18, 18, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -970,7 +989,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(13, 14, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(14, 15, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(15, 16, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(16, 16, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(16, 17, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(17, 17, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1003,7 +1023,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(12, 13, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(13, 14, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(14, 15, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(15, 15, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(15, 16, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(16, 16, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1034,7 +1055,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(11, 12, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(12, 13, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(13, 14, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(14, 14, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(14, 15, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(15, 15, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1064,7 +1086,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(10, 11, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(11, 12, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(12, 13, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(13, 13, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(13, 14, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(14, 14, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1094,7 +1117,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(9, 10, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(10, 11, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(11, 12, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(12, 12, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(12, 13, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(13, 13, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1122,7 +1146,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(8, 9, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(9, 10, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(10, 11, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(11, 11, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(11, 12, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(12, 12, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1150,7 +1175,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(7, 8, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(8, 9, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(9, 10, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(10, 10, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(10, 11, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(11, 11, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1177,7 +1203,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(6, 7, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(7, 8, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(8, 9, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(9, 9, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(9, 10, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(10, 10, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1203,7 +1230,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(5, 6, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(6, 7, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(7, 8, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(8, 8, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(8, 9, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(9, 9, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1227,7 +1255,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(4, 5, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(5, 6, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(6, 7, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(7, 7, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(7, 8, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(8, 8, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1250,7 +1279,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(3, 4, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(4, 5, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(5, 6, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(6, 6, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(6, 7, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(7, 7, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1272,7 +1302,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(2, 3, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(3, 4, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(4, 5, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(5, 5, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(5, 6, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(6, 6, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1293,7 +1324,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(1, 2, "migrate_v94", conn, migrate_v94, app_handle)?;
             migration_step(2, 3, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(3, 4, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(4, 4, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(4, 5, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(5, 5, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1313,7 +1345,8 @@ pub(crate) fn run_migrations_with_progress(
 
             migration_step(1, 2, "migrate_v95", conn, migrate_v95, app_handle)?;
             migration_step(2, 3, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(3, 3, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(3, 4, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(4, 4, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1332,7 +1365,8 @@ pub(crate) fn run_migrations_with_progress(
             }
 
             migration_step(1, 2, "migrate_v96", conn, migrate_v96, app_handle)?;
-            migration_step(2, 2, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(2, 3, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(3, 3, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1349,11 +1383,33 @@ pub(crate) fn run_migrations_with_progress(
                 eprintln!("[MIGRATIONS] WARNING: pre-migration backup failed: {}", e);
             }
 
-            migration_step(1, 1, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(1, 2, "migrate_v97", conn, migrate_v97, app_handle)?;
+            migration_step(2, 2, "migrate_v98", conn, migrate_v98, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
             eprintln!("[MIGRATIONS] ✓ v96 → {} migration applied", SCHEMA_VERSION);
+        }
+        Some(ref old_version) if old_version == "97" => {
+            // v97→v98: §41.2's five MCP-connections/secrets-store tables
+            // (`connections`, `secrets`, `connection_tools`,
+            // `connection_consent_requests`, `connection_usage_log`) plus
+            // `chat_messages_local.consent_request_id` (build PR 1, #553).
+            // This is the ONLY step in the v97→v98 chain — no upstream
+            // migrate_v* re-run needed since those already ran to get this
+            // install to v97.
+            eprintln!("[MIGRATIONS] Schema version v97 → {}: secrets store + connections schema (§41.2, build PR 1)", SCHEMA_VERSION);
+
+            let db_path = crate::database::get_db_path();
+            if let Err(e) = crate::backup::create_migration_backup(&db_path, "v97-to-v98", app_handle) {
+                eprintln!("[MIGRATIONS] WARNING: pre-migration backup failed: {}", e);
+            }
+
+            migration_step(1, 1, "migrate_v98", conn, migrate_v98, app_handle)?;
+            verify_crr_tables(conn)?;
+
+            set_schema_version(conn, SCHEMA_VERSION)?;
+            eprintln!("[MIGRATIONS] ✓ v97 → {} migration applied", SCHEMA_VERSION);
         }
         Some(ref old_version) => {
             // Version mismatch with no migration handler
@@ -1918,7 +1974,7 @@ fn set_schema_version(conn: &Connection, version: &str) -> Result<(), String> {
 /// Initialize all 44 tables from canonical schema
 /// This function is the single source of truth for Pane's database schema
 fn init_schema(conn: &Connection) -> Result<(), String> {
-    eprintln!("[SCHEMA] Creating 44 tables from canonical schema...");
+    eprintln!("[SCHEMA] Creating 49 tables from canonical schema..."); // 44 + 5 (§41.2, build PR 1, #553)
 
     // === CORE CONTENT TABLES (5 tables) ===
 
@@ -1975,6 +2031,10 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     // === OG CACHE (1 table, #1780 ADR-0049) ===
 
     create_og_cache_table(conn)?; // og_cache — URL-keyed Open Graph metadata cache
+
+    // === SECRETS STORE & MCP CONNECTIONS (5 tables, §41.2, build PR 1, #553) ===
+
+    create_secrets_and_connections_tables(conn)?; // connections, secrets, connection_tools, connection_consent_requests, connection_usage_log — all local-only, never CRR
 
     // === SYSTEM TABLES (3 tables) ===
 
@@ -2216,7 +2276,8 @@ fn create_chat_tables(conn: &Connection) -> Result<(), String> {
             oc_message_id TEXT,
             job_id      TEXT,         -- §36.10, #3050 PR 2: report-back rows
             synthetic   INTEGER NOT NULL DEFAULT 0,  -- synthetic job briefs/continue turns; hidden in UI
-            continued   INTEGER NOT NULL DEFAULT 0   -- §36.2 divider rows
+            continued   INTEGER NOT NULL DEFAULT 0,  -- §36.2 divider rows
+            consent_request_id TEXT REFERENCES connection_consent_requests(id)  -- §41.2, build PR 1: marks a Pane-authored consent card row (§41.9, lands PR 4)
         );
 
         CREATE INDEX IF NOT EXISTS idx_chat_local_project ON chat_messages_local(project_id, created_at);
@@ -2927,6 +2988,103 @@ fn create_og_cache_table(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed to create og_cache table: {}", e))?;
     eprintln!("[SCHEMA] ✓ og_cache");
+    Ok(())
+}
+
+/// Canonical, fresh-install form of §41.2's five tables (same DDL as
+/// `migrate_v98`, minus the `chat_messages_local.consent_request_id`
+/// column add — that column is included directly in `create_chat_tables`'s
+/// `chat_messages_local` definition below for a brand-new install, exactly
+/// how every prior migration-added column already works in this function:
+/// a new install never runs `migrate_vNN`, it goes straight through
+/// `init_schema`, so every column/table a migration ever added must also be
+/// canonical here or a fresh install would silently miss it (`agent_jobs`'s
+/// `archived_at`, `consecutive_failures`, etc. are the existing precedent
+/// for this same rule, `create_agent_jobs_table` above).
+fn create_secrets_and_connections_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS connections (
+            id               TEXT PRIMARY KEY,
+            name             TEXT NOT NULL,
+            slug             TEXT NOT NULL,
+            kind             TEXT NOT NULL,
+            url              TEXT NOT NULL,
+            origin           TEXT NOT NULL,
+            auth_type        TEXT NOT NULL,
+            api_key_header   TEXT DEFAULT 'Authorization',
+            api_key_scheme   TEXT DEFAULT 'Bearer',
+            oauth_meta       TEXT,
+            enabled          INTEGER NOT NULL DEFAULT 1,
+            status           TEXT NOT NULL,
+            jobs_may_act     INTEGER NOT NULL DEFAULT 0,
+            protocol_version TEXT,
+            last_error       TEXT,
+            created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at       TEXT NOT NULL DEFAULT (datetime('now')),
+            last_used_at     TEXT,
+            UNIQUE (name),
+            UNIQUE (slug)
+        );
+
+        CREATE TABLE IF NOT EXISTS secrets (
+            id             TEXT PRIMARY KEY,
+            name           TEXT NOT NULL,
+            kind           TEXT NOT NULL,
+            connection_id  TEXT REFERENCES connections(id),
+            bound_origin   TEXT,
+            created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            last_used_at   TEXT,
+            UNIQUE (name)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_secrets_one_per_connection
+            ON secrets(connection_id) WHERE connection_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS connection_tools (
+            connection_id   TEXT NOT NULL REFERENCES connections(id),
+            remote_name     TEXT NOT NULL,
+            pane_name       TEXT NOT NULL,
+            description     TEXT,
+            input_schema    TEXT,
+            label           TEXT NOT NULL,
+            label_source    TEXT NOT NULL,
+            enabled         INTEGER NOT NULL DEFAULT 1,
+            content_hash    TEXT,
+            first_seen_at   TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (connection_id, remote_name),
+            UNIQUE (pane_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS connection_consent_requests (
+            id                 TEXT PRIMARY KEY,
+            connection_id      TEXT REFERENCES connections(id),
+            job_id             TEXT NOT NULL,
+            session_id         TEXT,
+            origin_session_id  TEXT,
+            pane_name          TEXT,
+            reason             TEXT,
+            created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+            resolved_at        TEXT,
+            resolution         TEXT,
+            UNIQUE (job_id, connection_id, reason)
+        );
+
+        CREATE TABLE IF NOT EXISTS connection_usage_log (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            connection_id  TEXT NOT NULL REFERENCES connections(id),
+            pane_name      TEXT NOT NULL,
+            agent_id       TEXT,
+            session_id     TEXT,
+            job_id         TEXT,
+            outcome        TEXT NOT NULL,
+            created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_connection_usage_log_connection ON connection_usage_log(connection_id, created_at);
+        ",
+    )
+    .map_err(|e| format!("Failed to create §41.2 secrets/connections tables: {}", e))?;
+    eprintln!("[SCHEMA] ✓ connections, secrets, connection_tools, connection_consent_requests, connection_usage_log (§41.2, build PR 1)");
     Ok(())
 }
 
@@ -5646,6 +5804,167 @@ fn migrate_v97(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("[MIGRATION-v97] Failed to create idx_agent_jobs_archived_at: {}", e))?;
 
     eprintln!("[MIGRATION-v97] ✓ Done: agent_jobs.archived_at added (NULL = visible) + idx_agent_jobs_archived_at index");
+    Ok(())
+}
+
+/// v97→v98 (§41.2, build PR 1, #553): the secrets store and MCP-connections
+/// schema. Five new local-only tables (never synced, never in a changeset —
+/// §41.2's own first line) plus one nullable column on `chat_messages_local`.
+///
+/// **Spec correction riding in this migration** (Matt's rulings on #553,
+/// 2026-11-30, §5.2/5.3/5.4 — the same PR that carries this code also
+/// corrects `docs/spec/mcp-and-secrets.md` §41.2's wording to match):
+/// - **No SQL `CHECK` constraints** (ruling 5.2). `migrations.rs` has zero
+///   precedent for them (confirmed by Reed's PR 1 scope, §1.5) — every
+///   existing enum-like column (`agent_jobs.status`, `dashboard_modules.col_type`)
+///   is validated in Rust with the valid set in a comment on the column, and
+///   the nine enum columns below (`secrets.kind`, `connection_tools.label`,
+///   etc.) follow that same convention instead of introducing a new one.
+///   Validation lives in `secrets.rs` for the columns PR 1 actually writes;
+///   the four tables PR 1 never writes a row into (`connections`,
+///   `connection_tools`, `connection_consent_requests`,
+///   `connection_usage_log`) get their Rust-side validation when PR 2+ adds
+///   the write path, per the same rule.
+/// - **No reliance on database foreign-key enforcement** (ruling 5.3).
+///   `PRAGMA foreign_keys` is not turned on anywhere in this codebase
+///   (confirmed zero occurrences outside two one-time legacy CRR-migration
+///   helpers that explicitly bracket `OFF`→`ON`, §1.5) and stays off here.
+///   The `REFERENCES connections(id)` clauses below are declared (useful as
+///   schema documentation and for tooling) with no `ON DELETE` action —
+///   cascading deletes are done explicitly in Rust by whichever PR adds the
+///   delete path for the referencing row (connection deletion is PR 2+).
+/// - **Case-insensitive name uniqueness** (ruling 5.4) is enforced the way
+///   every existing call site in this codebase does it — an app-level
+///   `SELECT ... WHERE LOWER(name) = LOWER(?)` pre-check (`secrets.rs`'s
+///   `check_name_available`, mirroring `projects.rs:45`, `templates.rs`'s
+///   `list_templates_by_name`, `ai/tools.rs:2410`) — backed by a plain
+///   case-sensitive `UNIQUE (name)` as a second-line defense against a race
+///   between the pre-check and the insert. No `COLLATE NOCASE` (zero
+///   precedent in this file).
+///
+/// **Constraint-collision table re-walk (§41.2's "one decision per
+/// constraint" promise).** §41.2's original 11-row table enumerates only
+/// `PRIMARY KEY` and `UNIQUE` constraints — it never had a row for a `CHECK`
+/// constraint or an `ON DELETE` action in the first place (those aren't
+/// "collision" scenarios: a `CHECK` failure rejects a value, an `ON DELETE`
+/// action defines cascade behaviour, neither is two rows disputing one slot).
+/// Removing the nine `CHECK` clauses and the five `ON DELETE` actions above
+/// therefore removes zero rows from that table. All 11 original PK/UNIQUE
+/// constraints are declared below exactly as `§41.2` specifies them
+/// (`connections.id`/`name`/`slug`, `secrets.id`/`name`/`connection_id`
+/// partial-unique, `connection_tools`' composite PK and `pane_name` unique,
+/// `connection_consent_requests.id` and its three-column unique, and
+/// `connection_usage_log.id`), so the table's 11 rows and the schema's 11
+/// PK/UNIQUE constraints remain a verified 1:1 match after this correction —
+/// re-confirmed here, not left as an assumption carried over unchecked.
+fn migrate_v98(conn: &Connection) -> Result<(), String> {
+    eprintln!("[MIGRATION-v98] Starting: secrets store + connections schema (§41.2, build PR 1, #553)");
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS connections (
+            id               TEXT PRIMARY KEY,
+            name             TEXT NOT NULL,
+            slug             TEXT NOT NULL,
+            -- valid values: 'mcp_http' (Rust-validated, ruling 5.2 — no SQL CHECK)
+            kind             TEXT NOT NULL,
+            url              TEXT NOT NULL,
+            origin           TEXT NOT NULL,
+            -- valid values: 'none' | 'api_key' | 'oauth' (Rust-validated, ruling 5.2)
+            auth_type        TEXT NOT NULL,
+            api_key_header   TEXT DEFAULT 'Authorization',
+            api_key_scheme   TEXT DEFAULT 'Bearer',
+            oauth_meta       TEXT,
+            enabled          INTEGER NOT NULL DEFAULT 1,
+            -- valid values: 'connected' | 'needs_reauth' | 'error' (Rust-validated, ruling 5.2)
+            status           TEXT NOT NULL,
+            jobs_may_act     INTEGER NOT NULL DEFAULT 0,
+            protocol_version TEXT,
+            last_error       TEXT,
+            created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at       TEXT NOT NULL DEFAULT (datetime('now')),
+            last_used_at     TEXT,
+            UNIQUE (name),
+            UNIQUE (slug)
+        );
+
+        CREATE TABLE IF NOT EXISTS secrets (
+            id             TEXT PRIMARY KEY,
+            name           TEXT NOT NULL,
+            -- valid values: 'api_key' | 'oauth' (Rust-validated, ruling 5.2 — see secrets.rs)
+            kind           TEXT NOT NULL,
+            -- no ON DELETE action (ruling 5.3): cascading deletes are done
+            -- explicitly in Rust, not relied on at the database level.
+            connection_id  TEXT REFERENCES connections(id),
+            bound_origin   TEXT,
+            created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            last_used_at   TEXT,
+            UNIQUE (name)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_secrets_one_per_connection
+            ON secrets(connection_id) WHERE connection_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS connection_tools (
+            connection_id   TEXT NOT NULL REFERENCES connections(id),
+            remote_name     TEXT NOT NULL,
+            pane_name       TEXT NOT NULL,
+            description     TEXT,
+            input_schema    TEXT,
+            -- valid values: 'reads' | 'acts' | 'deletes' (Rust-validated, ruling 5.2)
+            label           TEXT NOT NULL,
+            -- valid values: 'service' | 'user' (Rust-validated, ruling 5.2)
+            label_source    TEXT NOT NULL,
+            enabled         INTEGER NOT NULL DEFAULT 1,
+            content_hash    TEXT,
+            first_seen_at   TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (connection_id, remote_name),
+            UNIQUE (pane_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS connection_consent_requests (
+            id                 TEXT PRIMARY KEY,
+            connection_id      TEXT REFERENCES connections(id),
+            job_id             TEXT NOT NULL,
+            session_id         TEXT,
+            origin_session_id  TEXT,
+            pane_name          TEXT,
+            -- valid values: 'jobs_may_act_off' | 'deletes_in_job' (Rust-validated, ruling 5.2)
+            reason             TEXT,
+            created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+            resolved_at        TEXT,
+            -- valid values: 'allowed' | 'dismissed' (Rust-validated, ruling 5.2)
+            resolution         TEXT,
+            UNIQUE (job_id, connection_id, reason)
+        );
+
+        CREATE TABLE IF NOT EXISTS connection_usage_log (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            connection_id  TEXT NOT NULL REFERENCES connections(id),
+            pane_name      TEXT NOT NULL,
+            agent_id       TEXT,
+            session_id     TEXT,
+            job_id         TEXT,
+            -- valid values: 'ok' | 'error' | 'refused' (Rust-validated, ruling 5.2)
+            outcome        TEXT NOT NULL,
+            created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_connection_usage_log_connection ON connection_usage_log(connection_id, created_at);
+        ",
+    )
+    .map_err(|e| format!("[MIGRATION-v98] Failed to create §41.2 tables: {}", e))?;
+
+    // `chat_messages_local.consent_request_id` (§41.2's one-column addition,
+    // the consent card's marker column — lands in this migration per Matt's
+    // ruling so the schema changes once). No `ON DELETE` action (ruling 5.3).
+    add_column_if_missing(
+        conn,
+        "chat_messages_local",
+        "consent_request_id",
+        "TEXT REFERENCES connection_consent_requests(id)",
+    )?;
+
+    eprintln!("[MIGRATION-v98] ✓ Done: connections, secrets, connection_tools, connection_consent_requests, connection_usage_log created; chat_messages_local.consent_request_id added");
     Ok(())
 }
 
