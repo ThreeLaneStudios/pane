@@ -72,3 +72,4 @@ memory/
 # by prefix (not a bare `*.dmg`) so an unrelated future `.dmg` elsewhere in the
 # tree isn't silently swallowed.
 /PaneGateway_*.dmg
+test-results/
