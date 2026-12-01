@@ -24,6 +24,15 @@
 #   5. devDependencies-only npm entry (e.g. @tauri-apps/cli) is never
 #      treated as a pairable counterpart -> doesn't affect the result
 #      either way.
+#   6. The vacuous-pass regression (reed-audit, 2026-12-01): the crate side
+#      parses fine (finds `tauri` + a plugin crate) but every npm-side
+#      `dependencies` entry is missing its resolved-version field (a
+#      plausible future pnpm-lock.yaml schema change — the per-dependency
+#      version key renamed out from under the guard's own `version` read,
+#      not a hand-built empty file) -> zero pairs ever form -> MUST FAIL
+#      (exit 2), naming the npm side as the empty one. Before the fix this
+#      fell through to "PASS — all 0 pair(s) match", exit 0 — the exact
+#      defect this case exists to pin down.
 #
 # Each case runs against its own throwaway REPO_ROOT (a mktemp -d tree with
 # just enough of a src-tauri/Cargo.lock + pnpm-lock.yaml shape to exercise
@@ -212,6 +221,50 @@ packages: {}
 EOF
 check_case "devDependencies-only npm entry is ignored, real pair still compared" 0 "$root5"
 rm -rf "$root5"
+
+# --- Case 6: npm-side resolved-version field renamed/missing -> zero pairs
+# form even though the crate side parsed two real entries -> MUST FAIL,
+# never a trivial "PASS — all 0 pair(s) match". Plausible real cause: a
+# future pnpm-lock.yaml schema bump renames the per-dependency resolved-
+# version key (today's `version:`) to something else — every entry's
+# `entry.get("version")` read in the guard then returns None for every
+# dependency, so `npm_versions` ends up empty even though the YAML's
+# `dependencies` map itself is populated. This is NOT a hand-built empty
+# file: `dependencies` has real entries with real `specifier` keys, exactly
+# as pnpm would emit them today — only the resolved-version field name has
+# changed, which is the schema-drift shape Reed's audit flagged as the real
+# risk (as opposed to an npm-side map that's empty outright, which this
+# case also covers identically, since the guard cannot and need not tell
+# the two apart — see the guard's own comment at the fix site).
+root6="$(mktemp -d)"
+mkdir -p "$root6/src-tauri"
+{
+  cargo_lock_header
+  cargo_lock_package "tauri" "2.11.6"
+  cargo_lock_package "tauri-plugin-updater" "2.12.0"
+} > "$root6/src-tauri/Cargo.lock"
+cat > "$root6/pnpm-lock.yaml" <<'EOF'
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@tauri-apps/api':
+        specifier: ~2.11.0
+        resolved: 2.11.0
+      '@tauri-apps/plugin-updater':
+        specifier: ^2.11.0
+        resolved: 2.11.0
+
+packages: {}
+EOF
+check_case "npm-side resolved-version field renamed -> zero pairs MUST fail, never a trivial pass" 2 "$root6" "npm side"
+rm -rf "$root6"
 
 echo ""
 if [[ "$FAILED" -ne 0 ]]; then

@@ -60,7 +60,10 @@
 #        real repo).
 # Exit:  0 — every comparable crate/npm-package pair matches on major.minor
 #        1 — at least one pair mismatches (printed, named)
-#        2 — setup/parsing error (missing files, zero crates found, etc.)
+#        2 — setup/parsing error (missing files, zero crates found on the
+#            crate side, or zero pairs formed because the npm side found no
+#            resolved @tauri-apps/* entries to match the crates it did find
+#            — either empty side refuses to report a trivial pass)
 # =============================================================================
 set -euo pipefail
 
@@ -182,9 +185,34 @@ for crate_name in sorted(crate_versions):
 
 if not pairs and not unpaired:
     print(
-        "❌ check-tauri-npm-version-parity.sh: found zero `tauri`/`tauri-plugin-*` "
-        f"crates in {CARGO_LOCK} — parsing itself is broken, refusing to report a "
-        "trivial pass.",
+        "❌ check-tauri-npm-version-parity.sh: zero pairs to compare (crate side "
+        f"empty) — found zero `tauri`/`tauri-plugin-*` crates in {CARGO_LOCK} — "
+        "parsing itself is broken, refusing to report a trivial pass.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+if not pairs and unpaired:
+    # The crate side parsed fine — it found `tauri`/`tauri-plugin-*` entries
+    # (every one of them is sitting in `unpaired`, because none matched an
+    # npm counterpart) — but the npm side contributed zero successful pairs.
+    # This is the vacuous-pass case: a pnpm-lock.yaml schema change, a
+    # per-dependency key rename (e.g. the resolved-version field renamed out
+    # from under `npm_versions`'s `entry.get("version")` read above), or the
+    # root importer's `dependencies` map going missing/empty entirely would
+    # all land here, whether or not `npm_versions` itself ended up empty —
+    # both produce the identical "every crate falls into unpaired" shape, so
+    # both are the SAME condition from this guard's point of view and both
+    # must fail the same way.
+    crate_names = ", ".join(f"`{name}`" for name, _ in unpaired)
+    print(
+        "❌ check-tauri-npm-version-parity.sh: zero pairs to compare (npm side "
+        f"empty) — found {len(unpaired)} `tauri`/`tauri-plugin-*` crate(s) in "
+        f"{CARGO_LOCK} ({crate_names}) but zero resolved @tauri-apps/* entries "
+        f"in {PNPM_LOCK}'s root importer `dependencies` matched any of them — "
+        "npm-side parsing itself is broken (lockfile schema change, a "
+        "per-dependency key rename, or the root importer's `dependencies` map "
+        "going missing/empty), refusing to report a trivial pass.",
         file=sys.stderr,
     )
     sys.exit(2)
