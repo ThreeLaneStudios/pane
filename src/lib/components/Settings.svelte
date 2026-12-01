@@ -22,6 +22,7 @@
   import AgentPickerModal from './AgentPickerModal.svelte';
   import ProviderConnectionsPanel from './ProviderConnectionsPanel.svelte';
   import SecretsPanel from './SecretsPanel.svelte'; // §41.8, build PR 1, #553 — Connections tab, Secrets list
+  import ConnectionsPanel from './ConnectionsPanel.svelte'; // §41.8, build PR 2, #553 — Connections tab, connections list
   import DefaultAgentPickerModal from './DefaultAgentPickerModal.svelte';
   import type { Agent } from '$lib/types';
   import { isAgentModelEditable } from '$lib/utils/agentDisplay';
@@ -3623,10 +3624,12 @@
 
       {/if}
 
-      <!-- ==================== CONNECTIONS (§41.8, build PR 1, #553) ==================== -->
-      <!-- Build PR 1 opens this tab with the Secrets list alone (Matt, 2026-11-30,
-           ruling 5.10 + §41.8); build PR 2 adds the connections list above it. -->
+      <!-- ==================== CONNECTIONS (§41.8, build PR 1+2, #553) ==================== -->
+      <!-- Build PR 1 opened this tab with the Secrets list alone (Matt, 2026-11-30,
+           ruling 5.10 + §41.8); build PR 2 adds the connections list above it
+           (§41.8: "build PR 2 adds the connections list above it"). -->
       {#if activeTab === 'connections'}
+        <ConnectionsPanel />
         <SecretsPanel />
       {/if}
 

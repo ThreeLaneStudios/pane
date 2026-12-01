@@ -33,6 +33,7 @@
   // preview — loaded alongside connections so the dialog never needs its
   // own extra round trip just to open.
   let unboundSecrets = $state<SecretSummary[]>([]);
+  let allSecretNames = $state<string[]>([]);
 
   onMount(() => {
     void loadAll();
@@ -45,6 +46,7 @@
       const [conns, secrets] = await Promise.all([connectionsList(), secretsList()]);
       connections = conns;
       unboundSecrets = secrets.filter((s) => s.connection_id === null);
+      allSecretNames = secrets.map((s) => s.name);
     } catch (e) {
       loadError = e instanceof Error ? e.message : String(e);
       console.error('[ConnectionsPanel] loadAll failed:', e);
@@ -66,9 +68,12 @@
     showAddFlow = true;
   }
 
-  async function onConnectionCreated() {
+  async function onConnectionCreated(createdConnection: ConnectionSummary, opts: { reviewTools: boolean }) {
     showAddFlow = false;
     await loadAll();
+    if (opts.reviewTools) {
+      selectedId = createdConnection.id;
+    }
   }
 </script>
 
@@ -129,6 +134,7 @@
   <AddConnectionFlow
     existingNames={connections.map((c) => c.name)}
     {unboundSecrets}
+    {allSecretNames}
     onDone={onConnectionCreated}
     onCancel={() => (showAddFlow = false)}
   />
