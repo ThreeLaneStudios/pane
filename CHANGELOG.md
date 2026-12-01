@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.90] - 2026-12-01
+
 ### Added
 - §41 build PR 1 (#553, ADR-0071) — the secrets store, a general keychain-backed place for any API key or sign-in token an agent's tools use (not MCP-specific — a GitHub token is an ordinary entry). New Settings tab, **Connections**, opening with the **Secrets** list: name, kind, what it's bound to, created and last-used times. Add, Rename, Replace, Delete — no command, and no screen, ever shows a saved value again once it's stored; values go straight into the system keychain and are read back only by `secrets.rs`, never by anything else, including an agent's tools. New database tables (`connections`, `secrets`, `connection_tools`, `connection_consent_requests`, `connection_usage_log`, schema v98) lay the groundwork for connecting real services (Riverside first) in later PRs — this PR ships the store and its screen only; connecting a service to a stored secret is PR 2. Secrets are excluded from backups by design: restoring Pane on another Mac means adding them again. Part of #553.
 
