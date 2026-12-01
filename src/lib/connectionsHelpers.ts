@@ -96,6 +96,21 @@ export function lastUsedLabel(iso: string | null, now: Date = new Date()): strin
   return formatAbsoluteDate(iso);
 }
 
+/** Design screens 1, 3-6's full "Last used" phrase. Every "never"
+ *  occurrence in `connections-design.html`'s connections screens (lines
+ *  78 and 454: "9 tools · Last used: never", "Key: Analytics key ·
+ *  Connected Dec 1, 2026 · Last used: never") has a colon before "never"
+ *  that NONE of the non-never occurrences have (lines 54/66/220/344/399:
+ *  "Last used 2 hours ago", "Last used Nov 12, 2026" — no colon). Not a
+ *  typo: checked every instance. `lastUsedLabel` alone can't express
+ *  this, since it returns the same plain "never" string whether or not a
+ *  colon belongs before it in the caller's sentence — this wraps it with
+ *  the punctuation the design actually ships. */
+export function lastUsedPhrase(iso: string | null, now: Date = new Date()): string {
+  if (!iso) return 'Last used: never';
+  return `Last used ${lastUsedLabel(iso, now)}`;
+}
+
 /** Design screen 3's "Recent activity" table: "Today, 1:42 PM" /
  *  "Yesterday, 4:18 PM" / an absolute date+time fallback beyond that.
  *  `now` is injectable, same reasoning as `lastUsedLabel`. */

@@ -40,7 +40,7 @@
     connectionRebindKey,
   } from '$lib/api';
   import type { ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
-  import { connectionBadge, lastUsedLabel, formatDate, activityTimeLabel, filterTools, quickFilterCounts, type QuickFilter } from '$lib/connectionsHelpers';
+  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, type QuickFilter } from '$lib/connectionsHelpers';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
@@ -339,7 +339,7 @@
         </div>
         <div class="conn-url">{detail.summary.url}</div>
         <div class="conn-meta">
-          {#if detail.summary.secret_name}Key: {detail.summary.secret_name} · {/if}Connected {formatDate(detail.summary.created_at)} · Last used {lastUsedLabel(detail.summary.last_used_at)}
+          {#if detail.summary.secret_name}Key: {detail.summary.secret_name} · {/if}Connected {formatDate(detail.summary.created_at)} · {lastUsedPhrase(detail.summary.last_used_at)}
         </div>
       </div>
       <div class="header-actions">

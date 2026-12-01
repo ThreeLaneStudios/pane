@@ -3,6 +3,7 @@ import {
   normalizeConnectionName,
   connectionBadge,
   lastUsedLabel,
+  lastUsedPhrase,
   formatDate,
   activityTimeLabel,
   toolMatchesQuickFilter,
@@ -105,6 +106,24 @@ describe('lastUsedLabel', () => {
 
   it('reads an absolute date at or beyond 24 hours', () => {
     expect(lastUsedLabel('2026-11-12 10:00:00', new Date('2026-12-01T18:00:00Z'))).toBe('Nov 12, 2026');
+  });
+});
+
+describe('lastUsedPhrase', () => {
+  it('renders "Last used: never" — WITH a colon — when there is no last-used timestamp', () => {
+    // Design quirk, verified against every "never" occurrence in
+    // connections-design.html's connections screens (not the secrets
+    // screens, which are a different, always-colon pattern already
+    // covered by SecretsPanel's own literal copy).
+    expect(lastUsedPhrase(null, new Date('2026-12-01T18:00:00Z'))).toBe('Last used: never');
+  });
+
+  it('renders "Last used <relative time>" — NO colon — for a real timestamp under 24 hours old', () => {
+    expect(lastUsedPhrase('2026-12-01 16:00:00', new Date('2026-12-01T18:00:00Z'))).toBe('Last used 2 hours ago');
+  });
+
+  it('renders "Last used <absolute date>" — NO colon — for a real timestamp 24+ hours old', () => {
+    expect(lastUsedPhrase('2026-11-12 10:00:00', new Date('2026-12-01T18:00:00Z'))).toBe('Last used Nov 12, 2026');
   });
 });
 
