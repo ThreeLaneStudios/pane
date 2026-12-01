@@ -64,6 +64,12 @@ export function connectionBadge(summary: ConnectionSummary): Badge {
   }
 }
 
+/** Design screen 3's "Connected Nov 30, 2026" — always absolute, never
+ *  relative, unlike `lastUsedLabel`. */
+export function formatDate(iso: string): string {
+  return formatAbsoluteDate(iso);
+}
+
 function formatAbsoluteDate(iso: string): string {
   const d = parseStoredTimestamp(iso);
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });

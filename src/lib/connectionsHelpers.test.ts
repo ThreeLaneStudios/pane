@@ -3,6 +3,7 @@ import {
   normalizeConnectionName,
   connectionBadge,
   lastUsedLabel,
+  formatDate,
   activityTimeLabel,
   toolMatchesQuickFilter,
   filterTools,
@@ -104,6 +105,12 @@ describe('lastUsedLabel', () => {
 
   it('reads an absolute date at or beyond 24 hours', () => {
     expect(lastUsedLabel('2026-11-12 10:00:00', new Date('2026-12-01T18:00:00Z'))).toBe('Nov 12, 2026');
+  });
+});
+
+describe('formatDate', () => {
+  it('always renders an absolute date, never relative', () => {
+    expect(formatDate('2026-11-30 10:00:00')).toBe('Nov 30, 2026');
   });
 });
 

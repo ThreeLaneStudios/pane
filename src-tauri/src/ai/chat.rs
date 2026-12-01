@@ -8793,7 +8793,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         ("❌", " — tool reported an error".to_string(), redacted, "error", true)
                                     }
                                     Err(e) => {
-                                        let redacted = redact_secret_value(&e.user_message(), bearer_key.as_deref());
+                                        let redacted = redact_secret_value(&e.user_message(&connection_slug), bearer_key.as_deref());
                                         ("❌", format!(" — {}", redacted), redacted, "error", false)
                                     }
                                 };

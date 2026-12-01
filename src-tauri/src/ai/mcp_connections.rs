@@ -522,7 +522,7 @@ pub async fn connection_create(
     // succeeds.
     let discovery = mcp_transport::discover_with_rmcp(&url.to_string(), bearer_key.as_deref())
         .await
-        .map_err(|e| e.user_message())?;
+        .map_err(|e| e.user_message(&name))?;
 
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     if name_taken(&conn, &name, None)? {
@@ -780,16 +780,16 @@ pub async fn connection_test(
     db: State<'_, DbState>,
     runtime: State<'_, ConnectionRuntimeState>,
 ) -> Result<ConnectionSummary, String> {
-    let (url, bearer_key) = {
+    let (url, name, bearer_key) = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        let url: String = conn
-            .query_row("SELECT url FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+        let (url, name): (String, String) = conn
+            .query_row("SELECT url, name FROM connections WHERE id = ?1", params![connection_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(|_| "Connection not found.".to_string())?;
         // §5.2 of Reed's PR 2 scope audit — calls INTO secrets.rs's
         // sanctioned surface; never constructs or receives the raw
         // `secret_<id>` account string itself.
         let bearer_key = crate::secrets::value_for_connection(&conn, &connection_id)?;
-        (url, bearer_key)
+        (url, name, bearer_key)
     };
 
     match mcp_transport::discover_with_rmcp(&url, bearer_key.as_deref()).await {
@@ -813,7 +813,7 @@ pub async fn connection_test(
             let status = if matches!(e, ConnectError::KeyRejected) { "needs_reauth" } else { "error" };
             conn.execute(
                 "UPDATE connections SET status = ?1, last_error = ?2, updated_at = datetime('now') WHERE id = ?3",
-                params![status, e.user_message(), connection_id],
+                params![status, e.user_message(&name), connection_id],
             )
             .map_err(|db_err| format!("connection_test: update failed: {}", db_err))?;
             connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
@@ -856,7 +856,7 @@ pub async fn connection_rebind_key(
     let trimmed = value.trim().to_string();
     let discovery = mcp_transport::discover_with_rmcp(&url, Some(&trimmed))
         .await
-        .map_err(|e| e.user_message())?;
+        .map_err(|e| e.user_message(&name))?;
 
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     crate::secrets::rebind_key_for_connection(&conn, &connection_id, &name, &origin, &trimmed)?;

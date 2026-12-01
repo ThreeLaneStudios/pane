@@ -516,20 +516,25 @@ pub enum ConnectError {
 }
 
 impl ConnectError {
-    /// Design screens 8/12/21's exact failure copy where it exists
-    /// (ruling 4's "GitHub didn't accept this key" line lives in
-    /// `mcp_connections.rs`, keyed on this variant, not duplicated here).
-    /// The four categories named in ruling 21 as living on a design canvas
-    /// note this repo does not have a transcript of — PLACEHOLDER COPY,
-    /// flagged in the PR body as numbered question 1 for Matt, not guessed
-    /// silently.
-    pub fn user_message(&self) -> String {
+    /// Design screen 12's exact failure copy ("GitHub didn't accept this
+    /// key. Check it and try again. Nothing was saved.") is the one
+    /// `KeyRejected` case this repo's 16-screen design file actually
+    /// renders — `name` interpolates the connection's own name to match
+    /// it exactly (build PR 2 session 2: session 1 originally shipped this
+    /// as a flat, nameless placeholder string, flagged as its own
+    /// numbered question; fixed here against the real screen). The other
+    /// four variants (`Unreachable`/`TimedOut`/`NotMcp`/`Moved`) are NOT
+    /// shown in any of the 16 screens — ruling 21 says their exact copy
+    /// lives on a design canvas note this repo has no transcript of, so
+    /// their text below is still best-effort, unconfirmed copy, carried
+    /// forward as a numbered question in the PR body, not silently
+    /// resolved by this change.
+    pub fn user_message(&self, name: &str) -> String {
         match self {
             ConnectError::Unreachable => "Pane couldn't reach this address.".to_string(),
             ConnectError::TimedOut => "This address took too long to respond.".to_string(),
             ConnectError::KeyRejected => {
-                "This service didn't accept the key. Check it and try again. Nothing was saved."
-                    .to_string()
+                format!("{} didn't accept this key. Check it and try again. Nothing was saved.", name)
             }
             ConnectError::NotMcp => "This address didn't answer like an MCP service.".to_string(),
             ConnectError::Moved { .. } => {
@@ -852,6 +857,24 @@ async fn call_remote_tool_via(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── ConnectError::user_message (design screen 12's exact copy) ─────
+
+    #[test]
+    fn key_rejected_user_message_interpolates_the_connection_name() {
+        // Design screen 12's rendered text, verbatim: "GitHub didn't accept
+        // this key. Check it and try again. Nothing was saved."
+        assert_eq!(
+            ConnectError::KeyRejected.user_message("GitHub"),
+            "GitHub didn't accept this key. Check it and try again. Nothing was saved."
+        );
+        // A different connection's name produces a different message —
+        // proves this isn't a hard-coded string with an ignored parameter.
+        assert_eq!(
+            ConnectError::KeyRejected.user_message("Team wiki"),
+            "Team wiki didn't accept this key. Check it and try again. Nothing was saved."
+        );
+    }
 
     // ── hint_to_label ────────────────────────────────────────────────────
 
