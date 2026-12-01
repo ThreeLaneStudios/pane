@@ -44,6 +44,12 @@ import { test } from '../fixtures';
 import { captureAndValidateScreenshot } from '../helpers/screenshot';
 import { deriveStepFrame, withTouchedElementRecording, type TouchedElement } from './_frame';
 import { hashImageFile, assertConsecutiveImagesDiffer, type HashedStep } from './_consecutive_images';
+import {
+  loadSeedRequirements,
+  requiredCapabilitiesFor,
+  assertSeedManifestSatisfiesRequirements,
+  type SeedManifest,
+} from './_seed_requirements';
 import type { TauriPage } from '@srsholmes/tauri-playwright';
 
 // Resolved from import.meta.url, not __dirname -- same reason
@@ -159,6 +165,38 @@ export type Journey = {
 };
 
 /**
+ * §25.13 rule 16: reads `seed-requirements.json` for `journeyName`'s own
+ * declared capabilities, then reads `seed-manifest.json` (written by
+ * `seed_journey_fixture.rs`, the cross-process signal -- the Rust seed
+ * step and this Playwright process are different OS processes) from
+ * `PANE_TEST_ROOT`, and throws immediately if any required capability
+ * isn't recorded `ok`. Entirely a no-op for a journey with no declared
+ * requirement (`requiredCapabilitiesFor` returns `[]`) -- it never even
+ * tries to read the manifest in that case, so a local/ad hoc run with
+ * `PANE_TEST_ROOT` unset still works for every journey that needs
+ * nothing extra, same as before this check existed.
+ */
+function preflightCheckSeedRequirements(journeyName: string): void {
+  const requirements = loadSeedRequirements();
+  const required = requiredCapabilitiesFor(requirements, journeyName);
+  if (required.length === 0) return;
+
+  const testRoot = process.env.PANE_TEST_ROOT;
+  if (!testRoot) {
+    throw new Error(
+      `journey "${journeyName}" requires seed capabilities (${required.join(', ')}), but \
+$PANE_TEST_ROOT is unset -- seed-manifest.json can't be located.`,
+    );
+  }
+  const manifestPath = path.join(testRoot, 'seed-manifest.json');
+  let manifest: SeedManifest | null = null;
+  if (fs.existsSync(manifestPath)) {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as SeedManifest;
+  }
+  assertSeedManifestSatisfiesRequirements(manifest, journeyName, required);
+}
+
+/**
  * Runs every step of `journey` in order against the real app, writing one
  * PNG per step plus a deterministic manifest.json to
  * e2e/journeys-output/<journey.name>/.
@@ -185,6 +223,20 @@ export async function runJourney(journey: Journey, tauriPage: TauriPage): Promis
   // failure.json from a since-fixed-by-retry attempt would misreport a
   // passing journey as failed).
   fs.rmSync(path.join(outDir, 'failure.json'), { force: true });
+
+  // #470 seed hardening (Piece 1 + Piece 2, §25.13 rule 16): fail
+  // immediately and by name -- naming the journey, the capability, and the
+  // real reason -- when this journey declared a seed requirement that
+  // didn't come true, BEFORE a single step runs. Without this, a journey
+  // whose required capability failed to seed (e.g. the keychain write
+  // dismissed, Piece 1's own failure mode) would instead discover the gap
+  // indirectly, several steps and several seconds later, via its own
+  // first-step selector timing out with no mention of the real cause --
+  // exactly the misattributed failure Piece 1 was written to stop. No-op
+  // for any journey that declares no requirement (every journey except
+  // `generate-an-image` today).
+  preflightCheckSeedRequirements(journey.name);
+
   const manifestSteps: ManifestStep[] = [];
   // §25.13 rule 15: tracks the immediately preceding step's screenshot
   // hash, so each new step's own hash can be compared against it --
