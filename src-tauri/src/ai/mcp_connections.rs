@@ -395,22 +395,10 @@ pub async fn connection_create(
         }
         KeySource::ExistingSecret { secret_id } => {
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            let already_bound: Option<String> = conn
-                .query_row(
-                    "SELECT connection_id FROM secrets WHERE id = ?1",
-                    params![secret_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| format!("connection_create: secret lookup failed: {}", e))?
-                .flatten();
-            if already_bound.is_some() {
-                return Err("This secret is already used by another connection.".to_string());
-            }
-            let account = format!("secret_{}", secret_id);
-            let value = crate::keychain::get_password(&account)
-                .map_err(|e| format!("Couldn't read the stored secret: {}", e))?
-                .ok_or_else(|| "Stored secret value is missing.".to_string())?;
+            // §5.2 of Reed's PR 2 scope audit — this must call INTO
+            // secrets.rs's sanctioned surface, never construct or receive
+            // the raw `secret_<id>` account string itself.
+            let value = crate::secrets::value_for_unbound_secret(&conn, secret_id)?;
             ("api_key", Some(value), BindPlan::ExistingSecret(secret_id.clone()))
         }
     };
@@ -679,17 +667,10 @@ pub async fn connection_test(connection_id: String, db: State<'_, DbState>) -> R
         let url: String = conn
             .query_row("SELECT url FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
             .map_err(|_| "Connection not found.".to_string())?;
-        let secret_id: Option<String> = conn
-            .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |r| r.get(0))
-            .optional()
-            .map_err(|e| format!("connection_test: secret lookup failed: {}", e))?;
-        let bearer_key = match secret_id {
-            Some(id) => {
-                let account = format!("secret_{}", id);
-                crate::keychain::get_password(&account).map_err(|e| format!("Couldn't read the stored key: {}", e))?
-            }
-            None => None,
-        };
+        // §5.2 of Reed's PR 2 scope audit — calls INTO secrets.rs's
+        // sanctioned surface; never constructs or receives the raw
+        // `secret_<id>` account string itself.
+        let bearer_key = crate::secrets::value_for_connection(&conn, &connection_id)?;
         (url, bearer_key)
     };
 
@@ -1061,7 +1042,11 @@ mod tests {
         conn.execute("DELETE FROM connection_usage_log WHERE connection_id = 'c1'", []).unwrap();
         conn.execute("DELETE FROM connections WHERE id = 'c1'", []).unwrap();
 
-        assert_eq!(crate::keychain::get_password("secret_sec-1").unwrap(), None);
+        // Via secrets.rs's own test-only helper, not a raw keychain call
+        // with a "secret_" literal here — that combination is exactly what
+        // the one-reader scan in secrets.rs refuses to let any OTHER file
+        // do, test code included.
+        assert!(!crate::secrets::test_keychain_entry_exists_for("sec-1"));
         let secrets_count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         let tools_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_tools", [], |r| r.get(0)).unwrap();
         let log_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();

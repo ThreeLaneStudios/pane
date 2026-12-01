@@ -462,6 +462,77 @@ pub(crate) fn delete_secret_for_connection(conn: &Connection, connection_id: &st
     secrets_delete_impl(conn, &secret_id)
 }
 
+/// Build PR 2 addition, discovered while wiring `connection_test`/`connection
+/// _create`'s own Test probe: the authenticated discovery call
+/// (`mcp_transport::discover_with_rmcp`) is `async` and needs the raw
+/// bearer value to build its HTTP client — it cannot run inside
+/// `with_secret`'s synchronous `FnOnce(&str) -> Result<T, String>` closure.
+/// This is a second, narrower reader, scoped to exactly one case
+/// `with_secret` cannot cover (an async caller), not a general escape
+/// hatch: it refuses unless the secret is actually bound to `connection_id`
+/// — the same destination-lock invariant `with_secret`'s origin-string
+/// match enforces, restated as a connection_id match since the caller
+/// already knows which connection it is re-testing. `keychain_account`
+/// stays private; this is still the only file that ever formats a
+/// `secret_<id>` account string.
+pub(crate) fn value_for_connection(conn: &Connection, connection_id: &str) -> Result<Option<String>, String> {
+    let secret_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM secrets WHERE connection_id = ?1",
+            params![connection_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("value_for_connection: lookup failed: {}", e))?;
+    let Some(secret_id) = secret_id else { return Ok(None) };
+    let account = keychain_account(&secret_id);
+    let value = crate::keychain::get_password(&account)
+        .map_err(|e| format!("value_for_connection: keychain read failed: {}", e))?;
+    if value.is_some() {
+        if let Err(e) =
+            conn.execute("UPDATE secrets SET last_used_at = datetime('now') WHERE id = ?1", params![secret_id])
+        {
+            eprintln!("[SECRETS] value_for_connection: failed to stamp last_used_at: {}", e);
+        }
+    }
+    Ok(value)
+}
+
+/// Build PR 2 addition: the raw value of a STANDALONE secret (ruling 5's
+/// "use a stored secret" picker, `connection_create`'s `ExistingSecret`
+/// branch) — needed BEFORE any connection row (and therefore any binding)
+/// exists, to attempt the authenticated discovery call first (§41's
+/// "nothing is inserted until the authenticated call has already
+/// succeeded" pattern). Refuses if the secret is already bound to a
+/// connection — the picker itself already only lists unbound secrets;
+/// this is the independent dispatch-time re-check, same reasoning the
+/// codebase applies to every other offer-time/use-time pair.
+pub(crate) fn value_for_unbound_secret(conn: &Connection, secret_id: &str) -> Result<String, String> {
+    let bound: Option<String> = conn
+        .query_row("SELECT connection_id FROM secrets WHERE id = ?1", params![secret_id], |row| row.get(0))
+        .optional()
+        .map_err(|e| format!("value_for_unbound_secret: lookup failed: {}", e))?
+        .flatten();
+    if bound.is_some() {
+        return Err("This secret is already used by another connection.".to_string());
+    }
+    let account = keychain_account(secret_id);
+    crate::keychain::get_password(&account)
+        .map_err(|e| format!("value_for_unbound_secret: keychain read failed: {}", e))?
+        .ok_or_else(|| "Stored secret value is missing.".to_string())
+}
+
+/// Test-only escape hatch so OTHER modules' tests (`mcp_connections.rs`'s
+/// delete-cascade test) can assert a keychain entry is gone WITHOUT
+/// themselves writing a `"secret_` literal next to a keychain call — which
+/// would trip the one-reader scan this file's own test enforces. Kept
+/// `#[cfg(test)]`-only; compiled into test binaries only, never a release
+/// build.
+#[cfg(test)]
+pub(crate) fn test_keychain_entry_exists_for(secret_id: &str) -> bool {
+    crate::keychain::get_password(&keychain_account(secret_id)).ok().flatten().is_some()
+}
+
 // ─── The one reader (§41.1) ──────────────────────────────────────────────
 
 /// The ONE function in the entire codebase that reads a `secret_*` keychain
@@ -1109,6 +1180,8 @@ mod tests {
             "bind_secret_to_connection",
             "delete_secret_for_connection",
             "generate_unique_secret_name",
+            "value_for_connection",
+            "value_for_unbound_secret",
         ];
 
         // The tool-registry/dispatch tree specifically — narrower than
