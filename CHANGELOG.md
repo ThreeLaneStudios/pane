@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.91] - 2026-12-01
+
 ### Fixed
 - `@tauri-apps/plugin-updater` bumped from `^2.11.0` to `~2.12.0` (package.json + regenerated pnpm-lock.yaml, resolved `2.12.0`) to match the `tauri-plugin-updater` Rust crate's `2.12.0`. The mismatch (crate 2.12.0 vs npm 2.11.0) failed the `v1.0.90-dev` release run's "Build Linux bundles" step one second in, on the Tauri CLI's own pre-build parity check, before any crate compiled. Fixes #570.
 
