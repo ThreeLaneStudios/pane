@@ -80,8 +80,22 @@ const CONNECTIONS_SETTINGS_SEED = `
     };
 
     function summaryFor(c) {
-      const tools = window.__PANE_CONN_TEST__.toolsByConnection[c.id] || [];
-      return Object.assign({}, c, { tool_count: tools.length });
+      // Only override tool_count from a loaded tools array when the test
+      // actually populated toolsByConnection[c.id] (screens 3 and 6,
+      // which assert the tools list itself and need the count to track
+      // exactly what's rendered there). Screens that only render the
+      // connections LIST (1, 2, 14, 15, 16) never populate
+      // toolsByConnection — the real backend's connections_list command
+      // returns tool_count as a DB column independent of whether the
+      // full tool rows are loaded anywhere, so c's own tool_count (set
+      // by the test's connSummary() fixture) is the correct source
+      // there. Previously this always defaulted to an empty array,
+      // silently zeroing every list row's tool count to 0 regardless of
+      // what the fixture asked for — caught comparing baseline 1 against
+      // design screen 1's "42 tools" / "18 tools" / "9 tools".
+      const tools = window.__PANE_CONN_TEST__.toolsByConnection[c.id];
+      if (tools) return Object.assign({}, c, { tool_count: tools.length });
+      return c;
     }
 
     window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
