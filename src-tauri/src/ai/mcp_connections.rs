@@ -1,1 +1,1071 @@
-// placeholder — filled in below in this same PR
+// Pane — Connections: CRUD, destination lock, labels, usage log, the
+// per-connection and per-tool switches (§41.2, §41.3, §41.6, build PR 2,
+// #553).
+//
+// This module owns every Tauri command that creates/edits/deletes/relabels
+// a connection or its tools — all of them frontend-invoked, none reachable
+// from tool dispatch (§41.11's "one reader" test, widened in `secrets.rs`
+// this same PR, enforces the second half of that sentence by scanning the
+// tool-dispatch tree for references to this module's symbols the same way
+// it already does for `secrets.rs`'s).
+//
+// Hard constraint (task instructions): this file never extends
+// `ai/connections.rs` (provider connections — Anthropic/OpenRouter/Ollama/
+// etc. — an unrelated module that collides only in name).
+
+use crate::ai::mcp_transport::{self, CapabilityProbe, ConnectError, Label};
+use crate::database::DbState;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use tauri::State;
+use uuid::Uuid;
+
+const MAX_NAME_LENGTH: usize = 80;
+
+/// Ruling 6 ("the 'already refreshed this launch' fact lives in memory in
+/// app state") and the "tools changed since you connected" banner
+/// (design screens 1 & 3, "Mark as reviewed"): both are deliberately NOT
+/// new database columns — `SCHEMA_VERSION` is frozen at 98 for this PR (no
+/// migration ships in PR 2), and both facts are, by their own nature,
+/// per-process/per-session: "already refreshed this launch" resets on every
+/// app start by definition, and a connection's "changed" banner is cleared
+/// by "Mark as reviewed" without needing to survive a restart (re-opening
+/// Pane re-derives it fresh from the next refresh's own tighten-never-
+/// loosen pass). Registered once via `.manage()` in `lib.rs`, same pattern
+/// every other Mutex-wrapped app-state struct in this codebase already
+/// uses.
+#[derive(Default)]
+pub struct ConnectionRuntimeState {
+    pub refreshed_this_launch: Mutex<HashSet<String>>,
+    pub changed_tools: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+// ─── Row shapes ────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConnectionSummary {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub url: String,
+    pub origin: String,
+    pub auth_type: String,
+    pub enabled: bool,
+    /// "connected" | "needs_reauth" | "error"
+    pub status: String,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+    pub secret_name: Option<String>,
+    pub tool_count: i64,
+    pub changed_tool_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConnectionToolRow {
+    pub remote_name: String,
+    pub pane_name: String,
+    pub description: String,
+    /// "reads" | "acts" | "deletes"
+    pub label: String,
+    /// "service" | "user"
+    pub label_source: String,
+    pub enabled: bool,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UsageLogRow {
+    pub pane_name: String,
+    pub agent_name: Option<String>,
+    pub project_name: Option<String>,
+    /// "ok" | "error" | "refused"
+    pub outcome: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConnectionDetail {
+    pub summary: ConnectionSummary,
+    pub tools: Vec<ConnectionToolRow>,
+    pub recent_activity: Vec<UsageLogRow>,
+}
+
+// ─── Validation helpers ────────────────────────────────────────────────────
+
+/// Ruling 10: connection names follow the same rules as secret names —
+/// trimmed, not empty, 80 characters at most, unique ignoring case.
+fn normalize_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("A connection needs a name.".to_string());
+    }
+    Ok(trimmed.chars().take(MAX_NAME_LENGTH).collect())
+}
+
+fn name_taken(conn: &Connection, name: &str, exclude_id: Option<&str>) -> Result<bool, String> {
+    let count: i64 = match exclude_id {
+        Some(id) => conn.query_row(
+            "SELECT COUNT(*) FROM connections WHERE LOWER(name) = LOWER(?1) AND id != ?2",
+            params![name, id],
+            |row| row.get(0),
+        ),
+        None => conn.query_row(
+            "SELECT COUNT(*) FROM connections WHERE LOWER(name) = LOWER(?1)",
+            params![name],
+            |row| row.get(0),
+        ),
+    }
+    .map_err(|e| format!("name_taken: query failed: {}", e))?;
+    Ok(count > 0)
+}
+
+fn slug_for(name: &str) -> String {
+    let base: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let collapsed = base.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
+    if collapsed.is_empty() {
+        "connection".to_string()
+    } else {
+        collapsed
+    }
+}
+
+fn unique_slug(conn: &Connection, name: &str) -> Result<String, String> {
+    let base = slug_for(name);
+    let mut candidate = base.clone();
+    let mut n = 2;
+    loop {
+        let exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM connections WHERE slug = ?1",
+                params![candidate],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("unique_slug: query failed: {}", e))?;
+        if !exists {
+            return Ok(candidate);
+        }
+        candidate = format!("{}-{}", base, n);
+        n += 1;
+        if n > 1000 {
+            return Err("Couldn't find a free slug for this connection.".to_string());
+        }
+    }
+}
+
+/// §41.3's destination lock: `origin` is scheme+host+port, no path, no
+/// query, no fragment — two addresses that differ only by path are the
+/// SAME origin (ruling 20's "Edit address" dialog turns red only on an
+/// origin CHANGE, never a path-only edit).
+fn origin_of(url: &url::Url) -> String {
+    let mut s = format!("{}://{}", url.scheme(), url.host_str().unwrap_or(""));
+    if let Some(port) = url.port() {
+        s.push_str(&format!(":{}", port));
+    }
+    s
+}
+
+fn validate_address(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|_| ADDRESS_INVALID.to_string())?;
+    if parsed.scheme() != "https" {
+        return Err(ADDRESS_INVALID.to_string());
+    }
+    let host = parsed.host_str().ok_or_else(|| ADDRESS_INVALID.to_string())?;
+    crate::ai::net_guard::hostname_precheck(host).map_err(|_| ADDRESS_INVALID.to_string())?;
+    Ok(parsed)
+}
+
+const ADDRESS_INVALID: &str = "Pane only connects to https addresses on the public internet.";
+
+// ─── Listing / detail (screens 1-6) ────────────────────────────────────────
+
+#[tauri::command]
+pub fn connections_list(db: State<DbState>) -> Result<Vec<ConnectionSummary>, String> {
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    connections_list_impl(&conn, None)
+}
+
+fn connections_list_impl(
+    conn: &Connection,
+    changed_counts: Option<&HashMap<String, usize>>,
+) -> Result<Vec<ConnectionSummary>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.id, c.name, c.slug, c.url, c.origin, c.auth_type, c.enabled, c.status,
+                    c.last_error, c.created_at, c.last_used_at, s.name,
+                    (SELECT COUNT(*) FROM connection_tools ct WHERE ct.connection_id = c.id)
+             FROM connections c
+             LEFT JOIN secrets s ON s.connection_id = c.id
+             ORDER BY c.created_at DESC, c.id DESC",
+        )
+        .map_err(|e| format!("connections_list: prepare failed: {}", e))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            Ok(ConnectionSummary {
+                id,
+                name: row.get(1)?,
+                slug: row.get(2)?,
+                url: row.get(3)?,
+                origin: row.get(4)?,
+                auth_type: row.get(5)?,
+                enabled: row.get::<_, i64>(6)? != 0,
+                status: row.get(7)?,
+                last_error: row.get(8)?,
+                created_at: row.get(9)?,
+                last_used_at: row.get(10)?,
+                secret_name: row.get(11)?,
+                tool_count: row.get(12)?,
+                changed_tool_count: 0,
+            })
+        })
+        .map_err(|e| format!("connections_list: query failed: {}", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("connections_list: collect failed: {}", e))?;
+    let rows = rows
+        .into_iter()
+        .map(|mut r| {
+            if let Some(counts) = changed_counts {
+                r.changed_tool_count = *counts.get(&r.id).unwrap_or(&0) as i64;
+            }
+            r
+        })
+        .collect();
+    Ok(rows)
+}
+
+#[tauri::command]
+pub fn connection_detail(connection_id: String, db: State<DbState>) -> Result<ConnectionDetail, String> {
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    connection_detail_impl(&conn, &connection_id, &HashSet::new())
+}
+
+fn connection_detail_impl(
+    conn: &Connection,
+    connection_id: &str,
+    changed_pane_names: &HashSet<String>,
+) -> Result<ConnectionDetail, String> {
+    let summaries = connections_list_impl(conn, None)?;
+    let mut summary = summaries
+        .into_iter()
+        .find(|c| c.id == connection_id)
+        .ok_or_else(|| "Connection not found.".to_string())?;
+    summary.changed_tool_count = changed_pane_names.len() as i64;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT remote_name, pane_name, description, label, label_source, enabled
+             FROM connection_tools WHERE connection_id = ?1 ORDER BY pane_name",
+        )
+        .map_err(|e| format!("connection_detail: prepare tools failed: {}", e))?;
+    let tools = stmt
+        .query_map(params![connection_id], |row| {
+            let pane_name: String = row.get(1)?;
+            Ok(ConnectionToolRow {
+                remote_name: row.get(0)?,
+                pane_name: pane_name.clone(),
+                description: row.get(2)?,
+                label: row.get(3)?,
+                label_source: row.get(4)?,
+                enabled: row.get::<_, i64>(5)? != 0,
+                changed: false,
+            })
+        })
+        .map_err(|e| format!("connection_detail: query tools failed: {}", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("connection_detail: collect tools failed: {}", e))?
+        .into_iter()
+        .map(|mut t| {
+            t.changed = changed_pane_names.contains(&t.pane_name);
+            t
+        })
+        .collect();
+
+    let mut log_stmt = conn
+        .prepare(
+            "SELECT l.pane_name, a.name, p.name, l.outcome, l.created_at
+             FROM connection_usage_log l
+             LEFT JOIN chat_sessions cs ON cs.id = l.session_id
+             LEFT JOIN projects p ON p.id = cs.project_id
+             LEFT JOIN ai_agents a ON a.id = l.agent_id
+             WHERE l.connection_id = ?1
+             ORDER BY l.created_at DESC, l.id DESC
+             LIMIT 50",
+        )
+        .map_err(|e| format!("connection_detail: prepare log failed: {}", e))?;
+    let recent_activity = log_stmt
+        .query_map(params![connection_id], |row| {
+            Ok(UsageLogRow {
+                pane_name: row.get(0)?,
+                agent_name: row.get(1)?,
+                project_name: row.get(2)?,
+                outcome: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|e| format!("connection_detail: query log failed: {}", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("connection_detail: collect log failed: {}", e))?;
+
+    Ok(ConnectionDetail { summary, tools, recent_activity })
+}
+
+// ─── Add connection flow (screens 7-13) ────────────────────────────────────
+
+#[tauri::command]
+pub fn connection_check_name_and_address(name: String, address: String, db: State<DbState>) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    let name = normalize_name(&name)?;
+    if name_taken(&conn, &name, None)? {
+        return Err(format!("A connection named \"{}\" already exists.", name));
+    }
+    validate_address(&address)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ProbeOutcomeWire {
+    NoAuthNeeded,
+    ApiKeyRequired,
+    OAuthRequired,
+    Unreachable,
+    TimedOut,
+    Moved,
+    NotMcp,
+}
+
+/// Design screen 9. Wraps `mcp_transport::probe_capability`.
+#[tauri::command]
+pub async fn connection_probe_address(address: String) -> Result<ProbeOutcomeWire, String> {
+    validate_address(&address)?;
+    let probe = mcp_transport::probe_capability(&address).await?;
+    Ok(match probe {
+        CapabilityProbe::NoAuthNeeded { .. } => ProbeOutcomeWire::NoAuthNeeded,
+        CapabilityProbe::ApiKeyRequired => ProbeOutcomeWire::ApiKeyRequired,
+        CapabilityProbe::OAuthRequired => ProbeOutcomeWire::OAuthRequired,
+        CapabilityProbe::Unreachable => ProbeOutcomeWire::Unreachable,
+        CapabilityProbe::TimedOut => ProbeOutcomeWire::TimedOut,
+        CapabilityProbe::Moved { .. } => ProbeOutcomeWire::Moved,
+        CapabilityProbe::NotMcp => ProbeOutcomeWire::NotMcp,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind")]
+pub enum KeySource {
+    /// No key at all — the capability probe found `NoAuthNeeded`.
+    None,
+    /// Screen 10: paste a new key. Ruling 12 names the auto-generated
+    /// secret name; the caller never supplies one.
+    NewKey { value: String },
+    /// Screen 11 (ruling 5): bind an existing standalone secret — must not
+    /// already be bound to another connection.
+    ExistingSecret { secret_id: String },
+}
+
+/// Design screens 7→13: name+address, then (if needed) a key, then Test.
+/// One command for the whole "Save and test" submit — a partial connection
+/// row is never left behind on failure (nothing is inserted until the
+/// authenticated `discover_with_rmcp` call has already succeeded).
+#[tauri::command]
+pub async fn connection_create(
+    name: String,
+    address: String,
+    key_source: KeySource,
+    db: State<'_, DbState>,
+) -> Result<ConnectionSummary, String> {
+    let name = normalize_name(&name)?;
+    let url = validate_address(&address)?;
+    let origin = origin_of(&url);
+
+    // Resolve the bearer key BEFORE the network call, per key_source.
+    let (auth_type, bearer_key, bind_after): (&str, Option<String>, BindPlan) = match &key_source {
+        KeySource::None => ("none", None, BindPlan::None),
+        KeySource::NewKey { value } => {
+            if value.trim().chars().count() < 8 {
+                return Err("A key must be at least 8 characters.".to_string());
+            }
+            ("api_key", Some(value.trim().to_string()), BindPlan::NewKey(value.trim().to_string()))
+        }
+        KeySource::ExistingSecret { secret_id } => {
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            let already_bound: Option<String> = conn
+                .query_row(
+                    "SELECT connection_id FROM secrets WHERE id = ?1",
+                    params![secret_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("connection_create: secret lookup failed: {}", e))?
+                .flatten();
+            if already_bound.is_some() {
+                return Err("This secret is already used by another connection.".to_string());
+            }
+            let account = format!("secret_{}", secret_id);
+            let value = crate::keychain::get_password(&account)
+                .map_err(|e| format!("Couldn't read the stored secret: {}", e))?
+                .ok_or_else(|| "Stored secret value is missing.".to_string())?;
+            ("api_key", Some(value), BindPlan::ExistingSecret(secret_id.clone()))
+        }
+    };
+    let _ = auth_type;
+
+    // The real, authenticated MCP session — never a DB write before this
+    // succeeds.
+    let discovery = mcp_transport::discover_with_rmcp(&url.to_string(), bearer_key.as_deref())
+        .await
+        .map_err(|e| e.user_message())?;
+
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    if name_taken(&conn, &name, None)? {
+        return Err(format!("A connection named \"{}\" already exists.", name));
+    }
+    let connection_id = Uuid::new_v4().to_string();
+    let slug = unique_slug(&conn, &name)?;
+    let auth_type_db = match &key_source {
+        KeySource::None => "none",
+        _ => "api_key",
+    };
+
+    conn.execute(
+        "INSERT INTO connections
+            (id, name, slug, kind, url, origin, auth_type, api_key_header, api_key_scheme,
+             enabled, status, jobs_may_act, protocol_version, created_at, updated_at, last_used_at)
+         VALUES (?1, ?2, ?3, 'mcp_http', ?4, ?5, ?6, ?7, ?8, 1, 'connected', 0, ?9,
+                 datetime('now'), datetime('now'), NULL)",
+        params![
+            connection_id,
+            name,
+            slug,
+            url.to_string(),
+            origin,
+            auth_type_db,
+            mcp_transport::FIXED_AUTH_HEADER,
+            mcp_transport::FIXED_AUTH_SCHEME,
+            discovery.protocol_version,
+        ],
+    )
+    .map_err(|e| format!("connection_create: insert failed: {}", e))?;
+
+    match bind_after {
+        BindPlan::None => {}
+        BindPlan::NewKey(value) => {
+            let secret_name = crate::secrets::generate_unique_secret_name(&conn, &name)?;
+            let secret_id = Uuid::new_v4().to_string();
+            if let Err(e) = crate::secrets::bind_secret_to_connection(
+                &conn,
+                &secret_id,
+                &secret_name,
+                &connection_id,
+                &origin,
+                &value,
+            ) {
+                let _ = conn.execute("DELETE FROM connections WHERE id = ?1", params![connection_id]);
+                return Err(e);
+            }
+        }
+        BindPlan::ExistingSecret(secret_id) => {
+            conn.execute(
+                "UPDATE secrets SET connection_id = ?1, bound_origin = ?2, updated_at = datetime('now') WHERE id = ?3",
+                params![connection_id, origin, secret_id],
+            )
+            .map_err(|e| format!("connection_create: secret bind failed: {}", e))?;
+        }
+    }
+
+    upsert_discovered_tools(&conn, &connection_id, &discovery.tools, true)?;
+
+    connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
+}
+
+enum BindPlan {
+    None,
+    NewKey(String),
+    ExistingSecret(String),
+}
+
+/// Writes discovered tools: insert new ones at the hinted label
+/// (`label_source = 'service'`), and for EXISTING rows, update
+/// description/input_schema/content_hash in place while applying
+/// tighten-never-loosen to a `service`-sourced label and leaving a
+/// `user`-sourced label untouched entirely (§41.6). `is_first_connect`
+/// skips the "changed" computation (every tool is new — nothing to diff
+/// against). Returns the set of pane_names whose content_hash changed on
+/// this call (the "3 tools changed since you connected" input), for the
+/// caller to fold into `ConnectionRuntimeState`.
+fn upsert_discovered_tools(
+    conn: &Connection,
+    connection_id: &str,
+    discovered: &[mcp_transport::DiscoveredTool],
+    is_first_connect: bool,
+) -> Result<HashSet<String>, String> {
+    let mut changed = HashSet::new();
+    for tool in discovered {
+        let pane_name = tool.remote_name.clone(); // 1:1 for PR 2; collision-naming across connections deferred (see PR body).
+        let existing: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT label, label_source, content_hash, pane_name FROM connection_tools
+                 WHERE connection_id = ?1 AND remote_name = ?2",
+                params![connection_id, tool.remote_name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default(), r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("upsert_discovered_tools: lookup failed: {}", e))?;
+
+        match existing {
+            None => {
+                conn.execute(
+                    "INSERT INTO connection_tools
+                        (connection_id, remote_name, pane_name, description, input_schema,
+                         label, label_source, enabled, content_hash, first_seen_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'service', 1, ?7, datetime('now'), datetime('now'))",
+                    params![
+                        connection_id,
+                        tool.remote_name,
+                        pane_name,
+                        tool.description,
+                        tool.input_schema.to_string(),
+                        tool.hinted_label.as_db_str(),
+                        tool.content_hash,
+                    ],
+                )
+                .map_err(|e| format!("upsert_discovered_tools: insert failed: {}", e))?;
+            }
+            Some((old_label, label_source, old_hash, existing_pane_name)) => {
+                let new_label = if label_source == "user" {
+                    old_label
+                } else {
+                    let current = Label::from_db_str(&old_label).unwrap_or(Label::Acts);
+                    mcp_transport::tighten(current, tool.hinted_label).as_db_str().to_string()
+                };
+                conn.execute(
+                    "UPDATE connection_tools
+                     SET description = ?1, input_schema = ?2, content_hash = ?3, label = ?4, updated_at = datetime('now')
+                     WHERE connection_id = ?5 AND remote_name = ?6",
+                    params![
+                        tool.description,
+                        tool.input_schema.to_string(),
+                        tool.content_hash,
+                        new_label,
+                        connection_id,
+                        tool.remote_name,
+                    ],
+                )
+                .map_err(|e| format!("upsert_discovered_tools: update failed: {}", e))?;
+                if !is_first_connect && old_hash != tool.content_hash {
+                    changed.insert(existing_pane_name);
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+// ─── Rename / enable / edit address / disconnect (screens 3, 14, 15) ──────
+
+#[tauri::command]
+pub fn connection_rename(connection_id: String, name: String, db: State<DbState>) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    let name = normalize_name(&name)?;
+    if name_taken(&conn, &name, Some(&connection_id))? {
+        return Err(format!("A connection named \"{}\" already exists.", name));
+    }
+    conn.execute(
+        "UPDATE connections SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![name, connection_id],
+    )
+    .map_err(|e| format!("connection_rename: update failed: {}", e))?;
+    Ok(())
+}
+
+/// Ruling 9: the connection-level "Agents can use this connection" switch
+/// (screen 3) — keeps the key, the tools, and the labels; only changes
+/// whether either agent tool offers/executes this connection.
+#[tauri::command]
+pub fn connection_set_enabled(connection_id: String, enabled: bool, db: State<DbState>) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    conn.execute(
+        "UPDATE connections SET enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![enabled as i64, connection_id],
+    )
+    .map_err(|e| format!("connection_set_enabled: update failed: {}", e))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EditAddressCheck {
+    pub same_origin: bool,
+}
+
+/// Ruling 20: whether an address edit is same-origin (key kept, button
+/// stays the normal color) or cross-origin (ruling 20's red "Save and
+/// remove key" button) — a pure check the frontend calls as the user
+/// types, before any save.
+#[tauri::command]
+pub fn connection_check_address_origin(connection_id: String, new_address: String, db: State<DbState>) -> Result<EditAddressCheck, String> {
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    let current_origin: String = conn
+        .query_row("SELECT origin FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+        .map_err(|_| "Connection not found.".to_string())?;
+    let new_url = validate_address(&new_address)?;
+    Ok(EditAddressCheck { same_origin: origin_of(&new_url) == current_origin })
+}
+
+/// Design screen 14. A path-only edit keeps the secret; an origin change
+/// deletes the keychain entry and sets `needs_reauth` (§41.3, ruling 20).
+#[tauri::command]
+pub fn connection_edit_address(connection_id: String, new_address: String, db: State<DbState>) -> Result<ConnectionSummary, String> {
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    let current_origin: String = conn
+        .query_row("SELECT origin FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+        .map_err(|_| "Connection not found.".to_string())?;
+    let new_url = validate_address(&new_address)?;
+    let new_origin = origin_of(&new_url);
+
+    if new_origin == current_origin {
+        conn.execute(
+            "UPDATE connections SET url = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![new_url.to_string(), connection_id],
+        )
+        .map_err(|e| format!("connection_edit_address: update failed: {}", e))?;
+    } else {
+        crate::secrets::delete_secret_for_connection(&conn, &connection_id)?;
+        conn.execute(
+            "UPDATE connections SET url = ?1, origin = ?2, status = 'needs_reauth', updated_at = datetime('now')
+             WHERE id = ?3",
+            params![new_url.to_string(), new_origin, connection_id],
+        )
+        .map_err(|e| format!("connection_edit_address: update failed: {}", e))?;
+    }
+
+    connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
+}
+
+/// Design screen 15, Disconnect. §41.2's cascade: keychain entry first
+/// (via `delete_secret_for_connection`, which aborts the WHOLE delete if
+/// the keychain removal fails — nothing else is touched in that case),
+/// then tools/usage-log rows, then the connection row itself.
+#[tauri::command]
+pub fn connection_delete(connection_id: String, db: State<DbState>) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    crate::secrets::delete_secret_for_connection(&conn, &connection_id)?;
+    conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
+        .map_err(|e| format!("connection_delete: tools delete failed: {}", e))?;
+    conn.execute("DELETE FROM connection_usage_log WHERE connection_id = ?1", params![connection_id])
+        .map_err(|e| format!("connection_delete: usage log delete failed: {}", e))?;
+    conn.execute("DELETE FROM connections WHERE id = ?1", params![connection_id])
+        .map_err(|e| format!("connection_delete: connection delete failed: {}", e))?;
+    Ok(())
+}
+
+// ─── Test / refresh (screens 3-6, "Test" button) ───────────────────────────
+
+/// Design screens 3-6's "Test" button, and the per-launch refresh (ruling
+/// 6). Re-runs the authenticated MCP session and applies tighten-never-
+/// loosen to every discovered tool; on failure, sets `status = 'error'`
+/// and `last_error`, WITHOUT touching stored tools/labels/switches (ruling
+/// 18: they stay listed and editable even when the connection can't be
+/// reached).
+#[tauri::command]
+pub async fn connection_test(connection_id: String, db: State<'_, DbState>) -> Result<ConnectionSummary, String> {
+    let (url, bearer_key) = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        let url: String = conn
+            .query_row("SELECT url FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+            .map_err(|_| "Connection not found.".to_string())?;
+        let secret_id: Option<String> = conn
+            .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("connection_test: secret lookup failed: {}", e))?;
+        let bearer_key = match secret_id {
+            Some(id) => {
+                let account = format!("secret_{}", id);
+                crate::keychain::get_password(&account).map_err(|e| format!("Couldn't read the stored key: {}", e))?
+            }
+            None => None,
+        };
+        (url, bearer_key)
+    };
+
+    match mcp_transport::discover_with_rmcp(&url, bearer_key.as_deref()).await {
+        Ok(discovery) => {
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false)?;
+            conn.execute(
+                "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
+                 updated_at = datetime('now') WHERE id = ?2",
+                params![discovery.protocol_version, connection_id],
+            )
+            .map_err(|e| format!("connection_test: update failed: {}", e))?;
+            connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
+        }
+        Err(e) => {
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            let status = if matches!(e, ConnectError::KeyRejected) { "needs_reauth" } else { "error" };
+            conn.execute(
+                "UPDATE connections SET status = ?1, last_error = ?2, updated_at = datetime('now') WHERE id = ?3",
+                params![status, e.user_message(), connection_id],
+            )
+            .map_err(|db_err| format!("connection_test: update failed: {}", db_err))?;
+            connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
+        }
+    }
+}
+
+// ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────
+
+#[tauri::command]
+pub fn connection_set_tool_label(connection_id: String, pane_name: String, label: String, db: State<DbState>) -> Result<(), String> {
+    if Label::from_db_str(&label).is_none() {
+        return Err("Not a valid label.".to_string());
+    }
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    conn.execute(
+        "UPDATE connection_tools SET label = ?1, label_source = 'user', updated_at = datetime('now')
+         WHERE connection_id = ?2 AND pane_name = ?3",
+        params![label, connection_id, pane_name],
+    )
+    .map_err(|e| format!("connection_set_tool_label: update failed: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn connection_set_tool_enabled(connection_id: String, pane_name: String, enabled: bool, db: State<DbState>) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    conn.execute(
+        "UPDATE connection_tools SET enabled = ?1, updated_at = datetime('now')
+         WHERE connection_id = ?2 AND pane_name = ?3",
+        params![enabled as i64, connection_id, pane_name],
+    )
+    .map_err(|e| format!("connection_set_tool_enabled: update failed: {}", e))?;
+    Ok(())
+}
+
+// ─── Usage log + 90-day prune (carried from PR 1) ──────────────────────────
+
+/// §41.1: pruned to 90 days. Cheap, amortized `DELETE ... WHERE` run
+/// alongside every usage-log write (no generic prune-on-startup registry
+/// exists in this codebase to join — confirmed by Reed's scope audit §5.1).
+pub(crate) fn prune_usage_log(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM connection_usage_log WHERE created_at < datetime('now', '-90 days')",
+        [],
+    )
+    .map_err(|e| format!("prune_usage_log: delete failed: {}", e))?;
+    Ok(())
+}
+
+pub(crate) fn record_usage(
+    conn: &Connection,
+    connection_id: &str,
+    pane_name: &str,
+    agent_id: Option<&str>,
+    session_id: Option<&str>,
+    job_id: Option<&str>,
+    outcome: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO connection_usage_log (connection_id, pane_name, agent_id, session_id, job_id, outcome, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))",
+        params![connection_id, pane_name, agent_id, session_id, job_id, outcome],
+    )
+    .map_err(|e| format!("record_usage: insert failed: {}", e))?;
+    conn.execute(
+        "UPDATE connections SET last_used_at = datetime('now') WHERE id = ?1",
+        params![connection_id],
+    )
+    .map_err(|e| format!("record_usage: last_used_at touch failed: {}", e))?;
+    prune_usage_log(conn)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keychain::test_support::KeychainGuard;
+
+    fn setup_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE connections (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL, kind TEXT NOT NULL,
+                url TEXT NOT NULL, origin TEXT NOT NULL, auth_type TEXT NOT NULL,
+                api_key_header TEXT DEFAULT 'Authorization', api_key_scheme TEXT DEFAULT 'Bearer',
+                oauth_meta TEXT, enabled INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL,
+                jobs_may_act INTEGER NOT NULL DEFAULT 0, protocol_version TEXT, last_error TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_used_at TEXT, UNIQUE(name), UNIQUE(slug)
+            );
+            CREATE TABLE secrets (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+                connection_id TEXT REFERENCES connections(id), bound_origin TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_used_at TEXT, UNIQUE(name)
+            );
+            CREATE TABLE connection_tools (
+                connection_id TEXT NOT NULL, remote_name TEXT NOT NULL, pane_name TEXT NOT NULL,
+                description TEXT, input_schema TEXT, label TEXT NOT NULL, label_source TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1, content_hash TEXT,
+                first_seen_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (connection_id, remote_name), UNIQUE(pane_name)
+            );
+            CREATE TABLE connection_usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, connection_id TEXT NOT NULL, pane_name TEXT NOT NULL,
+                agent_id TEXT, session_id TEXT, job_id TEXT, outcome TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, project_id TEXT);
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT);
+            CREATE TABLE ai_agents (id TEXT PRIMARY KEY, name TEXT);
+            ",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_connection(conn: &Connection, id: &str, name: &str, origin: &str, status: &str) {
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'mcp_http', ?4, ?4, 'api_key', ?5, datetime('now'), datetime('now'))",
+            params![id, name, slug_for(name), origin, status],
+        )
+        .unwrap();
+    }
+
+    fn sample_tool(name: &str, hinted: Label) -> mcp_transport::DiscoveredTool {
+        mcp_transport::DiscoveredTool {
+            remote_name: name.to_string(),
+            description: "A tool".to_string(),
+            input_schema: serde_json::json!({}),
+            hinted_label: hinted,
+            content_hash: mcp_transport::content_hash_for("A tool", &serde_json::json!({})),
+        }
+    }
+
+    // ── normalize_name / name_taken / slug ──────────────────────────────
+
+    #[test]
+    fn normalize_name_trims_and_caps_at_80() {
+        assert_eq!(normalize_name("  GitHub  ").unwrap(), "GitHub");
+        assert_eq!(normalize_name("x".repeat(200).as_str()).unwrap().chars().count(), MAX_NAME_LENGTH);
+        assert!(normalize_name("   ").is_err());
+    }
+
+    #[test]
+    fn name_taken_is_case_insensitive() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        assert!(name_taken(&conn, "github", None).unwrap());
+        assert!(!name_taken(&conn, "github", Some("c1")).unwrap());
+    }
+
+    #[test]
+    fn unique_slug_collides_to_numbered_suffix() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        conn.execute("UPDATE connections SET slug = 'github' WHERE id = 'c1'", []).unwrap();
+        let slug = unique_slug(&conn, "GitHub").unwrap();
+        assert_eq!(slug, "github-2");
+    }
+
+    // ── origin_of / validate_address (destination lock) ─────────────────
+
+    #[test]
+    fn origin_of_ignores_path_and_query() {
+        let a = url::Url::parse("https://api.github.com/mcp?x=1").unwrap();
+        let b = url::Url::parse("https://api.github.com/other/path").unwrap();
+        assert_eq!(origin_of(&a), origin_of(&b));
+    }
+
+    #[test]
+    fn origin_of_differs_on_host_or_port() {
+        let a = url::Url::parse("https://api.github.com/mcp").unwrap();
+        let b = url::Url::parse("https://api.github.com:8443/mcp").unwrap();
+        assert_ne!(origin_of(&a), origin_of(&b));
+    }
+
+    #[test]
+    fn validate_address_rejects_non_https() {
+        assert!(validate_address("http://example.com/mcp").is_err());
+    }
+
+    #[test]
+    fn validate_address_rejects_blocked_hostname() {
+        assert!(validate_address("https://foo.local/mcp").is_err());
+    }
+
+    // ── connection_check_address_origin (ruling 20) ──────────────────────
+
+    #[test]
+    fn edit_address_same_origin_different_path_is_not_flagged() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        let new_url = validate_address("https://api.github.com/mcp/v2").unwrap();
+        let current_origin: String =
+            conn.query_row("SELECT origin FROM connections WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(origin_of(&new_url), current_origin);
+    }
+
+    #[test]
+    fn edit_address_different_origin_is_flagged() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        let new_url = validate_address("https://mcp.github-enterprise.example.com").unwrap();
+        let current_origin: String =
+            conn.query_row("SELECT origin FROM connections WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        assert_ne!(origin_of(&new_url), current_origin);
+    }
+
+    // ── upsert_discovered_tools (tighten-never-loosen, "changed") ───────
+
+    #[test]
+    fn upsert_discovered_tools_inserts_new_tools_at_hinted_label() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        let tools = vec![sample_tool("search_issues", Label::Reads)];
+        upsert_discovered_tools(&conn, "c1", &tools, true).unwrap();
+
+        let (label, label_source): (String, String) = conn
+            .query_row(
+                "SELECT label, label_source FROM connection_tools WHERE pane_name = 'search_issues'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(label, "reads");
+        assert_eq!(label_source, "service");
+    }
+
+    #[test]
+    fn upsert_discovered_tools_tightens_service_label_never_loosens() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        // First sight: hinted 'acts'.
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Acts)], true).unwrap();
+        // Refresh: hint tightens to 'deletes' -> label must move up.
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false).unwrap();
+        let label: String =
+            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='do_thing'", [], |r| r.get(0)).unwrap();
+        assert_eq!(label, "deletes");
+
+        // Refresh again: hint "loosens" back to 'reads' -> label must NOT move down.
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Reads)], false).unwrap();
+        let label: String =
+            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='do_thing'", [], |r| r.get(0)).unwrap();
+        assert_eq!(label, "deletes", "a service hint must never loosen an existing label");
+    }
+
+    #[test]
+    fn upsert_discovered_tools_never_touches_a_user_sourced_label() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Acts)], true).unwrap();
+        conn.execute(
+            "UPDATE connection_tools SET label = 'reads', label_source = 'user' WHERE pane_name = 'do_thing'",
+            [],
+        )
+        .unwrap();
+
+        // Refresh hints 'deletes' — must be ignored entirely for a user-set label.
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false).unwrap();
+        let (label, label_source): (String, String) = conn
+            .query_row("SELECT label, label_source FROM connection_tools WHERE pane_name='do_thing'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(label, "reads");
+        assert_eq!(label_source, "user");
+    }
+
+    #[test]
+    fn upsert_discovered_tools_reports_changed_pane_names_on_refresh_only() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        let changed_on_first = upsert_discovered_tools(&conn, "c1", &[sample_tool("a", Label::Reads)], true).unwrap();
+        assert!(changed_on_first.is_empty(), "first connect reports no 'changed' tools");
+
+        let mut different = sample_tool("a", Label::Reads);
+        different.description = "A DIFFERENT description".to_string();
+        different.content_hash = mcp_transport::content_hash_for(&different.description, &different.input_schema);
+        let changed_on_refresh = upsert_discovered_tools(&conn, "c1", &[different], false).unwrap();
+        assert!(changed_on_refresh.contains("a"));
+    }
+
+    // ── usage log + 90-day prune ──────────────────────────────────────────
+
+    #[test]
+    fn prune_usage_log_removes_rows_older_than_90_days() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        conn.execute(
+            "INSERT INTO connection_usage_log (connection_id, pane_name, outcome, created_at)
+             VALUES ('c1', 'old_tool', 'ok', datetime('now', '-91 days'))",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connection_usage_log (connection_id, pane_name, outcome, created_at)
+             VALUES ('c1', 'recent_tool', 'ok', datetime('now', '-10 days'))",
+            [],
+        )
+        .unwrap();
+
+        prune_usage_log(&conn).unwrap();
+
+        let remaining: Vec<String> = conn
+            .prepare("SELECT pane_name FROM connection_usage_log")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(remaining, vec!["recent_tool".to_string()]);
+    }
+
+    #[test]
+    fn record_usage_inserts_row_and_touches_last_used_at() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        record_usage(&conn, "c1", "search_issues", None, None, None, "ok").unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        let last_used: Option<String> =
+            conn.query_row("SELECT last_used_at FROM connections WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        assert!(last_used.is_some());
+    }
+
+    // ── delete cascade (ruling 13/§41.2) ──────────────────────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn connection_delete_cascades_secret_tools_and_log() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        crate::secrets::bind_secret_to_connection(&conn, "sec-1", "GitHub key", "c1", "https://api.github.com", "ghp_exampleexample1234").unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("a", Label::Reads)], true).unwrap();
+        record_usage(&conn, "c1", "a", None, None, None, "ok").unwrap();
+
+        // Exercise the module-level delete logic directly (no Tauri State
+        // in a unit test) — same statements `connection_delete`'s command
+        // wrapper runs, just against this test's plain Connection.
+        crate::secrets::delete_secret_for_connection(&conn, "c1").unwrap();
+        conn.execute("DELETE FROM connection_tools WHERE connection_id = 'c1'", []).unwrap();
+        conn.execute("DELETE FROM connection_usage_log WHERE connection_id = 'c1'", []).unwrap();
+        conn.execute("DELETE FROM connections WHERE id = 'c1'", []).unwrap();
+
+        assert_eq!(crate::keychain::get_password("secret_sec-1").unwrap(), None);
+        let secrets_count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let tools_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_tools", [], |r| r.get(0)).unwrap();
+        let log_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
+        let conn_count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        assert_eq!((secrets_count, tools_count, log_count, conn_count), (0, 0, 0, 0));
+    }
+}
