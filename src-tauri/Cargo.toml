@@ -100,6 +100,24 @@ readabilityrs = "0.1.4"
 pdf-extract = "0.12"
 zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 quick-xml = "0.42"
+# §41 build PR 2 (#553), ruling 3 — the official Rust MCP SDK. Deliberately
+# NOT the "transport-streamable-http-client-reqwest" feature: that pulls
+# rmcp's OWN `reqwest = "0.13.2"` dependency, a different major version from
+# Pane's pinned `reqwest = "0.12"` (net_guard's pinned-client machinery is
+# built against 0.12's API) — two reqwest majors in one dependency graph
+# means two distinct, non-interchangeable `reqwest::Client` types, which is
+# exactly the trait-not-satisfied compile error this comment exists to
+# explain if someone tries re-adding that feature later. `ai/mcp_transport.rs`
+# implements rmcp's own `StreamableHttpClient` trait directly against
+# Pane's existing (0.12) `reqwest::Client` instead — the documented,
+# supported extension point for "use a custom HTTP client" in rmcp's own
+# `with_client` rustdoc example. `http`/`sse-stream` below are the two
+# small supporting crates that extension point's trait signature names;
+# both are already transitive deps at these exact versions (reqwest,
+# axum), so this adds zero new resolved package versions.
+rmcp = { version = "2.2.0", default-features = false, features = ["client", "transport-streamable-http-client"] }
+http = "1.5.0"
+sse-stream = "0.2.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
