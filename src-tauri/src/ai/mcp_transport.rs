@@ -27,6 +27,7 @@
 // session once Pane knows what to send.
 
 use crate::ai::net_guard;
+use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -699,6 +700,143 @@ pub fn connection_tools_search_impl(
     Ok(rows)
 }
 
+// ─── Dispatch-time resolve (connection_tool_call) ─────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallableTool {
+    pub connection_id: String,
+    pub connection_slug: String,
+    pub url: String,
+    pub remote_name: String,
+    /// "reads" | "acts" | "deletes"
+    pub label: String,
+}
+
+/// §2.4 of Reed's PR 2 scope audit — the dispatch-time re-check, a
+/// deliberately SEPARATE query from `connection_tools_search_impl`'s
+/// offer/search-time one above: "a bug in the offer-time filter must not
+/// be the only thing standing between a disabled tool and a live call."
+/// Returns `Ok(None)` (never an error) when the tool doesn't exist, is
+/// disabled, or its connection is disabled/not connected — every one of
+/// those is the SAME outcome from `connection_tool_call`'s caller's point
+/// of view ("not available right now"), not three different error paths.
+pub fn resolve_callable_tool(conn: &rusqlite::Connection, pane_name: &str) -> Result<Option<CallableTool>, String> {
+    conn.query_row(
+        "SELECT c.id, c.slug, c.url, ct.remote_name, ct.label
+         FROM connection_tools ct JOIN connections c ON c.id = ct.connection_id
+         WHERE ct.pane_name = ?1 AND ct.enabled = 1 AND c.enabled = 1 AND c.status = 'connected'",
+        [pane_name],
+        |r| {
+            Ok(CallableTool {
+                connection_id: r.get(0)?,
+                connection_slug: r.get(1)?,
+                url: r.get(2)?,
+                remote_name: r.get(3)?,
+                label: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("resolve_callable_tool: query failed: {}", e))
+}
+
+// ─── Call (connection_tool_call) ───────────────────────────────────────────
+
+/// The result of a real `tools/call` round trip against a connected
+/// service. `text` is every `ContentBlock::Text` piece joined with `\n`
+/// (image/audio/resource blocks are not rendered into the model's context
+/// in PR 2 — a named scope boundary, not an oversight: §41.6's contract is
+/// text-only tool results, matching `web_fetch`'s own text-only shape).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteToolOutcome {
+    pub text: String,
+    pub is_error: bool,
+}
+
+/// §41.6's `connection_tool_call` — the authenticated network call to one
+/// remote tool. Ruling 2: the net guard runs every time Pane opens a fresh
+/// network connection to a service. A fresh `rmcp` session per call (open,
+/// initialize, call, cancel) — the same one-shot-session shape
+/// `discover_with_rmcp` already uses for Test/refresh — satisfies that
+/// literally and keeps this function's net-guard exposure identical to
+/// discovery's, rather than introducing a second, longer-lived connection
+/// lifetime this PR would need to guard separately (numbered question 2 in
+/// the PR body names the alternative cadences Reed's scope audit raised
+/// and why this one was picked for PR 2).
+pub async fn call_remote_tool(
+    raw_url: &str,
+    bearer_key: Option<&str>,
+    remote_name: &str,
+    arguments: serde_json::Value,
+) -> Result<RemoteToolOutcome, ConnectError> {
+    let (url, client) = open_guarded_connection(raw_url, "Pane/connections")
+        .await
+        .map_err(ConnectError::Other)?;
+    call_remote_tool_via(url.to_string(), client, remote_name, arguments, bearer_key).await
+}
+
+/// Factored out from `call_remote_tool` so the test module below can drive
+/// it against a mock server, same carve-out shape `discover_with_rmcp_via`
+/// already uses.
+async fn call_remote_tool_via(
+    url: String,
+    client: reqwest::Client,
+    remote_name: &str,
+    arguments: serde_json::Value,
+    bearer_key: Option<&str>,
+) -> Result<RemoteToolOutcome, ConnectError> {
+    use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation};
+    use rmcp::service::ServiceExt;
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    };
+
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+    if let Some(key) = bearer_key {
+        config = config.auth_header(key.to_string());
+    }
+    let transport = StreamableHttpClientTransport::with_client(PaneMcpHttpClient(client), config);
+
+    let client_info = ClientInfo::new(
+        ClientCapabilities::default(),
+        Implementation::new("pane", env!("CARGO_PKG_VERSION")),
+    );
+
+    let running = client_info.serve(transport).await.map_err(|e| classify_initialize_error(&e))?;
+
+    // §41.6: "arguments are passed to the service unchanged" — a non-object
+    // argument (the model sent a bare string/number/array, which the
+    // schema should prevent but a misbehaving provider might not) is
+    // wrapped rather than silently dropped, so the service still receives
+    // something rather than nothing.
+    let args_obj = match arguments {
+        serde_json::Value::Object(map) => Some(map),
+        serde_json::Value::Null => None,
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("value".to_string(), other);
+            Some(map)
+        }
+    };
+
+    let mut params = CallToolRequestParams::new(remote_name.to_string());
+    params.arguments = args_obj;
+
+    let call_result = running.call_tool(params).await;
+    let _ = running.cancel().await;
+    let result = call_result.map_err(|e| ConnectError::Other(format!("Tool call failed: {}", e)))?;
+
+    let text = result
+        .content
+        .iter()
+        .filter_map(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(RemoteToolOutcome { text, is_error: result.is_error.unwrap_or(false) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,5 +1103,181 @@ mod tests {
         let result = discover_with_rmcp_via(url, client, Some("wrong-key")).await;
 
         assert_eq!(result.unwrap_err(), ConnectError::KeyRejected);
+    }
+
+    // ── call_remote_tool_via — real wire round trip (connection_tool_call) ──
+
+    #[tokio::test]
+    async fn call_remote_tool_via_real_wire_round_trip_sends_bearer_and_parses_text() {
+        let mut server = mockito::Server::new_async().await;
+
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "Found 3 open issues"}], "isError": false }
+        });
+        // Asserts the bearer key is actually sent as `Authorization: Bearer
+        // <value>` — the fixed header/scheme ruling 4 pins, confirmed on
+        // the wire, not merely configured.
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", "Bearer live-test-key-456")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let outcome = call_remote_tool_via(
+            url,
+            client,
+            "search_issues",
+            serde_json::json!({"query": "open"}),
+            Some("live-test-key-456"),
+        )
+        .await
+        .expect("call_remote_tool_via should succeed against the mock MCP server");
+
+        assert_eq!(outcome.text, "Found 3 open issues");
+        assert!(!outcome.is_error);
+    }
+
+    #[tokio::test]
+    async fn call_remote_tool_via_surfaces_is_error_flag() {
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "Rate limited"}], "isError": true }
+        });
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let outcome = call_remote_tool_via(url, client, "do_thing", serde_json::json!({}), None)
+            .await
+            .expect("a tool-level error is still a successful RPC round trip");
+
+        assert!(outcome.is_error);
+        assert_eq!(outcome.text, "Rate limited");
+    }
+
+    // ── resolve_callable_tool — dispatch-time re-check ──────────────────
+
+    fn setup_resolve_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE connections (
+                id TEXT PRIMARY KEY, name TEXT, slug TEXT, url TEXT,
+                enabled INTEGER NOT NULL, status TEXT NOT NULL
+            );
+            CREATE TABLE connection_tools (
+                connection_id TEXT NOT NULL, pane_name TEXT NOT NULL, remote_name TEXT NOT NULL,
+                label TEXT NOT NULL, enabled INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connections VALUES ('c1','GitHub','github','https://api.github.com/mcp', 1, 'connected')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connection_tools VALUES ('c1','search_issues','search_issues','reads',1)",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn resolve_callable_tool_finds_an_enabled_connected_tool() {
+        let conn = setup_resolve_db();
+        let found = resolve_callable_tool(&conn, "search_issues").unwrap().unwrap();
+        assert_eq!(found.connection_slug, "github");
+        assert_eq!(found.remote_name, "search_issues");
+        assert_eq!(found.label, "reads");
+    }
+
+    #[test]
+    fn resolve_callable_tool_returns_none_for_unknown_pane_name() {
+        let conn = setup_resolve_db();
+        assert_eq!(resolve_callable_tool(&conn, "does_not_exist").unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_callable_tool_returns_none_when_tool_disabled() {
+        let conn = setup_resolve_db();
+        conn.execute("UPDATE connection_tools SET enabled = 0 WHERE pane_name = 'search_issues'", []).unwrap();
+        assert_eq!(resolve_callable_tool(&conn, "search_issues").unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_callable_tool_returns_none_when_connection_disabled() {
+        let conn = setup_resolve_db();
+        conn.execute("UPDATE connections SET enabled = 0 WHERE id = 'c1'", []).unwrap();
+        assert_eq!(resolve_callable_tool(&conn, "search_issues").unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_callable_tool_returns_none_when_connection_not_connected() {
+        let conn = setup_resolve_db();
+        conn.execute("UPDATE connections SET status = 'needs_reauth' WHERE id = 'c1'", []).unwrap();
+        assert_eq!(resolve_callable_tool(&conn, "search_issues").unwrap(), None, "ruling 18: stays listed/editable, but never callable");
     }
 }
