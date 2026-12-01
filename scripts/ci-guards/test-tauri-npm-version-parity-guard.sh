@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# test-tauri-npm-version-parity-guard.sh — #553 parity guard self-test
+# test-tauri-npm-version-parity-guard.sh — #570 parity guard self-test
 # =============================================================================
 #
 # Permanent regression test for

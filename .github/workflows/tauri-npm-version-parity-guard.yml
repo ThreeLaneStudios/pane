@@ -1,6 +1,6 @@
-name: CI — Tauri Crate/NPM Version Parity Guard (#553)
+name: CI — Tauri Crate/NPM Version Parity Guard (#570)
 
-# #553: the v1.0.90-dev release run (46704502917) failed one second into
+# #570: the v1.0.90-dev release run (46704502917) failed one second into
 # "Build Linux bundles" — before any crate compiled — on the Tauri CLI's
 # own pre-build check: tauri-plugin-updater (v2.12.0) crate vs
 # @tauri-apps/plugin-updater (v2.11.0) npm package. The frontend build

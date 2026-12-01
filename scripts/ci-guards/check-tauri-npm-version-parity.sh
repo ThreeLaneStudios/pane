@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# check-tauri-npm-version-parity.sh — #553 Tauri crate/npm parity guard
+# check-tauri-npm-version-parity.sh — #570 Tauri crate/npm parity guard
 # =============================================================================
 #
 # The failure this fixes: the v1.0.90-dev release run (46704502917) died one
@@ -211,7 +211,7 @@ if unpaired:
 
 print()
 if mismatches:
-    print("❌ TAURI/NPM VERSION PARITY GUARD FAIL (#553)")
+    print("❌ TAURI/NPM VERSION PARITY GUARD FAIL (#570)")
     print()
     print("Found version mismatched Tauri packages. Make sure the NPM package and Rust")
     print("crate versions are on the same major/minor releases:")
