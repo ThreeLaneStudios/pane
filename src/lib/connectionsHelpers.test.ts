@@ -135,17 +135,46 @@ describe('formatDate', () => {
 
 describe('activityTimeLabel', () => {
   // Stored timestamps are UTC (SQLite's datetime('now'), per
-  // `parseStoredTimestamp`'s own doc comment) — these fixtures are
-  // written in UTC and asserted against the test runner's local
-  // (America/New_York) wall-clock rendering, exactly like production.
-  const now = new Date('2026-12-01T18:42:00Z'); // Today, 1:42 PM America/New_York
+  // `parseStoredTimestamp`'s own doc comment). `activityTimeLabel` itself
+  // intentionally renders via `.toLocaleTimeString()`/`.toDateString()`
+  // with no explicit `timeZone` — correct production behavior (show the
+  // user their OWN device's wall clock). A fixed expected string like
+  // "Today, 1:42 PM" is therefore only ever correct under ONE specific
+  // TZ: this file's previous version assumed America/New_York, which
+  // happens to match a local dev machine but not CI's actual TZ=UTC (the
+  // default for every frontend suite in CI, per `utils/time.test.ts`'s
+  // own C44 doc comment) — so it passed locally while failing in CI from
+  // the commit that introduced it (`96ef623`) until this fix.
+  //
+  // Pinning `process.env.TZ` mid-test isn't reliable here either —
+  // Vitest's jsdom worker pool doesn't reliably pick up a reassignment
+  // once `Date`/`Intl` has already been touched in that worker, same
+  // reasoning `NotificationPanel.relativeTime.test.ts` documents. Instead:
+  // derive the expected time-of-day SUFFIX via the exact same
+  // `toLocaleTimeString` call `activityTimeLabel` itself makes, so the
+  // assertion is correct under whatever TZ actually runs it (CI's UTC,
+  // a contributor's local TZ, anything) — only the "Today"/"Yesterday"
+  // PREFIX logic (the thing this test actually exists to check) is
+  // hardcoded, because day-boundary labeling is what's under test, not
+  // locale time formatting (`Intl`'s own concern, not this function's).
+  const now = new Date('2026-12-01T18:42:00Z');
+  // Matches parseStoredTimestamp's own UTC-assumed parse of the naive
+  // (no 'Z'/offset) SQLite string passed to activityTimeLabel below —
+  // NOT a plain `new Date('2026-11-30 21:18:00')`, which V8 parses as
+  // LOCAL time for a non-ISO string and would silently disagree with
+  // what the function under test actually computes internally.
+  const yesterday = new Date('2026-11-30T21:18:00Z');
+
+  function timeOfDay(d: Date): string {
+    return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  }
 
   it('labels same-day entries "Today, h:mm AM/PM"', () => {
-    expect(activityTimeLabel('2026-12-01 18:42:00', now)).toBe('Today, 1:42 PM');
+    expect(activityTimeLabel('2026-12-01 18:42:00', now)).toBe(`Today, ${timeOfDay(now)}`);
   });
 
   it('labels the previous calendar day "Yesterday, h:mm AM/PM"', () => {
-    expect(activityTimeLabel('2026-11-30 21:18:00', now)).toBe('Yesterday, 4:18 PM');
+    expect(activityTimeLabel('2026-11-30 21:18:00', now)).toBe(`Yesterday, ${timeOfDay(yesterday)}`);
   });
 });
 
