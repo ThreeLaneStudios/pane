@@ -188,7 +188,55 @@ const ADDRESS_INVALID: &str = "Pane only connects to https addresses on the publ
 #[tauri::command]
 pub fn connections_list(db: State<DbState>) -> Result<Vec<ConnectionSummary>, String> {
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    reconcile_missing_keychain_entries(&conn)?;
     connections_list_impl(&conn, None)
+}
+
+/// §41.11 "Backup," second half — deferred by the PR 1 session (see
+/// `backup.rs`'s own doc comment on `test_no_secret_account_in_known_
+/// keychain_accounts`: "needs a `connections` row to exist, which no PR 1
+/// code path creates... deferred to PR 2, not landed here as a vacuous
+/// pass"). The keychain is never part of a backup (§41.1); a database
+/// restored onto another computer has every `secrets` ROW it had before
+/// (SQLite is backed up), but none of the keychain ENTRIES those rows
+/// point at. Without this, a restored connection would keep reading as
+/// `connected` — a lie — until the user happened to hit Test.
+///
+/// Self-healing, read-time reconciliation, run at the top of BOTH
+/// `connections_list` and `connection_detail` (every other read in this
+/// module flows through one of those two): for every `api_key` connection
+/// still marked `connected`, check whether its bound secret's keychain
+/// entry actually exists (via `secrets::value_for_connection`, the same
+/// sanctioned reader `connection_test` uses — never a second, divergent
+/// keychain check). Missing → flip to `needs_reauth` and WRITE IT BACK,
+/// so every other raw `SELECT ... WHERE status = 'connected'` in this
+/// codebase (`resolve_callable_tool`'s dispatch-time query included) sees
+/// the same corrected truth, not a value only the list screen happens to
+/// override in memory.
+fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
+    let candidates: Vec<String> = conn
+        .prepare(
+            "SELECT c.id FROM connections c JOIN secrets s ON s.connection_id = c.id
+             WHERE c.auth_type = 'api_key' AND c.status = 'connected'",
+        )
+        .map_err(|e| format!("reconcile_missing_keychain_entries: prepare failed: {}", e))?
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("reconcile_missing_keychain_entries: query failed: {}", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("reconcile_missing_keychain_entries: collect failed: {}", e))?;
+    for connection_id in candidates {
+        let keychain_entry_present = crate::secrets::value_for_connection(conn, &connection_id)?.is_some();
+        if !keychain_entry_present {
+            conn.execute(
+                "UPDATE connections SET status = 'needs_reauth',
+                 last_error = 'This computer has no saved key for this connection. Re-enter the key.',
+                 updated_at = datetime('now') WHERE id = ?1",
+                params![connection_id],
+            )
+            .map_err(|e| format!("reconcile_missing_keychain_entries: update failed: {}", e))?;
+        }
+    }
+    Ok(())
 }
 
 fn connections_list_impl(
@@ -243,6 +291,7 @@ fn connections_list_impl(
 #[tauri::command]
 pub fn connection_detail(connection_id: String, db: State<DbState>) -> Result<ConnectionDetail, String> {
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    reconcile_missing_keychain_entries(&conn)?;
     connection_detail_impl(&conn, &connection_id, &HashSet::new())
 }
 
@@ -1020,6 +1069,94 @@ mod tests {
         let last_used: Option<String> =
             conn.query_row("SELECT last_used_at FROM connections WHERE id='c1'", [], |r| r.get(0)).unwrap();
         assert!(last_used.is_some());
+    }
+
+    // ── reconcile_missing_keychain_entries (§41.11 "Backup," 2nd half) ───
+
+    /// A restored database has every `secrets` ROW it had before (SQLite
+    /// is backed up) but none of the keychain ENTRIES those rows point
+    /// at (the keychain is never part of a backup, §41.1). Without this
+    /// reconciliation a restored `api_key` connection would keep reading
+    /// as `connected` — a lie — until the user happened to hit Test.
+    ///
+    /// Mutation (run manually, red-first, pasted in the PR body): delete
+    /// the `reconcile_missing_keychain_entries(&conn)?;` call from either
+    /// `connections_list` or `connection_detail` → this test's assertion
+    /// on the OTHER entry point still catches it, so both call sites are
+    /// exercised independently below, not just one.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn reconcile_missing_keychain_entries_flips_connected_to_needs_reauth_when_entry_is_gone() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        crate::secrets::bind_secret_to_connection(
+            &conn,
+            "sec-1",
+            "GitHub key",
+            "c1",
+            "https://api.github.com",
+            "ghp_exampleexample1234",
+        )
+        .unwrap();
+
+        // Simulate a restore onto another computer: the `secrets` ROW
+        // survives (ordinary SQLite), the keychain ENTRY does not.
+        crate::secrets::test_delete_keychain_entry_for("sec-1");
+
+        reconcile_missing_keychain_entries(&conn).unwrap();
+
+        let (status, last_error): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, last_error FROM connections WHERE id = 'c1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "needs_reauth");
+        assert!(last_error.is_some(), "a restored connection must explain why it needs re-entry");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn reconcile_missing_keychain_entries_leaves_a_present_entry_connected() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        crate::secrets::bind_secret_to_connection(
+            &conn,
+            "sec-1",
+            "GitHub key",
+            "c1",
+            "https://api.github.com",
+            "ghp_exampleexample1234",
+        )
+        .unwrap();
+
+        reconcile_missing_keychain_entries(&conn).unwrap();
+
+        let status: String =
+            conn.query_row("SELECT status FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "connected");
+    }
+
+    #[test]
+    fn reconcile_missing_keychain_entries_ignores_non_api_key_connections() {
+        let conn = setup_db();
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status, created_at, updated_at)
+             VALUES ('c1', 'Public', 'public', 'mcp_http', 'https://x.com', 'https://x.com', 'none', 'connected',
+                     datetime('now'), datetime('now'))",
+            [],
+        )
+        .unwrap();
+
+        // No secrets row at all for 'none' auth — must not error or touch status.
+        reconcile_missing_keychain_entries(&conn).unwrap();
+
+        let status: String =
+            conn.query_row("SELECT status FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "connected");
     }
 
     // ── delete cascade (ruling 13/§41.2) ──────────────────────────────────

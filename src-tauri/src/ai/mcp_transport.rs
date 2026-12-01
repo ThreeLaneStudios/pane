@@ -412,7 +412,19 @@ fn classify_probe_response(status: u16, www_authenticate: Option<&str>, body: &s
 /// as "moved" instead of silently chasing it).
 pub async fn probe_capability(raw_url: &str) -> Result<CapabilityProbe, String> {
     let (url, client) = open_guarded_connection(raw_url, "Pane/connections-probe").await?;
+    probe_capability_via(url, client).await
+}
 
+/// The actual probe request, factored out from `probe_capability` so the
+/// test module below can drive it against a plain-HTTP mock server with an
+/// already-built `reqwest::Client` — same carve-out shape
+/// `discover_with_rmcp_via` already uses, for the same reason: the guard
+/// itself (`open_guarded_connection`, and its `build_pinned_client`'s
+/// `redirect::Policy::none()`) is never skipped in production code; only
+/// this crate's own tests reach this function directly, and it is this
+/// function's OWN client object (not a fresh one) that is exercised, so
+/// the no-redirect policy under test is the real one.
+async fn probe_capability_via(url: url::Url, client: reqwest::Client) -> Result<CapabilityProbe, String> {
     let result = client
         .post(url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -976,6 +988,64 @@ mod tests {
     fn classify_not_mcp_on_other_error_status() {
         assert_eq!(classify_probe_response(404, None, ""), CapabilityProbe::NotMcp);
         assert_eq!(classify_probe_response(500, None, ""), CapabilityProbe::NotMcp);
+    }
+
+    /// §41.3 destination lock, "3xx is not followed" — the live-wire half.
+    /// `classify_moved_on_redirect_status` above only proves the pure
+    /// classifier maps a 3xx status to `Moved`; it says nothing about
+    /// whether the ACTUAL client Pane builds (`build_pinned_client`'s
+    /// `redirect::Policy::none()`, via `open_guarded_connection`) really
+    /// receives that 3xx as a plain response instead of silently chasing
+    /// it to wherever `Location` points. This test exercises the real
+    /// `probe_capability` call against a mock server that answers with a
+    /// 302 to a different host — if the client followed it, this test
+    /// would either hang on an unmocked request to that other host or
+    /// return something other than `Moved`.
+    ///
+    /// Mutation (run manually, red-first, pasted in the PR body): remove
+    /// `.redirect(reqwest::redirect::Policy::none())` from
+    /// `build_pinned_client` in `net_guard.rs` → reqwest follows the 302
+    /// to `http://also-not-mocked.invalid/elsewhere`, which is never
+    /// mocked here, and this test fails (either a connection error, since
+    /// that host doesn't resolve, or a hang depending on DNS — either way
+    /// not a passing `Moved` classification).
+    #[tokio::test]
+    async fn probe_capability_reports_moved_on_redirect_without_following_it() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", "/mcp")
+            .with_status(302)
+            .with_header("location", "http://also-not-mocked.invalid/elsewhere")
+            .create_async()
+            .await;
+
+        // Build the exact production client — `net_guard::resolve_and_pin`
+        // + `build_pinned_client`, the same two calls `open_guarded_connection`
+        // makes — against the mock server's loopback address (net_guard.rs's
+        // own test-only loopback allowance), so the no-redirect policy under
+        // test is the real one `probe_capability` ships with, not a
+        // hand-rolled stand-in.
+        let url = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let host = url.host_str().unwrap().to_string();
+        let port = url.port_or_known_default().unwrap();
+        let addrs = crate::ai::net_guard::resolve_and_pin(&host, port).await.unwrap();
+        let client = crate::ai::net_guard::build_pinned_client(
+            &host,
+            &addrs,
+            "net_guard-test/1.0",
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(15),
+        )
+        .unwrap();
+
+        let probe = probe_capability_via(url, client)
+            .await
+            .expect("probe_capability_via should not error on a 3xx");
+
+        match probe {
+            CapabilityProbe::Moved { .. } => {}
+            other => panic!("expected Moved (redirect not followed), got {:?}", other),
+        }
     }
 
     #[test]

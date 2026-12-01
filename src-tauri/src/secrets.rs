@@ -533,6 +533,18 @@ pub(crate) fn test_keychain_entry_exists_for(secret_id: &str) -> bool {
     crate::keychain::get_password(&keychain_account(secret_id)).ok().flatten().is_some()
 }
 
+/// Test-only escape hatch, sibling to `test_keychain_entry_exists_for`
+/// above and for the exact same reason: simulates a database restored
+/// onto another computer with no matching keychain entry (§41.11
+/// "Backup," second half — `mcp_connections.rs`'s
+/// `reconcile_missing_keychain_entries` test) without that test file
+/// itself writing a `"secret_` literal next to a keychain call, which
+/// would trip the one-reader scan below. `#[cfg(test)]`-only.
+#[cfg(test)]
+pub(crate) fn test_delete_keychain_entry_for(secret_id: &str) {
+    let _ = crate::keychain::delete_password(&keychain_account(secret_id));
+}
+
 // ─── The one reader (§41.1) ──────────────────────────────────────────────
 
 /// The ONE function in the entire codebase that reads a `secret_*` keychain

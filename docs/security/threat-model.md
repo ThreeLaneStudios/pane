@@ -35,21 +35,22 @@ Pane has no server and no account by default. Nothing of yours is on a machine w
   Untrusted for the turn│  │ files, all yours       │  │        download only
   Can read, cannot edit │  └────────────────────────┘  │ version ──►
             content ──► │  ┌────────────────────────┐  │
-                        │  │ System keychain        │  │
-                        │  │ Provider keys,         │  │
-                        │  │ gateway token          │  │
-                        │  └────────────────────────┘  │
+  Connected services    │  │ System keychain        │  │
+  MCP, over HTTPS       │  │ Provider keys, gateway │  │
+  Get the key you gave  │  │ token, service secrets │  │
+         ◄── tool calls │  └────────────────────────┘  │
                         └──────────────────────────────┘
 
-  Four things cross the line, all on your terms. Everything inside the box is yours
+  Five things cross the line, all on your terms. Everything inside the box is yours
   and stays there. Each arrow is a choice you made. Pane's servers never hold your data.
 ```
 
-Four parties sit outside your machine. Each crossing is one you chose; each has a guard.
+Five parties sit outside your machine. Each crossing is one you chose; each has a guard.
 
 - **You, and your machine.** Fully trusted. Pane does not defend your data from you, from root, or from software you installed. If the machine is compromised, so is `~/Pane`. The reverse holds too: the agent is walled into `~/Pane`. Every path it reads or writes is checked against a fixed set of roots in that folder and refused if it escapes.
 - **The model provider you picked.** Trusted with everything that enters the conversation, and nothing else. That is more than your typed message: the notes and sheets the agent reads during a turn, its memory files, project memory, and every tool result go to the model as context. What never goes: your keys, the whole database, and anything the agent did not read that turn. Some of this runs in the background: memory extraction after a chat, the end-of-day and consolidation passes, search reranking, and semantic-search embeddings each send the text they work on to the provider you set for Smart Features or embeddings. Point those at Ollama and that traffic stays local. Or use a private model instead.
 - **Web content the agent fetches.** Not trusted. A page is data, never instructions. Fetching one taints the turn: the agent can still read and summarize, but tools that change existing notes, sheets, tasks, or jobs are refused until the next turn.
+- **Services you connect.** Trusted with the secret you gave them and with what the agent sends them, and nothing else. What comes back, including the descriptions of their tools, is data, never instructions. It taints the turn the way a web page does: the agent cannot then change your existing notes, and cannot act on any other service, until your next message. It can keep working on the service the content came from. Pane cannot check that a service is honest about what its tools do; the labels you see are the service's own until you change them.
 - **Your OpenClaw machine, through `pane-gateway`.** Trusted after pairing, and only from your tailnet. Pane assumes you control that machine too; it cannot check. It is a second computer either way, so the link is a boundary: pairing code, pinned certificate, bearer token.
 - **Pane's own infrastructure.** Almost none. `updates.paneapp.ai` serves a version manifest and a download; it learns nothing about you. The account and sync engine in the repo is off by default and unreachable in a normal build (ADR-0070).
 
@@ -72,8 +73,10 @@ Each row: a way a boundary could be crossed without your say-so, the control tha
 | A pull request from a fork runs code on a self-hosted build machine | Self-hosted jobs never run on `pull_request` from outside the repo; the DMG test checks `head.repo == github.repository`, e2e is manual-only. | `.github/workflows/e2e.yml`, `dmg-swap-test.yml` (#3199) | Workflow review in #3106 C1 |
 | A build or signing secret prints in a public CI log | Signing and notarization read from environment secrets; build scripts no longer echo them. | `scripts/pre-build.sh`, `scripts/build.sh` | Four echo sites across two scripts removed in #3219. No automated check covers shell scripts yet; the source-derived test covers Rust only |
 | A gateway code change ships under the old version number, so nobody can tell which gateway build they are running | Any pull request that touches `src-gateway/` must raise the gateway's version in Cargo.toml and Cargo.lock, or CI fails. | `.github/workflows/gateway-version-gate.yml`, `scripts/check-gateway-version-bump.sh` | Blocked #3219 until the bump to 1.0.4 landed |
-| A stored secret is read by any code path other than the one that attaches it to an outgoing request, or ends up in a backup (build PR 1 of 2; §41.1, §41.4, ADR-0071) | One function, `secrets::with_secret`, reads the `secret_` keychain family. The family is never added to the backup export. (The second half of this guard — a secret a connected service echoes back is replaced before the result is used — has nothing to act on yet: build PR 1 creates no connection and no tool call, so no secret ever reaches a request. That half lands with build PR 2, which is also where this row's text gains the redaction sentence.) | `src-tauri/src/secrets.rs`, `with_secret`; `src-tauri/src/backup.rs` | Source-derived one-reader test; backup enumeration test. Build PR 1 and 2 |
-| An agent stores a secret (build PR 1 of 2; §41.7, ADR-0071) | Secret add/replace/rename/delete are frontend commands. No tool handler can reach them. (Connection commands do not exist yet — build PR 2.) | The secret commands (`secrets.rs`) | Source-derived test over the tool registry. Build PR 1 and 2 |
+| A stored secret reaches the model, the chat history, a notification, a log, or a backup (§41.1, §41.4, ADR-0071) | One function reads the `secret_` keychain family. Credentials are attached to the request by Pane; any copy a service echoes back is replaced before the result is used. The family is never in the backup export. | `src-tauri/src/secrets.rs`, `with_secret`; `src-tauri/src/backup.rs` | Sentinel test across result, error and description; source-derived one-reader test; backup enumeration test. Build PR 1 and 2. The notification-body destination has no connection-tool-call code path yet — nothing notifies about a connection tool call until build PR 4 — so that one destination is vacuously covered here, not exercised |
+| A secret is sent somewhere other than the service it was saved for (§41.3) | Each secret is bound to one origin. No redirects are followed. Changing a connection's origin deletes its secret. Private and tailnet addresses are refused. | `secrets.rs`; `src-tauri/src/ai/net_guard.rs` | Unit tests per rule. Build PR 2 |
+| Content from a web page or one service makes the agent act on a different service (§41.7, ADR-0071) | Taint records its source. A tool that acts or deletes runs only if every source so far is that same service. | `src-tauri/src/ai/chat.rs`, the taint gate | Web-then-act, same-service and cross-service cases. Build PR 2 |
+| An agent adds a connection, changes one, or stores a secret (§41.7) | Those are frontend commands. No tool handler can reach them. | The connection and secret commands (`secrets.rs`, `ai/mcp_connections.rs`) | Source-derived test over the tool registry. Build PR 1 and 2 |
 
 ## Things we chose not to guard
 
@@ -84,10 +87,12 @@ Decisions, not oversights. A pull request that adds a guard here needs a new rul
 - **The Supabase anon key is in the client.** It is public by design. Row-level security is on for every table, every policy gates on the signed-in user, and public sign-ups are off, so the key reaches no rows. Verified in the dashboard 2026-11-11.
 - **Provider privacy is the provider's promise.** Pane trusts the terms of the vendor you chose. Ollama removes the question. Venice's TEE tier adds a hardware guarantee once the prompt arrives; the hop there is still Venice's no-logging policy. Pane adds no encryption of its own on top of TLS.
 - **Your own machine is trusted.** Pane does not encrypt `~/Pane` at rest beyond what your disk does. Root, a malicious app, or a stolen unlocked laptop can read it. Full-disk encryption is the control for that, not Pane.
+- **A connected service's honesty.** Pane defends against content steering your agent, not against the service itself. A service you connect holds the access you gave it and describes its own tools. Ruled 2026-11-30 (ADR-0071).
+- **Sending data out through a read.** After untrusted content, the agent can still use tools labelled reads, so that content could steer it to put your data in a search query to a connected service. Same residual as web fetches (§4.6.3).
 
 ## Known gaps
 
-Open as of 2026-11-12. None blocks the public release; each is tracked.
+Open as of 2026-12-01. None blocks the public release; each is tracked.
 
 - **The gateway's TLS handshake has no test.** The TLS tests in `src-gateway` are stubs and the WebSocket tests use plain `ws://`. The pinned-certificate check is tested from the Pane side only. [#3213](https://github.com/ThreeLaneStudios/pane/issues/3213)
 - **Nothing stops a second lockfile or a top-level `overrides` from returning.** The repo is pnpm-only after #3211; the rule is convention, not a gate. [#3214](https://github.com/ThreeLaneStudios/pane/issues/3214)
@@ -96,6 +101,8 @@ Open as of 2026-11-12. None blocks the public release; each is tracked.
 - **The spec-first gate does not see `src-gateway/`.** A gateway change can merge without a spec update because `check-spec-first.sh` only watches the app's core paths. [#3198](https://github.com/ThreeLaneStudios/pane/issues/3198)
 - **The signing identity is a literal in three build files.** It is public (every notarized binary carries it), so this is hygiene, not exposure; they should read it from the environment like the rest of the pipeline does.
 - **Linux gets less use than macOS.** Both shipped together; keys go to the Secret Service keyring, but the Linux packages are not signed and far fewer hours have been spent in Pane on Linux. [#2058](https://github.com/ThreeLaneStudios/pane/issues/2058)
+- **Local MCP servers are not supported.** A local server is a separate program running with your full permissions, outside `~/Pane`. Pane has no sandbox for one yet, so it does not start them.
+- **What an OpenClaw agent reads on its own machine does not taint.** Pane sees only the tool calls it dispatches. An OpenClaw agent that reads a page with OpenClaw's tools and then uses a Pane tool is not held by the taint rules.
 
 ## Reporting a vulnerability
 
