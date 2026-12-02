@@ -23,6 +23,12 @@ describe('streamAndCollect (#2673, D26/PR-B)', () => {
   beforeEach(() => {
     invokeMock.mockReset();
     listenMock.mockReset();
+    // Default: a real `listen()` always resolves to an unlisten function.
+    // streamOnce (#577) registers the listener BEFORE invoking, so every
+    // test now exercises listen() even when it only cares about invoke()'s
+    // outcome — tests that care about chunk delivery override this with
+    // their own capturing implementation below.
+    listenMock.mockImplementation(async () => () => {});
   });
 
   afterEach(() => {
@@ -77,6 +83,53 @@ describe('streamAndCollect (#2673, D26/PR-B)', () => {
     invokeMock.mockRejectedValue(new Error('backend exploded'));
     await expect(streamAndCollect('a prompt', 'sess-3')).rejects.toThrow('backend exploded');
   });
+});
+
+describe('#577 — start-then-listen race: an immediate reply is not lost', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    listenMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it(
+    'resolves with the full text when the backend reply completes with zero added delay',
+    async () => {
+      // Mirrors e2e/journeys/mock-ollama.mjs's own contract (#577 brief):
+      // "no artificial delay — responds synchronously once the request
+      // body has been drained." `invoke()`'s mock below reproduces the
+      // real race directly: it delivers the stream's `done` event to
+      // whichever `ai-stream-chunk` subscribers are ALREADY registered at
+      // the exact moment the backend call would have finished — not to
+      // subscribers that register afterward. On the pre-fix code
+      // (invoke-then-listen), nobody is registered yet when this fires, so
+      // the event is gone and the call hangs until its own 90s timeout.
+      // On the fixed code (listen-then-invoke, via `streamOnce`), the
+      // listener is already registered by the time this fires, so the
+      // event is caught immediately.
+      let liveHandlers: Array<(event: any) => void> = [];
+      listenMock.mockImplementation(async (_eventName: string, cb: (event: any) => void) => {
+        liveHandlers.push(cb);
+        return () => {
+          liveHandlers = liveHandlers.filter((h) => h !== cb);
+        };
+      });
+      invokeMock.mockImplementation(async () => {
+        const streamId = 'race-stream-1';
+        for (const h of liveHandlers) {
+          h({ payload: { id: streamId, text: 'full reply text', done: true } });
+        }
+        return streamId;
+      });
+
+      const result = await streamAndCollect('prompt', 'sess-race');
+      expect(result).toBe('full reply text');
+    },
+    2000,
+  );
 });
 
 describe('parseSoulAndMemory', () => {

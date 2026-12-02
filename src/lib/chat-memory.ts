@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { streamOnce } from '$lib/streamOnce';
 
 const COMPACTION_THRESHOLD = 50;
 const KEEP_LAST = 20;
@@ -35,6 +35,13 @@ export async function shouldCompact(threadId: string): Promise<boolean> {
 /**
  * Run compaction: summarize old messages, save summary, delete old messages.
  * Returns the summary text on success, null on failure.
+ *
+ * Built on `streamOnce` (#577) — the `ai-stream-chunk` listener is
+ * registered before `ai_chat_stream` is invoked, so a summary reply that
+ * completes before the old invoke-then-listen ordering would have
+ * registered its listener (the start-then-listen race, docs/spec/
+ * ai-integration.md §4A.2.6) is no longer lost. The 30-second timeout is
+ * unchanged.
  */
 export async function runCompaction(
   threadId: string,
@@ -59,70 +66,32 @@ export async function runCompaction(
     { role: 'user', content: `${SUMMARY_PROMPT}\n\n---\n\n${conversationText}` }
   ];
 
-  return new Promise<string | null>(async (resolve) => {
-    let summaryText = '';
-    let unlisten: (() => void) | null = null;
-    let resolved = false;
-    
-    try {
-      const streamId = await invoke('ai_chat_stream', { 
-        messages: summaryMessages, 
-        context: { projectId: projectId || undefined, compaction: true } 
-      }) as string;
+  let summaryText: string;
+  try {
+    summaryText = await streamOnce(
+      { messages: summaryMessages, context: { projectId: projectId || undefined, compaction: true } },
+      { timeoutMs: 30000 },
+    );
+  } catch (e) {
+    console.error('[COMPACTION] Stream failed or timed out:', e);
+    return null;
+  }
 
-      unlisten = await listen('ai-stream-chunk', (event: any) => {
-        const data = event.payload;
-        if (data.id !== streamId) return;
-        
-        if (data.done) {
-          summaryText = data.fullText || summaryText;
-          console.log(`[COMPACTION] Summary generated: ${summaryText.length} chars`);
-          
-          if (unlisten) unlisten();
-          
-          // Safety guard: never delete messages if summary is empty or too short
-          if (!summaryText || summaryText.trim().length < 50) {
-            console.warn("[COMPACTION] Summary too short or empty — aborting compaction. Messages preserved.");
-            resolved = true;
-            resolve(null);
-            return;
-          }
-          
-          (async () => {
-            try {
-              await saveChatMemory(projectId, summaryText);
-              await deleteOldMessages(threadId, KEEP_LAST);
-              console.log('[COMPACTION] Memory saved and old messages deleted');
-              resolved = true;
-              resolve(summaryText);
-            } catch (e) {
-              console.error('[COMPACTION] Failed to save/delete:', e);
-              resolved = true;
-              resolve(null);
-            }
-          })();
-        } else if (data.text) {
-          summaryText += data.text;
-        } else if (data.error) {
-          console.error('[COMPACTION] Stream error:', data.error);
-          if (unlisten) unlisten();
-          resolved = true;
-          resolve(null);
-        }
-      }) as unknown as () => void;
+  console.log(`[COMPACTION] Summary generated: ${summaryText.length} chars`);
 
-      setTimeout(() => {
-        if (!resolved) {
-          if (unlisten) unlisten();
-          console.error('[COMPACTION] Timed out');
-          resolve(null);
-        }
-      }, 30000);
-      
-    } catch (e) {
-      console.error('[COMPACTION] Failed to start stream:', e);
-      if (unlisten) unlisten();
-      resolve(null);
-    }
-  });
+  // Safety guard: never delete messages if summary is empty or too short
+  if (!summaryText || summaryText.trim().length < 50) {
+    console.warn("[COMPACTION] Summary too short or empty — aborting compaction. Messages preserved.");
+    return null;
+  }
+
+  try {
+    await saveChatMemory(projectId, summaryText);
+    await deleteOldMessages(threadId, KEEP_LAST);
+    console.log('[COMPACTION] Memory saved and old messages deleted');
+    return summaryText;
+  } catch (e) {
+    console.error('[COMPACTION] Failed to save/delete:', e);
+    return null;
+  }
 }

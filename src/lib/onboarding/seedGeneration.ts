@@ -16,12 +16,17 @@
  * mutating outer `$state` variables as a side effect, it returns
  * `{ soul, memory }`. Callers assign the result to their own state.
  */
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { streamOnce } from '$lib/streamOnce';
 
 /**
  * Streams a single-shot prompt through `ai_chat_stream` and collects the
  * full response via the `ai-stream-chunk` event.
+ *
+ * Built on `streamOnce` (#577) — the listener is registered before
+ * `ai_chat_stream` is invoked, so a reply that completes before the old
+ * invoke-then-listen ordering would have registered its listener (the
+ * exact start-then-listen race, docs/spec/ai-integration.md §4A.2.6) is no
+ * longer lost. The 90-second timeout is unchanged.
  *
  * `sessionId` is REQUIRED (D26/PR-B, #2673) — a real `chat_sessions` row id,
  * explicitly bound to the target agent, created by the caller BEFORE this
@@ -42,38 +47,19 @@ export async function streamAndCollect(prompt: string, sessionId: string): Promi
   if (!sessionId) {
     throw new Error('streamAndCollect requires a non-empty sessionId (#2673, D26/PR-B)');
   }
-  return new Promise(async (resolve, reject) => {
-    let collected = '';
-    let id: string;
-    try {
-      id = await invoke('ai_chat_stream', {
+  try {
+    return await streamOnce(
+      {
         messages: [{ role: 'user', content: prompt }],
         sessionId,
-        context: { currentView: 'agent-seeding', lightweight: true }
-      }) as string;
-    } catch (e) {
-      console.error('[SEED-GEN] ai_chat_stream invoke FAILED:', e);
-      reject(e);
-      return;
-    }
-    const ul = await listen('ai-stream-chunk', async (event: any) => {
-      const data = event.payload;
-      if (data.id !== id) return;
-      if (data.error) { ul(); reject(data.error); return; }
-      if (data.text) collected += data.text;
-      if (data.done) {
-        ul();
-        resolve(collected);
-      }
-    });
-    const timer = setTimeout(() => {
-      ul();
-      reject('Timed out');
-    }, 90000);
-    // Clear timeout on successful resolve
-    const origResolve = resolve;
-    resolve = (val: string | PromiseLike<string>) => { clearTimeout(timer); origResolve(val); };
-  });
+        context: { currentView: 'agent-seeding', lightweight: true },
+      },
+      { timeoutMs: 90000 },
+    );
+  } catch (e) {
+    console.error('[SEED-GEN] ai_chat_stream failed:', e);
+    throw e;
+  }
 }
 
 /**
