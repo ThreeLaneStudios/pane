@@ -1,0 +1,32 @@
+name: TEMP PROOF — step `if:` cascade (piece e, round 2 — removed before merge)
+
+# Temporary, workflow_dispatch-only proof for CI reliability PR round 2's
+# piece (e): shows, in one real GitHub Actions run, the exact mechanism
+# underlying both the smoke job's new `if: always()` fix (round 2's
+# extension to piece (a)) and the already-shipped bump-journeys
+# Collect/Comment `if: always()` fix (piece (b)): a step with no `if:` at
+# all defaults to `if: success()` and is SKIPPED once an earlier,
+# unrelated step in the same job has failed; a step with `if: always()`
+# still runs. Both step shapes sit in the SAME job, after the SAME
+# simulated earlier failure, so "before" and "after" are shown side by
+# side in one run rather than two.
+#
+# Deleted in the very next commit on this branch (see #517 precedent:
+# "ci(#470): remove the temporary branch-push proof trigger") -- this
+# file never reaches `main`.
+on:
+  workflow_dispatch:
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Simulate an earlier, unrelated step failing (stands in for e2e-linux.yml's "Run smoke e2e test")
+        run: exit 1
+
+      - name: OLD shape -- no if: at all (what Stop Pane/Run every journey/Generate docs page had before round 2)
+        run: echo "ran: OLD shape (no if:)"
+
+      - name: NEW shape -- if: always() (what Stop Pane/Run every journey/Generate docs page -- and bump-journeys' Collect/Comment -- have now)
+        if: always()
+        run: echo "ran: NEW shape (if: always())"
