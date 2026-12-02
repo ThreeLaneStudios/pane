@@ -102,7 +102,7 @@ zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2
 quick-xml = "0.42"
 # §41 build PR 2 (#553), ruling 3 — the official Rust MCP SDK. Deliberately
 # NOT the "transport-streamable-http-client-reqwest" feature: that pulls
-# rmcp's OWN `reqwest = "0.13.2"` dependency, a different major version from
+# rmcp's OWN bundled `reqwest`-backed client, a different major version from
 # Pane's pinned `reqwest = "0.12"` (net_guard's pinned-client machinery is
 # built against 0.12's API) — two reqwest majors in one dependency graph
 # means two distinct, non-interchangeable `reqwest::Client` types, which is
@@ -115,7 +115,22 @@ quick-xml = "0.42"
 # small supporting crates that extension point's trait signature names;
 # both are already transitive deps at these exact versions (reqwest,
 # axum), so this adds zero new resolved package versions.
-rmcp = { version = "2.2.0", default-features = false, features = ["client", "transport-streamable-http-client"] }
+#
+# 2.2.0 → 3.12.0 (2026-12-02, dependency-audit fix): 2.2.0 carried two real,
+# unignored RUSTSEC advisories (RUSTSEC-2026-0457, RUSTSEC-2026-0462) with
+# no 2.x fix — 3.7.0/3.9.0 respectively patch them, so this is a major-
+# version bump, not a patch pin bump. Confirmed with `cargo tree -p rmcp`
+# at these exact features: 3.12.0 pulls ZERO `reqwest` into its own tree
+# (no bundled HTTP client at all without the "-reqwest" feature suffix,
+# same as 2.2.0) — this crate's own `reqwest` stays Pane's single pinned
+# 0.12 client, unaffected by the major bump. `client` and
+# `transport-streamable-http-client` are still the exact feature names in
+# 3.12.0; `StreamableHttpClient`'s three required methods
+# (`post_message`/`delete_session`/`get_stream`) kept the same signatures
+# except `get_stream`'s `session_id` widening from `Arc<str>` to
+# `Option<Arc<str>>` (stateless-replay support, SEP-2567) — see
+# `ai/mcp_transport.rs`'s `PaneMcpHttpClient` for the one-line fix.
+rmcp = { version = "3.12.0", default-features = false, features = ["client", "transport-streamable-http-client"] }
 http = "1.5.0"
 sse-stream = "0.2.6"
 

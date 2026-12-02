@@ -180,7 +180,7 @@ impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHt
     fn get_stream(
         &self,
         _uri: Arc<str>,
-        _session_id: Arc<str>,
+        _session_id: Option<Arc<str>>,
         _last_event_id: Option<String>,
         _auth_header: Option<String>,
         _custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
@@ -547,7 +547,7 @@ impl ConnectError {
 
 /// The real, authenticated MCP session: `rmcp`'s `StreamableHttpClientTransport`
 /// over a net-guarded `reqwest::Client`, the SDK's own `initialize` handshake
-/// (`ClientInfo::serve`), then `Peer<RoleClient>::list_all_tools` (paginates
+/// (`ClientConfig::serve`), then `Peer<RoleClient>::list_all_tools` (paginates
 /// internally — §41.6's "up to ~140 tools" case is exactly what this
 /// wrapper exists for, not something this module re-implements).
 pub async fn discover_with_rmcp(raw_url: &str, bearer_key: Option<&str>) -> Result<DiscoveryResult, ConnectError> {
@@ -644,7 +644,7 @@ pub(crate) async fn discover_with_rmcp_via(
     client: reqwest::Client,
     bearer_key: Option<&str>,
 ) -> Result<DiscoveryResult, ConnectError> {
-    use rmcp::model::{ClientCapabilities, ClientInfo, Implementation};
+    use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
     use rmcp::service::ServiceExt;
     use rmcp::transport::streamable_http_client::{
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
@@ -661,7 +661,7 @@ pub(crate) async fn discover_with_rmcp_via(
     }
     let transport = StreamableHttpClientTransport::with_client(PaneMcpHttpClient(client), config);
 
-    let client_info = ClientInfo::new(
+    let client_info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("pane", env!("CARGO_PKG_VERSION")),
     );
@@ -920,7 +920,7 @@ pub(crate) async fn call_remote_tool_via(
     arguments: serde_json::Value,
     bearer_key: Option<&str>,
 ) -> Result<RemoteToolOutcome, ConnectError> {
-    use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation};
+    use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
     use rmcp::service::ServiceExt;
     use rmcp::transport::streamable_http_client::{
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
@@ -932,7 +932,7 @@ pub(crate) async fn call_remote_tool_via(
     }
     let transport = StreamableHttpClientTransport::with_client(PaneMcpHttpClient(client), config);
 
-    let client_info = ClientInfo::new(
+    let client_info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("pane", env!("CARGO_PKG_VERSION")),
     );
@@ -957,9 +957,49 @@ pub(crate) async fn call_remote_tool_via(
     let mut params = CallToolRequestParams::new(remote_name.to_string());
     params.arguments = args_obj;
 
-    let call_result = running.call_tool(params).await;
+    // `rmcp` 3.x's plain `call_tool` now automatically drives SEP-2322 MRTR
+    // (multi-round-trip) follow-up rounds through the local `ClientHandler`
+    // when a server returns `InputRequiredResult` instead of a final
+    // result — Pane's `ClientConfig` here declares no sampling/elicitation
+    // capability (`ClientCapabilities::default()`, no custom handler), so
+    // there is nothing that could ever fulfil such a round anyway.
+    // `call_tool_once` is rmcp's own documented way to send exactly one
+    // `tools/call` request without driving that machinery — preserves this
+    // module's own stated contract ("Pane's two agent tools call a remote
+    // tool and wait for one answer", see header comment) byte-for-byte
+    // against what Reed already verified for `rmcp` 2.2.0's single-
+    // round-trip `call_tool`, rather than relying on the new driving logic
+    // failing closed for a capability-less handler.
+    let call_result = running.call_tool_once(params).await;
     let _ = running.cancel().await;
-    let result = call_result.map_err(|e| ConnectError::Other(format!("Tool call failed: {}", e)))?;
+    let response = call_result.map_err(|e| ConnectError::Other(format!("Tool call failed: {}", e)))?;
+
+    // `call_tool_once`'s success type is `CallToolResponse` (new in `rmcp`
+    // 3.x, SEP-2322 MRTR), not the bare `CallToolResult` 2.2.0 returned
+    // directly. `Complete` is the only variant any service this PR was
+    // built against (or any existing test) ever sends — the ordinary,
+    // single-answer shape this function has always handled. `InputRequired`
+    // (the service wants another round before it has an answer) and `Task`
+    // (the service wants the client to poll `tasks/get` instead) are both
+    // NEW wire shapes with no round-trip or polling mechanism implemented
+    // anywhere in Pane; surfaced as a named, honest error rather than
+    // silently treated as an empty result — same scope-boundary pattern
+    // `PaneMcpHttpClient::get_stream` above already uses for SSE.
+    let result = match response {
+        rmcp::model::CallToolResponse::Complete(result) => result,
+        rmcp::model::CallToolResponse::InputRequired(_) => {
+            return Err(ConnectError::Other(
+                "This tool asked for another round of input before answering, which Pane doesn't support yet."
+                    .to_string(),
+            ));
+        }
+        other => {
+            return Err(ConnectError::Other(format!(
+                "This tool returned a response Pane doesn't know how to handle yet: {:?}",
+                other
+            )));
+        }
+    };
 
     let text = result
         .content
