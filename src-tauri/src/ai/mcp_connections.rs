@@ -462,7 +462,16 @@ pub async fn connection_probe_address(address: String) -> Result<ProbeOutcomeWir
     Ok(match probe {
         CapabilityProbe::NoAuthNeeded { .. } => ProbeOutcomeWire::NoAuthNeeded,
         CapabilityProbe::ApiKeyRequired => ProbeOutcomeWire::ApiKeyRequired,
-        CapabilityProbe::OAuthRequired => ProbeOutcomeWire::OAuthRequired,
+        // `oauth_meta` (build PR 3 piece 4's addition to this variant) is
+        // intentionally dropped here, not threaded onto the wire: this
+        // command runs BEFORE a connection row exists (§1 of Reed's PR 3
+        // scope — "a partial connection row is never left behind on
+        // failure"), so there is nowhere yet to pin it, and `oauth_meta`
+        // carries no secret to protect either way (issuer/endpoints/
+        // scopes only — never a token or client secret). `ProbeOutcomeWire`
+        // itself stays byte-identical to PR 2's own shape; the frontend's
+        // 16 screens/27 baselines are unaffected.
+        CapabilityProbe::OAuthRequired { .. } => ProbeOutcomeWire::OAuthRequired,
         CapabilityProbe::Unreachable => ProbeOutcomeWire::Unreachable,
         CapabilityProbe::TimedOut => ProbeOutcomeWire::TimedOut,
         CapabilityProbe::Moved { .. } => ProbeOutcomeWire::Moved,

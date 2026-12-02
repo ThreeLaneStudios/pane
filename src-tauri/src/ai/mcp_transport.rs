@@ -301,8 +301,22 @@ pub enum CapabilityProbe {
     ApiKeyRequired,
     /// 401/403 WITH an RFC 9728 `resource_metadata` signal in
     /// `WWW-Authenticate` — ruling 14's "uses sign-in" case. Nothing is
-    /// saved for this outcome (PR 2 has no OAuth flow).
-    OAuthRequired,
+    /// saved for this outcome.
+    ///
+    /// `oauth_meta` (build PR 3 piece 4, #553 — Matt's ruling, deferred
+    /// by piece 2 and piece 3's own numbered questions to "piece 3 or
+    /// 4"): the discovery round trip (`discover_oauth_metadata`, piece 2)
+    /// run eagerly the moment this signal fires, so a caller has the
+    /// authorization server's pinned endpoints without a second fetch.
+    /// `None` when discovery itself fails (a malformed/unreachable PRM or
+    /// AS metadata document) — OAuth is still required in that case, Pane
+    /// just couldn't learn how to use it yet; `classify_probe_response`
+    /// (the pure, sync classifier below) always produces `None` here,
+    /// since it has no client to discover with — only the async wrapper
+    /// (`probe_capability_via`) ever fills this in, matching the exact
+    /// pattern `Moved { location }` already uses for a field the pure
+    /// classifier can't know either.
+    OAuthRequired { oauth_meta: Option<OAuthMeta> },
     /// Connection refused, DNS failure, TLS failure, or any other
     /// non-timeout transport-level failure before a response arrived.
     Unreachable,
@@ -398,7 +412,7 @@ fn classify_probe_response(status: u16, www_authenticate: Option<&str>, body: &s
     if status == 401 || status == 403 {
         let oauth = www_authenticate.map(www_authenticate_signals_oauth).unwrap_or(false);
         return if oauth {
-            CapabilityProbe::OAuthRequired
+            CapabilityProbe::OAuthRequired { oauth_meta: None }
         } else {
             CapabilityProbe::ApiKeyRequired
         };
@@ -463,6 +477,21 @@ async fn probe_capability_via(url: url::Url, client: reqwest::Client) -> Result<
     let mut probe = classify_probe_response(status, www_authenticate.as_deref(), &body);
     if let CapabilityProbe::Moved { .. } = probe {
         probe = CapabilityProbe::Moved { location };
+    }
+    // Build PR 3 piece 4: the moment the OAuth signal fires, run the whole
+    // discovery round trip (PRM → AS metadata, piece 2) eagerly, so a
+    // caller already has the pinned endpoints instead of needing a second
+    // fetch later — Matt's ruling on piece 2's own deferred numbered
+    // question. `discover_oauth_metadata` builds its OWN net-guarded
+    // client(s) (it may need a different host for the PRM leg than the AS
+    // metadata leg) rather than reusing `client`/`url` above — the SAME
+    // net-guarded, redirect-refusing path every other network call in this
+    // module uses; no new, ungated HTTP call is introduced. A discovery
+    // failure degrades to `oauth_meta: None`, not a probe failure — OAuth
+    // is still required even if Pane couldn't learn how to use it yet.
+    if let CapabilityProbe::OAuthRequired { .. } = probe {
+        let oauth_meta = discover_oauth_metadata(url.as_str(), www_authenticate.as_deref()).await.ok();
+        probe = CapabilityProbe::OAuthRequired { oauth_meta };
     }
     Ok(probe)
 }
@@ -780,7 +809,6 @@ fn classify_initialize_error(e: &rmcp::service::ClientInitializeError) -> Connec
 // fetch) is left to piece 3/4, which also has the connection id this
 // needs to persist into. Every function and type below is exercised
 // directly by this module's own test module — not stub code.
-#[allow(dead_code)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ProtectedResourceMetadata {
     #[serde(default)]
@@ -795,7 +823,6 @@ pub struct ProtectedResourceMetadata {
 /// `token_endpoint` is a malformed document, not a usable one (checked by
 /// `fetch_authorization_server_metadata_via` below, not left to a later
 /// caller to notice).
-#[allow(dead_code)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
 pub struct AuthServerMetadata {
     #[serde(default)]
@@ -839,7 +866,6 @@ pub struct AuthServerMetadata {
 /// endpoint-re-discovery-and-compare (piece 5, Test, once-per-launch) is
 /// `read_oauth_meta(..).endpoints != freshly_discovered.endpoints` — a
 /// direct struct comparison, not a second, hand-rolled JSON diff.
-#[allow(dead_code)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct PinnedOAuthEndpoints {
     pub issuer: String,
@@ -857,7 +883,6 @@ pub struct PinnedOAuthEndpoints {
 /// one writer of that field; `write_oauth_meta` (`mcp_connections.rs`)
 /// merges rather than overwrites it, so a re-discovery (ruling 9) never
 /// clobbers a client id that registration already stored.
-#[allow(dead_code)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct OAuthMeta {
     pub endpoints: PinnedOAuthEndpoints,
@@ -876,7 +901,6 @@ pub struct OAuthMeta {
     pub cimd_supported: bool,
 }
 
-#[allow(dead_code)]
 impl OAuthMeta {
     /// Builds the freshly-discovered pin from an AS metadata document plus
     /// the PRM's own `scopes_supported` (used only when the AS document
@@ -906,7 +930,6 @@ impl OAuthMeta {
 /// metadata document is malformed" apart from "every well-known path 404'd".
 /// None of these panics or hangs: a missing/empty/malformed document is
 /// always one of these variants, returned the first time it's detected.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum OAuthDiscoveryError {
     /// The resource/issuer URL, or one of discovery's own derived
@@ -938,6 +961,13 @@ pub enum OAuthDiscoveryError {
     AsMetadataMissingPkceSupport,
 }
 
+// `user_message` itself still has no caller — `probe_capability_via`
+// discards `OAuthDiscoveryError`'s content via `.ok()` (the enum's
+// VARIANTS are live, constructed by `discover_oauth_metadata`, which is
+// why the enum's own `#[allow(dead_code)]` was removed above; this
+// METHOD is the one piece of this chain a later piece — the one that
+// surfaces a connect-time discovery failure to the user — still needs to
+// wire in).
 #[allow(dead_code)]
 impl OAuthDiscoveryError {
     /// Reed's scope's own example copy for this failure class (§2, Piece
@@ -960,7 +990,6 @@ impl OAuthDiscoveryError {
 /// own quoted content, but the parameter NAME is matched case-
 /// insensitively here — same leniency `www_authenticate_signals_oauth`
 /// above already assumes by lower-casing before its own `contains` check).
-#[allow(dead_code)]
 fn extract_resource_metadata_url(header_value: &str) -> Option<String> {
     let lower = header_value.to_lowercase();
     let key = "resource_metadata=\"";
@@ -978,7 +1007,6 @@ fn extract_resource_metadata_url(header_value: &str) -> Option<String> {
 /// absent (or doesn't carry the parameter), the MCP spec's own well-known
 /// construction is used: path-insertion first (when the resource URL has
 /// a path), then root — in that order, per §3.1 step 2 of the PR 3 scope.
-#[allow(dead_code)]
 fn protected_resource_metadata_candidate_urls(
     resource_url: &url::Url,
     www_authenticate: Option<&str>,
@@ -1021,7 +1049,6 @@ fn protected_resource_metadata_candidate_urls(
 /// configuration` (OIDC, path-appending); for a path-less issuer,
 /// `.well-known/oauth-authorization-server` → `.well-known/openid-
 /// configuration`.
-#[allow(dead_code)]
 fn authorization_server_metadata_candidate_urls(issuer: &str) -> Result<Vec<url::Url>, OAuthDiscoveryError> {
     let issuer_url = url::Url::parse(issuer).map_err(|_| {
         OAuthDiscoveryError::AsMetadataMalformed(format!(
@@ -1063,7 +1090,6 @@ fn authorization_server_metadata_candidate_urls(issuer: &str) -> Result<Vec<url:
 /// parses with an empty `authorization_servers`, is a terminal named
 /// error (a server that actually answered is treated as having given its
 /// real answer, not silently skipped past).
-#[allow(dead_code)]
 async fn fetch_protected_resource_metadata_via(
     candidates: Vec<url::Url>,
     client: reqwest::Client,
@@ -1095,7 +1121,6 @@ async fn fetch_protected_resource_metadata_via(
 /// non-2xx/transport failure advances to the next candidate; a 2xx
 /// response that doesn't parse, or is missing a required field, is a
 /// terminal named error.
-#[allow(dead_code)]
 async fn fetch_authorization_server_metadata_via(
     candidates: Vec<url::Url>,
     client: reqwest::Client,
@@ -1133,8 +1158,9 @@ async fn fetch_authorization_server_metadata_via(
 /// function takes the address rather than just a bare host). Both network
 /// legs run through `open_guarded_connection` — the SAME net-guarded,
 /// redirect-refusing client every other call in this module uses; no
-/// second HTTP client exists.
-#[allow(dead_code)]
+/// second HTTP client exists. Build PR 3 piece 4: now has a real
+/// production call site — `probe_capability_via`, run the moment
+/// `CapabilityProbe::OAuthRequired` is detected.
 pub async fn discover_oauth_metadata(
     resource_url: &str,
     www_authenticate: Option<&str>,
@@ -1618,7 +1644,11 @@ mod tests {
     #[test]
     fn classify_oauth_required_on_401_with_rfc9728_signal() {
         let header = r#"Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource""#;
-        assert_eq!(classify_probe_response(401, Some(header), ""), CapabilityProbe::OAuthRequired);
+        assert_eq!(
+            classify_probe_response(401, Some(header), ""),
+            CapabilityProbe::OAuthRequired { oauth_meta: None },
+            "the pure, sync classifier never discovers — only probe_capability_via's async wrapper fills oauth_meta in"
+        );
     }
 
     #[test]

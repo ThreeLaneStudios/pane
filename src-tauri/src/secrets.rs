@@ -615,10 +615,105 @@ pub(crate) fn bind_oauth_secret_to_connection(
 /// giving `bind_oauth_secret_to_connection`'s own return type a way to
 /// carry the value (it returns `Result<(), String>` — there is nowhere to
 /// put one).
-#[cfg(test)]
-pub(crate) fn test_oauth_secret_blob_for(secret_id: &str) -> Option<OAuthSecretBlob> {
+fn oauth_secret_blob_for(secret_id: &str) -> Option<OAuthSecretBlob> {
     let raw = crate::keychain::get_password(&keychain_account(secret_id)).ok().flatten()?;
     serde_json::from_str(&raw).ok()
+}
+
+#[cfg(test)]
+pub(crate) fn test_oauth_secret_blob_for(secret_id: &str) -> Option<OAuthSecretBlob> {
+    oauth_secret_blob_for(secret_id)
+}
+
+/// Build PR 3 piece 4 (#553): the ONE write for a token pair landing in
+/// the connection's one sign-in entry — ruling 5 (#553, Matt,
+/// 2026-12-02): "Token refresh replaces the stored blob in one write. No
+/// two-phase write." This function IS that one write, for both cases:
+///
+///   - **No `secrets` row yet** (CIMD or a pasted client id with no
+///     secret — `persist_registration_outcome`, piece 3, never created
+///     one for those): this is the FIRST token this connection has ever
+///     received, so a fresh row is created — same keychain-write-before-
+///     DB-row, rollback-on-DB-failure shape every other writer in this
+///     file already uses, named via `generate_unique_oauth_secret_name`
+///     (ruling 11).
+///   - **A `secrets` row already exists** (DCR or a pasted client id
+///     issued a secret — piece 3 — or this is a later refresh, piece 5):
+///     the existing blob's `client_secret` is read back and carried
+///     forward into the replacement blob, so writing a fresh token pair
+///     never silently drops a client secret a prior write already
+///     stored. The row itself is not re-inserted — only the keychain
+///     blob and `updated_at` change — preserving `secrets.id`/
+///     `created_at`/`name` exactly as piece 3 (or an earlier call to this
+///     same function) left them.
+///
+/// The partial unique index on `secrets.connection_id` (§41.2) is what
+/// actually enforces "one sign-in entry, never a second row" — this
+/// function relies on that constraint the same way `bind_oauth_secret_to_
+/// connection` already does, it does not re-check it itself.
+pub(crate) fn store_oauth_tokens(
+    conn: &Connection,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<(), String> {
+    let access_token = trim_value(access_token);
+    if access_token.is_empty() {
+        return Err("Pane didn't receive an access token.".to_string());
+    }
+
+    let existing_id: Option<String> = conn
+        .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("store_oauth_tokens: lookup failed: {}", e))?;
+
+    let existing_client_secret = existing_id.as_deref().and_then(oauth_secret_blob_for).and_then(|b| b.client_secret);
+
+    let blob = OAuthSecretBlob {
+        client_secret: existing_client_secret,
+        access_token: Some(access_token.to_string()),
+        refresh_token: refresh_token.map(|s| s.to_string()),
+        expires_at: expires_at.map(|s| s.to_string()),
+    };
+    let serialized = serde_json::to_string(&blob).map_err(|e| format!("store_oauth_tokens: serialize failed: {}", e))?;
+
+    match existing_id {
+        Some(secret_id) => {
+            let account = keychain_account(&secret_id);
+            crate::keychain::store_password(&account, &serialized).map_err(|e| {
+                eprintln!("[SECRETS] store_oauth_tokens: keychain store failed for {}: {}", account, e);
+                SAVE_FAILED_ERROR.to_string()
+            })?;
+            conn.execute("UPDATE secrets SET updated_at = datetime('now') WHERE id = ?1", params![secret_id])
+                .map_err(|e| format!("store_oauth_tokens: touching updated_at failed: {}", e))?;
+            Ok(())
+        }
+        None => {
+            let secret_id = Uuid::new_v4().to_string();
+            let name = generate_unique_oauth_secret_name(conn, connection_name)?;
+            let account = keychain_account(&secret_id);
+            crate::keychain::store_password(&account, &serialized).map_err(|e| {
+                eprintln!("[SECRETS] store_oauth_tokens: keychain store failed for {}: {}", account, e);
+                SAVE_FAILED_ERROR.to_string()
+            })?;
+            let insert_result = conn.execute(
+                "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+                 VALUES (?1, ?2, 'oauth', ?3, ?4, datetime('now'), datetime('now'), NULL)",
+                params![secret_id, name, connection_id, bound_origin],
+            );
+            if let Err(e) = insert_result {
+                eprintln!("[SECRETS] store_oauth_tokens: DB insert failed ({}), rolling back keychain entry {}", e, account);
+                if let Err(rollback_err) = crate::keychain::delete_password(&account) {
+                    eprintln!("[SECRETS] store_oauth_tokens: CRITICAL — keychain rollback also failed for {}: {}", account, rollback_err);
+                }
+                return Err(SAVE_FAILED_ERROR.to_string());
+            }
+            Ok(())
+        }
+    }
 }
 
 /// §41.2/ruling 13: the connection-delete cascade — delete the keychain
@@ -1393,6 +1488,116 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, SAVE_FAILED_ERROR);
         assert!(test_oauth_secret_blob_for("sec-1").is_none(), "the keychain write must be rolled back when the DB insert fails");
+    }
+
+    // ── store_oauth_tokens (ruling 5, PR 3 piece 4) ───────────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_creates_a_fresh_row_when_none_exists_yet() {
+        // CIMD/pasted-with-no-secret shape (piece 3): no `secrets` row for
+        // this connection at all before the first token ever lands.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+
+        store_oauth_tokens(
+            &conn,
+            "conn-1",
+            "Riverside",
+            "https://riverside.com",
+            "access-tok-1",
+            Some("refresh-tok-1"),
+            Some("2026-12-02T20:00:00Z"),
+        )
+        .unwrap();
+
+        let (secret_id, kind, name): (String, String, String) = conn
+            .query_row("SELECT id, kind, name FROM secrets WHERE connection_id = 'conn-1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(kind, "oauth");
+        assert_eq!(name, "Riverside sign-in", "ruling 11's auto-name, same as a client-secret-only row would have used");
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "ruling 3: exactly one sign-in entry");
+
+        let blob = test_oauth_secret_blob_for(&secret_id).expect("the token blob must be stored");
+        assert_eq!(blob.access_token, Some("access-tok-1".to_string()));
+        assert_eq!(blob.refresh_token, Some("refresh-tok-1".to_string()));
+        assert_eq!(blob.expires_at, Some("2026-12-02T20:00:00Z".to_string()));
+        assert_eq!(blob.client_secret, None, "no client secret existed before this write, and none was given");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_merges_into_an_existing_row_without_losing_the_client_secret() {
+        // DCR/pasted-with-secret shape (piece 3): a row already exists,
+        // carrying a client secret `persist_registration_outcome` stored —
+        // ruling 5's "one write" must not silently drop it.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "conn-1", "https://riverside.com", "dcr-secret-xyz").unwrap();
+
+        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), None).unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "the existing row is updated in place — a second row is never created for the same connection");
+
+        let blob = test_oauth_secret_blob_for("sec-1").unwrap();
+        assert_eq!(blob.client_secret, Some("dcr-secret-xyz".to_string()), "a token write must carry the existing client secret forward");
+        assert_eq!(blob.access_token, Some("access-tok-1".to_string()));
+        assert_eq!(blob.refresh_token, Some("refresh-tok-1".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_a_second_call_replaces_the_blob_in_one_write_ruling_5() {
+        // "Token refresh replaces the stored blob in one write. No
+        // two-phase write." (ruling 5) — a second call with a rotated
+        // refresh token fully replaces the previous token fields, still
+        // in exactly one row.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), None).unwrap();
+
+        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-2", Some("refresh-tok-2"), None).unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        let secret_id: String = conn.query_row("SELECT id FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        let blob = test_oauth_secret_blob_for(&secret_id).unwrap();
+        assert_eq!(blob.access_token, Some("access-tok-2".to_string()), "the OLD access token must not survive the replacement");
+        assert_eq!(blob.refresh_token, Some("refresh-tok-2".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_rejects_an_empty_access_token() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+
+        let err = store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "   ", None, None).unwrap_err();
+        assert!(err.contains("access token"));
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "nothing is stored when there is no access token to store");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_never_returns_the_token() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+
+        let result = store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", None, None);
+        // `Result<(), String>` — there is nowhere in this return value for
+        // a token to hide, success or failure.
+        assert_eq!(result, Ok(()));
     }
 
     // ── bind_secret_to_connection (§41.3) ─────────────────────────────────

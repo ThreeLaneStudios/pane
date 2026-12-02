@@ -107,7 +107,15 @@
 
 use crate::ai::mcp_connections;
 use crate::ai::mcp_transport::{self, OAuthMeta};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 /// §41.5's ruling: Pane's client id, where CIMD applies, is the URL of
@@ -479,6 +487,548 @@ pub fn register_and_persist_pasted_client(
     let outcome = ClientRegistrationOutcome::Pasted(registration);
     persist_registration_outcome(conn, connection_id, oauth_meta, &outcome)?;
     Ok(outcome)
+}
+
+// ─── Piece 4: authorization code + PKCE (S256) + loopback listener ────────
+//
+// §41.5, §3.3 of Reed's PR 3 scope, ADR-0071 Decision 14, build PR 3
+// piece 4 (#553). The interactive half: build the authorization URL
+// (PKCE `code_challenge`/`S256`, a fresh `state`, RFC 8707's `resource`
+// naming the connection's own MCP address), hand it to the system browser
+// (the caller's job — see `open_browser`'s own doc comment below for why
+// this module never shells out itself), receive exactly one callback on
+// the loopback listener piece 3's header comment already named the call
+// order for, validate `state` (always) and `iss` (when present), and
+// exchange the code for tokens at the pinned token endpoint — all under
+// a five-minute cap (ruling 13). On success, the tokens land in the
+// connection's ONE sign-in entry via `secrets::store_oauth_tokens`
+// (ruling 5: one write, no two-phase write).
+//
+// Ruling 4's coexistence (Reed's own flagged question, #553, Matt's
+// ruling): the net guard (`mcp_transport::open_guarded_connection`,
+// `net_guard::is_blocked_ip`) gates OUTBOUND requests Pane makes TO a
+// service — the token exchange below is the one network call this
+// module's piece-4 code makes, and it IS net-guarded, same as every
+// other outbound call this crate makes. `LoopbackListener` is the
+// opposite direction: an INBOUND local server Pane runs to receive the
+// browser's redirect. It binds `127.0.0.1` directly via `TcpListener`,
+// never through `open_guarded_connection` — there is nothing to guard
+// against inbound traffic Pane itself chose to listen for. See
+// `the_redirect_address_is_refused_by_the_outbound_guard_proving_the_
+// boundary_is_real` below for the test that pins this boundary by
+// PROOF (feeding the listener's own real redirect address through the
+// outbound guard and confirming it is refused) rather than by assertion.
+
+/// RFC 7636 §4.1's PKCE pair: a `code_verifier` (32 random bytes,
+/// base64url-no-padding — well inside the RFC's 43–128 character
+/// allowed range) and its `code_challenge` (`BASE64URL-ENCODE(SHA256(
+/// code_verifier))`, `code_challenge_method=S256`, never the deprecated
+/// `plain` method — §41.5's own "PKCE (S256)" wording, not a choice this
+/// function makes per call).
+fn generate_pkce_pair() -> (String, String) {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let verifier = URL_SAFE_NO_PAD.encode(bytes);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    (verifier, challenge)
+}
+
+/// A fresh, cryptographically random `state` value — §3.3 of the PR 3
+/// scope: "not reused across attempts, not derived from the connection id
+/// or anything guessable." 24 random bytes (192 bits), base64url-no-pad.
+fn generate_state() -> String {
+    let mut bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Builds the live authorization request URL: `response_type=code`,
+/// the resolved `client_id` (whichever of the three registration paths
+/// produced it), the SAME `redirect_uri` the loopback listener actually
+/// bound (ruling 2 — this function never invents or substitutes a
+/// different one), the fresh `state`, PKCE's `code_challenge`/
+/// `code_challenge_method=S256`, and RFC 8707's `resource` naming the
+/// connection's own MCP address (the audience-binding mechanism §41.3's
+/// destination lock depends on).
+fn build_authorization_url(
+    authorization_endpoint: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+    resource: &str,
+    scopes: &[String],
+) -> Result<url::Url, String> {
+    let mut url = url::Url::parse(authorization_endpoint)
+        .map_err(|e| format!("the authorization endpoint's address is malformed: {}", e))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("response_type", "code");
+        pairs.append_pair("client_id", client_id);
+        pairs.append_pair("redirect_uri", redirect_uri);
+        pairs.append_pair("state", state);
+        pairs.append_pair("code_challenge", code_challenge);
+        pairs.append_pair("code_challenge_method", "S256");
+        pairs.append_pair("resource", resource);
+        if !scopes.is_empty() {
+            pairs.append_pair("scope", &scopes.join(" "));
+        }
+    }
+    Ok(url)
+}
+
+/// What the loopback callback request's query string carries, parsed —
+/// nothing here is trusted until `run_authorization_code_sign_in_via`
+/// validates `state`/`iss`/`error` below.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    iss: Option<String>,
+    error: Option<String>,
+}
+
+fn parse_callback_query(query: &str) -> CallbackParams {
+    let mut params = CallbackParams::default();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "code" => params.code = Some(value.into_owned()),
+            "state" => params.state = Some(value.into_owned()),
+            "iss" => params.iss = Some(value.into_owned()),
+            "error" => params.error = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    params
+}
+
+/// Ruling 14's five failure modes, named rather than collapsed into one
+/// `String` — a test can assert the SPECIFIC variant a given scenario
+/// produces, and `user_message` is the one place the exact copy lives,
+/// so piece 7 (and this module's own tests) never risk a second,
+/// drifted copy of the same string.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SignInError {
+    /// "The 5-minute wait ended before <Name> sent you back."
+    TimedOut,
+    /// The caller's own cancel signal fired (ruling 13's Cancel button) —
+    /// closes the listener and saves nothing.
+    Cancelled,
+    /// The authorization server's callback carried an explicit
+    /// `error=...` parameter (the standard OAuth error-response shape —
+    /// the user declined, or the server otherwise refused).
+    Refused(String),
+    /// Opening the system browser itself failed — before any callback
+    /// could ever arrive.
+    BrowserCouldNotOpen,
+    /// The callback's `state` didn't match this attempt's, or its `iss`
+    /// (when present) didn't match the pinned issuer, or it carried no
+    /// `code` at all without an explicit `error` either — every case
+    /// where "this isn't a well-formed reply to the request we sent."
+    ReplyMismatch,
+    /// Anything else named along the way (a malformed authorization
+    /// endpoint, a token-exchange transport/parse failure, a failed
+    /// token-storage write) — surfaced as-is, not one of the five
+    /// ruling-14 copy strings because it isn't one of ruling 14's five
+    /// named cases.
+    Other(String),
+}
+
+impl SignInError {
+    /// Ruling 14 (#553, design rulings, 2026-12-02) — exact copy, `<Name>`
+    /// interpolated with the connection's own name. In every one of
+    /// these five cases, nothing is saved (proven per-mode by this
+    /// module's own tests, not just asserted here). No production caller
+    /// yet (piece 7 is the one that surfaces this string on screen) —
+    /// exercised directly by this module's own tests, same convention as
+    /// `OAuthDiscoveryError::user_message` above.
+    #[allow(dead_code)]
+    pub(crate) fn user_message(&self, name: &str) -> String {
+        match self {
+            SignInError::TimedOut => {
+                format!("Sign-in didn't finish. The 5-minute wait ended before {} sent you back. Nothing was saved.", name)
+            }
+            SignInError::Cancelled => format!("You cancelled on {}'s page. Nothing was saved.", name),
+            SignInError::Refused(_) => format!("{} refused the sign-in. Nothing was saved.", name),
+            SignInError::BrowserCouldNotOpen => {
+                "Pane couldn't open your browser. Copy this link and open it yourself.".to_string()
+            }
+            SignInError::ReplyMismatch => {
+                format!("The reply from {} didn't match this sign-in, so Pane ignored it. Try again.", name)
+            }
+            SignInError::Other(msg) => msg.clone(),
+        }
+    }
+}
+
+/// Ruling 2 step 1: binds the ephemeral port FIRST, `127.0.0.1` (IPv4
+/// loopback) ONLY — never `0.0.0.0`. An inbound-only local server; see
+/// this section's own header comment for why this is never routed
+/// through the outbound net guard.
+pub(crate) struct LoopbackListener {
+    listener: TcpListener,
+    port: u16,
+}
+
+impl LoopbackListener {
+    pub(crate) async fn bind() -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Pane couldn't open a local port to receive the sign-in reply: {}", e))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Pane couldn't read back the local port it just bound: {}", e))?
+            .port();
+        eprintln!("[OAUTH] LoopbackListener::bind: bound 127.0.0.1:{}", port);
+        Ok(Self { listener, port })
+    }
+
+    #[cfg(test)]
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Ruling 2 step 2: the EXACT redirect address every downstream
+    /// caller (registration, the authorization URL, the token exchange)
+    /// must use — this module defines it once, here, and never a second
+    /// copy of the string.
+    pub(crate) fn redirect_uri(&self) -> String {
+        format!("http://127.0.0.1:{}/callback", self.port)
+    }
+
+    /// Ruling 13: the wait ends after five minutes; Cancel closes the
+    /// listener and saves nothing. Accepts exactly ONE callback request —
+    /// `self` is consumed, so there is no second `accept()` call possible
+    /// even if a second request arrived first; any later request to the
+    /// same address finds nothing listening.
+    async fn await_callback(self, timeout: Duration, cancel_rx: oneshot::Receiver<()>) -> Result<CallbackParams, SignInError> {
+        tokio::select! {
+            accepted = self.listener.accept() => {
+                let (stream, _) = accepted.map_err(|e| SignInError::Other(format!("the loopback listener failed to accept a connection: {}", e)))?;
+                read_one_callback_request(stream).await
+            }
+            _ = tokio::time::sleep(timeout) => {
+                eprintln!("[OAUTH] LoopbackListener::await_callback: the {:?} wait ended with no callback", timeout);
+                Err(SignInError::TimedOut)
+            }
+            _ = cancel_rx => {
+                eprintln!("[OAUTH] LoopbackListener::await_callback: cancelled");
+                Err(SignInError::Cancelled)
+            }
+        }
+    }
+}
+
+/// Reads the one HTTP request the browser's redirect sends, parses its
+/// query string, and replies with a small page so the tab doesn't sit on
+/// a spinner — then the connection (and the listener that produced it)
+/// is dropped, closing it. A malformed/empty request (no valid HTTP
+/// request line at all) is `SignInError::ReplyMismatch`, not a panic —
+/// "this isn't a well-formed reply to the request we sent."
+async fn read_one_callback_request(mut stream: tokio::net::TcpStream) -> Result<CallbackParams, SignInError> {
+    let mut buf = [0u8; 8192];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .map_err(|e| SignInError::Other(format!("reading the sign-in reply failed: {}", e)))?;
+    let request_text = String::from_utf8_lossy(&buf[..n]);
+    let request_line = request_text.lines().next().unwrap_or("");
+    let path_and_query = request_line.split_whitespace().nth(1).ok_or(SignInError::ReplyMismatch)?;
+    let query = path_and_query.splitn(2, '?').nth(1).unwrap_or("");
+    let params = parse_callback_query(query);
+
+    let body = "<html><body>You can close this tab and return to Pane.</body></html>";
+    let response =
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+    // Best-effort: the browser tab's own rendering doesn't change whether
+    // sign-in succeeded — the callback's QUERY STRING (already parsed
+    // above) is the entire signal this flow acts on.
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+
+    Ok(params)
+}
+
+/// RFC 6749 §4.1.3's token request shape, form-urlencoded (not JSON —
+/// the RFC's own required content type). `client_secret`/`resource` are
+/// both optional on the wire: a public client (`token_endpoint_auth_
+/// method: none`, §41.5) sends no secret, and `resource` is always sent
+/// (RFC 8707, naming the connection's MCP address).
+#[derive(Debug, Clone, Serialize)]
+struct TokenRequest<'a> {
+    grant_type: &'a str,
+    code: &'a str,
+    redirect_uri: &'a str,
+    client_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+    code_verifier: &'a str,
+    resource: &'a str,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+}
+
+/// The token exchange itself — `client` is ALREADY net-guarded (the
+/// caller's job, matching every other network call in this module); this
+/// function never builds its own client. Sends the REAL `code_verifier`
+/// (PKCE), the SAME `redirect_uri` the authorization request carried,
+/// and `resource` again (RFC 8707) — a service that checks either value
+/// against what the authorization request sent is exactly what this is
+/// for.
+async fn exchange_code_for_tokens(
+    client: reqwest::Client,
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    resource: &str,
+) -> Result<TokenResponse, String> {
+    let body =
+        TokenRequest { grant_type: "authorization_code", code, redirect_uri, client_id, client_secret, code_verifier, resource };
+
+    let response = client
+        .post(token_endpoint)
+        .form(&body)
+        .send()
+        .await
+        .map_err(|e| format!("the token exchange request failed: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!("the token endpoint responded {}", response.status()));
+    }
+
+    let text = response.text().await.unwrap_or_default();
+    serde_json::from_str(&text).map_err(|e| format!("couldn't parse the token response: {}", e))
+}
+
+/// Piece 4's whole interactive half, shared by the production entry
+/// point and its test seam (the same `_via` carve-out this module's
+/// registration functions already use — see `register_client`/
+/// `register_client_via`): given an already-registered `client_id`
+/// (piece 3) and already-pinned `oauth_meta` (piece 2 — §41.3's "use
+/// them, do not re-derive at use time"), run the authorization-code +
+/// PKCE flow end to end, validate the reply, exchange the code, and
+/// persist the resulting tokens into the connection's ONE sign-in entry.
+///
+/// `open_browser` is injected rather than hardcoded to a real system-
+/// browser call: this module's own tests drive every one of ruling 14's
+/// five failure modes deterministically (no real browser, no real user,
+/// in a `cargo test` run) by giving this parameter a closure that acts
+/// as the fake authorization server's own browser-mediated redirect —
+/// receiving the real authorization URL this function built, and (for
+/// the success/refused/mismatched cases) hitting the real bound
+/// `redirect_uri` with a crafted callback, exactly the way a real browser
+/// would after a real sign-in page. Production's own caller (piece 7,
+/// not built yet) supplies a closure that shells out via
+/// `tauri_plugin_shell`, matching this codebase's own convention
+/// (`attachments.rs`'s `ShellExt::open`) for opening something in the
+/// user's default browser — this module does not do so itself, and
+/// never needs a `tauri::AppHandle` to be tested.
+#[allow(clippy::too_many_arguments)]
+async fn run_authorization_code_sign_in_via<F, Fut>(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    client_id: &str,
+    client_secret: Option<&str>,
+    token_client: reqwest::Client,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+    attempt_timeout: Duration,
+) -> Result<(), SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    // Ruling 2, steps 1-2: bind first, read the real port back, build the
+    // redirect URI from THAT value.
+    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    let redirect_uri = listener.redirect_uri();
+
+    let (verifier, challenge) = generate_pkce_pair();
+    let state = generate_state();
+
+    // Step 4: the authorization URL, built with the SAME redirect_uri —
+    // this function never substitutes a different one.
+    let auth_url = build_authorization_url(
+        &oauth_meta.endpoints.authorization_endpoint,
+        client_id,
+        &redirect_uri,
+        &state,
+        &challenge,
+        resource,
+        &oauth_meta.scopes,
+    )
+    .map_err(SignInError::Other)?;
+
+    // Step 5: open the browser. A failure here means the listener (bound
+    // in step 1, never yet awaited) is simply dropped — nothing was ever
+    // saved, and there is nothing to close beyond letting it go out of
+    // scope.
+    if let Err(e) = open_browser(auth_url.to_string()).await {
+        eprintln!("[OAUTH] run_authorization_code_sign_in: couldn't open the browser for {}: {}", connection_name, e);
+        return Err(SignInError::BrowserCouldNotOpen);
+    }
+
+    // Step 6: await the one callback, under the five-minute cap, awaiting
+    // on the SAME listener bound in step 1 — never a fresh one.
+    let callback = listener.await_callback(attempt_timeout, cancel_rx).await?;
+
+    if let Some(error) = callback.error {
+        eprintln!("[OAUTH] run_authorization_code_sign_in: {} refused the sign-in: {}", connection_name, error);
+        return Err(SignInError::Refused(error));
+    }
+
+    if callback.state.as_deref() != Some(state.as_str()) {
+        eprintln!("[OAUTH] run_authorization_code_sign_in: state mismatch for {} — the reply was ignored", connection_name);
+        return Err(SignInError::ReplyMismatch);
+    }
+
+    if let Some(iss) = &callback.iss {
+        if iss != &oauth_meta.endpoints.issuer {
+            eprintln!(
+                "[OAUTH] run_authorization_code_sign_in: iss mismatch for {} (got {}, expected {}) — the reply was ignored",
+                connection_name, iss, oauth_meta.endpoints.issuer
+            );
+            return Err(SignInError::ReplyMismatch);
+        }
+    }
+
+    let Some(code) = callback.code else {
+        eprintln!("[OAUTH] run_authorization_code_sign_in: {} sent back no code and no error — the reply was ignored", connection_name);
+        return Err(SignInError::ReplyMismatch);
+    };
+
+    let tokens = exchange_code_for_tokens(
+        token_client,
+        &oauth_meta.endpoints.token_endpoint,
+        client_id,
+        client_secret,
+        &code,
+        &verifier,
+        &redirect_uri,
+        resource,
+    )
+    .await
+    .map_err(SignInError::Other)?;
+
+    let expires_at = tokens.expires_in.map(|secs| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339());
+
+    crate::secrets::store_oauth_tokens(
+        conn,
+        connection_id,
+        connection_name,
+        bound_origin,
+        &tokens.access_token,
+        tokens.refresh_token.as_deref(),
+        expires_at.as_deref(),
+    )
+    .map_err(SignInError::Other)?;
+
+    eprintln!("[OAUTH] run_authorization_code_sign_in: {} signed in successfully; tokens stored", connection_name);
+    Ok(())
+}
+
+/// The production entry point: same as `run_authorization_code_sign_in_via`
+/// above, except the token-exchange client is net-guarded here
+/// (`mcp_transport::open_guarded_connection`, pinned to
+/// `oauth_meta.endpoints.token_endpoint` — §41.3's "tokens go only to the
+/// pinned token endpoint") rather than taken as a parameter — the exact
+/// split `register_client`/`register_client_via` already establish for
+/// the same reason (tests need a plain client pointed at a mock HTTP
+/// server; `open_guarded_connection` is HTTPS-only and would refuse one
+/// by construction).
+#[allow(dead_code, clippy::too_many_arguments)] // no production caller until piece 7 wires a Tauri command around this; exercised directly by this module's own tests
+pub(crate) async fn run_authorization_code_sign_in<F, Fut>(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    client_id: &str,
+    client_secret: Option<&str>,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+) -> Result<(), SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    const FIVE_MINUTES: Duration = Duration::from_secs(300);
+    let (_, token_client) = mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
+        .await
+        .map_err(SignInError::Other)?;
+    run_authorization_code_sign_in_via(
+        conn,
+        connection_id,
+        connection_name,
+        bound_origin,
+        resource,
+        oauth_meta,
+        client_id,
+        client_secret,
+        token_client,
+        open_browser,
+        cancel_rx,
+        FIVE_MINUTES,
+    )
+    .await
+}
+
+/// Piece 4's consumer of `CapabilityProbe::OAuthRequired`'s metadata
+/// payload (piece 2's own deferred numbered question — Matt's ruling
+/// left it to land in piece 3 or 4; piece 3 explicitly didn't, so this is
+/// where it lands). Reads the connection's already-pinned `oauth_meta`
+/// FIRST (§41.3: "endpoints were pinned by piece 2 — use them, do not
+/// re-derive at use time") and only re-probes when nothing is pinned
+/// yet — the one gap left by `connection_probe_address` running BEFORE
+/// any connection row exists to persist against (§1 of Reed's PR 3
+/// scope). This is deliberately NOT ruling 9's re-discovery-and-compare
+/// check (piece 5's own job: compare a FRESH probe against an EXISTING
+/// pin and flip to `needs_reauth` on a mismatch) — this function only
+/// ever runs when there is nothing pinned yet to compare against, so
+/// there is no comparison to make.
+async fn ensure_oauth_meta_pinned_via<P, Fut>(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    probe: P,
+) -> Result<OAuthMeta, String>
+where
+    P: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<mcp_transport::CapabilityProbe, String>>,
+{
+    if let Some(meta) = mcp_connections::read_oauth_meta(conn, connection_id)? {
+        return Ok(meta);
+    }
+    match probe().await? {
+        mcp_transport::CapabilityProbe::OAuthRequired { oauth_meta: Some(meta) } => {
+            mcp_connections::write_oauth_meta(conn, connection_id, &meta)?;
+            Ok(meta)
+        }
+        mcp_transport::CapabilityProbe::OAuthRequired { oauth_meta: None } => {
+            Err("This service's sign-in isn't set up the way Pane expects.".to_string())
+        }
+        _ => Err("Pane couldn't confirm this connection still needs sign-in.".to_string()),
+    }
+}
+
+/// Production entry point: probes the connection's own live address.
+#[allow(dead_code)] // no production caller until piece 7 wires the full sign-in command around this and `run_authorization_code_sign_in`; exercised directly by this module's own tests via `ensure_oauth_meta_pinned_via`
+pub(crate) async fn ensure_oauth_meta_pinned(conn: &rusqlite::Connection, connection_id: &str, address: &str) -> Result<OAuthMeta, String> {
+    ensure_oauth_meta_pinned_via(conn, connection_id, || mcp_transport::probe_capability(address)).await
 }
 
 #[cfg(test)]
@@ -964,5 +1514,711 @@ mod tests {
         // boundary the way `Serialize` would; this line only proves the
         // type is constructible and usable internally.
         let _ = format!("{:?}", registration);
+    }
+
+    // ── Piece 4: authorization code + PKCE + loopback listener ───────────
+
+    /// Parses one query parameter out of a full URL string — used by the
+    /// fake-browser closures below to read the REAL `state`/`redirect_uri`
+    /// this module's own code generated, rather than hardcoding a guess.
+    fn query_param(url_str: &str, key: &str) -> Option<String> {
+        url::Url::parse(url_str).ok()?.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
+    }
+
+    fn build_callback_query(pairs: &[(&str, &str)]) -> String {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in pairs {
+            serializer.append_pair(k, v);
+        }
+        serializer.finish()
+    }
+
+    /// Simulates the one thing a real browser does after a real sign-in
+    /// page finishes: hits the loopback redirect address with a query
+    /// string. Spawned in the background so the caller (the fake
+    /// `open_browser` closure) can return immediately, the same way a
+    /// real browser-open call returns as soon as the OS launches the
+    /// browser process, long before the user finishes signing in.
+    fn spawn_fake_callback(redirect_uri: String, query: String) {
+        tokio::spawn(async move {
+            let _ = reqwest::Client::new().get(format!("{}?{}", redirect_uri, query)).send().await;
+        });
+    }
+
+    // ── generate_pkce_pair / generate_state ───────────────────────────────
+
+    #[test]
+    fn generate_pkce_pair_challenge_is_the_sha256_of_the_verifier() {
+        let (verifier, challenge) = generate_pkce_pair();
+        // Independent recomputation — a SECOND pass over the same math,
+        // not a reuse of `generate_pkce_pair`'s own internals — proving
+        // the pair actually satisfies RFC 7636's S256 relationship rather
+        // than just asserting two nonzero-length strings came back.
+        let recomputed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        assert_eq!(recomputed, challenge);
+        assert!(verifier.len() >= 43, "RFC 7636 §4.1's minimum verifier length");
+    }
+
+    #[test]
+    fn generate_state_values_are_unique_per_attempt() {
+        let a = generate_state();
+        let b = generate_state();
+        assert_ne!(a, b, "§3.3: state is never reused across attempts");
+        assert!(a.len() >= 16, "state must be long enough to be unguessable");
+    }
+
+    // ── build_authorization_url ───────────────────────────────────────────
+
+    #[test]
+    fn build_authorization_url_carries_pkce_state_resource_and_scope() {
+        let oauth_meta = oauth_meta_with(None, false);
+        let url = build_authorization_url(
+            &oauth_meta.endpoints.authorization_endpoint,
+            "pane-client-1",
+            "http://127.0.0.1:54321/callback",
+            "state-xyz",
+            "challenge-abc",
+            "https://riverside.com/mcp",
+            &oauth_meta.scopes,
+        )
+        .unwrap();
+
+        assert_eq!(query_param(url.as_str(), "response_type").unwrap(), "code");
+        assert_eq!(query_param(url.as_str(), "client_id").unwrap(), "pane-client-1");
+        assert_eq!(query_param(url.as_str(), "redirect_uri").unwrap(), "http://127.0.0.1:54321/callback");
+        assert_eq!(query_param(url.as_str(), "state").unwrap(), "state-xyz");
+        assert_eq!(query_param(url.as_str(), "code_challenge").unwrap(), "challenge-abc");
+        assert_eq!(query_param(url.as_str(), "code_challenge_method").unwrap(), "S256");
+        assert_eq!(query_param(url.as_str(), "resource").unwrap(), "https://riverside.com/mcp", "RFC 8707: resource must name the connection's own MCP address");
+        assert_eq!(query_param(url.as_str(), "scope").unwrap(), "mcp:read");
+    }
+
+    #[test]
+    fn build_authorization_url_rejects_a_malformed_endpoint() {
+        let err = build_authorization_url("not a url", "c", "r", "s", "ch", "res", &[]).unwrap_err();
+        assert!(err.contains("malformed"));
+    }
+
+    // ── LoopbackListener ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn loopback_listener_binds_127_0_0_1_only() {
+        let listener = LoopbackListener::bind().await.unwrap();
+        let local_addr = listener.listener.local_addr().unwrap();
+        assert_eq!(
+            local_addr.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "ruling 4: the loopback listener must bind 127.0.0.1, never 0.0.0.0"
+        );
+        assert_ne!(local_addr.port(), 0, "local_addr() must report the REAL bound port, not the ephemeral-request placeholder 0");
+    }
+
+    /// Ruling 4's boundary, proven rather than asserted: feed the
+    /// listener's own real, just-bound redirect address through the
+    /// OUTBOUND net guard and confirm it is refused — the exact thing
+    /// that would happen if a future regression ever routed the redirect
+    /// address through it. The real sign-in flow's own tests below never
+    /// do this, which is exactly why they succeed using this SAME
+    /// address — if a regression ever added a guard call on it, those
+    /// tests would start failing immediately, since this test proves the
+    /// guard always refuses it.
+    #[tokio::test]
+    async fn the_redirect_address_is_refused_by_the_outbound_guard_proving_the_boundary_is_real() {
+        let listener = LoopbackListener::bind().await.unwrap();
+        let redirect_uri = listener.redirect_uri();
+
+        let err = mcp_transport::open_guarded_connection(&redirect_uri, "test").await.unwrap_err();
+        assert_eq!(
+            err,
+            "Pane only connects to https addresses on the public internet.",
+            "the outbound guard refuses the loopback redirect address — proving it would never pass through it, even by accident"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_accepts_exactly_one_callback_then_closes() {
+        let listener = LoopbackListener::bind().await.unwrap();
+        let port = listener.port();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let redirect_uri = listener.redirect_uri();
+
+        spawn_fake_callback(redirect_uri, "code=abc&state=xyz".to_string());
+
+        let result = listener.await_callback(Duration::from_secs(5), cancel_rx).await.unwrap();
+        assert_eq!(result.code, Some("abc".to_string()));
+
+        // `self` was consumed by `await_callback` — a second connection
+        // attempt to the SAME port must be refused, proving "accepts
+        // exactly one callback, then closes," not just "handled the
+        // first request correctly."
+        let second = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port)).await;
+        assert!(second.is_err(), "nothing should be listening on this port anymore");
+    }
+
+    // ── exchange_code_for_tokens ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn exchange_code_for_tokens_sends_a_verifier_that_hashes_to_the_challenge() {
+        let (verifier, challenge) = generate_pkce_pair();
+        // Independent recomputation, proving the pair is cryptographically
+        // correct before using it below.
+        let recomputed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        assert_eq!(recomputed, challenge);
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::UrlEncoded("code_verifier".into(), verifier.clone()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let result = exchange_code_for_tokens(
+            reqwest::Client::new(),
+            &format!("{}/token", server.url()),
+            "pane-client-1",
+            None,
+            "auth-code-1",
+            &verifier,
+            "http://127.0.0.1:1/callback",
+            "https://riverside.com/mcp",
+        )
+        .await
+        .expect("the real exchange path must send a verifier that hashes correctly");
+
+        assert_eq!(result.access_token, "tok-1");
+        assert!(mock.matched_async().await, "the mock's own recorded match count proves the correct verifier was actually sent");
+    }
+
+    #[tokio::test]
+    async fn exchange_code_for_tokens_with_a_wrong_verifier_is_rejected() {
+        // The mock is configured to match ONLY the verifier that actually
+        // belongs to this challenge; a mismatched verifier must not match
+        // it — proving the exchange path doesn't send a constant or a
+        // disconnected value.
+        let (verifier, _challenge) = generate_pkce_pair();
+
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::UrlEncoded("code_verifier".into(), verifier))
+            .with_status(200)
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .create_async()
+            .await;
+
+        let err = exchange_code_for_tokens(
+            reqwest::Client::new(),
+            &format!("{}/token", server.url()),
+            "pane-client-1",
+            None,
+            "auth-code-1",
+            "a-totally-different-verifier",
+            "http://127.0.0.1:1/callback",
+            "https://riverside.com/mcp",
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.contains("responded"), "a wrong verifier must fail the exchange, not silently succeed: {}", err);
+    }
+
+    #[tokio::test]
+    async fn exchange_code_for_tokens_sends_the_resource_parameter_with_the_exact_value() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::UrlEncoded("resource".into(), "https://riverside.com/mcp".into()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        exchange_code_for_tokens(
+            reqwest::Client::new(),
+            &format!("{}/token", server.url()),
+            "pane-client-1",
+            None,
+            "auth-code-1",
+            "verifier-x",
+            "http://127.0.0.1:1/callback",
+            "https://riverside.com/mcp",
+        )
+        .await
+        .unwrap();
+
+        assert!(mock.matched_async().await, "RFC 8707's resource parameter must name the exact connection address on the token exchange too");
+    }
+
+    // ── run_authorization_code_sign_in_via: the whole flow ────────────────
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn run_authorization_code_sign_in_end_to_end_against_a_mock_authorization_server() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::AllOf(vec![
+                mockito::Matcher::UrlEncoded("grant_type".into(), "authorization_code".into()),
+                mockito::Matcher::UrlEncoded("resource".into(), "https://riverside.com/mcp".into()),
+                mockito::Matcher::UrlEncoded("client_id".into(), "pane-client-1".into()),
+            ]))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-access-1", "refresh_token": "tok-refresh-1", "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mut oauth_meta = oauth_meta_with(None, false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        let result = run_authorization_code_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pane-client-1",
+            None,
+            reqwest::Client::new(),
+            |auth_url: String| async move {
+                // Proven here rather than in a separate test: RFC 8707's
+                // resource parameter is on the AUTHORIZATION request too,
+                // not just the token exchange (which the mock above
+                // already pins).
+                assert_eq!(query_param(&auth_url, "resource").unwrap(), "https://riverside.com/mcp");
+                assert_eq!(query_param(&auth_url, "code_challenge_method").unwrap(), "S256");
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state)]));
+                Ok(())
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert!(mock.matched_async().await);
+
+        let secret_id: String = conn.query_row("SELECT id FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        let blob = crate::secrets::test_oauth_secret_blob_for(&secret_id).expect("tokens must be stored");
+        assert_eq!(blob.access_token, Some("tok-access-1".to_string()));
+        assert_eq!(blob.refresh_token, Some("tok-refresh-1".to_string()));
+        assert!(blob.expires_at.is_some(), "an expires_in on the token response must become an expires_at on the stored blob");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn run_authorization_code_sign_in_accepts_a_matching_iss() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .create_async()
+            .await;
+
+        let mut oauth_meta = oauth_meta_with(None, false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+        // `oauth_meta_with` already pins the issuer to this exact value.
+        let issuer = oauth_meta.endpoints.issuer.clone();
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let result = run_authorization_code_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pane-client-1",
+            None,
+            reqwest::Client::new(),
+            |auth_url: String| {
+                let issuer = issuer.clone();
+                async move {
+                    let state = query_param(&auth_url, "state").unwrap();
+                    let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                    spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state), ("iss", &issuer)]));
+                    Ok(())
+                }
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn run_authorization_code_sign_in_rejects_a_mismatched_iss_and_saves_nothing() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/token").expect(0).create_async().await;
+
+        let mut oauth_meta = oauth_meta_with(None, false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let result = run_authorization_code_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pane-client-1",
+            None,
+            reqwest::Client::new(),
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(
+                    redirect_uri,
+                    build_callback_query(&[("code", "real-code-1"), ("state", &state), ("iss", "https://evil.example.com")]),
+                );
+                Ok(())
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(result, Err(SignInError::ReplyMismatch));
+        assert!(mock.matched_async().await, "zero token requests when iss doesn't match");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "nothing was saved");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn run_authorization_code_sign_in_rejects_wrong_state_and_saves_nothing() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/token").expect(0).create_async().await;
+
+        let mut oauth_meta = oauth_meta_with(None, false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let result = run_authorization_code_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pane-client-1",
+            None,
+            reqwest::Client::new(),
+            |auth_url: String| async move {
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", "totally-wrong-state")]));
+                Ok(())
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(result, Err(SignInError::ReplyMismatch));
+        assert_eq!(
+            result.unwrap_err().user_message("Riverside"),
+            "The reply from Riverside didn't match this sign-in, so Pane ignored it. Try again.",
+            "ruling 14's exact copy"
+        );
+        assert!(mock.matched_async().await, "zero token requests must happen when state doesn't match — proven by the mock's own call count, not inferred from the final result alone");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "nothing was saved");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn run_authorization_code_sign_in_refused_returns_ruling_14s_string_and_saves_nothing() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/token").expect(0).create_async().await;
+
+        let mut oauth_meta = oauth_meta_with(None, false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let result = run_authorization_code_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pane-client-1",
+            None,
+            reqwest::Client::new(),
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
+                Ok(())
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(result, Err(SignInError::Refused("access_denied".to_string())));
+        assert_eq!(result.unwrap_err().user_message("Riverside"), "Riverside refused the sign-in. Nothing was saved.", "ruling 14's exact copy");
+        assert!(mock.matched_async().await, "zero token requests when the authorization server itself refused");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn run_authorization_code_sign_in_browser_could_not_open_returns_ruling_14s_string_and_saves_nothing() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        let oauth_meta = oauth_meta_with(None, false);
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let result = run_authorization_code_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pane-client-1",
+            None,
+            reqwest::Client::new(),
+            |_auth_url: String| async move { Err("the OS refused to launch a browser".to_string()) },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(result, Err(SignInError::BrowserCouldNotOpen));
+        assert_eq!(
+            result.unwrap_err().user_message("Riverside"),
+            "Pane couldn't open your browser. Copy this link and open it yourself.",
+            "ruling 14's exact copy — no <Name> interpolation in this one"
+        );
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "nothing was saved — the listener bound in step 1 is simply dropped, never awaited");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn run_authorization_code_sign_in_times_out_with_ruling_14s_string_and_saves_nothing() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        let oauth_meta = oauth_meta_with(None, false);
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let result = run_authorization_code_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pane-client-1",
+            None,
+            reqwest::Client::new(),
+            // "Opens the browser" successfully, but nothing ever calls
+            // the listener back — the fake user never finishes.
+            |_auth_url: String| async move { Ok(()) },
+            cancel_rx,
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert_eq!(result, Err(SignInError::TimedOut));
+        assert_eq!(
+            result.unwrap_err().user_message("Riverside"),
+            "Sign-in didn't finish. The 5-minute wait ended before Riverside sent you back. Nothing was saved.",
+            "ruling 14's exact copy (the real 5-minute constant lives in `run_authorization_code_sign_in`'s own `FIVE_MINUTES`; this test injects a short one so it doesn't block for 5 real minutes, matching the no-sleep-fake-the-duration convention)"
+        );
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn run_authorization_code_sign_in_cancelled_closes_the_listener_and_saves_nothing() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        let oauth_meta = oauth_meta_with(None, false);
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let result = run_authorization_code_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pane-client-1",
+            None,
+            reqwest::Client::new(),
+            // Ruling 13: Cancel closes the listener and saves nothing —
+            // simulated by firing the cancel signal the moment the
+            // "browser" would have opened, before any callback.
+            move |_auth_url: String| async move {
+                let _ = cancel_tx.send(());
+                Ok(())
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(result, Err(SignInError::Cancelled));
+        assert_eq!(result.unwrap_err().user_message("Riverside"), "You cancelled on Riverside's page. Nothing was saved.", "ruling 14's exact copy");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn run_authorization_code_sign_in_merges_tokens_into_an_existing_row_without_losing_the_client_secret() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "c1", "https://riverside.com", "dcr-secret-abc")
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::UrlEncoded("client_secret".into(), "dcr-secret-abc".into()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mut oauth_meta = oauth_meta_with(None, false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let result = run_authorization_code_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pane-client-1",
+            Some("dcr-secret-abc"),
+            reqwest::Client::new(),
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state)]));
+                Ok(())
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "ruling 3: the existing row is reused, never duplicated");
+        let blob = crate::secrets::test_oauth_secret_blob_for("sec-1").unwrap();
+        assert_eq!(blob.client_secret, Some("dcr-secret-abc".to_string()), "ruling 5: a token write must not drop the existing client secret");
+        assert_eq!(blob.access_token, Some("tok-1".to_string()));
+    }
+
+    // ── ensure_oauth_meta_pinned_via: consuming OAuthRequired's payload ───
+
+    #[tokio::test]
+    async fn ensure_oauth_meta_pinned_via_returns_the_existing_pin_without_probing() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        let meta = oauth_meta_with(Some("https://riverside.com/register"), false);
+        mcp_connections::write_oauth_meta(&conn, "c1", &meta).unwrap();
+
+        let result = ensure_oauth_meta_pinned_via(&conn, "c1", || async {
+            panic!("must never probe when oauth_meta is already pinned — §41.3: use it, do not re-derive at use time");
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result, meta);
+    }
+
+    #[tokio::test]
+    async fn ensure_oauth_meta_pinned_via_probes_and_pins_when_nothing_pinned_yet() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        let meta = oauth_meta_with(Some("https://riverside.com/register"), true);
+
+        let probe_result = meta.clone();
+        let result = ensure_oauth_meta_pinned_via(&conn, "c1", || async move {
+            Ok(mcp_transport::CapabilityProbe::OAuthRequired { oauth_meta: Some(probe_result) })
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result, meta);
+        let stored = mcp_connections::read_oauth_meta(&conn, "c1").unwrap().unwrap();
+        assert_eq!(stored, meta, "the probed metadata must actually be pinned, not just returned to the caller");
+    }
+
+    #[tokio::test]
+    async fn ensure_oauth_meta_pinned_via_errors_when_oauth_required_carries_no_metadata() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+
+        let err = ensure_oauth_meta_pinned_via(&conn, "c1", || async { Ok(mcp_transport::CapabilityProbe::OAuthRequired { oauth_meta: None }) })
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("isn't set up the way Pane expects"));
+        assert!(mcp_connections::read_oauth_meta(&conn, "c1").unwrap().is_none(), "nothing is pinned when discovery itself failed");
+    }
+
+    #[tokio::test]
+    async fn ensure_oauth_meta_pinned_via_errors_on_any_other_probe_outcome() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+
+        let err = ensure_oauth_meta_pinned_via(&conn, "c1", || async { Ok(mcp_transport::CapabilityProbe::ApiKeyRequired) }).await.unwrap_err();
+
+        assert!(err.contains("couldn't confirm"));
     }
 }
