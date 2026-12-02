@@ -799,6 +799,82 @@ pub fn connection_delete(connection_id: String, db: State<DbState>) -> Result<()
     Ok(())
 }
 
+// ─── OAuth discovery metadata (§41.2, §41.3, §41.5, build PR 3 piece 2) ───
+//
+// `write_oauth_meta`/`read_oauth_meta` are the one persistence point for
+// `connections.oauth_meta` — the non-secret JSON blob §41.2 names (issuer,
+// the pinned authorization/token/registration/revocation endpoints,
+// client id, scopes). Piece 2 (discovery, `mcp_transport::
+// discover_oauth_metadata`) is the first writer; piece 3 (registration)
+// is the one that later fills in `client_id`. Neither constructs the
+// UPDATE statement a second way — this is the only place that writes the
+// column, matching every other single-purpose mutation in this file
+// (`connection_rename`, `connection_set_enabled`, `connection_edit_address`).
+//
+// Ruling 9 (#553, Matt, 2026-12-02): "Endpoint re-discovery and compare
+// runs at token refresh, at Test, and at most once per app launch per
+// connection." This piece does not wire that comparison into
+// `connection_test`/a refresh loop — piece 5 owns that. What this piece
+// guarantees is that the comparison is POSSIBLE: `read_oauth_meta` gives
+// back the exact `PinnedOAuthEndpoints` struct that was pinned, which
+// derives `PartialEq`, so piece 5's comparison is a direct
+// `read_oauth_meta(..)?.map(|m| m.endpoints) != Some(freshly_discovered.endpoints)`
+// — no second, hand-rolled JSON diff to write.
+
+/// Writes freshly-discovered OAuth metadata into `connections.oauth_meta`.
+/// Merges onto whatever is already stored rather than overwriting it
+/// outright: a re-discovery (ruling 9) that only has fresh endpoints to
+/// offer must not erase a `client_id` that registration (piece 3) already
+/// wrote for this connection. `fresh.client_id` is expected to be `None`
+/// from piece 2's own caller (`discover_oauth_metadata` never sets it) —
+/// this merge rule is written generically so it is still correct once
+/// piece 3's registration calls this same function with a `client_id` of
+/// its own.
+// No production caller yet — piece 3/4 (registration, then the
+// OAuth-completed connection flow) is what calls this once a connection
+// row exists to persist into. Exercised directly by this module's own
+// test module below.
+#[allow(dead_code)]
+pub(crate) fn write_oauth_meta(
+    conn: &Connection,
+    connection_id: &str,
+    fresh: &mcp_transport::OAuthMeta,
+) -> Result<(), String> {
+    let existing_client_id = read_oauth_meta(conn, connection_id)?.and_then(|m| m.client_id);
+    let mut merged = fresh.clone();
+    if merged.client_id.is_none() {
+        merged.client_id = existing_client_id;
+    }
+    let json = serde_json::to_string(&merged).map_err(|e| format!("write_oauth_meta: serialize failed: {}", e))?;
+    conn.execute(
+        "UPDATE connections SET oauth_meta = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![json, connection_id],
+    )
+    .map_err(|e| format!("write_oauth_meta: update failed: {}", e))?;
+    Ok(())
+}
+
+/// Reads back the pinned OAuth metadata for a connection — `None` when
+/// the connection has no `oauth_meta` row yet (an `api_key`/`none`
+/// connection, or an `oauth` connection before its first discovery has
+/// run). A stored value that fails to parse as `OAuthMeta` is a named
+/// error, not a silent `None` — the column is only ever written by
+/// `write_oauth_meta` above, so a parse failure means something wrote an
+/// incompatible shape into it, which must surface rather than be treated
+/// as "nothing pinned yet."
+#[allow(dead_code)]
+pub(crate) fn read_oauth_meta(conn: &Connection, connection_id: &str) -> Result<Option<mcp_transport::OAuthMeta>, String> {
+    let raw: Option<String> = conn
+        .query_row("SELECT oauth_meta FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+        .map_err(|e| format!("read_oauth_meta: lookup failed: {}", e))?;
+    match raw {
+        None => Ok(None),
+        Some(json) => serde_json::from_str(&json)
+            .map(Some)
+            .map_err(|e| format!("read_oauth_meta: malformed oauth_meta JSON: {}", e)),
+    }
+}
+
 // ─── Test / refresh (screens 3-6, "Test" button) ───────────────────────────
 
 /// Design screens 3-6's "Test" button, and the per-launch refresh (ruling
@@ -1515,6 +1591,107 @@ mod tests {
         let log_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
         let conn_count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
         assert_eq!((secrets_count, tools_count, log_count, conn_count), (0, 0, 0, 0));
+    }
+
+    // ── OAuth discovery metadata (§41.2/§41.3/§41.5, build PR 3 piece 2) ──
+
+    fn sample_oauth_meta(issuer: &str) -> mcp_transport::OAuthMeta {
+        mcp_transport::OAuthMeta {
+            endpoints: mcp_transport::PinnedOAuthEndpoints {
+                issuer: issuer.to_string(),
+                authorization_endpoint: format!("{}/authorize", issuer),
+                token_endpoint: format!("{}/token", issuer),
+                registration_endpoint: Some(format!("{}/register", issuer)),
+                revocation_endpoint: Some(format!("{}/revoke", issuer)),
+            },
+            client_id: None,
+            scopes: vec!["mcp:read".to_string()],
+        }
+    }
+
+    /// The piece's own done-condition, proven at the DB layer: a
+    /// connection row with no `oauth_meta` yet gets exactly the pinned
+    /// endpoints written, read back byte-for-byte via a direct `SELECT`
+    /// (not through `read_oauth_meta` alone — the raw column is asserted
+    /// too, so a `write_oauth_meta` that silently no-oped would be caught
+    /// even if `read_oauth_meta` had its own matching bug). A mutation
+    /// that deletes the `oauth_meta` write and leaves the column NULL
+    /// reddens this test; so does one that pins the wrong endpoint.
+    #[test]
+    fn write_oauth_meta_then_read_oauth_meta_round_trips_the_exact_pinned_endpoints() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        let meta = sample_oauth_meta("https://riverside.com");
+
+        write_oauth_meta(&conn, "c1", &meta).unwrap();
+
+        let raw: Option<String> = conn.query_row("SELECT oauth_meta FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        let raw = raw.expect("oauth_meta must be written, not left NULL");
+        let parsed: mcp_transport::OAuthMeta = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.endpoints.issuer, "https://riverside.com");
+        assert_eq!(parsed.endpoints.authorization_endpoint, "https://riverside.com/authorize");
+        assert_eq!(parsed.endpoints.token_endpoint, "https://riverside.com/token");
+        assert_eq!(parsed.endpoints.registration_endpoint, Some("https://riverside.com/register".to_string()));
+        assert_eq!(parsed.endpoints.revocation_endpoint, Some("https://riverside.com/revoke".to_string()));
+        assert_eq!(parsed.scopes, vec!["mcp:read".to_string()]);
+
+        let via_reader = read_oauth_meta(&conn, "c1").unwrap().expect("read_oauth_meta must return the row just written");
+        assert_eq!(via_reader, meta);
+    }
+
+    #[test]
+    fn read_oauth_meta_returns_none_when_nothing_has_been_pinned_yet() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        assert_eq!(read_oauth_meta(&conn, "c1").unwrap(), None);
+    }
+
+    /// Ruling 9 enablement: a re-discovery (piece 5's job to call this a
+    /// second time) must not erase a `client_id` that registration (piece
+    /// 3) already stored — proven here by writing once WITH a client id
+    /// (standing in for what piece 3 will do), then writing again with a
+    /// fresh discovery result whose `client_id` is `None` (exactly what
+    /// `discover_oauth_metadata` always produces), and asserting the
+    /// client id survives while the endpoints move to the fresh values.
+    #[test]
+    fn write_oauth_meta_preserves_an_existing_client_id_across_a_re_pin() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+
+        let mut registered = sample_oauth_meta("https://riverside.com");
+        registered.client_id = Some("client-abc-123".to_string());
+        write_oauth_meta(&conn, "c1", &registered).unwrap();
+
+        let mut rediscovered = sample_oauth_meta("https://riverside.com");
+        rediscovered.endpoints.token_endpoint = "https://riverside.com/v2/token".to_string();
+        assert_eq!(rediscovered.client_id, None, "a real re-discovery never produces its own client id");
+        write_oauth_meta(&conn, "c1", &rediscovered).unwrap();
+
+        let pinned = read_oauth_meta(&conn, "c1").unwrap().unwrap();
+        assert_eq!(pinned.client_id, Some("client-abc-123".to_string()), "re-pinning must not clobber a registered client id");
+        assert_eq!(pinned.endpoints.token_endpoint, "https://riverside.com/v2/token", "re-pinning must still update the endpoints");
+    }
+
+    /// Ruling 9's actual mechanism, proven directly: `PinnedOAuthEndpoints`
+    /// derives `PartialEq`, so piece 5's "did discovery report different
+    /// endpoints" check is this exact comparison, with no second,
+    /// hand-rolled diff. This test is what piece 5 inherits: a change
+    /// that reddens it means the comparison this piece enables has broken.
+    #[test]
+    fn pinned_endpoints_are_directly_comparable_for_a_later_re_discovery_check() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        let original = sample_oauth_meta("https://riverside.com");
+        write_oauth_meta(&conn, "c1", &original).unwrap();
+
+        let pinned = read_oauth_meta(&conn, "c1").unwrap().unwrap();
+
+        let same_again = sample_oauth_meta("https://riverside.com");
+        assert_eq!(pinned.endpoints, same_again.endpoints, "an unchanged service must compare equal");
+
+        let mut moved = sample_oauth_meta("https://riverside.com");
+        moved.endpoints.token_endpoint = "https://riverside.com/new-token-path".to_string();
+        assert_ne!(pinned.endpoints, moved.endpoints, "a service that changed its token endpoint must compare unequal — this is what trips needs_reauth in piece 5");
     }
 
     // ── changed-tools runtime state (ruling 6, design screens 1 & 3) ─────

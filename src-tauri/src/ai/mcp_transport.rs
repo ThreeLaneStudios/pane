@@ -743,6 +743,432 @@ fn classify_initialize_error(e: &rmcp::service::ClientInitializeError) -> Connec
     }
 }
 
+// ─── OAuth discovery (§41.5, build PR 3 piece 2, #553) ────────────────────
+//
+// What this section does, exactly: when `CapabilityProbe::OAuthRequired`
+// fires (a 401/403 whose `WWW-Authenticate` carries RFC 9728's
+// `resource_metadata` signal — detection unchanged, see
+// `www_authenticate_signals_oauth` above), fetch the service's Protected
+// Resource Metadata (RFC 9728), follow its `authorization_servers[0]` to
+// that authorization server's own metadata (RFC 8414), and hand back the
+// non-secret fields §41.2 names for `connections.oauth_meta` — issuer, the
+// three endpoints, and scopes. Registering a client and running the
+// browser round trip are NOT this piece's job (piece 3/4); this stops at
+// "here is the authorization server, and here is what it supports."
+//
+// Both fetches route through `open_guarded_connection` — the exact same
+// net-guarded, redirect-refusing client `probe_capability`/
+// `discover_with_rmcp` already use. No second HTTP client is introduced.
+
+/// RFC 9728 §2's Protected Resource Metadata document. Only the fields
+/// Pane actually acts on are typed; anything else in the document is
+/// discarded rather than round-tripped (§3.1 of the PR 3 scope: "not
+/// cached: the raw PRM document beyond the single `authorization_servers`
+/// entry used").
+// No production call site yet in this piece — see this section's own
+// header comment and the PR body's numbered question: wiring this into
+// `connection_probe_address`'s `CapabilityProbe::OAuthRequired` (so the
+// frontend's later "Sign in" button has the metadata without a second
+// fetch) is left to piece 3/4, which also has the connection id this
+// needs to persist into. Every function and type below is exercised
+// directly by this module's own test module — not stub code.
+#[allow(dead_code)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ProtectedResourceMetadata {
+    #[serde(default)]
+    pub authorization_servers: Vec<String>,
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
+}
+
+/// RFC 8414 §2's Authorization Server Metadata document (the fields of it
+/// Pane pins). `registration_endpoint`/`revocation_endpoint` are optional
+/// per the RFC; a missing `issuer`/`authorization_endpoint`/
+/// `token_endpoint` is a malformed document, not a usable one (checked by
+/// `fetch_authorization_server_metadata_via` below, not left to a later
+/// caller to notice).
+#[allow(dead_code)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
+pub struct AuthServerMetadata {
+    #[serde(default)]
+    pub issuer: String,
+    #[serde(default)]
+    pub authorization_endpoint: String,
+    #[serde(default)]
+    pub token_endpoint: String,
+    #[serde(default)]
+    pub registration_endpoint: Option<String>,
+    #[serde(default)]
+    pub revocation_endpoint: Option<String>,
+    #[serde(default)]
+    pub code_challenge_methods_supported: Vec<String>,
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
+}
+
+/// The exact endpoints pinned in `oauth_meta` at connect (§41.3's "tokens
+/// go only to the pinned token endpoint" depends on this struct being
+/// written once at discovery and read back unchanged, never re-resolved
+/// per request). Derives `PartialEq` deliberately: ruling 9's
+/// endpoint-re-discovery-and-compare (piece 5, Test, once-per-launch) is
+/// `read_oauth_meta(..).endpoints != freshly_discovered.endpoints` — a
+/// direct struct comparison, not a second, hand-rolled JSON diff.
+#[allow(dead_code)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct PinnedOAuthEndpoints {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    #[serde(default)]
+    pub registration_endpoint: Option<String>,
+    #[serde(default)]
+    pub revocation_endpoint: Option<String>,
+}
+
+/// The whole `connections.oauth_meta` JSON blob (§41.2 — non-secret:
+/// issuer, the pinned endpoints, client id, scopes). `client_id` is
+/// `None` from this piece's own writer — piece 3's registration is the
+/// one writer of that field; `write_oauth_meta` (`mcp_connections.rs`)
+/// merges rather than overwrites it, so a re-discovery (ruling 9) never
+/// clobbers a client id that registration already stored.
+#[allow(dead_code)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct OAuthMeta {
+    pub endpoints: PinnedOAuthEndpoints,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+#[allow(dead_code)]
+impl OAuthMeta {
+    /// Builds the freshly-discovered pin from an AS metadata document plus
+    /// the PRM's own `scopes_supported` (used only when the AS document
+    /// itself names none — AS-level scopes take priority when both are
+    /// present, since that is the document actually describing what the
+    /// token request can ask for).
+    pub fn pinned_from_discovery(as_meta: &AuthServerMetadata, prm_scopes: Vec<String>) -> Self {
+        let scopes = if !as_meta.scopes_supported.is_empty() { as_meta.scopes_supported.clone() } else { prm_scopes };
+        OAuthMeta {
+            endpoints: PinnedOAuthEndpoints {
+                issuer: as_meta.issuer.clone(),
+                authorization_endpoint: as_meta.authorization_endpoint.clone(),
+                token_endpoint: as_meta.token_endpoint.clone(),
+                registration_endpoint: as_meta.registration_endpoint.clone(),
+                revocation_endpoint: as_meta.revocation_endpoint.clone(),
+            },
+            client_id: None,
+            scopes,
+        }
+    }
+}
+
+/// Every way discovery can fail, named rather than collapsed into one
+/// `String` — so a caller (and a test) can tell "the service has no
+/// authorization server at all" apart from "the authorization server's
+/// metadata document is malformed" apart from "every well-known path 404'd".
+/// None of these panics or hangs: a missing/empty/malformed document is
+/// always one of these variants, returned the first time it's detected.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum OAuthDiscoveryError {
+    /// The resource/issuer URL, or one of discovery's own derived
+    /// well-known URLs, was refused by the net guard before any request
+    /// was sent.
+    Blocked(String),
+    /// Every Protected Resource Metadata candidate URL either failed to
+    /// connect or answered with a non-2xx status. Carries the exact URLs
+    /// attempted, in the order tried.
+    PrmUnreachable(Vec<String>),
+    /// A Protected Resource Metadata document was fetched but isn't valid
+    /// JSON, or isn't a PRM document at all.
+    PrmMalformed(String),
+    /// A Protected Resource Metadata document parsed, but its
+    /// `authorization_servers` array is empty — there is no authorization
+    /// server to discover next.
+    PrmNoAuthorizationServers,
+    /// Every Authorization Server Metadata candidate URL either failed to
+    /// connect or answered with a non-2xx status.
+    AsMetadataUnreachable(Vec<String>),
+    /// An Authorization Server Metadata document was fetched but isn't
+    /// valid JSON, or is missing `issuer`/`authorization_endpoint`/
+    /// `token_endpoint`.
+    AsMetadataMalformed(String),
+    /// The authorization server's metadata doesn't list `S256` among
+    /// `code_challenge_methods_supported` — §3.1 step 5's "confirm S256 is
+    /// listed; if not, that is a named connect-time failure, not a silent
+    /// fallback to a weaker challenge method."
+    AsMetadataMissingPkceSupport,
+}
+
+#[allow(dead_code)]
+impl OAuthDiscoveryError {
+    /// Reed's scope's own example copy for this failure class (§2, Piece
+    /// 2's test list): "This service's sign-in isn't set up the way Pane
+    /// expects." Every variant here is a shade of that one user-facing
+    /// fact — the service's sign-in machinery doesn't match what Pane
+    /// requires to use it — so one message, interpolated with the
+    /// connection's own name, covers all of them. The named variant itself
+    /// (not this string) is what a test asserts against.
+    pub fn user_message(&self, name: &str) -> String {
+        match self {
+            OAuthDiscoveryError::Blocked(msg) => msg.clone(),
+            _ => format!("{}'s sign-in isn't set up the way Pane expects.", name),
+        }
+    }
+}
+
+/// RFC 9728 §5.1: `WWW-Authenticate: Bearer resource_metadata="<url>"`.
+/// Case-insensitive key match (header values are case-sensitive for their
+/// own quoted content, but the parameter NAME is matched case-
+/// insensitively here — same leniency `www_authenticate_signals_oauth`
+/// above already assumes by lower-casing before its own `contains` check).
+#[allow(dead_code)]
+fn extract_resource_metadata_url(header_value: &str) -> Option<String> {
+    let lower = header_value.to_lowercase();
+    let key = "resource_metadata=\"";
+    let key_start = lower.find(key)?;
+    let value_start = key_start + key.len();
+    let value_rest = &header_value[value_start..];
+    let end = value_rest.find('"')?;
+    Some(value_rest[..end].to_string())
+}
+
+/// The Protected Resource Metadata URL(s) to try, in order. When the
+/// `WWW-Authenticate` header already names one (RFC 9728 §5.1), that is
+/// the ONLY candidate — Pane trusts the header's explicit URL rather than
+/// also trying the well-known fallback behind it. When the header is
+/// absent (or doesn't carry the parameter), the MCP spec's own well-known
+/// construction is used: path-insertion first (when the resource URL has
+/// a path), then root — in that order, per §3.1 step 2 of the PR 3 scope.
+#[allow(dead_code)]
+fn protected_resource_metadata_candidate_urls(
+    resource_url: &url::Url,
+    www_authenticate: Option<&str>,
+) -> Result<Vec<url::Url>, OAuthDiscoveryError> {
+    if let Some(header) = www_authenticate {
+        if let Some(explicit) = extract_resource_metadata_url(header) {
+            let parsed = url::Url::parse(&explicit).map_err(|_| {
+                OAuthDiscoveryError::PrmMalformed(format!(
+                    "the WWW-Authenticate resource_metadata value isn't a valid URL: {}",
+                    explicit
+                ))
+            })?;
+            return Ok(vec![parsed]);
+        }
+    }
+
+    let path = resource_url.path().trim_matches('/').to_string();
+    let mut root = resource_url.clone();
+    root.set_query(None);
+    root.set_fragment(None);
+
+    let mut candidates = Vec::new();
+    if !path.is_empty() {
+        let mut inserted = root.clone();
+        inserted.set_path(&format!("/.well-known/oauth-protected-resource/{}", path));
+        candidates.push(inserted);
+    }
+    let mut at_root = root.clone();
+    at_root.set_path("/.well-known/oauth-protected-resource");
+    candidates.push(at_root);
+    Ok(candidates)
+}
+
+/// The Authorization Server Metadata URL(s) to try, in order — RFC 8414's
+/// own path plus the two OpenID Connect Discovery fallbacks the MCP spec
+/// names, in its stated priority order (§3.1 step 4 of the PR 3 scope):
+/// for an issuer with a path component, `.well-known/oauth-authorization-
+/// server/<path>` (path-insertion) → `.well-known/openid-configuration/
+/// <path>` (OIDC, path-insertion) → `<path>/.well-known/openid-
+/// configuration` (OIDC, path-appending); for a path-less issuer,
+/// `.well-known/oauth-authorization-server` → `.well-known/openid-
+/// configuration`.
+#[allow(dead_code)]
+fn authorization_server_metadata_candidate_urls(issuer: &str) -> Result<Vec<url::Url>, OAuthDiscoveryError> {
+    let issuer_url = url::Url::parse(issuer).map_err(|_| {
+        OAuthDiscoveryError::AsMetadataMalformed(format!(
+            "the authorization server's issuer isn't a valid URL: {}",
+            issuer
+        ))
+    })?;
+    let path = issuer_url.path().trim_matches('/').to_string();
+    let mut root = issuer_url.clone();
+    root.set_query(None);
+    root.set_fragment(None);
+
+    let mut candidates = Vec::new();
+    if !path.is_empty() {
+        let mut c1 = root.clone();
+        c1.set_path(&format!("/.well-known/oauth-authorization-server/{}", path));
+        candidates.push(c1);
+        let mut c2 = root.clone();
+        c2.set_path(&format!("/.well-known/openid-configuration/{}", path));
+        candidates.push(c2);
+        let mut c3 = root.clone();
+        c3.set_path(&format!("/{}/.well-known/openid-configuration", path));
+        candidates.push(c3);
+    } else {
+        let mut c1 = root.clone();
+        c1.set_path("/.well-known/oauth-authorization-server");
+        candidates.push(c1);
+        let mut c2 = root.clone();
+        c2.set_path("/.well-known/openid-configuration");
+        candidates.push(c2);
+    }
+    Ok(candidates)
+}
+
+/// Tries each PRM candidate URL in order with ONE already-guarded client
+/// (every candidate shares the same host by construction — see the
+/// function above). A non-2xx or transport failure advances to the next
+/// candidate; a 2xx response that doesn't parse as a PRM document, or
+/// parses with an empty `authorization_servers`, is a terminal named
+/// error (a server that actually answered is treated as having given its
+/// real answer, not silently skipped past).
+#[allow(dead_code)]
+async fn fetch_protected_resource_metadata_via(
+    candidates: Vec<url::Url>,
+    client: reqwest::Client,
+) -> Result<ProtectedResourceMetadata, OAuthDiscoveryError> {
+    let mut attempted = Vec::new();
+    for url in &candidates {
+        attempted.push(url.to_string());
+        let response = match client.get(url.clone()).header(reqwest::header::ACCEPT, "application/json").send().await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let body = response.text().await.unwrap_or_default();
+        let prm: ProtectedResourceMetadata = serde_json::from_str(&body).map_err(|e| {
+            OAuthDiscoveryError::PrmMalformed(format!("couldn't parse the protected-resource metadata: {}", e))
+        })?;
+        if prm.authorization_servers.is_empty() {
+            return Err(OAuthDiscoveryError::PrmNoAuthorizationServers);
+        }
+        return Ok(prm);
+    }
+    Err(OAuthDiscoveryError::PrmUnreachable(attempted))
+}
+
+/// Tries each Authorization Server Metadata candidate URL in order, same
+/// fallthrough rule as `fetch_protected_resource_metadata_via` above: a
+/// non-2xx/transport failure advances to the next candidate; a 2xx
+/// response that doesn't parse, or is missing a required field, is a
+/// terminal named error.
+#[allow(dead_code)]
+async fn fetch_authorization_server_metadata_via(
+    candidates: Vec<url::Url>,
+    client: reqwest::Client,
+) -> Result<AuthServerMetadata, OAuthDiscoveryError> {
+    let mut attempted = Vec::new();
+    for url in &candidates {
+        attempted.push(url.to_string());
+        let response = match client.get(url.clone()).header(reqwest::header::ACCEPT, "application/json").send().await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let body = response.text().await.unwrap_or_default();
+        let meta: AuthServerMetadata = serde_json::from_str(&body).map_err(|e| {
+            OAuthDiscoveryError::AsMetadataMalformed(format!("couldn't parse the authorization server's metadata: {}", e))
+        })?;
+        if meta.issuer.is_empty() || meta.authorization_endpoint.is_empty() || meta.token_endpoint.is_empty() {
+            return Err(OAuthDiscoveryError::AsMetadataMalformed(
+                "the authorization server's metadata is missing issuer, authorization_endpoint, or token_endpoint".to_string(),
+            ));
+        }
+        return Ok(meta);
+    }
+    Err(OAuthDiscoveryError::AsMetadataUnreachable(attempted))
+}
+
+/// The whole discovery round trip: 401 (already classified as
+/// `CapabilityProbe::OAuthRequired` upstream) → PRM → AS metadata →
+/// `OAuthMeta`. `resource_url` is the connection's own MCP address (used
+/// both as the no-header PRM fallback's base and, via RFC 8707's
+/// `resource` parameter later in piece 4, the audience the resulting
+/// tokens are bound to — not this piece's concern, but the reason this
+/// function takes the address rather than just a bare host). Both network
+/// legs run through `open_guarded_connection` — the SAME net-guarded,
+/// redirect-refusing client every other call in this module uses; no
+/// second HTTP client exists.
+#[allow(dead_code)]
+pub async fn discover_oauth_metadata(
+    resource_url: &str,
+    www_authenticate: Option<&str>,
+) -> Result<OAuthMeta, OAuthDiscoveryError> {
+    let parsed_resource =
+        url::Url::parse(resource_url).map_err(|_| OAuthDiscoveryError::Blocked(ADDRESS_NOT_ALLOWED.to_string()))?;
+
+    let prm_candidates = protected_resource_metadata_candidate_urls(&parsed_resource, www_authenticate)?;
+    let (_, prm_client) = open_guarded_connection(prm_candidates[0].as_str(), "Pane/oauth-discovery")
+        .await
+        .map_err(OAuthDiscoveryError::Blocked)?;
+    let prm = fetch_protected_resource_metadata_via(prm_candidates, prm_client).await?;
+
+    let issuer = prm
+        .authorization_servers
+        .first()
+        .cloned()
+        .ok_or(OAuthDiscoveryError::PrmNoAuthorizationServers)?;
+
+    let as_candidates = authorization_server_metadata_candidate_urls(&issuer)?;
+    let (_, as_client) = open_guarded_connection(as_candidates[0].as_str(), "Pane/oauth-discovery")
+        .await
+        .map_err(OAuthDiscoveryError::Blocked)?;
+    let as_meta = fetch_authorization_server_metadata_via(as_candidates, as_client).await?;
+
+    if !as_meta.code_challenge_methods_supported.iter().any(|m| m == "S256") {
+        return Err(OAuthDiscoveryError::AsMetadataMissingPkceSupport);
+    }
+
+    Ok(OAuthMeta::pinned_from_discovery(&as_meta, prm.scopes_supported.clone()))
+}
+
+/// The actual discovery round trip, factored out from `discover_oauth_metadata`
+/// so the test module below can drive it against a plain-HTTP mock server
+/// with an already-built `reqwest::Client` — the same carve-out shape
+/// `probe_capability`/`probe_capability_via` and `discover_with_rmcp`/
+/// `discover_with_rmcp_via` already use above, for the same reason: the
+/// guard itself (`open_guarded_connection`) is never skipped in production
+/// code; only this crate's own tests reach this function directly. Reuses
+/// ONE client for both legs (realistic for a single mock server standing
+/// in for a service whose resource and authorization-server well-known
+/// paths share a host — the common case, and the one every fixture below
+/// exercises); production code builds two independently-guarded clients
+/// instead, since a real `resource_metadata` header can legitimately name
+/// a different host than the issuer's own well-known paths.
+#[allow(dead_code)]
+async fn discover_oauth_metadata_via(
+    resource_url: url::Url,
+    www_authenticate: Option<&str>,
+    client: reqwest::Client,
+) -> Result<OAuthMeta, OAuthDiscoveryError> {
+    let prm_candidates = protected_resource_metadata_candidate_urls(&resource_url, www_authenticate)?;
+    let prm = fetch_protected_resource_metadata_via(prm_candidates, client.clone()).await?;
+
+    let issuer = prm
+        .authorization_servers
+        .first()
+        .cloned()
+        .ok_or(OAuthDiscoveryError::PrmNoAuthorizationServers)?;
+
+    let as_candidates = authorization_server_metadata_candidate_urls(&issuer)?;
+    let as_meta = fetch_authorization_server_metadata_via(as_candidates, client).await?;
+
+    if !as_meta.code_challenge_methods_supported.iter().any(|m| m == "S256") {
+        return Err(OAuthDiscoveryError::AsMetadataMissingPkceSupport);
+    }
+
+    Ok(OAuthMeta::pinned_from_discovery(&as_meta, prm.scopes_supported.clone()))
+}
+
 // ─── Search (connection_tools_search) ─────────────────────────────────────
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -1354,6 +1780,348 @@ mod tests {
         let result = discover_with_rmcp_via(url, client, Some("wrong-key")).await;
 
         assert_eq!(result.unwrap_err(), ConnectError::KeyRejected);
+    }
+
+    // ── OAuth discovery: candidate-URL construction (pure) ──────────────
+
+    #[test]
+    fn extract_resource_metadata_url_reads_rfc9728_header_value() {
+        let header = r#"Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource""#;
+        assert_eq!(
+            extract_resource_metadata_url(header),
+            Some("https://example.com/.well-known/oauth-protected-resource".to_string())
+        );
+        assert_eq!(extract_resource_metadata_url("Bearer realm=\"example\""), None);
+    }
+
+    #[test]
+    fn prm_candidates_use_only_the_header_url_when_present() {
+        let resource = url::Url::parse("https://svc.example/mcp").unwrap();
+        let header = r#"Bearer resource_metadata="https://auth.example/prm.json""#;
+        let candidates = protected_resource_metadata_candidate_urls(&resource, Some(header)).unwrap();
+        assert_eq!(candidates.len(), 1, "an explicit header URL must not also try the well-known fallback");
+        assert_eq!(candidates[0].as_str(), "https://auth.example/prm.json");
+    }
+
+    #[test]
+    fn prm_candidates_try_path_insertion_before_root_when_header_absent() {
+        let resource = url::Url::parse("https://svc.example/mcp").unwrap();
+        let candidates = protected_resource_metadata_candidate_urls(&resource, None).unwrap();
+        assert_eq!(
+            candidates.iter().map(|u| u.as_str()).collect::<Vec<_>>(),
+            vec![
+                "https://svc.example/.well-known/oauth-protected-resource/mcp",
+                "https://svc.example/.well-known/oauth-protected-resource",
+            ]
+        );
+    }
+
+    #[test]
+    fn prm_candidates_are_root_only_when_resource_has_no_path() {
+        let resource = url::Url::parse("https://svc.example/").unwrap();
+        let candidates = protected_resource_metadata_candidate_urls(&resource, None).unwrap();
+        assert_eq!(candidates.iter().map(|u| u.as_str()).collect::<Vec<_>>(), vec!["https://svc.example/.well-known/oauth-protected-resource"]);
+    }
+
+    #[test]
+    fn as_metadata_candidates_try_oauth_then_oidc_insertion_then_oidc_append_for_an_issuer_with_a_path() {
+        let candidates = authorization_server_metadata_candidate_urls("https://auth.example/tenant").unwrap();
+        assert_eq!(
+            candidates.iter().map(|u| u.as_str()).collect::<Vec<_>>(),
+            vec![
+                "https://auth.example/.well-known/oauth-authorization-server/tenant",
+                "https://auth.example/.well-known/openid-configuration/tenant",
+                "https://auth.example/tenant/.well-known/openid-configuration",
+            ]
+        );
+    }
+
+    #[test]
+    fn as_metadata_candidates_are_two_well_known_roots_for_a_path_less_issuer() {
+        let candidates = authorization_server_metadata_candidate_urls("https://auth.example").unwrap();
+        assert_eq!(
+            candidates.iter().map(|u| u.as_str()).collect::<Vec<_>>(),
+            vec![
+                "https://auth.example/.well-known/oauth-authorization-server",
+                "https://auth.example/.well-known/openid-configuration",
+            ]
+        );
+    }
+
+    // ── OAuth discovery: real wire round trip against a mock service ────
+
+    fn mock_as_metadata(issuer: &str) -> serde_json::Value {
+        serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{}/authorize", issuer),
+            "token_endpoint": format!("{}/token", issuer),
+            "registration_endpoint": format!("{}/register", issuer),
+            "revocation_endpoint": format!("{}/revoke", issuer),
+            "code_challenge_methods_supported": ["S256"],
+            "scopes_supported": ["mcp:read", "mcp:write"],
+        })
+    }
+
+    /// The core done-condition for this piece: a 401's `WWW-Authenticate`
+    /// names a PRM URL, the PRM's `authorization_servers[0]` names an
+    /// issuer, and that issuer's own well-known AS metadata is fetched —
+    /// the resulting `OAuthMeta` carries the exact pinned endpoints and
+    /// scopes, not just "something non-empty."
+    #[tokio::test]
+    async fn discover_oauth_metadata_via_header_signal_pins_issuer_endpoints_and_scopes() {
+        let mut server = mockito::Server::new_async().await;
+        let issuer = server.url();
+
+        let prm_body = serde_json::json!({
+            "authorization_servers": [issuer],
+            "scopes_supported": ["mcp:read"],
+        });
+        let _prm_mock = server
+            .mock("GET", "/.well-known/oauth-protected-resource")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(prm_body.to_string())
+            .create_async()
+            .await;
+        let _as_mock = server
+            .mock("GET", "/.well-known/oauth-authorization-server")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(mock_as_metadata(&issuer).to_string())
+            .create_async()
+            .await;
+
+        let resource = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let header = format!(r#"Bearer resource_metadata="{}/.well-known/oauth-protected-resource""#, server.url());
+        let client = reqwest::Client::builder().build().unwrap();
+
+        let meta = discover_oauth_metadata_via(resource, Some(&header), client)
+            .await
+            .expect("discovery should succeed against a mock service implementing RFC 9728 + RFC 8414");
+
+        assert_eq!(meta.endpoints.issuer, issuer);
+        assert_eq!(meta.endpoints.authorization_endpoint, format!("{}/authorize", issuer));
+        assert_eq!(meta.endpoints.token_endpoint, format!("{}/token", issuer));
+        assert_eq!(meta.endpoints.registration_endpoint, Some(format!("{}/register", issuer)));
+        assert_eq!(meta.endpoints.revocation_endpoint, Some(format!("{}/revoke", issuer)));
+        assert_eq!(meta.scopes, vec!["mcp:read".to_string(), "mcp:write".to_string()], "AS-level scopes_supported must win over the PRM's");
+        assert_eq!(meta.client_id, None, "piece 2 never sets a client id — registration (piece 3) is the one writer of that field");
+    }
+
+    /// No `WWW-Authenticate` header at all: the well-known fallback is
+    /// used, path-insertion tried before root — proven non-vacuously by
+    /// asserting BOTH candidate URLs were actually requested exactly once
+    /// (a bug that skipped straight to root, or that tried root first and
+    /// happened to also hit the insertion path, would fail one of these
+    /// two `expect(1)` assertions).
+    #[tokio::test]
+    async fn discover_oauth_metadata_via_falls_back_to_well_known_path_insertion_then_root() {
+        let mut server = mockito::Server::new_async().await;
+        let issuer = server.url();
+
+        let inserted_mock = server
+            .mock("GET", "/.well-known/oauth-protected-resource/mcp")
+            .with_status(404)
+            .expect(1)
+            .create_async()
+            .await;
+        let prm_body = serde_json::json!({ "authorization_servers": [issuer], "scopes_supported": [] });
+        let root_mock = server
+            .mock("GET", "/.well-known/oauth-protected-resource")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(prm_body.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let _as_mock = server
+            .mock("GET", "/.well-known/oauth-authorization-server")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(mock_as_metadata(&issuer).to_string())
+            .create_async()
+            .await;
+
+        let resource = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+
+        let meta = discover_oauth_metadata_via(resource, None, client)
+            .await
+            .expect("the root fallback must succeed after the path-insertion candidate 404s");
+
+        assert_eq!(meta.endpoints.issuer, issuer);
+        assert!(inserted_mock.matched_async().await, "the path-insertion candidate must be tried first");
+        assert!(root_mock.matched_async().await, "the root candidate must be tried after path-insertion fails");
+    }
+
+    /// A PRM document with zero `authorization_servers` is a named error,
+    /// not a panic or a silent empty write — and discovery must stop
+    /// there: the AS-metadata mock below is given `.expect(0)` so this
+    /// test fails if discovery wrongly proceeds to guess an issuer.
+    #[tokio::test]
+    async fn discover_oauth_metadata_via_errors_named_when_prm_has_no_authorization_servers() {
+        let mut server = mockito::Server::new_async().await;
+        let prm_body = serde_json::json!({ "authorization_servers": [], "scopes_supported": [] });
+        let _prm_mock = server
+            .mock("GET", "/.well-known/oauth-protected-resource")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(prm_body.to_string())
+            .create_async()
+            .await;
+        let as_mock = server.mock("GET", "/.well-known/oauth-authorization-server").expect(0).create_async().await;
+
+        let resource = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let result = discover_oauth_metadata_via(resource, None, client).await;
+
+        assert_eq!(result, Err(OAuthDiscoveryError::PrmNoAuthorizationServers));
+        assert!(as_mock.matched_async().await, "zero AS-metadata requests must be made when the PRM names no authorization server");
+    }
+
+    /// A malformed (non-JSON) PRM body is a named error — proves this
+    /// doesn't panic on `serde_json::from_str`'s own error, and doesn't
+    /// hang waiting for anything further.
+    #[tokio::test]
+    async fn discover_oauth_metadata_via_errors_named_on_malformed_prm_body() {
+        let mut server = mockito::Server::new_async().await;
+        let _prm_mock = server
+            .mock("GET", "/.well-known/oauth-protected-resource")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body("this is not json")
+            .create_async()
+            .await;
+
+        let resource = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let result = discover_oauth_metadata_via(resource, None, client).await;
+
+        match result {
+            Err(OAuthDiscoveryError::PrmMalformed(_)) => {}
+            other => panic!("expected PrmMalformed, got {:?}", other),
+        }
+    }
+
+    /// Every AS-metadata candidate 404ing is a named error, carrying the
+    /// exact attempted URLs — not a hang, not a panic.
+    #[tokio::test]
+    async fn discover_oauth_metadata_via_errors_named_when_every_as_metadata_candidate_404s() {
+        let mut server = mockito::Server::new_async().await;
+        let issuer = server.url();
+        let prm_body = serde_json::json!({ "authorization_servers": [issuer], "scopes_supported": [] });
+        let _prm_mock = server
+            .mock("GET", "/.well-known/oauth-protected-resource")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(prm_body.to_string())
+            .create_async()
+            .await;
+        let _as_404 = server.mock("GET", "/.well-known/oauth-authorization-server").with_status(404).create_async().await;
+        let _oidc_404 = server.mock("GET", "/.well-known/openid-configuration").with_status(404).create_async().await;
+
+        let resource = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let result = discover_oauth_metadata_via(resource, None, client).await;
+
+        match result {
+            Err(OAuthDiscoveryError::AsMetadataUnreachable(attempted)) => {
+                assert_eq!(
+                    attempted,
+                    vec![
+                        format!("{}/.well-known/oauth-authorization-server", issuer),
+                        format!("{}/.well-known/openid-configuration", issuer),
+                    ]
+                );
+            }
+            other => panic!("expected AsMetadataUnreachable naming both attempted URLs, got {:?}", other),
+        }
+    }
+
+    /// AS metadata missing a required field (here, no `token_endpoint`) is
+    /// a named malformed error — this must not silently pin an empty
+    /// string as a usable token endpoint.
+    #[tokio::test]
+    async fn discover_oauth_metadata_via_errors_named_when_as_metadata_missing_required_field() {
+        let mut server = mockito::Server::new_async().await;
+        let issuer = server.url();
+        let prm_body = serde_json::json!({ "authorization_servers": [issuer], "scopes_supported": [] });
+        let _prm_mock = server
+            .mock("GET", "/.well-known/oauth-protected-resource")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(prm_body.to_string())
+            .create_async()
+            .await;
+        let incomplete = serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{}/authorize", issuer),
+            // token_endpoint deliberately absent
+        });
+        let _as_mock = server
+            .mock("GET", "/.well-known/oauth-authorization-server")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(incomplete.to_string())
+            .create_async()
+            .await;
+
+        let resource = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let result = discover_oauth_metadata_via(resource, None, client).await;
+
+        match result {
+            Err(OAuthDiscoveryError::AsMetadataMalformed(_)) => {}
+            other => panic!("expected AsMetadataMalformed when token_endpoint is missing, got {:?}", other),
+        }
+    }
+
+    /// §3.1 step 5: a missing `S256` in `code_challenge_methods_supported`
+    /// is a named connect-time failure, not a silent fallback to a weaker
+    /// challenge method.
+    #[tokio::test]
+    async fn discover_oauth_metadata_via_errors_named_when_s256_not_supported() {
+        let mut server = mockito::Server::new_async().await;
+        let issuer = server.url();
+        let prm_body = serde_json::json!({ "authorization_servers": [issuer], "scopes_supported": [] });
+        let _prm_mock = server
+            .mock("GET", "/.well-known/oauth-protected-resource")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(prm_body.to_string())
+            .create_async()
+            .await;
+        let weak = serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{}/authorize", issuer),
+            "token_endpoint": format!("{}/token", issuer),
+            "code_challenge_methods_supported": ["plain"],
+        });
+        let _as_mock = server
+            .mock("GET", "/.well-known/oauth-authorization-server")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(weak.to_string())
+            .create_async()
+            .await;
+
+        let resource = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let result = discover_oauth_metadata_via(resource, None, client).await;
+
+        assert_eq!(result, Err(OAuthDiscoveryError::AsMetadataMissingPkceSupport));
+    }
+
+    #[test]
+    fn oauth_discovery_error_user_message_interpolates_the_connection_name() {
+        assert_eq!(
+            OAuthDiscoveryError::PrmNoAuthorizationServers.user_message("Riverside"),
+            "Riverside's sign-in isn't set up the way Pane expects."
+        );
+        assert_eq!(
+            OAuthDiscoveryError::AsMetadataMissingPkceSupport.user_message("Team wiki"),
+            "Team wiki's sign-in isn't set up the way Pane expects."
+        );
     }
 
     // ── call_remote_tool_via — real wire round trip (connection_tool_call) ──
