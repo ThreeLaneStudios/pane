@@ -125,6 +125,43 @@ class StreamManager {
   private initialized = false;
   private deadStreams = new Set<string>(); // FIX #261: Track completed streams
 
+  /**
+   * #577 — start-then-listen race, dispatch-table half.
+   *
+   * The raw `ai-stream-chunk` listener has been live since `init()` (component
+   * mount) — it is NOT late. But a given stream's routing entry doesn't exist
+   * in `streams` until `startStream()` runs, which only happens after the
+   * `invoke('ai_chat_stream', ...)` call in `ChatSidebar.svelte` resolves with
+   * the real stream id. `ai_chat_stream` (`chat.rs`) spawns the agent loop
+   * detached and returns that id immediately, without awaiting it — so a
+   * reply that completes fast enough can have its `done:true` event dispatched
+   * here before `startStream()` has ever heard of that id. `findEntryByStreamId`
+   * would find nothing and the event was silently dropped (`console.debug`
+   * only) — same functional loss as the other two sites, different layer.
+   *
+   * Fix: buffer an event with no matching entry here, keyed by its own
+   * `stream_id`, instead of dropping it. `startStream()` drains this buffer
+   * for its own id the moment it creates the entry, replaying whatever
+   * arrived in the gap in order. Capped like `deadStreams` (oldest unclaimed
+   * id evicted first) so an id nobody ever calls `startStream()` for (e.g. a
+   * `invoke()` that itself failed after already emitting) can't grow this
+   * map without bound.
+   */
+  private pendingEvents: Map<string, any[]> = new Map();
+
+  private bufferPendingEvent(streamId: string, data: any) {
+    let list = this.pendingEvents.get(streamId);
+    if (!list) {
+      list = [];
+      this.pendingEvents.set(streamId, list);
+      if (this.pendingEvents.size > 100) {
+        const first = this.pendingEvents.keys().next().value;
+        if (first) this.pendingEvents.delete(first);
+      }
+    }
+    list.push(data);
+  }
+
   /** Find the [threadId, StreamState] entry whose LIVE streamId matches an
    * incoming event's `data.id`. Replaces the old single-field comparison
    * (`data.id !== this.streamId`) — every event is now matched against the
@@ -163,8 +200,19 @@ class StreamManager {
     console.log('[STREAM-MGR] Initialized');
 
     await listen('ai-stream-chunk', (event: any) => {
-      const data = event.payload;
+      this.dispatchEvent(event.payload);
+    });
+  }
 
+  /**
+   * Routes one `ai-stream-chunk` payload to its owning thread's callbacks.
+   * Extracted from the `init()` listener body (#577) so the SAME dispatch
+   * logic can also be run during replay, when `startStream()` drains events
+   * that were buffered because they arrived before this stream's entry
+   * existed. No behavior change for the live-listener call path — only a
+   * mechanical extraction plus the new buffer-instead-of-drop branch below.
+   */
+  private dispatchEvent(data: any) {
       // FIX #261: Silently drop events from dead streams (no logging)
       if (data.id && this.deadStreams.has(data.id)) {
         return;
@@ -172,7 +220,10 @@ class StreamManager {
 
       const entry = data.id ? this.findEntryByStreamId(data.id) : undefined;
       if (!entry) {
-        console.debug('[STREAM-MGR] Ignoring event - no active thread matches stream id:', data.id);
+        // #577 — buffer instead of dropping; see pendingEvents doc above.
+        // startStream() replays this the moment it claims this id.
+        console.debug('[STREAM-MGR] No active thread for stream id yet - buffering for replay:', data.id);
+        if (data.id) this.bufferPendingEvent(data.id, data);
         return;
       }
       const [threadId, state] = entry;
@@ -294,7 +345,6 @@ class StreamManager {
         };
         if (cb?.onError) cb.onError(displayError, partial, errorCode);
       }
-    });
   }
 
   /**
@@ -337,6 +387,16 @@ class StreamManager {
     state.pendingResult = null;
     state.capturedContext = { threadId, projectId, streamId };
     console.log('[STREAM-MGR] Captured context:', state.capturedContext);
+
+    // #577 — replay any events that arrived for this stream id before this
+    // entry existed (the dispatch-table half of the start-then-listen race;
+    // see pendingEvents doc above).
+    const buffered = this.pendingEvents.get(streamId);
+    if (buffered) {
+      this.pendingEvents.delete(streamId);
+      console.log('[STREAM-MGR] Replaying', buffered.length, 'buffered event(s) for stream:', streamId);
+      for (const data of buffered) this.dispatchEvent(data);
+    }
   }
 
   /**
@@ -357,6 +417,15 @@ class StreamManager {
         state.buffer = '';
         state.capturedContext = null;
       }
+      // #577 — a full reset (no threadId: app-level teardown, or a test's
+      // between-cases cleanup) also flushes anything buffered-but-unclaimed.
+      // A real backend-issued stream id is never reused, so in production
+      // there's no correctness reason to flush here — this exists because a
+      // full reset is the natural place to also drop stale buffered events
+      // rather than leaving them for cap-eviction. Per-thread cancel(threadId)
+      // deliberately does NOT touch this map: that cancelled id is simply
+      // never claimed again, which is already harmless (capped, see above).
+      this.pendingEvents.clear();
       return;
     }
     const state = this.streams.get(threadId);

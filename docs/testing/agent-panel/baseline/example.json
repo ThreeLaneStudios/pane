@@ -1,0 +1,39 @@
+{
+  "run": "YYYY-MM-DD standard run",
+  "target": "https://example.com (production), main at <commit>",
+  "panel": "standard",
+  "setup": {
+    "accounts": "one test workspace per signed-in agent",
+    "switched_off": "what was off on purpose and not scored",
+    "note": "anything about the setup that affects comparison"
+  },
+  "report": "reviews/YYYY-MM-DD-test/report.md",
+  "bugs": {
+    "fix_first": 0,
+    "should_fix": 0,
+    "polish": 0,
+    "previous_run_issues": { "fixed": 0, "still_broken": 0, "not_reached": 0 }
+  },
+  "personas": {
+    "persona_name": {
+      "average": 0,
+      "jobs": { "job_one": 0, "job_two": 0 }
+    }
+  },
+  "onboarding": {
+    "minutes_to_setup_done": 0,
+    "minutes_to_first_result": 0,
+    "steps": { "home_page": 0, "sign_up": 0, "setup": 0 }
+  },
+  "grade_vs_competitors": {
+    "weighted": 0,
+    "letter": "",
+    "categories": { "category_one": 0, "category_two": 0 },
+    "competitors": { "competitor_one": 0 }
+  },
+  "grade_vs_alternatives": {
+    "whole": 0,
+    "jobs": { "job_one": 0 },
+    "decision": "today | 6 months | not"
+  }
+}
