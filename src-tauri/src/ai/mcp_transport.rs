@@ -1291,6 +1291,13 @@ pub fn connection_tools_search_impl(
 pub struct CallableTool {
     pub connection_id: String,
     pub connection_slug: String,
+    /// The connection's own display name — distinct from `connection_slug`
+    /// above: every §41.5/ruling-14/ruling-15 user-facing string
+    /// interpolates `<Name>` with THIS value, never the slug. Build PR 3
+    /// piece 6 (#553): added for `chat.rs`'s OAuth refresh wiring, which
+    /// needs the real name to hand to `apply_refresh_failure`/`refresh_
+    /// tokens_for_dispatch` without a second query at the dispatch site.
+    pub connection_name: String,
     pub url: String,
     pub remote_name: String,
     /// "reads" | "acts" | "deletes"
@@ -1316,7 +1323,7 @@ pub struct CallableTool {
 /// of view ("not available right now"), not three different error paths.
 pub fn resolve_callable_tool(conn: &rusqlite::Connection, pane_name: &str) -> Result<Option<CallableTool>, String> {
     conn.query_row(
-        "SELECT c.id, c.slug, c.url, ct.remote_name, ct.label, c.auth_type
+        "SELECT c.id, c.slug, c.name, c.url, ct.remote_name, ct.label, c.auth_type
          FROM connection_tools ct JOIN connections c ON c.id = ct.connection_id
          WHERE ct.pane_name = ?1 AND ct.enabled = 1 AND c.enabled = 1 AND c.status = 'connected'",
         [pane_name],
@@ -1324,10 +1331,11 @@ pub fn resolve_callable_tool(conn: &rusqlite::Connection, pane_name: &str) -> Re
             Ok(CallableTool {
                 connection_id: r.get(0)?,
                 connection_slug: r.get(1)?,
-                url: r.get(2)?,
-                remote_name: r.get(3)?,
-                label: r.get(4)?,
-                auth_type: r.get(5)?,
+                connection_name: r.get(2)?,
+                url: r.get(3)?,
+                remote_name: r.get(4)?,
+                label: r.get(5)?,
+                auth_type: r.get(6)?,
             })
         },
     )

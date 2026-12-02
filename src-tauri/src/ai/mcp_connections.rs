@@ -792,14 +792,36 @@ pub fn connection_edit_address(connection_id: String, new_address: String, db: S
     connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
 }
 
-/// Design screen 15, Disconnect. §41.2's cascade: keychain entry first
+/// Design screens 9/15, Disconnect. §41.5's exact order (build PR 3
+/// piece 6, #553): best-effort token revocation (RFC 7009, ruling 16 —
+/// a failed revocation never blocks anything below it) FIRST — while
+/// the tokens it needs to revoke still exist — then the keychain entry
 /// (via `delete_secret_for_connection`, which aborts the WHOLE delete if
 /// the keychain removal fails — nothing else is touched in that case),
-/// then tools/usage-log rows, then the connection row itself.
-#[tauri::command]
-pub fn connection_delete(connection_id: String, db: State<DbState>) -> Result<(), String> {
+/// then tools/usage-log rows, then the connection row itself. A
+/// connection with no OAuth sign-in at all (`api_key`/`none`, or an
+/// `oauth` connection that never completed one) is unaffected —
+/// `revoke_tokens_best_effort` is a no-op the moment it finds no pinned
+/// `oauth_meta`, logged and swallowed exactly like every other reason it
+/// can decline to revoke anything.
+///
+/// Factored into `connection_delete_impl` (same shape as `connection_
+/// detail_impl`/`secrets_add_impl` elsewhere in this codebase) so a test
+/// can drive the whole cascade against a plain `&DbState`, with no
+/// Tauri `State` plumbing.
+pub(crate) async fn connection_delete_impl(db: &DbState, connection_id: &str) -> Result<(), String> {
+    let connection_name: Option<String> = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        conn.query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("connection_delete: name lookup failed: {}", e))?
+    };
+    if let Some(name) = connection_name.as_deref() {
+        mcp_oauth::revoke_tokens_best_effort(db, connection_id, name).await;
+    }
+
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    crate::secrets::delete_secret_for_connection(&conn, &connection_id)?;
+    crate::secrets::delete_secret_for_connection(&conn, connection_id)?;
     conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
         .map_err(|e| format!("connection_delete: tools delete failed: {}", e))?;
     conn.execute("DELETE FROM connection_usage_log WHERE connection_id = ?1", params![connection_id])
@@ -807,6 +829,11 @@ pub fn connection_delete(connection_id: String, db: State<DbState>) -> Result<()
     conn.execute("DELETE FROM connections WHERE id = ?1", params![connection_id])
         .map_err(|e| format!("connection_delete: connection delete failed: {}", e))?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn connection_delete(connection_id: String, db: State<'_, DbState>) -> Result<(), String> {
+    connection_delete_impl(db.inner(), &connection_id).await
 }
 
 // ─── OAuth discovery metadata (§41.2, §41.3, §41.5, build PR 3 piece 2) ───
@@ -1620,6 +1647,76 @@ mod tests {
         let log_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
         let conn_count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
         assert_eq!((secrets_count, tools_count, log_count, conn_count), (0, 0, 0, 0));
+    }
+
+    // ── connection_delete_impl: revocation + cascade (ruling 16/§41.5, build PR 3 piece 6) ──
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_delete_tears_down_fully_when_the_connection_has_no_oauth_sign_in_at_all() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        crate::secrets::bind_secret_to_connection(&conn, "sec-1", "GitHub key", "c1", "https://api.github.com", "ghp_exampleexample1234").unwrap();
+        let db = DbState::new(conn);
+
+        // No `oauth_meta` pinned at all for this connection (an `api_key`
+        // connection, exactly `revoke_tokens_best_effort`'s own early-return
+        // case) — red-first: before the revocation step existed, this test
+        // already passed against the plain cascade; it still must pass
+        // unchanged now that revocation runs first every time, proving
+        // zero behaviour change for a non-OAuth connection.
+        connection_delete_impl(&db, "c1").await.unwrap();
+
+        assert!(!crate::secrets::test_keychain_entry_exists_for("sec-1"));
+        let conn = db.0.lock().unwrap();
+        let secrets_count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let conn_count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        assert_eq!((secrets_count, conn_count), (0, 0));
+    }
+
+    /// Red-first (captured against the pre-piece-6 code, which had no
+    /// revocation step at all — this exact scenario simply didn't exist
+    /// to fail): a connection whose pinned revocation endpoint resolves to
+    /// nowhere (nothing listens on `127.0.0.1:1`; `net_guard::resolve_and_
+    /// pin`'s own `#[cfg(test)]` loopback bypass lets the host itself
+    /// through the SSRF blocklist, so the attempt proceeds to a real TCP
+    /// connect that fails fast) — a genuine network failure reached
+    /// through the REAL `open_guarded_connection` production path, not a
+    /// hand-waved one. Ruling 16: the disconnect must still complete in
+    /// full — keychain entry gone, `secrets` row gone, `connections` row
+    /// gone — and ruling 6: never logged to `connection_usage_log`.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_delete_still_tears_down_fully_when_revocation_itself_fails() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        let mut meta = sample_oauth_meta("https://riverside.com");
+        meta.client_id = Some("pane-client-1".to_string());
+        meta.endpoints.revocation_endpoint = Some("https://127.0.0.1:1/revoke".to_string());
+        write_oauth_meta(&conn, "c1", &meta).unwrap();
+        crate::secrets::store_oauth_tokens(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "access-tok-1",
+            Some("refresh-tok-1"),
+            crate::secrets::TokenExpiry::NotStated,
+        )
+        .unwrap();
+        let db = DbState::new(conn);
+
+        connection_delete_impl(&db, "c1").await.unwrap();
+
+        let conn = db.0.lock().unwrap();
+        let secrets_count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let conn_count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        let usage_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
+        assert_eq!((secrets_count, conn_count), (0, 0), "ruling 16: a failed revocation must never block the keychain delete or the row delete");
+        assert_eq!(usage_count, 0, "ruling 6: revocation is never logged to connection_usage_log, success or failure");
     }
 
     // ── OAuth discovery metadata (§41.2/§41.3/§41.5, build PR 3 piece 2) ──

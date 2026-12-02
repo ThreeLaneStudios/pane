@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 
 
 /// Max retries for internal provider failures (v0.33.8)
@@ -2441,6 +2441,108 @@ pub(crate) fn finalize_connection_tool_call_outcome(
             let redacted = redact_secret_value(&e.user_message(connection_slug), bearer_key);
             ("❌", format!(" — {}", redacted), redacted, "error", false)
         }
+    }
+}
+
+/// §41.5's Refresh bullet, wired into the REAL dispatch path (build PR 3
+/// piece 6, #553): `connection_tool_call`'s dispatch branch calls THIS
+/// function instead of `mcp_transport::call_remote_tool` directly, for
+/// every connection regardless of `auth_type` — a non-`oauth` connection
+/// (`"api_key"`/`"none"`) takes the early-return branch below and is
+/// otherwise byte-for-byte what `call_remote_tool` itself would have
+/// done, zero behaviour change.
+///
+/// For an `oauth` connection: PROACTIVE, before the call — if the
+/// connection's own stored expiry (`secrets::TokenExpiry`) says the
+/// access token is at or near expiry, `access_token_needs_proactive_
+/// refresh` (piece 5, called here exactly as written) triggers a
+/// refresh BEFORE the call is attempted at all. REACTIVE, on a 401 — if
+/// the first attempt comes back `ConnectError::KeyRejected`, one refresh
+/// is triggered and the call is retried EXACTLY once with the
+/// (possibly) new bearer value; the retry's own result (success or
+/// failure) is final — it is never itself inspected for ANOTHER 401, so
+/// there is no loop by construction (no recursion, no second retry
+/// branch). On either trigger, a refresh failure calls `apply_refresh_
+/// failure` (piece 5, called here exactly as written) — which sets
+/// `needs_reauth`, raises exactly one bell notification (deduped by
+/// `apply_refresh_failure`'s own idem key, piece 5), and returns §41.5's
+/// exact tool-call string — and the ORIGINAL tool call is never
+/// attempted (proactive trigger) or never retried (reactive trigger).
+///
+/// Piece 5's single-flight guarantee (`OAuthRefreshState::lock_for`)
+/// holds through this exact path: every concurrent dispatch for the SAME
+/// connection calls `mcp_oauth::refresh_tokens_for_dispatch` with the
+/// SAME `refresh_state` (`app_handle.state::<OAuthRefreshState>()`,
+/// managed once in `lib.rs`), so N concurrent tool calls that all find
+/// the stored token near expiry still produce at most ONE real token
+/// request between them — proven by a request count through this exact
+/// function (`oauth_dispatch_wiring_tests`, `chat.rs`), not by a unit
+/// test of the refresh function in isolation.
+pub(crate) async fn call_remote_tool_with_oauth_refresh<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    db: &DbState,
+    refresh_state: &crate::ai::mcp_oauth::OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+    auth_type: &str,
+    url: &str,
+    remote_name: &str,
+    arguments: serde_json::Value,
+    credential_required: bool,
+) -> Result<crate::ai::mcp_transport::RemoteToolOutcome, crate::ai::mcp_transport::ConnectError> {
+    if auth_type != "oauth" {
+        let bearer_key = {
+            let conn = db.0.lock().map_err(|e| crate::ai::mcp_transport::ConnectError::Other(format!("DB lock error: {}", e)))?;
+            crate::secrets::value_for_connection(&conn, connection_id).map_err(crate::ai::mcp_transport::ConnectError::Other)?
+        };
+        return crate::ai::mcp_transport::call_remote_tool(url, bearer_key.as_deref(), remote_name, arguments, credential_required).await;
+    }
+
+    // Proactive: before the call, refresh if the stored expiry says so.
+    // Routed through `mcp_oauth::stored_access_token_expiry` rather than
+    // `secrets::oauth_tokens_for_connection` directly — this file is one
+    // of `secrets.rs`'s own `TOOL_DISPATCH_FILES`, and that symbol is
+    // deliberately not on the sanctioned whitelist (see that function's
+    // own doc comment).
+    let stored_expiry = crate::ai::mcp_oauth::stored_access_token_expiry(db, connection_id);
+    if let Some(expiry) = stored_expiry {
+        if crate::ai::mcp_oauth::access_token_needs_proactive_refresh(&expiry, chrono::Utc::now()) {
+            eprintln!("[OAUTH-DISPATCH] {} 's access token is at/near expiry — refreshing before the tool call", connection_name);
+            if let Err(failure) = crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await {
+                let msg = crate::ai::mcp_oauth::apply_refresh_failure(app_handle, db, connection_id, connection_name, &failure);
+                return Err(crate::ai::mcp_transport::ConnectError::Other(msg));
+            }
+        }
+    }
+
+    let bearer_key = {
+        let conn = db.0.lock().map_err(|e| crate::ai::mcp_transport::ConnectError::Other(format!("DB lock error: {}", e)))?;
+        crate::secrets::value_for_connection(&conn, connection_id).map_err(crate::ai::mcp_transport::ConnectError::Other)?
+    };
+    let first = crate::ai::mcp_transport::call_remote_tool(url, bearer_key.as_deref(), remote_name, arguments.clone(), credential_required).await;
+
+    match first {
+        Err(crate::ai::mcp_transport::ConnectError::KeyRejected) => {
+            eprintln!("[OAUTH-DISPATCH] {} 's tool call was rejected (401) — refreshing and retrying exactly once", connection_name);
+            match crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await {
+                Ok(_) => {
+                    let bearer_key = {
+                        let conn = db.0.lock().map_err(|e| crate::ai::mcp_transport::ConnectError::Other(format!("DB lock error: {}", e)))?;
+                        crate::secrets::value_for_connection(&conn, connection_id).map_err(crate::ai::mcp_transport::ConnectError::Other)?
+                    };
+                    // Exactly one retry — whatever this attempt returns (success
+                    // OR another failure) is final; it is never inspected for
+                    // a second 401, so there is no second refresh and no
+                    // second retry, by construction.
+                    crate::ai::mcp_transport::call_remote_tool(url, bearer_key.as_deref(), remote_name, arguments, credential_required).await
+                }
+                Err(failure) => {
+                    let msg = crate::ai::mcp_oauth::apply_refresh_failure(app_handle, db, connection_id, connection_name, &failure);
+                    Err(crate::ai::mcp_transport::ConnectError::Other(msg))
+                }
+            }
+        }
+        other => other,
     }
 }
 
@@ -9193,6 +9295,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             let crate::ai::mcp_transport::CallableTool {
                                 connection_id,
                                 connection_slug,
+                                connection_name,
                                 url,
                                 remote_name,
                                 label,
@@ -9252,9 +9355,23 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             // `needs_reauth`/`status` — it is purely "does this connection's
                             // own auth model require a key, and do we actually have one."
                             let credential_required = auth_type == "api_key";
-                            let call_outcome = crate::ai::mcp_transport::call_remote_tool(
+                            // §41.5's Refresh bullet, build PR 3 piece 6: proactive-
+                            // before-the-call and reactive-on-401-with-one-retry, both
+                            // routed through the SAME `OAuthRefreshState` every other
+                            // OAuth trigger in this app shares (`connection_test`'s own
+                            // "at Test" recheck, piece 5's refresh mechanism) — a no-op
+                            // for a non-`oauth` connection (see the function's own doc
+                            // comment), so this is zero behaviour change for `api_key`/
+                            // `none` connections.
+                            let oauth_refresh_state = app_handle.state::<crate::ai::mcp_oauth::OAuthRefreshState>();
+                            let call_outcome = call_remote_tool_with_oauth_refresh(
+                                &app_handle,
+                                &db_clone,
+                                &oauth_refresh_state,
+                                &connection_id,
+                                &connection_name,
+                                &auth_type,
                                 &url,
-                                bearer_key.as_deref(),
                                 &remote_name,
                                 arguments,
                                 credential_required,

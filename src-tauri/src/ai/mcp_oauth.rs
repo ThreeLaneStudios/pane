@@ -1336,6 +1336,21 @@ where
     Ok(RefreshOutcome::Refreshed)
 }
 
+/// `chat.rs`'s dispatch tree is one of `secrets.rs`'s own `TOOL_DISPATCH_
+/// FILES` (`secrets::test_one_reader_and_no_tool_handler_writes_secrets`'s
+/// whitelist scan) — it may call only the sanctioned `crate::secrets::`
+/// symbols that test names, and `oauth_tokens_for_connection` is
+/// deliberately NOT one of them (it hands back the structured blob,
+/// including `client_secret`, which no dispatch-tree file should ever
+/// touch directly). This is the one place `chat.rs`'s proactive-refresh
+/// check (`call_remote_tool_with_oauth_refresh`) reads the stored expiry
+/// from — routed through `mcp_oauth.rs` (not a dispatch file) so `chat.
+/// rs` itself never references `oauth_tokens_for_connection` at all.
+pub(crate) fn stored_access_token_expiry(db: &crate::database::DbState, connection_id: &str) -> Option<crate::secrets::TokenExpiry> {
+    let conn = db.0.lock().ok()?;
+    crate::secrets::oauth_tokens_for_connection(&conn, connection_id).ok()?.map(|b| b.expiry)
+}
+
 /// The production entry point: gathers the pinned `oauth_meta`/`client_id`
 /// from the connection row, builds the net-guarded client pinned to the
 /// TOKEN endpoint (§41.3 — never a second, unguarded client), and reads
@@ -1399,14 +1414,22 @@ fn last_known_expiry_in_the_past(db: &crate::database::DbState, connection_id: &
 ///   - `EndpointsChanged` → the fourth line ("<Name>'s sign-in pages
 ///     changed since you connected. Sign in again to confirm.") — this
 ///     is ruling 9's own case.
-///   - `Rejected`/`StorageFailed` → the FIRST line ("Your sign-in ended
-///     on <date>") when a known expiry (ruling 10) has already passed,
-///     else the SECOND, more generic line ("<Name> stopped accepting
-///     your sign-in"). `StorageFailed` (ruling 5's crash case) has no
-///     line of its own among ruling 15's five named ones — flagged as
-///     this piece's own numbered question (see the PR body/handoff); the
-///     second line is the closest available fit without inventing a
-///     sixth string, which the task forbids.
+///   - `Rejected` → the FIRST line ("Your sign-in ended on <date>") when
+///     a known expiry (ruling 10) has already passed, else the SECOND,
+///     more generic line ("<Name> stopped accepting your sign-in").
+///   - `StorageFailed` → the SIXTH line, Matt's own authorization (build
+///     PR 3 piece 6 session, #553, 2026-12-02): piece 5 found that this
+///     case (ruling 5's "crash mid-refresh" — the service accepted the
+///     refresh and issued new tokens, but Pane's own `secrets::store_
+///     oauth_tokens` write then failed) had no honest line among ruling
+///     15's original five and had been falling back to the second,
+///     generic line — which is misleading here: the service did NOT
+///     reject anything; Pane's own storage did. Matt authorized a sixth
+///     line rather than letting a Pane-side failure read as a
+///     service-side rejection. This is its own match arm, not a
+///     fallback — `StorageFailed` no longer produces the second line at
+///     all (`apply_refresh_failure_storage_failed_uses_the_new_sixth_
+///     line_not_the_second_line` proves it).
 #[allow(dead_code)] // no live trigger yet; exercised directly by this module's own tests
 pub(crate) fn apply_refresh_failure<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -1419,7 +1442,10 @@ pub(crate) fn apply_refresh_failure<R: tauri::Runtime>(
         RefreshFailureReason::EndpointsChanged => {
             format!("{}'s sign-in pages changed since you connected. Sign in again to confirm.", connection_name)
         }
-        RefreshFailureReason::Rejected | RefreshFailureReason::StorageFailed => match last_known_expiry_in_the_past(db, connection_id) {
+        RefreshFailureReason::StorageFailed => {
+            format!("{} accepted your sign-in, but Pane couldn't save it. Sign in again.", connection_name)
+        }
+        RefreshFailureReason::Rejected => match last_known_expiry_in_the_past(db, connection_id) {
             Some(date) => format!("Your sign-in ended on {}.", format_sign_in_date(&date)),
             None => format!("{} stopped accepting your sign-in.", connection_name),
         },
@@ -1524,6 +1550,310 @@ pub(crate) async fn recheck_endpoints_at_test(
             Ok(false)
         }
     }
+}
+
+// ─── Disconnect (build PR 3 piece 6, #553) ────────────────────────────────
+//
+// §41.5's Disconnect bullet, as written: "Best-effort token revocation
+// (RFC 7009), then keychain delete, then row delete." Ruling 16: "Revocation
+// is best effort; a failed revocation does not block the disconnect."
+// `revoke_tokens_best_effort` below is the FIRST of those three steps —
+// `mcp_connections::connection_delete_impl` is its one caller, run BEFORE
+// `secrets::delete_secret_for_connection` removes the very tokens this
+// function needs to revoke. Ruling 6: revocation is never written to
+// `connection_usage_log` — nothing in this section touches that table.
+
+/// §41.3's fallback between two ALREADY-PINNED endpoints, never a third,
+/// freshly-derived one: the authorization server's own dedicated
+/// revocation endpoint when its metadata named one, else the pinned
+/// TOKEN endpoint — some authorization servers accept an RFC 7009
+/// revocation POST there too. A pure function, directly testable without
+/// any network or DB fixture.
+fn revocation_target_endpoint(endpoints: &mcp_transport::PinnedOAuthEndpoints) -> &str {
+    endpoints.revocation_endpoint.as_deref().unwrap_or(&endpoints.token_endpoint)
+}
+
+/// RFC 7009 §2's revocation request shape, form-urlencoded (the same wire
+/// convention `exchange_code_for_tokens`/`exchange_refresh_token` already
+/// use above).
+#[derive(Debug, Clone, Serialize)]
+struct RevokeRequest<'a> {
+    token: &'a str,
+    token_type_hint: &'a str,
+    client_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+}
+
+/// The actual revocation POST, factored out so the test module below can
+/// drive it directly against a mock revocation endpoint — the same
+/// `_via` carve-out shape every other mechanism function in this module
+/// already uses. Returns `true` only on a 2xx response; every other
+/// outcome (non-2xx, a network failure) returns `false` — ruling 16's
+/// "best effort": the caller logs and moves on, never propagates an
+/// `Err` that could block the disconnect that called it.
+async fn revoke_token_via(
+    client: reqwest::Client,
+    endpoint: &str,
+    token: &str,
+    token_type_hint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> bool {
+    let body = RevokeRequest { token, token_type_hint, client_id, client_secret };
+    match client.post(endpoint).form(&body).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            eprintln!("[OAUTH] revoke_token_via: revocation succeeded ({})", resp.status());
+            true
+        }
+        Ok(resp) => {
+            eprintln!(
+                "[OAUTH] revoke_token_via: the revocation endpoint responded {} — best effort, the disconnect proceeds regardless",
+                resp.status()
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!("[OAUTH] revoke_token_via: the revocation request failed — best effort, the disconnect proceeds regardless: {}", e);
+            false
+        }
+    }
+}
+
+/// §41.5's Disconnect bullet's first step, best effort (ruling 16): never
+/// returns an `Err` — every way this can fail to revoke anything (no
+/// pinned OAuth metadata at all, meaning an `api_key`/`none` connection or
+/// an `oauth` connection that never completed a sign-in; no registered
+/// client id; no stored token; the revocation request itself failing or
+/// coming back non-2xx) is logged and swallowed, so
+/// `connection_delete_impl`'s own caller always proceeds to the keychain
+/// delete and the row delete regardless of what happens here.
+///
+/// §41.3: the request goes ONLY to the pinned endpoint, never a fresh
+/// discovery call at disconnect time. Per `PinnedOAuthEndpoints::
+/// revocation_endpoint` (`Option<String>`, pinned at discovery, §41.5's
+/// own Discovery bullet): the dedicated revocation endpoint when the
+/// authorization server's own metadata named one; otherwise the pinned
+/// TOKEN endpoint — some authorization servers accept an RFC 7009
+/// revocation POST there too, and this is exactly what "the pinned
+/// revocation endpoint, or the pinned token endpoint if that is what the
+/// AS metadata gives" (this piece's own scope wording) names: a fallback
+/// between two ALREADY-PINNED values, never a third, freshly-derived one.
+/// Prefers revoking the refresh token (the longer-lived credential) when
+/// one is stored; falls back to the access token when it is the only
+/// value left.
+///
+/// Takes `&DbState`, not a bare `&rusqlite::Connection` — `connection_
+/// delete_impl`'s own caller (`connection_delete`) is a real
+/// `#[tauri::command]` `async fn`; the same `Send` constraint `recheck_
+/// endpoints_at_test`'s own doc comment names applies here (a `std::
+/// sync::MutexGuard`, or a bare `&rusqlite::Connection` — `Connection` is
+/// `Send` but not `Sync`, so `&Connection` held across an `.await` is
+/// not `Send` either — would make the command's future not `Send`), so
+/// every DB access below is a short-lived lock, released before the
+/// next `.await`.
+pub(crate) async fn revoke_tokens_best_effort(db: &crate::database::DbState, connection_id: &str, connection_name: &str) {
+    let (pinned, blob) = {
+        let conn = match db.0.lock() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[OAUTH] revoke_tokens_best_effort: DB lock failed for {}: {}", connection_name, e);
+                return;
+            }
+        };
+        let pinned = match mcp_connections::read_oauth_meta(&conn, connection_id) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                eprintln!("[OAUTH] revoke_tokens_best_effort: {} has no pinned oauth_meta — nothing to revoke", connection_name);
+                return;
+            }
+            Err(e) => {
+                eprintln!("[OAUTH] revoke_tokens_best_effort: couldn't read oauth_meta for {}: {}", connection_name, e);
+                return;
+            }
+        };
+        let blob = match crate::secrets::oauth_tokens_for_connection(&conn, connection_id) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                eprintln!("[OAUTH] revoke_tokens_best_effort: {} has no stored tokens — nothing to revoke", connection_name);
+                return;
+            }
+            Err(e) => {
+                eprintln!("[OAUTH] revoke_tokens_best_effort: couldn't read stored tokens for {}: {}", connection_name, e);
+                return;
+            }
+        };
+        (pinned, blob)
+    };
+
+    let Some(client_id) = pinned.client_id.clone() else {
+        eprintln!("[OAUTH] revoke_tokens_best_effort: {} has no registered client id — nothing to revoke", connection_name);
+        return;
+    };
+    let (token, token_type_hint) = match (blob.refresh_token.clone(), blob.access_token.clone()) {
+        (Some(refresh), _) => (refresh, "refresh_token"),
+        (None, Some(access)) => (access, "access_token"),
+        (None, None) => {
+            eprintln!("[OAUTH] revoke_tokens_best_effort: {} has no token value to revoke", connection_name);
+            return;
+        }
+    };
+    let endpoint = revocation_target_endpoint(&pinned.endpoints).to_string();
+
+    let (_, client) = match mcp_transport::open_guarded_connection(&endpoint, "Pane/oauth-revoke").await {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!(
+                "[OAUTH] revoke_tokens_best_effort: couldn't build a guarded client for {}'s revocation endpoint: {}",
+                connection_name, e
+            );
+            return;
+        }
+    };
+
+    revoke_token_via(client, &endpoint, &token, token_type_hint, &client_id, blob.client_secret.as_deref()).await;
+}
+
+// ─── Refresh, wired into real dispatch (build PR 3 piece 6, #553) ────────
+//
+// `refresh_tokens`/`refresh_tokens_via` above are piece 5's own tested
+// mechanism — single-flight, the before/after-lock collapse check,
+// ruling 9's capped re-discovery compare, and ruling 5's one-write
+// landing. They hold a bare `&rusqlite::Connection` across their own
+// internal `.await`s, which is fine for a `#[tokio::test]` (tokio's
+// default per-test runtime is single-threaded and never requires a
+// test's own future to be `Send`) but NOT fine for a real dispatch
+// caller: `chat.rs`'s `ai_chat_stream` hands `run_agent_loop`'s whole
+// future to `tauri::async_runtime::spawn`, which — like `tokio::spawn` —
+// requires that future to be `Send`. `rusqlite::Connection` is `Send`
+// but NOT `Sync` (confirmed directly in `rusqlite`'s own source: `unsafe
+// impl Send for Connection` with no matching `Sync` impl anywhere), so
+// `&rusqlite::Connection: Send` does not hold, and a value that is not
+// `Send` held across an `.await` makes the enclosing future not `Send`
+// either — the exact constraint `recheck_endpoints_at_test`'s own doc
+// comment already names for a `std::sync::MutexGuard`, one level up.
+//
+// `refresh_tokens_for_dispatch` below is the Send-safe production entry
+// point `chat.rs`'s dispatch branch actually calls. It calls every one
+// of piece 5's own PRIMITIVES exactly as `refresh_tokens_via` calls
+// them — `OAuthRefreshState::lock_for`/`should_recheck_endpoints_this_
+// launch`, `mcp_connections::read_oauth_meta`, `secrets::oauth_tokens_
+// for_connection`, `secrets::store_oauth_tokens`, `exchange_refresh_
+// token`, `mcp_transport::discover_oauth_metadata`/`open_guarded_
+// connection` — nothing here is a second implementation of any of
+// those; only the ORCHESTRATION differs, taking and releasing a
+// short-lived `db.0.lock()` around every synchronous DB access instead
+// of holding one reference across the whole sequence. Flagged as a
+// numbered question in this piece's PR body/handoff: whether `refresh_
+// tokens_via` itself should be refactored to this same `&DbState` shape
+// in a later piece (touching all of piece 5's own tests, which this
+// piece's brief says not to disturb), collapsing this to one
+// orchestration instead of two. Not done here.
+pub(crate) async fn refresh_tokens_for_dispatch(
+    db: &crate::database::DbState,
+    refresh_state: &OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+) -> Result<RefreshOutcome, RefreshFailure> {
+    let (pinned, client_id, bound_origin, resource_url, observed_refresh_token) = {
+        let conn = db.0.lock().map_err(|e| RefreshFailure::rejected(format!("DB lock error: {}", e)))?;
+        let pinned = mcp_connections::read_oauth_meta(&conn, connection_id)
+            .map_err(RefreshFailure::rejected)?
+            .ok_or_else(|| RefreshFailure::rejected("Pane has no pinned sign-in metadata for this connection."))?;
+        let client_id = pinned
+            .client_id
+            .clone()
+            .ok_or_else(|| RefreshFailure::rejected("Pane has no registered client id for this connection."))?;
+        let bound_origin: String = conn
+            .query_row("SELECT origin FROM connections WHERE id = ?1", rusqlite::params![connection_id], |r| r.get(0))
+            .map_err(|e| RefreshFailure::rejected(format!("couldn't read the connection's own origin: {}", e)))?;
+        let resource_url: String = conn
+            .query_row("SELECT url FROM connections WHERE id = ?1", rusqlite::params![connection_id], |r| r.get(0))
+            .map_err(|e| RefreshFailure::rejected(format!("couldn't read the connection's own address: {}", e)))?;
+        let observed = crate::secrets::oauth_tokens_for_connection(&conn, connection_id)
+            .map_err(RefreshFailure::rejected)?
+            .ok_or_else(|| RefreshFailure::rejected("Pane has no stored sign-in for this connection."))?;
+        let observed_refresh_token = observed
+            .refresh_token
+            .clone()
+            .ok_or_else(|| RefreshFailure::rejected("No refresh token is stored for this connection."))?;
+        (pinned, client_id, bound_origin, resource_url, observed_refresh_token)
+    };
+
+    let lock = refresh_state.lock_for(connection_id);
+    let _guard = lock.lock().await;
+
+    // Single-flight collapse, same reasoning as `refresh_tokens_via`'s
+    // own: re-read AFTER acquiring the lock. If a concurrent caller
+    // already replaced the refresh token this caller observed before
+    // waiting, there is nothing left for this caller to request.
+    let current_refresh_token = {
+        let conn = db.0.lock().map_err(|e| RefreshFailure::rejected(format!("DB lock error: {}", e)))?;
+        crate::secrets::oauth_tokens_for_connection(&conn, connection_id)
+            .map_err(RefreshFailure::rejected)?
+            .and_then(|b| b.refresh_token)
+    };
+    if current_refresh_token.as_deref() != Some(observed_refresh_token.as_str()) {
+        eprintln!(
+            "[OAUTH] refresh_tokens_for_dispatch: {} was already refreshed by a concurrent caller — skipping a second token request",
+            connection_name
+        );
+        return Ok(RefreshOutcome::AlreadyFreshFromConcurrentRefresh);
+    }
+
+    // Ruling 9, shared cap with the refresh-via-test-seam path and the
+    // "at Test" trigger via the SAME `refresh_state`.
+    if refresh_state.should_recheck_endpoints_this_launch(connection_id) {
+        match mcp_transport::discover_oauth_metadata(&resource_url, None).await {
+            Ok(fresh) if fresh.endpoints != pinned.endpoints => {
+                eprintln!("[OAUTH] refresh_tokens_for_dispatch: {}'s endpoints changed since they were pinned", connection_name);
+                return Err(RefreshFailure::endpoints_changed());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "[OAUTH] refresh_tokens_for_dispatch: {}'s ruling-9 re-discovery failed, proceeding with the pinned endpoints: {}",
+                    connection_name,
+                    e.user_message(connection_name)
+                );
+            }
+        }
+    }
+
+    let client_secret = {
+        let conn = db.0.lock().map_err(|e| RefreshFailure::rejected(format!("DB lock error: {}", e)))?;
+        crate::secrets::oauth_tokens_for_connection(&conn, connection_id)
+            .map_err(RefreshFailure::rejected)?
+            .and_then(|b| b.client_secret)
+    };
+
+    let (_, token_client) = mcp_transport::open_guarded_connection(&pinned.endpoints.token_endpoint, "Pane/oauth-token-refresh")
+        .await
+        .map_err(RefreshFailure::rejected)?;
+
+    let response = exchange_refresh_token(token_client, &pinned.endpoints.token_endpoint, &client_id, client_secret.as_deref(), &observed_refresh_token)
+        .await
+        .map_err(RefreshFailure::rejected)?;
+
+    let expiry = crate::secrets::TokenExpiry::from_expires_in(response.expires_in);
+    let new_refresh_token = response.refresh_token.unwrap_or(observed_refresh_token);
+
+    {
+        let conn = db.0.lock().map_err(|e| RefreshFailure::rejected(format!("DB lock error: {}", e)))?;
+        crate::secrets::store_oauth_tokens(
+            &conn,
+            connection_id,
+            connection_name,
+            &bound_origin,
+            &response.access_token,
+            Some(&new_refresh_token),
+            expiry,
+        )
+        .map_err(RefreshFailure::storage_failed)?;
+    }
+
+    eprintln!("[OAUTH] refresh_tokens_for_dispatch: {} refreshed successfully", connection_name);
+    Ok(RefreshOutcome::Refreshed)
 }
 
 #[cfg(test)]
@@ -2723,6 +3053,133 @@ mod tests {
     }
 }
 
+// ─── Disconnect tests (build PR 3 piece 6, #553) ──────────────────────────
+//
+// `open_guarded_connection` is `https`-only with no test bypass for scheme
+// (unlike `net_guard::resolve_and_pin`'s own `#[cfg(test)]` loopback-host
+// bypass, which only waives the SSRF blocklist, not the scheme check) —
+// mockito has no TLS server in this crate's dependency set, so a real
+// network round trip through `revoke_tokens_best_effort`'s OWN guarded-
+// client-building step can't be driven against a mock HTTP response body.
+// Same carve-out every other mechanism function in this module already
+// uses: `revoke_token_via` (the injected-client mechanism) is exercised
+// directly against mockito's plain-HTTP server below; `revoke_tokens_
+// best_effort` (the production wrapper that builds the guarded client)
+// is exercised end to end through `connection_delete_impl`
+// (`mcp_connections.rs`) against a pinned `https://127.0.0.1:1/revoke`
+// address — `net_guard::resolve_and_pin`'s test bypass lets the loopback
+// host itself through, so the connection attempt proceeds to a real TCP
+// connect against a port nothing listens on, failing fast with a genuine
+// network error — proving the "best effort, never blocks" property for a
+// REAL failure reached through the real production path, not a
+// hand-waved one.
+#[cfg(test)]
+mod disconnect_tests {
+    use super::*;
+    use crate::ai::mcp_transport::PinnedOAuthEndpoints;
+
+    fn endpoints_with(revocation: Option<&str>, token: &str) -> PinnedOAuthEndpoints {
+        PinnedOAuthEndpoints {
+            issuer: "https://riverside.com".to_string(),
+            authorization_endpoint: "https://riverside.com/authorize".to_string(),
+            token_endpoint: token.to_string(),
+            registration_endpoint: None,
+            revocation_endpoint: revocation.map(|s| s.to_string()),
+        }
+    }
+
+    // ── revocation_target_endpoint (§41.3's pinned-endpoint fallback) ────
+
+    #[test]
+    fn revocation_target_endpoint_prefers_the_dedicated_revocation_endpoint_when_pinned() {
+        let endpoints = endpoints_with(Some("https://riverside.com/revoke"), "https://riverside.com/token");
+        assert_eq!(revocation_target_endpoint(&endpoints), "https://riverside.com/revoke");
+    }
+
+    #[test]
+    fn revocation_target_endpoint_falls_back_to_the_pinned_token_endpoint_when_the_as_metadata_named_none() {
+        let endpoints = endpoints_with(None, "https://riverside.com/token");
+        assert_eq!(
+            revocation_target_endpoint(&endpoints), "https://riverside.com/token",
+            "§41.3: the pinned token endpoint, not a third, freshly-derived address"
+        );
+    }
+
+    // ── revoke_token_via (the injected-client mechanism) ──────────────────
+
+    #[tokio::test]
+    async fn revoke_token_via_succeeds_against_a_2xx_response_and_sends_rfc7009s_exact_shape() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/revoke")
+            .match_body(mockito::Matcher::AllOf(vec![
+                mockito::Matcher::UrlEncoded("token".into(), "refresh-tok-1".into()),
+                mockito::Matcher::UrlEncoded("token_type_hint".into(), "refresh_token".into()),
+                mockito::Matcher::UrlEncoded("client_id".into(), "pane-client-1".into()),
+            ]))
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::new();
+        let ok = revoke_token_via(client, &format!("{}/revoke", server.url()), "refresh-tok-1", "refresh_token", "pane-client-1", None).await;
+
+        assert!(ok, "a 2xx response must report success");
+        assert!(mock.matched_async().await, "the revocation request must carry RFC 7009's exact shape (token/token_type_hint/client_id)");
+    }
+
+    #[tokio::test]
+    async fn revoke_token_via_returns_false_on_a_non_2xx_response_never_panicking() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/revoke").with_status(400).expect(1).create_async().await;
+
+        let client = reqwest::Client::new();
+        let ok = revoke_token_via(client, &format!("{}/revoke", server.url()), "refresh-tok-1", "refresh_token", "pane-client-1", None).await;
+
+        assert!(!ok, "ruling 16: a non-2xx revocation response is a failure to REPORT, not an error to propagate");
+        assert!(mock.matched_async().await, "the request must still have reached the one pinned endpoint exactly once");
+    }
+
+    #[tokio::test]
+    async fn revoke_token_via_returns_false_when_the_request_itself_fails() {
+        // Port 1: nothing listens there, so this fails at the TCP connect
+        // step, before any HTTP response — the same class of failure a
+        // real timeout or an unreachable revocation endpoint produces.
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)).build().unwrap();
+        let ok = revoke_token_via(client, "http://127.0.0.1:1/revoke", "refresh-tok-1", "refresh_token", "pane-client-1", None).await;
+
+        assert!(!ok, "a connection failure (the same class as a timeout) must report false, never panic or propagate an error");
+    }
+
+    // ── revoke_tokens_best_effort (the production wrapper) ────────────────
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn revoke_tokens_best_effort_is_a_fast_no_op_when_the_connection_has_no_pinned_oauth_meta() {
+        use crate::keychain::test_support::KeychainGuard;
+        let _kc = KeychainGuard::set();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE connections (id TEXT PRIMARY KEY, name TEXT, oauth_meta TEXT);
+             CREATE TABLE secrets (id TEXT PRIMARY KEY, name TEXT, kind TEXT, connection_id TEXT, bound_origin TEXT,
+                 created_at TEXT, updated_at TEXT, last_used_at TEXT);
+             CREATE TABLE connection_usage_log (id INTEGER PRIMARY KEY, connection_id TEXT, pane_name TEXT, agent_id TEXT,
+                 session_id TEXT, job_id TEXT, outcome TEXT, created_at TEXT);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO connections (id, name, oauth_meta) VALUES ('c1', 'GitHub', NULL)", []).unwrap();
+        let db = crate::database::DbState::new(conn);
+
+        // No network mock registered at all — if this reached for the
+        // network it would hang/fail against nothing, not merely assert
+        // wrong; a short timeout proves it returns well before that could
+        // happen.
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), revoke_tokens_best_effort(&db, "c1", "GitHub")).await;
+        assert!(outcome.is_ok(), "a connection with no pinned oauth_meta must return immediately, with no network attempt at all");
+    }
+}
+
 // ─── Refresh (build PR 3 piece 5, #553) ───────────────────────────────────
 #[cfg(test)]
 mod refresh_tests {
@@ -3380,5 +3837,38 @@ mod refresh_tests {
 
         let last_error: String = db.0.lock().unwrap().query_row("SELECT last_error FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
         assert_eq!(last_error, "Your sign-in ended on Nov 30, 2026.", "ruling 15's first reason line, with ruling 10's date format");
+    }
+
+    /// Build PR 3 piece 6 (#553, Matt, 2026-12-02): the sixth ruling-15
+    /// line, authorized in this piece's own session. Red-first: before
+    /// this piece's `apply_refresh_failure` change, a `StorageFailed`
+    /// failure fell into the SAME match arm as `Rejected` and produced
+    /// ruling 15's second, generic line ("Riverside stopped accepting
+    /// your sign-in") — this assertion failed against that code with
+    /// exactly that string. `StorageFailed` must now produce the NEW
+    /// sixth line, and must NEVER produce the second line again (the
+    /// second assertion is the regression guard for that).
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn apply_refresh_failure_storage_failed_uses_the_new_sixth_line_not_the_second_line() {
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        insert_full_schema_connection(&db, "c1", "Riverside", "https://riverside.com");
+        let app = make_mock_app();
+        let handle = app.handle();
+
+        let failure = RefreshFailure::storage_failed("simulated keychain crash mid-refresh");
+        let msg = apply_refresh_failure(handle, &db, "c1", "Riverside", &failure);
+        assert_eq!(msg, "Riverside needs you to sign in again. Settings, Connections.", "§41.5's exact tool-call string is unchanged by which reason caused it");
+
+        let last_error: String = db.0.lock().unwrap().query_row("SELECT last_error FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            last_error, "Riverside accepted your sign-in, but Pane couldn't save it. Sign in again.",
+            "the new sixth ruling-15 line, honest that Pane's OWN storage failed — not the service"
+        );
+        assert_ne!(
+            last_error, "Riverside stopped accepting your sign-in.",
+            "StorageFailed must no longer fall back to ruling 15's second line — that line says the SERVICE rejected the sign-in, which is false here"
+        );
     }
 }
