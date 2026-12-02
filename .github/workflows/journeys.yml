@@ -338,6 +338,7 @@ jobs:
             ["generate-an-image"]="generate-an-image"
             ["answer-a-few-questions"]="answer-a-few-questions"
             ["upload-documents"]="upload-documents"
+            ["notifications"]="notifications"
           )
 
           mkdir -p /tmp/journey-status
