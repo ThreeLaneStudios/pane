@@ -409,11 +409,21 @@ jobs:
       # call -- "One Function Per Operation", not reimplemented per
       # caller) and docs/spec/testing.md §25.13 rule 13 for the rule this
       # keeps.
+      # CI reliability PR, piece (a): fixed the `set -e`-vs-`exit 0`
+      # masking bug Reed traced on #572 -- GitHub Actions' default shell
+      # (`bash -e {0}`) used to abort this step BEFORE it ever reached
+      # the `code=$?`/`echo`/`exit 0` lines below whenever
+      # run-journeys-isolated.sh exited non-zero, exactly like `set -e`
+      # stopping on any failing command. `|| code=$?` catches the exit
+      # code as a shell-level conditional on the SAME line (not via
+      # `continue-on-error:`, which only controls whether the job
+      # continues past a failed step -- it would not get this step's own
+      # shell to its `exit 0`), so docs generation and the later steps
+      # in this job now run even when one journey fails.
       - name: Run every journey (fresh app + fresh seed per journey and per retry -- §25.13 rule 13)
         run: |
-          bash scripts/ci/run-journeys-isolated.sh
-          code=$?
-          echo "run-journeys-isolated.sh exit code: ${code} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read by the next step)"
+          bash scripts/ci/run-journeys-isolated.sh || code=$?
+          echo "run-journeys-isolated.sh exit code: ${code:-0} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read by the next step)"
           exit 0
 
       # #470 docs-template PR: consumes the SAME run's manifest.json +
