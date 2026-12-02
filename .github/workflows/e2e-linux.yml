@@ -93,10 +93,16 @@ jobs:
       # of those six images. It's installed anyway per Matt's instruction,
       # because real emoji usage exists elsewhere in the app (outside this
       # journey's path) -- see the same audit §2/§"Also covered".
+      # CI reliability PR, piece (c): calls the ONE shared
+      # scripts/ci/apt-install.sh (retries + a per-connection timeout on
+      # both apt-get calls -- see that script's own header for the
+      # traced slow-mirror incidents this fixes) instead of a bare
+      # apt-get update/install pair. Every dependency-install step in
+      # this repo now goes through this same script -- copies are how
+      # this drifted before.
       - name: Install Tauri 2.x Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash scripts/ci/apt-install.sh --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libxdo-dev \
@@ -251,9 +257,12 @@ jobs:
       # step below AND every later per-journey reseed inside
       # run-journeys-isolated.sh, the same way Xvfb/the two mock servers
       # above are each started once per job, not once per journey.
+      # CI reliability PR, piece (c): see the "Install Tauri 2.x Linux
+      # build dependencies" step above for why this calls the shared
+      # script now.
       - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
         run: |
-          sudo apt-get install -y gnome-keyring
+          bash scripts/ci/apt-install.sh gnome-keyring
           gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
 
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
@@ -382,15 +391,63 @@ jobs:
       # #470 (fonts PR): the `smoke` project's testMatch now also picks up
       # e2e/tests/fonts.spec.ts (playwright.config.ts) -- the font-identity
       # check runs here, via this same existing step, no new workflow step.
+      #
+      # CI reliability PR, round 2 fix: `--workers=1`. Traced on run
+      # 46939039887 -- the smoke project's testMatch
+      # (`/(smoke|fonts)\.spec\.ts$/`) matches four spec files today
+      # (smoke, fonts, file-attach.smoke, frame-occlusion.smoke) spread
+      # across the SAME single already-running Pane process this job's
+      # prior "Start Pane under Xvfb" step launched -- there is only ever
+      # one app window ('main') for the whole smoke project to share.
+      # Playwright's default worker count on this runner is 2 (not 1),
+      # so two different spec files start concurrently; the job's log
+      # showed BOTH of the first two tests dispatched (one per worker)
+      # failing identically and immediately: "TauriPage command 'click'/
+      # 'eval' failed: window 'main' not found after retries (available
+      # windows: [])" -- then every later test (once the initial burst
+      # cleared) passed normally. Two concurrent clients issuing their
+      # first commands against one freshly-warm app window exhausts the
+      # plugin's window-lookup retry budget before the window's
+      # enumeration catches up; serializing the ONE process this project
+      # deliberately shares removes the concurrent access the race
+      # depends on. Every other project in this config (tier1/2/3,
+      # journeys) either isn't run in CI at all or already gets a fresh
+      # Pane process per test via run-journeys-isolated.sh, so this flag
+      # is scoped to this one invocation, not the shared config file.
       - name: Run smoke e2e test (existing e2e/tests/smoke.spec.ts + fonts.spec.ts)
-        run: npx playwright test --config=e2e/playwright.config.ts --project=smoke
+        run: npx playwright test --config=e2e/playwright.config.ts --project=smoke --workers=1
 
       # Smoke/fonts are done with this Pane process -- stop it here,
       # before the journeys loop below starts handing out its own fresh
       # one per journey/retry. Without this, the first journey's "fresh
       # app" would actually be competing with this still-live one over
       # the same socket path.
+      #
+      # CI reliability PR, round 2 fix (piece (a), extended): `if:
+      # always()`. Traced on the SAME run 46939039887 -- this step, "Run
+      # every journey" below, and "Generate docs page" below all had NO
+      # `if:` at all, so GitHub Actions' default `if: success()`
+      # ("every previous step in the job succeeded") skipped all three
+      # outright the moment "Run smoke e2e test" above failed for its
+      # own, unrelated reason -- the exact downstream cascade piece (a)
+      # was supposed to eliminate, still present, just one layer up from
+      # where piece (a)'s original fix (the `|| code=$?` on "Run every
+      # journey"'s OWN script line, rule 20) looked. That original fix
+      # only protects this step's shell from aborting on run-journeys-
+      # isolated.sh's own exit code -- it does nothing once GitHub
+      # Actions has already decided to skip the step entirely because an
+      # EARLIER, different step failed. None of these three steps
+      # actually depend on the smoke/fonts test's own pass/fail: Pane
+      # must still be torn down before the journeys loop regardless of
+      # whether smoke.spec.ts passed, and every journey gets its own
+      # fresh process from Xvfb/the mocks/the build artifacts the smoke
+      # test never touches. `if: always()` on all three makes "record
+      # the result and continue" hold at the job-step level, not just
+      # inside one script's own shell -- see docs/spec/testing.md §25.13
+      # rule 20's amended text for the consolidated statement of both
+      # mechanisms.
       - name: Stop Pane (smoke/fonts done -- every journey below gets its own fresh process)
+        if: always()
         run: |
           kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
           rm -f /tmp/pane.pid /tmp/tauri-playwright.sock
@@ -409,11 +466,25 @@ jobs:
       # call -- "One Function Per Operation", not reimplemented per
       # caller) and docs/spec/testing.md §25.13 rule 13 for the rule this
       # keeps.
+      # CI reliability PR, piece (a): fixed the `set -e`-vs-`exit 0`
+      # masking bug Reed traced on #572 -- GitHub Actions' default shell
+      # (`bash -e {0}`) used to abort this step BEFORE it ever reached
+      # the `code=$?`/`echo`/`exit 0` lines below whenever
+      # run-journeys-isolated.sh exited non-zero, exactly like `set -e`
+      # stopping on any failing command. `|| code=$?` catches the exit
+      # code as a shell-level conditional on the SAME line (not via
+      # `continue-on-error:`, which only controls whether the job
+      # continues past a failed step -- it would not get this step's own
+      # shell to its `exit 0`), so docs generation and the later steps
+      # in this job now run even when one journey fails.
+      #
+      # Round 2: `if: always()` -- see "Stop Pane" above for the full
+      # reasoning (this step's own cascade, traced on the same run).
       - name: Run every journey (fresh app + fresh seed per journey and per retry -- §25.13 rule 13)
+        if: always()
         run: |
-          bash scripts/ci/run-journeys-isolated.sh
-          code=$?
-          echo "run-journeys-isolated.sh exit code: ${code} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read by the next step)"
+          bash scripts/ci/run-journeys-isolated.sh || code=$?
+          echo "run-journeys-isolated.sh exit code: ${code:-0} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read by the next step)"
           exit 0
 
       # #470 docs-template PR: consumes the SAME run's manifest.json +
@@ -431,7 +502,13 @@ jobs:
       # generate.ts's own header comment for why that standalone-HTML
       # proof is removed rather than kept alongside the new real-site
       # screenshot below.
+      #
+      # Round 2: `if: always()` -- see "Stop Pane" above for the full
+      # reasoning. This step's own content is unaffected by the smoke
+      # test's pass/fail; it was only ever skipped as a side effect of
+      # that unrelated step's default `if:`.
       - name: Generate docs page (create-an-agent)
+        if: always()
         run: |
           node e2e/docs-template/generate.ts \
             --manifest e2e/journeys-output/create-an-agent/manifest.json \
@@ -760,8 +837,59 @@ jobs:
   keyring-unlock-proof:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # CI reliability PR, piece (d): one path, read by every checkpoint
+      # call below AND by the final upload step -- never duplicated as a
+      # literal string at each call site.
+      CHECKPOINT_LOG: /tmp/keyring-proof-logs/checkpoint.log
     steps:
+      # CI reliability PR, piece (d), round 2 fix: the FIRST step in this
+      # job, before checkout, before apt-get, before anything slow enough
+      # to get this job cancelled on it (piece (c)'s own traced incident:
+      # 17m18s inside the first apt-get update, inside this job's
+      # 20-minute budget). Pre-creates the artifact directory and writes
+      # the first checkpoint line so a cancellation during ANY later
+      # phase -- including checkout itself -- still has something to
+      # upload. Previously, this job was once cancelled at its 20-minute
+      # limit having uploaded NOTHING (the artifact dir didn't exist until
+      # the 40-attempt loop's own step created it) -- Reed had to
+      # reconstruct what happened from indirect evidence. That's the
+      # problem piece (d) exists to fix.
+      #
+      # Round 1 shipped this step (and the next one, "Checkpoint before
+      # checkout") calling `bash scripts/ci/checkpoint.sh` -- but that
+      # script lives in the git checkout, and THIS step runs BEFORE
+      # `actions/checkout@v4` below, on a bare runner with no repository
+      # on disk at all. Every real run failed in 6 seconds, exit 127
+      # ("scripts/ci/checkpoint.sh: No such file or directory") --
+      # confirmed on run 46939039887. The exact irony piece (d) exists to
+      # prevent: a checkpoint mechanism that cannot run before checkout
+      # defeats its own purpose at precisely the moment (a cancellation
+      # during checkout or anything before it) it's most needed.
+      #
+      # Fix: write this phase's two log lines inline (the literal
+      # `mkdir -p`/`date`/`echo >>` checkpoint.sh itself performs,
+      # duplicated here by necessity, not choice -- there is nothing to
+      # `source` into a fresh checkout-less shell) instead of invoking the
+      # script. scripts/ci/checkpoint.sh is used everywhere else in this
+      # job, starting with "Checkpoint after checkout" below -- the first
+      # point the repository actually exists on disk.
+      - name: Pre-create checkpoint log (so a cancelled run still uploads where it stopped)
+        run: |
+          mkdir -p "$(dirname "$CHECKPOINT_LOG")"
+          echo "$(date -u +%FT%TZ) phase=job-start status=done" >> "$CHECKPOINT_LOG"
+
+      # Same reason as the step above: still before checkout, so still
+      # inline, not the script. mkdir -p is already a no-op here (the
+      # step above created the directory), kept for this step's own
+      # safety in isolation.
+      - name: Checkpoint before checkout
+        run: |
+          mkdir -p "$(dirname "$CHECKPOINT_LOG")"
+          echo "$(date -u +%FT%TZ) phase=checkout status=start" >> "$CHECKPOINT_LOG"
       - uses: actions/checkout@v4
+      - name: Checkpoint after checkout
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" checkout done
 
       - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
         run: |
@@ -772,10 +900,19 @@ jobs:
       # Only what compiling the crate (and the one real credential write)
       # needs -- no xvfb, no fonts, no frontend build, no `pane` binary:
       # this job never launches the app.
+      # CI reliability PR, piece (c): see the `smoke` job's own identical
+      # step above for why this calls scripts/ci/apt-install.sh now.
+      # Piece (d): checkpointed start/done around it -- this is the exact
+      # step the cancelled run died inside (apt-get, piece (c)'s own
+      # traced 17m18s incident); a cancellation here now leaves a
+      # "phase=apt-install status=start" line with no matching "done"
+      # as the checkpoint log's last line, naming the stuck phase by
+      # itself.
+      - name: Checkpoint before apt-get install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" apt-install start
       - name: Install Tauri 2.x Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash scripts/ci/apt-install.sh --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libxdo-dev \
@@ -783,30 +920,49 @@ jobs:
             pkg-config \
             curl \
             file
+      - name: Checkpoint after apt-get install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" apt-install done
 
+      - name: Checkpoint before Rust toolchain
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" rust-toolchain start
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+      - name: Checkpoint after Rust toolchain
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" rust-toolchain done
 
+      - name: Checkpoint before Rust cache restore
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" rust-cache start
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      - name: Checkpoint after Rust cache restore
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" rust-cache done
 
       # Only used for the small per-attempt JSON readback below (checking
       # seed-manifest.json's own recorded outcome) -- same `node`, same
       # version, as the `smoke` job above, not a different toolchain.
+      - name: Checkpoint before Node install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" node-install start
       - name: Install Node
         uses: actions/setup-node@v4
         with:
           node-version: '26'
+      - name: Checkpoint after Node install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" node-install done
 
       # Same recipe as the mitigation step in the `smoke` job above (see
       # that step's own comment for why no `dbus-launch`/`dbus-run-session`
-      # is needed on a GitHub-hosted `ubuntu-latest` runner).
+      # is needed on a GitHub-hosted `ubuntu-latest` runner). CI
+      # reliability PR, piece (c): shared script, same reasoning.
+      - name: Checkpoint before gnome-keyring install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" gnome-keyring-install start
       - name: Install and start gnome-keyring (Secret Service)
         run: |
-          sudo apt-get install -y gnome-keyring
+          bash scripts/ci/apt-install.sh gnome-keyring
           gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+      - name: Checkpoint after gnome-keyring install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" gnome-keyring-install done
 
       # One `cargo build` up front so every one of the 40 attempts below
       # compiles nothing new (the crate, and the crsqlite resource copy
@@ -814,10 +970,26 @@ jobs:
       # isolates each attempt's own timing/behavior to exactly the seed
       # step itself and the Secret Service round trip it makes, not
       # incremental-compile noise on attempt 1.
+      - name: Checkpoint before pre-build
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" pre-build start
       - name: Pre-build the seed step once (cargo test --lib, compile only)
         working-directory: src-tauri
         run: cargo test --lib seed_journey_fixture --no-run
+      - name: Checkpoint after pre-build
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" pre-build done
 
+      # CI reliability PR, piece (d): one checkpoint call per attempt,
+      # INSIDE the loop below (not just once before/after it), so a
+      # cancellation mid-loop names the specific attempt reached, not
+      # just "the loop started." This step's own existing per-attempt
+      # echo/tail already names WHICH attempt failed on a clean failure
+      # (unchanged by this PR); the checkpoint log is the complementary
+      # piece for a CANCELLATION (no clean failure, no chance to echo
+      # anything at all) -- its last line, with no later line
+      # superseding it, is the attempt that was running when the run
+      # died.
+      - name: Checkpoint before the 40-attempt loop
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" attempts start
       - name: Run the keychain-writing seed 40 times, each a fresh process
         env:
           PANE_JOURNEY_SEED_REQUIREMENTS: openrouter-connected
@@ -826,6 +998,7 @@ jobs:
           failures=0
           for attempt in $(seq 1 40); do
             echo "=== keyring-unlock-proof: attempt ${attempt}/40 — fresh process ==="
+            bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" "attempts (attempt ${attempt}/40)" start
 
             # Piece 1's own fix under test: re-assert the unlock
             # immediately before this attempt's one keychain write.
@@ -852,15 +1025,23 @@ jobs:
           echo "=== keyring-unlock-proof: ${failures}/40 attempts failed ==="
           if [ "$failures" -ne 0 ]; then
             echo "❌ keyring-unlock-proof: ${failures} of 40 attempts failed -- see the per-attempt logs above and the uploaded artifact. Not rerunning until diagnosed (process rule)."
+            bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" attempts failed
             exit 1
           fi
           echo "✅ keyring-unlock-proof: 0/40 attempts failed"
+          bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" attempts done
 
-      - name: Upload per-attempt logs
+      # CI reliability PR, piece (d): `if-no-files-found` tightened from
+      # `warn` to `error` -- the checkpoint log is written by the very
+      # FIRST step in this job ("Pre-create checkpoint log" above), so
+      # it's now guaranteed to exist no matter which phase this run
+      # reached; a missing artifact here would itself be a real bug, not
+      # an expected early-cancellation case.
+      - name: Upload checkpoint log + per-attempt logs (uploads even where a cancelled run stopped -- piece (d))
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: keyring-unlock-proof-logs
           path: /tmp/keyring-proof-logs/*
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
