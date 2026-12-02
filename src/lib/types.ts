@@ -104,7 +104,88 @@ export interface SecretSummary {
   created_at: string;
   updated_at: string;
   last_used_at: string | null;
+  /** Build PR 2: the bound connection's name, for the "Used by X" line.
+   *  `null` for every standalone secret. */
+  connection_name: string | null;
 }
+
+/** §41.2/§41.8, build PR 2 (#553) — a connections-list row (design screens
+ *  1-6). `status` is "connected" | "needs_reauth" | "error"; `enabled`
+ *  (ruling 9's "Agents can use this connection" switch) is a separate axis
+ *  rendered as the "Off" badge regardless of `status`. */
+export interface ConnectionSummary {
+  id: string;
+  name: string;
+  slug: string;
+  url: string;
+  origin: string;
+  auth_type: string;
+  enabled: boolean;
+  status: string;
+  last_error: string | null;
+  created_at: string;
+  last_used_at: string | null;
+  secret_name: string | null;
+  tool_count: number;
+  changed_tool_count: number;
+}
+
+/** A single tool row on the connection detail screen (design screen 3).
+ *  `label` is "reads" | "acts" | "deletes"; `label_source` is
+ *  "service" | "user" (ruling: tighten-never-loosen only applies to a
+ *  service-sourced label). `changed` drives the "Changed" pill and the
+ *  "Changed" quick filter (ruling 19). */
+export interface ConnectionToolRow {
+  remote_name: string;
+  pane_name: string;
+  description: string;
+  label: string;
+  label_source: string;
+  enabled: boolean;
+  changed: boolean;
+}
+
+/** A recent-activity row (design screen 3's "Recent activity" table).
+ *  `outcome` is "ok" | "error" | "refused". */
+export interface UsageLogRow {
+  pane_name: string;
+  agent_name: string | null;
+  project_name: string | null;
+  outcome: string;
+  created_at: string;
+}
+
+export interface ConnectionDetail {
+  summary: ConnectionSummary;
+  tools: ConnectionToolRow[];
+  recent_activity: UsageLogRow[];
+}
+
+/** Ruling 20: whether an address edit is same-origin (key kept) or
+ *  cross-origin (the red "Save and remove key" button, design screen 14). */
+export interface EditAddressCheck {
+  same_origin: boolean;
+}
+
+/** Mirrors the backend's `ProbeOutcomeWire` enum (design screens 7-9,
+ *  ruling 21's Address-step error copy). */
+export type ProbeOutcome =
+  | 'NoAuthNeeded'
+  | 'ApiKeyRequired'
+  | 'OAuthRequired'
+  | 'Unreachable'
+  | 'TimedOut'
+  | 'Moved'
+  | 'NotMcp';
+
+/** Mirrors the backend's `KeySource` enum (design screens 10-12). PR 2
+ *  ships the `NewKey`/`ExistingSecret` branches only — `None` is reachable
+ *  only when the probe already reported `NoAuthNeeded` (no key screen at
+ *  all), and there is no OAuth branch until PR 3. */
+export type KeySource =
+  | { kind: 'None' }
+  | { kind: 'NewKey'; value: string }
+  | { kind: 'ExistingSecret'; secret_id: string };
 
 export interface TrashItem {
   id: string;

@@ -23,6 +23,11 @@ pub mod runtime_resolution;
 pub mod net_guard;
 pub mod web;
 pub mod image_gen;
+// §41, build PR 2 (#553): connections (CRUD, destination lock, taint's
+// same-service rule, usage log) and the MCP wire client the two new agent
+// tools (`connection_tools_search`/`connection_tool_call`) dispatch into.
+pub mod mcp_connections;
+pub mod mcp_transport;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

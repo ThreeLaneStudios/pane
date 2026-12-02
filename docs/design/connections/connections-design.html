@@ -1,0 +1,722 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pane Settings: Connections screens (build PR 2) design reference</title>
+<style>
+body { margin: 0; padding: 32px; background: #000; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif; }
+h1 { font-size: 20px; margin: 0 0 8px; }
+.lead { font-size: 13px; color: #A0A0A0; max-width: 860px; line-height: 1.5; margin: 0 0 32px; }
+.shot { margin: 0 0 48px; }
+.shot h2 { font-size: 13px; font-weight: 600; margin: 0 0 10px; color: #e8e8ed; }
+.shot h2 span { font-weight: 400; color: #A0A0A0; margin-left: 8px; }
+.frame { border: 1px solid rgba(255,255,255,0.18); overflow: hidden; }
+button, select { font-family: inherit; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>Settings, Connections tab: connections (build PR 2)</h1>
+<p class="lead">Design reference, approved by Matt 2026-12-01. Sixteen screens. Every colour, size, and spacing value is an inline style in the same vocabulary as the shipped Secrets list (secrets-list-design.html), so the connections list sits above it as one tab. The copy on each screen is the copy to ship. Rules that are not visible in a still image are in pr2-design-rulings.md.</p>
+<section class="shot">
+<h2>1. Connections tab, connections above secrets <span>1280 px wide</span></h2>
+<div class="frame" style="width: 1280px">
+<div style="min-height: 940px; background: #0a0a0f; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div style="display: flex; justify-content: center; padding: 20px 20px 0; overflow-x: auto">
+<div style="display: inline-flex; background: rgba(255,255,255,0.05); border-radius: 8px; padding: 3px; gap: 2px; border: 1px solid rgba(255,255,255,0.08); flex-shrink: 0">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">General</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI</button>
+<button aria-current="page" style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: #e8e8ed; background: rgba(255,255,255,0.12); border: none; border-radius: 6px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.3)">Connections</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Agents</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Templates</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Memories</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Daily Logs</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI Health</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">About</button>
+</div>
+</div>
+<div style="padding: 28px 40px 80px">
+<div style="max-width: 860px; margin: 0 auto">
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Connections</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Services your agents can use, like GitHub or Riverside. Only you can add, change, or remove a connection. Agents can't.</div>
+</div>
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap; text-decoration: none">Add connection</a>
+</div>
+<div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden">
+<a href="#" style="display: flex; align-items: center; gap: 16px; padding: 14px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); color: #e8e8ed; text-decoration: none">
+<div style="flex: 1 1 auto; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<span style="font-size: 14px; font-weight: 600">GitHub</span>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(0,228,228,0.1); border: 1px solid rgba(0,228,228,0.3); color: #7df3f3; white-space: nowrap">Connected</span>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">https://api.githubcopilot.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">42 tools · Last used 2 hours ago</div>
+<div style="font-size: 12px; color: #fcd34d; margin-top: 6px">3 tools changed since you connected</div>
+</div>
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.5)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"></path></svg>
+</a>
+<a href="#" style="display: flex; align-items: center; gap: 16px; padding: 14px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); color: #e8e8ed; text-decoration: none">
+<div style="flex: 1 1 auto; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<span style="font-size: 14px; font-weight: 600">Team wiki</span>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.35); color: #fcd34d; white-space: nowrap">Needs key</span>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">https://mcp.wiki.example.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">18 tools · Last used Nov 12, 2026</div>
+<div style="font-size: 12px; color: #fcd34d; margin-top: 6px">Re-enter the key to use this connection</div>
+</div>
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.5)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"></path></svg>
+</a>
+<a href="#" style="display: flex; align-items: center; gap: 16px; padding: 14px 16px; color: #e8e8ed; text-decoration: none">
+<div style="flex: 1 1 auto; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<span style="font-size: 14px; font-weight: 600">Analytics</span>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); color: #b4b4be; white-space: nowrap">Off</span>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">https://mcp.analytics.example.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">9 tools · Last used: never</div>
+
+</div>
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.5)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"></path></svg>
+</a>
+</div>
+<div style="height: 40px"></div>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Secrets</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Keys your agents' tools use to act on other services. Stored in your system keychain. Once saved, a value can't be viewed again, only replaced or deleted.</div>
+</div>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Add secret</button>
+</div>
+<div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden">
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 14px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); ">
+<div style="flex: 1 1 260px; min-width: 0">
+<div style="font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">GitHub token (agent)</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">API key · Used by GitHub · https://api.githubcopilot.com</div>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5">
+<div>Added Nov 30, 2026</div>
+<div>Last used: 2 hours ago</div>
+</div>
+<div style="display: flex; gap: 8px">
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Replace</button>
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Delete</button>
+</div>
+</div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 14px 16px; ">
+<div style="flex: 1 1 260px; min-width: 0">
+<div style="font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">X API key</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">API key · Not used by a connection yet</div>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5">
+<div>Added Nov 21, 2026</div>
+<div>Last used: never</div>
+</div>
+<div style="display: flex; gap: 8px">
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Replace</button>
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Delete</button>
+</div>
+</div>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5; margin-top: 12px">Secrets are never included in backups. After restoring Pane on another computer, you add them again.</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>2. No connections yet <span>1280 px wide</span></h2>
+<div class="frame" style="width: 1280px">
+<div style="min-height: 760px; background: #0a0a0f; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div style="display: flex; justify-content: center; padding: 20px 20px 0; overflow-x: auto">
+<div style="display: inline-flex; background: rgba(255,255,255,0.05); border-radius: 8px; padding: 3px; gap: 2px; border: 1px solid rgba(255,255,255,0.08); flex-shrink: 0">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">General</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI</button>
+<button aria-current="page" style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: #e8e8ed; background: rgba(255,255,255,0.12); border: none; border-radius: 6px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.3)">Connections</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Agents</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Templates</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Memories</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Daily Logs</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI Health</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">About</button>
+</div>
+</div>
+<div style="padding: 28px 40px 80px">
+<div style="max-width: 860px; margin: 0 auto">
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Connections</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Services your agents can use, like GitHub or Riverside. Only you can add, change, or remove a connection. Agents can't.</div>
+</div>
+
+</div>
+<div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 48px 24px; display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center">
+<svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.5)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2v6"></path><path d="M15 2v6"></path><path d="M6 8h12v4a6 6 0 0 1-12 0z"></path><path d="M12 18v4"></path></svg>
+<div style="font-size: 14px; font-weight: 600">No connections yet</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5; max-width: 440px">Connect a service and your agents can use its tools. You need the service's address, and a key if it asks for one.</div>
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap; text-decoration: none" >Add connection</a>
+</div>
+<div style="height: 40px"></div>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Secrets</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Keys your agents' tools use to act on other services. Stored in your system keychain. Once saved, a value can't be viewed again, only replaced or deleted.</div>
+</div>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Add secret</button>
+</div>
+<div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden">
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 14px 16px; ">
+<div style="flex: 1 1 260px; min-width: 0">
+<div style="font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">X API key</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">API key · Not used by a connection yet</div>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5">
+<div>Added Nov 21, 2026</div>
+<div>Last used: never</div>
+</div>
+<div style="display: flex; gap: 8px">
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Replace</button>
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Delete</button>
+</div>
+</div>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5; margin-top: 12px">Secrets are never included in backups. After restoring Pane on another computer, you add them again.</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>3. One connection: tools and activity <span>1280 px wide</span></h2>
+<div class="frame" style="width: 1280px">
+<div style="min-height: 1330px; background: #0a0a0f; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div style="display: flex; justify-content: center; padding: 20px 20px 0; overflow-x: auto">
+<div style="display: inline-flex; background: rgba(255,255,255,0.05); border-radius: 8px; padding: 3px; gap: 2px; border: 1px solid rgba(255,255,255,0.08); flex-shrink: 0">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">General</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI</button>
+<button aria-current="page" style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: #e8e8ed; background: rgba(255,255,255,0.12); border: none; border-radius: 6px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.3)">Connections</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Agents</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Templates</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Memories</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Daily Logs</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI Health</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">About</button>
+</div>
+</div>
+<div style="padding: 28px 40px 80px">
+<div style="max-width: 860px; margin: 0 auto">
+<a href="#" style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #A0A0A0; text-decoration: none; margin-bottom: 16px"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"></path></svg>All connections</a>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 20px">
+<div style="flex: 1 1 380px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<h1 style="margin: 0; font-size: 20px; font-weight: 600">GitHub</h1>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(0,228,228,0.1); border: 1px solid rgba(0,228,228,0.3); color: #7df3f3; white-space: nowrap">Connected</span>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; margin-top: 6px">https://api.githubcopilot.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 4px">Key: GitHub token (agent) · Connected Nov 30, 2026 · Last used 2 hours ago</div>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Test</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Edit address</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Disconnect</button>
+</div>
+</div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; margin-bottom: 20px">
+<div style="min-width: 0">
+<div style="font-size: 13px; font-weight: 600">Agents can use this connection</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Turn off to pause it without losing the key or your tool choices.</div>
+</div>
+<button type="button" role="switch" aria-checked="true" aria-label="Agents can use this connection" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="margin-bottom: 20px"><div style="padding: 10px 12px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 6px; font-size: 12px; color: #fcd34d; line-height: 1.5">3 tools changed since you connected. They are marked below. <button style="background: none; border: none; padding: 0; margin-left: 6px; font-size: 12px; font-weight: 600; color: #fcd34d; text-decoration: underline">Mark as reviewed</button></div></div>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Tools</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">What agents may do here. Reads only look. Acts create or change things. Deletes remove things. Labels start from what the service says, and you can change any of them.</div>
+</div>
+
+</div><div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px">
+<label for="q-Detail" style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Filter tools</label>
+<input id="q-Detail" type="search" placeholder="Filter 42 tools" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none; flex: 1 1 220px; width: auto">
+<button aria-pressed="true" style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.12); color: #e8e8ed">All 42</button><button aria-pressed="false" style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: transparent; color: rgba(255,255,255,0.5)">Reads 30</button><button aria-pressed="false" style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: transparent; color: rgba(255,255,255,0.5)">Acts 10</button><button aria-pressed="false" style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: transparent; color: rgba(255,255,255,0.5)">Deletes 2</button><button aria-pressed="false" style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: transparent; color: rgba(255,255,255,0.5)">Off 1</button><button aria-pressed="false" style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: transparent; color: rgba(255,255,255,0.5)">Changed 3</button>
+</div>
+<div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden">
+<div style="display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); ">
+<div style="flex: 1 1 auto; min-width: 0; ">
+<div style="font-size: 13px; font-weight: 600">search_issues</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Search issues and pull requests across repositories.</div>
+</div>
+<select aria-label="Label" style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600; color: #c9c9d2"><option selected>Reads</option><option>Acts</option><option>Deletes</option></select>
+<button type="button" role="switch" aria-checked="true" aria-label="Allow agents to use search_issues" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); ">
+<div style="flex: 1 1 auto; min-width: 0; ">
+<div style="font-size: 13px; font-weight: 600">get_file_contents</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Read a file or directory from a repository.</div>
+</div>
+<select aria-label="Label" style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600; color: #c9c9d2"><option selected>Reads</option><option>Acts</option><option>Deletes</option></select>
+<button type="button" role="switch" aria-checked="true" aria-label="Allow agents to use get_file_contents" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); ">
+<div style="flex: 1 1 auto; min-width: 0; ">
+<div style="font-size: 13px; font-weight: 600">create_issue <span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.35); color: #fcd34d; white-space: nowrap">Changed</span></div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Open a new issue in a repository.</div>
+</div>
+<select aria-label="Label" style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600; color: #fcd34d"><option>Reads</option><option selected>Acts</option><option>Deletes</option></select>
+<button type="button" role="switch" aria-checked="true" aria-label="Allow agents to use create_issue" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); ">
+<div style="flex: 1 1 auto; min-width: 0; ">
+<div style="font-size: 13px; font-weight: 600">add_issue_comment</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Add a comment to an issue or pull request.</div>
+</div>
+<select aria-label="Label" style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600; color: #fcd34d"><option>Reads</option><option selected>Acts</option><option>Deletes</option></select>
+<button type="button" role="switch" aria-checked="true" aria-label="Allow agents to use add_issue_comment" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); ">
+<div style="flex: 1 1 auto; min-width: 0; opacity: 0.55; ">
+<div style="font-size: 13px; font-weight: 600">merge_pull_request</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Merge a pull request.</div>
+</div>
+<select aria-label="Label" style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600; color: #fcd34d"><option>Reads</option><option selected>Acts</option><option>Deletes</option></select>
+<button type="button" role="switch" aria-checked="false" aria-label="Allow agents to use merge_pull_request" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: rgba(255,255,255,0.15); padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #e8e8ed"></span></button>
+</div>
+<div style="display: flex; align-items: center; gap: 14px; padding: 12px 16px; ">
+<div style="flex: 1 1 auto; min-width: 0; ">
+<div style="font-size: 13px; font-weight: 600">delete_branch <span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.35); color: #fcd34d; white-space: nowrap">Changed</span></div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Delete a branch from a repository.</div>
+</div>
+<select aria-label="Label" style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600; color: #fca5a5"><option>Reads</option><option>Acts</option><option selected>Deletes</option></select>
+<button type="button" role="switch" aria-checked="true" aria-label="Allow agents to use delete_branch" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+</div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; font-size: 12px; color: rgba(255,255,255,0.5)"><span>Showing 6 of 42</span><button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Show all</button></div>
+<div style="height: 36px"></div>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Recent activity</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Every time an agent used this connection in the last 90 days. Pane records which tool and whether it worked, never what was sent or returned.</div>
+</div>
+
+</div><div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden">
+<div style="display: flex; align-items: center; gap: 14px; padding: 10px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 12px"><div style="flex: 0 0 120px; color: rgba(255,255,255,0.5)">Today, 1:42 PM</div><div style="flex: 1 1 auto; min-width: 0; font-weight: 600">search_issues</div><div style="flex: 0 0 150px; color: rgba(255,255,255,0.5)">Brit · Pane Dev</div><span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(0,228,228,0.1); border: 1px solid rgba(0,228,228,0.3); color: #7df3f3; white-space: nowrap">OK</span></div>
+<div style="display: flex; align-items: center; gap: 14px; padding: 10px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 12px"><div style="flex: 0 0 120px; color: rgba(255,255,255,0.5)">Today, 1:42 PM</div><div style="flex: 1 1 auto; min-width: 0; font-weight: 600">create_issue</div><div style="flex: 0 0 150px; color: rgba(255,255,255,0.5)">Brit · Pane Dev</div><span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(0,228,228,0.1); border: 1px solid rgba(0,228,228,0.3); color: #7df3f3; white-space: nowrap">OK</span></div>
+<div style="display: flex; align-items: center; gap: 14px; padding: 10px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 12px"><div style="flex: 0 0 120px; color: rgba(255,255,255,0.5)">Today, 11:05 AM</div><div style="flex: 1 1 auto; min-width: 0; font-weight: 600">merge_pull_request</div><div style="flex: 0 0 150px; color: rgba(255,255,255,0.5)">Captain · Home</div><span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.35); color: #fcd34d; white-space: nowrap">Refused</span></div>
+<div style="display: flex; align-items: center; gap: 14px; padding: 10px 16px; font-size: 12px"><div style="flex: 0 0 120px; color: rgba(255,255,255,0.5)">Yesterday, 4:18 PM</div><div style="flex: 1 1 auto; min-width: 0; font-weight: 600">get_file_contents</div><div style="flex: 0 0 150px; color: rgba(255,255,255,0.5)">Brit · Pane Dev</div><span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(239,68,68,0.1); border: 1px solid rgba(239,68,68,0.35); color: #fca5a5; white-space: nowrap">Error</span></div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>4. One connection: key missing after a restore <span>1280 px wide</span></h2>
+<div class="frame" style="width: 1280px">
+<div style="min-height: 620px; background: #0a0a0f; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div style="display: flex; justify-content: center; padding: 20px 20px 0; overflow-x: auto">
+<div style="display: inline-flex; background: rgba(255,255,255,0.05); border-radius: 8px; padding: 3px; gap: 2px; border: 1px solid rgba(255,255,255,0.08); flex-shrink: 0">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">General</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI</button>
+<button aria-current="page" style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: #e8e8ed; background: rgba(255,255,255,0.12); border: none; border-radius: 6px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.3)">Connections</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Agents</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Templates</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Memories</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Daily Logs</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI Health</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">About</button>
+</div>
+</div>
+<div style="padding: 28px 40px 80px">
+<div style="max-width: 860px; margin: 0 auto">
+<a href="#" style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #A0A0A0; text-decoration: none; margin-bottom: 16px"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"></path></svg>All connections</a>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 20px">
+<div style="flex: 1 1 380px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<h1 style="margin: 0; font-size: 20px; font-weight: 600">GitHub</h1>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.35); color: #fcd34d; white-space: nowrap">Needs key</span>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; margin-top: 6px">https://api.githubcopilot.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 4px">Connected Nov 30, 2026 · Last used Nov 12, 2026</div>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Test</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Edit address</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Disconnect</button>
+</div>
+</div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; margin-bottom: 20px">
+<div style="min-width: 0">
+<div style="font-size: 13px; font-weight: 600">Agents can use this connection</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Turn off to pause it without losing the key or your tool choices.</div>
+</div>
+<button type="button" role="switch" aria-checked="true" aria-label="Agents can use this connection" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="padding: 16px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 12px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap">
+<div style="flex: 1 1 380px; min-width: 0">
+<div style="font-size: 14px; font-weight: 600; color: #fcd34d">Re-enter the key</div>
+<div style="font-size: 13px; color: #e8d9b0; line-height: 1.5; margin-top: 4px">Pane has no key for this connection on this computer. That happens after restoring a backup, because keys are never in backups. Agents can't use GitHub until you add it again. Your tool choices are kept.</div>
+</div>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap">Re-enter key</button>
+</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>5. One connection: can&#x27;t be reached <span>1280 px wide</span></h2>
+<div class="frame" style="width: 1280px">
+<div style="min-height: 620px; background: #0a0a0f; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div style="display: flex; justify-content: center; padding: 20px 20px 0; overflow-x: auto">
+<div style="display: inline-flex; background: rgba(255,255,255,0.05); border-radius: 8px; padding: 3px; gap: 2px; border: 1px solid rgba(255,255,255,0.08); flex-shrink: 0">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">General</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI</button>
+<button aria-current="page" style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: #e8e8ed; background: rgba(255,255,255,0.12); border: none; border-radius: 6px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.3)">Connections</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Agents</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Templates</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Memories</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Daily Logs</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI Health</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">About</button>
+</div>
+</div>
+<div style="padding: 28px 40px 80px">
+<div style="max-width: 860px; margin: 0 auto">
+<a href="#" style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #A0A0A0; text-decoration: none; margin-bottom: 16px"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"></path></svg>All connections</a>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 20px">
+<div style="flex: 1 1 380px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<h1 style="margin: 0; font-size: 20px; font-weight: 600">GitHub</h1>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(239,68,68,0.1); border: 1px solid rgba(239,68,68,0.35); color: #fca5a5; white-space: nowrap">Error</span>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; margin-top: 6px">https://api.githubcopilot.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 4px">Key: GitHub token (agent) · Connected Nov 30, 2026 · Last used 2 hours ago</div>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Test</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Edit address</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Disconnect</button>
+</div>
+</div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; margin-bottom: 20px">
+<div style="min-width: 0">
+<div style="font-size: 13px; font-weight: 600">Agents can use this connection</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Turn off to pause it without losing the key or your tool choices.</div>
+</div>
+<button type="button" role="switch" aria-checked="true" aria-label="Agents can use this connection" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="padding: 16px; background: rgba(239,68,68,0.08); border: 1px solid rgba(239,68,68,0.25); border-radius: 12px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap">
+<div style="flex: 1 1 380px; min-width: 0">
+<div style="font-size: 14px; font-weight: 600; color: #fca5a5">Pane couldn't reach GitHub</div>
+<div style="font-size: 13px; color: #f0c4c4; line-height: 1.5; margin-top: 4px">The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
+</div>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap">Test again</button>
+</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>6. One connection: no tools, no activity <span>1280 px wide</span></h2>
+<div class="frame" style="width: 1280px">
+<div style="min-height: 760px; background: #0a0a0f; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div style="display: flex; justify-content: center; padding: 20px 20px 0; overflow-x: auto">
+<div style="display: inline-flex; background: rgba(255,255,255,0.05); border-radius: 8px; padding: 3px; gap: 2px; border: 1px solid rgba(255,255,255,0.08); flex-shrink: 0">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">General</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI</button>
+<button aria-current="page" style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: #e8e8ed; background: rgba(255,255,255,0.12); border: none; border-radius: 6px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.3)">Connections</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Agents</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Templates</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Memories</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Daily Logs</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI Health</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">About</button>
+</div>
+</div>
+<div style="padding: 28px 40px 80px">
+<div style="max-width: 860px; margin: 0 auto">
+<a href="#" style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #A0A0A0; text-decoration: none; margin-bottom: 16px"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"></path></svg>All connections</a>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 20px">
+<div style="flex: 1 1 380px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<h1 style="margin: 0; font-size: 20px; font-weight: 600">Analytics</h1>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(0,228,228,0.1); border: 1px solid rgba(0,228,228,0.3); color: #7df3f3; white-space: nowrap">Connected</span>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; margin-top: 6px">https://mcp.analytics.example.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 4px">Key: Analytics key · Connected Dec 1, 2026 · Last used: never</div>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Test</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Edit address</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Disconnect</button>
+</div>
+</div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; margin-bottom: 20px">
+<div style="min-width: 0">
+<div style="font-size: 13px; font-weight: 600">Agents can use this connection</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Turn off to pause it without losing the key or your tool choices.</div>
+</div>
+<button type="button" role="switch" aria-checked="true" aria-label="Agents can use this connection" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Tools</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">What agents may do here. Reads only look. Acts create or change things. Deletes remove things.</div>
+</div>
+
+</div><div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 28px 24px; text-align: center; font-size: 13px; color: #A0A0A0">This service didn't list any tools. Press Test to check again.</div><div style="height: 36px"></div>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Recent activity</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Every time an agent used this connection in the last 90 days.</div>
+</div>
+
+</div><div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 28px 24px; text-align: center; font-size: 13px; color: #A0A0A0">No activity yet.</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>7. Add connection: name and address <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 460px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, name and address" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 1 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Add connection</div>
+</div>
+<div>
+<label for="n-Add1" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Name</label>
+<input id="n-Add1" type="text" placeholder="GitHub" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none">
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5; margin-top: 6px">What you and your agents call it.</div>
+</div>
+<div>
+<label for="a-Add1" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Address</label>
+<input id="a-Add1" type="url" placeholder="https://" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none">
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5; margin-top: 6px">The service's MCP address. It must start with https.</div>
+</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap; text-decoration: none">Cancel</a>
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap; text-decoration: none">Continue</a>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>8. Add connection: errors <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 480px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection showing errors" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 1 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Add connection</div>
+</div>
+<div>
+<label for="n-Add1Errors" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Name</label>
+<input id="n-Add1Errors" type="text" value="GitHub" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(239,68,68,0.6); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none">
+<div role="alert" style="font-size: 12px; color: #fca5a5; line-height: 1.5; margin-top: 6px">A connection named &quot;GitHub&quot; already exists.</div>
+</div>
+<div>
+<label for="a-Add1Errors" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Address</label>
+<input id="a-Add1Errors" type="url" value="http://192.168.1.20/mcp" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(239,68,68,0.6); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none">
+<div role="alert" style="font-size: 12px; color: #fca5a5; line-height: 1.5; margin-top: 6px">Pane only connects to https addresses on the public internet.</div>
+</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Cancel</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap">Continue</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>9. Add connection: checking the address <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 460px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, checking the address" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 1 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Add connection</div>
+</div>
+<div>
+<label for="n-AddChecking" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Name</label>
+<input id="n-AddChecking" type="text" value="GitHub" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none">
+
+</div>
+<div>
+<label for="a-AddChecking" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Address</label>
+<input id="a-AddChecking" type="url" value="https://api.githubcopilot.com/mcp" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none">
+<div role="status" style="font-size: 12px; color: #A0A0A0; line-height: 1.5; margin-top: 6px">Checking what this service needs…</div>
+</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Cancel</button>
+<button disabled style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid rgba(0,228,228,0.3); background: rgba(0,228,228,0.18); color: rgba(255,255,255,0.75); white-space: nowrap">Checking…</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>10. Add connection: paste a key <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 620px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, paste a key" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 2 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">GitHub needs a key</div>
+</div>
+<div style="padding: 10px 12px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 6px; font-size: 12px; color: #fcd34d; line-height: 1.5">Pane sends this only to https://api.githubcopilot.com. That service can act as you within whatever this key allows.</div>
+<div style="display: flex; flex-direction: column; gap: 10px"><label for="r1-AddKey" style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #e8e8ed"><input id="r1-AddKey" type="radio" name="src-AddKey" checked style="accent-color: #00E4E4; margin: 0">Paste a new key</label><label for="r2-AddKey" style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #e8e8ed"><input id="r2-AddKey" type="radio" name="src-AddKey" style="accent-color: #00E4E4; margin: 0">Use a secret I already saved</label></div>
+<div>
+<label for="k-AddKey" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Key</label>
+<div style="display: flex; gap: 8px"><input id="k-AddKey" type="password" value="ghp_exampleexample1234" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none"><button type="button" aria-pressed="false" style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Show</button></div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5; margin-top: 6px">Saved to your system keychain as a secret named &quot;GitHub key&quot;. After saving it can't be viewed again.</div>
+</div>
+<details style="font-size: 12px; color: rgba(255,255,255,0.5)"><summary style="cursor: pointer">How the key is sent</summary><div style="margin-top: 8px; line-height: 1.5">The standard way: the header <span style="color: #e8e8ed">Authorization: Bearer</span>. Services that need a different way aren't supported yet.</div></details>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap; text-decoration: none">Back</a>
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap; text-decoration: none">Save and test</a>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>11. Add connection: use a saved secret <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 620px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, use a saved secret" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 2 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">GitHub needs a key</div>
+</div>
+<div style="padding: 10px 12px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 6px; font-size: 12px; color: #fcd34d; line-height: 1.5">Pane sends this only to https://api.githubcopilot.com. That service can act as you within whatever this key allows.</div>
+<div style="display: flex; flex-direction: column; gap: 10px"><label for="r1-AddKeyStored" style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #e8e8ed"><input id="r1-AddKeyStored" type="radio" name="src-AddKeyStored" style="accent-color: #00E4E4; margin: 0">Paste a new key</label><label for="r2-AddKeyStored" style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #e8e8ed"><input id="r2-AddKeyStored" type="radio" name="src-AddKeyStored" checked style="accent-color: #00E4E4; margin: 0">Use a secret I already saved</label></div>
+<div>
+<label for="s-AddKeyStored" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Secret</label>
+<select id="s-AddKeyStored" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none"><option>GitHub token (agent)</option><option>X API key</option></select>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5; margin-top: 6px">Only secrets not used by another connection are listed. Once chosen, this secret works for GitHub and nowhere else.</div>
+</div>
+<details style="font-size: 12px; color: rgba(255,255,255,0.5)"><summary style="cursor: pointer">How the key is sent</summary><div style="margin-top: 8px; line-height: 1.5">The standard way: the header <span style="color: #e8e8ed">Authorization: Bearer</span>. Services that need a different way aren't supported yet.</div></details>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Back</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap">Save and test</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>12. Add connection: key rejected <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 640px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, key rejected" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 2 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">GitHub needs a key</div>
+</div>
+<div style="padding: 10px 12px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 6px; font-size: 12px; color: #fcd34d; line-height: 1.5">Pane sends this only to https://api.githubcopilot.com. That service can act as you within whatever this key allows.</div>
+<div style="display: flex; flex-direction: column; gap: 10px"><label for="r1-AddKeyRejected" style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #e8e8ed"><input id="r1-AddKeyRejected" type="radio" name="src-AddKeyRejected" checked style="accent-color: #00E4E4; margin: 0">Paste a new key</label><label for="r2-AddKeyRejected" style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #e8e8ed"><input id="r2-AddKeyRejected" type="radio" name="src-AddKeyRejected" style="accent-color: #00E4E4; margin: 0">Use a secret I already saved</label></div>
+<div>
+<label for="k-AddKeyRejected" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Key</label>
+<div style="display: flex; gap: 8px"><input id="k-AddKeyRejected" type="password" value="ghp_exampleexample1234" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(239,68,68,0.6); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none"><button type="button" aria-pressed="false" style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Show</button></div>
+<div role="alert" style="font-size: 12px; color: #fca5a5; line-height: 1.5; margin-top: 6px">GitHub didn't accept this key. Check it and try again. Nothing was saved.</div>
+</div>
+<details style="font-size: 12px; color: rgba(255,255,255,0.5)"><summary style="cursor: pointer">How the key is sent</summary><div style="margin-top: 8px; line-height: 1.5">The standard way: the header <span style="color: #e8e8ed">Authorization: Bearer</span>. Services that need a different way aren't supported yet.</div></details>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Back</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap">Save and test</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>13. Add connection: connected <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 520px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, connected" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 3 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">GitHub is connected</div>
+</div>
+<div style="padding: 10px 12px; background: rgba(0,228,228,0.07); border: 1px solid rgba(0,228,228,0.25); border-radius: 6px; font-size: 12px; color: #7df3f3; line-height: 1.5">The key worked. Pane found 42 tools.</div>
+<div style="display: flex; gap: 8px"><div style="flex: 1 1 0; padding: 12px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px"><div style="font-size: 20px; font-weight: 600; color: #e8e8ed">30</div><div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Reads</div></div><div style="flex: 1 1 0; padding: 12px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px"><div style="font-size: 20px; font-weight: 600; color: #fcd34d">10</div><div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Acts</div></div><div style="flex: 1 1 0; padding: 12px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px"><div style="font-size: 20px; font-weight: 600; color: #fca5a5">2</div><div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Deletes</div></div></div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">All 42 are on. Any agent in any session can use them. You can turn tools off or change their labels at any time.</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap; text-decoration: none">Review tools</a>
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap; text-decoration: none">Done</a>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>14. Edit address <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 440px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Edit address dialog" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Edit GitHub's address</div>
+</div>
+<div>
+<label for="a-EditAddress" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Address</label>
+<input id="a-EditAddress" type="url" value="https://mcp.github-enterprise.example.com/mcp" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none">
+
+</div>
+<div style="padding: 10px 12px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 6px; font-size: 12px; color: #fcd34d; line-height: 1.5">This is a different service address. Saving removes the stored key, and GitHub stops working until you enter a key for the new address. This can't be undone.</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Cancel</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #DC2626; background: #DC2626; color: #ffffff; white-space: nowrap">Save and remove key</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>15. Disconnect <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 340px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Disconnect confirmation" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Disconnect GitHub?</div>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Agents lose GitHub's tools right away. The key is removed from your system keychain, and your tool choices and activity history for this connection are deleted. This can't be undone.</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Cancel</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #DC2626; background: #DC2626; color: #ffffff; white-space: nowrap">Disconnect</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>16. Delete a secret a connection uses <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 340px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Delete a secret in use" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Delete &quot;GitHub token (agent)&quot;?</div>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">GitHub uses this secret. Deleting it removes it from your system keychain, and GitHub stops working until you enter a new key. It can't be recovered.</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Cancel</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #DC2626; background: #DC2626; color: #ffffff; white-space: nowrap">Delete</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+</body>
+</html>

@@ -1,5 +1,5 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
-import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary } from '$lib/types';
+import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary, ConnectionSummary, ConnectionDetail, EditAddressCheck, ProbeOutcome, KeySource } from '$lib/types';
 // #2972 stage 3 (§34.1.2): the one shared app-sender helper every app-
 // initiated mutation below dispatches the data-changed event through,
 // instead of each call site hand-rolling its own bare
@@ -471,6 +471,82 @@ export async function secretsRename(secretId: string, name: string): Promise<voi
 
 export async function secretsDelete(secretId: string): Promise<void> {
   return invoke('secrets_delete', { secretId });
+}
+
+// ─── Connections (§41.2, §41.8, ADR-0071, build PR 2, #553) ────────────────
+// CRUD, labels/switches, usage log, destination lock — mirrors the backend
+// command surface in `ai/mcp_connections.rs` 1:1, same write-only-never-
+// returns-a-secret-value discipline as the Secrets store above.
+
+export async function connectionsList(): Promise<ConnectionSummary[]> {
+  return invoke('connections_list', {});
+}
+
+export async function connectionDetail(connectionId: string): Promise<ConnectionDetail> {
+  return invoke('connection_detail', { connectionId });
+}
+
+export async function connectionCheckNameAndAddress(name: string, address: string): Promise<void> {
+  return invoke('connection_check_name_and_address', { name, address });
+}
+
+export async function connectionProbeAddress(address: string): Promise<ProbeOutcome> {
+  return invoke('connection_probe_address', { address });
+}
+
+export async function connectionCreate(
+  name: string,
+  address: string,
+  keySource: KeySource,
+): Promise<ConnectionSummary> {
+  return invoke('connection_create', { name, address, keySource });
+}
+
+export async function connectionRename(connectionId: string, name: string): Promise<void> {
+  return invoke('connection_rename', { connectionId, name });
+}
+
+export async function connectionSetEnabled(connectionId: string, enabled: boolean): Promise<void> {
+  return invoke('connection_set_enabled', { connectionId, enabled });
+}
+
+export async function connectionCheckAddressOrigin(
+  connectionId: string,
+  newAddress: string,
+): Promise<EditAddressCheck> {
+  return invoke('connection_check_address_origin', { connectionId, newAddress });
+}
+
+export async function connectionEditAddress(connectionId: string, newAddress: string): Promise<ConnectionSummary> {
+  return invoke('connection_edit_address', { connectionId, newAddress });
+}
+
+export async function connectionDelete(connectionId: string): Promise<void> {
+  return invoke('connection_delete', { connectionId });
+}
+
+export async function connectionTest(connectionId: string): Promise<ConnectionSummary> {
+  return invoke('connection_test', { connectionId });
+}
+
+export async function connectionRebindKey(connectionId: string, value: string): Promise<ConnectionSummary> {
+  return invoke('connection_rebind_key', { connectionId, value });
+}
+
+export async function connectionSetToolLabel(connectionId: string, paneName: string, label: string): Promise<void> {
+  return invoke('connection_set_tool_label', { connectionId, paneName, label });
+}
+
+export async function connectionSetToolEnabled(
+  connectionId: string,
+  paneName: string,
+  enabled: boolean,
+): Promise<void> {
+  return invoke('connection_set_tool_enabled', { connectionId, paneName, enabled });
+}
+
+export async function connectionMarkToolsReviewed(connectionId: string): Promise<void> {
+  return invoke('connection_mark_tools_reviewed', { connectionId });
 }
 
 export async function createNoteFromTemplate(

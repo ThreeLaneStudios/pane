@@ -326,7 +326,7 @@
     <div class="header-text">
       <div class="eyebrow">Secrets</div>
       <div class="description">
-        Keys your agents' tools use to act on other services. Stored in your Mac's keychain.
+        Keys your agents' tools use to act on other services. Stored in your system keychain.
         Once saved, a value can't be viewed again, only replaced or deleted.
       </div>
     </div>
@@ -352,8 +352,21 @@
         <div class="secret-row" data-testid="secret-row">
           <div class="secret-main">
             <div class="secret-name" title={secret.name}>{secret.name}</div>
-            <!-- Design ruling 9: fixed strings, never derived from bound_origin/last_used_at. -->
-            <div class="secret-meta">{kindLabel(secret.kind)} · Not used by a connection yet</div>
+            <!-- Build PR 2 (Reed's PR 2 scope audit §1.3): a real bound_to
+                 value for the first time — PR 1 only ever had
+                 connection_id === null rows to show, so the fixed
+                 "Not used by a connection yet" string was always true
+                 then. A bound secret now shows "Used by <connection> ·
+                 <origin>" (design screen 1), matching ConnectionsPanel's
+                 own copy register. -->
+            <div class="secret-meta">
+              {kindLabel(secret.kind)} ·
+              {#if secret.connection_name}
+                Used by {secret.connection_name}{secret.bound_origin ? ` · ${secret.bound_origin}` : ''}
+              {:else}
+                Not used by a connection yet
+              {/if}
+            </div>
           </div>
           <div class="secret-dates">
             <div>Added {formatDate(secret.created_at)}</div>
@@ -369,7 +382,7 @@
     </div>
   {/if}
 
-  <div class="backup-note">Secrets are never included in backups. After restoring Pane on another Mac, you add them again.</div>
+  <div class="backup-note">Secrets are never included in backups. After restoring Pane on another computer, you add them again.</div>
 </div>
 
 {#if showAdd}
@@ -517,10 +530,15 @@
 {/if}
 
 {#if deleteTarget}
-  <!-- Design ruling 8: the existing ConfirmDialog, confirmColor #DC2626. -->
+  <!-- Design ruling 8 (PR 1) + screen 16 (PR 2, ruling 13): deleting a
+       secret a connection USES is allowed — the connection becomes
+       needs_reauth, not blocked. Same ConfirmDialog/#DC2626, different
+       copy depending on whether a connection is bound. -->
   <ConfirmDialog
     title={`Delete "${deleteTarget.name}"?`}
-    message="This removes the secret from your Mac's keychain. It can't be recovered."
+    message={deleteTarget.connection_name
+      ? `${deleteTarget.connection_name} uses this secret. Deleting it removes it from your system keychain, and ${deleteTarget.connection_name} stops working until you enter a new key. It can't be recovered.`
+      : "This removes the secret from your system keychain. It can't be recovered."}
     confirmLabel={deleteSaving ? 'Deleting…' : 'Delete'}
     confirmColor="#DC2626"
     error={deleteError}

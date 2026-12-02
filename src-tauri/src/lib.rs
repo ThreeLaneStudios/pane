@@ -1367,6 +1367,25 @@ pub fn run() {
             secrets::secrets_rename,
             secrets::secrets_delete,
 
+            // Connections (§41.2-§41.9, build PR 2, #553). Frontend-invoked
+            // only — none reachable from tool dispatch (widened one-reader
+            // test in secrets.rs enforces this).
+            ai::mcp_connections::connections_list,
+            ai::mcp_connections::connection_detail,
+            ai::mcp_connections::connection_check_name_and_address,
+            ai::mcp_connections::connection_probe_address,
+            ai::mcp_connections::connection_create,
+            ai::mcp_connections::connection_rename,
+            ai::mcp_connections::connection_set_enabled,
+            ai::mcp_connections::connection_check_address_origin,
+            ai::mcp_connections::connection_edit_address,
+            ai::mcp_connections::connection_delete,
+            ai::mcp_connections::connection_test,
+            ai::mcp_connections::connection_rebind_key,
+            ai::mcp_connections::connection_set_tool_label,
+            ai::mcp_connections::connection_set_tool_enabled,
+            ai::mcp_connections::connection_mark_tools_reviewed,
+
             notes::get_vital_tasks,
             notes::toggle_vital,
             notes::get_project_note_counts,
@@ -1927,6 +1946,11 @@ fn complete_db_dependent_startup(
             app.manage(ai::context_budget::BudgetState::new());
             // Initialize model registry for context-window lookup (#1402-C)
             app.manage(ai::provider::ModelRegistry::new());
+            // §41, build PR 2 (#553) — ruling 6's "already refreshed this
+            // launch" fact, and the per-connection "tools changed since you
+            // connected" set, both deliberately in-memory, not a DB column
+            // (SCHEMA_VERSION stays 98 for this PR).
+            app.manage(ai::mcp_connections::ConnectionRuntimeState::default());
 
             // #2522 ADR-0063 Stage 2: the `AiConfig`/`AiStateWrapper` startup cache is
             // retired — runtime + model are now resolved fresh from `ai_agents` on every
