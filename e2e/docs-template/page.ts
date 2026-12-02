@@ -31,12 +31,15 @@
 //     "Prerequisite:" line (no box, no special class -- none exists).
 //     `renderInlineProse`'s existing `**bold**` convention already
 //     produces this shape with zero new code.
-//   - Fork line (unexercised today -- create-an-agent's six steps have
-//     no fork): plain `<p>` with a normal in-prose `<a href>` (matches
+//   - Fork line: plain `<p>` with a normal in-prose `<a href>` (matches
 //     how every other docs page links elsewhere, e.g.
 //     getting-started/+page.svelte:97-104) or plain "(coming soon)" text
 //     if the target isn't a known page yet. No `.d-fork` class -- it
-//     doesn't exist anywhere on the site.
+//     doesn't exist anywhere on the site. #470 Coverage PR 1 (§25.13 rule
+//     18): a step's `fork` is now an array -- one `<p>` per entry, so a
+//     step that forks to more than one sibling journey (e.g.
+//     `create-an-agent`'s `'agent-created'` step) gets one link line per
+//     sibling, each resolved against `knownJourneys` independently.
 //   - ONE `<style>` block: `.d-shot` (used by every docs page for its
 //     step screenshots) has no global CSS anywhere in
 //     `src/lib/styles/docs.css` -- its only CSS source on the entire
@@ -60,7 +63,7 @@
 // screenshots the rendered result as proof, but never commits/pushes to
 // that repo.
 import { escapeHtmlAttr, escapeHtmlText, renderInlineProse, stripTrailingPeriod } from './render-prose.ts';
-import type { JourneyManifest } from '../journeys/_runner.ts';
+import type { JourneyFork, JourneyManifest } from '../journeys/_runner.ts';
 
 /**
  * Copied character-for-character from
@@ -85,24 +88,38 @@ const D_SHOT_STYLE_BLOCK = [
 ].join('\n');
 
 /**
- * Renders one step's `fork` field (§25.13 rule 10's manifest mechanism)
- * as a plain paragraph after that step's caption -- no `.d-fork` class,
- * since none exists anywhere on the site (see this file's header
- * comment). `knownJourneys` is the set of journey names resolvable to a
- * real page *in this run* -- not a directory listing (this PR's own
- * determinism rule forbids `fs.readdir`), just the explicit set the
- * caller already knows about. When the fork's target isn't in that set,
- * this renders the label as plain text with "(coming soon)", never a
- * link to a route that would 404 -- Matt's ruling on #470.
- *
- * Not exercised by real fork data today: create-an-agent's six steps have
- * no fork (confirmed against every step in create-an-agent.journey.ts).
+ * Renders ONE `JourneyFork` entry (§25.13 rule 10's manifest mechanism) as
+ * a plain paragraph -- no `.d-fork` class, since none exists anywhere on
+ * the site (see this file's header comment). `knownJourneys` is the set of
+ * journey names resolvable to a real page *in this run* -- supplied by
+ * the caller (`generate.ts`'s `main()`, which now discovers every journey
+ * that produced a manifest in this run, not just the one being rendered --
+ * see that file's `discoverKnownJourneys`), never read directly by this
+ * file. When the fork's target isn't in that set, this renders the label
+ * as plain text with "(coming soon)", never a link to a route that would
+ * 404 -- Matt's ruling on #470.
  */
-function renderForkLine(fork: { journey: string; label: string }, knownJourneys: ReadonlySet<string>): string {
+function renderForkLine(fork: JourneyFork, knownJourneys: ReadonlySet<string>): string {
   if (knownJourneys.has(fork.journey)) {
     return `  <p>→ <a href="/docs/${escapeHtmlAttr(fork.journey)}">${escapeHtmlText(fork.label)}</a></p>`;
   }
   return `  <p>→ ${escapeHtmlText(fork.label)} (coming soon)</p>`;
+}
+
+/**
+ * Renders EVERY entry of a step's `fork` array (§25.13 rule 18 -- a step
+ * can link to more than one sibling journey, e.g. `create-an-agent`'s
+ * `'agent-created'` step forking to both `answer-a-few-questions` (this
+ * PR) and `upload-documents` (PR 2)), one paragraph per entry, each
+ * resolved against the SAME `knownJourneys` set independently -- one
+ * sibling can be a live link while another still reads "(coming soon)"
+ * in the same run.
+ *
+ * First real exercise of either `renderForkLine` or this function:
+ * `create-an-agent`'s six steps had no fork at all before this PR.
+ */
+function renderForkLines(forks: JourneyFork[], knownJourneys: ReadonlySet<string>): string[] {
+  return forks.map((fork) => renderForkLine(fork, knownJourneys));
 }
 
 /**
@@ -158,7 +175,7 @@ export function renderPageSvelte(manifest: JourneyManifest, slug: string, knownJ
     lines.push(`  />`);
     lines.push(`  <p>${renderInlineProse(step.caption)}</p>`);
     if (step.fork !== undefined) {
-      lines.push(renderForkLine(step.fork, knownJourneys));
+      lines.push(...renderForkLines(step.fork, knownJourneys));
     }
     lines.push('');
   }

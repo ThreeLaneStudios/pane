@@ -43,10 +43,23 @@
 // determinism notes. Running this script twice against the same
 // manifest + images produces byte-identical `+page.svelte` output
 // (re-verified for this PR's markup rewrite; see PR description).
+//
+// #470 Coverage PR 1 (§25.13 rule 18): `knownJourneys` (passed to
+// `renderPageSvelte` below) now comes from `discoverKnownJourneys`
+// (`known-journeys.ts`) -- it DOES read `journeysOutputDir`'s directory
+// listing, deliberately, because "every journey that produced a
+// manifest in this run" has no other source of truth to read instead of
+// a directory listing. Still deterministic PER RUN: within one
+// invocation of the publish loop, every journey's `runJourney` call
+// (and therefore its manifest.json) completes before this script is
+// called even once, so the set this reads is already fixed by the time
+// any of this script's several per-journey invocations run -- see
+// `known-journeys.ts`'s own header comment for the full reasoning.
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { renderPageSvelte } from './page.ts';
+import { discoverKnownJourneys } from './known-journeys.ts';
 import type { JourneyManifest } from '../journeys/_runner.ts';
 
 function parseCliArgs(argv: string[]): { manifestPath: string; slug: string; outDir: string } {
@@ -71,12 +84,14 @@ function main(): void {
   const manifest: JourneyManifest = JSON.parse(manifestRaw);
   const manifestDir = path.dirname(manifestPath);
 
-  // The only journey known to resolve to a real page in this run is the
-  // one being rendered itself -- no second journey exists yet (confirmed:
-  // e2e/journeys/ has exactly one *.journey.ts file today). Not a
-  // directory listing; a literal one-element set built from the manifest
-  // that was just parsed.
-  const knownJourneys = new Set<string>([manifest.journey]);
+  // #470 Coverage PR 1 fix (§25.13 rule 18): every journey that produced
+  // a manifest.json in this run, not just this one -- see
+  // `discoverKnownJourneys`'s own header comment above for why the old
+  // one-element set was wrong. `manifestDir`'s parent is
+  // `e2e/journeys-output/` itself (`manifestDir` is
+  // `e2e/journeys-output/<journey-name>/`, the exact shape `_runner.ts`'s
+  // `runJourney` writes).
+  const knownJourneys = discoverKnownJourneys(path.dirname(manifestDir));
 
   fs.mkdirSync(outDir, { recursive: true });
 
