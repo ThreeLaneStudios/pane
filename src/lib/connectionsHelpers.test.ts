@@ -1,0 +1,225 @@
+import { describe, it, expect } from 'vitest';
+import {
+  normalizeConnectionName,
+  connectionBadge,
+  lastUsedLabel,
+  lastUsedPhrase,
+  formatDate,
+  activityTimeLabel,
+  toolMatchesQuickFilter,
+  filterTools,
+  autoKeyNamePreview,
+  type QuickFilter,
+} from './connectionsHelpers';
+import type { ConnectionSummary, ConnectionToolRow } from './types';
+
+/**
+ * §41 build PR 2 (#553) — pure-logic helpers behind the 16 connections
+ * screens. Red-first: this file was written and run against a
+ * not-yet-created `./connectionsHelpers` module (a hard import-time
+ * failure, the loudest possible red) before `connectionsHelpers.ts`
+ * existed at all; every test below failed with "Cannot find module"
+ * before the implementation was added.
+ */
+
+function tool(overrides: Partial<ConnectionToolRow> = {}): ConnectionToolRow {
+  return {
+    remote_name: overrides.pane_name ?? 'search_issues',
+    pane_name: 'search_issues',
+    description: 'Search issues and pull requests across repositories.',
+    label: 'reads',
+    label_source: 'service',
+    enabled: true,
+    changed: false,
+    ...overrides,
+  };
+}
+
+function conn(overrides: Partial<ConnectionSummary> = {}): ConnectionSummary {
+  return {
+    id: 'c1',
+    name: 'GitHub',
+    slug: 'github',
+    url: 'https://api.githubcopilot.com',
+    origin: 'https://api.githubcopilot.com',
+    auth_type: 'api_key',
+    enabled: true,
+    status: 'connected',
+    last_error: null,
+    created_at: '2026-11-30 10:00:00',
+    last_used_at: null,
+    secret_name: 'GitHub token (agent)',
+    tool_count: 42,
+    changed_tool_count: 0,
+    ...overrides,
+  };
+}
+
+describe('normalizeConnectionName (ruling 10 — same rules as secret names)', () => {
+  it('trims whitespace', () => {
+    expect(normalizeConnectionName('  GitHub  ')).toEqual({ ok: true, value: 'GitHub' });
+  });
+
+  it('rejects empty-after-trim', () => {
+    const r = normalizeConnectionName('   ');
+    expect(r.ok).toBe(false);
+  });
+
+  it('caps at 80 characters', () => {
+    const r = normalizeConnectionName('x'.repeat(200));
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.length).toBe(80);
+  });
+});
+
+describe('connectionBadge', () => {
+  it('shows "Off" (grey) when enabled is false, regardless of status', () => {
+    const b = connectionBadge(conn({ enabled: false, status: 'connected' }));
+    expect(b.text).toBe('Off');
+  });
+
+  it('shows "Connected" (teal) when enabled and status connected', () => {
+    const b = connectionBadge(conn({ enabled: true, status: 'connected' }));
+    expect(b.text).toBe('Connected');
+  });
+
+  it('shows "Needs key" (amber) for needs_reauth', () => {
+    const b = connectionBadge(conn({ status: 'needs_reauth' }));
+    expect(b.text).toBe('Needs key');
+  });
+
+  it('shows "Error" (red) for error', () => {
+    const b = connectionBadge(conn({ status: 'error' }));
+    expect(b.text).toBe('Error');
+  });
+});
+
+describe('lastUsedLabel', () => {
+  it('reads "never" when null', () => {
+    expect(lastUsedLabel(null, new Date('2026-12-01T18:00:00Z'))).toBe('never');
+  });
+
+  it('reads a relative time under 24 hours', () => {
+    // 2 hours before "now".
+    expect(lastUsedLabel('2026-12-01 16:00:00', new Date('2026-12-01T18:00:00Z'))).toBe('2 hours ago');
+  });
+
+  it('reads an absolute date at or beyond 24 hours', () => {
+    expect(lastUsedLabel('2026-11-12 10:00:00', new Date('2026-12-01T18:00:00Z'))).toBe('Nov 12, 2026');
+  });
+});
+
+describe('lastUsedPhrase', () => {
+  it('renders "Last used: never" — WITH a colon — when there is no last-used timestamp', () => {
+    // Design quirk, verified against every "never" occurrence in
+    // connections-design.html's connections screens (not the secrets
+    // screens, which are a different, always-colon pattern already
+    // covered by SecretsPanel's own literal copy).
+    expect(lastUsedPhrase(null, new Date('2026-12-01T18:00:00Z'))).toBe('Last used: never');
+  });
+
+  it('renders "Last used <relative time>" — NO colon — for a real timestamp under 24 hours old', () => {
+    expect(lastUsedPhrase('2026-12-01 16:00:00', new Date('2026-12-01T18:00:00Z'))).toBe('Last used 2 hours ago');
+  });
+
+  it('renders "Last used <absolute date>" — NO colon — for a real timestamp 24+ hours old', () => {
+    expect(lastUsedPhrase('2026-11-12 10:00:00', new Date('2026-12-01T18:00:00Z'))).toBe('Last used Nov 12, 2026');
+  });
+});
+
+describe('formatDate', () => {
+  it('always renders an absolute date, never relative', () => {
+    expect(formatDate('2026-11-30 10:00:00')).toBe('Nov 30, 2026');
+  });
+});
+
+describe('activityTimeLabel', () => {
+  // Stored timestamps are UTC (SQLite's datetime('now'), per
+  // `parseStoredTimestamp`'s own doc comment). `activityTimeLabel` itself
+  // intentionally renders via `.toLocaleTimeString()`/`.toDateString()`
+  // with no explicit `timeZone` — correct production behavior (show the
+  // user their OWN device's wall clock). A fixed expected string like
+  // "Today, 1:42 PM" is therefore only ever correct under ONE specific
+  // TZ: this file's previous version assumed America/New_York, which
+  // happens to match a local dev machine but not CI's actual TZ=UTC (the
+  // default for every frontend suite in CI, per `utils/time.test.ts`'s
+  // own C44 doc comment) — so it passed locally while failing in CI from
+  // the commit that introduced it (`96ef623`) until this fix.
+  //
+  // Pinning `process.env.TZ` mid-test isn't reliable here either —
+  // Vitest's jsdom worker pool doesn't reliably pick up a reassignment
+  // once `Date`/`Intl` has already been touched in that worker, same
+  // reasoning `NotificationPanel.relativeTime.test.ts` documents. Instead:
+  // derive the expected time-of-day SUFFIX via the exact same
+  // `toLocaleTimeString` call `activityTimeLabel` itself makes, so the
+  // assertion is correct under whatever TZ actually runs it (CI's UTC,
+  // a contributor's local TZ, anything) — only the "Today"/"Yesterday"
+  // PREFIX logic (the thing this test actually exists to check) is
+  // hardcoded, because day-boundary labeling is what's under test, not
+  // locale time formatting (`Intl`'s own concern, not this function's).
+  const now = new Date('2026-12-01T18:42:00Z');
+  // Matches parseStoredTimestamp's own UTC-assumed parse of the naive
+  // (no 'Z'/offset) SQLite string passed to activityTimeLabel below —
+  // NOT a plain `new Date('2026-11-30 21:18:00')`, which V8 parses as
+  // LOCAL time for a non-ISO string and would silently disagree with
+  // what the function under test actually computes internally.
+  const yesterday = new Date('2026-11-30T21:18:00Z');
+
+  function timeOfDay(d: Date): string {
+    return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  }
+
+  it('labels same-day entries "Today, h:mm AM/PM"', () => {
+    expect(activityTimeLabel('2026-12-01 18:42:00', now)).toBe(`Today, ${timeOfDay(now)}`);
+  });
+
+  it('labels the previous calendar day "Yesterday, h:mm AM/PM"', () => {
+    expect(activityTimeLabel('2026-11-30 21:18:00', now)).toBe(`Yesterday, ${timeOfDay(yesterday)}`);
+  });
+});
+
+describe('toolMatchesQuickFilter / filterTools (ruling 19 — no bulk on/off)', () => {
+  const tools: ConnectionToolRow[] = [
+    tool({ pane_name: 'search_issues', label: 'reads', description: 'Search issues and pull requests across repositories.' }),
+    tool({ pane_name: 'create_issue', label: 'acts', changed: true, description: 'Open a new issue in a repository.' }),
+    tool({ pane_name: 'delete_branch', label: 'deletes', description: 'Delete a branch from a repository.' }),
+    tool({ pane_name: 'merge_pull_request', label: 'acts', enabled: false, description: 'Merge a pull request.' }),
+  ];
+
+  it.each<[QuickFilter, string[]]>([
+    ['all', ['search_issues', 'create_issue', 'delete_branch', 'merge_pull_request']],
+    ['reads', ['search_issues']],
+    ['acts', ['create_issue', 'merge_pull_request']],
+    ['deletes', ['delete_branch']],
+    ['off', ['merge_pull_request']],
+    ['changed', ['create_issue']],
+  ])('quick filter %s selects the right tools', (filter, expected) => {
+    const matched = tools.filter((t) => toolMatchesQuickFilter(t, filter)).map((t) => t.pane_name);
+    expect(matched).toEqual(expected);
+  });
+
+  it('filterTools combines the text filter with the quick filter (both must match)', () => {
+    const result = filterTools(tools, 'issue', 'acts');
+    expect(result.map((t) => t.pane_name)).toEqual(['create_issue']);
+  });
+
+  it('filterTools text search matches the description too, case-insensitively', () => {
+    const result = filterTools(tools, 'MERGE A PULL', 'all');
+    expect(result.map((t) => t.pane_name)).toEqual(['merge_pull_request']);
+  });
+});
+
+describe('autoKeyNamePreview (ruling 12 — client-side preview only; backend re-derives/re-checks)', () => {
+  it('previews "<Connection name> key" with no existing collisions', () => {
+    expect(autoKeyNamePreview('GitHub', [])).toBe('GitHub key');
+  });
+
+  it('collides to " key 2", " key 3" against already-known secret names', () => {
+    expect(autoKeyNamePreview('GitHub', ['GitHub key'])).toBe('GitHub key 2');
+    expect(autoKeyNamePreview('GitHub', ['GitHub key', 'GitHub key 2'])).toBe('GitHub key 3');
+  });
+
+  it('collision check is case-insensitive, matching secret-name uniqueness rules', () => {
+    expect(autoKeyNamePreview('GitHub', ['github key'])).toBe('GitHub key 2');
+  });
+});

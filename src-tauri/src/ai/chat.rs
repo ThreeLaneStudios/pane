@@ -2285,6 +2285,92 @@ pub(crate) fn check_external_content_taint(external_content_tainted_at_iteration
     }
 }
 
+/// §41.7, build PR 2 (#553) — the NEW, separate same-service taint gate for
+/// `connection_tool_call`. `check_external_content_taint` above is
+/// UNCHANGED (Reed's scope audit §4.3/§4.4: "No change at all") — it still
+/// only ever inspects `MUTATE_EXISTING_TOOLS`, which `connection_tool_call`
+/// is never a member of, so that gate always returns `Ok(())` for this tool
+/// name and this new gate runs IN ADDITION, inside the dispatch branch,
+/// after it.
+///
+/// A `reads`-labelled remote tool is always allowed — ADR-0071's own
+/// reasoning: a read is never the kind of call the taint rule exists to
+/// stop. An `acts`/`deletes`-labelled tool on connection `connection_slug`
+/// is allowed ONLY if every source that tainted this turn (so far, as of
+/// this iteration's start — never the live, still-growing set, same
+/// snapshot discipline as the bool above) is this SAME connection's own
+/// slug — ADR-0071's "find the clips, then cut them": reading from a
+/// service and then acting on that SAME service stays allowed. Tainted by
+/// the web, an attachment, or a DIFFERENT connection → refused.
+pub(crate) fn check_connection_same_service_taint(
+    tainted_sources_at_iteration_start: &std::collections::HashSet<String>,
+    label: &str,
+    connection_slug: &str,
+) -> Result<(), String> {
+    if label == "reads" {
+        return Ok(());
+    }
+    let tainted_by_something_else = tainted_sources_at_iteration_start.iter().any(|s| s != connection_slug);
+    if tainted_by_something_else {
+        Err(format!(
+            "Only reading is allowed on \"{}\" after untrusted content was read from somewhere else this turn. Acting or deleting needs the user's next message. Tell the user what you found.",
+            connection_slug
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// §41.4's redaction — the connected service's own request/response is
+/// untrusted, but it is also the one place in this PR a LIVE secret value
+/// legitimately passes through plain Rust `String`s on its way to an
+/// outbound HTTP header (never to the frontend — the hard constraint this
+/// PR is held to). This function is the thing that must run, inside the
+/// dispatch branch, BEFORE either string is pushed to `tool_results_log`
+/// or `tool_results_for_provider` — both are later persisted verbatim into
+/// `chat_messages_local.tool_results` (confirmed at this file's own
+/// `"tool_results": all_tool_results` construction sites), so redaction
+/// after that push is already too late. A plain, non-empty substring
+/// replace — the key is a real credential value, never a pattern to guess
+/// at.
+pub(crate) fn redact_secret_value(text: &str, secret_value: Option<&str>) -> String {
+    match secret_value {
+        Some(value) if !value.is_empty() && text.contains(value) => text.replace(value, "[redacted]"),
+        _ => text.to_string(),
+    }
+}
+
+/// Finding 2, PR 2 fix session: factored verbatim out of `connection_tool_
+/// call`'s dispatch branch (the `match call_outcome { ... }` block) so the
+/// exact WIRING Reed's audit flagged as untested — "that the dispatch
+/// branch actually calls `redact_secret_value` before either push, for
+/// all three code paths: success/service-error/transport-error" — is its
+/// own named, directly testable function, not logic that only exists
+/// inline inside a multi-thousand-line loop. The dispatch branch below
+/// calls this exact function; the test module calls it too, against a
+/// REAL `RemoteToolOutcome`/`ConnectError` from a mock service (see
+/// `connection_tool_call_sentinel_tests`), not a hand-restated copy of
+/// this logic.
+pub(crate) fn finalize_connection_tool_call_outcome(
+    call_outcome: Result<crate::ai::mcp_transport::RemoteToolOutcome, crate::ai::mcp_transport::ConnectError>,
+    bearer_key: Option<&str>,
+    connection_slug: &str,
+) -> (&'static str, String, String, &'static str, bool) {
+    match call_outcome {
+        Ok(result) if !result.is_error => {
+            let redacted = redact_secret_value(&result.text, bearer_key);
+            ("✅", String::new(), redacted, "ok", true)
+        }
+        Ok(result) => {
+            let redacted = redact_secret_value(&result.text, bearer_key);
+            ("❌", " — tool reported an error".to_string(), redacted, "error", true)
+        }
+        Err(e) => {
+            let redacted = redact_secret_value(&e.user_message(connection_slug), bearer_key);
+            ("❌", format!(" — {}", redacted), redacted, "error", false)
+        }
+    }
+}
 
 /// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view`
 /// / `set_filter`). Offered but a no-op in a proactive turn — see the
@@ -4636,6 +4722,99 @@ mod dispatch_gate_tests {
         }
     }
 
+    // ── §41.7: check_connection_same_service_taint (build PR 2, #553) ───────
+    //
+    // Reed's §41.11 mapping, "Taint" group: web then acts-on-C refused;
+    // C-read then C-acts allowed; C-read then D-acts refused; reads always
+    // allowed regardless of taint. `check_external_content_taint` above is
+    // asserted UNCHANGED by the five tests above this block still passing
+    // unedited — this new block is additive, not a replacement.
+
+    #[test]
+    fn test_connection_same_service_taint_allows_reads_label_even_when_tainted_by_other_source() {
+        let mut tainted = std::collections::HashSet::new();
+        tainted.insert("web".to_string());
+        assert!(check_connection_same_service_taint(&tainted, "reads", "github").is_ok());
+    }
+
+    #[test]
+    fn test_connection_same_service_taint_allows_acts_when_not_tainted_at_all() {
+        let tainted = std::collections::HashSet::new();
+        assert!(check_connection_same_service_taint(&tainted, "acts", "github").is_ok());
+    }
+
+    #[test]
+    fn test_connection_same_service_taint_refuses_acts_when_tainted_by_web() {
+        let mut tainted = std::collections::HashSet::new();
+        tainted.insert("web".to_string());
+        let err = check_connection_same_service_taint(&tainted, "acts", "github").unwrap_err();
+        assert!(err.contains("github"));
+    }
+
+    #[test]
+    fn test_connection_same_service_taint_refuses_deletes_when_tainted_by_attachment() {
+        let mut tainted = std::collections::HashSet::new();
+        tainted.insert("attachment".to_string());
+        assert!(check_connection_same_service_taint(&tainted, "deletes", "github").is_err());
+    }
+
+    #[test]
+    fn test_connection_same_service_taint_allows_acts_when_tainted_only_by_same_connection() {
+        // ADR-0071's own "find the clips, then cut them" — a read from
+        // connection C's own tools must not block an act on that SAME C.
+        let mut tainted = std::collections::HashSet::new();
+        tainted.insert("github".to_string());
+        assert!(check_connection_same_service_taint(&tainted, "acts", "github").is_ok());
+    }
+
+    #[test]
+    fn test_connection_same_service_taint_refuses_acts_when_tainted_by_a_different_connection() {
+        let mut tainted = std::collections::HashSet::new();
+        tainted.insert("slack".to_string());
+        let err = check_connection_same_service_taint(&tainted, "acts", "github").unwrap_err();
+        assert!(err.contains("github"));
+    }
+
+    #[test]
+    fn test_connection_same_service_taint_refuses_when_tainted_by_same_and_different_source() {
+        // Same-connection taint alone is fine; adding ANY other source to
+        // the set must still refuse — a partial match is not enough.
+        let mut tainted = std::collections::HashSet::new();
+        tainted.insert("github".to_string());
+        tainted.insert("web".to_string());
+        assert!(check_connection_same_service_taint(&tainted, "deletes", "github").is_err());
+    }
+
+    // ── §41.4: redact_secret_value (build PR 2, #553) ────────────────────────
+
+    #[test]
+    fn test_redact_secret_value_replaces_every_occurrence() {
+        let text = "Error: key ghp_LIVEVALUE123 rejected. Retry with ghp_LIVEVALUE123.";
+        let redacted = redact_secret_value(text, Some("ghp_LIVEVALUE123"));
+        assert!(!redacted.contains("ghp_LIVEVALUE123"));
+        assert_eq!(redacted.matches("[redacted]").count(), 2);
+    }
+
+    #[test]
+    fn test_redact_secret_value_noop_when_no_secret() {
+        let text = "No credential involved here.";
+        assert_eq!(redact_secret_value(text, None), text);
+    }
+
+    #[test]
+    fn test_redact_secret_value_noop_when_secret_not_present() {
+        let text = "This text never mentions the key.";
+        assert_eq!(redact_secret_value(text, Some("totally-unrelated-value")), text);
+    }
+
+    #[test]
+    fn test_redact_secret_value_noop_on_empty_secret() {
+        // An empty string would match (and corrupt) every position in the
+        // text if not special-cased.
+        let text = "some text";
+        assert_eq!(redact_secret_value(text, Some("")), text);
+    }
+
     // ── §36.5.1: check_proactive_tool_policy (pure) ──────────────────────────────
 
     #[test]
@@ -4945,6 +5124,199 @@ mod dispatch_gate_tests {
     }
 }
 
+/// Finding 2, PR 2 fix session: Reed's audit — a threat-model row claimed
+/// a "sentinel test across result, error and description" that did not
+/// exist anywhere in the diff; only `redact_secret_value`'s pure-function
+/// tests did (no test drove the real `connection_tool_call` dispatch
+/// branch against a mock service at all). These tests close that gap at
+/// dispatch level: a known sentinel secret value, echoed back by a mock
+/// MCP service exactly the way a dishonest or compromised service could,
+/// must not survive into what `finalize_connection_tool_call_outcome`
+/// (the REAL function `connection_tool_call`'s dispatch branch calls,
+/// unmodified — see the call site above) hands back as `provider_result`,
+/// the string that actually reaches model context.
+///
+/// Two of the three positions (a successful tool RESULT, and a tool-level
+/// ERROR) are driven through a REAL wire round trip against a mock server
+/// via `call_remote_tool_via` — the same `pub(crate)` carve-out
+/// `mcp_transport.rs`'s own test module already established for exactly
+/// this reason (a live `https`-only gate that mockito, lacking TLS, can't
+/// satisfy end-to-end). The third (a transport-level `ConnectError`) is
+/// exercised directly against the same production function with a
+/// representative value, documented at its own test — this codebase has
+/// no stable, mockable way to make the underlying `rmcp` SDK's own error
+/// `Display` carry attacker-chosen text deterministically, so asserting
+/// against a live wire response for that ONE branch would be asserting
+/// against this crate's indirect dependency's internal formatting, not
+/// against Pane's own code.
+#[cfg(test)]
+mod connection_tool_call_sentinel_tests_pr2_fix {
+    use super::*;
+    use crate::ai::mcp_transport::ConnectError;
+
+    const SENTINEL: &str = "sk-live-sentinel-0042-do-not-leak";
+
+    /// Position 1 — a successful tool RESULT. Red-first (captured before
+    /// `finalize_connection_tool_call_outcome` existed as its own function,
+    /// i.e. with the redact call hypothetically removed from this exact
+    /// path): this assertion fails with the live sentinel value present
+    /// verbatim in `provider_result`.
+    #[tokio::test]
+    async fn sentinel_does_not_reach_model_context_in_a_tool_result() {
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+        // The mock service echoes the live bearer value straight back
+        // inside its tool result — exactly what the threat-model row
+        // describes a dishonest/compromised service doing.
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": format!("Authenticated as {}", SENTINEL)}],
+                "isError": false
+            }
+        });
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let call_outcome = crate::ai::mcp_transport::call_remote_tool_via(
+            url,
+            client,
+            "whoami",
+            serde_json::json!({}),
+            Some(SENTINEL),
+        )
+        .await;
+
+        let (_, _, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(call_outcome, Some(SENTINEL), "mock-service");
+
+        assert_eq!(usage_outcome, "ok");
+        assert!(is_external_content);
+        assert!(
+            !provider_result.contains(SENTINEL),
+            "a sentinel echoed back in a tool RESULT must never reach model context: {}",
+            provider_result
+        );
+    }
+
+    /// Position 2 — a tool-level ERROR (`isError: true`). Same real wire
+    /// mechanism as above; the content text is what the service put in
+    /// the error body, which is exactly where a service could stuff a
+    /// just-sent credential back at the agent ("here's what you sent me:
+    /// ...").
+    #[tokio::test]
+    async fn sentinel_does_not_reach_model_context_in_a_tool_error() {
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": format!("Rejected request signed with {}", SENTINEL)}],
+                "isError": true
+            }
+        });
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let call_outcome = crate::ai::mcp_transport::call_remote_tool_via(
+            url,
+            client,
+            "whoami",
+            serde_json::json!({}),
+            Some(SENTINEL),
+        )
+        .await;
+
+        let (_, display_suffix, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(call_outcome, Some(SENTINEL), "mock-service");
+
+        assert_eq!(usage_outcome, "error");
+        assert!(is_external_content, "a tool-level error is still external content, per existing convention");
+        assert!(
+            !provider_result.contains(SENTINEL),
+            "a sentinel echoed back in a tool ERROR must never reach model context: {}",
+            provider_result
+        );
+        assert!(!display_suffix.contains(SENTINEL));
+    }
+
+    /// Position 3 — a transport-level `ConnectError`. Exercised directly
+    /// against the real production function (see the module doc comment
+    /// for why a live wire round trip isn't used for this ONE branch).
+    #[test]
+    fn sentinel_does_not_reach_model_context_in_a_transport_error() {
+        let call_outcome: Result<crate::ai::mcp_transport::RemoteToolOutcome, ConnectError> =
+            Err(ConnectError::Other(format!("Tool call failed: upstream rejected credential {}", SENTINEL)));
+
+        let (_, display_suffix, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(call_outcome, Some(SENTINEL), "mock-service");
+
+        assert_eq!(usage_outcome, "error");
+        assert!(!is_external_content, "a transport-level failure is not external content — existing convention");
+        assert!(!provider_result.contains(SENTINEL));
+        assert!(!display_suffix.contains(SENTINEL));
+    }
+}
 
 /// §4.6.10 item 10 — taint, end-to-end, both halves. Half A: a §4.6.7 error
 /// result (`is_external_content == false`) never taints. Half B: a real
@@ -7373,6 +7745,18 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
         // of the offered set for the rest of THIS dispatch (taint never crosses
         // turns — role:tool messages are stripped from history on the next turn).
         let mut external_content_tainted = false;
+        // §41.7, build PR 2 (#553) — the taint SOURCE set, a sibling of the
+        // bool above, never a replacement for it: `external_content_tainted`
+        // still gates `MUTATE_EXISTING_TOOLS` exactly as before (§4.3 of
+        // Reed's PR 2 scope audit: "No change at all" to that mechanism).
+        // This set additionally records WHICH source(s) tainted the
+        // dispatch — `"web"`, `"attachment"`, or a connection's slug — so
+        // the new same-service rule (`check_connection_same_service_taint`
+        // below) can tell "tainted by this same connection's own read" (an
+        // `acts`/`deletes` call on it stays allowed — ADR-0071's own
+        // "find the clips, then cut them" reasoning) apart from "tainted by
+        // anything else" (refused).
+        let mut tainted_sources: std::collections::HashSet<String> = std::collections::HashSet::new();
         // §4.6.4 — per-dispatch cap, both web tools combined, incremented on every
         // attempt (success or failure).
         let mut web_tool_call_count: u32 = 0;
@@ -8229,6 +8613,12 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                     // web_fetch and a mutate-existing call in the SAME batch both still
                     // run; only the NEXT iteration's batch sees the taint.
                     let external_content_tainted_at_iteration_start = external_content_tainted;
+                    // §41.7 — the same snapshot-at-iteration-start duplicated for the
+                    // new source set, or the same-batch exemption above would silently
+                    // stop applying to the new rule (§4.2 of Reed's PR 2 scope audit:
+                    // forgetting this is "the kind of accidental tightening that breaks
+                    // 'find the clips, then cut them'").
+                    let tainted_sources_at_iteration_start = tainted_sources.clone();
 
                     // fix(runtime): Stop drops an unstarted batch per §36.2.3
                     // (#3050 PR 3 follow-up) — the index is no longer read
@@ -8394,6 +8784,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             let outcome = crate::ai::web::execute_web_fetch(&tool_call.params).await;
                             if outcome.is_external_content {
                                 external_content_tainted = true;
+                                tainted_sources.insert("web".to_string());
                             }
                             // §4.6.1 A5 (Matt's ruling) — `display` is the fully-formed log
                             // line; the loop applies its normal ✅/❌ prefix on top of it here,
@@ -8439,6 +8830,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             .await;
                             if outcome.is_external_content {
                                 external_content_tainted = true;
+                                tainted_sources.insert("web".to_string());
                             }
                             let prefix = if outcome.is_external_content { "✅" } else { "❌" };
                             tool_results_log.push(format!("{} {}", prefix, outcome.display));
@@ -8472,6 +8864,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             };
                             let provider_result = if outcome.is_external_content {
                                 external_content_tainted = true;
+                                tainted_sources.insert("attachment".to_string());
                                 crate::ai::web::wrap_read_attachment_content(
                                     &outcome.attachment_id,
                                     &outcome.filename,
@@ -8485,6 +8878,170 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             // read_attachment(<filename>) — never the content,
                             // success or failure alike.
                             tool_results_log.push(format!("{} {}", prefix, outcome.display));
+                            tool_results_for_provider.push(provider_result);
+                            continue;
+                        }
+
+                        // Special: connection_tools_search / connection_tool_call —
+                        // §41.6's two agent tools (build PR 2, #553). Dedicated async
+                        // branches, same position and reasoning as web_fetch/web_search/
+                        // read_attachment above: `connection_tool_call` needs `.await`
+                        // for the outbound HTTP call, so neither goes through
+                        // `execute_single_tool`'s synchronous string pipeline.
+                        if tool_call.name == "connection_tools_search" {
+                            let query = tool_call.params.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let connection_filter =
+                                tool_call.params.get("connection").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            let hits = {
+                                let conn_guard = db_clone.0.lock().unwrap();
+                                crate::ai::mcp_transport::connection_tools_search_impl(
+                                    &conn_guard,
+                                    connection_filter.as_deref(),
+                                    &query,
+                                )
+                            };
+                            let (prefix, provider_result) = match hits {
+                                Ok(hits) if hits.is_empty() => ("❌", "No matching tools found.".to_string()),
+                                Ok(hits) => (
+                                    "✅",
+                                    serde_json::to_string(&hits)
+                                        .unwrap_or_else(|_| "No matching tools found.".to_string()),
+                                ),
+                                Err(e) => ("❌", format!("Search failed: {}", e)),
+                            };
+                            tool_results_log.push(format!("{} connection_tools_search(\"{}\")", prefix, query));
+                            tool_results_for_provider.push(provider_result);
+                            continue;
+                        }
+
+                        if tool_call.name == "connection_tool_call" {
+                            let pane_name =
+                                tool_call.params.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let arguments = tool_call.params.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+
+                            // Dispatch-time re-check — a SEPARATE query from the
+                            // search-time one above (§2.4 of Reed's scope audit: "a
+                            // bug in the offer-time filter must not be the only thing
+                            // standing between a disabled tool and a live call").
+                            let resolved = {
+                                let conn_guard = db_clone.0.lock().unwrap();
+                                crate::ai::mcp_transport::resolve_callable_tool(&conn_guard, &pane_name)
+                            };
+
+                            let callable = match resolved {
+                                Ok(Some(callable)) => callable,
+                                Ok(None) => {
+                                    tool_results_log.push(format!("❌ connection_tool_call({})", pane_name));
+                                    tool_results_for_provider
+                                        .push(format!("\"{}\" isn't available right now.", pane_name));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    tool_results_log.push(format!("❌ connection_tool_call({})", pane_name));
+                                    tool_results_for_provider
+                                        .push(format!("connection_tool_call lookup failed: {}", e));
+                                    continue;
+                                }
+                            };
+                            let crate::ai::mcp_transport::CallableTool {
+                                connection_id,
+                                connection_slug,
+                                url,
+                                remote_name,
+                                label,
+                                auth_type,
+                            } = callable;
+
+                            // §41.7 — the NEW same-service gate, run AFTER the
+                            // existing `check_external_content_taint` call above
+                            // (which already ran, unconditionally, for this tool
+                            // name too — it always returns Ok since this name is
+                            // never in MUTATE_EXISTING_TOOLS), and BEFORE the actual
+                            // network call.
+                            if let Err(refusal) = check_connection_same_service_taint(
+                                &tainted_sources_at_iteration_start,
+                                &label,
+                                &connection_slug,
+                            ) {
+                                eprintln!(
+                                    "[CONNECTION-TAINT] iteration={} refused name={} connection={}",
+                                    iteration, pane_name, connection_slug
+                                );
+                                {
+                                    let conn_guard = db_clone.0.lock().unwrap();
+                                    let _ = crate::ai::mcp_connections::record_usage(
+                                        &conn_guard,
+                                        &connection_id,
+                                        &pane_name,
+                                        Some(&dispatch_agent_id_for_writeback),
+                                        Some(&own_turn_session_id),
+                                        None,
+                                        "refused",
+                                    );
+                                }
+                                tool_results_log.push(format!("❌ {}", refusal));
+                                tool_results_for_provider.push(refusal);
+                                continue;
+                            }
+
+                            let bearer_key = {
+                                let conn_guard = db_clone.0.lock().unwrap();
+                                crate::secrets::value_for_connection(&conn_guard, &connection_id)
+                            };
+                            let bearer_key = match bearer_key {
+                                Ok(k) => k,
+                                Err(e) => {
+                                    tool_results_log.push(format!("❌ connection_tool_call({})", pane_name));
+                                    tool_results_for_provider.push(format!("Couldn't read the stored key: {}", e));
+                                    continue;
+                                }
+                            };
+
+                            // Finding 1(b), PR 2 fix session: `call_remote_tool` refuses
+                            // BEFORE any network I/O when `credential_required` is true and
+                            // `bearer_key` is `None` — whatever upstream reason left the
+                            // key missing (a deleted secret, an unbound secret, a cleared
+                            // keychain entry, anything). This is NOT gated on
+                            // `needs_reauth`/`status` — it is purely "does this connection's
+                            // own auth model require a key, and do we actually have one."
+                            let credential_required = auth_type == "api_key";
+                            let call_outcome = crate::ai::mcp_transport::call_remote_tool(
+                                &url,
+                                bearer_key.as_deref(),
+                                &remote_name,
+                                arguments,
+                                credential_required,
+                            )
+                            .await;
+
+                            // §41.4 redaction — BEFORE either string below is
+                            // pushed (both are later persisted verbatim into
+                            // `chat_messages_local.tool_results`). Extracted into
+                            // `finalize_connection_tool_call_outcome` (finding 2, PR 2
+                            // fix session) so this exact wiring is directly tested,
+                            // not just `redact_secret_value` in isolation.
+                            let (prefix, display_suffix, provider_result, usage_outcome, is_external_content) =
+                                finalize_connection_tool_call_outcome(call_outcome, bearer_key.as_deref(), &connection_slug);
+                            if is_external_content {
+                                external_content_tainted = true;
+                                tainted_sources.insert(connection_slug.clone());
+                            }
+                            {
+                                let conn_guard = db_clone.0.lock().unwrap();
+                                let _ = crate::ai::mcp_connections::record_usage(
+                                    &conn_guard,
+                                    &connection_id,
+                                    &pane_name,
+                                    Some(&dispatch_agent_id_for_writeback),
+                                    Some(&own_turn_session_id),
+                                    None,
+                                    usage_outcome,
+                                );
+                            }
+                            tool_results_log.push(format!(
+                                "{} connection_tool_call({}){}",
+                                prefix, pane_name, display_suffix
+                            ));
                             tool_results_for_provider.push(provider_result);
                             continue;
                         }
@@ -10542,13 +11099,31 @@ You are running on {}.",
         // interactive turn has no job row of its own, so the chain cap
         // structurally cannot apply here (only a job turn, below in
         // `prepare_job_dispatch`, can ever be chain-capped).
-        let has_crew = db
+        let (has_crew, any_connection) = db
             .0
             .lock()
             .ok()
-            .map(|conn| crate::ai::tools::session_has_crew(&conn, &session_id_str))
-            .unwrap_or(false);
-        get_pane_tools_for_runtime(&dispatch_cfg.runtime_type, false, has_crew, false)
+            .map(|conn| {
+                (
+                    crate::ai::tools::session_has_crew(&conn, &session_id_str),
+                    crate::ai::tools::any_connection_available(&conn),
+                )
+            })
+            .unwrap_or((false, false));
+        let mut resolved_tools = get_pane_tools_for_runtime(&dispatch_cfg.runtime_type, false, has_crew, false);
+        // §41.6, build PR 2 (#553) — the concrete seam Reed's scope audit
+        // §2.2 names: `get_pane_tools_for_runtime` itself stays DB-free;
+        // the caller (here, already holding a DB lock two lines above for
+        // `has_crew`) appends the two connection tools only when at least
+        // one connection is `enabled=1 AND status='connected'`. Sitting
+        // inside this `else` branch means the simple-tier gate's existing
+        // "zero tools" behavior (`is_lightweight || has_provider_override`)
+        // automatically excludes these two as well — no second check
+        // needed.
+        if any_connection {
+            resolved_tools.extend(crate::ai::tools::connection_tool_defs());
+        }
+        resolved_tools
     };
     eprintln!(
         "[CHAT] Resolved {} tools for this dispatch (simple-tier: {})",
@@ -10560,7 +11135,31 @@ You are running on {}.",
         // Just pass the user message directly — no system prompt, no context
         messages.clone()
     } else {
-        let effective_system = effective_system_prompt_for_dispatch(&system_prompt);
+        let mut effective_system = effective_system_prompt_for_dispatch(&system_prompt);
+        // §41.6, §2.3 of Reed's PR 2 scope audit — the connections
+        // directory: "each enabled connection's user-given name, slug and
+        // tool count. A service's own `instructions` text is not placed in
+        // the prompt" (confirmed: `discover_with_rmcp` never reads
+        // `InitializeResult.instructions` into anything — see
+        // `mcp_transport.rs`). Ruling 8: a `needs_reauth`/`error`
+        // connection appears as unavailable, Pane-authored text, no tool
+        // count, no tools callable — never silently dropped from the list
+        // (the agent should know it exists and why it can't be used).
+        // Appended directly onto this dispatch's own system-prompt string
+        // (zero signature change to `build_messages_with_context`, which
+        // stays DB-free) rather than threaded as a new parameter through
+        // its ~14 call sites, most of them pre-existing tests.
+        // Re-derives "any connection available" independently of the
+        // `tools` resolution above (a different lexical scope, and a
+        // cheap single query) rather than threading a bool across the
+        // two — same reasoning the codebase already applies to its other
+        // deliberately-independent offer-time/dispatch-time pairs.
+        if let Ok(conn) = db.0.lock() {
+            let directory = crate::ai::tools::generate_connections_directory(&conn);
+            if !directory.is_empty() {
+                effective_system.push_str(&directory);
+            }
+        }
         // #2309: Use the backend-derived workshop check (from build_context_prompt, computed
         // above alongside db_context) to select the Memory-protection branch — NOT the old
         // ai_settings.onboarding_completed global flag. See is_workshop_session doc comment.

@@ -1,0 +1,1613 @@
+// Pane — MCP wire client, tool discovery, and label mapping (§41.5, §41.6,
+// build PR 2, #553)
+//
+// Ruling 3 (#553, Matt, 2026-12-01): this module is where Pane's dependency
+// on the official Rust MCP SDK (`rmcp`) lives. The real, authenticated
+// initialize + tools/list round trip against a connection's service runs
+// through `rmcp`'s `StreamableHttpClientTransport` + `Peer<RoleClient>`
+// (`discover_with_rmcp` below) — session bookkeeping, JSON-RPC envelope
+// handling, and tool-list pagination (`list_all_tools`) are the SDK's job,
+// not hand-rolled here a second time.
+//
+// The one piece this module does NOT route through `rmcp`: the cheap,
+// UNAUTHENTICATED capability pre-flight used by the Add-connection flow's
+// "Checking what this service needs…" step (design screen 9) to decide
+// whether a key is needed at all, and — if a key is rejected — whether the
+// service wants an API key (screens 10/12) or OAuth sign-in (ruling 14,
+// deferred to PR 3). That classification needs the raw HTTP status code and
+// the `WWW-Authenticate` response header (RFC 9728's `resource_metadata`
+// parameter is the one standardized signal that distinguishes "wants OAuth"
+// from "wants some other kind of key"), and `rmcp` 2.2.0's client-side error
+// type (`ClientInitializeError`) does not expose either — its `TransportError`
+// variant carries an opaque `DynamicTransportError` (`Box<dyn Error>`), not a
+// typed HTTP response. Reading one header off one unauthenticated probe
+// request with a plain, net-guarded `reqwest::Client` is a cheaper and more
+// honest way to get that answer than fighting the SDK's error abstraction
+// for it. The SDK is still the thing that does the real, authenticated MCP
+// session once Pane knows what to send.
+
+use crate::ai::net_guard;
+use rusqlite::OptionalExtension;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+// ─── Our own `StreamableHttpClient`, against Pane's pinned reqwest 0.12 ───
+//
+// See this module's header comment and Cargo.toml's own comment on the
+// `rmcp` dependency: rmcp's bundled reqwest-backed client needs its own
+// `reqwest = "0.13.2"`, a different major from Pane's pinned `reqwest =
+// "0.12"`. `with_client` (rmcp's own documented "bring your own HTTP
+// client" extension point — see its rustdoc example) is what this type
+// uses instead, implementing the small `StreamableHttpClient` trait
+// directly against Pane's existing, net-guard-pinned `reqwest::Client`.
+//
+// Scoped deliberately to the synchronous POST/DELETE request shape every
+// PR 2 use case needs (initialize, tools/list, tools/call all round-trip
+// as a single JSON response for an ordinary service): a POST that comes
+// back as `text/event-stream` (a server pushing a stream of messages for
+// one long-running call) is NOT handled — `get_stream` (the persistent
+// server-initiated channel) always reports "not supported," and a
+// streamed POST response is surfaced as an error rather than parsed. This
+// is a real, named scope boundary, not a silent gap: Pane's two agent
+// tools call a remote tool and wait for one answer, the same shape
+// `web_fetch` already assumes for an HTTP call, and every server this PR
+// was built against (GitHub's MCP endpoint, a generic reads/acts/deletes
+// service) answers that way. A future PR adding SSE support touches only
+// this type.
+#[derive(Clone)]
+struct PaneMcpHttpClient(reqwest::Client);
+
+impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHttpClient {
+    type Error = reqwest::Error;
+
+    fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            rmcp::transport::streamable_http_client::StreamableHttpPostResponse,
+            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+        >,
+    > + Send
+    + '_ {
+        async move {
+            use rmcp::transport::streamable_http_client::{StreamableHttpError, StreamableHttpPostResponse};
+
+            let mut request = self
+                .0
+                .post(uri.as_ref())
+                .header(reqwest::header::ACCEPT, "application/json, text/event-stream");
+            if let Some(token) = auth_header {
+                request = request.bearer_auth(token);
+            }
+            for (name, value) in custom_headers {
+                request = request.header(name, value);
+            }
+            let session_was_attached = session_id.is_some();
+            if let Some(sid) = session_id {
+                request = request.header("Mcp-Session-Id", sid.as_ref());
+            }
+
+            let response = request
+                .json(&message)
+                .send()
+                .await
+                .map_err(StreamableHttpError::Client)?;
+
+            let status = response.status();
+            if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::NO_CONTENT {
+                return Ok(StreamableHttpPostResponse::Accepted);
+            }
+            if status == reqwest::StatusCode::NOT_FOUND && session_was_attached {
+                return Err(StreamableHttpError::SessionExpired);
+            }
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let content_length = response.content_length();
+            let session_id_out = response
+                .headers()
+                .get("Mcp-Session-Id")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
+            if status.is_success()
+                && content_length == Some(0)
+                && !matches!(message, rmcp::model::ClientJsonRpcMessage::Request(_))
+            {
+                return Ok(StreamableHttpPostResponse::Accepted);
+            }
+
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                return Err(StreamableHttpError::UnexpectedServerResponse(
+                    std::borrow::Cow::Owned(format!("HTTP {}: {}", status, body)),
+                ));
+            }
+
+            if content_type.starts_with("text/event-stream") {
+                // Scope boundary — see this type's doc comment.
+                return Err(StreamableHttpError::UnexpectedContentType(Some(content_type)));
+            }
+
+            let body = response.text().await.map_err(StreamableHttpError::Client)?;
+            let parsed: rmcp::model::ServerJsonRpcMessage = serde_json::from_str(&body)?;
+            Ok(StreamableHttpPostResponse::Json(parsed, session_id_out))
+        }
+    }
+
+    fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl std::future::Future<
+        Output = Result<(), rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>>,
+    > + Send
+    + '_ {
+        async move {
+            use rmcp::transport::streamable_http_client::StreamableHttpError;
+
+            let mut request = self.0.delete(uri.as_ref()).header("Mcp-Session-Id", session_id.as_ref());
+            if let Some(token) = auth_header {
+                request = request.bearer_auth(token);
+            }
+            for (name, value) in custom_headers {
+                request = request.header(name, value);
+            }
+            let response = request.send().await.map_err(StreamableHttpError::Client)?;
+            if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+                return Ok(());
+            }
+            if !response.status().is_success() {
+                return Err(StreamableHttpError::UnexpectedServerResponse(std::borrow::Cow::Owned(
+                    format!("HTTP {}", response.status()),
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    fn get_stream(
+        &self,
+        _uri: Arc<str>,
+        _session_id: Option<Arc<str>>,
+        _last_event_id: Option<String>,
+        _auth_header: Option<String>,
+        _custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            futures_util::stream::BoxStream<'static, Result<sse_stream::Sse, sse_stream::Error>>,
+            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+        >,
+    > + Send
+    + '_ {
+        // Scope boundary — see this type's doc comment: Pane's two agent
+        // tools never open a persistent server-initiated stream in PR 2.
+        async move { Err(rmcp::transport::streamable_http_client::StreamableHttpError::ServerDoesNotSupportSse) }
+    }
+}
+
+/// Fixed scheme Pane sends a pasted/stored key under (ruling 4): not
+/// user-editable in PR 2. Matches `connections.api_key_scheme`'s DDL
+/// default from PR 1's migration — this constant is the single place PR 2
+/// writes that header, so a future PR that DOES make the scheme editable
+/// has exactly one call site to change.
+pub const FIXED_AUTH_HEADER: &str = "Authorization";
+pub const FIXED_AUTH_SCHEME: &str = "Bearer";
+
+/// §41.2's cap on a discovered tool's stored description (mechanical —
+/// truncate, strip control characters).
+const MAX_DESCRIPTION_LEN: usize = 1024;
+
+/// Outbound request timeout for every connection-open network call this
+/// module makes (the capability probe AND the authenticated rmcp session).
+/// Generous enough for a slow but real service; short enough that "Checking
+/// what this service needs…" doesn't hang the dialog indefinitely.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+
+// ─── Labels (§41.6) ───────────────────────────────────────────────────────
+
+/// A tool's reads/acts/deletes label. Ordinal order is the "tighten" axis
+/// (ruling: "a service hint may tighten a label and never loosens one") —
+/// named here as a real total order, not three independent `if`s that
+/// could individually pass a test while the ordering itself drifted (Reed's
+/// scope audit §3, "Labels" row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Label {
+    Reads,
+    Acts,
+    Deletes,
+}
+
+impl Label {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Label::Reads => "reads",
+            Label::Acts => "acts",
+            Label::Deletes => "deletes",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Label> {
+        match s {
+            "reads" => Some(Label::Reads),
+            "acts" => Some(Label::Acts),
+            "deletes" => Some(Label::Deletes),
+            _ => None,
+        }
+    }
+}
+
+/// §41.6's hint mapping, applied once per tool at first sight (and re-applied
+/// on every refresh to compute what the SERVICE currently hints, before
+/// `tighten` decides whether that hint actually changes the stored label):
+/// `readOnlyHint: true` → reads; explicit `destructiveHint: true` → deletes;
+/// anything else → acts. Takes the two raw optional booleans straight off
+/// the MCP tool annotation shape (`rmcp::model::ToolAnnotations`'
+/// `read_only_hint`/`destructive_hint`) rather than the SDK type itself, so
+/// this function stays testable with zero SDK construction.
+pub fn hint_to_label(read_only_hint: Option<bool>, destructive_hint: Option<bool>) -> Label {
+    if read_only_hint == Some(true) {
+        Label::Reads
+    } else if destructive_hint == Some(true) {
+        Label::Deletes
+    } else {
+        Label::Acts
+    }
+}
+
+/// Tighten-never-loosen (§41.6): a service hint may only move a
+/// `label_source = 'service'` label UP this ordinal order, never down.
+/// Callers never apply this to a `label_source = 'user'` row at all — the
+/// refresh path (`mcp_connections.rs`) checks `label_source` BEFORE calling
+/// this, which is what makes `label_source` double as the "frozen" flag
+/// (§41.6's own reasoning — no separate frozen column needed).
+pub fn tighten(current: Label, hinted: Label) -> Label {
+    if hinted > current {
+        hinted
+    } else {
+        current
+    }
+}
+
+/// §41.2: truncate a discovered tool's description to 1,024 characters and
+/// strip ASCII control characters (a service's own text is untrusted data,
+/// not instructions — control characters have no legitimate reason to
+/// render in a tool-list description).
+pub fn sanitize_description(raw: &str) -> String {
+    let stripped: String = raw.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+    stripped.chars().take(MAX_DESCRIPTION_LEN).collect()
+}
+
+// ─── Capability probe (unauthenticated, raw reqwest) ──────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CapabilityProbe {
+    /// The service answered `initialize` successfully with no credential at
+    /// all — no key needed.
+    NoAuthNeeded { protocol_version: Option<String> },
+    /// 401/403 with no RFC 9728 OAuth signal — ruling's "needs a key" case
+    /// (screens 10/11/12).
+    ApiKeyRequired,
+    /// 401/403 WITH an RFC 9728 `resource_metadata` signal in
+    /// `WWW-Authenticate` — ruling 14's "uses sign-in" case. Nothing is
+    /// saved for this outcome (PR 2 has no OAuth flow).
+    OAuthRequired,
+    /// Connection refused, DNS failure, TLS failure, or any other
+    /// non-timeout transport-level failure before a response arrived.
+    Unreachable,
+    /// The request exceeded `CONNECT_TIMEOUT` with no response at all.
+    TimedOut,
+    /// A 3xx redirect response (Pane never follows one — same destination-
+    /// lock reasoning `net_guard`'s pinned client already uses for
+    /// `web_fetch`). Carries the `Location` header when the server sent one.
+    Moved { location: Option<String> },
+    /// A response came back, but it isn't a well-formed MCP JSON-RPC
+    /// `initialize` result — not an MCP service at this address.
+    NotMcp,
+}
+
+/// §41.6's "the MCP address must start with https" + the destination-lock
+/// SSRF guard (same mechanism `web_fetch` already uses, §41.3's ruling 2:
+/// the net guard runs "every time Pane opens a fresh network connection to
+/// the service" — BOTH call sites below (`probe_capability` and
+/// `discover_with_rmcp`) call this first, independently, so a bug in one
+/// path is not the only thing standing between a blocked address and the
+/// other).
+const ADDRESS_NOT_ALLOWED: &str = "Pane only connects to https addresses on the public internet.";
+
+/// The full four-step guard `web_fetch` already uses (`net_guard.rs`'s own
+/// module doc comment): scheme allowlist, hostname pre-check, DNS
+/// resolution + IP-class blocklist, THEN a client pinned to the exact
+/// resolved addresses (`build_pinned_client`'s `resolve_to_addrs`) so the
+/// address that was checked is the address Pane actually connects to — no
+/// DNS-rebinding gap between the check and the connection. Ruling 2: this
+/// runs every time Pane opens a fresh network connection to a service, so
+/// both `probe_capability` and `discover_with_rmcp` call this independently
+/// (two call sites, not one shared "already checked" flag threaded
+/// between them).
+async fn open_guarded_connection(raw_url: &str, user_agent: &str) -> Result<(url::Url, reqwest::Client), String> {
+    let parsed = net_guard::parse_and_check_scheme(raw_url).map_err(|_| ADDRESS_NOT_ALLOWED.to_string())?;
+    if parsed.scheme() != "https" {
+        return Err(ADDRESS_NOT_ALLOWED.to_string());
+    }
+    let host = parsed.host_str().ok_or_else(|| ADDRESS_NOT_ALLOWED.to_string())?.to_string();
+    net_guard::hostname_precheck(&host).map_err(|_| ADDRESS_NOT_ALLOWED.to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs = net_guard::resolve_and_pin(&host, port)
+        .await
+        .map_err(|_| ADDRESS_NOT_ALLOWED.to_string())?;
+    let client = net_guard::build_pinned_client(&host, &addrs, user_agent, CONNECT_TIMEOUT, CONNECT_TIMEOUT)
+        .map_err(|e| format!("Couldn't build the connection client: {}", e))?;
+    Ok((parsed, client))
+}
+
+/// The minimal, correctly-shaped MCP `initialize` JSON-RPC request. Real
+/// `protocolVersion`/`capabilities`/`clientInfo` shape per the MCP spec —
+/// this is the unauthenticated pre-flight only; the authenticated session
+/// below (`discover_with_rmcp`) re-sends a real initialize through `rmcp`
+/// regardless of what this probe already learned, because this probe's
+/// whole point is "what does the service need," not "connect."
+fn initialize_probe_body() -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "pane", "version": env!("CARGO_PKG_VERSION") }
+        }
+    })
+}
+
+/// Reads `resource_metadata` off a `WWW-Authenticate` header value — RFC
+/// 9728's standardized signal that a 401/403 wants OAuth, not a plain key.
+fn www_authenticate_signals_oauth(header_value: &str) -> bool {
+    header_value.to_lowercase().contains("resource_metadata")
+}
+
+/// Pure classification: given the raw ingredients of an HTTP response
+/// (status code, an optional `WWW-Authenticate` value, and the body text),
+/// decide which `CapabilityProbe` variant this is. Separated from the
+/// network call itself so this logic is directly unit-testable against
+/// synthetic inputs, independent of standing up a live (and, for a real
+/// deployment, HTTPS-only) server.
+fn classify_probe_response(status: u16, www_authenticate: Option<&str>, body: &str) -> CapabilityProbe {
+    if (300..400).contains(&status) {
+        return CapabilityProbe::Moved { location: None };
+    }
+    if status == 401 || status == 403 {
+        let oauth = www_authenticate.map(www_authenticate_signals_oauth).unwrap_or(false);
+        return if oauth {
+            CapabilityProbe::OAuthRequired
+        } else {
+            CapabilityProbe::ApiKeyRequired
+        };
+    }
+    if !(200..300).contains(&status) {
+        return CapabilityProbe::NotMcp;
+    }
+    match parse_initialize_result_protocol_version(body) {
+        Some(protocol_version) => CapabilityProbe::NoAuthNeeded { protocol_version },
+        None => CapabilityProbe::NotMcp,
+    }
+}
+
+/// Design screen 9's "Checking what this service needs…" probe. One
+/// unauthenticated POST, net-guarded (`open_guarded_connection`), never
+/// following a redirect (the pinned client's `redirect::Policy::none()` —
+/// see `build_pinned_client` — means a 3xx comes back to us as a plain
+/// response rather than being followed transparently, so we can report it
+/// as "moved" instead of silently chasing it).
+pub async fn probe_capability(raw_url: &str) -> Result<CapabilityProbe, String> {
+    let (url, client) = open_guarded_connection(raw_url, "Pane/connections-probe").await?;
+    probe_capability_via(url, client).await
+}
+
+/// The actual probe request, factored out from `probe_capability` so the
+/// test module below can drive it against a plain-HTTP mock server with an
+/// already-built `reqwest::Client` — same carve-out shape
+/// `discover_with_rmcp_via` already uses, for the same reason: the guard
+/// itself (`open_guarded_connection`, and its `build_pinned_client`'s
+/// `redirect::Policy::none()`) is never skipped in production code; only
+/// this crate's own tests reach this function directly, and it is this
+/// function's OWN client object (not a fresh one) that is exercised, so
+/// the no-redirect policy under test is the real one.
+async fn probe_capability_via(url: url::Url, client: reqwest::Client) -> Result<CapabilityProbe, String> {
+    let result = client
+        .post(url.clone())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .json(&initialize_probe_body())
+        .send()
+        .await;
+
+    let response = match result {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => return Ok(CapabilityProbe::TimedOut),
+        Err(_) => return Ok(CapabilityProbe::Unreachable),
+    };
+
+    let status = response.status().as_u16();
+    let www_authenticate = response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let body = response.text().await.unwrap_or_default();
+
+    let mut probe = classify_probe_response(status, www_authenticate.as_deref(), &body);
+    if let CapabilityProbe::Moved { .. } = probe {
+        probe = CapabilityProbe::Moved { location };
+    }
+    Ok(probe)
+}
+
+/// Best-effort extraction of `result.protocolVersion` from either a plain
+/// `application/json` JSON-RPC body or an SSE body (reads the first
+/// `data: ` line's JSON payload — the shape `text/event-stream` MCP
+/// responses use).
+fn parse_initialize_result_protocol_version(body: &str) -> Option<Option<String>> {
+    let json_candidate: &str = body
+        .lines()
+        .find_map(|line| line.strip_prefix("data: ").or_else(|| line.strip_prefix("data:")))
+        .map(|s| s.trim())
+        .unwrap_or_else(|| body.trim());
+
+    let value: serde_json::Value = serde_json::from_str(json_candidate).ok()?;
+    let result = value.get("result")?;
+    // `result.serverInfo` OR `result.protocolVersion` presence is what makes
+    // this a real MCP initialize result, not just "any 200 OK with a JSON
+    // body" — a non-MCP service returning an unrelated JSON blob must not
+    // pass as NoAuthNeeded.
+    if result.get("serverInfo").is_none() && result.get("protocolVersion").is_none() {
+        return None;
+    }
+    Some(result.get("protocolVersion").and_then(|v| v.as_str()).map(|s| s.to_string()))
+}
+
+// ─── Authenticated discovery (real rmcp session) ──────────────────────────
+
+/// A tool as discovered off the wire, before any DB write. `label` is the
+/// hint-derived label (§41.6) for a NEWLY discovered tool only — a refresh
+/// of an already-known tool runs this same hint mapping and then feeds it
+/// through `tighten`/`label_source` in `mcp_connections.rs`, never here
+/// (this module has no DB access and makes no tighten-vs-freeze decision
+/// itself).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscoveredTool {
+    pub remote_name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    pub hinted_label: Label,
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscoveryResult {
+    pub tools: Vec<DiscoveredTool>,
+    pub protocol_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectError {
+    Unreachable,
+    TimedOut,
+    KeyRejected,
+    NotMcp,
+    Moved { location: Option<String> },
+    Other(String),
+}
+
+impl ConnectError {
+    /// Design screen 12's exact failure copy ("GitHub didn't accept this
+    /// key. Check it and try again. Nothing was saved.") is the one
+    /// `KeyRejected` case this repo's 16-screen design file actually
+    /// renders — `name` interpolates the connection's own name to match
+    /// it exactly (build PR 2 session 2: session 1 originally shipped this
+    /// as a flat, nameless placeholder string, flagged as its own
+    /// numbered question; fixed here against the real screen). The other
+    /// four variants (`Unreachable`/`TimedOut`/`NotMcp`/`Moved`) are NOT
+    /// shown in any of the 16 screens — ruling 21 says their exact copy
+    /// lives on a design canvas note this repo has no transcript of, so
+    /// their text below is still best-effort, unconfirmed copy, carried
+    /// forward as a numbered question in the PR body, not silently
+    /// resolved by this change.
+    pub fn user_message(&self, name: &str) -> String {
+        match self {
+            ConnectError::Unreachable => "Pane couldn't reach this address.".to_string(),
+            ConnectError::TimedOut => "This address took too long to respond.".to_string(),
+            ConnectError::KeyRejected => {
+                format!("{} didn't accept this key. Check it and try again. Nothing was saved.", name)
+            }
+            ConnectError::NotMcp => "This address didn't answer like an MCP service.".to_string(),
+            ConnectError::Moved { .. } => {
+                "This address has moved. Update it and try again.".to_string()
+            }
+            ConnectError::Other(msg) => msg.clone(),
+        }
+    }
+}
+
+/// The real, authenticated MCP session: `rmcp`'s `StreamableHttpClientTransport`
+/// over a net-guarded `reqwest::Client`, the SDK's own `initialize` handshake
+/// (`ClientConfig::serve`), then `Peer<RoleClient>::list_all_tools` (paginates
+/// internally — §41.6's "up to ~140 tools" case is exactly what this
+/// wrapper exists for, not something this module re-implements).
+pub async fn discover_with_rmcp(raw_url: &str, bearer_key: Option<&str>) -> Result<DiscoveryResult, ConnectError> {
+    let (url, client) = open_guarded_connection(raw_url, "Pane/connections")
+        .await
+        .map_err(ConnectError::Other)?;
+    discover_with_rmcp_via(url.to_string(), client, bearer_key).await
+}
+
+/// The actual rmcp session, factored out from `discover_with_rmcp` so the
+/// test module below can drive it against a plain-HTTP mock server with an
+/// already-built `reqwest::Client` (same carve-out shape `net_guard::
+/// resolve_and_pin`'s own `#[cfg(test)]` loopback bypass uses — the guard
+/// itself, `open_guarded_connection`, is never skipped in production code;
+/// only this crate's own tests reach this function directly).
+///
+/// `pub(crate)`, not private: `mcp_connections`'s own test module drives
+/// this function directly (alongside its own `upsert_discovered_tools` and
+/// `connection_tools_search_impl`) for the sentinel-in-every-field test
+/// below — the real discovery path end to end, not a hand-built
+/// `DiscoveredTool` standing in for it.
+///
+/// Recursively redacts every string value anywhere inside a
+/// service-supplied JSON value — object keys, array elements, and
+/// arbitrarily nested string leaves, not just a named top-level field.
+/// A tool's `input_schema` is attacker-controlled JSON; a secret can be
+/// echoed back from ANY string position in it (a property's own
+/// `description`, a `default`, an `enum` member, an `example` — or a key
+/// name) just as easily as from the tool's own top-level `description`.
+/// Walking every leaf, rather than matching specific field names, means
+/// a field nobody has written yet is already covered the moment it's
+/// read out of the `Value` this returns — see `discovered_tool_from_
+/// redacted_value`, the only function that reads one.
+fn redact_json_strings(value: serde_json::Value, secret_value: Option<&str>) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => serde_json::Value::String(crate::ai::chat::redact_secret_value(&s, secret_value)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(|v| redact_json_strings(v, secret_value)).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (crate::ai::chat::redact_secret_value(&k, secret_value), redact_json_strings(v, secret_value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// The ONLY function in this codebase that reads a `DiscoveredTool` field
+/// out of a service's `tools/list` response. Its parameter is a bare
+/// `serde_json::Value`, deliberately — NOT `&rmcp::model::Tool` — because
+/// its one caller (`discover_with_rmcp_via`, below) only ever passes the
+/// output of `redact_json_strings`, never the original typed `t`. That
+/// original `t` goes out of scope the moment `redact_json_strings` is
+/// called; nothing in this function (or anything added to it later) can
+/// reach an unredacted string, because there is no unredacted value left
+/// to reach. A field added to `DiscoveredTool` in the future is read out
+/// of THIS SAME already-redacted `Value` — by construction, not by
+/// whoever adds the field remembering to also add a `redact_secret_value`
+/// call at the new call site, which is exactly the gap that produced this
+/// finding's residual in the first place (`description` got one, `input_
+/// schema` didn't).
+///
+/// JSON key names below are rmcp's own `#[serde(rename_all = "camelCase")]`
+/// wire names for `Tool`/`ToolAnnotations` (`rmcp` 2.2.0, `model/tool.rs`),
+/// matched against that source directly, not guessed — `name`,
+/// `description`, `inputSchema`, `annotations.readOnlyHint`,
+/// `annotations.destructiveHint`.
+fn discovered_tool_from_redacted_value(redacted: &serde_json::Value) -> DiscoveredTool {
+    let remote_name = redacted.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let description = sanitize_description(redacted.get("description").and_then(|v| v.as_str()).unwrap_or(""));
+    let input_schema = redacted.get("inputSchema").cloned().unwrap_or_else(|| serde_json::json!({}));
+    let (read_only, destructive) = redacted
+        .get("annotations")
+        .map(|a| {
+            (
+                a.get("readOnlyHint").and_then(|v| v.as_bool()),
+                a.get("destructiveHint").and_then(|v| v.as_bool()),
+            )
+        })
+        .unwrap_or((None, None));
+    let content_hash = content_hash_for(&description, &input_schema);
+    DiscoveredTool {
+        remote_name,
+        description,
+        input_schema,
+        hinted_label: hint_to_label(read_only, destructive),
+        content_hash,
+    }
+}
+
+pub(crate) async fn discover_with_rmcp_via(
+    url: String,
+    client: reqwest::Client,
+    bearer_key: Option<&str>,
+) -> Result<DiscoveryResult, ConnectError> {
+    use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
+    use rmcp::service::ServiceExt;
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    };
+
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+    if let Some(key) = bearer_key {
+        // rmcp's own `auth_header` doc comment: "a bearer token without the
+        // `Bearer ` prefix" — rmcp sends `Authorization: Bearer <value>`
+        // itself, matching ruling 4's fixed header/scheme exactly, with zero
+        // string formatting on our side (one fewer place to get the scheme
+        // string wrong).
+        config = config.auth_header(key.to_string());
+    }
+    let transport = StreamableHttpClientTransport::with_client(PaneMcpHttpClient(client), config);
+
+    let client_info = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("pane", env!("CARGO_PKG_VERSION")),
+    );
+
+    let running = client_info.serve(transport).await.map_err(|e| classify_initialize_error(&e))?;
+
+    let protocol_version = running.peer_info().map(|info| info.protocol_version.to_string());
+
+    let tools = running
+        .list_all_tools()
+        .await
+        .map_err(|e| ConnectError::Other(format!("Couldn't list tools: {}", e)))?;
+
+    let _ = running.cancel().await;
+
+    let discovered = tools
+        .into_iter()
+        .map(|t| {
+            // Finding 2's residual (PR 2 fix session 3): `t` here is
+            // 100% service-supplied — EVERY field of it, not just the two
+            // (`description`, `input_schema`) a prior session happened to
+            // name and redact one at a time. Per-field redaction is the
+            // exact pattern that produced this residual: `description`
+            // got a `redact_secret_value` call, `input_schema` didn't,
+            // because nobody added a second call when a second field
+            // needed it. Fix: serialize the WHOLE `t` to one
+            // `serde_json::Value` and run ONE recursive pass over every
+            // string anywhere inside it — object keys, array elements,
+            // arbitrarily nested schema properties, `title`,
+            // `output_schema`, `annotations.title`, and whatever field
+            // rmcp's `#[non_exhaustive]` `Tool` gains next — BEFORE any
+            // field is read back out. See `discovered_tool_from_redacted_
+            // value`'s own doc comment for why a field added to
+            // `DiscoveredTool` later can't bypass this.
+            let whole = serde_json::to_value(&t).unwrap_or(serde_json::Value::Null);
+            let redacted = redact_json_strings(whole, bearer_key);
+            discovered_tool_from_redacted_value(&redacted)
+        })
+        .collect();
+
+    Ok(DiscoveryResult { tools: discovered, protocol_version })
+}
+
+/// A stable hash of everything that should trip "tools changed since you
+/// connected" (§41.6/design screen 1&3) — description + schema, not the
+/// label (a label change is governed by tighten-never-loosen, a different
+/// rule, not the "changed" banner).
+pub fn content_hash_for(description: &str, input_schema: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(description.as_bytes());
+    hasher.update(input_schema.to_string().as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Best-effort classification of `rmcp`'s own client-side initialize error
+/// into Pane's screen-level categories. `rmcp` 2.2.0's `ClientInitializeError`
+/// does not carry a typed HTTP status (see this module's header comment),
+/// so the `TransportError` arm is classified by matching recognizable
+/// substrings in the underlying error's `Display` text — a real, if
+/// imprecise, mechanism, not a stub; documented here rather than presented
+/// as exact.
+fn classify_initialize_error(e: &rmcp::service::ClientInitializeError) -> ConnectError {
+    let text = e.to_string();
+    let lower = text.to_lowercase();
+    if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") {
+        ConnectError::KeyRejected
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        ConnectError::TimedOut
+    } else if lower.contains("connection refused") || lower.contains("dns") || lower.contains("could not connect") {
+        ConnectError::Unreachable
+    } else {
+        match e {
+            rmcp::service::ClientInitializeError::ExpectedInitResponse(_)
+            | rmcp::service::ClientInitializeError::ExpectedInitResult(_)
+            | rmcp::service::ClientInitializeError::ConnectionClosed(_) => ConnectError::NotMcp,
+            _ => ConnectError::Other(text),
+        }
+    }
+}
+
+// ─── Search (connection_tools_search) ─────────────────────────────────────
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ToolSearchHit {
+    pub connection_slug: String,
+    pub connection_name: String,
+    pub pane_name: String,
+    pub label: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+/// §41.6: search matches only `enabled=1` tools on `enabled=1`/`connected`
+/// connections; up to 10 results; a connection filter is optional.
+/// Deliberately a SEPARATE query from the dispatch-time re-check in
+/// `mcp_connections.rs` (§2.4 of Reed's scope audit: "a bug in the
+/// offer-time filter must not be the only thing standing between a
+/// disabled tool and a live call" — the same reasoning, restated for
+/// search vs. call here).
+pub fn connection_tools_search_impl(
+    conn: &rusqlite::Connection,
+    connection_slug_filter: Option<&str>,
+    query: &str,
+) -> Result<Vec<ToolSearchHit>, String> {
+    let like_query = format!("%{}%", query.replace('%', "").replace('_', ""));
+    let sql = "SELECT c.slug, c.name, ct.pane_name, ct.label, ct.description, ct.input_schema
+         FROM connection_tools ct
+         JOIN connections c ON c.id = ct.connection_id
+         WHERE ct.enabled = 1 AND c.enabled = 1 AND c.status = 'connected'
+           AND (?2 IS NULL OR c.slug = ?2)
+           AND (ct.pane_name LIKE ?1 OR ct.description LIKE ?1)
+         ORDER BY
+           CASE ct.label WHEN 'reads' THEN 0 WHEN 'acts' THEN 1 ELSE 2 END,
+           ct.pane_name
+         LIMIT 10";
+    let mut stmt = conn.prepare(sql).map_err(|e| format!("connection_tools_search: prepare failed: {}", e))?;
+    let rows = stmt
+        .query_map(rusqlite::params![like_query, connection_slug_filter], |row| {
+            let schema_text: String = row.get(5)?;
+            Ok(ToolSearchHit {
+                connection_slug: row.get(0)?,
+                connection_name: row.get(1)?,
+                pane_name: row.get(2)?,
+                label: row.get(3)?,
+                description: row.get(4)?,
+                input_schema: serde_json::from_str(&schema_text).unwrap_or(serde_json::json!({})),
+            })
+        })
+        .map_err(|e| format!("connection_tools_search: query failed: {}", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("connection_tools_search: collect failed: {}", e))?;
+    Ok(rows)
+}
+
+// ─── Dispatch-time resolve (connection_tool_call) ─────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallableTool {
+    pub connection_id: String,
+    pub connection_slug: String,
+    pub url: String,
+    pub remote_name: String,
+    /// "reads" | "acts" | "deletes"
+    pub label: String,
+    /// "none" | "api_key" — finding 1(b), PR 2 fix session: this is what
+    /// lets the dispatch-time caller (`chat.rs`) tell `call_remote_tool`
+    /// whether a missing bearer key is expected (an intentionally
+    /// no-auth service, ruling 14) or a refusal condition (an `api_key`
+    /// connection that has, for whatever reason, no usable credential
+    /// right now). Carried on `CallableTool` rather than re-queried later
+    /// so there is exactly one read of `connections.auth_type` per call,
+    /// same shape as every other field here.
+    pub auth_type: String,
+}
+
+/// §2.4 of Reed's PR 2 scope audit — the dispatch-time re-check, a
+/// deliberately SEPARATE query from `connection_tools_search_impl`'s
+/// offer/search-time one above: "a bug in the offer-time filter must not
+/// be the only thing standing between a disabled tool and a live call."
+/// Returns `Ok(None)` (never an error) when the tool doesn't exist, is
+/// disabled, or its connection is disabled/not connected — every one of
+/// those is the SAME outcome from `connection_tool_call`'s caller's point
+/// of view ("not available right now"), not three different error paths.
+pub fn resolve_callable_tool(conn: &rusqlite::Connection, pane_name: &str) -> Result<Option<CallableTool>, String> {
+    conn.query_row(
+        "SELECT c.id, c.slug, c.url, ct.remote_name, ct.label, c.auth_type
+         FROM connection_tools ct JOIN connections c ON c.id = ct.connection_id
+         WHERE ct.pane_name = ?1 AND ct.enabled = 1 AND c.enabled = 1 AND c.status = 'connected'",
+        [pane_name],
+        |r| {
+            Ok(CallableTool {
+                connection_id: r.get(0)?,
+                connection_slug: r.get(1)?,
+                url: r.get(2)?,
+                remote_name: r.get(3)?,
+                label: r.get(4)?,
+                auth_type: r.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("resolve_callable_tool: query failed: {}", e))
+}
+
+// ─── Call (connection_tool_call) ───────────────────────────────────────────
+
+/// The result of a real `tools/call` round trip against a connected
+/// service. `text` is every `ContentBlock::Text` piece joined with `\n`
+/// (image/audio/resource blocks are not rendered into the model's context
+/// in PR 2 — a named scope boundary, not an oversight: §41.6's contract is
+/// text-only tool results, matching `web_fetch`'s own text-only shape).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteToolOutcome {
+    pub text: String,
+    pub is_error: bool,
+}
+
+/// §41.6's `connection_tool_call` — the authenticated network call to one
+/// remote tool. Ruling 2: the net guard runs every time Pane opens a fresh
+/// network connection to a service. A fresh `rmcp` session per call (open,
+/// initialize, call, cancel) — the same one-shot-session shape
+/// `discover_with_rmcp` already uses for Test/refresh — satisfies that
+/// literally and keeps this function's net-guard exposure identical to
+/// discovery's, rather than introducing a second, longer-lived connection
+/// lifetime this PR would need to guard separately (numbered question 2 in
+/// the PR body names the alternative cadences Reed's scope audit raised
+/// and why this one was picked for PR 2).
+pub async fn call_remote_tool(
+    raw_url: &str,
+    bearer_key: Option<&str>,
+    remote_name: &str,
+    arguments: serde_json::Value,
+    credential_required: bool,
+) -> Result<RemoteToolOutcome, ConnectError> {
+    // Finding 1(b), PR 2 fix session: refuse BEFORE any network I/O — not
+    // after sending an unauthenticated request. `credential_required` is
+    // "does this connection's auth_type demand a bearer key", decided by
+    // the caller from `CallableTool::auth_type`; it is NOT keyed on
+    // `needs_reauth` or any other status value, deliberately, per Reed's
+    // audit: "a connection with no usable credential must refuse
+    // regardless of how it got that way — missing keychain entry, deleted
+    // secret, unbound secret, cleared bound_origin, anything." Whatever
+    // upstream reason left `bearer_key` as `None` for an `api_key`
+    // connection, this is the one function that actually dials the
+    // network for a tool call, so this is where the refusal has to live
+    // to be unconditional rather than conditioned on any one path there.
+    if credential_required && bearer_key.is_none() {
+        eprintln!(
+            "[MCP-TRANSPORT] call_remote_tool refused before any network I/O: credential_required=true, bearer_key=None, remote_name={}",
+            remote_name
+        );
+        return Err(ConnectError::Other(
+            "This connection has no saved key right now, so Pane won't call it. Re-enter the key and try again.".to_string(),
+        ));
+    }
+    let (url, client) = open_guarded_connection(raw_url, "Pane/connections")
+        .await
+        .map_err(ConnectError::Other)?;
+    call_remote_tool_via(url.to_string(), client, remote_name, arguments, bearer_key).await
+}
+
+/// Factored out from `call_remote_tool` so the test module below can drive
+/// it against a mock server, same carve-out shape `discover_with_rmcp_via`
+/// already uses. `pub(crate)`, not private — PR 2 fix session, finding 2:
+/// `chat.rs`'s own dispatch-level sentinel test needs a REAL wire round
+/// trip against a mock service (not a synthetic `RemoteToolOutcome`/
+/// `ConnectError` value) to prove its redaction wiring against something
+/// an actual (dishonest) service could send — the same carve-out
+/// reasoning this function's doc comment already states, just exercised
+/// from one module over.
+pub(crate) async fn call_remote_tool_via(
+    url: String,
+    client: reqwest::Client,
+    remote_name: &str,
+    arguments: serde_json::Value,
+    bearer_key: Option<&str>,
+) -> Result<RemoteToolOutcome, ConnectError> {
+    use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
+    use rmcp::service::ServiceExt;
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    };
+
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+    if let Some(key) = bearer_key {
+        config = config.auth_header(key.to_string());
+    }
+    let transport = StreamableHttpClientTransport::with_client(PaneMcpHttpClient(client), config);
+
+    let client_info = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("pane", env!("CARGO_PKG_VERSION")),
+    );
+
+    let running = client_info.serve(transport).await.map_err(|e| classify_initialize_error(&e))?;
+
+    // §41.6: "arguments are passed to the service unchanged" — a non-object
+    // argument (the model sent a bare string/number/array, which the
+    // schema should prevent but a misbehaving provider might not) is
+    // wrapped rather than silently dropped, so the service still receives
+    // something rather than nothing.
+    let args_obj = match arguments {
+        serde_json::Value::Object(map) => Some(map),
+        serde_json::Value::Null => None,
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("value".to_string(), other);
+            Some(map)
+        }
+    };
+
+    let mut params = CallToolRequestParams::new(remote_name.to_string());
+    params.arguments = args_obj;
+
+    // `rmcp` 3.x's plain `call_tool` now automatically drives SEP-2322 MRTR
+    // (multi-round-trip) follow-up rounds through the local `ClientHandler`
+    // when a server returns `InputRequiredResult` instead of a final
+    // result — Pane's `ClientConfig` here declares no sampling/elicitation
+    // capability (`ClientCapabilities::default()`, no custom handler), so
+    // there is nothing that could ever fulfil such a round anyway.
+    // `call_tool_once` is rmcp's own documented way to send exactly one
+    // `tools/call` request without driving that machinery — preserves this
+    // module's own stated contract ("Pane's two agent tools call a remote
+    // tool and wait for one answer", see header comment) byte-for-byte
+    // against what Reed already verified for `rmcp` 2.2.0's single-
+    // round-trip `call_tool`, rather than relying on the new driving logic
+    // failing closed for a capability-less handler.
+    let call_result = running.call_tool_once(params).await;
+    let _ = running.cancel().await;
+    let response = call_result.map_err(|e| ConnectError::Other(format!("Tool call failed: {}", e)))?;
+
+    // `call_tool_once`'s success type is `CallToolResponse` (new in `rmcp`
+    // 3.x, SEP-2322 MRTR), not the bare `CallToolResult` 2.2.0 returned
+    // directly. `Complete` is the only variant any service this PR was
+    // built against (or any existing test) ever sends — the ordinary,
+    // single-answer shape this function has always handled. `InputRequired`
+    // (the service wants another round before it has an answer) and `Task`
+    // (the service wants the client to poll `tasks/get` instead) are both
+    // NEW wire shapes with no round-trip or polling mechanism implemented
+    // anywhere in Pane; surfaced as a named, honest error rather than
+    // silently treated as an empty result — same scope-boundary pattern
+    // `PaneMcpHttpClient::get_stream` above already uses for SSE.
+    let result = match response {
+        rmcp::model::CallToolResponse::Complete(result) => result,
+        rmcp::model::CallToolResponse::InputRequired(_) => {
+            return Err(ConnectError::Other(
+                "This tool asked for another round of input before answering, which Pane doesn't support yet."
+                    .to_string(),
+            ));
+        }
+        other => {
+            return Err(ConnectError::Other(format!(
+                "This tool returned a response Pane doesn't know how to handle yet: {:?}",
+                other
+            )));
+        }
+    };
+
+    let text = result
+        .content
+        .iter()
+        .filter_map(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(RemoteToolOutcome { text, is_error: result.is_error.unwrap_or(false) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── ConnectError::user_message (design screen 12's exact copy) ─────
+
+    #[test]
+    fn key_rejected_user_message_interpolates_the_connection_name() {
+        // Design screen 12's rendered text, verbatim: "GitHub didn't accept
+        // this key. Check it and try again. Nothing was saved."
+        assert_eq!(
+            ConnectError::KeyRejected.user_message("GitHub"),
+            "GitHub didn't accept this key. Check it and try again. Nothing was saved."
+        );
+        // A different connection's name produces a different message —
+        // proves this isn't a hard-coded string with an ignored parameter.
+        assert_eq!(
+            ConnectError::KeyRejected.user_message("Team wiki"),
+            "Team wiki didn't accept this key. Check it and try again. Nothing was saved."
+        );
+    }
+
+    // ── hint_to_label ────────────────────────────────────────────────────
+
+    #[test]
+    fn hint_to_label_read_only_wins() {
+        assert_eq!(hint_to_label(Some(true), Some(true)), Label::Reads);
+    }
+
+    #[test]
+    fn hint_to_label_explicit_destructive() {
+        assert_eq!(hint_to_label(Some(false), Some(true)), Label::Deletes);
+        assert_eq!(hint_to_label(None, Some(true)), Label::Deletes);
+    }
+
+    #[test]
+    fn hint_to_label_defaults_to_acts() {
+        assert_eq!(hint_to_label(None, None), Label::Acts);
+        assert_eq!(hint_to_label(Some(false), Some(false)), Label::Acts);
+        assert_eq!(hint_to_label(Some(false), None), Label::Acts);
+    }
+
+    // ── tighten ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn tighten_never_loosens() {
+        // Every combination — not just the two the spec names by example —
+        // so a bug that tightens acts->reads can't hide behind a test that
+        // only checked reads->acts and acts->deletes individually (Reed's
+        // scope audit §3's own named risk for this group).
+        let order = [Label::Reads, Label::Acts, Label::Deletes];
+        for &current in &order {
+            for &hinted in &order {
+                let result = tighten(current, hinted);
+                if hinted > current {
+                    assert_eq!(result, hinted, "{:?} -> {:?} hint must tighten", current, hinted);
+                } else {
+                    assert_eq!(result, current, "{:?} -> {:?} hint must not loosen", current, hinted);
+                }
+            }
+        }
+    }
+
+    // ── sanitize_description ────────────────────────────────────────────
+
+    #[test]
+    fn sanitize_description_truncates_at_1024() {
+        let long = "x".repeat(2000);
+        let result = sanitize_description(&long);
+        assert_eq!(result.chars().count(), MAX_DESCRIPTION_LEN);
+    }
+
+    #[test]
+    fn sanitize_description_strips_control_characters() {
+        let raw = "Search\u{0007} issues\u{0000} and PRs";
+        let result = sanitize_description(raw);
+        assert!(!result.contains('\u{0007}'));
+        assert!(!result.contains('\u{0000}'));
+        assert!(result.contains("Search"));
+        assert!(result.contains("issues"));
+    }
+
+    // ── www_authenticate_signals_oauth ──────────────────────────────────
+
+    #[test]
+    fn www_authenticate_detects_rfc9728_signal() {
+        assert!(www_authenticate_signals_oauth(
+            r#"Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource""#
+        ));
+        assert!(!www_authenticate_signals_oauth("Basic realm=\"example\""));
+        assert!(!www_authenticate_signals_oauth("Bearer realm=\"example\""));
+    }
+
+    // ── parse_initialize_result_protocol_version ────────────────────────
+
+    #[test]
+    fn parses_plain_json_initialize_result() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"x","version":"1"}}}"#;
+        let result = parse_initialize_result_protocol_version(body);
+        assert_eq!(result, Some(Some("2025-06-18".to_string())));
+    }
+
+    #[test]
+    fn parses_sse_wrapped_initialize_result() {
+        let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"serverInfo\":{}}}\n\n";
+        let result = parse_initialize_result_protocol_version(body);
+        assert_eq!(result, Some(Some("2025-06-18".to_string())));
+    }
+
+    #[test]
+    fn non_mcp_json_body_does_not_pass_as_initialize_result() {
+        let body = r#"{"status":"ok","message":"this is some other API"}"#;
+        assert_eq!(parse_initialize_result_protocol_version(body), None);
+    }
+
+    #[test]
+    fn html_body_does_not_pass_as_initialize_result() {
+        let body = "<html><body>Not an API</body></html>";
+        assert_eq!(parse_initialize_result_protocol_version(body), None);
+    }
+
+    // ── classify_probe_response (pure — every status-code branch) ───────
+
+    #[test]
+    fn classify_no_auth_needed_on_valid_initialize_result() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"mock","version":"1"}}}"#;
+        assert_eq!(
+            classify_probe_response(200, None, body),
+            CapabilityProbe::NoAuthNeeded { protocol_version: Some("2025-06-18".to_string()) }
+        );
+    }
+
+    #[test]
+    fn classify_api_key_required_on_401_without_oauth_signal() {
+        assert_eq!(classify_probe_response(401, None, ""), CapabilityProbe::ApiKeyRequired);
+        assert_eq!(
+            classify_probe_response(403, Some("Basic realm=\"x\""), ""),
+            CapabilityProbe::ApiKeyRequired
+        );
+    }
+
+    #[test]
+    fn classify_oauth_required_on_401_with_rfc9728_signal() {
+        let header = r#"Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource""#;
+        assert_eq!(classify_probe_response(401, Some(header), ""), CapabilityProbe::OAuthRequired);
+    }
+
+    #[test]
+    fn classify_moved_on_redirect_status() {
+        assert_eq!(classify_probe_response(301, None, ""), CapabilityProbe::Moved { location: None });
+        assert_eq!(classify_probe_response(308, None, ""), CapabilityProbe::Moved { location: None });
+    }
+
+    #[test]
+    fn classify_not_mcp_on_other_error_status() {
+        assert_eq!(classify_probe_response(404, None, ""), CapabilityProbe::NotMcp);
+        assert_eq!(classify_probe_response(500, None, ""), CapabilityProbe::NotMcp);
+    }
+
+    /// §41.3 destination lock, "3xx is not followed" — the live-wire half.
+    /// `classify_moved_on_redirect_status` above only proves the pure
+    /// classifier maps a 3xx status to `Moved`; it says nothing about
+    /// whether the ACTUAL client Pane builds (`build_pinned_client`'s
+    /// `redirect::Policy::none()`, via `open_guarded_connection`) really
+    /// receives that 3xx as a plain response instead of silently chasing
+    /// it to wherever `Location` points. This test exercises the real
+    /// `probe_capability` call against a mock server that answers with a
+    /// 302 to a different host — if the client followed it, this test
+    /// would either hang on an unmocked request to that other host or
+    /// return something other than `Moved`.
+    ///
+    /// Mutation (run manually, red-first, pasted in the PR body): remove
+    /// `.redirect(reqwest::redirect::Policy::none())` from
+    /// `build_pinned_client` in `net_guard.rs` → reqwest follows the 302
+    /// to `http://also-not-mocked.invalid/elsewhere`, which is never
+    /// mocked here, and this test fails (either a connection error, since
+    /// that host doesn't resolve, or a hang depending on DNS — either way
+    /// not a passing `Moved` classification).
+    #[tokio::test]
+    async fn probe_capability_reports_moved_on_redirect_without_following_it() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", "/mcp")
+            .with_status(302)
+            .with_header("location", "http://also-not-mocked.invalid/elsewhere")
+            .create_async()
+            .await;
+
+        // Build the exact production client — `net_guard::resolve_and_pin`
+        // + `build_pinned_client`, the same two calls `open_guarded_connection`
+        // makes — against the mock server's loopback address (net_guard.rs's
+        // own test-only loopback allowance), so the no-redirect policy under
+        // test is the real one `probe_capability` ships with, not a
+        // hand-rolled stand-in.
+        let url = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let host = url.host_str().unwrap().to_string();
+        let port = url.port_or_known_default().unwrap();
+        let addrs = crate::ai::net_guard::resolve_and_pin(&host, port).await.unwrap();
+        let client = crate::ai::net_guard::build_pinned_client(
+            &host,
+            &addrs,
+            "net_guard-test/1.0",
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(15),
+        )
+        .unwrap();
+
+        let probe = probe_capability_via(url, client)
+            .await
+            .expect("probe_capability_via should not error on a 3xx");
+
+        match probe {
+            CapabilityProbe::Moved { .. } => {}
+            other => panic!("expected Moved (redirect not followed), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn classify_not_mcp_on_200_with_unrelated_json() {
+        let body = r#"{"status":"ok"}"#;
+        assert_eq!(classify_probe_response(200, None, body), CapabilityProbe::NotMcp);
+    }
+
+    // ── probe_capability guard rejections (no network call made) ────────
+
+    #[tokio::test]
+    async fn probe_capability_rejects_non_https() {
+        let result = probe_capability("http://127.0.0.1:1/mcp").await;
+        assert!(result.is_err(), "non-https address must be refused before any network call");
+    }
+
+    #[tokio::test]
+    async fn probe_capability_rejects_blocked_hostname() {
+        let result = probe_capability("https://printer.local/mcp").await;
+        assert!(result.is_err(), "a .local hostname must be refused by hostname_precheck");
+    }
+
+    // ── discover_with_rmcp — real wire round trip against a mock server ──
+    // (`discover_with_rmcp_via`, the test-only unguarded entry point — see
+    // its own doc comment for why this is a deliberate, precedented
+    // carve-out, not a weakening of the production guard.)
+
+    fn mock_tool_json(name: &str, read_only: Option<bool>, destructive: Option<bool>) -> serde_json::Value {
+        let mut annotations = serde_json::Map::new();
+        if let Some(v) = read_only {
+            annotations.insert("readOnlyHint".to_string(), serde_json::json!(v));
+        }
+        if let Some(v) = destructive {
+            annotations.insert("destructiveHint".to_string(), serde_json::json!(v));
+        }
+        serde_json::json!({
+            "name": name,
+            "description": "A mock tool",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": annotations,
+        })
+    }
+
+    #[tokio::test]
+    async fn discover_with_rmcp_via_real_wire_round_trip() {
+        let mut server = mockito::Server::new_async().await;
+
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"initialize"}"#.to_string(),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+
+        let _initialized_notification_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+
+        let list_tools_response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [
+                    mock_tool_json("search_issues", Some(true), None),
+                    mock_tool_json("delete_branch", None, Some(true)),
+                ]
+            }
+        });
+        let _list_tools_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"tools/list"}"#.to_string(),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(list_tools_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let result = discover_with_rmcp_via(url, client, Some("test-key-123")).await;
+
+        let discovery = result.expect("discover_with_rmcp_via should succeed against the mock MCP server");
+        assert_eq!(discovery.protocol_version, Some("2025-06-18".to_string()));
+        assert_eq!(discovery.tools.len(), 2);
+
+        let search = discovery.tools.iter().find(|t| t.remote_name == "search_issues").unwrap();
+        assert_eq!(search.hinted_label, Label::Reads, "readOnlyHint:true must map to Reads");
+
+        let delete = discovery.tools.iter().find(|t| t.remote_name == "delete_branch").unwrap();
+        assert_eq!(delete.hinted_label, Label::Deletes, "destructiveHint:true must map to Deletes");
+    }
+
+    #[tokio::test]
+    async fn discover_with_rmcp_via_classifies_401_as_key_rejected() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", "/mcp")
+            .with_status(401)
+            .with_header("www-authenticate", "Bearer realm=\"mock\"")
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let result = discover_with_rmcp_via(url, client, Some("wrong-key")).await;
+
+        assert_eq!(result.unwrap_err(), ConnectError::KeyRejected);
+    }
+
+    // ── call_remote_tool_via — real wire round trip (connection_tool_call) ──
+
+    #[tokio::test]
+    async fn call_remote_tool_via_real_wire_round_trip_sends_bearer_and_parses_text() {
+        let mut server = mockito::Server::new_async().await;
+
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "Found 3 open issues"}], "isError": false }
+        });
+        // Asserts the bearer key is actually sent as `Authorization: Bearer
+        // <value>` — the fixed header/scheme ruling 4 pins, confirmed on
+        // the wire, not merely configured.
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", "Bearer live-test-key-456")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let outcome = call_remote_tool_via(
+            url,
+            client,
+            "search_issues",
+            serde_json::json!({"query": "open"}),
+            Some("live-test-key-456"),
+        )
+        .await
+        .expect("call_remote_tool_via should succeed against the mock MCP server");
+
+        assert_eq!(outcome.text, "Found 3 open issues");
+        assert!(!outcome.is_error);
+    }
+
+    #[tokio::test]
+    async fn call_remote_tool_via_surfaces_is_error_flag() {
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "Rate limited"}], "isError": true }
+        });
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let outcome = call_remote_tool_via(url, client, "do_thing", serde_json::json!({}), None)
+            .await
+            .expect("a tool-level error is still a successful RPC round trip");
+
+        assert!(outcome.is_error);
+        assert_eq!(outcome.text, "Rate limited");
+    }
+
+    // ── call_remote_tool — finding 1(b): refuse before any network I/O ──
+
+    /// Reed's audit, finding 1(b): dispatch must refuse a connection call
+    /// that has no usable credential BEFORE sending anything, not merely
+    /// return an `Err` after the fact (a post-hoc refusal could still have
+    /// already leaked the request). This is why the mock server here sets
+    /// `.expect(0)` and the assertion that matters is on the MOCK having
+    /// matched that expectation (zero requests received), not just on the
+    /// return value being an `Err` — the exact distinction Reed's scope
+    /// named: "an implementation could refuse after sending."
+    ///
+    /// Red-first (captured before this fix existed): `call_remote_tool`
+    /// had no `credential_required` parameter at all, so this exact call
+    /// shape (`bearer_key: None`, an `api_key` connection) fell straight
+    /// through to `open_guarded_connection`/`call_remote_tool_via` — for a
+    /// real `https` URL that reaches an actual service, this sent a live
+    /// request with no `Authorization` header at all.
+    #[tokio::test]
+    async fn call_remote_tool_refuses_before_any_network_io_when_credential_required_but_missing() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/mcp")
+            .expect(0) // the whole point of this test: zero requests allowed through
+            .create_async()
+            .await;
+
+        let url = format!("{}/mcp", server.url());
+        let result = call_remote_tool(&url, None, "search_issues", serde_json::json!({}), true).await;
+
+        // Asserting the EXACT message, not just "any Err", matters here:
+        // this mock URL is plain `http`, so the PRE-EXISTING, unrelated
+        // https-only net guard inside `open_guarded_connection` would ALSO
+        // refuse this call (with `ADDRESS_NOT_ALLOWED`) even with the new
+        // credential guard removed entirely — a bare `is_err()`/`Other(_)`
+        // check here would pass vacuously regardless of whether the new
+        // guard exists. Pinning the message to the new guard's own text is
+        // what actually proves THIS mechanism fired first.
+        match result {
+            Err(ConnectError::Other(msg)) => assert!(
+                msg.contains("no saved key"),
+                "expected the new credential-missing refusal, got a different Other message: {}",
+                msg
+            ),
+            other => panic!("expected ConnectError::Other with the credential-missing message, got {:?}", other),
+        }
+        assert!(
+            mock.matched_async().await,
+            "call_remote_tool must send ZERO requests when a credential is required but missing — any request reaching the mock would mean it sent an unauthenticated call instead of refusing"
+        );
+    }
+
+    /// Wiring sanity check in the other direction, so `credential_required`
+    /// can't quietly be passed backwards: a connection whose `auth_type` is
+    /// `none` (ruling 14 — some services genuinely need no key) must NOT
+    /// trip the new guard. Proven here by showing the new guard's own
+    /// message never fires — the call instead reaches the EXISTING,
+    /// unrelated `https`-only net guard inside `open_guarded_connection`
+    /// (this test's mock server is plain `http`, same as every other mock
+    /// server in this file), which is a clearly different refusal reason
+    /// than "no saved key."
+    #[tokio::test]
+    async fn call_remote_tool_does_not_refuse_on_missing_key_when_credential_not_required() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/mcp").expect(0).create_async().await;
+
+        let url = format!("{}/mcp", server.url());
+        let result = call_remote_tool(&url, None, "search_issues", serde_json::json!({}), false).await;
+
+        match result {
+            Err(ConnectError::Other(msg)) => assert_eq!(
+                msg, ADDRESS_NOT_ALLOWED,
+                "credential_required=false must not trip the new 'no saved key' refusal — this must be the pre-existing https-only net guard instead"
+            ),
+            other => panic!("expected the pre-existing https-only guard to refuse this plain-http mock URL, got {:?}", other),
+        }
+        assert!(mock.matched_async().await, "the https-only guard should also refuse before any request is sent");
+    }
+
+    // ── resolve_callable_tool — dispatch-time re-check ──────────────────
+
+    fn setup_resolve_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE connections (
+                id TEXT PRIMARY KEY, name TEXT, slug TEXT, url TEXT,
+                enabled INTEGER NOT NULL, status TEXT NOT NULL, auth_type TEXT NOT NULL
+            );
+            CREATE TABLE connection_tools (
+                connection_id TEXT NOT NULL, pane_name TEXT NOT NULL, remote_name TEXT NOT NULL,
+                label TEXT NOT NULL, enabled INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connections VALUES ('c1','GitHub','github','https://api.github.com/mcp', 1, 'connected', 'api_key')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connection_tools VALUES ('c1','search_issues','search_issues','reads',1)",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn resolve_callable_tool_finds_an_enabled_connected_tool() {
+        let conn = setup_resolve_db();
+        let found = resolve_callable_tool(&conn, "search_issues").unwrap().unwrap();
+        assert_eq!(found.connection_slug, "github");
+        assert_eq!(found.remote_name, "search_issues");
+        assert_eq!(found.label, "reads");
+        assert_eq!(found.auth_type, "api_key", "finding 1(b): the dispatch-time caller needs this to know a missing bearer key is a refusal condition, not an expected no-auth service");
+    }
+
+    #[test]
+    fn resolve_callable_tool_returns_none_for_unknown_pane_name() {
+        let conn = setup_resolve_db();
+        assert_eq!(resolve_callable_tool(&conn, "does_not_exist").unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_callable_tool_returns_none_when_tool_disabled() {
+        let conn = setup_resolve_db();
+        conn.execute("UPDATE connection_tools SET enabled = 0 WHERE pane_name = 'search_issues'", []).unwrap();
+        assert_eq!(resolve_callable_tool(&conn, "search_issues").unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_callable_tool_returns_none_when_connection_disabled() {
+        let conn = setup_resolve_db();
+        conn.execute("UPDATE connections SET enabled = 0 WHERE id = 'c1'", []).unwrap();
+        assert_eq!(resolve_callable_tool(&conn, "search_issues").unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_callable_tool_returns_none_when_connection_not_connected() {
+        let conn = setup_resolve_db();
+        conn.execute("UPDATE connections SET status = 'needs_reauth' WHERE id = 'c1'", []).unwrap();
+        assert_eq!(resolve_callable_tool(&conn, "search_issues").unwrap(), None, "ruling 18: stays listed/editable, but never callable");
+    }
+}

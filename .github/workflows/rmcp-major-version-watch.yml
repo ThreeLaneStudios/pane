@@ -1,0 +1,162 @@
+name: rmcp Major Version Watch
+
+# §41 build PR 2 (#553), ruling 3 — "The official Rust SDK (rmcp), from PR
+# 2 ... The PR that adds the crate chooses and proves the mechanism that
+# raises a pull request or an issue on a new major version."
+#
+# Why this can't be Dependabot: `.github/dependabot.yml` (#543) ignores
+# EVERY cargo dependency's semver-major updates with a wildcard
+# (`dependency-name: "*"`) and the schema has no per-dependency override —
+# confirmed on #571. So Dependabot will never even open a PR for an rmcp
+# major bump; there is nothing for `dependabot-audit.yml` (#543) to audit
+# either, since that workflow only ever looks at PRs Dependabot itself
+# opened. `rmcp` needs its own, independent watch — this file.
+#
+# Shape, deliberately small and dependency-free (no extra script under
+# scripts/ci-guards/, matching dependabot-audit.yml's "scope limited to
+# exactly the files this PR touches" precedent, not scripts/ci-guards/'s
+# own enumeration — this is a scheduled dependency check, not a PR-diff
+# guard, so `ci-guards-wired.yml`'s scan does not apply to it):
+#   1. Read the major version Pane has pinned, straight out of
+#      `src-tauri/Cargo.toml`'s own `rmcp = { version = "X.Y.Z", ... }`
+#      line — the single source of truth, never a second, hand-maintained
+#      copy of the number that could drift from the real pin.
+#   2. Ask crates.io's public API (no auth needed, no secret required)
+#      for rmcp's current `max_stable_version`.
+#   3. If that version's major is GREATER than the pinned major, open one
+#      GitHub issue naming both versions — unless one is already open
+#      (matched by a hidden HTML-comment marker that embeds the new
+#      major, so a later, further major bump still gets its OWN issue
+#      instead of being silently swallowed by an older one's presence).
+#
+# Trigger: `schedule` (monthly, aligned with the cargo Dependabot cadence
+# this effectively extends) is the live path — never `pull_request`, since
+# there is nothing about an rmcp major release that is tied to any PR in
+# this repo. `workflow_dispatch` with a `dry_run` input (default true,
+# same convention `dependabot-audit.yml` uses) is for a manual, on-demand
+# check that never files a live issue unless explicitly asked to.
+#
+# This workflow never applies a label and never merges or closes anything
+# — it only ever reads crates.io and, at most, opens one issue.
+
+on:
+  schedule:
+    - cron: "0 8 1 * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (log only, no issue filed). Scheduled runs are always live; this input only applies to a manual run."
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check rmcp's major version against the pin and file an issue if it moved
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            DRY_RUN="false"
+          else
+            DRY_RUN="${DRY_RUN_INPUT}"
+          fi
+          echo "event=${GITHUB_EVENT_NAME} dry_run=${DRY_RUN}"
+
+          # ── The pin, read from the one place it's declared ──
+          # Matches the exact `rmcp = { version = "2.2.0", ... }` line
+          # `008f411` added to src-tauri/Cargo.toml — a plain grep+sed,
+          # not a TOML parser, because this file's own convention
+          # (confirmed by every other dependency line in it) keeps the
+          # version as a quoted literal on one line.
+          PIN_LINE=$(grep -E '^rmcp = \{' src-tauri/Cargo.toml || true)
+          if [ -z "$PIN_LINE" ]; then
+            echo "::error::Could not find an 'rmcp = { ... }' line in src-tauri/Cargo.toml — has the dependency been restructured? This watch needs updating to match, not silently skipped."
+            exit 1
+          fi
+          PINNED_VERSION=$(echo "$PIN_LINE" | sed -n 's/.*version = "\([0-9][0-9.]*\)".*/\1/p')
+          if [ -z "$PINNED_VERSION" ]; then
+            echo "::error::Found an rmcp line but could not extract its version literal: ${PIN_LINE}"
+            exit 1
+          fi
+          PINNED_MAJOR="${PINNED_VERSION%%.*}"
+          echo "pinned rmcp version: ${PINNED_VERSION} (major ${PINNED_MAJOR})"
+
+          # ── crates.io's own published latest ──
+          # Public, unauthenticated, read-only — no secret needed. A
+          # descriptive User-Agent is crates.io's own documented
+          # requirement for API access (an unlabeled/default-UA request is
+          # rejected), not a Pane convention.
+          RESPONSE_FILE=$(mktemp)
+          STATUS=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' \
+            -H "User-Agent: pane-rmcp-major-version-watch (https://github.com/${GITHUB_REPOSITORY})" \
+            "https://crates.io/api/v1/crates/rmcp")
+
+          if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
+            echo "::error::crates.io lookup for rmcp failed (HTTP ${STATUS}): $(cat "$RESPONSE_FILE" | head -c 500)"
+            exit 1
+          fi
+
+          LATEST_VERSION=$(jq -r '.crate.max_stable_version // .crate.max_version // empty' "$RESPONSE_FILE")
+          rm -f "$RESPONSE_FILE"
+          if [ -z "$LATEST_VERSION" ]; then
+            echo "::error::crates.io response for rmcp had no max_stable_version/max_version field."
+            exit 1
+          fi
+          LATEST_MAJOR="${LATEST_VERSION%%.*}"
+          echo "latest rmcp version on crates.io: ${LATEST_VERSION} (major ${LATEST_MAJOR})"
+
+          if [ "$LATEST_MAJOR" -le "$PINNED_MAJOR" ]; then
+            echo "No new rmcp major — pinned major ${PINNED_MAJOR} is still current (latest major ${LATEST_MAJOR}). Nothing to do."
+            exit 0
+          fi
+
+          echo "rmcp major ${LATEST_MAJOR} is newer than the pinned major ${PINNED_MAJOR} (latest: ${LATEST_VERSION})."
+
+          # Marker embeds the NEW major specifically — a further major
+          # bump later (e.g. 3 -> 4) must still get its own issue, not be
+          # silently absorbed by the still-open "major 3" issue from this
+          # run.
+          MARKER="<!-- rmcp-major-watch:major-${LATEST_MAJOR} -->"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "[dry-run] would check for an existing open issue carrying marker '${MARKER}' and open one if none exists (pinned ${PINNED_VERSION}, latest ${LATEST_VERSION})."
+            exit 0
+          fi
+
+          EXISTING=$(gh issue list -R "${GITHUB_REPOSITORY}" --state open --search "${MARKER} in:body" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            echo "Issue #${EXISTING} already tracks rmcp major ${LATEST_MAJOR} — not filing a duplicate."
+            exit 0
+          fi
+
+          BODY_FILE=$(mktemp)
+          {
+            echo "$MARKER"
+            echo
+            echo "crates.io now publishes rmcp ${LATEST_VERSION} — a new major version (major ${LATEST_MAJOR}) past the one Pane has pinned in \`src-tauri/Cargo.toml\` (${PINNED_VERSION}, major ${PINNED_MAJOR})."
+            echo
+            echo "rmcp is the official Rust MCP SDK backing \`src-tauri/src/ai/mcp_transport.rs\` (§41 build PR 2, #553, ruling 3). \`.github/dependabot.yml\` ignores every semver-major cargo update by design (#543), so this is filed by this repo's own \`rmcp-major-version-watch.yml\` workflow instead of Dependabot — see that workflow's header for why."
+            echo
+            echo "This needs a human to read rmcp's changelog for the ${PINNED_MAJOR} -> ${LATEST_MAJOR} jump and decide whether/how to bump. Filed automatically; closing without a bump (if the major is a deliberate skip) is fine."
+          } > "$BODY_FILE"
+
+          gh issue create -R "${GITHUB_REPOSITORY}" \
+            --title "rmcp major ${LATEST_MAJOR} is out (pinned: ${PINNED_VERSION}, latest: ${LATEST_VERSION})" \
+            --body-file "$BODY_FILE"
+          rm -f "$BODY_FILE"
+          echo "Filed a new issue for rmcp major ${LATEST_MAJOR}."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_INPUT: ${{ github.event.inputs.dry_run }}

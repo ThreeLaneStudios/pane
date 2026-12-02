@@ -1,0 +1,1203 @@
+<!--
+  ConnectionDetail.svelte — Settings › Connections tab, one connection
+  (§41.2, §41.6, §41.8, ADR-0071, build PR 2, #553)
+
+  Design screens 3 (connected, tools + activity), 4 (needs_reauth, "Re-
+  enter the key"), 5 (error, "Pane couldn't reach X"), 6 (connected, empty
+  tools/activity), plus the Edit-address (14) and Disconnect (15) dialogs.
+
+  Needs_reauth/error (screens 4-5): the design shows ONLY the header +
+  switch + banner for these two states, no Tools/Recent-activity section
+  below — a genuine tension with ruling 18's text ("the stored tools stay
+  listed and their labels and switches stay editable"), flagged as a
+  numbered question in the PR body. Resolution shipped here: ruling 18 is
+  read as a DATA-layer guarantee (`connection_set_tool_label`/
+  `connection_set_tool_enabled` never gate on `status` — confirmed, they
+  don't), not a mandate that this specific Settings screen must render
+  the tools editor while the connection is broken; the two design
+  screenshots are matched literally. Tools/labels are never deleted and
+  stay editable the moment the connection is `Test`ed back to `connected`.
+
+  Screen 4's "Re-enter key" button has no design screen of its own (see
+  `connection_rebind_key`'s doc comment in `mcp_connections.rs` for the
+  gap this fills) — reuses the Add-connection key-entry step's visual
+  shape, retitled, as the least invented option; not one of the 16 named
+  baselines.
+-->
+<script lang="ts">
+  import { tick } from 'svelte';
+  import {
+    connectionDetail,
+    connectionTest,
+    connectionSetEnabled,
+    connectionRename,
+    connectionCheckAddressOrigin,
+    connectionEditAddress,
+    connectionDelete,
+    connectionMarkToolsReviewed,
+    connectionSetToolLabel,
+    connectionSetToolEnabled,
+    connectionRebindKey,
+  } from '$lib/api';
+  import type { ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
+  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, type QuickFilter } from '$lib/connectionsHelpers';
+  import ConfirmDialog from './ConfirmDialog.svelte';
+
+  interface Props {
+    connectionId: string;
+    onBack: () => void;
+  }
+  let { connectionId, onBack }: Props = $props();
+
+  let detail = $state<ConnectionDetailType | null>(null);
+  let loading = $state(true);
+  let loadError = $state('');
+  let testing = $state(false);
+  let togglingEnabled = $state(false);
+  let markingReviewed = $state(false);
+
+  // Tools filter (ruling 19) and "Showing N of M" pagination.
+  let toolQuery = $state('');
+  let toolFilter = $state<QuickFilter>('all');
+  let showAllTools = $state(false);
+
+  // Rename dialog (ruling 10) — no numbered design screen; follows
+  // SecretsPanel.svelte's own Rename dialog shape for consistency.
+  let showRename = $state(false);
+  let renameName = $state('');
+  let renameError = $state<string | null>(null);
+  let renameSaving = $state(false);
+  let renameInput: HTMLInputElement | null = $state(null);
+
+  // Edit address dialog (screen 14, ruling 20).
+  let showEditAddress = $state(false);
+  let editAddressValue = $state('');
+  let editAddressSameOrigin = $state(true);
+  let editAddressError = $state<string | null>(null);
+  let editAddressFormError = $state<string | null>(null);
+  let editAddressSaving = $state(false);
+
+  // Disconnect confirm (screen 15, ruling 20 — ConfirmDialog, #DC2626).
+  let showDisconnect = $state(false);
+  let disconnecting = $state(false);
+  let disconnectError = $state<string | null>(null);
+
+  // Re-enter key (screen 4's button; no numbered screen of its own).
+  let showReenterKey = $state(false);
+  let reenterKeyValue = $state('');
+  let reenterKeyShowValue = $state(false);
+  let reenterKeyError = $state<string | null>(null);
+  let reenterKeySaving = $state(false);
+
+  $effect(() => {
+    void load();
+  });
+
+  async function load() {
+    loading = true;
+    loadError = '';
+    try {
+      detail = await connectionDetail(connectionId);
+    } catch (e) {
+      loadError = e instanceof Error ? e.message : String(e);
+      console.error('[ConnectionDetail] load failed:', e);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function runTest() {
+    if (testing) return;
+    testing = true;
+    try {
+      await connectionTest(connectionId);
+      await load();
+    } catch (e) {
+      console.error('[ConnectionDetail] connectionTest failed:', e);
+    } finally {
+      testing = false;
+    }
+  }
+
+  async function toggleEnabled() {
+    if (!detail || togglingEnabled) return;
+    togglingEnabled = true;
+    const next = !detail.summary.enabled;
+    try {
+      await connectionSetEnabled(connectionId, next);
+      await load();
+    } catch (e) {
+      console.error('[ConnectionDetail] connectionSetEnabled failed:', e);
+    } finally {
+      togglingEnabled = false;
+    }
+  }
+
+  async function markReviewed() {
+    if (markingReviewed) return;
+    markingReviewed = true;
+    try {
+      await connectionMarkToolsReviewed(connectionId);
+      await load();
+    } catch (e) {
+      console.error('[ConnectionDetail] connectionMarkToolsReviewed failed:', e);
+    } finally {
+      markingReviewed = false;
+    }
+  }
+
+  // ── Rename ───────────────────────────────────────────────────────────
+  function openRename() {
+    if (!detail) return;
+    renameName = detail.summary.name;
+    renameError = null;
+    renameSaving = false;
+    showRename = true;
+    void tick().then(() => renameInput?.focus());
+  }
+
+  function closeRename() {
+    showRename = false;
+    renameError = null;
+  }
+
+  async function submitRename() {
+    if (renameSaving) return;
+    const trimmed = renameName.trim();
+    if (trimmed.length === 0) {
+      renameError = 'A connection needs a name.';
+      return;
+    }
+    renameSaving = true;
+    renameError = null;
+    try {
+      await connectionRename(connectionId, trimmed);
+      await load();
+      closeRename();
+    } catch (e) {
+      renameError = e instanceof Error ? e.message : String(e);
+    } finally {
+      renameSaving = false;
+    }
+  }
+
+  // ── Edit address (screen 14) ────────────────────────────────────────
+  function openEditAddress() {
+    if (!detail) return;
+    editAddressValue = detail.summary.url;
+    editAddressSameOrigin = true;
+    editAddressError = null;
+    editAddressFormError = null;
+    editAddressSaving = false;
+    showEditAddress = true;
+  }
+
+  function closeEditAddress() {
+    showEditAddress = false;
+  }
+
+  async function onEditAddressInput() {
+    editAddressError = null;
+    if (editAddressValue.trim().length === 0) return;
+    try {
+      const result = await connectionCheckAddressOrigin(connectionId, editAddressValue.trim());
+      editAddressSameOrigin = result.same_origin;
+    } catch (e) {
+      // Address isn't valid yet (mid-typing, or genuinely invalid) —
+      // shown on submit, not on every keystroke, same as AddConnectionFlow.
+      editAddressSameOrigin = true;
+    }
+  }
+
+  async function submitEditAddress() {
+    if (editAddressSaving) return;
+    editAddressSaving = true;
+    editAddressError = null;
+    editAddressFormError = null;
+    try {
+      await connectionEditAddress(connectionId, editAddressValue.trim());
+      await load();
+      closeEditAddress();
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      editAddressError = message;
+    } finally {
+      editAddressSaving = false;
+    }
+  }
+
+  // ── Disconnect (screen 15) ──────────────────────────────────────────
+  function openDisconnect() {
+    disconnectError = null;
+    disconnecting = false;
+    showDisconnect = true;
+  }
+
+  async function confirmDisconnect() {
+    if (disconnecting) return;
+    disconnecting = true;
+    disconnectError = null;
+    try {
+      await connectionDelete(connectionId);
+      showDisconnect = false;
+      onBack();
+    } catch (e) {
+      disconnectError = e instanceof Error ? e.message : String(e);
+    } finally {
+      disconnecting = false;
+    }
+  }
+
+  // ── Re-enter key (screen 4's button) ────────────────────────────────
+  function openReenterKey() {
+    reenterKeyValue = '';
+    reenterKeyShowValue = false;
+    reenterKeyError = null;
+    reenterKeySaving = false;
+    showReenterKey = true;
+  }
+
+  async function submitReenterKey() {
+    if (reenterKeySaving) return;
+    if (reenterKeyValue.trim().length < 8) {
+      reenterKeyError = 'A key must be at least 8 characters.';
+      return;
+    }
+    reenterKeySaving = true;
+    reenterKeyError = null;
+    try {
+      await connectionRebindKey(connectionId, reenterKeyValue.trim());
+      await load();
+      showReenterKey = false;
+    } catch (e) {
+      reenterKeyError = e instanceof Error ? e.message : String(e);
+    } finally {
+      reenterKeySaving = false;
+    }
+  }
+
+  // ── Tool label/enabled (ruling 18: always editable) ────────────────
+  async function onLabelChange(tool: ConnectionToolRow, label: string) {
+    try {
+      await connectionSetToolLabel(connectionId, tool.pane_name, label);
+      await load();
+    } catch (e) {
+      console.error('[ConnectionDetail] connectionSetToolLabel failed:', e);
+    }
+  }
+
+  async function onToolEnabledToggle(tool: ConnectionToolRow) {
+    try {
+      await connectionSetToolEnabled(connectionId, tool.pane_name, !tool.enabled);
+      await load();
+    } catch (e) {
+      console.error('[ConnectionDetail] connectionSetToolEnabled failed:', e);
+    }
+  }
+
+  function labelColor(label: string): string {
+    if (label === 'acts') return '#fcd34d';
+    if (label === 'deletes') return '#fca5a5';
+    return '#c9c9d2';
+  }
+
+  function dialogKeydown(onEnter: () => void, onEscape: () => void) {
+    return (e: KeyboardEvent) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        onEnter();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        onEscape();
+      }
+    };
+  }
+
+  const filteredTools = $derived(detail ? filterTools(detail.tools, toolQuery, toolFilter) : []);
+  const visibleTools = $derived(showAllTools ? filteredTools : filteredTools.slice(0, 6));
+  const counts = $derived(detail ? quickFilterCounts(detail.tools) : null);
+  const showBanner = $derived(detail ? detail.summary.status === 'needs_reauth' || detail.summary.status === 'error' : false);
+</script>
+
+<div class="connection-detail" data-testid="connection-detail">
+  <button type="button" class="back-link" onclick={onBack} data-testid="back-to-connections">
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"></path></svg>
+    All connections
+  </button>
+
+  {#if loading}
+    <div class="loading-state">Loading…</div>
+  {:else if loadError}
+    <div class="load-error" role="alert">Couldn't load this connection: {loadError}</div>
+  {:else if detail}
+    {@const badge = connectionBadge(detail.summary)}
+    <div class="header-row">
+      <div class="header-text">
+        <div class="title-row">
+          <h1 class="conn-title">{detail.summary.name}</h1>
+          <span class="badge" style:background={badge.bg} style:border-color={badge.border} style:color={badge.color}>{badge.text}</span>
+        </div>
+        <div class="conn-url">{detail.summary.url}</div>
+        <div class="conn-meta">
+          {#if detail.summary.secret_name}Key: {detail.summary.secret_name} · {/if}Connected {formatDate(detail.summary.created_at)} · {lastUsedPhrase(detail.summary.last_used_at)}
+        </div>
+      </div>
+      <div class="header-actions">
+        <button class="hbtn" onclick={runTest} disabled={testing} data-testid="test-btn">{testing ? 'Testing…' : 'Test'}</button>
+        <button class="hbtn" onclick={openRename} data-testid="rename-connection-btn">Rename</button>
+        <button class="hbtn" onclick={openEditAddress} data-testid="edit-address-btn">Edit address</button>
+        <button class="hbtn danger" onclick={openDisconnect} data-testid="disconnect-btn">Disconnect</button>
+      </div>
+    </div>
+
+    <div class="enabled-row">
+      <div class="min0">
+        <div class="enabled-title">Agents can use this connection</div>
+        <div class="enabled-desc">Turn off to pause it without losing the key or your tool choices.</div>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={detail.summary.enabled}
+        aria-label="Agents can use this connection"
+        class="switch"
+        class:on={detail.summary.enabled}
+        onclick={toggleEnabled}
+        disabled={togglingEnabled}
+        data-testid="connection-enabled-switch"
+      ><span class="knob"></span></button>
+    </div>
+
+    {#if showBanner}
+      {#if detail.summary.status === 'needs_reauth'}
+        <div class="status-banner amber" data-testid="needs-reauth-banner">
+          <div class="min0">
+            <div class="banner-title amber-text">Re-enter the key</div>
+            <div class="banner-desc amber-sub">Pane has no key for this connection on this computer. That happens after restoring a backup, because keys are never in backups. Agents can't use {detail.summary.name} until you add it again. Your tool choices are kept.</div>
+          </div>
+          <button class="primary-btn" onclick={openReenterKey} data-testid="reenter-key-btn">Re-enter key</button>
+        </div>
+      {:else}
+        <div class="status-banner red" data-testid="error-banner">
+          <div class="min0">
+            <div class="banner-title red-text">Pane couldn't reach {detail.summary.name}</div>
+            <div class="banner-desc red-sub">The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
+          </div>
+          <button class="primary-btn" onclick={runTest} disabled={testing} data-testid="test-again-btn">{testing ? 'Testing…' : 'Test again'}</button>
+        </div>
+      {/if}
+    {:else}
+      {#if detail.summary.changed_tool_count > 0}
+        <div class="changed-banner" data-testid="tools-changed-banner">
+          {detail.summary.changed_tool_count} {detail.summary.changed_tool_count === 1 ? 'tool' : 'tools'} changed since you connected. They are marked below.
+          <button class="link-btn" onclick={markReviewed} disabled={markingReviewed} data-testid="mark-reviewed-btn">Mark as reviewed</button>
+        </div>
+      {/if}
+
+      <div class="section-header">
+        <div class="section-eyebrow">Tools</div>
+        <div class="section-desc">What agents may do here. Reads only look. Acts create or change things. Deletes remove things. Labels start from what the service says, and you can change any of them.</div>
+      </div>
+
+      {#if detail.tools.length === 0}
+        <div class="empty-box">This service didn't list any tools. Press Test to check again.</div>
+      {:else if counts}
+        <div class="filter-row">
+          <label for="tool-filter-input" class="sr-only">Filter tools</label>
+          <input
+            id="tool-filter-input"
+            type="search"
+            placeholder={`Filter ${detail.tools.length} tools`}
+            bind:value={toolQuery}
+            data-testid="tool-filter-input"
+          />
+          {#each (['all', 'reads', 'acts', 'deletes', 'off', 'changed'] as const) as qf}
+            <button
+              type="button"
+              aria-pressed={toolFilter === qf}
+              class="qf-btn"
+              class:active={toolFilter === qf}
+              onclick={() => (toolFilter = qf)}
+              data-testid={`tool-quick-filter-${qf}`}
+            >{qf === 'all' ? 'All' : qf.charAt(0).toUpperCase() + qf.slice(1)} {counts[qf]}</button>
+          {/each}
+        </div>
+
+        <div class="tools-list" data-testid="tools-list">
+          {#each visibleTools as tool (tool.pane_name)}
+            <div class="tool-row">
+              <div class="tool-main" class:disabled-tool={!tool.enabled}>
+                <div class="tool-name">
+                  {tool.pane_name}
+                  {#if tool.changed}<span class="pill amber-pill">Changed</span>{/if}
+                </div>
+                <div class="tool-desc">{tool.description}</div>
+              </div>
+              <select
+                aria-label="Label"
+                class="label-select"
+                style:color={labelColor(tool.label)}
+                value={tool.label}
+                onchange={(e) => onLabelChange(tool, (e.target as HTMLSelectElement).value)}
+                data-testid="tool-label-select"
+              >
+                <option value="reads">Reads</option>
+                <option value="acts">Acts</option>
+                <option value="deletes">Deletes</option>
+              </select>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={tool.enabled}
+                aria-label={`Allow agents to use ${tool.pane_name}`}
+                class="switch small"
+                class:on={tool.enabled}
+                onclick={() => onToolEnabledToggle(tool)}
+                data-testid="tool-enabled-switch"
+              ><span class="knob"></span></button>
+            </div>
+          {/each}
+        </div>
+
+        {#if filteredTools.length > 6 && !showAllTools}
+          <div class="showing-row">
+            <span>Showing {visibleTools.length} of {filteredTools.length}</span>
+            <button class="hbtn" onclick={() => (showAllTools = true)} data-testid="show-all-tools-btn">Show all</button>
+          </div>
+        {/if}
+      {/if}
+
+      <div class="section-spacer"></div>
+
+      <div class="section-header">
+        <div class="section-eyebrow">Recent activity</div>
+        <div class="section-desc">Every time an agent used this connection in the last 90 days. Pane records which tool and whether it worked, never what was sent or returned.</div>
+      </div>
+
+      {#if detail.recent_activity.length === 0}
+        <div class="empty-box">No activity yet.</div>
+      {:else}
+        <div class="activity-list" data-testid="activity-list">
+          {#each detail.recent_activity as row, i (i)}
+            <div class="activity-row">
+              <div class="activity-time">{activityTimeLabel(row.created_at)}</div>
+              <div class="activity-tool">{row.pane_name}</div>
+              <div class="activity-agent">{row.agent_name ? `${row.agent_name}${row.project_name ? ' · ' + row.project_name : ''}` : '—'}</div>
+              <span
+                class="pill"
+                class:teal-pill={row.outcome === 'ok'}
+                class:amber-pill={row.outcome === 'refused'}
+                class:red-pill={row.outcome === 'error'}
+              >{row.outcome === 'ok' ? 'OK' : row.outcome === 'refused' ? 'Refused' : 'Error'}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    {/if}
+  {/if}
+</div>
+
+{#if showRename}
+  <div class="dialog-backdrop" role="button" tabindex="-1" onclick={closeRename} onkeydown={() => {}}></div>
+  <div role="dialog" aria-label="Rename connection dialog" class="dialog" tabindex="-1" onkeydown={dialogKeydown(submitRename, closeRename)} data-testid="rename-connection-dialog">
+    <div class="dialog-title">Rename connection</div>
+    <div class="field">
+      <label for="conn-rename-name">Name</label>
+      <input id="conn-rename-name" type="text" bind:value={renameName} bind:this={renameInput} class:error-input={renameError !== null} data-testid="rename-connection-input" />
+      {#if renameError}<div class="field-error" role="alert">{renameError}</div>{/if}
+    </div>
+    <div class="dialog-actions">
+      <button class="dialog-btn cancel-btn" disabled={renameSaving} onclick={closeRename}>Cancel</button>
+      <button class="dialog-btn save-btn" disabled={renameSaving} onclick={submitRename} data-testid="rename-connection-save-btn">{renameSaving ? 'Saving…' : 'Rename'}</button>
+    </div>
+  </div>
+{/if}
+
+{#if showEditAddress}
+  <div class="dialog-backdrop" role="button" tabindex="-1" onclick={closeEditAddress} onkeydown={() => {}}></div>
+  <div role="dialog" aria-label="Edit address dialog" class="dialog" tabindex="-1" onkeydown={dialogKeydown(submitEditAddress, closeEditAddress)} data-testid="edit-address-dialog">
+    <div class="dialog-title">Edit {detail?.summary.name}'s address</div>
+    <div class="field">
+      <label for="edit-address-input">Address</label>
+      <input
+        id="edit-address-input"
+        type="url"
+        bind:value={editAddressValue}
+        oninput={onEditAddressInput}
+        class:error-input={editAddressError !== null}
+        data-testid="edit-address-input"
+      />
+      {#if editAddressError}<div class="field-error" role="alert">{editAddressError}</div>{/if}
+    </div>
+    {#if !editAddressSameOrigin}
+      <div class="warning-box" data-testid="edit-address-origin-warning">This is a different service address. Saving removes the stored key, and {detail?.summary.name} stops working until you enter a key for the new address. This can't be undone.</div>
+    {/if}
+    {#if editAddressFormError}<div class="form-error" role="alert">{editAddressFormError}</div>{/if}
+    <div class="dialog-actions">
+      <button class="dialog-btn cancel-btn" disabled={editAddressSaving} onclick={closeEditAddress}>Cancel</button>
+      <button
+        class="dialog-btn"
+        class:save-btn={editAddressSameOrigin}
+        class:danger-save-btn={!editAddressSameOrigin}
+        disabled={editAddressSaving}
+        onclick={submitEditAddress}
+        data-testid="edit-address-save-btn"
+      >{editAddressSaving ? 'Saving…' : editAddressSameOrigin ? 'Save' : 'Save and remove key'}</button>
+    </div>
+  </div>
+{/if}
+
+{#if showReenterKey}
+  <div class="dialog-backdrop" role="button" tabindex="-1" onclick={() => (showReenterKey = false)} onkeydown={() => {}}></div>
+  <div role="dialog" aria-label="Re-enter key dialog" class="dialog" tabindex="-1" onkeydown={dialogKeydown(submitReenterKey, () => (showReenterKey = false))} data-testid="reenter-key-dialog">
+    <div class="dialog-title">Re-enter the key for {detail?.summary.name}</div>
+    <div class="field">
+      <label for="reenter-key-input">Key</label>
+      <div class="value-row">
+        <input id="reenter-key-input" type={reenterKeyShowValue ? 'text' : 'password'} bind:value={reenterKeyValue} class:error-input={reenterKeyError !== null} data-testid="reenter-key-input" />
+        <button type="button" aria-pressed={reenterKeyShowValue} class="show-btn" onclick={() => (reenterKeyShowValue = !reenterKeyShowValue)}>{reenterKeyShowValue ? 'Hide' : 'Show'}</button>
+      </div>
+      {#if reenterKeyError}<div class="field-error" role="alert">{reenterKeyError}</div>{/if}
+    </div>
+    <div class="dialog-actions">
+      <button class="dialog-btn cancel-btn" disabled={reenterKeySaving} onclick={() => (showReenterKey = false)}>Cancel</button>
+      <button class="dialog-btn save-btn" disabled={reenterKeySaving} onclick={submitReenterKey} data-testid="reenter-key-save-btn">{reenterKeySaving ? 'Saving…' : 'Save and test'}</button>
+    </div>
+  </div>
+{/if}
+
+{#if showDisconnect && detail}
+  <ConfirmDialog
+    title={`Disconnect ${detail.summary.name}?`}
+    message="Agents lose this connection's tools right away. The key is removed from your system keychain, and your tool choices and activity history for this connection are deleted. This can't be undone."
+    confirmLabel={disconnecting ? 'Disconnecting…' : 'Disconnect'}
+    confirmColor="#DC2626"
+    error={disconnectError}
+    onConfirm={confirmDisconnect}
+    onCancel={() => (showDisconnect = false)}
+  />
+{/if}
+
+<style>
+  .connection-detail {
+    max-width: 860px;
+    margin: 0 auto;
+  }
+
+  .back-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: #A0A0A0;
+    text-decoration: none;
+    margin-bottom: 16px;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    padding: 0;
+    font-family: inherit;
+  }
+
+  .loading-state,
+  .load-error {
+    font-size: 13px;
+    color: #A0A0A0;
+    padding: 24px 0;
+  }
+
+  .load-error {
+    color: #fca5a5;
+  }
+
+  .header-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 24px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+  }
+
+  .header-text {
+    flex: 1 1 380px;
+    min-width: 0;
+  }
+
+  .title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .conn-title {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+  }
+
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    border-radius: 999px;
+    border: 1px solid;
+    white-space: nowrap;
+  }
+
+  .conn-url {
+    font-size: 13px;
+    color: #A0A0A0;
+    margin-top: 6px;
+  }
+
+  .conn-meta {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.5);
+    margin-top: 4px;
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .hbtn {
+    padding: 7px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.05);
+    color: #e8e8ed;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .hbtn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .hbtn.danger {
+    border: 1px solid rgba(255, 68, 68, 0.2);
+    background: rgba(255, 68, 68, 0.1);
+    color: #ff6b6b;
+  }
+
+  .min0 {
+    min-width: 0;
+  }
+
+  .enabled-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 16px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    margin-bottom: 20px;
+  }
+
+  .enabled-title {
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .enabled-desc {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.5);
+    margin-top: 2px;
+  }
+
+  .switch {
+    position: relative;
+    width: 38px;
+    height: 22px;
+    border-radius: 999px;
+    border: none;
+    background: rgba(255, 255, 255, 0.15);
+    padding: 0;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .switch.on {
+    background: #00E4E4;
+  }
+
+  .switch .knob {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #e8e8ed;
+    transition: left 0.1s ease;
+  }
+
+  .switch.on .knob {
+    left: 18px;
+    background: #0a0a0f;
+  }
+
+  .switch.small {
+    width: 38px;
+    height: 22px;
+  }
+
+  .status-banner {
+    padding: 16px;
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .status-banner.amber {
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+  }
+
+  .status-banner.red {
+    background: rgba(239, 68, 68, 0.08);
+    border: 1px solid rgba(239, 68, 68, 0.25);
+  }
+
+  .banner-title {
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .amber-text {
+    color: #fcd34d;
+  }
+
+  .red-text {
+    color: #fca5a5;
+  }
+
+  .banner-desc {
+    font-size: 13px;
+    line-height: 1.5;
+    margin-top: 4px;
+  }
+
+  .amber-sub {
+    color: #e8d9b0;
+  }
+
+  .red-sub {
+    color: #f0c4c4;
+  }
+
+  .primary-btn {
+    padding: 7px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: 6px;
+    border: 1px solid #00E4E4;
+    background: #00E4E4;
+    color: #0a0a0f;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .changed-banner {
+    padding: 10px 12px;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    border-radius: 6px;
+    font-size: 12px;
+    color: #fcd34d;
+    line-height: 1.5;
+    margin-bottom: 20px;
+  }
+
+  .link-btn {
+    background: none;
+    border: none;
+    padding: 0;
+    margin-left: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #fcd34d;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
+  .section-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 24px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+
+  .section-eyebrow {
+    font-size: 12px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.5);
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    margin-bottom: 10px;
+  }
+
+  .section-desc {
+    font-size: 13px;
+    color: #A0A0A0;
+    line-height: 1.5;
+  }
+
+  .empty-box {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 28px 24px;
+    text-align: center;
+    font-size: 13px;
+    color: #A0A0A0;
+  }
+
+  .section-spacer {
+    height: 36px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+
+  .filter-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+
+  .filter-row input {
+    flex: 1 1 220px;
+    box-sizing: border-box;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 13px;
+    color: #e8e8ed;
+    font-family: inherit;
+    outline: none;
+  }
+
+  .qf-btn {
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: transparent;
+    color: rgba(255, 255, 255, 0.5);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .qf-btn.active {
+    background: rgba(255, 255, 255, 0.12);
+    color: #e8e8ed;
+  }
+
+  .tools-list {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .tool-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  }
+
+  .tools-list .tool-row:last-child {
+    border-bottom: none;
+  }
+
+  .tool-main {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .tool-main.disabled-tool {
+    opacity: 0.55;
+  }
+
+  .tool-name {
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .tool-desc {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.5);
+    margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pill {
+    display: inline-block;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    border-radius: 999px;
+    border: 1px solid;
+    white-space: nowrap;
+    margin-left: 6px;
+  }
+
+  .amber-pill {
+    background: rgba(245, 158, 11, 0.1);
+    border-color: rgba(245, 158, 11, 0.35);
+    color: #fcd34d;
+  }
+
+  .teal-pill {
+    background: rgba(0, 228, 228, 0.1);
+    border-color: rgba(0, 228, 228, 0.3);
+    color: #7df3f3;
+  }
+
+  .red-pill {
+    background: rgba(239, 68, 68, 0.1);
+    border-color: rgba(239, 68, 68, 0.35);
+    color: #fca5a5;
+  }
+
+  .label-select {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .showing-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 10px;
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.5);
+  }
+
+  .activity-list {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .activity-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    font-size: 12px;
+  }
+
+  .activity-list .activity-row:last-child {
+    border-bottom: none;
+  }
+
+  .activity-time {
+    flex: 0 0 120px;
+    color: rgba(255, 255, 255, 0.5);
+  }
+
+  .activity-tool {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-weight: 600;
+  }
+
+  .activity-agent {
+    flex: 0 0 150px;
+    color: rgba(255, 255, 255, 0.5);
+  }
+
+  /* ── Dialogs (same shape as SecretsPanel.svelte's) ─────────────────── */
+
+  .dialog-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.6);
+    z-index: 10000;
+    cursor: default;
+  }
+
+  .dialog {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 400px;
+    box-sizing: border-box;
+    background: #1a1a24;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    z-index: 10001;
+    color: #e8e8ed;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+  }
+
+  .dialog-title {
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .field label {
+    display: block;
+    font-size: 12px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.7);
+    margin-bottom: 6px;
+  }
+
+  .field input {
+    width: 100%;
+    box-sizing: border-box;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 13px;
+    color: #e8e8ed;
+    font-family: inherit;
+    outline: none;
+  }
+
+  .field input.error-input {
+    border: 1px solid rgba(239, 68, 68, 0.6);
+  }
+
+  .value-row {
+    display: flex;
+    gap: 8px;
+  }
+
+  .value-row input {
+    width: 100%;
+  }
+
+  .show-btn {
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.05);
+    color: #e8e8ed;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .field-error {
+    font-size: 12px;
+    color: #fca5a5;
+    line-height: 1.5;
+    margin-top: 6px;
+  }
+
+  .warning-box {
+    padding: 10px 12px;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    border-radius: 6px;
+    font-size: 12px;
+    color: #fcd34d;
+    line-height: 1.5;
+  }
+
+  .form-error {
+    padding: 8px 12px;
+    background: rgba(239, 68, 68, 0.08);
+    border: 1px solid rgba(239, 68, 68, 0.25);
+    border-radius: 6px;
+    font-size: 12px;
+    color: #fca5a5;
+    line-height: 1.5;
+  }
+
+  .dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .dialog-btn {
+    padding: 7px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.05);
+    color: #e8e8ed;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .dialog-btn:disabled {
+    background: rgba(255, 255, 255, 0.03);
+    color: rgba(255, 255, 255, 0.5);
+    cursor: default;
+  }
+
+  .save-btn {
+    font-weight: 600;
+    border: 1px solid #00E4E4;
+    background: #00E4E4;
+    color: #0a0a0f;
+  }
+
+  .save-btn:disabled {
+    border: 1px solid rgba(0, 228, 228, 0.3);
+    background: rgba(0, 228, 228, 0.18);
+    color: rgba(255, 255, 255, 0.75);
+  }
+
+  .danger-save-btn {
+    font-weight: 600;
+    border: 1px solid #DC2626;
+    background: #DC2626;
+    color: #ffffff;
+  }
+
+  .danger-save-btn:disabled {
+    opacity: 0.6;
+  }
+</style>

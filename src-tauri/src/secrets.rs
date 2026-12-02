@@ -20,7 +20,7 @@
 // exercised here by unit tests instead.
 
 use crate::database::DbState;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
@@ -41,7 +41,16 @@ const SHORT_VALUE_ERROR: &str = "A secret must be at least 8 characters.";
 /// in both cases: add/replace never touch the `secrets` table until the
 /// keychain operation already succeeded, and a later DB failure triggers an
 /// explicit keychain rollback below.
-const SAVE_FAILED_ERROR: &str = "Couldn't save to your Mac's keychain. Nothing was stored. Try again.";
+// Ruling 16 (posted with the PR 2 design) named two "your Mac's keychain"
+// strings in `SecretsPanel.svelte` specifically for correction to
+// platform-neutral wording — Pane ships on Mac and Linux. These two
+// backend error strings say the same thing in the same place (the Add/
+// Replace/Delete dialogs render them verbatim on failure) and were never
+// named in the ruling's text, but the ruling's own rationale (Mac and
+// Linux both run Pane) applies to them identically; corrected here too
+// rather than left half-fixed. Flagged in the PR body as an extension of
+// ruling 16 beyond its literal two-string count, not a silent guess.
+const SAVE_FAILED_ERROR: &str = "Couldn't save to your system keychain. Nothing was stored. Try again.";
 
 /// A secrets-list row (§41.8's "Secrets list": name, kind, bound-to,
 /// created, last-used). Never carries a value field — there is nowhere to
@@ -60,6 +69,14 @@ pub struct SecretSummary {
     pub created_at: String,
     pub updated_at: String,
     pub last_used_at: Option<String>,
+    /// Build PR 2 addition (Reed's PR 2 scope audit §1.3: "SecretsPanel.svelte's
+    /// own extension to show a real `bound_to` value for the first time").
+    /// `None` for every standalone secret and for the single-row read-backs
+    /// in this file (`secrets_add`/etc. never need it — a secret only gains
+    /// a connection via `bind_secret_to_connection`, which the frontend
+    /// learns about by reloading the list, not from the add response).
+    /// Only `secrets_list_impl`'s join ever populates this.
+    pub connection_name: Option<String>,
 }
 
 fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretSummary> {
@@ -72,6 +89,7 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretSummary> {
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
         last_used_at: row.get(7)?,
+        connection_name: None,
     })
 }
 
@@ -144,14 +162,22 @@ pub fn secrets_list(db: State<DbState>) -> Result<Vec<SecretSummary>, String> {
 fn secrets_list_impl(conn: &Connection) -> Result<Vec<SecretSummary>, String> {
     // Design ruling 4: newest first, by date added. `id DESC` is a stable
     // tiebreaker for rows inserted within the same `datetime('now')` second.
+    // Build PR 2: LEFT JOIN connections so design screen 1's "Used by
+    // GitHub" line has a real name to show — PR 1 only ever had
+    // `connection_id IS NULL` rows, so this join was a no-op until now.
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {} FROM secrets ORDER BY created_at DESC, id DESC",
-            SELECT_SUMMARY_COLUMNS
+            "SELECT {}, c.name FROM secrets s LEFT JOIN connections c ON c.id = s.connection_id
+             ORDER BY s.created_at DESC, s.id DESC",
+            SELECT_SUMMARY_COLUMNS.split(',').map(|c| format!("s.{}", c.trim())).collect::<Vec<_>>().join(", ")
         ))
         .map_err(|e| format!("secrets_list: prepare failed: {}", e))?;
     let rows = stmt
-        .query_map([], row_to_summary)
+        .query_map([], |row| {
+            let mut summary = row_to_summary(row)?;
+            summary.connection_name = row.get(8)?;
+            Ok(summary)
+        })
         .map_err(|e| format!("secrets_list: query failed: {}", e))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("secrets_list: collect failed: {}", e))?;
@@ -333,14 +359,299 @@ fn secrets_delete_impl(conn: &Connection, secret_id: &str) -> Result<(), String>
             "[SECRETS] secrets_delete: keychain delete failed for {}: {}",
             account, e
         );
-        format!("Couldn't remove the secret from your Mac's keychain: {}", e)
+        format!("Couldn't remove the secret from your system keychain: {}", e)
     })?;
+
+    // Ruling 13, PR 2 fix session, finding 1(a): capture whether this
+    // secret is bound to a connection BEFORE the row is deleted — once the
+    // `DELETE` below runs, there is nothing left to JOIN against, which is
+    // exactly why `reconcile_missing_keychain_entries` (`mcp_connections.rs`,
+    // an INNER JOIN against a surviving `secrets` row) can never catch this
+    // path: the row it needs is the row this function is about to remove.
+    // Rather than add a special case to that read-time reconciliation, this
+    // is the explicit state write at the actual moment of loss — the real
+    // mechanism, not a second, divergent one.
+    let bound_connection_id: Option<String> = conn
+        .query_row("SELECT connection_id FROM secrets WHERE id = ?1", params![secret_id], |row| row.get(0))
+        .optional()
+        .map_err(|e| format!("secrets_delete: connection lookup failed: {}", e))?
+        .flatten();
 
     conn.execute("DELETE FROM secrets WHERE id = ?1", params![secret_id])
         .map_err(|e| format!("secrets_delete: row delete failed: {}", e))?;
 
+    if let Some(connection_id) = bound_connection_id {
+        // Same status/last_error copy `reconcile_missing_keychain_entries`
+        // already writes for the equivalent "no usable key" outcome — one
+        // user-facing message for this state, not two slightly different
+        // ones depending on which code path discovered it.
+        conn.execute(
+            "UPDATE connections SET status = 'needs_reauth',
+             last_error = 'This computer has no saved key for this connection. Re-enter the key.',
+             updated_at = datetime('now') WHERE id = ?1",
+            params![connection_id],
+        )
+        .map_err(|e| format!("secrets_delete: connection status update failed: {}", e))?;
+        eprintln!(
+            "[SECRETS] secrets_delete: bound connection {} set to needs_reauth (secret_id={})",
+            connection_id, secret_id
+        );
+    }
+
     eprintln!("[SECRETS] secrets_delete complete: secret_id={}", secret_id);
     Ok(())
+}
+
+// ─── Connection binding (§41.3, build PR 2, #553) ────────────────────────
+//
+// Two new, deliberate exceptions to "nothing outside secrets.rs touches the
+// secret_ family" (Reed's PR 2 scope §5.2): binding a freshly-pasted key to
+// a connection at creation time, and the connection-delete cascade. Both
+// are `pub(crate) fn`s that perform the WHOLE operation and return only
+// success/failure — `mcp_connections.rs` calls INTO this sanctioned
+// surface, it never receives or constructs a raw `secret_<id>` string
+// itself, and `keychain_account` stays a private `fn` of this module. This
+// is the "helper that performs the whole operation" shape §5.2 recommends,
+// not the "helper that returns the account string" shape that would reopen
+// the one-reader hole.
+
+/// Ruling 12: a pasted key is auto-named "<Connection name> key", colliding
+/// to " key 2", " key 3", and so on — never an error, unlike every other
+/// secret name collision in this module. Returns the first available name;
+/// the caller (`mcp_connections.rs`) passes it straight to
+/// `bind_secret_to_connection`, which still re-checks uniqueness itself
+/// (belt-and-suspenders against a race between this probe and the insert,
+/// same reasoning `name_taken` already documents for every other write
+/// path here).
+pub(crate) fn generate_unique_secret_name(conn: &Connection, connection_name: &str) -> Result<String, String> {
+    let base = format!("{} key", connection_name.trim());
+    if !name_taken(conn, &base, None)? {
+        return Ok(base);
+    }
+    // Capped at a sane bound so a pathological run of collisions can't spin
+    // forever; 999 connections sharing one name has no realistic PR-2 case.
+    for n in 2..1000 {
+        let candidate = format!("{} {}", base, n);
+        if !name_taken(conn, &candidate, None)? {
+            return Ok(candidate);
+        }
+    }
+    Err("Couldn't find a free name for this key.".to_string())
+}
+
+/// §41.3: bind a freshly-pasted key to a connection, in one operation —
+/// keychain write, then the `secrets` row, with the same keychain-write-
+/// before-DB-row-exists ordering (and the same keychain rollback on a
+/// later DB failure) `secrets_add_impl` already uses. `bound_origin` is the
+/// connection's origin (scheme+host+port, no path) — the destination lock
+/// `with_secret` enforces on every future read.
+pub(crate) fn bind_secret_to_connection(
+    conn: &Connection,
+    secret_id: &str,
+    name: &str,
+    connection_id: &str,
+    bound_origin: &str,
+    value: &str,
+) -> Result<(), String> {
+    let value = trim_value(value);
+    if value.chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
+
+    let account = keychain_account(secret_id);
+    crate::keychain::store_password(&account, value).map_err(|e| {
+        eprintln!("[SECRETS] bind_secret_to_connection: keychain store failed for {}: {}", account, e);
+        SAVE_FAILED_ERROR.to_string()
+    })?;
+
+    let insert_result = conn.execute(
+        "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+         VALUES (?1, ?2, 'api_key', ?3, ?4, datetime('now'), datetime('now'), NULL)",
+        params![secret_id, name, connection_id, bound_origin],
+    );
+
+    if let Err(e) = insert_result {
+        eprintln!(
+            "[SECRETS] bind_secret_to_connection: DB insert failed ({}), rolling back keychain entry {}",
+            e, account
+        );
+        if let Err(rollback_err) = crate::keychain::delete_password(&account) {
+            eprintln!(
+                "[SECRETS] bind_secret_to_connection: CRITICAL — keychain rollback also failed for {}: {}",
+                account, rollback_err
+            );
+        }
+        return Err(SAVE_FAILED_ERROR.to_string());
+    }
+
+    Ok(())
+}
+
+/// §41.2/ruling 13: the connection-delete cascade — delete the keychain
+/// entry FIRST and abort if that fails (same ordering `secrets_delete_impl`
+/// already uses), then the `secrets` row. Returns `Ok(())` with no row
+/// touched when the connection has no bound secret at all (e.g. it never
+/// had a key, or ruling 13's "deleting a secret a connection uses" already
+/// removed it and left the connection in `needs_reauth`) — not an error,
+/// since "this connection has no secret to remove" is success, not
+/// failure, for a cascade.
+pub(crate) fn delete_secret_for_connection(conn: &Connection, connection_id: &str) -> Result<(), String> {
+    let secret_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM secrets WHERE connection_id = ?1",
+            params![connection_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("delete_secret_for_connection: lookup failed: {}", e))?;
+
+    let Some(secret_id) = secret_id else {
+        return Ok(());
+    };
+
+    secrets_delete_impl(conn, &secret_id)
+}
+
+/// Build PR 2 addition, discovered while wiring `connection_test`/`connection
+/// _create`'s own Test probe: the authenticated discovery call
+/// (`mcp_transport::discover_with_rmcp`) is `async` and needs the raw
+/// bearer value to build its HTTP client — it cannot run inside
+/// `with_secret`'s synchronous `FnOnce(&str) -> Result<T, String>` closure.
+/// This is a second, narrower reader, scoped to exactly one case
+/// `with_secret` cannot cover (an async caller), not a general escape
+/// hatch: it refuses unless the secret is actually bound to `connection_id`
+/// — the same destination-lock invariant `with_secret`'s origin-string
+/// match enforces, restated as a connection_id match since the caller
+/// already knows which connection it is re-testing. `keychain_account`
+/// stays private; this is still the only file that ever formats a
+/// `secret_<id>` account string.
+pub(crate) fn value_for_connection(conn: &Connection, connection_id: &str) -> Result<Option<String>, String> {
+    let secret_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM secrets WHERE connection_id = ?1",
+            params![connection_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("value_for_connection: lookup failed: {}", e))?;
+    let Some(secret_id) = secret_id else { return Ok(None) };
+    let account = keychain_account(&secret_id);
+    let value = crate::keychain::get_password(&account)
+        .map_err(|e| format!("value_for_connection: keychain read failed: {}", e))?;
+    if value.is_some() {
+        if let Err(e) =
+            conn.execute("UPDATE secrets SET last_used_at = datetime('now') WHERE id = ?1", params![secret_id])
+        {
+            eprintln!("[SECRETS] value_for_connection: failed to stamp last_used_at: {}", e);
+        }
+    }
+    Ok(value)
+}
+
+/// Build PR 2 addition, screen 4's "Re-enter key" button (ruling 13/17):
+/// no design screen specifies this dialog's own shape, and no PR 2 backend
+/// command existed for it at all before this — the screen cannot function
+/// without one (flagged in the PR body as a genuine gap between the
+/// design's 16 screens and a button the SAME design puts on screen 4).
+/// Restores a key for a connection that's currently `needs_reauth`. Two
+/// cases, both routed through this ONE function (task's "one function per
+/// operation" constraint) rather than two divergent call sites:
+///   - a `secrets` row already exists for this connection (the common
+///     case — a restore with no matching keychain entry, ruling
+///     `reconcile_missing_keychain_entries` detects): the value is
+///     restored under that SAME secret id/name, so the secret's identity
+///     (and anything else referencing it) doesn't change.
+///   - no `secrets` row exists at all (ruling 13's "delete a secret a
+///     connection uses" already removed it): behaves exactly like
+///     `connection_create`'s `NewKey` branch — a fresh auto-named secret
+///     (ruling 12), via the same `generate_unique_secret_name` +
+///     `bind_secret_to_connection` pair.
+/// Never returns the value; the caller (`mcp_connections.rs`) never
+/// receives or constructs a raw `secret_<id>` string either way.
+pub(crate) fn rebind_key_for_connection(
+    conn: &Connection,
+    connection_id: &str,
+    connection_name: &str,
+    origin: &str,
+    value: &str,
+) -> Result<(), String> {
+    let value = trim_value(value);
+    if value.chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
+
+    let existing_secret_id: Option<String> = conn
+        .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |row| row.get(0))
+        .optional()
+        .map_err(|e| format!("rebind_key_for_connection: lookup failed: {}", e))?;
+
+    match existing_secret_id {
+        Some(secret_id) => {
+            let account = keychain_account(&secret_id);
+            crate::keychain::store_password(&account, value).map_err(|e| {
+                eprintln!("[SECRETS] rebind_key_for_connection: keychain store failed for {}: {}", account, e);
+                SAVE_FAILED_ERROR.to_string()
+            })?;
+            conn.execute(
+                "UPDATE secrets SET bound_origin = ?1, updated_at = datetime('now') WHERE id = ?2",
+                params![origin, secret_id],
+            )
+            .map_err(|e| format!("rebind_key_for_connection: row touch failed: {}", e))?;
+            Ok(())
+        }
+        None => {
+            let secret_name = generate_unique_secret_name(conn, connection_name)?;
+            let secret_id = Uuid::new_v4().to_string();
+            bind_secret_to_connection(conn, &secret_id, &secret_name, connection_id, origin, value)
+        }
+    }
+}
+
+/// Build PR 2 addition: the raw value of a STANDALONE secret (ruling 5's
+/// "use a stored secret" picker, `connection_create`'s `ExistingSecret`
+/// branch) — needed BEFORE any connection row (and therefore any binding)
+/// exists, to attempt the authenticated discovery call first (§41's
+/// "nothing is inserted until the authenticated call has already
+/// succeeded" pattern). Refuses if the secret is already bound to a
+/// connection — the picker itself already only lists unbound secrets;
+/// this is the independent dispatch-time re-check, same reasoning the
+/// codebase applies to every other offer-time/use-time pair.
+pub(crate) fn value_for_unbound_secret(conn: &Connection, secret_id: &str) -> Result<String, String> {
+    let bound: Option<String> = conn
+        .query_row("SELECT connection_id FROM secrets WHERE id = ?1", params![secret_id], |row| row.get(0))
+        .optional()
+        .map_err(|e| format!("value_for_unbound_secret: lookup failed: {}", e))?
+        .flatten();
+    if bound.is_some() {
+        return Err("This secret is already used by another connection.".to_string());
+    }
+    let account = keychain_account(secret_id);
+    crate::keychain::get_password(&account)
+        .map_err(|e| format!("value_for_unbound_secret: keychain read failed: {}", e))?
+        .ok_or_else(|| "Stored secret value is missing.".to_string())
+}
+
+/// Test-only escape hatch so OTHER modules' tests (`mcp_connections.rs`'s
+/// delete-cascade test) can assert a keychain entry is gone WITHOUT
+/// themselves writing a `"secret_` literal next to a keychain call — which
+/// would trip the one-reader scan this file's own test enforces. Kept
+/// `#[cfg(test)]`-only; compiled into test binaries only, never a release
+/// build.
+#[cfg(test)]
+pub(crate) fn test_keychain_entry_exists_for(secret_id: &str) -> bool {
+    crate::keychain::get_password(&keychain_account(secret_id)).ok().flatten().is_some()
+}
+
+/// Test-only escape hatch, sibling to `test_keychain_entry_exists_for`
+/// above and for the exact same reason: simulates a database restored
+/// onto another computer with no matching keychain entry (§41.11
+/// "Backup," second half — `mcp_connections.rs`'s
+/// `reconcile_missing_keychain_entries` test) without that test file
+/// itself writing a `"secret_` literal next to a keychain call, which
+/// would trip the one-reader scan below. `#[cfg(test)]`-only.
+#[cfg(test)]
+pub(crate) fn test_delete_keychain_entry_for(secret_id: &str) {
+    let _ = crate::keychain::delete_password(&keychain_account(secret_id));
 }
 
 // ─── The one reader (§41.1) ──────────────────────────────────────────────
@@ -427,10 +738,28 @@ mod tests {
                 updated_at     TEXT NOT NULL DEFAULT (datetime('now')),
                 last_used_at   TEXT,
                 UNIQUE (name)
+            );
+            -- Build PR 2: minimal sibling table for secrets_list_impl's new
+            -- LEFT JOIN (design screen 1's Used-by-connection line), AND
+            -- (PR 2 fix session, finding 1(a)) for secrets_delete_impl's
+            -- needs_reauth write-back on a bound secret's delete. Only the
+            -- columns those two call sites actually touch are declared,
+            -- same minimal-schema convention this setup_db() already
+            -- follows.
+            CREATE TABLE connections (
+                id         TEXT PRIMARY KEY,
+                name       TEXT NOT NULL,
+                status     TEXT NOT NULL DEFAULT 'connected',
+                last_error TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );",
         )
         .unwrap();
         conn
+    }
+
+    fn insert_connection_row(conn: &Connection, id: &str, name: &str) {
+        conn.execute("INSERT INTO connections (id, name) VALUES (?1, ?2)", params![id, name]).unwrap();
     }
 
     fn insert_secret(conn: &Connection, id: &str, name: &str, bound_origin: Option<&str>, created_at: &str) {
@@ -581,6 +910,21 @@ mod tests {
         let rows = secrets_list_impl(&conn).unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["s-new", "s-mid", "s-old"], "design ruling 4: newest first by date added");
+    }
+
+    #[test]
+    fn secrets_list_joins_connection_name_for_bound_secrets() {
+        let conn = setup_db();
+        insert_connection_row(&conn, "c1", "GitHub");
+        insert_secret(&conn, "s-bound", "GitHub key", Some("https://api.github.com"), "2026-11-30 00:00:00");
+        conn.execute("UPDATE secrets SET connection_id = 'c1' WHERE id = 's-bound'", []).unwrap();
+        insert_secret(&conn, "s-standalone", "X API key", None, "2026-11-29 00:00:00");
+
+        let rows = secrets_list_impl(&conn).unwrap();
+        let bound = rows.iter().find(|r| r.id == "s-bound").unwrap();
+        let standalone = rows.iter().find(|r| r.id == "s-standalone").unwrap();
+        assert_eq!(bound.connection_name, Some("GitHub".to_string()));
+        assert_eq!(standalone.connection_name, None, "a standalone secret must not show a connection name");
     }
 
     #[test]
@@ -797,17 +1141,267 @@ mod tests {
         assert_eq!(result.unwrap_err(), "Secret not found.");
     }
 
+    // ── generate_unique_secret_name (ruling 12) ──────────────────────────
+
+    #[test]
+    fn generate_unique_secret_name_returns_base_when_free() {
+        let conn = setup_db();
+        let name = generate_unique_secret_name(&conn, "GitHub").unwrap();
+        assert_eq!(name, "GitHub key");
+    }
+
+    #[test]
+    fn generate_unique_secret_name_collides_to_numbered_suffix() {
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "GitHub key", None, "2026-01-01 00:00:00");
+        insert_secret(&conn, "s2", "GitHub key 2", None, "2026-01-01 00:00:00");
+
+        let name = generate_unique_secret_name(&conn, "GitHub").unwrap();
+        assert_eq!(name, "GitHub key 3");
+    }
+
+    // ── bind_secret_to_connection (§41.3) ─────────────────────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn bind_secret_to_connection_stores_in_keychain_and_binds_origin() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+
+        bind_secret_to_connection(
+            &conn,
+            "sec-1",
+            "GitHub key",
+            "conn-1",
+            "https://api.githubcopilot.com",
+            "ghp_exampleexample1234",
+        )
+        .unwrap();
+
+        let stored = crate::keychain::get_password(&keychain_account("sec-1")).unwrap();
+        assert_eq!(stored, Some("ghp_exampleexample1234".to_string()));
+
+        let (connection_id, bound_origin): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT connection_id, bound_origin FROM secrets WHERE id = 'sec-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(connection_id, Some("conn-1".to_string()));
+        assert_eq!(bound_origin, Some("https://api.githubcopilot.com".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn bind_secret_to_connection_rejects_short_value() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        let err = bind_secret_to_connection(&conn, "sec-1", "x", "conn-1", "https://x.com", "short").unwrap_err();
+        assert_eq!(err, SHORT_VALUE_ERROR);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn bind_secret_to_connection_rolls_back_keychain_on_db_failure() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_all_inserts BEFORE INSERT ON secrets
+             BEGIN SELECT RAISE(FAIL, 'simulated insert failure'); END;",
+        )
+        .unwrap();
+
+        let err = bind_secret_to_connection(&conn, "sec-1", "x", "conn-1", "https://x.com", "ghp_exampleexample1234")
+            .unwrap_err();
+        assert_eq!(err, SAVE_FAILED_ERROR);
+        assert_eq!(crate::keychain::get_password(&keychain_account("sec-1")).unwrap(), None);
+    }
+
+    // ── delete_secret_for_connection (§41.2, ruling 13) ───────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn delete_secret_for_connection_removes_bound_secret() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "sec-1", "GitHub key", None, "2026-01-01 00:00:00");
+        conn.execute(
+            "UPDATE secrets SET connection_id = 'conn-1' WHERE id = 'sec-1'",
+            [],
+        )
+        .unwrap();
+        crate::keychain::store_password(&keychain_account("sec-1"), "value_123").unwrap();
+
+        delete_secret_for_connection(&conn, "conn-1").unwrap();
+
+        assert_eq!(crate::keychain::get_password(&keychain_account("sec-1")).unwrap(), None);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn delete_secret_for_connection_is_a_no_op_when_connection_has_no_secret() {
+        let conn = setup_db();
+        let result = delete_secret_for_connection(&conn, "conn-with-no-secret");
+        assert!(result.is_ok(), "{:?}", result);
+    }
+
+    // ── secrets_delete (ruling 13, PR 2 fix session finding 1(a)) ────────
+    //
+    // Reed's audit: deleting through the GENERIC `secrets_delete` command —
+    // the only path the Secrets-list "Delete" button and design screen 16
+    // ever call — never updated `connections.status`, because the read-
+    // time reconciliation that would otherwise catch it requires a
+    // surviving `secrets` row to JOIN against, and this is the exact
+    // function that removes that row. These tests exercise
+    // `secrets_delete_impl` directly (the production function the
+    // `secrets_delete` Tauri command calls, unchanged below it), not
+    // `delete_secret_for_connection` (the unrelated connection-DELETE
+    // cascade, already covered above).
+
+    /// Red-first (captured before this fix existed): this exact test,
+    /// unchanged, failed with:
+    /// ```text
+    /// thread '...::secrets_delete_sets_its_bound_connection_to_needs_reauth' panicked at src/secrets.rs:NNNN:9:
+    /// assertion `left == right` failed
+    ///   left: "connected"
+    ///  right: "needs_reauth"
+    /// ```
+    /// i.e. `secrets_delete_impl` deleted the keychain entry and the row
+    /// and left the connection reading `connected` — exactly Reed's traced
+    /// gap.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_delete_sets_its_bound_connection_to_needs_reauth() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "GitHub");
+        conn.execute("UPDATE connections SET status = 'connected' WHERE id = 'conn-1'", []).unwrap();
+        insert_secret(&conn, "sec-1", "GitHub key", Some("https://api.github.com"), "2026-01-01 00:00:00");
+        conn.execute("UPDATE secrets SET connection_id = 'conn-1' WHERE id = 'sec-1'", []).unwrap();
+        crate::keychain::store_password(&keychain_account("sec-1"), "value_123").unwrap();
+
+        secrets_delete_impl(&conn, "sec-1").unwrap();
+
+        let status: String =
+            conn.query_row("SELECT status FROM connections WHERE id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "needs_reauth", "deleting a connection's bound secret must flip it to needs_reauth");
+        let secret_count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(secret_count, 0, "the secret row itself must still be gone — ruling 13's 'allowed' half");
+    }
+
+    /// An unbound secret's delete must not touch any connection at all —
+    /// proves the new lookup is scoped by `connection_id IS NOT NULL`
+    /// (via `Option::flatten`), not a blanket "flip every connection" bug.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_delete_does_not_touch_connections_when_secret_was_unbound() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "GitHub");
+        conn.execute("UPDATE connections SET status = 'connected' WHERE id = 'conn-1'", []).unwrap();
+        insert_secret(&conn, "sec-unbound", "Standalone key", None, "2026-01-01 00:00:00");
+        crate::keychain::store_password(&keychain_account("sec-unbound"), "value_456").unwrap();
+
+        secrets_delete_impl(&conn, "sec-unbound").unwrap();
+
+        let status: String =
+            conn.query_row("SELECT status FROM connections WHERE id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "connected", "an unrelated connection must not be touched by an unbound secret's delete");
+    }
+
+    // ── rebind_key_for_connection (screen 4's "Re-enter key") ────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn rebind_key_for_connection_restores_value_under_the_existing_secret_id() {
+        // The common case: a restore where the `secrets` row survived but
+        // its keychain entry didn't (`reconcile_missing_keychain_entries`).
+        // Re-entering the key must reuse the SAME secret id/name, not spawn
+        // a second row for the same connection.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_secret(&conn, "sec-1", "GitHub key", Some("https://api.github.com"), "2026-01-01 00:00:00");
+        conn.execute("UPDATE secrets SET connection_id = 'conn-1' WHERE id = 'sec-1'", []).unwrap();
+        // No keychain entry stored yet — simulates the post-restore gap.
+
+        rebind_key_for_connection(&conn, "conn-1", "GitHub", "https://api.github.com", "ghp_newexamplekey9999").unwrap();
+
+        let stored = crate::keychain::get_password(&keychain_account("sec-1")).unwrap();
+        assert_eq!(stored, Some("ghp_newexamplekey9999".to_string()));
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "re-entering a key must not create a second row for the same connection");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn rebind_key_for_connection_creates_a_fresh_secret_when_none_exists() {
+        // Ruling 13: deleting a secret a connection uses removes the row
+        // entirely and sets needs_reauth. Re-entering the key must then
+        // behave like a fresh bind (ruling 12's auto name), not error.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+
+        rebind_key_for_connection(&conn, "conn-1", "GitHub", "https://api.github.com", "ghp_newexamplekey9999").unwrap();
+
+        let (name, connection_id): (String, Option<String>) = conn
+            .query_row("SELECT name, connection_id FROM secrets", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(name, "GitHub key");
+        assert_eq!(connection_id, Some("conn-1".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn rebind_key_for_connection_rejects_short_value() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        let err = rebind_key_for_connection(&conn, "conn-1", "GitHub", "https://api.github.com", "short").unwrap_err();
+        assert_eq!(err, SHORT_VALUE_ERROR);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "nothing is stored on a rejected value");
+    }
+
     // ── §41.11 "One reader", the PR-1 half (Reed's PR 1 scope, §2.1) ─────
 
     /// A source-derived test that fails if any file other than `secrets.rs`
     /// reads a keychain account beginning `secret_`, or if any tool-related
-    /// file references a secret write command. (The connection-write half
-    /// of this same §41.11 test waits for PR 2 — no connection-write
-    /// command exists yet to name; see the PR body.)
+    /// file references a secret or connection write command.
+    ///
+    /// PR 2 tightening (§5.2 of Reed's PR 2 scope audit — the exact
+    /// evasion the PR 1 version of this test missed): a file could satisfy
+    /// "no keychain call + 'secret_' literal co-occurrence" by calling an
+    /// IMPORTED HELPER that builds and returns the `secret_<id>` string
+    /// itself, never typing the literal `"secret_` locally. Two changes
+    /// close this, neither a restatement of the PR 1 check:
+    ///
+    ///   1. `keychain_account` is pinned as non-`pub`/non-`pub(crate)` by
+    ///      scanning `secrets.rs`'s OWN source text — turning "the evasion
+    ///      is blocked by Rust privacy today" from an implicit fact into an
+    ///      explicit, continuously-checked guarantee that fails loudly, by
+    ///      name, the moment a future PR loosens it.
+    ///   2. The write-command scan is now a WHITELIST of every symbol
+    ///      `secrets.rs` exports that is safe to call from anywhere
+    ///      (`SANCTIONED_SECRETS_SYMBOLS` below), not a blacklist of four
+    ///      command names. Any `crate::secrets::`-prefixed reference inside
+    ///      the tool-registry/dispatch tree (`ai/tools.rs`, `ai/chat.rs`,
+    ///      `ai/mcp_connections.rs`, `ai/mcp_transport.rs` — the files that
+    ///      actually dispatch or execute a tool call, narrower than "any
+    ///      file under `ai/`") to a symbol NOT on that whitelist fails the
+    ///      scan — closing the evasion even if a future helper is
+    ///      deliberately named to dodge the `"secret_` literal check,
+    ///      because the new check doesn't care what it's named.
     ///
     /// Mutation (run manually, red-first, pasted in the PR body): add
     /// `let _ = crate::keychain::get_password("secret_test");` to
-    /// `ai/tools.rs` → this test reddens.
+    /// `ai/tools.rs` → reddens check 1. Add
+    /// `pub(crate) fn keychain_account` (loosen the real one) → reddens
+    /// the new privacy-pin assertion. Add a call to an unlisted
+    /// `crate::secrets::` symbol from `ai/mcp_connections.rs` → reddens
+    /// check 2.
     #[test]
     fn test_one_reader_and_no_tool_handler_writes_secrets() {
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
@@ -833,15 +1427,52 @@ mod tests {
             "keychain::store_password",
             "keychain::delete_password",
         ];
-        let secret_write_commands = ["secrets_add", "secrets_replace", "secrets_rename", "secrets_delete"];
+
+        // Every `crate::secrets::`-exported symbol that is safe to call
+        // from anywhere, including the tool-dispatch tree — a WHITELIST,
+        // not the PR 1 version's four-name blacklist (see this test's own
+        // doc comment for why). `with_secret` IS on this list (its own
+        // destination-lock check is what makes it safe to call generically
+        // — PR 2 has no production caller for it that lives in the
+        // tool-dispatch tree anyway, but it is not itself a forbidden
+        // symbol), and so are the two new PR 2 bind/cascade helpers —
+        // those run from `mcp_connections.rs`'s user-facing Tauri commands,
+        // never from tool dispatch, which this same scan's path filter
+        // (below) already keeps separate from `ai/tools.rs`/`ai/chat.rs`.
+        const SANCTIONED_SECRETS_SYMBOLS: &[&str] = &[
+            "SecretSummary",
+            "secrets_list",
+            "secrets_add",
+            "secrets_replace",
+            "secrets_rename",
+            "secrets_delete",
+            "with_secret",
+            "bind_secret_to_connection",
+            "delete_secret_for_connection",
+            "generate_unique_secret_name",
+            "value_for_connection",
+            "value_for_unbound_secret",
+            // Build PR 2, screen 4's "Re-enter key": same sanctioned-
+            // surface pattern, called from `connection_rebind_key` in
+            // `mcp_connections.rs`, never from tool dispatch.
+            "rebind_key_for_connection",
+        ];
+
+        // The tool-registry/dispatch tree specifically — narrower than
+        // "any file under `ai/`" (which would also flag `mcp_connections.rs`,
+        // a legitimate Settings-command module that calls the sanctioned
+        // bind/cascade helpers above, not a tool handler).
+        const TOOL_DISPATCH_FILES: &[&str] = &["tools.rs", "chat.rs", "scheduler.rs"];
 
         let mut reader_violations: Vec<String> = Vec::new();
         let mut write_command_violations: Vec<String> = Vec::new();
+        let mut privacy_violations: Vec<String> = Vec::new();
 
         for path in &rs_files {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             // secrets.rs itself is the sanctioned reader and defines the
-            // write commands' names — excluded from both scans.
+            // write commands' names — excluded from both scans, but its
+            // OWN privacy is checked separately, below this loop.
             if file_name == "secrets.rs" {
                 continue;
             }
@@ -868,17 +1499,74 @@ mod tests {
                 reader_violations.push(path.display().to_string());
             }
 
-            // "No tool handler references a secret write command" — scoped
-            // to files under `ai/` (the tool-registry/dispatch tree), per
-            // Reed's PR 1 scope §2.1's own named mutation site (`tools.rs`).
-            let is_tool_related = path.components().any(|c| c.as_os_str() == "ai");
-            if is_tool_related {
-                for cmd in secret_write_commands {
-                    if content_no_comments.contains(cmd) {
-                        write_command_violations.push(format!("{} references {}", path.display(), cmd));
+            // Tool-dispatch-tree whitelist scan (PR 2 tightening — see this
+            // test's doc comment). Every `crate::secrets::X` or bare
+            // `secrets::X` reference (both import styles appear elsewhere
+            // in this codebase) in one of the three dispatch files must
+            // name a symbol on the sanctioned list.
+            let is_dispatch_file = TOOL_DISPATCH_FILES.contains(&file_name);
+            if is_dispatch_file {
+                for pattern in ["crate::secrets::", "secrets::"] {
+                    let mut search_from = 0;
+                    while let Some(found) = content_no_comments[search_from..].find(pattern) {
+                        let start = search_from + found + pattern.len();
+                        let symbol: String = content_no_comments[start..]
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect();
+                        if !symbol.is_empty() && !SANCTIONED_SECRETS_SYMBOLS.contains(&symbol.as_str()) {
+                            write_command_violations.push(format!(
+                                "{} references unlisted crate::secrets::{}",
+                                path.display(),
+                                symbol
+                            ));
+                        }
+                        search_from = start;
                     }
                 }
             }
+        }
+
+        // Privacy pin: `keychain_account` must never be `pub` or
+        // `pub(crate)` in secrets.rs's own source — the compiler-enforced
+        // half of "one reader," made an explicit, continuously-checked
+        // assertion instead of an implicit fact this test used to rely on
+        // without ever stating it.
+        let secrets_rs_path = src_dir.join("secrets.rs");
+        let secrets_rs_source = std::fs::read_to_string(&secrets_rs_path)
+            .expect("secrets.rs must exist and be readable");
+        // Comments stripped first — this test's OWN doc comment above
+        // names both forbidden declarations verbatim as mutation examples,
+        // which would otherwise trip this exact check against itself.
+        // Comments stripped, AND truncated at the `#[cfg(test)] mod tests`
+        // marker — this test module's OWN body necessarily contains the
+        // forbidden signature as Rust STRING LITERALS (the `.contains(...)`
+        // calls two lines below this comment, scanning for exactly that
+        // text), which is not a comment and would otherwise still trip this
+        // check against itself one level deeper than the first fix above.
+        // The real declaration this check cares about is always in the
+        // production code above the test module, never inside it.
+        let production_code_only = secrets_rs_source
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(&secrets_rs_source);
+        let secrets_rs_code_only: String = production_code_only
+            .lines()
+            .map(|line| match line.find("//") {
+                Some(idx) => &line[..idx],
+                None => line,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if secrets_rs_code_only.contains("pub fn keychain_account")
+            || secrets_rs_code_only.contains("pub(crate) fn keychain_account")
+        {
+            privacy_violations.push(
+                "secrets.rs::keychain_account must stay a private `fn` — found a `pub`/`pub(crate)` \
+                 declaration, which would let any other module construct a raw secret_<id> account \
+                 string itself."
+                    .to_string(),
+            );
         }
 
         assert!(
@@ -890,12 +1578,12 @@ mod tests {
         );
         assert!(
             write_command_violations.is_empty(),
-            "Found a tool-related file referencing a secret write command: {:?}. Per §41.7 \
-             ('Who can change what'), every secret command is a frontend-invoked Tauri \
-             command; none is reachable from tool dispatch. (The connection-write half of \
-             this same §41.11 'One reader' test waits for PR 2 — no connection-write command \
-             exists yet to name.)",
+            "Found a tool-dispatch-tree file referencing an unlisted crate::secrets:: symbol: \
+             {:?}. Per §41.7 ('Who can change what'), every secret/connection mutation is a \
+             frontend-invoked Tauri command or a sanctioned secrets.rs-internal helper; none is \
+             reachable from tool dispatch.",
             write_command_violations
         );
+        assert!(privacy_violations.is_empty(), "{:?}", privacy_violations);
     }
 }

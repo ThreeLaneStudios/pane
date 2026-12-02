@@ -72,3 +72,11 @@ memory/
 # by prefix (not a bare `*.dmg`) so an unrelated future `.dmg` elsewhere in the
 # tree isn't silently swallowed.
 /PaneGateway_*.dmg
+test-results/
+
+# §41 build PR 2: top-level playwright-report/ (distinct from the already-
+# ignored e2e/test-results/) is Playwright's HTML report, a run artifact,
+# never a baseline. Session 1's 115237d accidentally committed
+# playwright-report/index.html; removed and ignored here so it can't
+# recur (f4bcbee already did the equivalent cleanup for test-results/).
+playwright-report/

@@ -6970,7 +6970,18 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
     // (§36.11), and `scheduler_tick` only ever builds `TurnOrigin::Job` turns
     // — known statically here too, same reasoning as `ai_chat_stream`'s own
     // call site. `proactive = true` withholds `PROACTIVE_WITHHELD_TOOLS`.
-    let tools = get_pane_tools_for_runtime(&dispatch_cfg.runtime_type, true, has_crew, chain_capped);
+    let mut tools = get_pane_tools_for_runtime(&dispatch_cfg.runtime_type, true, has_crew, chain_capped);
+    // §41.6, build PR 2 (#553) — mirrors `ai_chat_stream`'s identical
+    // append (`chat.rs`), per Reed's scope audit §2.2: the two connection
+    // tools join a job dispatch's offered set exactly like an interactive
+    // one, gated on the same "any connection enabled and connected" check,
+    // not a second, diverging implementation.
+    {
+        let conn = db.lock().map_err(|e| format!("prepare_job_dispatch lock (connections check): {}", e))?;
+        if crate::ai::tools::any_connection_available(&conn) {
+            tools.extend(crate::ai::tools::connection_tool_defs());
+        }
+    }
     let offered_tool_names: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
 
     let brief_message = ChatMessage {
@@ -7023,7 +7034,18 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
         insert_job_brief_message(&conn, &job.session_id, &job.project_id, &job.brief, &job.id)?;
     }
 
-    let system_prompt = default_system_prompt();
+    let mut system_prompt = default_system_prompt();
+    // §41.6, §2.3 of Reed's PR 2 scope audit — mirrors `ai_chat_stream`'s
+    // identical append (`chat.rs`): the connections directory, so a job
+    // turn gets the same "what's connected" awareness an interactive turn
+    // does.
+    {
+        let conn = db.lock().map_err(|e| format!("prepare_job_dispatch lock (directory): {}", e))?;
+        let directory = crate::ai::tools::generate_connections_directory(&conn);
+        if !directory.is_empty() {
+            system_prompt.push_str(&directory);
+        }
+    }
     // Brief stays LAST — same position a freshly-typed user message
     // occupies interactively (design note carried from the cleanup-sprint
     // audit, §36.4.5).
