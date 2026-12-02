@@ -391,15 +391,63 @@ jobs:
       # #470 (fonts PR): the `smoke` project's testMatch now also picks up
       # e2e/tests/fonts.spec.ts (playwright.config.ts) -- the font-identity
       # check runs here, via this same existing step, no new workflow step.
+      #
+      # CI reliability PR, round 2 fix: `--workers=1`. Traced on run
+      # 46939039887 -- the smoke project's testMatch
+      # (`/(smoke|fonts)\.spec\.ts$/`) matches four spec files today
+      # (smoke, fonts, file-attach.smoke, frame-occlusion.smoke) spread
+      # across the SAME single already-running Pane process this job's
+      # prior "Start Pane under Xvfb" step launched -- there is only ever
+      # one app window ('main') for the whole smoke project to share.
+      # Playwright's default worker count on this runner is 2 (not 1),
+      # so two different spec files start concurrently; the job's log
+      # showed BOTH of the first two tests dispatched (one per worker)
+      # failing identically and immediately: "TauriPage command 'click'/
+      # 'eval' failed: window 'main' not found after retries (available
+      # windows: [])" -- then every later test (once the initial burst
+      # cleared) passed normally. Two concurrent clients issuing their
+      # first commands against one freshly-warm app window exhausts the
+      # plugin's window-lookup retry budget before the window's
+      # enumeration catches up; serializing the ONE process this project
+      # deliberately shares removes the concurrent access the race
+      # depends on. Every other project in this config (tier1/2/3,
+      # journeys) either isn't run in CI at all or already gets a fresh
+      # Pane process per test via run-journeys-isolated.sh, so this flag
+      # is scoped to this one invocation, not the shared config file.
       - name: Run smoke e2e test (existing e2e/tests/smoke.spec.ts + fonts.spec.ts)
-        run: npx playwright test --config=e2e/playwright.config.ts --project=smoke
+        run: npx playwright test --config=e2e/playwright.config.ts --project=smoke --workers=1
 
       # Smoke/fonts are done with this Pane process -- stop it here,
       # before the journeys loop below starts handing out its own fresh
       # one per journey/retry. Without this, the first journey's "fresh
       # app" would actually be competing with this still-live one over
       # the same socket path.
+      #
+      # CI reliability PR, round 2 fix (piece (a), extended): `if:
+      # always()`. Traced on the SAME run 46939039887 -- this step, "Run
+      # every journey" below, and "Generate docs page" below all had NO
+      # `if:` at all, so GitHub Actions' default `if: success()`
+      # ("every previous step in the job succeeded") skipped all three
+      # outright the moment "Run smoke e2e test" above failed for its
+      # own, unrelated reason -- the exact downstream cascade piece (a)
+      # was supposed to eliminate, still present, just one layer up from
+      # where piece (a)'s original fix (the `|| code=$?` on "Run every
+      # journey"'s OWN script line, rule 20) looked. That original fix
+      # only protects this step's shell from aborting on run-journeys-
+      # isolated.sh's own exit code -- it does nothing once GitHub
+      # Actions has already decided to skip the step entirely because an
+      # EARLIER, different step failed. None of these three steps
+      # actually depend on the smoke/fonts test's own pass/fail: Pane
+      # must still be torn down before the journeys loop regardless of
+      # whether smoke.spec.ts passed, and every journey gets its own
+      # fresh process from Xvfb/the mocks/the build artifacts the smoke
+      # test never touches. `if: always()` on all three makes "record
+      # the result and continue" hold at the job-step level, not just
+      # inside one script's own shell -- see docs/spec/testing.md §25.13
+      # rule 20's amended text for the consolidated statement of both
+      # mechanisms.
       - name: Stop Pane (smoke/fonts done -- every journey below gets its own fresh process)
+        if: always()
         run: |
           kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
           rm -f /tmp/pane.pid /tmp/tauri-playwright.sock
@@ -429,7 +477,11 @@ jobs:
       # continues past a failed step -- it would not get this step's own
       # shell to its `exit 0`), so docs generation and the later steps
       # in this job now run even when one journey fails.
+      #
+      # Round 2: `if: always()` -- see "Stop Pane" above for the full
+      # reasoning (this step's own cascade, traced on the same run).
       - name: Run every journey (fresh app + fresh seed per journey and per retry -- §25.13 rule 13)
+        if: always()
         run: |
           bash scripts/ci/run-journeys-isolated.sh || code=$?
           echo "run-journeys-isolated.sh exit code: ${code:-0} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read by the next step)"
@@ -450,7 +502,13 @@ jobs:
       # generate.ts's own header comment for why that standalone-HTML
       # proof is removed rather than kept alongside the new real-site
       # screenshot below.
+      #
+      # Round 2: `if: always()` -- see "Stop Pane" above for the full
+      # reasoning. This step's own content is unaffected by the smoke
+      # test's pass/fail; it was only ever skipped as a side effect of
+      # that unrelated step's default `if:`.
       - name: Generate docs page (create-an-agent)
+        if: always()
         run: |
           node e2e/docs-template/generate.ts \
             --manifest e2e/journeys-output/create-an-agent/manifest.json \
