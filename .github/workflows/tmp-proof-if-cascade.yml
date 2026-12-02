@@ -14,8 +14,22 @@ name: TEMP PROOF — step `if:` cascade (piece e, round 2 — removed before mer
 # Deleted in the very next commit on this branch (see #517 precedent:
 # "ci(#470): remove the temporary branch-push proof trigger") -- this
 # file never reaches `main`.
+#
+# `push: branches: [fix/ci-reliability]`, not `workflow_dispatch`: a
+# brand-new workflow_dispatch-only workflow cannot be dispatched via
+# API/UI until the SAME workflow file exists on the repo's default
+# branch (confirmed live -- `gh workflow run` returned HTTP 422
+# "Workflow does not have 'workflow_dispatch' trigger" even though this
+# file plainly does, right after pushing it) -- exactly the constraint
+# the #470 precedent's own "temporary branch-push trigger" name is
+# naming. A branch-scoped `push:` trigger fires automatically on the
+# next push to this exact branch, no dispatch needed, and never
+# triggers for anyone else's branch or PR.
 on:
-  workflow_dispatch:
+  push:
+    branches: [fix/ci-reliability]
+    paths:
+      - '.github/workflows/tmp-proof-if-cascade.yml'
 
 jobs:
   proof:
