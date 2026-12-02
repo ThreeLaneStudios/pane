@@ -247,12 +247,15 @@ const steps: JourneyStep[] = [
     title: `Your agent is ready.`,
     caption: `Pane confirms the agent is created. From here you can upload documents, answer a few questions to shape it, or start chatting right away.`,
     // #470 Coverage PR 1 (§25.13 rule 18): this step's first real fork --
-    // `create-an-agent`'s six steps had none before this PR. One sibling
-    // today ("upload documents" is PR 2, landing after this one merges
-    // and adding its own entry to this array -- the widened
-    // `JourneyFork[]` type exists for exactly that, so adding it later
-    // needs no further type change).
-    fork: [{ journey: 'answer-a-few-questions', label: 'Answer a few questions' }],
+    // `create-an-agent`'s six steps had none before PR 1. #470 Coverage
+    // PR 2 adds the second entry below (`upload-documents`) -- the FIRST
+    // real exercise of the widened `JourneyFork[]` array actually
+    // carrying more than one sibling, which is exactly what rule 18 was
+    // built for. No further type change was needed to add it.
+    fork: [
+      { journey: 'answer-a-few-questions', label: 'Answer a few questions' },
+      { journey: 'upload-documents', label: 'Upload documents' },
+    ],
     action: async (tauriPage) => {
       // ADR-0059 D4: this click is the transaction boundary — the real
       // create_local_agent command runs here. It advances Step 1 → Step 2
