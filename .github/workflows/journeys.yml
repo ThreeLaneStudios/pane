@@ -314,6 +314,7 @@ jobs:
             ["create-a-sheet"]="create-a-sheet"
             ["generate-an-image"]="generate-an-image"
             ["answer-a-few-questions"]="answer-a-few-questions"
+            ["upload-documents"]="upload-documents"
           )
 
           mkdir -p /tmp/journey-status
