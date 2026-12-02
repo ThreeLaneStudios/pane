@@ -66,9 +66,18 @@ const JOURNEYS_DIR = path.dirname(fileURLToPath(import.meta.url));
 // whether that journey currently resolves to a real page. `label` is the
 // user-facing link text, hand-authored the same way a caption is -- not
 // derived from `journey` mechanically, for the same reason `title` below
-// isn't derived from a journey's `name` either. Not exercised by
-// create-an-agent's own six steps (none of them forks); carried through
-// only when a step actually sets it.
+// isn't derived from a journey's `name` either.
+//
+// #470 Coverage PR 1 (§25.13 rule 18): widened from a single `JourneyFork`
+// to a `JourneyStep.fork?: JourneyFork[]` array -- this is the FIRST real
+// case, `create-an-agent`'s `'agent-created'` step, which already needs to
+// link to both `upload-documents` (PR 2) and `answer-a-few-questions`
+// (this PR) from the SAME step. A single optional field couldn't express
+// "this step forks to two siblings" at all; an array handles one entry
+// (this PR), two (once PR 2 lands), or any later count, with no further
+// type change needed. Not exercised before this PR -- see this type's own
+// prior comment, now obsolete: `create-an-agent`'s six steps had no fork
+// at all until this PR added one.
 export type JourneyFork = { journey: string; label: string };
 
 export type JourneyStep = {
@@ -98,8 +107,13 @@ export type JourneyStep = {
    * the hard-failure enforcement).
    */
   check: (tauriPage: TauriPage) => Promise<void>;
-  /** Optional -- see `JourneyFork` above. */
-  fork?: JourneyFork;
+  /**
+   * Optional -- see `JourneyFork` above. An array so one step can link to
+   * more than one sibling journey (§25.13 rule 18); a step with a single
+   * next journey still writes a one-element array, not a bare object --
+   * one shape, no union to branch on downstream.
+   */
+  fork?: JourneyFork[];
 };
 
 export type ManifestStep = {
@@ -110,7 +124,7 @@ export type ManifestStep = {
   caption: string;
   image: string;
   /** Carried through only when the step that produced it set one. */
-  fork?: JourneyFork;
+  fork?: JourneyFork[];
 };
 
 /**

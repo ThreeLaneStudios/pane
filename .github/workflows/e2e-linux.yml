@@ -750,8 +750,8 @@ jobs:
   # fresh process -- the same shape `run-journeys-isolated.sh`'s own loop
   # uses for a real journey, including the SAME re-unlock-before-each-write
   # line that script now runs (see that script's own comment for the
-  # traced cause: run 46526241789, commit 6a3c8496 -- 5 Secret Service
-  # writes succeeded, the 6th hit "unlock prompt was dismissed," and every
+  # traced cause: run 46526241789, commit 6a3c8496 -- 6 Secret Service
+  # writes succeeded, the 7th hit "unlock prompt was dismissed," and every
   # subsequent write in that job failed too, ~1-in-8 observed). Collects
   # every attempt's result (never stops early on one failure -- the whole
   # point of the count is seeing how many of the 40 actually failed, not
