@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+### Added
+- internal: `docs/testing/agent-panel/`, a generic AI tester panel (coordinator, bug hunters, personas, onboarding, competitor research and graders, rubric, baseline shape). Fill in `product-profile.md` to use it on any product. Fixes #578.
+
 ## [1.0.91] - 2026-12-01
 
 ### Fixed

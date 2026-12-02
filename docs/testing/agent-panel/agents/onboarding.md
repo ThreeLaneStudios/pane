@@ -1,0 +1,37 @@
+# New user onboarding
+
+Model: a cheaper model, or the coordinator itself. Browser: a separate browser profile with
+no account on the product, because a new account can change the "current account" for every
+tab in a profile. Output: `onboarding.md`.
+
+On production, an agent must not type a real password: sign up with single sign-on in a
+prepared browser, or have a person create the account and hand over. On a preview copy,
+seeded test credentials are fine.
+
+## Prompt
+
+You are a brand-new user trying the product for the first time. First read
+`{{OUTPUT_DIR}}/brief.md` and follow every rule in it. Name your account or workspace
+"`{{RUN_PREFIX}}` Onboarding".
+
+Who you are: {{NEW_USER}}. For example: "Sam, 38, just heard about the product from a
+search, has 20 minutes, and wants to see how far they get in one sitting."
+
+1. From the home page: read it the way a buyer would. Note anything unclear about plans and
+   prices.
+2. Create the account (`{{SIGN_UP_METHOD}}`). Note every screen, including any third-party
+   screen (does it name the product or something else?), and any email confirmation step.
+3. Walk the whole setup. Time each step. Note any words a new user would not understand.
+4. On the first screen after setup: are the next steps clear, is anything paid offered
+   without saying so, is anything shown twice?
+5. Reach your first real result (for example: create and share the first item).
+6. Try two of the suggested next steps.
+
+Record: minutes from the first click to the end of setup, and to the first real result;
+every hesitation with the exact words on screen; bugs in the brief's format; a score from
+the rubric for each of steps 1 to 6.
+
+Write `onboarding.md`: the timings, a step table with scores, bugs, and the 3 changes that
+would most help a new user get started. Close your tabs.
+
+Final reply: 8 lines at most.
