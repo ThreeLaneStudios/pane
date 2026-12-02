@@ -415,28 +415,56 @@ fn secrets_delete_impl(conn: &Connection, secret_id: &str) -> Result<(), String>
 // not the "helper that returns the account string" shape that would reopen
 // the one-reader hole.
 
-/// Ruling 12: a pasted key is auto-named "<Connection name> key", colliding
-/// to " key 2", " key 3", and so on — never an error, unlike every other
-/// secret name collision in this module. Returns the first available name;
-/// the caller (`mcp_connections.rs`) passes it straight to
-/// `bind_secret_to_connection`, which still re-checks uniqueness itself
-/// (belt-and-suspenders against a race between this probe and the insert,
-/// same reasoning `name_taken` already documents for every other write
-/// path here).
-pub(crate) fn generate_unique_secret_name(conn: &Connection, connection_name: &str) -> Result<String, String> {
-    let base = format!("{} key", connection_name.trim());
+/// Shared by `generate_unique_secret_name` (ruling 12, PR 2, " key" suffix)
+/// and `generate_unique_oauth_secret_name` (ruling 11, PR 3 design rulings,
+/// " sign-in" suffix) — one function per operation (the task's own hard
+/// constraint): both public wrappers below delegate here instead of each
+/// re-implementing the same probe-then-number loop. Returns the first
+/// available "<connection_name> <suffix>" name, colliding to "<base> 2",
+/// "<base> 3", and so on — never an error, unlike every other secret name
+/// collision in this module. The caller still re-checks uniqueness itself
+/// at the actual insert (belt-and-suspenders against a race between this
+/// probe and the insert, same reasoning `name_taken` already documents for
+/// every other write path here).
+fn generate_unique_secret_name_with_suffix(
+    conn: &Connection,
+    connection_name: &str,
+    suffix: &str,
+) -> Result<String, String> {
+    let base = format!("{} {}", connection_name.trim(), suffix);
     if !name_taken(conn, &base, None)? {
         return Ok(base);
     }
     // Capped at a sane bound so a pathological run of collisions can't spin
-    // forever; 999 connections sharing one name has no realistic PR-2 case.
+    // forever; 999 connections sharing one name has no realistic case.
     for n in 2..1000 {
         let candidate = format!("{} {}", base, n);
         if !name_taken(conn, &candidate, None)? {
             return Ok(candidate);
         }
     }
-    Err("Couldn't find a free name for this key.".to_string())
+    Err(format!("Couldn't find a free name for this {}.", suffix))
+}
+
+/// Ruling 12: a pasted key is auto-named "<Connection name> key", colliding
+/// to " key 2", " key 3", and so on. Returns the first available name; the
+/// caller (`mcp_connections.rs`) passes it straight to
+/// `bind_secret_to_connection`.
+pub(crate) fn generate_unique_secret_name(conn: &Connection, connection_name: &str) -> Result<String, String> {
+    generate_unique_secret_name_with_suffix(conn, connection_name, "key")
+}
+
+/// Ruling 11 (PR 3 design rulings, #553, 2026-12-02): "The sign-in appears
+/// in the Secrets list as one row, kind 'Sign-in', auto-named '<Connection
+/// name> sign-in', with the same numbered fallback as ruling 12 of PR 2 if
+/// the name is taken." Build PR 3 piece 3's one caller is
+/// `mcp_oauth::persist_registration_outcome`, whenever a registration path
+/// (DCR or pasted) actually produced a client secret to store — CIMD and a
+/// pasted client id with no secret never call this, since there is
+/// nothing yet to put in the connection's one sign-in entry (ruling 3).
+#[allow(dead_code)] // no production caller until mcp_oauth.rs's registration flow is wired into a Tauri command (piece 4); exercised directly by this file's and mcp_oauth.rs's own tests
+pub(crate) fn generate_unique_oauth_secret_name(conn: &Connection, connection_name: &str) -> Result<String, String> {
+    generate_unique_secret_name_with_suffix(conn, connection_name, "sign-in")
 }
 
 /// §41.3: bind a freshly-pasted key to a connection, in one operation —
@@ -485,6 +513,112 @@ pub(crate) fn bind_secret_to_connection(
     }
 
     Ok(())
+}
+
+/// §41.1's `oauth` kind: "a JSON blob Pane manages: access token, refresh
+/// token, expiry, and a client secret if registration issued one." This
+/// is the ONE shape ever stored at a `secret_<id>` account for an
+/// `oauth`-kind row. `secrets.rs` is both the one writer and the one
+/// reader of its JSON internals — nothing outside this file ever
+/// serializes or parses it, extending the same "one reader" invariant
+/// §41.1 already enforces for the raw `api_key` value to this blob's
+/// structure too. Every field is `Option` with `#[serde(default)]`: build
+/// PR 3 piece 3 (this piece) only ever writes `client_secret`; pieces 4
+/// and 5 are the ones that later read this same blob back, fill in
+/// `access_token`/`refresh_token`/`expires_at`, and write the whole blob
+/// back in one `store_password` call (ruling 5, #553: "token refresh
+/// replaces the stored blob in one write, no two-phase write" — not this
+/// piece's call site, but this is the shape that makes that single-write
+/// replacement possible without a second row).
+#[allow(dead_code)] // no production caller yet (piece 4/5 are the ones that read/update access_token/refresh_token/expires_at); exercised directly by this file's and mcp_oauth.rs's own tests
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub(crate) struct OAuthSecretBlob {
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// Ruling 3 (#553, Matt, 2026-12-02): "A client secret issued by
+/// registration is stored the same way as a pasted one — inside that
+/// connection's one sign-in entry. It gets no separate row in the Secrets
+/// list." Build PR 3 piece 3's one writer of an `oauth`-kind secret row:
+/// called once, at registration time, ONLY when a client secret actually
+/// exists to store (DCR issuing one, or the user pasting one on screen
+/// 7) — CIMD and a pasted client id with no secret never call this, so
+/// no oauth secrets row exists for those connections until piece 4
+/// creates one to hold the first access/refresh token pair. The partial
+/// unique index on `secrets.connection_id` (§41.2: "one secret per
+/// connection") is what actually enforces "one sign-in entry, never a
+/// second row" — this function relies on that constraint the exact same
+/// way `bind_secret_to_connection` already does for `api_key` rows,
+/// rather than re-checking it itself. Same keychain-write-before-DB-row,
+/// rollback-on-DB-failure shape as `bind_secret_to_connection` — one
+/// function per operation, this is that operation's `oauth`-kind sibling,
+/// not a second ad hoc write path.
+#[allow(dead_code)] // no production caller until mcp_oauth.rs's registration flow is wired into a Tauri command (piece 4); exercised directly by this file's and mcp_oauth.rs's own tests
+pub(crate) fn bind_oauth_secret_to_connection(
+    conn: &Connection,
+    secret_id: &str,
+    name: &str,
+    connection_id: &str,
+    bound_origin: &str,
+    client_secret: &str,
+) -> Result<(), String> {
+    let client_secret = trim_value(client_secret);
+    if client_secret.chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
+
+    let blob = OAuthSecretBlob { client_secret: Some(client_secret.to_string()), ..Default::default() };
+    let serialized =
+        serde_json::to_string(&blob).map_err(|e| format!("bind_oauth_secret_to_connection: serialize failed: {}", e))?;
+
+    let account = keychain_account(secret_id);
+    crate::keychain::store_password(&account, &serialized).map_err(|e| {
+        eprintln!("[SECRETS] bind_oauth_secret_to_connection: keychain store failed for {}: {}", account, e);
+        SAVE_FAILED_ERROR.to_string()
+    })?;
+
+    let insert_result = conn.execute(
+        "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+         VALUES (?1, ?2, 'oauth', ?3, ?4, datetime('now'), datetime('now'), NULL)",
+        params![secret_id, name, connection_id, bound_origin],
+    );
+
+    if let Err(e) = insert_result {
+        eprintln!(
+            "[SECRETS] bind_oauth_secret_to_connection: DB insert failed ({}), rolling back keychain entry {}",
+            e, account
+        );
+        if let Err(rollback_err) = crate::keychain::delete_password(&account) {
+            eprintln!(
+                "[SECRETS] bind_oauth_secret_to_connection: CRITICAL — keychain rollback also failed for {}: {}",
+                account, rollback_err
+            );
+        }
+        return Err(SAVE_FAILED_ERROR.to_string());
+    }
+
+    Ok(())
+}
+
+/// Test-only escape hatch, sibling to `test_keychain_entry_exists_for`
+/// below: reads back an `oauth`-kind blob's `client_secret` field without
+/// `mcp_oauth.rs`'s own tests needing to write a `"secret_` literal next
+/// to a keychain call themselves, which would trip the one-reader scan.
+/// `#[cfg(test)]`-only; proves storage actually happened without ever
+/// giving `bind_oauth_secret_to_connection`'s own return type a way to
+/// carry the value (it returns `Result<(), String>` — there is nowhere to
+/// put one).
+#[cfg(test)]
+pub(crate) fn test_oauth_secret_blob_for(secret_id: &str) -> Option<OAuthSecretBlob> {
+    let raw = crate::keychain::get_password(&keychain_account(secret_id)).ok().flatten()?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// §41.2/ruling 13: the connection-delete cascade — delete the keychain
@@ -1158,6 +1292,107 @@ mod tests {
 
         let name = generate_unique_secret_name(&conn, "GitHub").unwrap();
         assert_eq!(name, "GitHub key 3");
+    }
+
+    // ── generate_unique_oauth_secret_name (ruling 11, PR 3 piece 3) ───────
+
+    #[test]
+    fn generate_unique_oauth_secret_name_returns_base_when_free() {
+        let conn = setup_db();
+        let name = generate_unique_oauth_secret_name(&conn, "Riverside").unwrap();
+        assert_eq!(name, "Riverside sign-in");
+    }
+
+    #[test]
+    fn generate_unique_oauth_secret_name_collides_to_numbered_suffix() {
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Riverside sign-in", None, "2026-01-01 00:00:00");
+        let name = generate_unique_oauth_secret_name(&conn, "Riverside").unwrap();
+        assert_eq!(name, "Riverside sign-in 2");
+    }
+
+    #[test]
+    fn generate_unique_oauth_secret_name_and_generate_unique_secret_name_do_not_collide_with_each_other() {
+        // The " key" and " sign-in" suffixes share one base-name probe
+        // (`generate_unique_secret_name_with_suffix`) but must never widen
+        // each other's numbering — a connection could plausibly end up with
+        // both an existing api_key row from a PAST connect attempt and a
+        // fresh oauth row, and each needs its own independent name space.
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Riverside key", None, "2026-01-01 00:00:00");
+        let name = generate_unique_oauth_secret_name(&conn, "Riverside").unwrap();
+        assert_eq!(name, "Riverside sign-in", "an existing ' key' row must not force the ' sign-in' name to collide");
+    }
+
+    // ── bind_oauth_secret_to_connection (ruling 3, PR 3 piece 3) ──────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn bind_oauth_secret_to_connection_stores_the_blob_and_never_returns_it() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+
+        let result =
+            bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "conn-1", "https://riverside.com", "dcr-secret-xyz");
+
+        // The function's own return type is `Result<(), String>` — there is
+        // nowhere in it to put a secret value. The ONLY way to prove the
+        // value was actually stored is the test-only keychain escape
+        // hatch below, never this call's own return.
+        assert_eq!(result, Ok(()));
+
+        let blob = test_oauth_secret_blob_for("sec-1").expect("the oauth blob must be stored under secret_sec-1");
+        assert_eq!(blob.client_secret, Some("dcr-secret-xyz".to_string()));
+        assert_eq!(blob.access_token, None, "piece 3 never writes a token field — pieces 4/5 do, into this same blob");
+        assert_eq!(blob.refresh_token, None);
+
+        let (kind, connection_id, bound_origin): (String, Option<String>, Option<String>) = conn
+            .query_row("SELECT kind, connection_id, bound_origin FROM secrets WHERE id = 'sec-1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(kind, "oauth", "ruling 3: an oauth-issued secret is kind 'oauth', not 'api_key'");
+        assert_eq!(connection_id, Some("conn-1".to_string()));
+        assert_eq!(bound_origin, Some("https://riverside.com".to_string()));
+
+        // No command in this codebase returns `SecretSummary` with a value
+        // field at all — confirmed by the type itself having none. This
+        // assertion walks the actual list path (`secrets_list_impl`) one
+        // more time to prove the row is visible there WITHOUT the secret,
+        // not just that the type permits it.
+        let listed = secrets_list_impl(&conn).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, "oauth");
+        let serialized = serde_json::to_string(&listed).unwrap();
+        assert!(!serialized.contains("dcr-secret-xyz"), "the client secret must never appear in anything secrets_list can serialize");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn bind_oauth_secret_to_connection_rejects_short_value() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        let err = bind_oauth_secret_to_connection(&conn, "sec-1", "x", "conn-1", "https://x.com", "short").unwrap_err();
+        assert_eq!(err, SHORT_VALUE_ERROR);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "a rejected value must leave no row and no keychain entry");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn bind_oauth_secret_to_connection_rolls_back_keychain_on_db_failure() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_all_oauth_inserts BEFORE INSERT ON secrets
+             BEGIN SELECT RAISE(FAIL, 'simulated insert failure'); END;",
+        )
+        .unwrap();
+
+        let err = bind_oauth_secret_to_connection(&conn, "sec-1", "x", "conn-1", "https://x.com", "dcr-secret-xyz")
+            .unwrap_err();
+        assert_eq!(err, SAVE_FAILED_ERROR);
+        assert!(test_oauth_secret_blob_for("sec-1").is_none(), "the keychain write must be rolled back when the DB insert fails");
     }
 
     // ── bind_secret_to_connection (§41.3) ─────────────────────────────────

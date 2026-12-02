@@ -336,7 +336,15 @@ const ADDRESS_NOT_ALLOWED: &str = "Pane only connects to https addresses on the 
 /// both `probe_capability` and `discover_with_rmcp` call this independently
 /// (two call sites, not one shared "already checked" flag threaded
 /// between them).
-async fn open_guarded_connection(raw_url: &str, user_agent: &str) -> Result<(url::Url, reqwest::Client), String> {
+// Build PR 3 piece 3: widened from module-private to `pub(crate)` so
+// `mcp_oauth.rs`'s registration call (RFC 7591 DCR's POST to a service's
+// own `registration_endpoint`) can reuse this SAME net-guarded,
+// redirect-refusing client — the fence's own "no second HTTP client"
+// line (Reed's PR 3 scope §4) applies to piece 3 too. Visibility-only
+// change: the function's own body, and every existing call site
+// (`probe_capability`/`discover_with_rmcp`/the discovery legs above), is
+// unchanged.
+pub(crate) async fn open_guarded_connection(raw_url: &str, user_agent: &str) -> Result<(url::Url, reqwest::Client), String> {
     let parsed = net_guard::parse_and_check_scheme(raw_url).map_err(|_| ADDRESS_NOT_ALLOWED.to_string())?;
     if parsed.scheme() != "https" {
         return Err(ADDRESS_NOT_ALLOWED.to_string());
@@ -804,6 +812,24 @@ pub struct AuthServerMetadata {
     pub code_challenge_methods_supported: Vec<String>,
     #[serde(default)]
     pub scopes_supported: Vec<String>,
+    /// Build PR 3 piece 3 addition. Reed's PR 3 scope's own "cached"
+    /// field list for piece 2 named this field; piece 2's delivered
+    /// struct didn't carry it (not flagged as a numbered question at the
+    /// time) — added here, additively, because piece 3's registration
+    /// dispatch is the first actual consumer: without a positive signal
+    /// that an authorization server accepts a Client ID Metadata Document
+    /// as a client id, Pane cannot tell "CIMD is usable" apart from
+    /// "neither automatic route is usable" (ruling 12's "appears only
+    /// when the service offers neither"), and CIMD itself makes no
+    /// network call at registration time to find out the hard way.
+    /// `#[serde(default)]` keeps every existing discovery test (built
+    /// against fixtures that never set this key) passing unchanged —
+    /// this is a pure addition, not a change to piece 2's own behavior.
+    /// Flagged as a numbered question in the PR body/handoff for
+    /// confirmation this wasn't an oversight requiring separate
+    /// reconciliation.
+    #[serde(default)]
+    pub client_id_metadata_document_supported: bool,
 }
 
 /// The exact endpoints pinned in `oauth_meta` at connect (§41.3's "tokens
@@ -839,6 +865,15 @@ pub struct OAuthMeta {
     pub client_id: Option<String>,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Carried straight from `AuthServerMetadata::client_id_metadata_document_supported`
+    /// (see that field's own doc comment for why this exists). Not an
+    /// "endpoint" in `PinnedOAuthEndpoints`'s sense — ruling 9's
+    /// re-discovery-and-compare (piece 5) compares `endpoints`, not this
+    /// flag; it is registration's (piece 3's) own input, read once per
+    /// registration attempt, not something that independently triggers
+    /// `needs_reauth` if it changes later.
+    #[serde(default)]
+    pub cimd_supported: bool,
 }
 
 #[allow(dead_code)]
@@ -860,6 +895,7 @@ impl OAuthMeta {
             },
             client_id: None,
             scopes,
+            cimd_supported: as_meta.client_id_metadata_document_supported,
         }
     }
 }

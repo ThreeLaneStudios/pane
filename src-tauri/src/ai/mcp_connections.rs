@@ -1606,6 +1606,7 @@ mod tests {
             },
             client_id: None,
             scopes: vec!["mcp:read".to_string()],
+            cimd_supported: false,
         }
     }
 
