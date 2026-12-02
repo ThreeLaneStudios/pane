@@ -924,7 +924,7 @@ where
     .await
     .map_err(SignInError::Other)?;
 
-    let expires_at = tokens.expires_in.map(|secs| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339());
+    let expiry = crate::secrets::TokenExpiry::from_expires_in(tokens.expires_in);
 
     crate::secrets::store_oauth_tokens(
         conn,
@@ -933,7 +933,7 @@ where
         bound_origin,
         &tokens.access_token,
         tokens.refresh_token.as_deref(),
-        expires_at.as_deref(),
+        expiry,
     )
     .map_err(SignInError::Other)?;
 
@@ -1031,6 +1031,501 @@ pub(crate) async fn ensure_oauth_meta_pinned(conn: &rusqlite::Connection, connec
     ensure_oauth_meta_pinned_via(conn, connection_id, || mcp_transport::probe_capability(address)).await
 }
 
+// ─── Refresh (build PR 3 piece 5, #553) ───────────────────────────────────
+//
+// §41.5's Refresh bullet: "Before expiry and on a 401, one refresh at a
+// time per connection. On failure: the tool call returns '<Name> needs
+// you to sign in again. Settings, Connections.', the connection becomes
+// `needs_reauth`, one bell notification is raised, and nothing retries
+// in a loop." Rulings 5, 6, 8, 9, 10 and 15 are this piece's own.
+//
+// Three layers, the same split `register_client`/`register_client_via`
+// and `run_authorization_code_sign_in`/`_via` already use, extended by
+// one more layer for the DB/bell side effects a failure must apply:
+//
+//   1. `refresh_tokens_via` — the real mechanism: single-flight collapse,
+//      ruling 9's compare (capped once per launch via `OAuthRefreshState`),
+//      the refresh-grant token exchange, and ruling 5's one-write landing
+//      via `secrets::store_oauth_tokens`. Takes an injected HTTP client and
+//      an injected `discover` closure — this module's own tests point both
+//      at a mock server; no AppHandle needed here.
+//   2. `refresh_tokens` — the production wrapper: reads the connection's
+//      pinned `oauth_meta`/registered `client_id` and the stored
+//      refresh-token/client-secret blob, builds the net-guarded client
+//      pinned to the TOKEN endpoint (§41.3: "the refresh token goes only
+//      to the pinned token endpoint"), and calls (1). Still no AppHandle.
+//   3. `apply_refresh_failure` — takes an `AppHandle` + a `RefreshFailure`
+//      from (1)/(2) and applies ruling 8 (`needs_reauth` + `last_error`)
+//      and the bell (`notifications::emit_or_update_connection_needs_
+//      reauth_notification`, deduped per connection), returning the exact
+//      §41.5 tool-call string. This is the ONE place `connections.status`
+//      is written for a refresh failure — not duplicated in (1) or (2).
+//
+// No live trigger call site exists yet for either "before expiry" or "on
+// a 401" — exactly the convention piece 4 already set for its own
+// production entry point (`run_authorization_code_sign_in` has "No
+// Tauri-command caller yet... piece 7's job"). Wiring the proactive
+// check into the dispatch loop (`chat.rs`'s `connection_tool_call`
+// branch) and the reactive retry after a live 401 is piece 6's job — see
+// this piece's own handoff for exactly what piece 6 inherits. Ruling 9's
+// "at Test" trigger is the one exception: `connection_test`
+// (`mcp_connections.rs`) is a small, already-isolated, already-tested
+// command — not part of the dispatch tree these functions deliberately
+// stay out of — so THIS piece wires `recheck_endpoints_at_test` into it
+// directly, sharing the same once-per-launch cap with the refresh
+// trigger via one `OAuthRefreshState`.
+
+/// Ruling 9's once-per-launch bookkeeping, and the single-flight lock
+/// registry — both deliberately in-memory, not a DB column
+/// (`SCHEMA_VERSION` stays 98 for this PR), the same reasoning
+/// `ConnectionRuntimeState`'s own doc comment already gives for ruling
+/// 6's "already refreshed this launch" set. Registered once via
+/// `.manage()` in `lib.rs`, same pattern. Every method takes `&self`
+/// (not `&mut self`) — both inner collections are their own `Mutex`, so
+/// concurrent callers never need exclusive access to the WHOLE struct,
+/// only to the one map entry they touch.
+#[derive(Default)]
+pub struct OAuthRefreshState {
+    locks: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    endpoint_recheck_done_this_launch: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl OAuthRefreshState {
+    /// One `tokio::sync::Mutex` per connection, created on first use and
+    /// reused after — this IS the single-flight mechanism: every caller
+    /// refreshing the SAME connection awaits the SAME lock, so only one
+    /// of them is ever mid-token-request at a time, and (combined with
+    /// `refresh_tokens_via`'s own re-check immediately after acquiring
+    /// it) a caller that was waiting never repeats a request a
+    /// concurrent caller already completed.
+    fn lock_for(&self, connection_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.locks.lock().unwrap();
+        map.entry(connection_id.to_string()).or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))).clone()
+    }
+
+    /// Ruling 9: "at most once per app launch per connection." `true`
+    /// only the first time this is called for a given connection id in
+    /// this process's lifetime (shared across the refresh trigger and
+    /// the Test trigger — whichever happens first this launch spends
+    /// the cap for both) — `HashSet::insert` returns `true` exactly once
+    /// per distinct value, which is exactly this cap.
+    pub(crate) fn should_recheck_endpoints_this_launch(&self, connection_id: &str) -> bool {
+        self.endpoint_recheck_done_this_launch.lock().unwrap().insert(connection_id.to_string())
+    }
+}
+
+/// §41.5's exact tool-call copy — distinct from every one of ruling 14's
+/// five sign-in failure strings (those are `SignInError::user_message`'s
+/// own, a different flow) and distinct from every one of ruling 15's
+/// five "Sign in again" REASON lines (those go under the status, in
+/// `last_error`; this is what the AGENT sees as the tool call's own
+/// result).
+fn refresh_failed_tool_message(name: &str) -> String {
+    format!("{} needs you to sign in again. Settings, Connections.", name)
+}
+
+/// Ruling 10's date format, confirmed against `signin-design.html`
+/// screen 3's own copy ("Your Riverside sign-in ended on Nov 30, 2026",
+/// "Sign-in lasts until Dec 9, 2026") — abbreviated month, no leading
+/// zero on the day, four-digit year. The one place this format is
+/// written, so ruling 15's first reason line and (later, piece 7's own
+/// rendering of ruling 10's line) never drift apart.
+fn format_sign_in_date(rfc3339: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(rfc3339) {
+        Ok(dt) => dt.format("%b %-d, %Y").to_string(),
+        Err(_) => rfc3339.to_string(),
+    }
+}
+
+/// Every way a refresh can fail, named rather than collapsed into one
+/// `String` — `apply_refresh_failure` picks ruling 15's reason line from
+/// the variant, not from parsing `detail`'s free text.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RefreshFailureReason {
+    /// The token endpoint rejected the refresh grant (any non-2xx, a
+    /// malformed response), or there was no refresh token stored to use
+    /// at all.
+    Rejected,
+    /// Ruling 9: a fresh re-discovery's endpoints differ from the ones
+    /// pinned at connect — §41.3's "if discovery later reports different
+    /// endpoints, the connection becomes `needs_reauth`," full stop, no
+    /// token-exchange attempt against the now-untrusted pinned endpoint.
+    EndpointsChanged,
+    /// Ruling 5's "crash mid-refresh" case: the service issued new
+    /// tokens, but `secrets::store_oauth_tokens`'s own write failed
+    /// (e.g. the keychain write itself failed). The OLD blob is
+    /// untouched — `store_oauth_tokens` never partially writes — but the
+    /// new tokens were never landed anywhere, so this is still a
+    /// failure, not a success.
+    StorageFailed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RefreshFailure {
+    pub(crate) reason: RefreshFailureReason,
+    pub(crate) detail: String,
+}
+
+impl RefreshFailure {
+    fn rejected(detail: impl Into<String>) -> Self {
+        Self { reason: RefreshFailureReason::Rejected, detail: detail.into() }
+    }
+    fn endpoints_changed() -> Self {
+        Self { reason: RefreshFailureReason::EndpointsChanged, detail: "the re-discovered endpoints differ from the pinned ones".to_string() }
+    }
+    fn storage_failed(detail: impl Into<String>) -> Self {
+        Self { reason: RefreshFailureReason::StorageFailed, detail: detail.into() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RefreshOutcome {
+    /// A real refresh-grant token request happened and succeeded;
+    /// `secrets::store_oauth_tokens` landed the new tokens.
+    Refreshed,
+    /// A concurrent in-flight refresh for the SAME connection already
+    /// completed successfully while this caller was waiting on the
+    /// single-flight lock — nothing new was requested (this IS the
+    /// single-flight proof: N concurrent callers produce at most ONE
+    /// real token request between them).
+    AlreadyFreshFromConcurrentRefresh,
+}
+
+/// RFC 6749 §6's refresh-grant request shape, form-urlencoded (matching
+/// §4.1.3's authorization-code request `exchange_code_for_tokens` already
+/// sends the same way). `client_secret` is optional on the wire — a
+/// public client sends none, matching §41.5's "a public client" framing.
+#[derive(Debug, Clone, Serialize)]
+struct RefreshRequest<'a> {
+    grant_type: &'a str,
+    refresh_token: &'a str,
+    client_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RefreshResponse {
+    access_token: String,
+    /// Present only when the service ROTATES the refresh token on use;
+    /// absent means "keep using the one you sent" — both are standard
+    /// RFC 6749 behaviours, neither is this module's choice to make.
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+}
+
+/// The refresh-grant token exchange itself — `client` is ALREADY
+/// net-guarded (the caller's job, matching `exchange_code_for_tokens`'s
+/// own convention above); this function never builds its own client.
+async fn exchange_refresh_token(
+    client: reqwest::Client,
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+) -> Result<RefreshResponse, String> {
+    let body = RefreshRequest { grant_type: "refresh_token", refresh_token, client_id, client_secret };
+
+    let response = client
+        .post(token_endpoint)
+        .form(&body)
+        .send()
+        .await
+        .map_err(|e| format!("the refresh request failed: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!("the token endpoint responded {}", response.status()));
+    }
+
+    let text = response.text().await.unwrap_or_default();
+    serde_json::from_str(&text).map_err(|e| format!("couldn't parse the refresh response: {}", e))
+}
+
+/// Piece 5's whole mechanism, shared by the production entry point
+/// (`refresh_tokens`) and this module's own tests (which inject a plain
+/// `reqwest::Client` pointed at mockito and a `discover` closure that
+/// never makes a real network call, exactly the `_via` carve-out shape
+/// `register_client_via`/`run_authorization_code_sign_in_via` already
+/// use).
+///
+/// Reads the connection's CURRENT stored blob itself (via
+/// `secrets::oauth_tokens_for_connection`) — both BEFORE acquiring the
+/// single-flight lock (the "observed" snapshot: what this caller is
+/// trying to replace) and again immediately AFTER acquiring it (the
+/// collapse check: has a concurrent caller already replaced this exact
+/// refresh token while this caller waited?). Neither read, nor the final
+/// `store_oauth_tokens` write, is injected — exactly how
+/// `run_authorization_code_sign_in_via` already calls `secrets::
+/// store_oauth_tokens` directly; only the HTTP client and the
+/// re-discovery side effect (`discover`) are parameters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refresh_tokens_via<D, Fut>(
+    conn: &rusqlite::Connection,
+    refresh_state: &OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    pinned: &OAuthMeta,
+    client_id: &str,
+    token_client: reqwest::Client,
+    discover: D,
+) -> Result<RefreshOutcome, RefreshFailure>
+where
+    D: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<OAuthMeta, String>>,
+{
+    let before = crate::secrets::oauth_tokens_for_connection(conn, connection_id)
+        .map_err(RefreshFailure::rejected)?
+        .ok_or_else(|| RefreshFailure::rejected("Pane has no stored sign-in for this connection."))?;
+    let Some(observed_refresh_token) = before.refresh_token.clone() else {
+        return Err(RefreshFailure::rejected("No refresh token is stored for this connection."));
+    };
+
+    let lock = refresh_state.lock_for(connection_id);
+    let _guard = lock.lock().await;
+
+    // Single-flight collapse: re-read AFTER acquiring the lock. If the
+    // stored refresh token already differs from what this caller
+    // observed before waiting, a concurrent caller already refreshed —
+    // there is nothing left for this caller to request.
+    let current = crate::secrets::oauth_tokens_for_connection(conn, connection_id).map_err(RefreshFailure::rejected)?;
+    if current.as_ref().and_then(|b| b.refresh_token.as_deref()) != Some(observed_refresh_token.as_str()) {
+        eprintln!(
+            "[OAUTH] refresh_tokens_via: {} was already refreshed by a concurrent caller — skipping a second token request",
+            connection_name
+        );
+        return Ok(RefreshOutcome::AlreadyFreshFromConcurrentRefresh);
+    }
+
+    // Ruling 9: endpoint re-discovery and compare, at most once per app
+    // launch per connection (the cap is shared with `connection_test`'s
+    // own "at Test" trigger via the SAME `refresh_state`).
+    if refresh_state.should_recheck_endpoints_this_launch(connection_id) {
+        match discover().await {
+            Ok(fresh) if fresh.endpoints != pinned.endpoints => {
+                eprintln!("[OAUTH] refresh_tokens_via: {}'s endpoints changed since they were pinned", connection_name);
+                return Err(RefreshFailure::endpoints_changed());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                // A re-discovery hiccup is not itself an endpoints-changed
+                // fact — proceed with the pinned endpoints rather than
+                // failing a refresh over a transient discovery blip.
+                eprintln!(
+                    "[OAUTH] refresh_tokens_via: {}'s ruling-9 re-discovery failed, proceeding with the pinned endpoints: {}",
+                    connection_name, e
+                );
+            }
+        }
+    }
+
+    let client_secret = before.client_secret.as_deref();
+    let response = exchange_refresh_token(token_client, &pinned.endpoints.token_endpoint, client_id, client_secret, &observed_refresh_token)
+        .await
+        .map_err(RefreshFailure::rejected)?;
+
+    let expiry = crate::secrets::TokenExpiry::from_expires_in(response.expires_in);
+    let new_refresh_token = response.refresh_token.unwrap_or(observed_refresh_token);
+
+    crate::secrets::store_oauth_tokens(conn, connection_id, connection_name, bound_origin, &response.access_token, Some(&new_refresh_token), expiry)
+        .map_err(RefreshFailure::storage_failed)?;
+
+    eprintln!("[OAUTH] refresh_tokens_via: {} refreshed successfully", connection_name);
+    Ok(RefreshOutcome::Refreshed)
+}
+
+/// The production entry point: gathers the pinned `oauth_meta`/`client_id`
+/// from the connection row, builds the net-guarded client pinned to the
+/// TOKEN endpoint (§41.3 — never a second, unguarded client), and reads
+/// the connection's own `url` to feed `discover_oauth_metadata` for
+/// ruling 9's compare. No live trigger wires this yet (see this
+/// section's own header comment) — exercised directly by this module's
+/// own tests via `refresh_tokens_via`.
+#[allow(dead_code)]
+pub(crate) async fn refresh_tokens(
+    conn: &rusqlite::Connection,
+    refresh_state: &OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+) -> Result<RefreshOutcome, RefreshFailure> {
+    let pinned = mcp_connections::read_oauth_meta(conn, connection_id)
+        .map_err(RefreshFailure::rejected)?
+        .ok_or_else(|| RefreshFailure::rejected("Pane has no pinned sign-in metadata for this connection."))?;
+    let Some(client_id) = pinned.client_id.clone() else {
+        return Err(RefreshFailure::rejected("Pane has no registered client id for this connection."));
+    };
+    let resource_url: String = conn
+        .query_row("SELECT url FROM connections WHERE id = ?1", rusqlite::params![connection_id], |r| r.get(0))
+        .map_err(|e| RefreshFailure::rejected(format!("couldn't read the connection's own address: {}", e)))?;
+    let (_, token_client) = mcp_transport::open_guarded_connection(&pinned.endpoints.token_endpoint, "Pane/oauth-token-refresh")
+        .await
+        .map_err(RefreshFailure::rejected)?;
+
+    refresh_tokens_via(conn, refresh_state, connection_id, connection_name, bound_origin, &pinned, &client_id, token_client, move || async move {
+        mcp_transport::discover_oauth_metadata(&resource_url, None).await.map_err(|e| e.user_message(connection_name))
+    })
+    .await
+}
+
+/// Reads back whether the connection's CURRENT stored expiry (ruling 10)
+/// is a known date that has already passed — used by `apply_refresh_
+/// failure` to choose between ruling 15's first reason line ("Your
+/// sign-in ended on <date>") and its second, more generic one.
+fn last_known_expiry_in_the_past(db: &crate::database::DbState, connection_id: &str) -> Option<String> {
+    let conn = db.0.lock().ok()?;
+    let blob = crate::secrets::oauth_tokens_for_connection(&conn, connection_id).ok()??;
+    match blob.expiry {
+        crate::secrets::TokenExpiry::At(date) => {
+            let parsed = chrono::DateTime::parse_from_rfc3339(&date).ok()?;
+            if parsed.with_timezone(&chrono::Utc) <= chrono::Utc::now() {
+                Some(date)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Ruling 8 + ruling 15 + the bell: the ONE place `connections.status`/
+/// `last_error` is written for a refresh failure, and the one caller of
+/// `notifications::emit_or_update_connection_needs_reauth_notification`.
+/// Returns the exact §41.5 string the tool call itself sees.
+///
+/// Ruling 15's reason-line choice, from `failure.reason`:
+///   - `EndpointsChanged` → the fourth line ("<Name>'s sign-in pages
+///     changed since you connected. Sign in again to confirm.") — this
+///     is ruling 9's own case.
+///   - `Rejected`/`StorageFailed` → the FIRST line ("Your sign-in ended
+///     on <date>") when a known expiry (ruling 10) has already passed,
+///     else the SECOND, more generic line ("<Name> stopped accepting
+///     your sign-in"). `StorageFailed` (ruling 5's crash case) has no
+///     line of its own among ruling 15's five named ones — flagged as
+///     this piece's own numbered question (see the PR body/handoff); the
+///     second line is the closest available fit without inventing a
+///     sixth string, which the task forbids.
+#[allow(dead_code)] // no live trigger yet; exercised directly by this module's own tests
+pub(crate) fn apply_refresh_failure<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    db: &crate::database::DbState,
+    connection_id: &str,
+    connection_name: &str,
+    failure: &RefreshFailure,
+) -> String {
+    let reason_line = match failure.reason {
+        RefreshFailureReason::EndpointsChanged => {
+            format!("{}'s sign-in pages changed since you connected. Sign in again to confirm.", connection_name)
+        }
+        RefreshFailureReason::Rejected | RefreshFailureReason::StorageFailed => match last_known_expiry_in_the_past(db, connection_id) {
+            Some(date) => format!("Your sign-in ended on {}.", format_sign_in_date(&date)),
+            None => format!("{} stopped accepting your sign-in.", connection_name),
+        },
+    };
+
+    match db.0.lock() {
+        Ok(conn) => {
+            if let Err(e) = conn.execute(
+                "UPDATE connections SET status = 'needs_reauth', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
+                rusqlite::params![reason_line, connection_id],
+            ) {
+                eprintln!("[OAUTH] apply_refresh_failure: status update failed for {}: {}", connection_id, e);
+            }
+        }
+        Err(e) => eprintln!("[OAUTH] apply_refresh_failure: DB lock failed for {}: {}", connection_id, e),
+    }
+
+    crate::notifications::emit_or_update_connection_needs_reauth_notification(app, db, connection_id, connection_name, &reason_line);
+
+    eprintln!("[OAUTH] apply_refresh_failure: {} ({:?}): {}", connection_name, failure.reason, failure.detail);
+    refresh_failed_tool_message(connection_name)
+}
+
+/// §41.5's proactive trigger ("before expiry"): a pure decision function,
+/// no I/O, so it's trivially tested and trivially reused by whichever
+/// future call site (piece 6) checks it before dispatching a tool call.
+/// `NotStated`/`Unknown` never trigger a proactive refresh on their own —
+/// there is nothing to act on proactively for either; the reactive "on a
+/// 401" trigger (the SAME `refresh_tokens` mechanism, called after an
+/// observed 401 rather than before an observed expiry) is what catches a
+/// token whose real expiry Pane was never told.
+///
+/// No live trigger wires this yet (piece 6's dispatch-loop job — see
+/// this file's own "Refresh" section header comment) — exercised
+/// directly by this module's own tests.
+#[allow(dead_code)]
+pub(crate) fn access_token_needs_proactive_refresh(expiry: &crate::secrets::TokenExpiry, now: chrono::DateTime<chrono::Utc>) -> bool {
+    const PROACTIVE_REFRESH_MARGIN_SECS: i64 = 60;
+    match expiry {
+        crate::secrets::TokenExpiry::At(date) => chrono::DateTime::parse_from_rfc3339(date)
+            .map(|dt| dt.with_timezone(&chrono::Utc) <= now + chrono::Duration::seconds(PROACTIVE_REFRESH_MARGIN_SECS))
+            .unwrap_or(false),
+        crate::secrets::TokenExpiry::NotStated | crate::secrets::TokenExpiry::Unknown => false,
+    }
+}
+
+/// Ruling 9's "at Test" trigger. `connection_test` (`mcp_connections.rs`)
+/// is this function's only caller — a small, already-isolated,
+/// already-tested command, not part of the dispatch tree this piece
+/// otherwise stays out of. Shares its once-per-launch cap with the
+/// refresh trigger via the SAME `OAuthRefreshState`. Unlike a refresh
+/// failure, a Test-time mismatch raises no bell — §41.5's Refresh bullet
+/// is the one that names the bell; `connection_test`'s own pre-existing
+/// failure branch already sets `status`/`last_error` with none either.
+/// Returns `Ok(true)` when a mismatch was found and applied, `Ok(false)`
+/// when nothing changed (no pin yet, the cap was already spent this
+/// launch, re-discovery failed, or the endpoints still match).
+///
+/// Takes `&DbState`, not a bare `&rusqlite::Connection` — unlike
+/// `refresh_tokens_via` above (which has no live `#[tauri::command]`
+/// caller yet), this function IS called from inside `connection_test`,
+/// a real Tauri command, whose returned future must be `Send`. A
+/// `std::sync::MutexGuard` held across the `.await` below would make it
+/// not `Send` (confirmed at compile time, not just in review) — so this
+/// function takes its own short-lived locks, never holding one across
+/// the `discover_oauth_metadata` await.
+pub(crate) async fn recheck_endpoints_at_test(
+    db: &crate::database::DbState,
+    refresh_state: &OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+    resource_url: &str,
+) -> Result<bool, String> {
+    if !refresh_state.should_recheck_endpoints_this_launch(connection_id) {
+        return Ok(false);
+    }
+    let pinned = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        mcp_connections::read_oauth_meta(&conn, connection_id)?
+    };
+    let Some(pinned) = pinned else {
+        return Ok(false);
+    };
+    match mcp_transport::discover_oauth_metadata(resource_url, None).await {
+        Ok(fresh) if fresh.endpoints != pinned.endpoints => {
+            let reason = format!("{}'s sign-in pages changed since you connected. Sign in again to confirm.", connection_name);
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            conn.execute(
+                "UPDATE connections SET status = 'needs_reauth', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
+                rusqlite::params![reason, connection_id],
+            )
+            .map_err(|e| format!("recheck_endpoints_at_test: update failed: {}", e))?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(e) => {
+            eprintln!(
+                "[OAUTH] recheck_endpoints_at_test: re-discovery failed for {}, leaving the pinned endpoints in place: {}",
+                connection_name,
+                e.user_message(connection_name)
+            );
+            Ok(false)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,6 +1552,11 @@ mod tests {
                 connection_id TEXT REFERENCES connections(id), bound_origin TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')),
                 last_used_at TEXT, UNIQUE(name)
+            );
+            CREATE TABLE connection_usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, connection_id TEXT NOT NULL, pane_name TEXT NOT NULL,
+                agent_id TEXT, session_id TEXT, job_id TEXT, outcome TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );",
         )
         .unwrap();
@@ -1818,7 +2318,7 @@ mod tests {
         let blob = crate::secrets::test_oauth_secret_blob_for(&secret_id).expect("tokens must be stored");
         assert_eq!(blob.access_token, Some("tok-access-1".to_string()));
         assert_eq!(blob.refresh_token, Some("tok-refresh-1".to_string()));
-        assert!(blob.expires_at.is_some(), "an expires_in on the token response must become an expires_at on the stored blob");
+        assert!(matches!(blob.expiry, crate::secrets::TokenExpiry::At(_)), "an expires_in on the token response must become a stated TokenExpiry::At on the stored blob");
     }
 
     #[tokio::test]
@@ -2220,5 +2720,665 @@ mod tests {
         let err = ensure_oauth_meta_pinned_via(&conn, "c1", || async { Ok(mcp_transport::CapabilityProbe::ApiKeyRequired) }).await.unwrap_err();
 
         assert!(err.contains("couldn't confirm"));
+    }
+}
+
+// ─── Refresh (build PR 3 piece 5, #553) ───────────────────────────────────
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::ai::mcp_transport::PinnedOAuthEndpoints;
+    use crate::database::DbState;
+    use crate::keychain::test_support::KeychainGuard;
+    use crate::keychain::KeychainProvider;
+    use crate::secrets::TokenExpiry;
+    use rusqlite::Connection;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // ── Shared fixtures ───────────────────────────────────────
+
+    fn setup_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE connections (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL, kind TEXT NOT NULL,
+                url TEXT NOT NULL, origin TEXT NOT NULL, auth_type TEXT NOT NULL,
+                api_key_header TEXT, api_key_scheme TEXT, oauth_meta TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL,
+                jobs_may_act INTEGER NOT NULL DEFAULT 0, protocol_version TEXT, last_error TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_used_at TEXT, UNIQUE(name), UNIQUE(slug)
+            );
+            CREATE TABLE secrets (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+                connection_id TEXT REFERENCES connections(id), bound_origin TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_used_at TEXT, UNIQUE(name)
+            );
+            CREATE TABLE connection_usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, connection_id TEXT NOT NULL, pane_name TEXT NOT NULL,
+                agent_id TEXT, session_id TEXT, job_id TEXT, outcome TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_connection(conn: &Connection, id: &str, name: &str, origin: &str) {
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status, created_at, updated_at)
+             VALUES (?1, ?2, ?2, 'mcp_http', ?3, ?3, 'oauth', 'connected', datetime('now'), datetime('now'))",
+            rusqlite::params![id, name, origin],
+        )
+        .unwrap();
+    }
+
+    fn oauth_meta_with_token_endpoint(token_endpoint: &str) -> OAuthMeta {
+        OAuthMeta {
+            endpoints: PinnedOAuthEndpoints {
+                issuer: "https://riverside.com".to_string(),
+                authorization_endpoint: "https://riverside.com/authorize".to_string(),
+                token_endpoint: token_endpoint.to_string(),
+                registration_endpoint: None,
+                revocation_endpoint: None,
+            },
+            client_id: Some("pane-client-1".to_string()),
+            scopes: vec!["mcp:read".to_string()],
+            cimd_supported: false,
+        }
+    }
+
+    fn make_mock_app() -> tauri::App<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build")
+    }
+
+    fn full_schema_db() -> DbState {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        DbState::new(conn)
+    }
+
+    fn insert_full_schema_connection(db: &DbState, id: &str, name: &str, origin: &str) {
+        let conn = db.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status, created_at, updated_at)
+             VALUES (?1, ?2, ?2, 'mcp_http', ?3, ?3, 'oauth', 'connected', datetime('now'), datetime('now'))",
+            rusqlite::params![id, name, origin],
+        )
+        .unwrap();
+    }
+
+    /// A `KeychainProvider` that succeeds its first N `store_password`
+    /// calls, then fails every call after — lets a test simulate ruling
+    /// 5's "a crash loses a rotated refresh token" at the exact moment a
+    /// SECOND write (a refresh, after a seeding first write) happens,
+    /// without needing to know any real keychain account string (which
+    /// would require exposing one outside `secrets.rs`).
+    struct CrashingKeychain {
+        store: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        store_calls: std::sync::Mutex<u32>,
+        fail_from_call: u32,
+    }
+
+    impl CrashingKeychain {
+        fn new(fail_from_call: u32) -> Self {
+            Self { store: std::sync::Mutex::new(std::collections::HashMap::new()), store_calls: std::sync::Mutex::new(0), fail_from_call }
+        }
+    }
+
+    impl KeychainProvider for CrashingKeychain {
+        fn store_password(&self, account: &str, password: &str) -> Result<(), String> {
+            let mut calls = self.store_calls.lock().unwrap();
+            *calls += 1;
+            if *calls >= self.fail_from_call {
+                return Err("simulated keychain crash mid-refresh".to_string());
+            }
+            self.store.lock().unwrap().insert(account.to_string(), password.to_string());
+            Ok(())
+        }
+        fn get_password(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.store.lock().unwrap().get(account).cloned())
+        }
+        fn delete_password(&self, account: &str) -> Result<(), String> {
+            self.store.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
+    // ── The real path: refresh against a mock token endpoint ───────────
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_tokens_via_succeeds_rotates_both_tokens_and_stays_one_row_ruling_5() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated)
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-2", "refresh_token": "refresh-tok-2", "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let pinned = oauth_meta_with_token_endpoint(&format!("{}/token", server.url()));
+        let refresh_state = OAuthRefreshState::default();
+        let before = chrono::Utc::now();
+        let fresh = pinned.clone();
+
+        let result = refresh_tokens_via(
+            &conn,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            &pinned,
+            "pane-client-1",
+            reqwest::Client::new(),
+            move || async move { Ok(fresh) },
+        )
+        .await;
+
+        assert_eq!(result, Ok(RefreshOutcome::Refreshed));
+        assert!(mock.matched_async().await, "exactly one token request must have been made");
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "ruling 5: a refresh replaces the blob in one write — never a second row");
+
+        let blob = crate::secrets::oauth_tokens_for_connection(&conn, "c1").unwrap().expect("a blob must exist");
+        assert_eq!(blob.access_token, Some("access-tok-2".to_string()), "the OLD access token must not survive the replacement");
+        assert_eq!(blob.refresh_token, Some("refresh-tok-2".to_string()), "a rotated refresh token must be adopted");
+        match blob.expiry {
+            TokenExpiry::At(date) => {
+                let parsed = chrono::DateTime::parse_from_rfc3339(&date).unwrap().with_timezone(&chrono::Utc);
+                assert!(parsed > before + chrono::Duration::seconds(3500) && parsed < before + chrono::Duration::seconds(3700));
+            }
+            other => panic!("expected a stated expiry, got {:?}", other),
+        }
+    }
+
+    /// §41.5's "on a 401" trigger calls the exact SAME mechanism as the
+    /// "before expiry" trigger — there is only one refresh mechanism, not
+    /// two. Modelled here by a connection whose stored expiry is
+    /// `Unknown` (the one case nothing proactive catches — see
+    /// `access_token_needs_proactive_refresh`), refreshed successfully,
+    /// and proving a service that does NOT rotate the refresh token
+    /// (`refresh_token` absent from the response) keeps the OLD one
+    /// rather than dropping it.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_tokens_via_is_the_mechanism_a_reactive_401_handler_would_call() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-stale", Some("refresh-tok-1"), TokenExpiry::Unknown)
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-fresh", "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let pinned = oauth_meta_with_token_endpoint(&format!("{}/token", server.url()));
+        let refresh_state = OAuthRefreshState::default();
+        let fresh = pinned.clone();
+
+        let result = refresh_tokens_via(
+            &conn,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            &pinned,
+            "pane-client-1",
+            reqwest::Client::new(),
+            move || async move { Ok(fresh) },
+        )
+        .await;
+
+        assert_eq!(result, Ok(RefreshOutcome::Refreshed));
+        assert!(mock.matched_async().await);
+        let blob = crate::secrets::oauth_tokens_for_connection(&conn, "c1").unwrap().unwrap();
+        assert_eq!(blob.access_token, Some("access-tok-fresh".to_string()));
+        assert_eq!(blob.refresh_token, Some("refresh-tok-1".to_string()), "no rotated refresh token was returned — the old one must be kept, not dropped");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_tokens_via_rejected_by_the_token_endpoint_leaves_the_old_blob_untouched() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated)
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/token")
+            .with_status(400)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"error": "invalid_grant"}).to_string())
+            .create_async()
+            .await;
+
+        let pinned = oauth_meta_with_token_endpoint(&format!("{}/token", server.url()));
+        let refresh_state = OAuthRefreshState::default();
+        let fresh = pinned.clone();
+
+        let result = refresh_tokens_via(
+            &conn,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            &pinned,
+            "pane-client-1",
+            reqwest::Client::new(),
+            move || async move { Ok(fresh) },
+        )
+        .await;
+
+        assert!(matches!(result, Err(RefreshFailure { reason: RefreshFailureReason::Rejected, .. })));
+        let blob = crate::secrets::oauth_tokens_for_connection(&conn, "c1").unwrap().unwrap();
+        assert_eq!(blob.access_token, Some("access-tok-1".to_string()), "a rejected refresh must leave the still-in-use OLD blob untouched");
+    }
+
+    // ── Single-flight ─────────────────────────────────────────
+
+    /// Three concurrent callers refreshing the SAME connection must
+    /// produce exactly ONE real token request between them — proven by a
+    /// request count (`.expect(1)` + `matched_async()`), not inferred
+    /// from the final result alone.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_tokens_via_single_flight_collapses_concurrent_callers_to_one_token_request() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated)
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-2", "refresh_token": "refresh-tok-2", "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let pinned = oauth_meta_with_token_endpoint(&format!("{}/token", server.url()));
+        let refresh_state = OAuthRefreshState::default();
+
+        let fresh1 = pinned.clone();
+        let fresh2 = pinned.clone();
+        let fresh3 = pinned.clone();
+
+        let (r1, r2, r3) = tokio::join!(
+            refresh_tokens_via(&conn, &refresh_state, "c1", "Riverside", "https://riverside.com", &pinned, "pane-client-1", reqwest::Client::new(), move || async move {
+                Ok(fresh1)
+            }),
+            refresh_tokens_via(&conn, &refresh_state, "c1", "Riverside", "https://riverside.com", &pinned, "pane-client-1", reqwest::Client::new(), move || async move {
+                Ok(fresh2)
+            }),
+            refresh_tokens_via(&conn, &refresh_state, "c1", "Riverside", "https://riverside.com", &pinned, "pane-client-1", reqwest::Client::new(), move || async move {
+                Ok(fresh3)
+            }),
+        );
+
+        assert!(mock.matched_async().await, "three concurrent callers must collapse to exactly ONE real token request");
+        for r in [&r1, &r2, &r3] {
+            assert!(r.is_ok(), "every concurrent caller must still observe success, whether it made the request or collapsed: {:?}", r);
+        }
+        let refreshed_count = [&r1, &r2, &r3].iter().filter(|r| matches!(r, Ok(RefreshOutcome::Refreshed))).count();
+        let collapsed_count = [&r1, &r2, &r3].iter().filter(|r| matches!(r, Ok(RefreshOutcome::AlreadyFreshFromConcurrentRefresh))).count();
+        assert_eq!(refreshed_count, 1, "exactly one caller must be the one that actually refreshed");
+        assert_eq!(collapsed_count, 2, "the other two must collapse onto the first one's result");
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // ── Ruling 5: crash mid-refresh ─────────────────────────────────
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_tokens_via_ruling_5_a_crash_mid_write_leaves_needs_reauth_not_a_half_written_blob() {
+        let crashing = CrashingKeychain::new(2); // call #1 (the seed) succeeds; call #2 (the refresh) fails
+        let _kc = KeychainGuard::set_with(Box::new(crashing));
+
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated)
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-2", "refresh_token": "refresh-tok-2", "expires_in": 3600}).to_string())
+            .create_async()
+            .await;
+
+        let pinned = oauth_meta_with_token_endpoint(&format!("{}/token", server.url()));
+        let refresh_state = OAuthRefreshState::default();
+        let fresh = pinned.clone();
+
+        let result = refresh_tokens_via(
+            &conn,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            &pinned,
+            "pane-client-1",
+            reqwest::Client::new(),
+            move || async move { Ok(fresh) },
+        )
+        .await;
+
+        assert!(matches!(result, Err(RefreshFailure { reason: RefreshFailureReason::StorageFailed, .. })), "got {:?}", result);
+        let failure = result.unwrap_err();
+
+        // Ruling 5: the OLD blob must be fully intact — never half-written.
+        let blob = crate::secrets::oauth_tokens_for_connection(&conn, "c1").unwrap().unwrap();
+        assert_eq!(blob.access_token, Some("access-tok-1".to_string()), "a failed write must leave the OLD access token in place");
+        assert_eq!(blob.refresh_token, Some("refresh-tok-1".to_string()));
+
+        // The orchestration layer still applies ruling 8/15/the bell on top
+        // of this failure, exactly as it would for any other reason.
+        let db = DbState::new(conn);
+        let app = make_mock_app();
+        let handle = app.handle();
+        let tool_message = apply_refresh_failure(handle, &db, "c1", "Riverside", &failure);
+        assert_eq!(tool_message, "Riverside needs you to sign in again. Settings, Connections.");
+
+        let (status, last_error): (String, Option<String>) =
+            db.0.lock().unwrap().query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "needs_reauth", "ruling 5: a crash mid-refresh must leave the connection needs_reauth");
+        assert!(last_error.is_some());
+    }
+
+    // ── Ruling 9: endpoint re-discovery and compare ─────────────────
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_tokens_via_ruling_9_a_changed_endpoint_fails_before_any_token_request() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated)
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/token").expect(0).create_async().await;
+
+        let pinned = oauth_meta_with_token_endpoint(&format!("{}/token", server.url()));
+        let mut changed = pinned.clone();
+        changed.endpoints.authorization_endpoint = "https://riverside.com/new-authorize".to_string();
+        let refresh_state = OAuthRefreshState::default();
+
+        let result = refresh_tokens_via(
+            &conn,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            &pinned,
+            "pane-client-1",
+            reqwest::Client::new(),
+            move || async move { Ok(changed) },
+        )
+        .await;
+
+        assert!(matches!(result, Err(RefreshFailure { reason: RefreshFailureReason::EndpointsChanged, .. })));
+        assert!(mock.matched_async().await, "zero token requests must happen when ruling 9's compare finds a mismatch");
+
+        let db = DbState::new(conn);
+        let app = make_mock_app();
+        let handle = app.handle();
+        apply_refresh_failure(handle, &db, "c1", "Riverside", &result.unwrap_err());
+        let last_error: String = db.0.lock().unwrap().query_row("SELECT last_error FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            last_error,
+            "Riverside's sign-in pages changed since you connected. Sign in again to confirm.",
+            "ruling 15's fourth reason line, verbatim"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_tokens_via_ruling_9_matching_endpoints_cause_no_state_change() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated)
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-2", "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let pinned = oauth_meta_with_token_endpoint(&format!("{}/token", server.url()));
+        let refresh_state = OAuthRefreshState::default();
+        let same = pinned.clone();
+
+        let result = refresh_tokens_via(
+            &conn,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            &pinned,
+            "pane-client-1",
+            reqwest::Client::new(),
+            move || async move { Ok(same) },
+        )
+        .await;
+
+        assert_eq!(result, Ok(RefreshOutcome::Refreshed), "identical endpoints must not block the refresh");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_tokens_via_ruling_9_recheck_is_capped_at_once_per_launch_per_connection() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated)
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "a", "refresh_token": "refresh-tok-1", "expires_in": 3600}).to_string())
+            .expect(2)
+            .create_async()
+            .await;
+
+        let pinned = oauth_meta_with_token_endpoint(&format!("{}/token", server.url()));
+        let refresh_state = OAuthRefreshState::default();
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+
+        {
+            let discover_calls = discover_calls.clone();
+            let fresh = pinned.clone();
+            let result = refresh_tokens_via(&conn, &refresh_state, "c1", "Riverside", "https://riverside.com", &pinned, "pane-client-1", reqwest::Client::new(), move || {
+                discover_calls.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(fresh) }
+            })
+            .await;
+            assert_eq!(result, Ok(RefreshOutcome::Refreshed));
+        }
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1, "the first refresh this launch must run ruling 9's compare");
+
+        {
+            let discover_calls = discover_calls.clone();
+            let fresh = pinned.clone();
+            let result = refresh_tokens_via(&conn, &refresh_state, "c1", "Riverside", "https://riverside.com", &pinned, "pane-client-1", reqwest::Client::new(), move || {
+                discover_calls.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(fresh) }
+            })
+            .await;
+            assert_eq!(result, Ok(RefreshOutcome::Refreshed));
+        }
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1, "a second refresh in the SAME launch must not re-discover — the cap holds");
+        assert!(mock.matched_async().await, "both refreshes must still reach the token endpoint even though the second skips ruling 9's compare");
+    }
+
+    // ── Ruling 6: refresh never writes to connection_usage_log ──────────
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_never_writes_a_connection_usage_log_row_success_or_failure() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated)
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let _ok_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-2", "expires_in": 3600}).to_string())
+            .create_async()
+            .await;
+
+        let pinned = oauth_meta_with_token_endpoint(&format!("{}/token", server.url()));
+        let refresh_state = OAuthRefreshState::default();
+        let fresh = pinned.clone();
+        refresh_tokens_via(&conn, &refresh_state, "c1", "Riverside", "https://riverside.com", &pinned, "pane-client-1", reqwest::Client::new(), move || async move {
+            Ok(fresh)
+        })
+        .await
+        .unwrap();
+
+        // A second connection whose refresh FAILS, to prove the failure
+        // path doesn't log either.
+        insert_connection(&conn, "c2", "Acme", "https://acme.example.com");
+        crate::secrets::store_oauth_tokens(&conn, "c2", "Acme", "https://acme.example.com", "access-tok-a", Some("refresh-tok-a"), TokenExpiry::NotStated).unwrap();
+        let mut bad_server = mockito::Server::new_async().await;
+        let _bad_mock = bad_server.mock("POST", "/token").with_status(400).create_async().await;
+        let bad_pinned = oauth_meta_with_token_endpoint(&format!("{}/token", bad_server.url()));
+        let bad_fresh = bad_pinned.clone();
+        let _ = refresh_tokens_via(&conn, &refresh_state, "c2", "Acme", "https://acme.example.com", &bad_pinned, "pane-client-1", reqwest::Client::new(), move || async move {
+            Ok(bad_fresh)
+        })
+        .await;
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "ruling 6: refresh (success or failure) must never write to connection_usage_log");
+    }
+
+    // ── The proactive ("before expiry") decision function ─────────────
+
+    #[test]
+    fn access_token_needs_proactive_refresh_true_when_imminent_or_already_passed() {
+        let now = chrono::Utc::now();
+        let imminent = TokenExpiry::At((now + chrono::Duration::seconds(30)).to_rfc3339());
+        let already_past = TokenExpiry::At((now - chrono::Duration::seconds(5)).to_rfc3339());
+        let distant = TokenExpiry::At((now + chrono::Duration::hours(2)).to_rfc3339());
+
+        assert!(access_token_needs_proactive_refresh(&imminent, now), "within the margin before expiry must trigger a proactive refresh");
+        assert!(access_token_needs_proactive_refresh(&already_past, now), "an already-passed expiry must trigger one");
+        assert!(!access_token_needs_proactive_refresh(&distant, now), "a distant expiry must not trigger one");
+    }
+
+    #[test]
+    fn access_token_needs_proactive_refresh_is_false_for_not_stated_and_unknown() {
+        let now = chrono::Utc::now();
+        assert!(!access_token_needs_proactive_refresh(&TokenExpiry::NotStated, now));
+        assert!(!access_token_needs_proactive_refresh(&TokenExpiry::Unknown, now));
+    }
+
+    // ── apply_refresh_failure: ruling 8, ruling 15's lines 1/2, the §41.5 string, the bell ──
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn apply_refresh_failure_generic_rejection_uses_ruling_15s_second_line_and_raises_exactly_one_notification_across_repeats() {
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        insert_full_schema_connection(&db, "c1", "Riverside", "https://riverside.com");
+        let app = make_mock_app();
+        let handle = app.handle();
+
+        let failure = RefreshFailure::rejected("the token endpoint responded 400 Bad Request");
+        let msg1 = apply_refresh_failure(handle, &db, "c1", "Riverside", &failure);
+        assert_eq!(msg1, "Riverside needs you to sign in again. Settings, Connections.", "§41.5's exact tool-call string");
+
+        // Repeated failures (the "no retry loop" case) must not spam a
+        // second notification, and must keep returning the same string.
+        let msg2 = apply_refresh_failure(handle, &db, "c1", "Riverside", &failure);
+        let msg3 = apply_refresh_failure(handle, &db, "c1", "Riverside", &failure);
+        assert_eq!(msg2, msg1);
+        assert_eq!(msg3, msg1);
+
+        let (status, last_error): (String, Option<String>) =
+            db.0.lock().unwrap().query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "needs_reauth", "ruling 8: one needs_reauth status");
+        assert_eq!(last_error.unwrap(), "Riverside stopped accepting your sign-in.", "ruling 15's second reason line");
+
+        let notif_count: i64 =
+            db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM notifications WHERE type = 'connection_needs_reauth'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notif_count, 1, "three consecutive refresh failures must raise exactly one bell notification — no retry-loop spam");
+
+        let usage_count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(usage_count, 0, "ruling 6: a refresh failure is never logged to connection_usage_log");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn apply_refresh_failure_uses_ruling_15s_first_line_when_a_known_expiry_has_already_passed() {
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        insert_full_schema_connection(&db, "c1", "Riverside", "https://riverside.com");
+        {
+            let conn = db.0.lock().unwrap();
+            crate::secrets::store_oauth_tokens(
+                &conn,
+                "c1",
+                "Riverside",
+                "https://riverside.com",
+                "access-tok-1",
+                Some("refresh-tok-1"),
+                TokenExpiry::At("2026-11-30T12:00:00Z".to_string()),
+            )
+            .unwrap();
+        }
+        let app = make_mock_app();
+        let handle = app.handle();
+
+        let failure = RefreshFailure::rejected("the token endpoint responded 400 Bad Request");
+        apply_refresh_failure(handle, &db, "c1", "Riverside", &failure);
+
+        let last_error: String = db.0.lock().unwrap().query_row("SELECT last_error FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(last_error, "Your sign-in ended on Nov 30, 2026.", "ruling 15's first reason line, with ruling 10's date format");
     }
 }

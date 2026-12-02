@@ -1951,6 +1951,11 @@ fn complete_db_dependent_startup(
             // connected" set, both deliberately in-memory, not a DB column
             // (SCHEMA_VERSION stays 98 for this PR).
             app.manage(ai::mcp_connections::ConnectionRuntimeState::default());
+            // §41, build PR 3 piece 5 (#553) — ruling 9's once-per-launch
+            // endpoint-recheck bookkeeping and the per-connection
+            // single-flight refresh lock registry, both in-memory for the
+            // same reason `ConnectionRuntimeState` above is.
+            app.manage(ai::mcp_oauth::OAuthRefreshState::default());
 
             // #2522 ADR-0063 Stage 2: the `AiConfig`/`AiStateWrapper` startup cache is
             // retired — runtime + model are now resolved fresh from `ai_agents` on every

@@ -13,6 +13,7 @@
 // `ai/connections.rs` (provider connections — Anthropic/OpenRouter/Ollama/
 // etc. — an unrelated module that collides only in name).
 
+use crate::ai::mcp_oauth;
 use crate::ai::mcp_transport::{self, CapabilityProbe, ConnectError, Label};
 use crate::database::DbState;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -897,6 +898,7 @@ pub async fn connection_test(
     connection_id: String,
     db: State<'_, DbState>,
     runtime: State<'_, ConnectionRuntimeState>,
+    oauth_refresh: State<'_, mcp_oauth::OAuthRefreshState>,
 ) -> Result<ConnectionSummary, String> {
     let (url, name, bearer_key) = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -912,18 +914,36 @@ pub async fn connection_test(
 
     match mcp_transport::discover_with_rmcp(&url, bearer_key.as_deref()).await {
         Ok(discovery) => {
+            let all_changed = {
+                let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+                let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false, bearer_key.as_deref())?;
+                conn.execute(
+                    "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
+                     updated_at = datetime('now') WHERE id = ?2",
+                    params![discovery.protocol_version, connection_id],
+                )
+                .map_err(|e| format!("connection_test: update failed: {}", e))?;
+                // Design screens 1 & 3's "N tools changed since you connected"
+                // banner: accumulate across refreshes until "Mark as reviewed"
+                // explicitly clears it (ruling 6's in-memory, per-process state).
+                accumulate_changed_tools(&runtime, &connection_id, newly_changed)?
+                // `conn`'s lock guard is dropped here, at the end of this
+                // block — it must NOT still be held across the `.await`
+                // below (a `std::sync::Mutex` isn't reentrant, and a
+                // `#[tauri::command]`'s own future must be `Send`, which a
+                // held `MutexGuard` across an await breaks).
+            };
+            // Ruling 9 (#553, build PR 3 piece 5): endpoint re-discovery
+            // and compare, one of its three named trigger points ("at
+            // token refresh, at Test, and at most once per app launch").
+            // Shares its once-per-launch cap with the refresh trigger via
+            // the SAME `OAuthRefreshState` — a no-op for a non-oauth
+            // connection (`recheck_endpoints_at_test` returns `Ok(false)`
+            // immediately when `read_oauth_meta` finds nothing pinned).
+            if let Err(e) = mcp_oauth::recheck_endpoints_at_test(db.inner(), &oauth_refresh, &connection_id, &name, &url).await {
+                eprintln!("[CONNECTIONS] connection_test: ruling 9 re-discovery check failed for {}: {}", connection_id, e);
+            }
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false, bearer_key.as_deref())?;
-            conn.execute(
-                "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
-                 updated_at = datetime('now') WHERE id = ?2",
-                params![discovery.protocol_version, connection_id],
-            )
-            .map_err(|e| format!("connection_test: update failed: {}", e))?;
-            // Design screens 1 & 3's "N tools changed since you connected"
-            // banner: accumulate across refreshes until "Mark as reviewed"
-            // explicitly clears it (ruling 6's in-memory, per-process state).
-            let all_changed = accumulate_changed_tools(&runtime, &connection_id, newly_changed)?;
             connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
         }
         Err(e) => {

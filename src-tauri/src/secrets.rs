@@ -515,22 +515,84 @@ pub(crate) fn bind_secret_to_connection(
     Ok(())
 }
 
-/// §41.1's `oauth` kind: "a JSON blob Pane manages: access token, refresh
-/// token, expiry, and a client secret if registration issued one." This
-/// is the ONE shape ever stored at a `secret_<id>` account for an
-/// `oauth`-kind row. `secrets.rs` is both the one writer and the one
-/// reader of its JSON internals — nothing outside this file ever
-/// serializes or parses it, extending the same "one reader" invariant
-/// §41.1 already enforces for the raw `api_key` value to this blob's
-/// structure too. Every field is `Option` with `#[serde(default)]`: build
-/// PR 3 piece 3 (this piece) only ever writes `client_secret`; pieces 4
-/// and 5 are the ones that later read this same blob back, fill in
-/// `access_token`/`refresh_token`/`expires_at`, and write the whole blob
-/// back in one `store_password` call (ruling 5, #553: "token refresh
-/// replaces the stored blob in one write, no two-phase write" — not this
-/// piece's call site, but this is the shape that makes that single-write
-/// replacement possible without a second row).
-#[allow(dead_code)] // no production caller yet (piece 4/5 are the ones that read/update access_token/refresh_token/expires_at); exercised directly by this file's and mcp_oauth.rs's own tests
+/// Ruling 10 (#553, Matt, 2026-12-02): "Sign-in expiry is shown when the
+/// service states it... When the service does not state it, the line is
+/// omitted." A bare `Option<String>` can express that binary rendering
+/// decision, but it cannot tell apart the two different REASONS a value
+/// can be absent — which matters because build PR 3 piece 5's refresh
+/// path can hit either one on a token response that carries no
+/// `expires_in`: a plain absence (the service's token response simply
+/// doesn't name one — `NotStated`) versus a value that was present but
+/// unusable (`Unknown` — see `from_expires_in`'s own doc comment for the
+/// one case this guards: an `expires_in` so large that adding it to the
+/// current instant overflows `chrono`'s representable range; no
+/// `unwrap()` on that network-supplied number, ever). Both omit ruling
+/// 10's line identically (`render_date()` returns `None` for either), so
+/// this distinction has no user-visible effect today — it exists so a
+/// future consumer (or an audit) can tell "the service has never stated
+/// an expiry for this token" apart from "Pane couldn't make sense of
+/// what it was told," instead of both collapsing into one silent `None`
+/// that looks identical for two different reasons.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub(crate) enum TokenExpiry {
+    /// The service's token response named a usable `expires_in`; this is
+    /// the resulting instant, as RFC 3339.
+    At(String),
+    /// The service's token response (sign-in or a later refresh) had no
+    /// `expires_in` field at all.
+    #[default]
+    NotStated,
+    /// The service's token response DID carry an `expires_in`, but Pane
+    /// could not turn it into a usable expiry (see `from_expires_in`).
+    Unknown,
+}
+
+impl TokenExpiry {
+    /// Builds the stored shape from a token response's own `expires_in`
+    /// (seconds from now) — the ONE place this computation happens,
+    /// shared by the sign-in path (build PR 3 piece 4) and the refresh
+    /// path (piece 5), so neither recomputes it its own way. Defensive
+    /// against a hostile or buggy service's number: `Duration::try_seconds`
+    /// (not `Duration::seconds`, which panics by construction on an
+    /// out-of-range value — `TimeDelta::seconds out of bounds`, hit
+    /// directly by `i64::MAX` — before `checked_add_signed` ever gets a
+    /// chance to run) combined with `checked_add_signed`'s own overflow
+    /// check, unlike the bare `+` the sign-in path used before this
+    /// existed — an absurd `expires_in` now degrades to `Unknown`
+    /// (logged) instead of a wrapped/garbage instant presented to the
+    /// user as a real date, or a panic.
+    pub(crate) fn from_expires_in(expires_in: Option<i64>) -> Self {
+        match expires_in {
+            None => TokenExpiry::NotStated,
+            Some(secs) => match chrono::Duration::try_seconds(secs).and_then(|d| chrono::Utc::now().checked_add_signed(d)) {
+                Some(at) => TokenExpiry::At(at.to_rfc3339()),
+                None => {
+                    eprintln!(
+                        "[SECRETS] TokenExpiry::from_expires_in: expires_in={} could not be added to the current instant — recording Unknown rather than a garbage date",
+                        secs
+                    );
+                    TokenExpiry::Unknown
+                }
+            },
+        }
+    }
+
+    /// Ruling 10's binary rendering decision, in one place: `Some(date)`
+    /// when (and only when) the "Sign-in lasts until" line should show;
+    /// `None` for either reason it should not. Piece 7 calls this rather
+    /// than matching the enum directly when it renders the line, so a
+    /// third reason to omit it never needs a second matching call site.
+    /// No production caller yet (piece 7 is the one that renders ruling
+    /// 10's line) — exercised directly by this module's own tests.
+    #[allow(dead_code)]
+    pub(crate) fn render_date(&self) -> Option<&str> {
+        match self {
+            TokenExpiry::At(date) => Some(date.as_str()),
+            TokenExpiry::NotStated | TokenExpiry::Unknown => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub(crate) struct OAuthSecretBlob {
     #[serde(default)]
@@ -540,7 +602,7 @@ pub(crate) struct OAuthSecretBlob {
     #[serde(default)]
     pub refresh_token: Option<String>,
     #[serde(default)]
-    pub expires_at: Option<String>,
+    pub expiry: TokenExpiry,
 }
 
 /// Ruling 3 (#553, Matt, 2026-12-02): "A client secret issued by
@@ -658,7 +720,7 @@ pub(crate) fn store_oauth_tokens(
     bound_origin: &str,
     access_token: &str,
     refresh_token: Option<&str>,
-    expires_at: Option<&str>,
+    expiry: TokenExpiry,
 ) -> Result<(), String> {
     let access_token = trim_value(access_token);
     if access_token.is_empty() {
@@ -676,7 +738,7 @@ pub(crate) fn store_oauth_tokens(
         client_secret: existing_client_secret,
         access_token: Some(access_token.to_string()),
         refresh_token: refresh_token.map(|s| s.to_string()),
-        expires_at: expires_at.map(|s| s.to_string()),
+        expiry,
     };
     let serialized = serde_json::to_string(&blob).map_err(|e| format!("store_oauth_tokens: serialize failed: {}", e))?;
 
@@ -714,6 +776,26 @@ pub(crate) fn store_oauth_tokens(
             Ok(())
         }
     }
+}
+
+/// Build PR 3 piece 5 (#553): a second, narrower reader exactly like
+/// `value_for_connection` above — scoped to the one case `with_secret`
+/// cannot cover (the async refresh orchestration in `mcp_oauth.rs`
+/// needing the STRUCTURED blob — `refresh_token`, `client_secret`,
+/// `expiry` — not just the bearer string `value_for_connection` returns).
+/// Still never returns the raw `secret_<id>` account string, and the
+/// caller never gets a value to put anywhere but back into another
+/// `store_oauth_tokens` write or a `TokenExpiry::render_date()` check.
+/// Deliberately does NOT stamp `last_used_at` — a refresh read is not a
+/// tool "use" in the §41.6 sense `value_for_connection`'s own stamp is
+/// for, and ruling 6 keeps that distinction everywhere else in this PR.
+pub(crate) fn oauth_tokens_for_connection(conn: &Connection, connection_id: &str) -> Result<Option<OAuthSecretBlob>, String> {
+    let secret_id: Option<String> = conn
+        .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("oauth_tokens_for_connection: lookup failed: {}", e))?;
+    let Some(secret_id) = secret_id else { return Ok(None) };
+    Ok(oauth_secret_blob_for(&secret_id))
 }
 
 /// §41.2/ruling 13: the connection-delete cascade — delete the keychain
@@ -1508,7 +1590,7 @@ mod tests {
             "https://riverside.com",
             "access-tok-1",
             Some("refresh-tok-1"),
-            Some("2026-12-02T20:00:00Z"),
+            TokenExpiry::At("2026-12-02T20:00:00Z".to_string()),
         )
         .unwrap();
 
@@ -1526,7 +1608,7 @@ mod tests {
         let blob = test_oauth_secret_blob_for(&secret_id).expect("the token blob must be stored");
         assert_eq!(blob.access_token, Some("access-tok-1".to_string()));
         assert_eq!(blob.refresh_token, Some("refresh-tok-1".to_string()));
-        assert_eq!(blob.expires_at, Some("2026-12-02T20:00:00Z".to_string()));
+        assert_eq!(blob.expiry, TokenExpiry::At("2026-12-02T20:00:00Z".to_string()));
         assert_eq!(blob.client_secret, None, "no client secret existed before this write, and none was given");
     }
 
@@ -1541,7 +1623,7 @@ mod tests {
         insert_connection_row(&conn, "conn-1", "Riverside");
         bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "conn-1", "https://riverside.com", "dcr-secret-xyz").unwrap();
 
-        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), None).unwrap();
+        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated).unwrap();
 
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1, "the existing row is updated in place — a second row is never created for the same connection");
@@ -1562,9 +1644,9 @@ mod tests {
         let _kc = KeychainGuard::set();
         let conn = setup_db();
         insert_connection_row(&conn, "conn-1", "Riverside");
-        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), None).unwrap();
+        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated).unwrap();
 
-        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-2", Some("refresh-tok-2"), None).unwrap();
+        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-2", Some("refresh-tok-2"), TokenExpiry::NotStated).unwrap();
 
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1);
@@ -1581,7 +1663,7 @@ mod tests {
         let conn = setup_db();
         insert_connection_row(&conn, "conn-1", "Riverside");
 
-        let err = store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "   ", None, None).unwrap_err();
+        let err = store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "   ", None, TokenExpiry::NotStated).unwrap_err();
         assert!(err.contains("access token"));
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0, "nothing is stored when there is no access token to store");
@@ -1594,10 +1676,87 @@ mod tests {
         let conn = setup_db();
         insert_connection_row(&conn, "conn-1", "Riverside");
 
-        let result = store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", None, None);
+        let result = store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", None, TokenExpiry::NotStated);
         // `Result<(), String>` — there is nowhere in this return value for
         // a token to hide, success or failure.
         assert_eq!(result, Ok(()));
+    }
+
+    // ── TokenExpiry / oauth_tokens_for_connection (ruling 10, PR 3 piece 5) ─
+
+    #[test]
+    fn token_expiry_not_stated_and_unknown_are_distinct_but_both_omit_ruling_10s_line() {
+        // Ruling 10: the task's own wording ("what you store must
+        // distinguish 'service gave no expiry' from 'expiry unknown'")
+        // means these must be two real, unequal variants — not two names
+        // for the same `None` — while still rendering identically (both
+        // omit the "Sign-in lasts until" line).
+        assert_ne!(TokenExpiry::NotStated, TokenExpiry::Unknown);
+        assert_eq!(TokenExpiry::NotStated.render_date(), None);
+        assert_eq!(TokenExpiry::Unknown.render_date(), None);
+        assert_eq!(TokenExpiry::At("2026-12-09T00:00:00Z".to_string()).render_date(), Some("2026-12-09T00:00:00Z"));
+    }
+
+    #[test]
+    fn token_expiry_from_expires_in_none_is_not_stated() {
+        assert_eq!(TokenExpiry::from_expires_in(None), TokenExpiry::NotStated);
+    }
+
+    #[test]
+    fn token_expiry_from_expires_in_some_is_a_concrete_future_instant() {
+        let before = chrono::Utc::now();
+        match TokenExpiry::from_expires_in(Some(3600)) {
+            TokenExpiry::At(date) => {
+                let parsed = chrono::DateTime::parse_from_rfc3339(&date).unwrap().with_timezone(&chrono::Utc);
+                assert!(parsed > before + chrono::Duration::seconds(3599));
+                assert!(parsed < before + chrono::Duration::seconds(3601));
+            }
+            other => panic!("expected At(..), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn token_expiry_from_expires_in_an_overflowing_value_is_unknown_not_a_panic() {
+        // Defensive coding (SOUL.md §5): no `unwrap()`/panic on a
+        // network-supplied number. `i64::MAX` seconds added to "now"
+        // overflows `chrono`'s representable range.
+        assert_eq!(TokenExpiry::from_expires_in(Some(i64::MAX)), TokenExpiry::Unknown);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn oauth_tokens_for_connection_returns_none_when_nothing_is_stored_yet() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        assert_eq!(oauth_tokens_for_connection(&conn, "conn-1").unwrap(), None);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn oauth_tokens_for_connection_returns_the_structured_blob_without_touching_last_used_at() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        store_oauth_tokens(
+            &conn,
+            "conn-1",
+            "Riverside",
+            "https://riverside.com",
+            "access-tok-1",
+            Some("refresh-tok-1"),
+            TokenExpiry::At("2026-12-09T00:00:00Z".to_string()),
+        )
+        .unwrap();
+
+        let blob = oauth_tokens_for_connection(&conn, "conn-1").unwrap().expect("a blob must exist");
+        assert_eq!(blob.access_token, Some("access-tok-1".to_string()));
+        assert_eq!(blob.refresh_token, Some("refresh-tok-1".to_string()));
+        assert_eq!(blob.expiry, TokenExpiry::At("2026-12-09T00:00:00Z".to_string()));
+
+        let last_used: Option<String> =
+            conn.query_row("SELECT last_used_at FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(last_used, None, "a refresh-orchestration read is not a tool 'use' (ruling 6's distinction)");
     }
 
     // ── bind_secret_to_connection (§41.3) ─────────────────────────────────
