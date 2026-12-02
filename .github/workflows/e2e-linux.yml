@@ -785,22 +785,50 @@ jobs:
       # literal string at each call site.
       CHECKPOINT_LOG: /tmp/keyring-proof-logs/checkpoint.log
     steps:
-      # CI reliability PR, piece (d): the FIRST step in this job, before
-      # checkout, before apt-get, before anything slow enough to get this
-      # job cancelled on it (piece (c)'s own traced incident: 17m18s
-      # inside the first apt-get update, inside this job's 20-minute
-      # budget). Pre-creates the artifact directory and writes the first
-      # checkpoint line so a cancellation during ANY later phase --
-      # including checkout itself -- still has something to upload.
-      # Previously, this job was once cancelled at its 20-minute limit
-      # having uploaded NOTHING (the artifact dir didn't exist until the
-      # 40-attempt loop's own step created it) -- Reed had to reconstruct
-      # what happened from indirect evidence. This is the fix.
+      # CI reliability PR, piece (d), round 2 fix: the FIRST step in this
+      # job, before checkout, before apt-get, before anything slow enough
+      # to get this job cancelled on it (piece (c)'s own traced incident:
+      # 17m18s inside the first apt-get update, inside this job's
+      # 20-minute budget). Pre-creates the artifact directory and writes
+      # the first checkpoint line so a cancellation during ANY later
+      # phase -- including checkout itself -- still has something to
+      # upload. Previously, this job was once cancelled at its 20-minute
+      # limit having uploaded NOTHING (the artifact dir didn't exist until
+      # the 40-attempt loop's own step created it) -- Reed had to
+      # reconstruct what happened from indirect evidence. That's the
+      # problem piece (d) exists to fix.
+      #
+      # Round 1 shipped this step (and the next one, "Checkpoint before
+      # checkout") calling `bash scripts/ci/checkpoint.sh` -- but that
+      # script lives in the git checkout, and THIS step runs BEFORE
+      # `actions/checkout@v4` below, on a bare runner with no repository
+      # on disk at all. Every real run failed in 6 seconds, exit 127
+      # ("scripts/ci/checkpoint.sh: No such file or directory") --
+      # confirmed on run 46939039887. The exact irony piece (d) exists to
+      # prevent: a checkpoint mechanism that cannot run before checkout
+      # defeats its own purpose at precisely the moment (a cancellation
+      # during checkout or anything before it) it's most needed.
+      #
+      # Fix: write this phase's two log lines inline (the literal
+      # `mkdir -p`/`date`/`echo >>` checkpoint.sh itself performs,
+      # duplicated here by necessity, not choice -- there is nothing to
+      # `source` into a fresh checkout-less shell) instead of invoking the
+      # script. scripts/ci/checkpoint.sh is used everywhere else in this
+      # job, starting with "Checkpoint after checkout" below -- the first
+      # point the repository actually exists on disk.
       - name: Pre-create checkpoint log (so a cancelled run still uploads where it stopped)
-        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" job-start done
+        run: |
+          mkdir -p "$(dirname "$CHECKPOINT_LOG")"
+          echo "$(date -u +%FT%TZ) phase=job-start status=done" >> "$CHECKPOINT_LOG"
 
+      # Same reason as the step above: still before checkout, so still
+      # inline, not the script. mkdir -p is already a no-op here (the
+      # step above created the directory), kept for this step's own
+      # safety in isolation.
       - name: Checkpoint before checkout
-        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" checkout start
+        run: |
+          mkdir -p "$(dirname "$CHECKPOINT_LOG")"
+          echo "$(date -u +%FT%TZ) phase=checkout status=start" >> "$CHECKPOINT_LOG"
       - uses: actions/checkout@v4
       - name: Checkpoint after checkout
         run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" checkout done
