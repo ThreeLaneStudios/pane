@@ -816,6 +816,77 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      # PR 594 fix 3 (Reed's audit, 2026-12-02; regression traced to #590
+      # piece (a), `e2bae86`): "Run every journey" above deliberately
+      # never aborts and always `exit 0`s -- that's rule 20, and it's
+      # still correct: a failing journey must not skip teardown, docs
+      # generation, or any artifact upload, all of which run unconditionally
+      # above via their own `if: always()`. But record-and-continue at the
+      # STEP level was never paired with anything that converts a
+      # recorded failure into this JOB's own exit status. Before #590,
+      # `run-journeys-isolated.sh` exiting non-zero aborted this step
+      # under `bash -e {0}}` by accident, which happened to fail the job
+      # too -- an accidental gate, over-correcting (it also killed every
+      # OTHER journey's teardown, the actual #572 bug), but a gate.
+      # After #590 piece (a), nothing reads that exit code at all. The
+      # ONLY downstream consumer of any journey's manifest.json in this
+      # entire job is "Generate docs page" above, and it only ever reads
+      # `create-an-agent`'s -- confirmed by exhaustive grep of this file
+      # for `journeys-output` (Reed's audit, Q1). The other nine journeys
+      # (including `notifications`) have had zero effect on this job's
+      # exit code since #590 landed, regardless of which one fails or why
+      # -- general, not notifications-specific.
+      #
+      # This step is the missing final piece: the SAME per-journey
+      # manifest.json/failure.json read `journeys.yml`'s `bump-journeys`
+      # job's "Collect per-journey pass/fail" step already does (§25.13
+      # rule 13's per-journey isolation is what makes manifest.json's
+      # presence alone a trustworthy per-journey signal in the first
+      # place) -- but, unlike that job (deliberately report-only, never a
+      # merge gate, Matt's ruling), this one `exit 1`s when any journey
+      # has no manifest.json, because THIS job (`smoke`, on a
+      # `pull_request` trigger) is the one place in the repo meant to let
+      # a PR "prove itself green (or honestly red) before merge" (this
+      # file's own header comment). Never `continue-on-error:` -- that key
+      # only controls whether the JOB continues past a failed STEP, which
+      # is backwards here: every reporting/upload step above already ran
+      # (that's rule 20's job), and this step's own job is only to decide
+      # the job's final exit, last, after everything else already
+      # happened. `if: always()` so a failure anywhere earlier in the job
+      # still reaches this accounting (and still gets counted as a job
+      # failure) rather than this step itself being skipped by the
+      # default `if: success()`.
+      - name: Gate on every journey's own result (§25.13 rule 13/20 -- the real per-journey signal, read and finally acted on)
+        if: always()
+        run: |
+          total=0
+          failed=0
+          failed_names=""
+          for journey_file in e2e/journeys/*.journey.ts; do
+            name=$(basename "$journey_file" .journey.ts)
+            total=$((total + 1))
+            manifest="e2e/journeys-output/${name}/manifest.json"
+            if [ -f "$manifest" ]; then
+              echo "✅ ${name}: passed"
+              continue
+            fi
+            failed=$((failed + 1))
+            failed_names="${failed_names} ${name}"
+            failure="e2e/journeys-output/${name}/failure.json"
+            if [ -f "$failure" ]; then
+              step=$(node -e "const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(String(j.step))" "$failure")
+              echo "❌ ${name}: step '${step}' failed (no manifest.json)"
+            else
+              echo "❌ ${name}: no manifest.json and no failure.json -- never started or crashed before its first step (see pane-test-${name}-attempt*.log)"
+            fi
+          done
+          echo "---- ${total} journeys, ${failed} failed ----"
+          if [ "$failed" -ne 0 ]; then
+            echo "❌ smoke job: ${failed}/${total} journey(s) failed (${failed_names# }) -- failing this job now. Every reporting/teardown/upload step above already ran (record-and-continue, unaffected by this) -- this is the only step whose job is turning a recorded failure into a red check. See the pane-journey-screenshots / pane-journey-process-logs artifacts uploaded above for the evidence."
+            exit 1
+          fi
+          echo "✅ smoke job: all ${total} journeys passed."
+
   # #470 seed hardening, Matt's Addition 1: prove the Piece 1 re-unlock fix
   # with numbers, in CI, in this PR -- not asserted, not traced-only.
   # Independent of the `smoke` job above (no frontend build, no Xvfb, no
