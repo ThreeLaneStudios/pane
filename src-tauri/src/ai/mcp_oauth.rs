@@ -1,34 +1,36 @@
 // Pane — OAuth client registration: Dynamic Client Registration (RFC
 // 7591), Client ID Metadata Document, and a user-pasted client id (§41.5,
-// build PR 3 piece 3, #553).
+// build PR 3 piece 3, #553; runtime order corrected by the build PR 3
+// piece 3 correction, #593, 2026-12-02).
 //
-// ─── Build order vs. runtime order — read this before changing either ────
+// ─── Runtime order — §41.5 as written, ADR-0071 Decision 14 ──────────────
 //
-// Reed's PR 3 scope and the task's own brief both state this piece's BUILD
-// order as "DCR → CIMD → pasted," inverting §41.5's own written text
-// ("(1) Client ID Metadata Document where the server supports it... (2)
-// Dynamic Client Registration... (3) a client id the user pastes"). The
-// scope document is explicit that this is a sequencing choice about which
-// code gets written and tested FIRST this session, driven by Riverside (the
-// first demo partner) offering DCR and not CIMD — "It is not a spec
-// violation and does not change §41.5's own text."
+// Matt's ruling (#593, 2026-12-02), correcting piece 3's own numbered
+// question 1: "DCR first" in the original scope request meant build and
+// test DCR's code path first in that session, because Riverside (the only
+// live test target) offers DCR and not CIMD — it was never a ruling on
+// RUNTIME order. §41.5's written text, and ADR-0071 Decision 14, both name
+// CIMD first. `register_client` below, and its test seam
+// `register_client_via`, implement exactly that order, via the shared
+// `plan_registration` decision:
 //
-// This module's RUNTIME dispatch (`register_client` below) ALSO tries DCR
-// before CIMD, not CIMD before DCR. This is a deliberate choice, not an
-// oversight, but it IS a point where this piece's code and §41.5's literal
-// text disagree for a hypothetical service that offers both — flagged as
-// **numbered question 1** in the PR body/handoff, not silently resolved.
-// Reasoning for the choice made here: Reed's own scope's "Wire shape"
-// section for this piece describes the runtime fallthrough itself as
-// DCR-first ("On failure... fall through to CIMD if a CIMD URL is
-// configured, else to the pasted-client-id screen") — i.e. the scope
-// document's prose describes a DCR-first runtime order, not only a
-// DCR-first build order, and no service this build actually tests (Riverside:
-// DCR only; no live CIMD-capable test server exists per ruling 1) ever
-// exercises the collision case where the order would change behavior. If
-// Matt/Reed want runtime order to follow §41.5's literal CIMD-first text
-// instead, `register_client`'s two `if` branches below swap with no other
-// change needed — isolated deliberately to make that swap cheap.
+//   1. The Client ID Metadata Document, when the authorization server
+//      supports it (`oauth_meta.cimd_supported`) — no network call,
+//      checked FIRST, and when it applies, DCR's `registration_endpoint`
+//      is never even reached.
+//   2. Dynamic Client Registration (RFC 7591) — only when CIMD is NOT
+//      supported AND a `registration_endpoint` IS offered. This is a
+//      CONJUNCTION, not a plain fallback: a service that supports CIMD
+//      but also happens to offer DCR never reaches DCR at all.
+//   3. A pasted client id — otherwise (ruling 12: "appears only when the
+//      service offers neither automatic route").
+//
+// `register_client_via_chooses_cimd_when_a_service_offers_both_cimd_and_
+// registration` below is the regression test for exactly the collision
+// case this correction fixes: a mock server that advertises BOTH CIMD
+// support and a registration endpoint. Captured failing against the
+// pre-correction DCR-first code (red output in the PR body), passing
+// against the code below.
 //
 // ─── The ephemeral-port-to-registration mechanism (ruling 2) ──────────────
 //
@@ -292,58 +294,81 @@ fn register_with_pasted_client_id(client_id: String, client_secret: Option<Strin
     Ok(ClientRegistration { client_id, client_secret })
 }
 
-/// The CIMD-or-pasted decision, shared by `register_client` (production,
-/// DCR attempted first via a net-guarded client) and `register_client_via`
-/// (the mock-server test seam below) — one function per operation, not
-/// duplicated per caller.
-fn cimd_or_pasted(oauth_meta: &OAuthMeta) -> ClientRegistrationOutcome {
+/// §41.5's order (ADR-0071 Decision 14), before any network call is
+/// made: CIMD first, then the gate that decides whether DCR is even
+/// eligible. Shared by `register_client` (production) and
+/// `register_client_via` (the test seam) so the decision itself is
+/// written once — only the actual DCR network call differs between them
+/// (net-guarded in production, direct in tests).
+enum RegistrationPlan {
+    /// CIMD applies — already resolved, no network call, nothing else
+    /// is tried (DCR included, even if a `registration_endpoint` is
+    /// also present — the conjunction below).
+    Cimd(ClientRegistration),
+    /// CIMD does not apply AND a `registration_endpoint` is offered —
+    /// DCR is eligible and the caller attempts it.
+    TryDcr(String),
+    /// Neither automatic route applies — ruling 12's pasted route.
+    Pasted,
+}
+
+fn plan_registration(oauth_meta: &OAuthMeta) -> RegistrationPlan {
     if oauth_meta.cimd_supported {
-        eprintln!("[OAUTH] register_client: using CIMD, client_id={}", PANE_CIMD_URL);
-        ClientRegistrationOutcome::Cimd(register_via_cimd())
-    } else {
-        eprintln!("[OAUTH] register_client: neither DCR nor CIMD usable; a pasted client id is required");
-        ClientRegistrationOutcome::RequiresPastedClientId
+        return RegistrationPlan::Cimd(register_via_cimd());
+    }
+    match oauth_meta.endpoints.registration_endpoint.clone() {
+        Some(registration_endpoint) => RegistrationPlan::TryDcr(registration_endpoint),
+        None => RegistrationPlan::Pasted,
     }
 }
 
-/// The whole automatic-registration dispatch: DCR first when
-/// `oauth_meta.endpoints.registration_endpoint` is present, falling
-/// through to CIMD-or-pasted on ANY DCR failure (net-guard refusal,
-/// transport error, malformed response, or a response missing
-/// `client_id`) — never retried, never surfaced as a hard error from this
-/// function itself (a DCR failure is not a registration failure as long
-/// as a later path still resolves a usable client; `persist_registration
-/// _outcome`/the caller only sees a hard error if NOTHING in this whole
-/// piece could be done, which per ruling 12 is exactly when this returns
-/// `RequiresPastedClientId` and the caller must ask the user).
+/// The whole automatic-registration dispatch, per §41.5's written order:
+/// (1) CIMD, when `oauth_meta.cimd_supported` — no network call,
+/// decided first, and DCR is never reached when this applies; (2) DCR,
+/// only when CIMD does NOT apply AND a `registration_endpoint` IS
+/// offered — any failure (net-guard refusal, transport error, malformed
+/// response, or a response missing `client_id`) is named, never
+/// retried, and resolves to `RequiresPastedClientId`, not a hard error
+/// from this function (ruling 12: pasted is the signal the caller shows
+/// screen 7 for, not a failure state); (3) otherwise, a pasted client id
+/// is required.
 ///
 /// `open_guarded_connection` (net-guarded, redirect-refusing,
 /// `mcp_transport.rs`) is reused here, not a second HTTP client — the
 /// fence's own rule for this PR.
 #[allow(dead_code)] // no production caller until piece 4 wires the sign-in flow; exercised directly by this module's own tests
 pub async fn register_client(oauth_meta: &OAuthMeta, loopback_redirect_uri: &str) -> ClientRegistrationOutcome {
-    if let Some(registration_endpoint) = oauth_meta.endpoints.registration_endpoint.clone() {
-        match mcp_transport::open_guarded_connection(&registration_endpoint, "Pane/oauth-registration").await {
-            Ok((_, client)) => match register_via_dcr(client, &registration_endpoint, loopback_redirect_uri).await {
-                Ok(registration) => {
-                    eprintln!("[OAUTH] register_client: DCR succeeded at {}", registration_endpoint);
-                    return ClientRegistrationOutcome::Dcr(registration);
-                }
+    match plan_registration(oauth_meta) {
+        RegistrationPlan::Cimd(registration) => {
+            eprintln!("[OAUTH] register_client: using CIMD, client_id={}", registration.client_id);
+            ClientRegistrationOutcome::Cimd(registration)
+        }
+        RegistrationPlan::TryDcr(registration_endpoint) => {
+            match mcp_transport::open_guarded_connection(&registration_endpoint, "Pane/oauth-registration").await {
+                Ok((_, client)) => match register_via_dcr(client, &registration_endpoint, loopback_redirect_uri).await {
+                    Ok(registration) => {
+                        eprintln!("[OAUTH] register_client: DCR succeeded at {}", registration_endpoint);
+                        ClientRegistrationOutcome::Dcr(registration)
+                    }
+                    Err(e) => {
+                        eprintln!("[OAUTH] register_client: DCR failed at {} ({:?}); a pasted client id is required", registration_endpoint, e);
+                        ClientRegistrationOutcome::RequiresPastedClientId
+                    }
+                },
                 Err(e) => {
-                    eprintln!("[OAUTH] register_client: DCR failed at {} ({:?}), falling through", registration_endpoint, e);
+                    eprintln!(
+                        "[OAUTH] register_client: registration_endpoint {} refused by the net guard ({}); a pasted client id is required",
+                        registration_endpoint, e
+                    );
+                    ClientRegistrationOutcome::RequiresPastedClientId
                 }
-            },
-            Err(e) => {
-                eprintln!(
-                    "[OAUTH] register_client: registration_endpoint {} refused by the net guard ({}), falling through",
-                    registration_endpoint, e
-                );
             }
         }
-    } else {
-        eprintln!("[OAUTH] register_client: no registration_endpoint offered; skipping DCR");
+        RegistrationPlan::Pasted => {
+            eprintln!("[OAUTH] register_client: neither CIMD nor DCR usable; a pasted client id is required");
+            ClientRegistrationOutcome::RequiresPastedClientId
+        }
     }
-    cimd_or_pasted(oauth_meta)
 }
 
 /// Test seam, same carve-out shape `discover_oauth_metadata`/
@@ -353,20 +378,28 @@ pub async fn register_client(oauth_meta: &OAuthMeta, loopback_redirect_uri: &str
 /// (`open_guarded_connection` is HTTPS-only and would refuse a mock
 /// server's loopback address by construction — the guard itself is
 /// never skipped in production code; only tests reach this function
-/// directly).
+/// directly). Shares `plan_registration` with `register_client`, so the
+/// CIMD-first, DCR-only-by-conjunction order under test here is the
+/// exact same decision production runs, not a re-implementation of it.
 #[allow(dead_code)]
 async fn register_client_via(
     oauth_meta: &OAuthMeta,
     loopback_redirect_uri: &str,
     client: reqwest::Client,
 ) -> ClientRegistrationOutcome {
-    if let Some(registration_endpoint) = oauth_meta.endpoints.registration_endpoint.clone() {
-        match register_via_dcr(client, &registration_endpoint, loopback_redirect_uri).await {
-            Ok(registration) => return ClientRegistrationOutcome::Dcr(registration),
-            Err(e) => eprintln!("[OAUTH] register_client_via: DCR failed ({:?}), falling through", e),
+    match plan_registration(oauth_meta) {
+        RegistrationPlan::Cimd(registration) => ClientRegistrationOutcome::Cimd(registration),
+        RegistrationPlan::TryDcr(registration_endpoint) => {
+            match register_via_dcr(client, &registration_endpoint, loopback_redirect_uri).await {
+                Ok(registration) => ClientRegistrationOutcome::Dcr(registration),
+                Err(e) => {
+                    eprintln!("[OAUTH] register_client_via: DCR failed ({:?}); a pasted client id is required", e);
+                    ClientRegistrationOutcome::RequiresPastedClientId
+                }
+            }
         }
+        RegistrationPlan::Pasted => ClientRegistrationOutcome::RequiresPastedClientId,
     }
-    cimd_or_pasted(oauth_meta)
 }
 
 /// One function per operation (task hard constraint): the ONLY place any
@@ -653,18 +686,37 @@ mod tests {
         assert_eq!(err, DcrError::MissingClientId);
     }
 
-    // ── register_client_via: the fallthrough dispatch, built second ──────
+    // ── register_client_via: the dispatch, §41.5's written order ─────────
 
+    /// **The regression test for this PR's correction.** A mock server
+    /// that advertises BOTH CIMD support and a registration endpoint —
+    /// the exact collision case §41.5's own text names and the one no
+    /// test covered before this correction. Asserts CIMD wins AND that
+    /// DCR's endpoint is never even touched (`.expect(0)`), proving CIMD
+    /// is checked first, not merely preferred after a race. Fails
+    /// against the pre-correction DCR-first code (captured red in the
+    /// PR body); passes against `plan_registration` above.
     #[tokio::test]
-    async fn dcr_failure_falls_through_to_cimd_when_cimd_is_supported() {
+    async fn register_client_via_chooses_cimd_when_a_service_offers_both_cimd_and_registration() {
         let mut server = mockito::Server::new_async().await;
-        let mock = server.mock("POST", "/register").with_status(500).expect(1).create_async().await;
+        let mock = server
+            .mock("POST", "/register")
+            .with_status(201)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"client_id": "would-be-dcr-client"}).to_string())
+            .expect(0)
+            .create_async()
+            .await;
 
         let oauth_meta = oauth_meta_with(Some(&format!("{}/register", server.url())), true);
         let outcome = register_client_via(&oauth_meta, "http://127.0.0.1:1/callback", reqwest::Client::new()).await;
 
-        assert_eq!(outcome, ClientRegistrationOutcome::Cimd(ClientRegistration { client_id: PANE_CIMD_URL.to_string(), client_secret: None }));
-        assert!(mock.matched_async().await, "DCR must actually be tried (and fail) before CIMD is used — not skipped");
+        assert_eq!(
+            outcome,
+            ClientRegistrationOutcome::Cimd(ClientRegistration { client_id: PANE_CIMD_URL.to_string(), client_secret: None }),
+            "§41.5's written order (ADR-0071 Decision 14): CIMD wins when a service offers both"
+        );
+        assert!(mock.matched_async().await, "DCR's registration_endpoint must never be touched when CIMD is supported, even if it would have succeeded");
     }
 
     #[tokio::test]
@@ -691,13 +743,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dcr_success_does_not_fall_through_to_cimd() {
-        // Non-vacuous proof that DCR winning actually short-circuits: if
-        // the dispatch wrongly tried BOTH and let CIMD overwrite a
-        // perfectly good DCR result, this would still look like "a
-        // ClientRegistrationOutcome came back" to a weaker assertion.
-        // Asserting the EXACT DCR-shaped outcome (not just "is Ok")
-        // catches that class of bug.
+    async fn dcr_is_used_only_when_cimd_is_not_supported_even_with_a_registration_endpoint_available() {
+        // The conjunction's positive DCR branch: CIMD does NOT apply
+        // (`cimd_supported: false`) AND a registration_endpoint IS
+        // offered — DCR is eligible and, on success, its own exact
+        // result is what comes back, not silently swapped for anything
+        // else. Contrast with
+        // `register_client_via_chooses_cimd_when_a_service_offers_both_cimd_and_registration`,
+        // where `cimd_supported: true` makes DCR ineligible regardless
+        // of what the endpoint would have returned.
         let mut server = mockito::Server::new_async().await;
         let _mock = server
             .mock("POST", "/register")
@@ -707,7 +761,7 @@ mod tests {
             .create_async()
             .await;
 
-        let oauth_meta = oauth_meta_with(Some(&format!("{}/register", server.url())), true);
+        let oauth_meta = oauth_meta_with(Some(&format!("{}/register", server.url())), false);
         let outcome = register_client_via(&oauth_meta, "http://127.0.0.1:1/callback", reqwest::Client::new()).await;
 
         assert_eq!(
@@ -861,31 +915,35 @@ mod tests {
         // in isolation.
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
-        let _mock = server
+        let mock = server
             .mock("POST", "/register")
             .with_status(201)
             .with_header("content-type", "application/json")
             .with_body(serde_json::json!({"client_id": "pane-client-e2e", "client_secret": "e2e-secret"}).to_string())
+            .expect(0)
             .create_async()
             .await;
 
         let conn = setup_db();
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
         // `register_and_persist_client`'s production path calls
-        // `register_client`, which routes through `open_guarded_connection`
-        // — HTTPS-only, so it refuses this plain-HTTP mock server by
-        // construction, which is CORRECT guard behavior, not a bug. This
-        // test therefore exercises the fallthrough (DCR refused by the
-        // guard → CIMD-or-pasted), proving `register_and_persist_client`
-        // itself still persists correctly end to end — the DCR-against-a-
-        // real-mock-service round trip is already proven directly above
-        // via `register_via_dcr`/`register_client_via`, which bypass the
-        // guard the same documented way `discover_oauth_metadata_via`
-        // does.
+        // `register_client`, which checks CIMD FIRST (§41.5's written
+        // order): with `cimd_supported: true`, it resolves to CIMD and
+        // never even reaches `open_guarded_connection`/the mock DCR
+        // server below — the mock exists only to prove it stays
+        // untouched. (Separately, `open_guarded_connection` is HTTPS-only
+        // and would refuse this plain-HTTP mock server anyway, which is
+        // correct guard behavior — not what's being exercised here.) The
+        // point of this test is `register_and_persist_client` chaining
+        // registration into persistence correctly end to end through the
+        // PUBLIC entry point; the DCR-against-a-real-mock-service round
+        // trip is already proven directly above via
+        // `register_via_dcr`/`register_client_via`.
         let oauth_meta = oauth_meta_with(Some(&format!("{}/register", server.url())), true);
         let outcome = register_and_persist_client(&conn, "c1", &oauth_meta, "http://127.0.0.1:1/callback").await.unwrap();
 
         assert_eq!(outcome, ClientRegistrationOutcome::Cimd(ClientRegistration { client_id: PANE_CIMD_URL.to_string(), client_secret: None }));
+        assert!(mock.matched_async().await, "CIMD short-circuits before DCR's endpoint is ever reached (0 hits expected)");
         let stored = mcp_connections::read_oauth_meta(&conn, "c1").unwrap().unwrap();
         assert_eq!(stored.client_id, Some(PANE_CIMD_URL.to_string()));
     }
