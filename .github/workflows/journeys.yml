@@ -1034,8 +1034,24 @@ jobs:
       # passed."; any failure is one line per failed journey naming its
       # failed step, with passing journeys NOT listed individually.
       # ---------------------------------------------------------------
+      #
+      # CI reliability PR, piece (b): `if: always()` -- this step used to
+      # have no `if:` at all, so a failure in ANY earlier step in this
+      # job (most consequentially, "Run every journey" under the piece
+      # (a) bug, run 46703864906) skipped this step entirely, which in
+      # turn skipped the PR-comment step below and starved the artifact
+      # upload -- a bump that looked green with no message at all. This
+      # step's own body is already defensive (every manifest/failure.json
+      # read is behind an `[ -f ... ]` check), so it produces a real,
+      # non-vacuous message even when `e2e/journeys-output/` is empty or
+      # missing outright (every journey glob-matched from source files on
+      # disk, not from prior output) -- the "Ensure..." step right after
+      # this one is the remaining backstop, for the case where THIS
+      # step's own script errors out before writing /tmp/bump-message.txt
+      # at all (e.g. a `node -e` crash on a malformed failure.json).
       - name: Collect per-journey pass/fail (file-glob discovery, no journey list)
         id: collect
+        if: always()
         run: |
           set -e
           : > /tmp/bump-journey-failures.txt
@@ -1090,6 +1106,28 @@ jobs:
           echo "---- bump-time journeys message ----"
           cat /tmp/bump-message.txt
 
+      # CI reliability PR, piece (b) -- "the report must never be
+      # silent": whenever /tmp/bump-message.txt doesn't exist or is
+      # empty (the `collect` step above failed outright before writing
+      # it, or was itself skipped because something even earlier in this
+      # job died, e.g. the install/build steps), write a named,
+      # honest fallback here instead of letting the comment/Discord
+      # steps below find nothing. `if: always()` -- this step's whole
+      # point is running even when everything before it in this job
+      # failed; a report that can't be built is exactly the case this
+      # step exists for.
+      - name: Ensure a bump-time message exists even if the report failed to build (piece (b) -- never silent)
+        if: always()
+        run: |
+          if [ ! -s /tmp/bump-message.txt ]; then
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "⚠️ Bump-time journeys report failed to build this run (an earlier step in this job did not complete) -- see ${RUN_URL} for the actual journey results." > /tmp/bump-message.txt
+            echo "ℹ️  /tmp/bump-message.txt was missing/empty -- wrote the fallback above instead."
+          else
+            echo "ℹ️  /tmp/bump-message.txt already has real content -- nothing to do."
+          fi
+          touch /tmp/bump-journey-failures.txt
+
       # The PR comment is the record (Matt's ruling 2) -- plain text,
       # the SAME literal message Discord's `content` gets below. A PR
       # comment can't carry an inline image without hosting it first
@@ -1097,11 +1135,17 @@ jobs:
       # into the repo, or using the Issues "attachments" API, isn't a
       # clean scripted path and isn't a write this report-only check
       # should need) -- the failing screenshot itself goes to Discord
-      # only, via a real multipart file upload (next step). Default
-      # step condition (no `if:`) -- if an earlier required step in this
-      # job failed, this step (and the ones after it) correctly don't
-      # run and don't post a misleading result.
+      # only, via a real multipart file upload (next step).
+      #
+      # CI reliability PR, piece (b): `if: always()` -- this step used
+      # to have no `if:` (so it silently never ran when an earlier step
+      # failed, piece (b)'s whole bug). The "Ensure..." step just above
+      # guarantees /tmp/bump-message.txt always has real-or-fallback
+      # content by the time this runs, so the comment it posts is never
+      # misleading -- either the real pass/fail result, or an explicit
+      # "report failed, see run" line.
       - name: Comment pass/fail result on the bump PR
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1194,14 +1238,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # CI reliability PR, piece (b): this step's own id + no `if:`
+      # change here -- it's still the plain happy-path download. What
+      # changed is every step AFTER it in this job: each now carries
+      # `if: always()` and handles this step having failed (artifact
+      # never uploaded) by falling back to a named "report failed"
+      # message, instead of the whole rest of the job silently never
+      # running (piece (b)'s bug, for the Discord side specifically).
       - name: Download bump-time message + failure manifest
+        id: download
         uses: actions/download-artifact@v4
         with:
           name: bump-journeys-message
           path: /tmp
 
       - name: Download failing screenshot(s), if any
-        if: needs.bump-journeys.outputs.failed != '0'
+        if: always() && needs.bump-journeys.outputs.failed != '0'
         uses: actions/download-artifact@v4
         with:
           name: bump-journey-failure-screenshots
@@ -1210,15 +1262,35 @@ jobs:
       # Same literal text as the PR comment -- sent as `content`, not an
       # embed field, so an all-pass run renders as exactly the one line
       # Matt's ruling 3 specifies.
+      #
+      # CI reliability PR, piece (b): `if: always()` -- runs even when
+      # the download step above failed (e.g. `bump-journeys` never
+      # uploaded the artifact at all). Falls back to a named "report
+      # failed, see run" message when /tmp/bump-message.txt isn't there
+      # to read, rather than this step itself failing and taking the
+      # rest of the job down with it (piece (b)'s whole point: never
+      # silent, on the Discord side too).
       - name: Build Discord payload (content field, same literal text as the PR comment)
+        if: always()
         run: |
-          node -e "process.stdout.write(JSON.stringify({content: require('fs').readFileSync('/tmp/bump-message.txt','utf8').trimEnd()}))" > /tmp/discord-payload.json
+          if [ -s /tmp/bump-message.txt ]; then
+            MSG=$(cat /tmp/bump-message.txt)
+          else
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            MSG="⚠️ Bump-time journeys report failed to build this run (no message artifact was found) -- see ${RUN_URL} for the actual journey results."
+          fi
+          node -e "process.stdout.write(JSON.stringify({content: process.argv[1]}))" "$MSG" > /tmp/discord-payload.json
 
       # Rebuilds the same real-screenshot-file list the removed in-job
       # step used to build inline, from the downloaded failure manifest
       # -- one path per failed journey that actually had a screenshot.
+      # `if: always()` -- same reasoning as the payload step above;
+      # already defensive (`[ -f ... ]` before every read), so it's a
+      # safe no-op (empty shot list) when the failure manifest never
+      # downloaded.
       - name: Collect downloaded screenshot file list
         id: shots
+        if: always()
         run: |
           : > /tmp/shot-list.txt
           if [ -f /tmp/bump-journey-failures.txt ]; then
@@ -1242,8 +1314,14 @@ jobs:
       # change 1's whole point -- via the shared script; see its header
       # for the exact rule. This step's own exit code IS this job's
       # redness; nothing here uses `continue-on-error`.
+      #
+      # CI reliability PR, piece (b): `if: always()` -- posts whatever
+      # `/tmp/discord-payload.json` ended up holding (the real result, or
+      # the "report failed" fallback built above) even when an earlier
+      # step in this job failed.
       - name: Post bump-time result to Discord (shared script -- see its header for the "empty is not zero" rule)
         id: discord
+        if: always()
         env:
           DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
         run: |
@@ -1251,22 +1329,38 @@ jobs:
           bash scripts/ci/post-discord-webhook.sh /tmp/discord-payload.json "${SHOTS[@]}"
 
       # #470 §25.13 PR 488 round 2, change 1 ("the PR comment also gets a
-      # line saying Discord delivery failed"): only runs when the step
-      # above actually failed (`if: failure()` -- the default, no-`if:`
-      # behaviour already skips this on success, this is just explicit).
-      # `--edit-last` replaces the SAME comment `bump-journeys`'s own
-      # "Comment pass/fail result on the bump PR" step posted (same bot
-      # identity, same token) with the original message plus one
-      # appended, named line -- not a second, separate comment.
+      # line saying Discord delivery failed"): replaces the SAME comment
+      # `bump-journeys`'s own "Comment pass/fail result on the bump PR"
+      # step posted (same bot identity, same token) with the original
+      # message plus one appended, named line -- not a second, separate
+      # comment.
+      #
+      # CI reliability PR, piece (b): condition narrowed from `failure()`
+      # to `steps.discord.outcome == 'failure'` -- `failure()` would also
+      # fire here if the EARLIER "Download bump-time message" step
+      # failed but the Discord POST above still succeeded (now possible,
+      # since that POST step is `if: always()` and falls back to a real
+      # "report failed" message rather than failing itself) -- that
+      # combination is not a Discord delivery failure and must not claim
+      # to be one. This checks the POST step's own outcome specifically.
       - name: Append "Discord delivery failed" line to the bump PR comment (failed post only)
-        if: failure()
+        if: steps.discord.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           {
-            cat /tmp/bump-message.txt
+            # CI reliability PR, piece (b): /tmp/bump-message.txt may not
+            # exist here at all (the earlier "Download bump-time message"
+            # step can fail independently of the Discord POST step this
+            # condition is keyed on) -- fall back rather than letting
+            # `cat` fail this step under `set -e`.
+            if [ -s /tmp/bump-message.txt ]; then
+              cat /tmp/bump-message.txt
+            else
+              echo "⚠️ Bump-time journeys report failed to build this run (no message artifact was found) -- see ${RUN_URL} for the actual journey results."
+            fi
             echo
             echo "⚠️ Discord delivery failed — see ${RUN_URL} for the actual HTTP status. This never blocks the bump."
           } > /tmp/bump-message-with-discord-failure.txt
