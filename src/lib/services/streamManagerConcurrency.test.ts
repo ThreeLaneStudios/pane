@@ -154,6 +154,39 @@ describe('Dual-provider concurrent streams (#2522 Stage 3+4 harness)', () => {
     expect(secondChunks).toEqual(['fresh']);
   });
 
+  it('#577 — a done event arriving BEFORE startStream() claims its id is not lost', () => {
+    // Reproduces the dispatch-table half of the start-then-listen race
+    // (docs/spec/ai-integration.md §4A.2.6, site 3): the raw `ai-stream-chunk`
+    // listener (registered in `init()`, mount time) is already live — not
+    // late — but a given stream's routing entry doesn't exist in `streams`
+    // until `startStream()` runs, which only happens after
+    // `invoke('ai_chat_stream', ...)` resolves with the real id in
+    // `ChatSidebar.svelte`. `ai_chat_stream` (`chat.rs`) spawns the agent
+    // loop detached and returns that id without awaiting it, so for a
+    // reply that completes fast enough, the `done:true` event can arrive at
+    // this already-live listener BEFORE `startStream()` has ever heard of
+    // that id — exactly what this test fires first, out of order.
+    //
+    // Pre-fix: `findEntryByStreamId` finds nothing and the event is
+    // silently dropped (`console.debug` only) — `onDone` never fires for a
+    // reply that, from the backend's perspective, already fully completed.
+    // Post-fix: the orphaned event is buffered and replayed the instant
+    // `startStream()` claims its id.
+    const doneResults: any[] = [];
+
+    emitChunk({ id: 'early-stream', text: 'partial', done: false });
+    emitChunk({ id: 'early-stream', done: true, fullText: 'arrived before routing existed' });
+
+    streamManager.startStream('early-stream', 'thread-early', null, {
+      onChunk: () => {},
+      onDone: (result) => doneResults.push(result),
+      onError: () => {},
+    });
+
+    expect(doneResults).toHaveLength(1);
+    expect(doneResults[0].fullText).toBe('arrived before routing existed');
+  });
+
   it('reattachCallbacks(threadId, callbacks) updates only that thread\'s callbacks', () => {
     const threadAChunksOld: string[] = [];
     const threadAChunksNew: string[] = [];
