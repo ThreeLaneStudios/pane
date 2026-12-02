@@ -779,8 +779,31 @@ jobs:
   keyring-unlock-proof:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # CI reliability PR, piece (d): one path, read by every checkpoint
+      # call below AND by the final upload step -- never duplicated as a
+      # literal string at each call site.
+      CHECKPOINT_LOG: /tmp/keyring-proof-logs/checkpoint.log
     steps:
+      # CI reliability PR, piece (d): the FIRST step in this job, before
+      # checkout, before apt-get, before anything slow enough to get this
+      # job cancelled on it (piece (c)'s own traced incident: 17m18s
+      # inside the first apt-get update, inside this job's 20-minute
+      # budget). Pre-creates the artifact directory and writes the first
+      # checkpoint line so a cancellation during ANY later phase --
+      # including checkout itself -- still has something to upload.
+      # Previously, this job was once cancelled at its 20-minute limit
+      # having uploaded NOTHING (the artifact dir didn't exist until the
+      # 40-attempt loop's own step created it) -- Reed had to reconstruct
+      # what happened from indirect evidence. This is the fix.
+      - name: Pre-create checkpoint log (so a cancelled run still uploads where it stopped)
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" job-start done
+
+      - name: Checkpoint before checkout
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" checkout start
       - uses: actions/checkout@v4
+      - name: Checkpoint after checkout
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" checkout done
 
       - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
         run: |
@@ -793,6 +816,14 @@ jobs:
       # this job never launches the app.
       # CI reliability PR, piece (c): see the `smoke` job's own identical
       # step above for why this calls scripts/ci/apt-install.sh now.
+      # Piece (d): checkpointed start/done around it -- this is the exact
+      # step the cancelled run died inside (apt-get, piece (c)'s own
+      # traced 17m18s incident); a cancellation here now leaves a
+      # "phase=apt-install status=start" line with no matching "done"
+      # as the checkpoint log's last line, naming the stuck phase by
+      # itself.
+      - name: Checkpoint before apt-get install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" apt-install start
       - name: Install Tauri 2.x Linux build dependencies
         run: |
           bash scripts/ci/apt-install.sh --no-install-recommends \
@@ -803,31 +834,49 @@ jobs:
             pkg-config \
             curl \
             file
+      - name: Checkpoint after apt-get install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" apt-install done
 
+      - name: Checkpoint before Rust toolchain
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" rust-toolchain start
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+      - name: Checkpoint after Rust toolchain
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" rust-toolchain done
 
+      - name: Checkpoint before Rust cache restore
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" rust-cache start
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      - name: Checkpoint after Rust cache restore
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" rust-cache done
 
       # Only used for the small per-attempt JSON readback below (checking
       # seed-manifest.json's own recorded outcome) -- same `node`, same
       # version, as the `smoke` job above, not a different toolchain.
+      - name: Checkpoint before Node install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" node-install start
       - name: Install Node
         uses: actions/setup-node@v4
         with:
           node-version: '26'
+      - name: Checkpoint after Node install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" node-install done
 
       # Same recipe as the mitigation step in the `smoke` job above (see
       # that step's own comment for why no `dbus-launch`/`dbus-run-session`
       # is needed on a GitHub-hosted `ubuntu-latest` runner). CI
       # reliability PR, piece (c): shared script, same reasoning.
+      - name: Checkpoint before gnome-keyring install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" gnome-keyring-install start
       - name: Install and start gnome-keyring (Secret Service)
         run: |
           bash scripts/ci/apt-install.sh gnome-keyring
           gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+      - name: Checkpoint after gnome-keyring install
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" gnome-keyring-install done
 
       # One `cargo build` up front so every one of the 40 attempts below
       # compiles nothing new (the crate, and the crsqlite resource copy
@@ -835,10 +884,26 @@ jobs:
       # isolates each attempt's own timing/behavior to exactly the seed
       # step itself and the Secret Service round trip it makes, not
       # incremental-compile noise on attempt 1.
+      - name: Checkpoint before pre-build
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" pre-build start
       - name: Pre-build the seed step once (cargo test --lib, compile only)
         working-directory: src-tauri
         run: cargo test --lib seed_journey_fixture --no-run
+      - name: Checkpoint after pre-build
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" pre-build done
 
+      # CI reliability PR, piece (d): one checkpoint call per attempt,
+      # INSIDE the loop below (not just once before/after it), so a
+      # cancellation mid-loop names the specific attempt reached, not
+      # just "the loop started." This step's own existing per-attempt
+      # echo/tail already names WHICH attempt failed on a clean failure
+      # (unchanged by this PR); the checkpoint log is the complementary
+      # piece for a CANCELLATION (no clean failure, no chance to echo
+      # anything at all) -- its last line, with no later line
+      # superseding it, is the attempt that was running when the run
+      # died.
+      - name: Checkpoint before the 40-attempt loop
+        run: bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" attempts start
       - name: Run the keychain-writing seed 40 times, each a fresh process
         env:
           PANE_JOURNEY_SEED_REQUIREMENTS: openrouter-connected
@@ -847,6 +912,7 @@ jobs:
           failures=0
           for attempt in $(seq 1 40); do
             echo "=== keyring-unlock-proof: attempt ${attempt}/40 — fresh process ==="
+            bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" "attempts (attempt ${attempt}/40)" start
 
             # Piece 1's own fix under test: re-assert the unlock
             # immediately before this attempt's one keychain write.
@@ -873,15 +939,23 @@ jobs:
           echo "=== keyring-unlock-proof: ${failures}/40 attempts failed ==="
           if [ "$failures" -ne 0 ]; then
             echo "❌ keyring-unlock-proof: ${failures} of 40 attempts failed -- see the per-attempt logs above and the uploaded artifact. Not rerunning until diagnosed (process rule)."
+            bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" attempts failed
             exit 1
           fi
           echo "✅ keyring-unlock-proof: 0/40 attempts failed"
+          bash scripts/ci/checkpoint.sh "$CHECKPOINT_LOG" attempts done
 
-      - name: Upload per-attempt logs
+      # CI reliability PR, piece (d): `if-no-files-found` tightened from
+      # `warn` to `error` -- the checkpoint log is written by the very
+      # FIRST step in this job ("Pre-create checkpoint log" above), so
+      # it's now guaranteed to exist no matter which phase this run
+      # reached; a missing artifact here would itself be a real bug, not
+      # an expected early-cancellation case.
+      - name: Upload checkpoint log + per-attempt logs (uploads even where a cancelled run stopped -- piece (d))
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: keyring-unlock-proof-logs
           path: /tmp/keyring-proof-logs/*
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
