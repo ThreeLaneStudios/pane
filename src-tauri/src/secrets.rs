@@ -362,8 +362,41 @@ fn secrets_delete_impl(conn: &Connection, secret_id: &str) -> Result<(), String>
         format!("Couldn't remove the secret from your system keychain: {}", e)
     })?;
 
+    // Ruling 13, PR 2 fix session, finding 1(a): capture whether this
+    // secret is bound to a connection BEFORE the row is deleted — once the
+    // `DELETE` below runs, there is nothing left to JOIN against, which is
+    // exactly why `reconcile_missing_keychain_entries` (`mcp_connections.rs`,
+    // an INNER JOIN against a surviving `secrets` row) can never catch this
+    // path: the row it needs is the row this function is about to remove.
+    // Rather than add a special case to that read-time reconciliation, this
+    // is the explicit state write at the actual moment of loss — the real
+    // mechanism, not a second, divergent one.
+    let bound_connection_id: Option<String> = conn
+        .query_row("SELECT connection_id FROM secrets WHERE id = ?1", params![secret_id], |row| row.get(0))
+        .optional()
+        .map_err(|e| format!("secrets_delete: connection lookup failed: {}", e))?
+        .flatten();
+
     conn.execute("DELETE FROM secrets WHERE id = ?1", params![secret_id])
         .map_err(|e| format!("secrets_delete: row delete failed: {}", e))?;
+
+    if let Some(connection_id) = bound_connection_id {
+        // Same status/last_error copy `reconcile_missing_keychain_entries`
+        // already writes for the equivalent "no usable key" outcome — one
+        // user-facing message for this state, not two slightly different
+        // ones depending on which code path discovered it.
+        conn.execute(
+            "UPDATE connections SET status = 'needs_reauth',
+             last_error = 'This computer has no saved key for this connection. Re-enter the key.',
+             updated_at = datetime('now') WHERE id = ?1",
+            params![connection_id],
+        )
+        .map_err(|e| format!("secrets_delete: connection status update failed: {}", e))?;
+        eprintln!(
+            "[SECRETS] secrets_delete: bound connection {} set to needs_reauth (secret_id={})",
+            connection_id, secret_id
+        );
+    }
 
     eprintln!("[SECRETS] secrets_delete complete: secret_id={}", secret_id);
     Ok(())
@@ -707,12 +740,18 @@ mod tests {
                 UNIQUE (name)
             );
             -- Build PR 2: minimal sibling table for secrets_list_impl's new
-            -- LEFT JOIN (design screen 1's Used-by-connection line). Only
-            -- the one column the join reads is declared, same minimal-
-            -- schema convention this setup_db() already follows.
+            -- LEFT JOIN (design screen 1's Used-by-connection line), AND
+            -- (PR 2 fix session, finding 1(a)) for secrets_delete_impl's
+            -- needs_reauth write-back on a bound secret's delete. Only the
+            -- columns those two call sites actually touch are declared,
+            -- same minimal-schema convention this setup_db() already
+            -- follows.
             CREATE TABLE connections (
-                id   TEXT PRIMARY KEY,
-                name TEXT NOT NULL
+                id         TEXT PRIMARY KEY,
+                name       TEXT NOT NULL,
+                status     TEXT NOT NULL DEFAULT 'connected',
+                last_error TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );",
         )
         .unwrap();
@@ -1208,6 +1247,70 @@ mod tests {
         let conn = setup_db();
         let result = delete_secret_for_connection(&conn, "conn-with-no-secret");
         assert!(result.is_ok(), "{:?}", result);
+    }
+
+    // ── secrets_delete (ruling 13, PR 2 fix session finding 1(a)) ────────
+    //
+    // Reed's audit: deleting through the GENERIC `secrets_delete` command —
+    // the only path the Secrets-list "Delete" button and design screen 16
+    // ever call — never updated `connections.status`, because the read-
+    // time reconciliation that would otherwise catch it requires a
+    // surviving `secrets` row to JOIN against, and this is the exact
+    // function that removes that row. These tests exercise
+    // `secrets_delete_impl` directly (the production function the
+    // `secrets_delete` Tauri command calls, unchanged below it), not
+    // `delete_secret_for_connection` (the unrelated connection-DELETE
+    // cascade, already covered above).
+
+    /// Red-first (captured before this fix existed): this exact test,
+    /// unchanged, failed with:
+    /// ```text
+    /// thread '...::secrets_delete_sets_its_bound_connection_to_needs_reauth' panicked at src/secrets.rs:NNNN:9:
+    /// assertion `left == right` failed
+    ///   left: "connected"
+    ///  right: "needs_reauth"
+    /// ```
+    /// i.e. `secrets_delete_impl` deleted the keychain entry and the row
+    /// and left the connection reading `connected` — exactly Reed's traced
+    /// gap.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_delete_sets_its_bound_connection_to_needs_reauth() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "GitHub");
+        conn.execute("UPDATE connections SET status = 'connected' WHERE id = 'conn-1'", []).unwrap();
+        insert_secret(&conn, "sec-1", "GitHub key", Some("https://api.github.com"), "2026-01-01 00:00:00");
+        conn.execute("UPDATE secrets SET connection_id = 'conn-1' WHERE id = 'sec-1'", []).unwrap();
+        crate::keychain::store_password(&keychain_account("sec-1"), "value_123").unwrap();
+
+        secrets_delete_impl(&conn, "sec-1").unwrap();
+
+        let status: String =
+            conn.query_row("SELECT status FROM connections WHERE id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "needs_reauth", "deleting a connection's bound secret must flip it to needs_reauth");
+        let secret_count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(secret_count, 0, "the secret row itself must still be gone — ruling 13's 'allowed' half");
+    }
+
+    /// An unbound secret's delete must not touch any connection at all —
+    /// proves the new lookup is scoped by `connection_id IS NOT NULL`
+    /// (via `Option::flatten`), not a blanket "flip every connection" bug.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn secrets_delete_does_not_touch_connections_when_secret_was_unbound() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "GitHub");
+        conn.execute("UPDATE connections SET status = 'connected' WHERE id = 'conn-1'", []).unwrap();
+        insert_secret(&conn, "sec-unbound", "Standalone key", None, "2026-01-01 00:00:00");
+        crate::keychain::store_password(&keychain_account("sec-unbound"), "value_456").unwrap();
+
+        secrets_delete_impl(&conn, "sec-unbound").unwrap();
+
+        let status: String =
+            conn.query_row("SELECT status FROM connections WHERE id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "connected", "an unrelated connection must not be touched by an unbound secret's delete");
     }
 
     // ── rebind_key_for_connection (screen 4's "Re-enter key") ────────────

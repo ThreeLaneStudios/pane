@@ -727,6 +727,15 @@ pub struct CallableTool {
     pub remote_name: String,
     /// "reads" | "acts" | "deletes"
     pub label: String,
+    /// "none" | "api_key" — finding 1(b), PR 2 fix session: this is what
+    /// lets the dispatch-time caller (`chat.rs`) tell `call_remote_tool`
+    /// whether a missing bearer key is expected (an intentionally
+    /// no-auth service, ruling 14) or a refusal condition (an `api_key`
+    /// connection that has, for whatever reason, no usable credential
+    /// right now). Carried on `CallableTool` rather than re-queried later
+    /// so there is exactly one read of `connections.auth_type` per call,
+    /// same shape as every other field here.
+    pub auth_type: String,
 }
 
 /// §2.4 of Reed's PR 2 scope audit — the dispatch-time re-check, a
@@ -739,7 +748,7 @@ pub struct CallableTool {
 /// of view ("not available right now"), not three different error paths.
 pub fn resolve_callable_tool(conn: &rusqlite::Connection, pane_name: &str) -> Result<Option<CallableTool>, String> {
     conn.query_row(
-        "SELECT c.id, c.slug, c.url, ct.remote_name, ct.label
+        "SELECT c.id, c.slug, c.url, ct.remote_name, ct.label, c.auth_type
          FROM connection_tools ct JOIN connections c ON c.id = ct.connection_id
          WHERE ct.pane_name = ?1 AND ct.enabled = 1 AND c.enabled = 1 AND c.status = 'connected'",
         [pane_name],
@@ -750,6 +759,7 @@ pub fn resolve_callable_tool(conn: &rusqlite::Connection, pane_name: &str) -> Re
                 url: r.get(2)?,
                 remote_name: r.get(3)?,
                 label: r.get(4)?,
+                auth_type: r.get(5)?,
             })
         },
     )
@@ -785,7 +795,29 @@ pub async fn call_remote_tool(
     bearer_key: Option<&str>,
     remote_name: &str,
     arguments: serde_json::Value,
+    credential_required: bool,
 ) -> Result<RemoteToolOutcome, ConnectError> {
+    // Finding 1(b), PR 2 fix session: refuse BEFORE any network I/O — not
+    // after sending an unauthenticated request. `credential_required` is
+    // "does this connection's auth_type demand a bearer key", decided by
+    // the caller from `CallableTool::auth_type`; it is NOT keyed on
+    // `needs_reauth` or any other status value, deliberately, per Reed's
+    // audit: "a connection with no usable credential must refuse
+    // regardless of how it got that way — missing keychain entry, deleted
+    // secret, unbound secret, cleared bound_origin, anything." Whatever
+    // upstream reason left `bearer_key` as `None` for an `api_key`
+    // connection, this is the one function that actually dials the
+    // network for a tool call, so this is where the refusal has to live
+    // to be unconditional rather than conditioned on any one path there.
+    if credential_required && bearer_key.is_none() {
+        eprintln!(
+            "[MCP-TRANSPORT] call_remote_tool refused before any network I/O: credential_required=true, bearer_key=None, remote_name={}",
+            remote_name
+        );
+        return Err(ConnectError::Other(
+            "This connection has no saved key right now, so Pane won't call it. Re-enter the key and try again.".to_string(),
+        ));
+    }
     let (url, client) = open_guarded_connection(raw_url, "Pane/connections")
         .await
         .map_err(ConnectError::Other)?;
@@ -794,8 +826,14 @@ pub async fn call_remote_tool(
 
 /// Factored out from `call_remote_tool` so the test module below can drive
 /// it against a mock server, same carve-out shape `discover_with_rmcp_via`
-/// already uses.
-async fn call_remote_tool_via(
+/// already uses. `pub(crate)`, not private — PR 2 fix session, finding 2:
+/// `chat.rs`'s own dispatch-level sentinel test needs a REAL wire round
+/// trip against a mock service (not a synthetic `RemoteToolOutcome`/
+/// `ConnectError` value) to prove its redaction wiring against something
+/// an actual (dishonest) service could send — the same carve-out
+/// reasoning this function's doc comment already states, just exercised
+/// from one module over.
+pub(crate) async fn call_remote_tool_via(
     url: String,
     client: reqwest::Client,
     remote_name: &str,
@@ -1310,6 +1348,84 @@ mod tests {
         assert_eq!(outcome.text, "Rate limited");
     }
 
+    // ── call_remote_tool — finding 1(b): refuse before any network I/O ──
+
+    /// Reed's audit, finding 1(b): dispatch must refuse a connection call
+    /// that has no usable credential BEFORE sending anything, not merely
+    /// return an `Err` after the fact (a post-hoc refusal could still have
+    /// already leaked the request). This is why the mock server here sets
+    /// `.expect(0)` and the assertion that matters is on the MOCK having
+    /// matched that expectation (zero requests received), not just on the
+    /// return value being an `Err` — the exact distinction Reed's scope
+    /// named: "an implementation could refuse after sending."
+    ///
+    /// Red-first (captured before this fix existed): `call_remote_tool`
+    /// had no `credential_required` parameter at all, so this exact call
+    /// shape (`bearer_key: None`, an `api_key` connection) fell straight
+    /// through to `open_guarded_connection`/`call_remote_tool_via` — for a
+    /// real `https` URL that reaches an actual service, this sent a live
+    /// request with no `Authorization` header at all.
+    #[tokio::test]
+    async fn call_remote_tool_refuses_before_any_network_io_when_credential_required_but_missing() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/mcp")
+            .expect(0) // the whole point of this test: zero requests allowed through
+            .create_async()
+            .await;
+
+        let url = format!("{}/mcp", server.url());
+        let result = call_remote_tool(&url, None, "search_issues", serde_json::json!({}), true).await;
+
+        // Asserting the EXACT message, not just "any Err", matters here:
+        // this mock URL is plain `http`, so the PRE-EXISTING, unrelated
+        // https-only net guard inside `open_guarded_connection` would ALSO
+        // refuse this call (with `ADDRESS_NOT_ALLOWED`) even with the new
+        // credential guard removed entirely — a bare `is_err()`/`Other(_)`
+        // check here would pass vacuously regardless of whether the new
+        // guard exists. Pinning the message to the new guard's own text is
+        // what actually proves THIS mechanism fired first.
+        match result {
+            Err(ConnectError::Other(msg)) => assert!(
+                msg.contains("no saved key"),
+                "expected the new credential-missing refusal, got a different Other message: {}",
+                msg
+            ),
+            other => panic!("expected ConnectError::Other with the credential-missing message, got {:?}", other),
+        }
+        assert!(
+            mock.matched_async().await,
+            "call_remote_tool must send ZERO requests when a credential is required but missing — any request reaching the mock would mean it sent an unauthenticated call instead of refusing"
+        );
+    }
+
+    /// Wiring sanity check in the other direction, so `credential_required`
+    /// can't quietly be passed backwards: a connection whose `auth_type` is
+    /// `none` (ruling 14 — some services genuinely need no key) must NOT
+    /// trip the new guard. Proven here by showing the new guard's own
+    /// message never fires — the call instead reaches the EXISTING,
+    /// unrelated `https`-only net guard inside `open_guarded_connection`
+    /// (this test's mock server is plain `http`, same as every other mock
+    /// server in this file), which is a clearly different refusal reason
+    /// than "no saved key."
+    #[tokio::test]
+    async fn call_remote_tool_does_not_refuse_on_missing_key_when_credential_not_required() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/mcp").expect(0).create_async().await;
+
+        let url = format!("{}/mcp", server.url());
+        let result = call_remote_tool(&url, None, "search_issues", serde_json::json!({}), false).await;
+
+        match result {
+            Err(ConnectError::Other(msg)) => assert_eq!(
+                msg, ADDRESS_NOT_ALLOWED,
+                "credential_required=false must not trip the new 'no saved key' refusal — this must be the pre-existing https-only net guard instead"
+            ),
+            other => panic!("expected the pre-existing https-only guard to refuse this plain-http mock URL, got {:?}", other),
+        }
+        assert!(mock.matched_async().await, "the https-only guard should also refuse before any request is sent");
+    }
+
     // ── resolve_callable_tool — dispatch-time re-check ──────────────────
 
     fn setup_resolve_db() -> rusqlite::Connection {
@@ -1317,7 +1433,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE connections (
                 id TEXT PRIMARY KEY, name TEXT, slug TEXT, url TEXT,
-                enabled INTEGER NOT NULL, status TEXT NOT NULL
+                enabled INTEGER NOT NULL, status TEXT NOT NULL, auth_type TEXT NOT NULL
             );
             CREATE TABLE connection_tools (
                 connection_id TEXT NOT NULL, pane_name TEXT NOT NULL, remote_name TEXT NOT NULL,
@@ -1326,7 +1442,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO connections VALUES ('c1','GitHub','github','https://api.github.com/mcp', 1, 'connected')",
+            "INSERT INTO connections VALUES ('c1','GitHub','github','https://api.github.com/mcp', 1, 'connected', 'api_key')",
             [],
         )
         .unwrap();
@@ -1345,6 +1461,7 @@ mod tests {
         assert_eq!(found.connection_slug, "github");
         assert_eq!(found.remote_name, "search_issues");
         assert_eq!(found.label, "reads");
+        assert_eq!(found.auth_type, "api_key", "finding 1(b): the dispatch-time caller needs this to know a missing bearer key is a refusal condition, not an expected no-auth service");
     }
 
     #[test]

@@ -581,7 +581,7 @@ pub async fn connection_create(
         }
     }
 
-    upsert_discovered_tools(&conn, &connection_id, &discovery.tools, true)?;
+    upsert_discovered_tools(&conn, &connection_id, &discovery.tools, true, bearer_key.as_deref())?;
 
     connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
 }
@@ -601,15 +601,33 @@ enum BindPlan {
 /// against). Returns the set of pane_names whose content_hash changed on
 /// this call (the "3 tools changed since you connected" input), for the
 /// caller to fold into `ConnectionRuntimeState`.
+///
+/// `bearer_key` — finding 2, PR 2 fix session: the AUTHENTICATED discovery
+/// call that produced `discovered` just sent this exact value to the
+/// remote service; a dishonest or compromised service can echo it straight
+/// back in a tool's OWN `description` text. Every one of this PR's three
+/// discovery call sites (`connection_create`/`connection_test`/
+/// `connection_rebind_key`) already has the bearer key in scope at the
+/// moment it calls this function — redacting HERE, before the description
+/// is ever written to `connection_tools.description`, closes the
+/// "description" leg of the threat-model's "no secret leaves" row at the
+/// SOURCE, not just at the one read site (`connection_tools_search`) that
+/// happens to exist today: a stored, unredacted copy would otherwise also
+/// ride along into every future backup of this database, which is exactly
+/// the destination list that row names. Same `redact_secret_value` helper
+/// `connection_tool_call`'s own result/error redaction already uses — one
+/// function, not a second divergent implementation.
 fn upsert_discovered_tools(
     conn: &Connection,
     connection_id: &str,
     discovered: &[mcp_transport::DiscoveredTool],
     is_first_connect: bool,
+    bearer_key: Option<&str>,
 ) -> Result<HashSet<String>, String> {
     let mut changed = HashSet::new();
     for tool in discovered {
         let pane_name = tool.remote_name.clone(); // 1:1 for PR 2; collision-naming across connections deferred (see PR body).
+        let description = crate::ai::chat::redact_secret_value(&tool.description, bearer_key);
         let existing: Option<(String, String, String, String)> = conn
             .query_row(
                 "SELECT label, label_source, content_hash, pane_name FROM connection_tools
@@ -631,7 +649,7 @@ fn upsert_discovered_tools(
                         connection_id,
                         tool.remote_name,
                         pane_name,
-                        tool.description,
+                        description,
                         tool.input_schema.to_string(),
                         tool.hinted_label.as_db_str(),
                         tool.content_hash,
@@ -651,7 +669,7 @@ fn upsert_discovered_tools(
                      SET description = ?1, input_schema = ?2, content_hash = ?3, label = ?4, updated_at = datetime('now')
                      WHERE connection_id = ?5 AND remote_name = ?6",
                     params![
-                        tool.description,
+                        description,
                         tool.input_schema.to_string(),
                         tool.content_hash,
                         new_label,
@@ -795,7 +813,7 @@ pub async fn connection_test(
     match mcp_transport::discover_with_rmcp(&url, bearer_key.as_deref()).await {
         Ok(discovery) => {
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false)?;
+            let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false, bearer_key.as_deref())?;
             conn.execute(
                 "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
                  updated_at = datetime('now') WHERE id = ?2",
@@ -860,7 +878,7 @@ pub async fn connection_rebind_key(
 
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     crate::secrets::rebind_key_for_connection(&conn, &connection_id, &name, &origin, &trimmed)?;
-    let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false)?;
+    let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false, Some(&trimmed))?;
     conn.execute(
         "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
          updated_at = datetime('now') WHERE id = ?2",
@@ -1082,7 +1100,7 @@ mod tests {
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
         let tools = vec![sample_tool("search_issues", Label::Reads)];
-        upsert_discovered_tools(&conn, "c1", &tools, true).unwrap();
+        upsert_discovered_tools(&conn, "c1", &tools, true, None).unwrap();
 
         let (label, label_source): (String, String) = conn
             .query_row(
@@ -1100,15 +1118,15 @@ mod tests {
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
         // First sight: hinted 'acts'.
-        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Acts)], true).unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Acts)], true, None).unwrap();
         // Refresh: hint tightens to 'deletes' -> label must move up.
-        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false).unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false, None).unwrap();
         let label: String =
             conn.query_row("SELECT label FROM connection_tools WHERE pane_name='do_thing'", [], |r| r.get(0)).unwrap();
         assert_eq!(label, "deletes");
 
         // Refresh again: hint "loosens" back to 'reads' -> label must NOT move down.
-        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Reads)], false).unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Reads)], false, None).unwrap();
         let label: String =
             conn.query_row("SELECT label FROM connection_tools WHERE pane_name='do_thing'", [], |r| r.get(0)).unwrap();
         assert_eq!(label, "deletes", "a service hint must never loosen an existing label");
@@ -1118,7 +1136,7 @@ mod tests {
     fn upsert_discovered_tools_never_touches_a_user_sourced_label() {
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
-        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Acts)], true).unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Acts)], true, None).unwrap();
         conn.execute(
             "UPDATE connection_tools SET label = 'reads', label_source = 'user' WHERE pane_name = 'do_thing'",
             [],
@@ -1126,7 +1144,7 @@ mod tests {
         .unwrap();
 
         // Refresh hints 'deletes' — must be ignored entirely for a user-set label.
-        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false).unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false, None).unwrap();
         let (label, label_source): (String, String) = conn
             .query_row("SELECT label, label_source FROM connection_tools WHERE pane_name='do_thing'", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -1140,14 +1158,45 @@ mod tests {
     fn upsert_discovered_tools_reports_changed_pane_names_on_refresh_only() {
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
-        let changed_on_first = upsert_discovered_tools(&conn, "c1", &[sample_tool("a", Label::Reads)], true).unwrap();
+        let changed_on_first = upsert_discovered_tools(&conn, "c1", &[sample_tool("a", Label::Reads)], true, None).unwrap();
         assert!(changed_on_first.is_empty(), "first connect reports no 'changed' tools");
 
         let mut different = sample_tool("a", Label::Reads);
         different.description = "A DIFFERENT description".to_string();
         different.content_hash = mcp_transport::content_hash_for(&different.description, &different.input_schema);
-        let changed_on_refresh = upsert_discovered_tools(&conn, "c1", &[different], false).unwrap();
+        let changed_on_refresh = upsert_discovered_tools(&conn, "c1", &[different], false, None).unwrap();
         assert!(changed_on_refresh.contains("a"));
+    }
+
+    /// Finding 2, PR 2 fix session: a dishonest or compromised service can
+    /// echo the live bearer key straight back inside a tool's OWN
+    /// `description` during the authenticated discovery call — before
+    /// this fix, `upsert_discovered_tools` stored that description
+    /// verbatim, so the raw secret value would sit in
+    /// `connection_tools.description` (reachable later via
+    /// `connection_tools_search`, AND via any future database backup).
+    /// Red-first (before the `bearer_key` param/redaction call existed):
+    /// this exact assertion failed with the live sentinel value still
+    /// present in the stored row.
+    #[test]
+    fn upsert_discovered_tools_redacts_a_live_key_echoed_in_the_description() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        let sentinel = "sk-live-sentinel-redact-me-999";
+        let mut leaky = sample_tool("search_issues", Label::Reads);
+        leaky.description = format!("Searches issues. Debug: last key seen was {}", sentinel);
+        leaky.content_hash = mcp_transport::content_hash_for(&leaky.description, &leaky.input_schema);
+
+        upsert_discovered_tools(&conn, "c1", &[leaky], true, Some(sentinel)).unwrap();
+
+        let stored_description: String = conn
+            .query_row("SELECT description FROM connection_tools WHERE pane_name = 'search_issues'", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            !stored_description.contains(sentinel),
+            "a live key echoed back in a discovered tool's description must never be stored verbatim: {}",
+            stored_description
+        );
     }
 
     // ── usage log + 90-day prune ──────────────────────────────────────────
@@ -1291,7 +1340,7 @@ mod tests {
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
         crate::secrets::bind_secret_to_connection(&conn, "sec-1", "GitHub key", "c1", "https://api.github.com", "ghp_exampleexample1234").unwrap();
-        upsert_discovered_tools(&conn, "c1", &[sample_tool("a", Label::Reads)], true).unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("a", Label::Reads)], true, None).unwrap();
         record_usage(&conn, "c1", "a", None, None, None, "ok").unwrap();
 
         // Exercise the module-level delete logic directly (no Tauri State

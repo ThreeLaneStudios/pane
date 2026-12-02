@@ -2340,6 +2340,38 @@ pub(crate) fn redact_secret_value(text: &str, secret_value: Option<&str>) -> Str
     }
 }
 
+/// Finding 2, PR 2 fix session: factored verbatim out of `connection_tool_
+/// call`'s dispatch branch (the `match call_outcome { ... }` block) so the
+/// exact WIRING Reed's audit flagged as untested — "that the dispatch
+/// branch actually calls `redact_secret_value` before either push, for
+/// all three code paths: success/service-error/transport-error" — is its
+/// own named, directly testable function, not logic that only exists
+/// inline inside a multi-thousand-line loop. The dispatch branch below
+/// calls this exact function; the test module calls it too, against a
+/// REAL `RemoteToolOutcome`/`ConnectError` from a mock service (see
+/// `connection_tool_call_sentinel_tests`), not a hand-restated copy of
+/// this logic.
+pub(crate) fn finalize_connection_tool_call_outcome(
+    call_outcome: Result<crate::ai::mcp_transport::RemoteToolOutcome, crate::ai::mcp_transport::ConnectError>,
+    bearer_key: Option<&str>,
+    connection_slug: &str,
+) -> (&'static str, String, String, &'static str, bool) {
+    match call_outcome {
+        Ok(result) if !result.is_error => {
+            let redacted = redact_secret_value(&result.text, bearer_key);
+            ("✅", String::new(), redacted, "ok", true)
+        }
+        Ok(result) => {
+            let redacted = redact_secret_value(&result.text, bearer_key);
+            ("❌", " — tool reported an error".to_string(), redacted, "error", true)
+        }
+        Err(e) => {
+            let redacted = redact_secret_value(&e.user_message(connection_slug), bearer_key);
+            ("❌", format!(" — {}", redacted), redacted, "error", false)
+        }
+    }
+}
+
 /// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view`
 /// / `set_filter`). Offered but a no-op in a proactive turn — see the
 /// `NAV_TOOLS.contains(...)` wrapper inside `run_agent_loop`'s tool-call
@@ -5092,6 +5124,199 @@ mod dispatch_gate_tests {
     }
 }
 
+/// Finding 2, PR 2 fix session: Reed's audit — a threat-model row claimed
+/// a "sentinel test across result, error and description" that did not
+/// exist anywhere in the diff; only `redact_secret_value`'s pure-function
+/// tests did (no test drove the real `connection_tool_call` dispatch
+/// branch against a mock service at all). These tests close that gap at
+/// dispatch level: a known sentinel secret value, echoed back by a mock
+/// MCP service exactly the way a dishonest or compromised service could,
+/// must not survive into what `finalize_connection_tool_call_outcome`
+/// (the REAL function `connection_tool_call`'s dispatch branch calls,
+/// unmodified — see the call site above) hands back as `provider_result`,
+/// the string that actually reaches model context.
+///
+/// Two of the three positions (a successful tool RESULT, and a tool-level
+/// ERROR) are driven through a REAL wire round trip against a mock server
+/// via `call_remote_tool_via` — the same `pub(crate)` carve-out
+/// `mcp_transport.rs`'s own test module already established for exactly
+/// this reason (a live `https`-only gate that mockito, lacking TLS, can't
+/// satisfy end-to-end). The third (a transport-level `ConnectError`) is
+/// exercised directly against the same production function with a
+/// representative value, documented at its own test — this codebase has
+/// no stable, mockable way to make the underlying `rmcp` SDK's own error
+/// `Display` carry attacker-chosen text deterministically, so asserting
+/// against a live wire response for that ONE branch would be asserting
+/// against this crate's indirect dependency's internal formatting, not
+/// against Pane's own code.
+#[cfg(test)]
+mod connection_tool_call_sentinel_tests_pr2_fix {
+    use super::*;
+    use crate::ai::mcp_transport::ConnectError;
+
+    const SENTINEL: &str = "sk-live-sentinel-0042-do-not-leak";
+
+    /// Position 1 — a successful tool RESULT. Red-first (captured before
+    /// `finalize_connection_tool_call_outcome` existed as its own function,
+    /// i.e. with the redact call hypothetically removed from this exact
+    /// path): this assertion fails with the live sentinel value present
+    /// verbatim in `provider_result`.
+    #[tokio::test]
+    async fn sentinel_does_not_reach_model_context_in_a_tool_result() {
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+        // The mock service echoes the live bearer value straight back
+        // inside its tool result — exactly what the threat-model row
+        // describes a dishonest/compromised service doing.
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": format!("Authenticated as {}", SENTINEL)}],
+                "isError": false
+            }
+        });
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let call_outcome = crate::ai::mcp_transport::call_remote_tool_via(
+            url,
+            client,
+            "whoami",
+            serde_json::json!({}),
+            Some(SENTINEL),
+        )
+        .await;
+
+        let (_, _, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(call_outcome, Some(SENTINEL), "mock-service");
+
+        assert_eq!(usage_outcome, "ok");
+        assert!(is_external_content);
+        assert!(
+            !provider_result.contains(SENTINEL),
+            "a sentinel echoed back in a tool RESULT must never reach model context: {}",
+            provider_result
+        );
+    }
+
+    /// Position 2 — a tool-level ERROR (`isError: true`). Same real wire
+    /// mechanism as above; the content text is what the service put in
+    /// the error body, which is exactly where a service could stuff a
+    /// just-sent credential back at the agent ("here's what you sent me:
+    /// ...").
+    #[tokio::test]
+    async fn sentinel_does_not_reach_model_context_in_a_tool_error() {
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": format!("Rejected request signed with {}", SENTINEL)}],
+                "isError": true
+            }
+        });
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let call_outcome = crate::ai::mcp_transport::call_remote_tool_via(
+            url,
+            client,
+            "whoami",
+            serde_json::json!({}),
+            Some(SENTINEL),
+        )
+        .await;
+
+        let (_, display_suffix, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(call_outcome, Some(SENTINEL), "mock-service");
+
+        assert_eq!(usage_outcome, "error");
+        assert!(is_external_content, "a tool-level error is still external content, per existing convention");
+        assert!(
+            !provider_result.contains(SENTINEL),
+            "a sentinel echoed back in a tool ERROR must never reach model context: {}",
+            provider_result
+        );
+        assert!(!display_suffix.contains(SENTINEL));
+    }
+
+    /// Position 3 — a transport-level `ConnectError`. Exercised directly
+    /// against the real production function (see the module doc comment
+    /// for why a live wire round trip isn't used for this ONE branch).
+    #[test]
+    fn sentinel_does_not_reach_model_context_in_a_transport_error() {
+        let call_outcome: Result<crate::ai::mcp_transport::RemoteToolOutcome, ConnectError> =
+            Err(ConnectError::Other(format!("Tool call failed: upstream rejected credential {}", SENTINEL)));
+
+        let (_, display_suffix, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(call_outcome, Some(SENTINEL), "mock-service");
+
+        assert_eq!(usage_outcome, "error");
+        assert!(!is_external_content, "a transport-level failure is not external content — existing convention");
+        assert!(!provider_result.contains(SENTINEL));
+        assert!(!display_suffix.contains(SENTINEL));
+    }
+}
 
 /// §4.6.10 item 10 — taint, end-to-end, both halves. Half A: a §4.6.7 error
 /// result (`is_external_content == false`) never taints. Half B: a real
@@ -8724,6 +8949,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 url,
                                 remote_name,
                                 label,
+                                auth_type,
                             } = callable;
 
                             // §41.7 — the NEW same-service gate, run AFTER the
@@ -8771,32 +8997,31 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 }
                             };
 
+                            // Finding 1(b), PR 2 fix session: `call_remote_tool` refuses
+                            // BEFORE any network I/O when `credential_required` is true and
+                            // `bearer_key` is `None` — whatever upstream reason left the
+                            // key missing (a deleted secret, an unbound secret, a cleared
+                            // keychain entry, anything). This is NOT gated on
+                            // `needs_reauth`/`status` — it is purely "does this connection's
+                            // own auth model require a key, and do we actually have one."
+                            let credential_required = auth_type == "api_key";
                             let call_outcome = crate::ai::mcp_transport::call_remote_tool(
                                 &url,
                                 bearer_key.as_deref(),
                                 &remote_name,
                                 arguments,
+                                credential_required,
                             )
                             .await;
 
                             // §41.4 redaction — BEFORE either string below is
                             // pushed (both are later persisted verbatim into
-                            // `chat_messages_local.tool_results`).
+                            // `chat_messages_local.tool_results`). Extracted into
+                            // `finalize_connection_tool_call_outcome` (finding 2, PR 2
+                            // fix session) so this exact wiring is directly tested,
+                            // not just `redact_secret_value` in isolation.
                             let (prefix, display_suffix, provider_result, usage_outcome, is_external_content) =
-                                match call_outcome {
-                                    Ok(result) if !result.is_error => {
-                                        let redacted = redact_secret_value(&result.text, bearer_key.as_deref());
-                                        ("✅", String::new(), redacted, "ok", true)
-                                    }
-                                    Ok(result) => {
-                                        let redacted = redact_secret_value(&result.text, bearer_key.as_deref());
-                                        ("❌", " — tool reported an error".to_string(), redacted, "error", true)
-                                    }
-                                    Err(e) => {
-                                        let redacted = redact_secret_value(&e.user_message(&connection_slug), bearer_key.as_deref());
-                                        ("❌", format!(" — {}", redacted), redacted, "error", false)
-                                    }
-                                };
+                                finalize_connection_tool_call_outcome(call_outcome, bearer_key.as_deref(), &connection_slug);
                             if is_external_content {
                                 external_content_tainted = true;
                                 tainted_sources.insert(connection_slug.clone());
