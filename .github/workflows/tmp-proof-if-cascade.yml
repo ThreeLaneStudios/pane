@@ -1,4 +1,4 @@
-name: TEMP PROOF — step `if:` cascade (piece e, round 2 — removed before merge)
+name: "TEMP PROOF -- step if: cascade (piece e, round 2 -- removed before merge)"
 
 # Temporary, workflow_dispatch-only proof for CI reliability PR round 2's
 # piece (e): shows, in one real GitHub Actions run, the exact mechanism
@@ -35,12 +35,14 @@ jobs:
   proof:
     runs-on: ubuntu-latest
     steps:
-      - name: Simulate an earlier, unrelated step failing (stands in for e2e-linux.yml's "Run smoke e2e test")
+      - name: "Simulate an earlier, unrelated step failing (stands in for e2e-linux.yml's Run-smoke-e2e-test step)"
         run: exit 1
 
-      - name: OLD shape -- no if: at all (what Stop Pane/Run every journey/Generate docs page had before round 2)
-        run: echo "ran: OLD shape (no if:)"
+      - name: "OLD shape -- no if: at all (what Stop Pane/Run every journey/Generate docs page had before round 2)"
+        run: |
+          echo "ran -- OLD shape, no if:"
 
-      - name: NEW shape -- if: always() (what Stop Pane/Run every journey/Generate docs page -- and bump-journeys' Collect/Comment -- have now)
+      - name: "NEW shape -- if: always() (what Stop Pane/Run every journey/Generate docs page -- and bump-journeys' Collect/Comment -- have now)"
         if: always()
-        run: echo "ran: NEW shape (if: always())"
+        run: |
+          echo "ran -- NEW shape, if: always()"
