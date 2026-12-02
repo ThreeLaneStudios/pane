@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pane Settings: Sign-in connections (build PR 3) design reference</title>
+<style>
+body { margin: 0; padding: 32px; background: #000; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif; }
+h1 { font-size: 20px; margin: 0 0 8px; }
+.lead { font-size: 13px; color: #A0A0A0; max-width: 860px; line-height: 1.5; margin: 0 0 32px; }
+.shot { margin: 0 0 48px; }
+.shot h2 { font-size: 13px; font-weight: 600; margin: 0 0 10px; color: #e8e8ed; }
+.shot h2 span { font-weight: 400; color: #A0A0A0; margin-left: 8px; }
+.frame { border: 1px solid rgba(255,255,255,0.18); overflow: hidden; }
+button, select { font-family: inherit; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>Settings, Connections tab: sign-in connections (build PR 3)</h1>
+<p class="lead">Design reference, approved by Matt 2026-12-02. Nine screens. "Riverside" is the name the user typed for the connection; nothing in these screens is specific to one service. Every colour, size, and spacing value is an inline style in the same vocabulary as the shipped Secrets list (secrets-list-design.html), so the connections list sits above it as one tab. The copy on each screen is the copy to ship. Rules that are not visible in a still image are in pr3-design-rulings.md.</p>
+<section class="shot">
+<h2>1. Connections tab with a sign-in connection <span>1280 px wide</span></h2>
+<div class="frame" style="width: 1280px">
+<div style="min-height: 900px; background: #0a0a0f; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div style="display: flex; justify-content: center; padding: 20px 20px 0; overflow-x: auto">
+<div style="display: inline-flex; background: rgba(255,255,255,0.05); border-radius: 8px; padding: 3px; gap: 2px; border: 1px solid rgba(255,255,255,0.08); flex-shrink: 0">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">General</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI</button>
+<button aria-current="page" style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: #e8e8ed; background: rgba(255,255,255,0.12); border: none; border-radius: 6px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.3)">Connections</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Agents</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Templates</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Memories</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Daily Logs</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI Health</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">About</button>
+</div>
+</div>
+<div style="padding: 28px 40px 80px">
+<div style="max-width: 860px; margin: 0 auto">
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Connections</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Services your agents can use, like GitHub or Riverside. Only you can add, change, or remove a connection. Agents can't.</div>
+</div>
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap; text-decoration: none">Add connection</a>
+</div>
+<div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden">
+<a href="#" style="display: flex; align-items: center; gap: 16px; padding: 14px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); color: #e8e8ed; text-decoration: none">
+<div style="flex: 1 1 auto; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<span style="font-size: 14px; font-weight: 600">Riverside</span>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.35); color: #fcd34d; white-space: nowrap">Sign in again</span>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">https://mcp.riverside.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">140 tools · Last used Nov 30, 2026</div>
+<div style="font-size: 12px; color: #fcd34d; margin-top: 6px">Your sign-in ended. Sign in again to use this connection</div>
+</div>
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.5)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"></path></svg>
+</a>
+<a href="#" style="display: flex; align-items: center; gap: 16px; padding: 14px 16px; color: #e8e8ed; text-decoration: none">
+<div style="flex: 1 1 auto; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<span style="font-size: 14px; font-weight: 600">GitHub</span>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(0,228,228,0.1); border: 1px solid rgba(0,228,228,0.3); color: #7df3f3; white-space: nowrap">Connected</span>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">https://api.githubcopilot.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">42 tools · Last used 2 hours ago</div>
+
+</div>
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.5)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"></path></svg>
+</a>
+</div>
+<div style="height: 40px"></div>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px">
+<div style="flex: 1 1 420px; min-width: 0">
+<div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 10px">Secrets</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Keys your agents' tools use to act on other services. Stored in your system keychain. Once saved, a value can't be viewed again, only replaced or deleted.</div>
+</div>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Add secret</button>
+</div>
+<div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden">
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 14px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); ">
+<div style="flex: 1 1 260px; min-width: 0">
+<div style="font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Riverside sign-in</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">Sign-in · Used by Riverside · https://mcp.riverside.com</div>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5">
+<div>Added Nov 23, 2026</div>
+<div>Last used: Nov 30, 2026</div>
+</div>
+<div style="display: flex; gap: 8px">
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Delete</button>
+</div>
+</div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 14px 16px; ">
+<div style="flex: 1 1 260px; min-width: 0">
+<div style="font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">GitHub token (agent)</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 3px">API key · Used by GitHub · https://api.githubcopilot.com</div>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5">
+<div>Added Nov 30, 2026</div>
+<div>Last used: 2 hours ago</div>
+</div>
+<div style="display: flex; gap: 8px">
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Replace</button>
+<button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Delete</button>
+</div>
+</div>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5; margin-top: 12px">Secrets are never included in backups. After restoring Pane on another computer, you add them again.</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>2. One connection: sign in again <span>1280 px wide</span></h2>
+<div class="frame" style="width: 1280px">
+<div style="min-height: 640px; background: #0a0a0f; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div style="display: flex; justify-content: center; padding: 20px 20px 0; overflow-x: auto">
+<div style="display: inline-flex; background: rgba(255,255,255,0.05); border-radius: 8px; padding: 3px; gap: 2px; border: 1px solid rgba(255,255,255,0.08); flex-shrink: 0">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">General</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI</button>
+<button aria-current="page" style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: #e8e8ed; background: rgba(255,255,255,0.12); border: none; border-radius: 6px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.3)">Connections</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Agents</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Templates</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Memories</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Daily Logs</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI Health</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">About</button>
+</div>
+</div>
+<div style="padding: 28px 40px 80px">
+<div style="max-width: 860px; margin: 0 auto">
+<a href="#" style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #A0A0A0; text-decoration: none; margin-bottom: 16px"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"></path></svg>All connections</a>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 20px">
+<div style="flex: 1 1 380px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<h1 style="margin: 0; font-size: 20px; font-weight: 600">Riverside</h1>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.35); color: #fcd34d; white-space: nowrap">Sign in again</span>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; margin-top: 6px">https://mcp.riverside.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 4px">Signed in Nov 23, 2026 · Last used Nov 30, 2026</div>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Test</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Edit address</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Disconnect</button>
+</div>
+</div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; margin-bottom: 20px">
+<div style="min-width: 0">
+<div style="font-size: 13px; font-weight: 600">Agents can use this connection</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Turn off to pause it without losing the key or your tool choices.</div>
+</div>
+<button type="button" role="switch" aria-checked="true" aria-label="Agents can use this connection" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="padding: 16px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 12px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap">
+<div style="flex: 1 1 380px; min-width: 0">
+<div style="font-size: 14px; font-weight: 600; color: #fcd34d">Sign in again</div>
+<div style="font-size: 13px; color: #e8d9b0; line-height: 1.5; margin-top: 4px">Your Riverside sign-in ended on Nov 30, 2026. Agents can't use Riverside until you sign in again. Your tool choices are kept.</div>
+</div>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap">Sign in again</button>
+</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>3. One connection: signed in <span>1280 px wide</span></h2>
+<div class="frame" style="width: 1280px">
+<div style="min-height: 520px; background: #0a0a0f; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div style="display: flex; justify-content: center; padding: 20px 20px 0; overflow-x: auto">
+<div style="display: inline-flex; background: rgba(255,255,255,0.05); border-radius: 8px; padding: 3px; gap: 2px; border: 1px solid rgba(255,255,255,0.08); flex-shrink: 0">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">General</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI</button>
+<button aria-current="page" style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: #e8e8ed; background: rgba(255,255,255,0.12); border: none; border-radius: 6px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.3)">Connections</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Agents</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Templates</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Memories</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">Daily Logs</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">AI Health</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; color: rgba(255,255,255,0.5); background: transparent; border: none; border-radius: 6px; white-space: nowrap">About</button>
+</div>
+</div>
+<div style="padding: 28px 40px 80px">
+<div style="max-width: 860px; margin: 0 auto">
+<a href="#" style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #A0A0A0; text-decoration: none; margin-bottom: 16px"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"></path></svg>All connections</a>
+<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 20px">
+<div style="flex: 1 1 380px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<h1 style="margin: 0; font-size: 20px; font-weight: 600">Riverside</h1>
+<span style="display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 999px; background: rgba(0,228,228,0.1); border: 1px solid rgba(0,228,228,0.3); color: #7df3f3; white-space: nowrap">Connected</span>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; margin-top: 6px">https://mcp.riverside.com</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 4px">Signed in Dec 2, 2026 · Sign-in lasts until Dec 9, 2026 · Last used 5 minutes ago</div>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Test</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Rename</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Edit address</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,68,68,0.2); background: rgba(255,68,68,0.1); color: #ff6b6b; white-space: nowrap">Disconnect</button>
+</div>
+</div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; margin-bottom: 20px">
+<div style="min-width: 0">
+<div style="font-size: 13px; font-weight: 600">Agents can use this connection</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Turn off to pause it without losing the key or your tool choices.</div>
+</div>
+<button type="button" role="switch" aria-checked="true" aria-label="Agents can use this connection" style="position: relative; width: 38px; height: 22px; border-radius: 999px; border: none; background: #00E4E4; padding: 0; flex-shrink: 0"><span style="position: absolute; top: 2px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #0a0a0f"></span></button>
+</div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5">The tools list and recent activity follow here, exactly as on a key connection.</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>4. Add connection: this service uses sign-in <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 520px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, sign in" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 2 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Riverside uses sign-in</div>
+</div>
+<div style="padding: 10px 12px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 6px; font-size: 12px; color: #fcd34d; line-height: 1.5">Pane sends your sign-in only to https://mcp.riverside.com. That service can act as you within whatever you approve on its page.</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Your browser opens Riverside's own sign-in page. You sign in there and approve what Pane may do. Pane never sees your password.</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap; text-decoration: none">Back</a>
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap; text-decoration: none">Sign in with your browser</a>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>5. Add connection: waiting for the browser <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 480px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, waiting for sign-in" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 2 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Finish signing in to Riverside</div>
+</div>
+<div style="padding: 10px 12px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; font-size: 12px; color: #c9c9d2; line-height: 1.5">Waiting for you to finish in your browser…</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">When you approve on Riverside's page, this window continues by itself. The wait ends after 5 minutes.</div>
+<div><button style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Open the sign-in page again</button></div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap; text-decoration: none">Cancel</a>
+<a href="#" style="display: inline-block; text-decoration: none; padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid rgba(0,228,228,0.3); background: rgba(0,228,228,0.18); color: rgba(255,255,255,0.75); white-space: nowrap">Waiting…</a>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>6. Add connection: sign-in didn&#x27;t finish <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 500px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, sign-in did not finish" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 2 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Riverside uses sign-in</div>
+</div>
+<div style="padding: 10px 12px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 6px; font-size: 12px; color: #fcd34d; line-height: 1.5">Pane sends your sign-in only to https://mcp.riverside.com. That service can act as you within whatever you approve on its page.</div>
+<div role="alert" style="padding: 10px 12px; background: rgba(239,68,68,0.08); border: 1px solid rgba(239,68,68,0.25); border-radius: 6px; font-size: 12px; color: #fca5a5; line-height: 1.5">Sign-in didn't finish. The 5-minute wait ended before Riverside sent you back. Nothing was saved.</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Back</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap">Try again</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>7. Add connection: service needs an app ID <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 640px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, paste an app ID" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 2 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Riverside needs an app ID first</div>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">This service doesn't let Pane introduce itself automatically. Create an app in the service's developer settings, then paste what it gives you.</div>
+<div>
+<label for="n-ClientId" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Client ID</label>
+<input id="n-ClientId" type="text" placeholder="From the service's developer settings" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none">
+
+</div>
+<div>
+<label for="k-ClientId" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Client secret (if the service gave you one)</label>
+<div style="display: flex; gap: 8px"><input id="k-ClientId" type="password" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none"><button type="button" aria-pressed="false" style="padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Show</button></div>
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5; margin-top: 6px">Saved to your system keychain. After saving it can't be viewed again.</div>
+</div>
+<div>
+<label for="a-ClientId" style="display: block; font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.7); margin-bottom: 6px">Return address to enter there</label>
+<input id="a-ClientId" type="text" value="http://127.0.0.1/callback" style="width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 8px 12px; font-size: 13px; color: #e8e8ed; font-family: inherit; outline: none">
+<div style="font-size: 12px; color: rgba(255,255,255,0.5); line-height: 1.5; margin-top: 6px">Copy this into the service's settings where it asks for a redirect or callback address.</div>
+</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Back</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap">Continue to sign-in</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>8. Add connection: connected <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 520px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Add connection, connected" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.5); text-transform: uppercase; letter-spacing: 0.8px">Step 3 of 3</div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Riverside is connected</div>
+</div>
+<div style="padding: 10px 12px; background: rgba(0,228,228,0.07); border: 1px solid rgba(0,228,228,0.25); border-radius: 6px; font-size: 12px; color: #7df3f3; line-height: 1.5">You're signed in. Pane found 140 tools.</div>
+<div style="display: flex; gap: 8px"><div style="flex: 1 1 0; padding: 12px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px"><div style="font-size: 20px; font-weight: 600; color: #e8e8ed">96</div><div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Reads</div></div><div style="flex: 1 1 0; padding: 12px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px"><div style="font-size: 20px; font-weight: 600; color: #fcd34d">38</div><div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Acts</div></div><div style="flex: 1 1 0; padding: 12px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px"><div style="font-size: 20px; font-weight: 600; color: #fca5a5">6</div><div style="font-size: 12px; color: rgba(255,255,255,0.5); margin-top: 2px">Deletes</div></div></div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">All 140 are on. Any agent in any session can use them. You can turn tools off or change their labels at any time.</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap; text-decoration: none">Review tools</a>
+<a href="#" style="display: inline-block; padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #00E4E4; background: #00E4E4; color: #0a0a0f; white-space: nowrap; text-decoration: none">Done</a>
+</div>
+</div>
+</div>
+</div>
+</section>
+<section class="shot">
+<h2>9. Disconnect a sign-in connection <span>520 px wide</span></h2>
+<div class="frame" style="width: 520px">
+<div style="width: 520px; height: 360px; box-sizing: border-box; background: #040406; display: flex; align-items: center; justify-content: center; color: #e8e8ed; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif">
+<div role="dialog" aria-label="Disconnect confirmation" style="width: 440px; box-sizing: border-box; background: #1a1a24; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="font-size: 16px; font-weight: 600; margin-top: 4px">Disconnect Riverside?</div>
+</div>
+<div style="font-size: 13px; color: #A0A0A0; line-height: 1.5">Agents lose Riverside's tools right away. Pane asks Riverside to cancel the sign-in, removes it from your system keychain, and deletes your tool choices and activity history for this connection. This can't be undone.</div>
+<div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap">
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 500; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.05); color: #e8e8ed; white-space: nowrap">Cancel</button>
+<button style="padding: 7px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #DC2626; background: #DC2626; color: #ffffff; white-space: nowrap">Disconnect</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+</body>
+</html>
