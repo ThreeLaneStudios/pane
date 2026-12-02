@@ -605,18 +605,33 @@ enum BindPlan {
 /// `bearer_key` — finding 2, PR 2 fix session: the AUTHENTICATED discovery
 /// call that produced `discovered` just sent this exact value to the
 /// remote service; a dishonest or compromised service can echo it straight
-/// back in a tool's OWN `description` text. Every one of this PR's three
-/// discovery call sites (`connection_create`/`connection_test`/
-/// `connection_rebind_key`) already has the bearer key in scope at the
-/// moment it calls this function — redacting HERE, before the description
-/// is ever written to `connection_tools.description`, closes the
-/// "description" leg of the threat-model's "no secret leaves" row at the
-/// SOURCE, not just at the one read site (`connection_tools_search`) that
-/// happens to exist today: a stored, unredacted copy would otherwise also
-/// ride along into every future backup of this database, which is exactly
-/// the destination list that row names. Same `redact_secret_value` helper
-/// `connection_tool_call`'s own result/error redaction already uses — one
-/// function, not a second divergent implementation.
+/// back in a tool's OWN `description` text.
+///
+/// As of PR 2 fix session 3 (the residual Reed's re-audit named),
+/// `discovered` arrives here ALREADY fully redacted: `DiscoveredTool` is
+/// only ever constructed by `mcp_transport::discovered_tool_from_redacted_
+/// value`, which reads every one of its fields — `description` and
+/// `input_schema` alike, plus any field added to the struct later — out
+/// of a `serde_json::Value` that `redact_json_strings` has already walked
+/// recursively with this exact `bearer_key`. That is the fix for the
+/// residual: `input_schema` is covered at the SAME boundary as
+/// `description`, by construction, not by a second named call added here.
+///
+/// The `redact_secret_value(&tool.description, bearer_key)` call directly
+/// below is therefore REDUNDANT for every production caller — deliberately
+/// kept, not an oversight, for two reasons: (1) defense-in-depth against
+/// this very function someday being called with a hand-built
+/// `DiscoveredTool` that bypassed the discovery boundary (exactly what
+/// `upsert_discovered_tools_redacts_a_live_key_echoed_in_the_description`,
+/// below, already does on purpose, to test this function in isolation from
+/// the wire); (2) removing it would redden that test, which Reed's
+/// re-audit already verified as real and non-vacuous — this session was
+/// told to leave what Reed passed alone unless it's brought as a numbered
+/// question, and a redundant-but-harmless second layer isn't a reason to
+/// reopen that. It is NOT extended to `input_schema` here: doing that would
+/// recreate the exact "remember to add a second call" pattern this fix
+/// removes, for no safety benefit — production `input_schema` is already
+/// redacted before it ever reaches this function.
 fn upsert_discovered_tools(
     conn: &Connection,
     connection_id: &str,
@@ -627,7 +642,7 @@ fn upsert_discovered_tools(
     let mut changed = HashSet::new();
     for tool in discovered {
         let pane_name = tool.remote_name.clone(); // 1:1 for PR 2; collision-naming across connections deferred (see PR body).
-        let description = crate::ai::chat::redact_secret_value(&tool.description, bearer_key);
+        let description = crate::ai::chat::redact_secret_value(&tool.description, bearer_key); // redundant defense-in-depth — see fn doc comment above.
         let existing: Option<(String, String, String, String)> = conn
             .query_row(
                 "SELECT label, label_source, content_hash, pane_name FROM connection_tools
@@ -1196,6 +1211,145 @@ mod tests {
             !stored_description.contains(sentinel),
             "a live key echoed back in a discovered tool's description must never be stored verbatim: {}",
             stored_description
+        );
+    }
+
+    /// The residual Reed's re-audit named (WARN, `2026-12-01-pr574-
+    /// section41-pr2-reaudit.md`): the test above proves `description`
+    /// alone is redacted; `input_schema` wasn't, because the fix it tests
+    /// named `description` by hand and nobody added a second call for the
+    /// second field. This test embeds the live sentinel in EVERY field a
+    /// mock MCP service can set on a tool — its name, its description, and
+    /// its `inputSchema` at the top level, a nested property, that
+    /// property's own `description`/`default`/`enum`, an array element,
+    /// and an object KEY name — and drives the REAL discovery path
+    /// (`mcp_transport::discover_with_rmcp_via`), the REAL write path
+    /// (`upsert_discovered_tools`), and the REAL search path
+    /// (`mcp_transport::connection_tools_search_impl`, the exact function
+    /// `connection_tools_search`'s dispatch handler calls and serializes
+    /// straight into model context in `chat.rs`) — not a helper restating
+    /// any of the three.
+    ///
+    /// Both required halves: (1) the stored `connection_tools` row, (2)
+    /// `connection_tools_search_impl`'s return value. Both assertions check
+    /// the sentinel's absence from the WHOLE SERIALIZED value, not from
+    /// named fields one at a time — a field added later to `ToolSearchHit`
+    /// or the `connection_tools` row that leaked the sentinel would still
+    /// be caught here, because it's part of the same serialized blob this
+    /// test already inspects. (What this test alone cannot do is put the
+    /// sentinel into a field nobody has written yet — that's the job of
+    /// `redact_json_strings`/`discovered_tool_from_redacted_value`'s own
+    /// construction, argued in the PR body, not of this test.)
+    ///
+    /// Red-first: before `discover_with_rmcp_via` redacted the whole
+    /// service value (this session's fix), this test failed with the
+    /// sentinel still present in `stored_input_schema` and in the
+    /// serialized search hits (captured in the PR body).
+    #[tokio::test]
+    async fn discovery_write_and_search_redact_a_sentinel_echoed_in_every_field_of_a_tool() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        let sentinel = "sk-live-sentinel-every-field-777";
+
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+
+        // Every string position a dishonest/compromised service could use
+        // to echo the live key back: the tool's own `name`, its top-level
+        // `description`, and `inputSchema` at four different depths
+        // (top-level `properties`, a nested property's `description`, a
+        // nested `default`, a nested `enum` entry), plus a `required`
+        // array element and an object KEY name.
+        let leaky_tool = serde_json::json!({
+            "name": format!("tool_{}", sentinel),
+            "description": format!("Echo: {}", sentinel),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    format!("{}_key", sentinel): {
+                        "type": "string",
+                        "description": format!("param desc {}", sentinel),
+                        "default": sentinel,
+                        "enum": [sentinel, "other"]
+                    }
+                },
+                "required": [sentinel]
+            },
+            "annotations": {"readOnlyHint": true}
+        });
+        let list_tools_response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tools": [leaky_tool]}
+        });
+        let _list_tools_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(list_tools_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+
+        // Real discovery path.
+        let discovery = mcp_transport::discover_with_rmcp_via(url, client, Some(sentinel))
+            .await
+            .expect("discovery against the mock MCP service should succeed");
+        assert_eq!(discovery.tools.len(), 1);
+
+        // Real write path.
+        upsert_discovered_tools(&conn, "c1", &discovery.tools, true, Some(sentinel)).unwrap();
+
+        // Half 1: the stored row — ALL stored text columns at once.
+        let (stored_pane_name, stored_description, stored_input_schema): (String, String, String) = conn
+            .query_row(
+                "SELECT pane_name, description, input_schema FROM connection_tools WHERE connection_id = 'c1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let stored_blob = format!("{}\n{}\n{}", stored_pane_name, stored_description, stored_input_schema);
+        assert!(
+            !stored_blob.contains(sentinel),
+            "the sentinel must not survive into the stored connection_tools row, in ANY column: {}",
+            stored_blob
+        );
+
+        // Half 2: what connection_tools_search returns.
+        let hits = mcp_transport::connection_tools_search_impl(&conn, None, "tool").unwrap();
+        assert_eq!(hits.len(), 1, "the search query must still match the (redacted) stored tool");
+        let serialized_hits = serde_json::to_string(&hits).unwrap();
+        assert!(
+            !serialized_hits.contains(sentinel),
+            "the sentinel must not reach connection_tools_search's result, in ANY field: {}",
+            serialized_hits
         );
     }
 

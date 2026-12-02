@@ -563,7 +563,83 @@ pub async fn discover_with_rmcp(raw_url: &str, bearer_key: Option<&str>) -> Resu
 /// resolve_and_pin`'s own `#[cfg(test)]` loopback bypass uses — the guard
 /// itself, `open_guarded_connection`, is never skipped in production code;
 /// only this crate's own tests reach this function directly).
-async fn discover_with_rmcp_via(
+///
+/// `pub(crate)`, not private: `mcp_connections`'s own test module drives
+/// this function directly (alongside its own `upsert_discovered_tools` and
+/// `connection_tools_search_impl`) for the sentinel-in-every-field test
+/// below — the real discovery path end to end, not a hand-built
+/// `DiscoveredTool` standing in for it.
+///
+/// Recursively redacts every string value anywhere inside a
+/// service-supplied JSON value — object keys, array elements, and
+/// arbitrarily nested string leaves, not just a named top-level field.
+/// A tool's `input_schema` is attacker-controlled JSON; a secret can be
+/// echoed back from ANY string position in it (a property's own
+/// `description`, a `default`, an `enum` member, an `example` — or a key
+/// name) just as easily as from the tool's own top-level `description`.
+/// Walking every leaf, rather than matching specific field names, means
+/// a field nobody has written yet is already covered the moment it's
+/// read out of the `Value` this returns — see `discovered_tool_from_
+/// redacted_value`, the only function that reads one.
+fn redact_json_strings(value: serde_json::Value, secret_value: Option<&str>) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => serde_json::Value::String(crate::ai::chat::redact_secret_value(&s, secret_value)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(|v| redact_json_strings(v, secret_value)).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (crate::ai::chat::redact_secret_value(&k, secret_value), redact_json_strings(v, secret_value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// The ONLY function in this codebase that reads a `DiscoveredTool` field
+/// out of a service's `tools/list` response. Its parameter is a bare
+/// `serde_json::Value`, deliberately — NOT `&rmcp::model::Tool` — because
+/// its one caller (`discover_with_rmcp_via`, below) only ever passes the
+/// output of `redact_json_strings`, never the original typed `t`. That
+/// original `t` goes out of scope the moment `redact_json_strings` is
+/// called; nothing in this function (or anything added to it later) can
+/// reach an unredacted string, because there is no unredacted value left
+/// to reach. A field added to `DiscoveredTool` in the future is read out
+/// of THIS SAME already-redacted `Value` — by construction, not by
+/// whoever adds the field remembering to also add a `redact_secret_value`
+/// call at the new call site, which is exactly the gap that produced this
+/// finding's residual in the first place (`description` got one, `input_
+/// schema` didn't).
+///
+/// JSON key names below are rmcp's own `#[serde(rename_all = "camelCase")]`
+/// wire names for `Tool`/`ToolAnnotations` (`rmcp` 2.2.0, `model/tool.rs`),
+/// matched against that source directly, not guessed — `name`,
+/// `description`, `inputSchema`, `annotations.readOnlyHint`,
+/// `annotations.destructiveHint`.
+fn discovered_tool_from_redacted_value(redacted: &serde_json::Value) -> DiscoveredTool {
+    let remote_name = redacted.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let description = sanitize_description(redacted.get("description").and_then(|v| v.as_str()).unwrap_or(""));
+    let input_schema = redacted.get("inputSchema").cloned().unwrap_or_else(|| serde_json::json!({}));
+    let (read_only, destructive) = redacted
+        .get("annotations")
+        .map(|a| {
+            (
+                a.get("readOnlyHint").and_then(|v| v.as_bool()),
+                a.get("destructiveHint").and_then(|v| v.as_bool()),
+            )
+        })
+        .unwrap_or((None, None));
+    let content_hash = content_hash_for(&description, &input_schema);
+    DiscoveredTool {
+        remote_name,
+        description,
+        input_schema,
+        hinted_label: hint_to_label(read_only, destructive),
+        content_hash,
+    }
+}
+
+pub(crate) async fn discover_with_rmcp_via(
     url: String,
     client: reqwest::Client,
     bearer_key: Option<&str>,
@@ -604,21 +680,25 @@ async fn discover_with_rmcp_via(
     let discovered = tools
         .into_iter()
         .map(|t| {
-            let (read_only, destructive) = t
-                .annotations
-                .as_ref()
-                .map(|a| (a.read_only_hint, a.destructive_hint))
-                .unwrap_or((None, None));
-            let description = sanitize_description(t.description.as_deref().unwrap_or(""));
-            let input_schema = serde_json::to_value(t.input_schema.as_ref()).unwrap_or(serde_json::json!({}));
-            let content_hash = content_hash_for(&description, &input_schema);
-            DiscoveredTool {
-                remote_name: t.name.to_string(),
-                description,
-                input_schema,
-                hinted_label: hint_to_label(read_only, destructive),
-                content_hash,
-            }
+            // Finding 2's residual (PR 2 fix session 3): `t` here is
+            // 100% service-supplied — EVERY field of it, not just the two
+            // (`description`, `input_schema`) a prior session happened to
+            // name and redact one at a time. Per-field redaction is the
+            // exact pattern that produced this residual: `description`
+            // got a `redact_secret_value` call, `input_schema` didn't,
+            // because nobody added a second call when a second field
+            // needed it. Fix: serialize the WHOLE `t` to one
+            // `serde_json::Value` and run ONE recursive pass over every
+            // string anywhere inside it — object keys, array elements,
+            // arbitrarily nested schema properties, `title`,
+            // `output_schema`, `annotations.title`, and whatever field
+            // rmcp's `#[non_exhaustive]` `Tool` gains next — BEFORE any
+            // field is read back out. See `discovered_tool_from_redacted_
+            // value`'s own doc comment for why a field added to
+            // `DiscoveredTool` later can't bypass this.
+            let whole = serde_json::to_value(&t).unwrap_or(serde_json::Value::Null);
+            let redacted = redact_json_strings(whole, bearer_key);
+            discovered_tool_from_redacted_value(&redacted)
         })
         .collect();
 
