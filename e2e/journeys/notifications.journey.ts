@@ -227,7 +227,29 @@ const steps: JourneyStep[] = [
       // present (this PR's own one app change), so `_frame.ts`'s dialog
       // candidate correctly lands on `.nt-pop`, not the full window.
       expect(await tauriPage.isVisible('.nt-pop')).toBe(true);
-      expect(await tauriPage.getByText('Notifications', { exact: true }).isVisible()).toBe(true);
+      // PR 594 fix pass (Matt's step-5 report, CI run 46985786416's
+      // failure.json): NOT `getByText('Notifications', { exact: true })`
+      // — `Sidebar.svelte`'s own bottom-section nav button carries an
+      // identically-exact-text `.nav-label` span ("Notifications", the
+      // bell's own label), and `TauriPage.getByText` (`@srsholmes/
+      // tauri-playwright`) resolves via `Array.from(document.
+      // querySelectorAll('*')).find(...)` — first DOM-order match, no
+      // uniqueness check, and (confirmed by reading that library's own
+      // `TauriLocator.getByText`) no real scoping even through
+      // `tauriPage.locator('.nt-pop').getByText(...)`, which just calls
+      // straight back to the unscoped page-level method. In the real run
+      // that bare call matched the sidebar's nav-label (now hidden behind
+      // the just-opened panel), not the panel's own heading — exactly
+      // the "real, on-screen, but covered" case §25.13 rule 11/12 treats
+      // as a hard CHECK failure by design (`_frame.ts`'s `classifyTouched`
+      // Half 2): `journey step "open-the-bell": check touched
+      // "[data-pw-text-exact="Notifications"]", but it is covered by
+      // another element at its own centre point`. The gate did its job —
+      // this check was resolving to the wrong element. Fixed by targeting
+      // the panel's own heading class (`NotificationPanel.svelte`'s
+      // `.nt-head__title`), unambiguous on this screen.
+      expect(await tauriPage.isVisible('.nt-head__title')).toBe(true);
+      expect(await tauriPage.textContent('.nt-head__title')).toBe('Notifications');
       // The one seeded task's own due-task notification — fixed title
       // text (`emit_due_notification` never renders the due date into
       // it), the seeded task's real title in the row's preview.
