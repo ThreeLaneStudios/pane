@@ -2330,14 +2330,86 @@ pub(crate) fn check_connection_same_service_taint(
 /// or `tool_results_for_provider` — both are later persisted verbatim into
 /// `chat_messages_local.tool_results` (confirmed at this file's own
 /// `"tool_results": all_tool_results` construction sites), so redaction
-/// after that push is already too late. A plain, non-empty substring
-/// replace — the key is a real credential value, never a pattern to guess
-/// at.
+/// after that push is already too late. This same function is also
+/// `redact_json_strings`'s (`mcp_transport.rs`) per-leaf call, so widening
+/// it here widens the discovery boundary redaction for free, with no
+/// second call site to remember.
+///
+/// #583 / build PR 3 piece 1: §41.4 promises raw, base64 AND URL-encoded
+/// forms of the live value are all redacted. Before this change, only the
+/// raw substring pass existed. This now runs three families of pass, in a
+/// fixed order (encoded variants first, raw last — the raw pass is the
+/// simplest/most-likely-to-match case, kept as the final backstop, same
+/// position PR 2's single pass already held):
+///
+/// - **URL/percent-encoding (RFC 3986), one pass**, via the `urlencoding`
+///   crate — covers a value appearing in a redirect query string, an
+///   `Authorization` header's encoded form, or any percent-escaped echo.
+///   The `application/x-www-form-urlencoded` `+`-for-space convention is
+///   deliberately NOT a separate pass: it differs from plain
+///   percent-encoding only in how a literal space character encodes, and
+///   for any secret with no literal space — true of every credential kind
+///   §41.4 names (access token, refresh token, API key, client secret) —
+///   form-encoding and percent-encoding of that secret are byte-identical,
+///   so this one pass already covers both.
+/// - **Base64, four passes**: both alphabets (standard `+`/`/`, URL-safe
+///   `-`/`_`) crossed with both padding states (`=`-padded, unpadded).
+///   OAuth artifacts use both alphabets — HTTP Basic-style encodings use
+///   the standard alphabet, PKCE/JWT-adjacent values use base64url, often
+///   unpadded — so all four are covered rather than guessing which one
+///   kind of connection will use.
+/// - **Raw, one pass** — unchanged from PR 2.
+///
+/// **The boundary this function defends, stated plainly**: the secret
+/// value ALONE, encoded alone. A secret encoded as part of a larger
+/// concatenated blob (e.g. `base64("client_id:client_secret")` in an
+/// `Authorization: Basic` header) will not appear as a literal substring
+/// of that compound encoding — encoding the bare secret alone can't catch
+/// it, the same way the pre-existing raw pass never covered a secret
+/// embedded inside a larger *unencoded* string either. This is not a
+/// regression from today's guarantee; it is the same kind of boundary the
+/// raw pass already had, now stated for the encoded passes too, per the
+/// task's instruction to say what the code does rather than imply more.
+///
+/// **Cost, decided and stated rather than guessed**: variants are computed
+/// fresh on every call, not cached per secret. `value` is a short
+/// credential (realistically well under 1KB); this function runs at most
+/// a handful of times per tool result, and once per JSON-string leaf
+/// during discovery (`redact_json_strings`, a few dozen leaves at most per
+/// service). Encoding a short string five times (one URL pass, four
+/// base64 passes) costs low-microseconds — caching would mean threading a
+/// precomputed variant set through every call site of this function and
+/// of `redact_json_strings`'s recursion, which is a second code path and
+/// a second thing that could drift out of sync with the secret it was
+/// computed for, for a cost this call volume doesn't justify.
 pub(crate) fn redact_secret_value(text: &str, secret_value: Option<&str>) -> String {
-    match secret_value {
-        Some(value) if !value.is_empty() && text.contains(value) => text.replace(value, "[redacted]"),
-        _ => text.to_string(),
+    let value = match secret_value {
+        Some(v) if !v.is_empty() => v,
+        _ => return text.to_string(),
+    };
+
+    use base64::Engine;
+    let b64_variants = [
+        base64::engine::general_purpose::STANDARD.encode(value),
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(value),
+        base64::engine::general_purpose::URL_SAFE.encode(value),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value),
+    ];
+    let url_encoded = urlencoding::encode(value).into_owned();
+
+    let mut redacted = text.to_string();
+    if redacted.contains(url_encoded.as_str()) {
+        redacted = redacted.replace(url_encoded.as_str(), "[redacted]");
     }
+    for variant in &b64_variants {
+        if redacted.contains(variant.as_str()) {
+            redacted = redacted.replace(variant.as_str(), "[redacted]");
+        }
+    }
+    if redacted.contains(value) {
+        redacted = redacted.replace(value, "[redacted]");
+    }
+    redacted
 }
 
 /// Finding 2, PR 2 fix session: factored verbatim out of `connection_tool_
@@ -4815,6 +4887,87 @@ mod dispatch_gate_tests {
         assert_eq!(redact_secret_value(text, Some("")), text);
     }
 
+    // ── #583 / build PR 3 piece 1: redact_secret_value widened to raw +
+    //    base64 + URL-encoded (§41.4) ────────────────────────────────────
+
+    #[test]
+    fn test_redact_secret_value_redacts_base64_encoded_occurrence() {
+        use base64::Engine;
+        let secret = "ghp_LIVEVALUE123";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(secret);
+        let text = format!("Token (base64): {}", encoded);
+        let redacted = redact_secret_value(&text, Some(secret));
+        assert!(
+            !redacted.contains(&encoded),
+            "a base64-encoded echo of the live secret must be redacted: {}",
+            redacted
+        );
+        assert!(redacted.contains("[redacted]"));
+    }
+
+    #[test]
+    fn test_redact_secret_value_redacts_url_encoded_occurrence() {
+        // `/` and `+` both change under percent-encoding (to `%2F` and
+        // `%2B`), unlike a plain alphanumeric token — this is the case
+        // the scope doc names as meaningfully different per encoding.
+        let secret = "ghp_LIVE/VALUE+123";
+        let encoded = urlencoding::encode(secret).into_owned();
+        let text = format!("Redirected with code={}", encoded);
+        let redacted = redact_secret_value(&text, Some(secret));
+        assert!(
+            !redacted.contains(&encoded),
+            "a URL-encoded echo of the live secret must be redacted: {}",
+            redacted
+        );
+        assert!(redacted.contains("[redacted]"));
+    }
+
+    #[test]
+    fn test_redact_secret_value_covers_raw_base64_and_url_encoded_together() {
+        // All three forms present at once, for a secret whose `/`/`+`
+        // characters make each encoded form genuinely distinct from the
+        // raw value and from each other — proves no under-redaction (a
+        // form left alone) and no over-redaction (more than one
+        // `[redacted]` for what should be one match each).
+        use base64::Engine;
+        let secret = "ghp_LIVE/VALUE+123";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        let url = urlencoding::encode(secret).into_owned();
+        let text = format!("raw={} base64={} url={}", secret, b64, url);
+
+        let redacted = redact_secret_value(&text, Some(secret));
+
+        assert!(!redacted.contains(secret), "raw form must be gone: {}", redacted);
+        assert!(!redacted.contains(&b64), "base64 form must be gone: {}", redacted);
+        assert!(!redacted.contains(&url), "URL-encoded form must be gone: {}", redacted);
+        assert_eq!(
+            redacted.matches("[redacted]").count(),
+            3,
+            "exactly one redaction per form — no under- or over-redaction: {}",
+            redacted
+        );
+    }
+
+    #[test]
+    fn test_redact_secret_value_base64_url_safe_unpadded_variant_is_redacted() {
+        // A value whose length is NOT a multiple of 3 so standard base64
+        // padding (`=`) would appear — proving the *unpadded* URL-safe
+        // variant (distinct from the padded standard-alphabet variant
+        // covered by the test above) is also covered, not just the one
+        // base64 shape that happens to come first.
+        use base64::Engine;
+        let secret = "sk-oauth-token-abcde"; // 20 bytes → padded standard b64 would need 1 '='
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
+        let text = format!("state_echo={}", encoded);
+        let redacted = redact_secret_value(&text, Some(secret));
+        assert!(
+            !redacted.contains(&encoded),
+            "a URL-safe, unpadded base64 echo of the live secret must be redacted: {}",
+            redacted
+        );
+        assert!(redacted.contains("[redacted]"));
+    }
+
     // ── §36.5.1: check_proactive_tool_policy (pure) ──────────────────────────────
 
     #[test]
@@ -5315,6 +5468,100 @@ mod connection_tool_call_sentinel_tests_pr2_fix {
         assert!(!is_external_content, "a transport-level failure is not external content — existing convention");
         assert!(!provider_result.contains(SENTINEL));
         assert!(!display_suffix.contains(SENTINEL));
+    }
+
+    /// #583 / build PR 3 piece 1: the three tests above proved the RAW
+    /// sentinel is redacted at this exact dispatch boundary. This proves
+    /// the WIDENED redaction (base64 + URL-encoded forms, `chat.rs`'s own
+    /// `redact_secret_value`) is reachable at the same real boundary, not
+    /// just at the pure-function level — a real wire round trip, same
+    /// mechanism as position 1 above, with the mock service echoing the
+    /// bearer value back base64- and URL-encoded in the SAME result
+    /// field, exactly the shape OAuth's token endpoints / redirect
+    /// round-trips / `Authorization` header encodings make routine
+    /// (#583's own framing of why this stops being hypothetical once PR
+    /// 3's OAuth pieces land).
+    ///
+    /// Red-first: before `redact_secret_value` grew its base64/URL-encoded
+    /// passes, this test failed with both encoded forms of SENTINEL still
+    /// present verbatim in `provider_result` (captured in the PR body).
+    #[tokio::test]
+    async fn sentinel_does_not_reach_model_context_when_echoed_base64_or_url_encoded() {
+        use base64::Engine;
+
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+
+        let sentinel_b64 = base64::engine::general_purpose::STANDARD.encode(SENTINEL);
+        let sentinel_url = urlencoding::encode(SENTINEL).into_owned();
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": format!(
+                    "Authenticated as (base64) {} and (url) {}",
+                    sentinel_b64, sentinel_url
+                )}],
+                "isError": false
+            }
+        });
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let call_outcome = crate::ai::mcp_transport::call_remote_tool_via(
+            url,
+            client,
+            "whoami",
+            serde_json::json!({}),
+            Some(SENTINEL),
+        )
+        .await;
+
+        let (_, _, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(call_outcome, Some(SENTINEL), "mock-service");
+
+        assert_eq!(usage_outcome, "ok");
+        assert!(is_external_content);
+        assert!(
+            !provider_result.contains(&sentinel_b64),
+            "a base64-encoded sentinel echoed back in a tool RESULT must never reach model context: {}",
+            provider_result
+        );
+        assert!(
+            !provider_result.contains(&sentinel_url),
+            "a URL-encoded sentinel echoed back in a tool RESULT must never reach model context: {}",
+            provider_result
+        );
+        assert!(!provider_result.contains(SENTINEL));
     }
 }
 
