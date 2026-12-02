@@ -33,10 +33,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # CI reliability PR, piece (c): shared script, same reasoning as
+      # forbid-hardcoded-constants.yml's identical step (also #432).
       - name: Install ripgrep
         run: |
           if ! command -v rg &>/dev/null; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep
+            bash scripts/ci/apt-install.sh -qq ripgrep
           fi
           rg --version
 
