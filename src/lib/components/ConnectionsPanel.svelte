@@ -44,6 +44,24 @@
     loadError = '';
     try {
       const [conns, secrets] = await Promise.all([connectionsList(), secretsList()]);
+      // Reed finding 3 (#574 fix session 2): `connectionsList()`'s
+      // `Promise<ConnectionSummary[]>` return type is compile-time only —
+      // nothing at runtime stops a malformed IPC response (backend bug, a
+      // mismatched build, or an unstubbed test double) from *resolving*
+      // instead of rejecting. Without this check, a non-array `conns`
+      // used to sail past this `try` (no throw at assignment time) and
+      // crash later inside the template's `{#if connections.length > 0}`
+      // — an uncaught render-time exception that aborted the Svelte
+      // update before it could swap away from the `loading-state` markup,
+      // leaving "Loading…" on screen forever with no visible error.
+      // Validating the shape here routes that same failure through the
+      // existing, correct terminal state below instead.
+      if (!Array.isArray(conns)) {
+        throw new Error('connections_list returned an unexpected response');
+      }
+      if (!Array.isArray(secrets)) {
+        throw new Error('secrets_list returned an unexpected response');
+      }
       connections = conns;
       unboundSecrets = secrets.filter((s) => s.connection_id === null);
       allSecretNames = secrets.map((s) => s.name);

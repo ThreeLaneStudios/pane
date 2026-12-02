@@ -25,6 +25,19 @@ import { getTauriMockScript } from './tauri-mock';
  * `created_at` values are fixed, explicit ISO strings (not relative to
  * "now") so every date rendered in a baseline is deterministic across
  * runs/days.
+ *
+ * `connections_list` (#574 fix session 2, Reed finding 3): `ConnectionsPanel`
+ * mounts above the Secrets section in the real app (§41.8, build PR 2) and
+ * this mock never stubbed it, so it fell through to the shared base mock's
+ * `default:` case, which answers any unhandled command with `null`. That
+ * froze the panel on its "Loading…" state in every one of these 11
+ * baselines (see `ConnectionsPanel.test.ts`'s Group A for the component-
+ * level repro and fix — a non-array response is now a visible load error
+ * instead of a permanent hang, but this screen's user genuinely has zero
+ * connections configured, so the correct fix *here* is a real, well-formed
+ * answer that renders the panel's actual empty state, not an error).
+ * Stubbed to the real "No connections yet" shape these 11 secrets-focused
+ * screens should show.
  */
 
 const SECRETS_SETTINGS_SEED = `
@@ -51,6 +64,10 @@ const SECRETS_SETTINGS_SEED = `
       if (cmd === 'list_scheduled_jobs') return [];
 
       if (cmd === 'secrets_list') return t.secrets;
+
+      // §41 build PR 2's ConnectionsPanel mounts above this section in the
+      // real app; this spec's user has zero connections configured.
+      if (cmd === 'connections_list') return [];
 
       if (cmd === 'secrets_add') {
         if (t.addError) throw t.addError;
