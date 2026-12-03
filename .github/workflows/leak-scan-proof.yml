@@ -1,0 +1,267 @@
+name: Leak scan — anthropic-connected marker key (#585 PR 1)
+
+# #585 PR 1, item 2 (the leak proof) -- a PERMANENT CI step, unlike #590's
+# temp proof workflow (added and removed in the same PR to prove a
+# one-off behavior). This one stays on `main`.
+#
+# What it proves: seeds the real "anthropic-connected" capability
+# (src-tauri/src/seed_journey_fixture.rs, mirroring the existing
+# "openrouter-connected" arm exactly -- see that file's own doc comments)
+# with a deliberately fake marker key (scripts/ci/leak-scan-marker.txt --
+# NEVER a real Anthropic credential, and never needed as one: the only
+# two call sites that read it are this seed arm, which writes it straight
+# to the OS keychain with no network call, and the scan script below,
+# which only ever reads it as a literal string to grep for), runs the
+# real Pane app against that seed, and scans every log, the Playwright
+# HTML report, every screenshot, and -- a second time, after re-
+# downloading them -- every file this job actually uploads as an
+# artifact. Zero hits required, every time; see scripts/ci/
+# assert-no-key-leak.sh's own header for exactly what grep-based scanning
+# can and cannot prove about a screenshot's rendered pixels, and why that
+# gap is closed structurally rather than by this scan.
+#
+# Deliberately a NEW workflow file, not an edit to e2e-linux.yml or
+# journeys.yml -- this job's own seed call requests "anthropic-connected"
+# specifically (neither of those files' jobs do, and must not start to:
+# this PR's own CHANGELOG entry/spec explain why no e2e/journeys/
+# seed-requirements.json entry maps any existing journey onto this
+# capability yet). Some install/build steps below are duplicated from
+# e2e-linux.yml's `smoke` job by the same acknowledged convention
+# journeys.yml's own header already states for itself ("a real,
+# acknowledged cost... not an oversight").
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/leak-scan-proof.yml'
+      - 'scripts/ci/assert-no-key-leak.sh'
+      - 'scripts/ci/leak-scan-marker.txt'
+      - 'scripts/ci/keyring-attempt.sh'
+      - 'scripts/ci/disable-keyring-autostart.sh'
+      - 'scripts/ci/assert-keyring-autostart-disabled.sh'
+      - 'scripts/ci/apt-install.sh'
+      - 'src-tauri/src/seed_journey_fixture.rs'
+      - 'src-tauri/src/ai/connections.rs'
+      - 'e2e/tests/leak-scan-anthropic.spec.ts'
+      - 'e2e/playwright.config.ts'
+      - 'e2e/fixtures.ts'
+      - 'e2e/helpers/screenshot.ts'
+
+permissions:
+  contents: read
+
+jobs:
+  leak-scan:
+    name: Seed anthropic-connected with a fake marker, run Pane, scan for leaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+          echo "PANE_JOURNEY_SEED_REQUIREMENTS=anthropic-connected" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          bash scripts/ci/apt-install.sh --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file \
+            xvfb
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build frontend (populates build/, embedded via frontendDist)
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      # This capability's one real OS-keychain dependency (Linux: D-Bus
+      # Secret Service via the `keyring` crate -- see
+      # seed_journey_fixture.rs's own doc comment on the sibling
+      # "openrouter-connected" arm, the first one to need this). Same
+      # three steps every job that writes a credential already uses
+      # (#598); none of their mechanism is touched here, only called.
+      - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
+        run: bash scripts/ci/apt-install.sh gnome-keyring
+
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
+
+      - name: Start virtual display (Xvfb)
+        run: |
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb ready on :99 after ${i}s"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ ! -e /tmp/.X11-unix/X99 ]; then
+            echo "❌ Xvfb did not start after 15s"
+            exit 1
+          fi
+
+      # Ordering is load-bearing (#598 teardown fix, docs/spec/testing.md
+      # §25.13 rule 17's own correction history): keyring start -> seed ->
+      # app launch -> app close -> keyring stop. The keyring must still be
+      # up while Pane itself runs (the connected-card render this job
+      # exists to screenshot reads the credential back via the same
+      # keychain), not only during the one seed write.
+      - name: Keyring start (scripts/ci/keyring-attempt.sh) -- must succeed, this job has no retry loop
+        run: |
+          if ! bash scripts/ci/keyring-attempt.sh start; then
+            echo "❌ keyring-attempt.sh start failed -- this job seeds exactly once (no retry loop like run-journeys-isolated.sh), so a refused keyring means the real anthropic-connected write this proof depends on never happens. Failing loudly rather than silently scanning an app that never got the credential." >&2
+            exit 1
+          fi
+
+      - name: Seed journey fixture with anthropic-connected (fake marker key, never a real credential)
+        working-directory: src-tauri
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          cargo test --lib seed_journey_fixture -- --ignored --nocapture 2>&1 | tee /tmp/leak-scan-seed.log
+
+      - name: Start Pane under Xvfb, wait for the test socket
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          rm -f /tmp/tauri-playwright.sock
+          ./src-tauri/target/debug/pane > /tmp/leak-scan-pane-test.log 2>&1 &
+          echo $! > /tmp/pane.pid
+          echo "Pane starting (PID $(cat /tmp/pane.pid)), waiting for test socket..."
+          for i in $(seq 1 90); do
+            if [ -e /tmp/tauri-playwright.sock ]; then
+              echo "✅ test socket ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+          if [ ! -e /tmp/tauri-playwright.sock ]; then
+            echo "❌ test socket not found after 90s"
+            tail -150 /tmp/leak-scan-pane-test.log
+            exit 1
+          fi
+
+      - name: Run leak-scan-anthropic.spec.ts (screenshots Settings -> AI -> Provider connections)
+        run: npx playwright test --config=e2e/playwright.config.ts --project=leak-scan
+
+      # Stop the app before stopping the keyring (same ordering rule as
+      # the start step's own comment) -- and stop both unconditionally,
+      # even if the Playwright run above failed, so a failed proof still
+      # leaves a clean runner and still gets scanned below (a failure
+      # here is exactly the case this whole job exists to catch loudly).
+      - name: Stop Pane
+        if: always()
+        run: |
+          if [ -f /tmp/pane.pid ]; then
+            kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+            rm -f /tmp/pane.pid
+          fi
+          rm -f /tmp/tauri-playwright.sock
+
+      - name: Keyring stop (scripts/ci/keyring-attempt.sh)
+        if: always()
+        run: bash scripts/ci/keyring-attempt.sh stop
+
+      # Pre-upload scan: the first and strongest gate -- if the marker is
+      # found here, this job fails BEFORE anything gets uploaded, so a
+      # real leak is never published as an artifact in the first place.
+      # Every path an upload-artifact step below names is listed here,
+      # character for character, so nothing uploaded ever escapes this
+      # scan (the exact failure mode item 2 warns about).
+      - name: Scan for the marker BEFORE uploading anything (pre-upload gate)
+        if: always()
+        run: |
+          bash scripts/ci/assert-no-key-leak.sh \
+            /tmp/leak-scan-seed.log \
+            /tmp/leak-scan-pane-test.log \
+            e2e/playwright-report \
+            e2e/test-results/leak-scan-anthropic.png
+
+      - name: Upload seed step log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: leak-scan-seed-log
+          path: /tmp/leak-scan-seed.log
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload Pane process log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: leak-scan-pane-log
+          path: /tmp/leak-scan-pane-test.log
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload Playwright HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: leak-scan-playwright-report
+          path: e2e/playwright-report/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: leak-scan-screenshot
+          path: e2e/test-results/leak-scan-anthropic.png
+          retention-days: 30
+          if-no-files-found: error
+
+      # Belt-and-suspenders, per item 2's own "a leak that only surfaces
+      # in an artifact nobody scanned is the exact failure this exists to
+      # catch": re-downloads the literal bytes this job just uploaded
+      # (not merely re-reading the same on-disk files the pre-upload scan
+      # above already read) and scans THOSE. Proves the uploaded artifact
+      # itself is clean, not only the assumption that zip-and-upload never
+      # changes file contents.
+      - name: Download this job's own artifacts back
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          pattern: 'leak-scan-*'
+          path: /tmp/leak-scan-downloaded
+          merge-multiple: false
+
+      - name: Scan for the marker AFTER downloading the uploaded artifacts (post-upload gate)
+        if: always()
+        run: bash scripts/ci/assert-no-key-leak.sh /tmp/leak-scan-downloaded

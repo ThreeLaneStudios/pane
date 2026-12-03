@@ -67,6 +67,16 @@ decision. Lines marked **TO CONFIRM** depend on Reed's scope of how testers reac
   is whether a private setup works well, and that can only be judged on a private provider.
   **MATT:** confirm, and name the Ollama model. Keep both choices the same on every run so
   scores compare. Venice TEE models are a later addition, with their own persona or run.
+  **Secret names (#585 PR 1, item 3 — names only, not wired yet; the private repo's own
+  workflow is a later PR):** `ANTHROPIC_API_KEY` for the tester-driver's own Claude Code
+  session (`anthropic_api_key`/`claude_code_oauth_token` on `claude-code-base-action`), and
+  `PANE_TEST_ANTHROPIC_KEY` for the real key Pane's own seed subprocess reads from its own
+  environment to seed the `anthropic-connected` capability for real — never the tester
+  agent's shell, never a literal in source (the capability's PR 1 seed arm uses a hardcoded,
+  obviously-fake marker instead; see `docs/spec/testing.md` §25.13 rule 25). Two separate
+  keys, two separate threat surfaces (Reed's #585 rescope, item 4) — following this repo's
+  existing GitHub-App-secret naming precedent (`DOCS_APP_CLIENT_ID`/`DOCS_APP_PRIVATE_KEY`).
+  Neither name is referenced by any workflow yet.
 - **Test accounts or workspaces, one per signed-in agent:** One Pane instance and one data
   folder per tester. No two testers share an instance. **TO CONFIRM:** folder naming and how
   many instances can run at once.

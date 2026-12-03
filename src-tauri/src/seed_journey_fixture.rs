@@ -176,7 +176,39 @@ mod tests {
     // see the dispatch arm below (gated the same `seed_requirements.
     // iter().any(...)` way "openrouter-connected" already is) for what it
     // creates and why.
-    const KNOWN_SEED_CAPABILITIES: &[&str] = &["openrouter-connected", "due-tasks-seeded"];
+    // #585 PR 1 (tester panel plumbing, item 1): "anthropic-connected" --
+    // modeled directly on "openrouter-connected" above, per Matt's ruling
+    // on issue #585 ("Capability name: anthropic-connected") and Reed's
+    // rescope (item 6, "Setup per tester"): "a new KNOWN_SEED_CAPABILITIES
+    // entry, a new dispatch arm mirroring the openrouter-connected one."
+    const KNOWN_SEED_CAPABILITIES: &[&str] =
+        &["openrouter-connected", "due-tasks-seeded", "anthropic-connected"];
+
+    /// #585 PR 1 (item 2, the leak proof): a deliberately fake, obviously-
+    /// not-real marker string -- NEVER a real Anthropic key. Read from the
+    /// one shared text file both this seed step and the permanent leak-
+    /// scan script (`scripts/ci/assert-no-key-leak.sh`) use, so the two
+    /// sides can never drift apart into scanning for a different literal
+    /// than the one actually seeded. `include_str!` embeds the file's
+    /// bytes at COMPILE time (this whole module is `#[cfg(test)]`, so
+    /// that compilation only ever happens for a `cargo test` binary,
+    /// never a release build -- see this file's own module doc and #487's
+    /// gating convention); `.trim()` drops the trailing newline a normal
+    /// text file ends with, keeping the lifetime `'static` (`str::trim`
+    /// returns a sub-slice of its input, never a new allocation).
+    ///
+    /// Never sent over the network and never logged: `ai_configure_and_save`'s
+    /// own "anthropic"/"openrouter" branch (ai/connections.rs) writes the
+    /// key straight to the OS keychain and makes NO network call -- the
+    /// exact same safety the sibling "openrouter-connected" arm below
+    /// already relies on for its own hardcoded placeholder
+    /// ("sk-or-test-fixture-0000000000000000"). This fixture never prints
+    /// the key itself anywhere (see the dispatch arm's own `eprintln!`
+    /// calls further down -- agent id/name/runtime_type only, same
+    /// discipline the openrouter arm already holds itself to).
+    fn anthropic_leak_scan_marker_key() -> &'static str {
+        include_str!("../../scripts/ci/leak-scan-marker.txt").trim()
+    }
 
     /// §25.13 rule 16: the seed fails BY NAME, not a generic parse error
     /// and not silence, when `PANE_JOURNEY_SEED_REQUIREMENTS` carries a
@@ -695,6 +727,126 @@ mod tests {
                 task.id, task.title, task.status, task.due_date,
             );
             capability_outcomes.push(("due-tasks-seeded".to_string(), Ok(())));
+        }
+
+        // Step 2e (#585 PR 1, item 1 -- "anthropic-connected"): a fourth
+        // seeded agent, "Sable", connected on the real "anthropic"
+        // runtime -- never a journey's own prerequisite today (no
+        // e2e/journeys/*.journey.ts file declares this capability in
+        // seed-requirements.json yet; see that file's own header and
+        // this PR's CHANGELOG entry for why it isn't wired to one here).
+        // This arm exists in PR 1 so two later, separate things can both
+        // use it without either reinventing it: PR 1's own permanent
+        // leak-scan CI step (`scripts/ci/assert-no-key-leak.sh`), which
+        // needs a real `anthropic-connected` seed to run against as the
+        // "run the app with a made-up marker key" half of its proof; and
+        // the later tester-panel PRs (2-4, not built here), which will
+        // request this same token for a tester that needs "a real
+        // Anthropic connection" (Reed's rescope, item 6).
+        //
+        // Mirrors the "openrouter-connected" arm above in EVERY respect
+        // that matters, per Matt's "copy its shape; do not invent a
+        // second pattern" instruction:
+        //   (a) `ai_configure_and_save("anthropic", ...)` -- the SAME
+        //   real command the openrouter arm calls and the real Save
+        //   button in Settings -> Provider Connections calls. For
+        //   "anthropic" (like "openrouter") this writes the keychain
+        //   credential + an `anthropic_configured_at` marker and makes NO
+        //   network call (ai/connections.rs: `fetch_oc_agent_model` is
+        //   only reached on the "openclaw" arm) -- so the marker key
+        //   below is never sent anywhere, the same safety the openrouter
+        //   arm's own comment already documents.
+        //   (b) `upsert_agent` with `runtime_type: "anthropic"` -- same
+        //   mechanism Juno/Lumen already use for a non-default additional
+        //   agent, never `create_local_agent` again (would steal Scout's
+        //   `is_default`).
+        //
+        // Deliberately NON-FATAL, same as the openrouter arm and for the
+        // identical reason: this is a real OS keychain round trip
+        // (`write_provider_key`, `credential_migration.rs`), the one new
+        // dependency a Linux CI runner has to have working (Secret
+        // Service via `keyring::Entry`) -- a problem specific to this
+        // capability must never take down Scout/Juno or any journey that
+        // doesn't request it.
+        if seed_requirements.iter().any(|c| c == "anthropic-connected") {
+            let marker_key = anthropic_leak_scan_marker_key();
+            match ai_configure_and_save(
+                "anthropic".to_string(),
+                // Deliberately fake -- see `anthropic_leak_scan_marker_key`'s
+                // own doc comment above. Never sent anywhere (see (a)
+                // above) and never printed below.
+                Some(marker_key.to_string()),
+                None,
+                None,
+                None,
+                app.state::<DbState>(),
+            )
+            .await
+            {
+                Ok(_) => {
+                    let anthropic_agent = upsert_agent(
+                        CreateAgentRequest {
+                            name: "Sable".to_string(),
+                            role: None,
+                            description: None,
+                            model: None,
+                            is_default: None,
+                            workspace_path: None,
+                            source: Some("ai_created".to_string()),
+                            runtime_type: Some("anthropic".to_string()),
+                        },
+                        app.state::<DbState>(),
+                    )
+                    .expect("seed_journey_fixture: upsert_agent (Sable, anthropic) failed");
+
+                    assert!(
+                        !anthropic_agent.is_default,
+                        "Sable must NOT be is_default -- Scout must stay the pre-selected captain"
+                    );
+                    assert!(
+                        anthropic_agent.is_active,
+                        "Sable must be is_active=1 (ai_agents table DEFAULT)"
+                    );
+                    assert_eq!(
+                        anthropic_agent.runtime_type.as_deref(),
+                        Some("anthropic"),
+                        "Sable must carry runtime_type='anthropic' -- the whole point of this \
+                         capability"
+                    );
+                    // Agent id/name/runtime_type only -- never the key itself
+                    // (same discipline the openrouter arm's own log line
+                    // holds itself to).
+                    eprintln!(
+                        "[seed_journey_fixture] seeded ai_agents row: id={} name={} is_default={} \
+                         is_active={} runtime_type={:?} (db={test_db}) -- anthropic connected",
+                        anthropic_agent.id,
+                        anthropic_agent.name,
+                        anthropic_agent.is_default,
+                        anthropic_agent.is_active,
+                        anthropic_agent.runtime_type,
+                    );
+                    capability_outcomes.push(("anthropic-connected".to_string(), Ok(())));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[seed_journey_fixture] WARNING: ai_configure_and_save(\"anthropic\") \
+                         failed -- {e}. Sable was NOT seeded; any caller that requested \
+                         \"anthropic-connected\" sees this recorded as an error in seed-manifest.json \
+                         (§25.13 rule 16) rather than discovering the gap some other way later. \
+                         Every other journey/capability in this fixture is unaffected -- this \
+                         failure does not panic the shared seed step. Likely cause on Linux CI: no \
+                         reachable D-Bus Secret Service session (see the openrouter arm's own doc \
+                         comment above for the same, already-diagnosed dependency)."
+                    );
+                    capability_outcomes.push(("anthropic-connected".to_string(), Err(e.to_string())));
+                }
+            }
+        } else {
+            eprintln!(
+                "[seed_journey_fixture] skipping Sable/anthropic seed -- no caller of this \
+                 process requested the \"anthropic-connected\" capability \
+                 (PANE_JOURNEY_SEED_REQUIREMENTS={seed_requirements:?})."
+            );
         }
 
         // Step 3: ollama_endpoint -- a plain ai_settings write, the same
