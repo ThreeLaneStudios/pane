@@ -95,6 +95,81 @@ stop_pane() {
   rm -f "$SOCKET_PATH"
 }
 
+# #598 teardown fix (Matt's diagnosis, 2026-12-03): this attempt's keyring
+# must outlive the app, not the seed. The prior push called
+# `keyring-attempt.sh stop` right after the seed write and BEFORE the app
+# ever launched (keyring start -> seed -> keyring stop -> app launch) --
+# so by the time Pane actually started, there was no Secret Service daemon
+# left at all. Before this PR an auto-started daemon covered that gap;
+# Ruling 1 correctly turned auto-start off, which means the gap is now
+# real: the app's OpenRouter credential read fails silently, the provider
+# dropdown never renders, and generate-an-image's own
+# `wait_for_selector('[data-testid="image-gen-provider-select"]')` times
+# out at _frame.ts:321 -- a missing-selector failure, not the #595
+# locked-collection error, because the read never reaches Secret Service
+# at all. Correct order: keyring start -> seed -> app launch -> app
+# close -> keyring stop.
+#
+# `keyring_pending_stop` tracks whether THIS attempt has a keyring up
+# that still needs reaping. It is set the moment `start` is attempted,
+# not only when `start` reports success -- a `start` that fails AFTER
+# spawning (the pre-flight owner/Prompt checks failing on an
+# already-running daemon) still leaves a real process behind that `stop`
+# must reap, exactly as
+# the pre-#598-teardown-fix code already handled by calling `stop`
+# unconditionally once `start` had been attempted. `keyring_stop_if_needed`
+# is idempotent (guarded by the flag, cleared once it runs) so it is safe
+# to call from more than one place -- every explicit call site below, AND
+# the EXIT/INT/TERM traps as the structural backstop.
+#
+# Every path out of an attempt that will NOT launch the app this attempt
+# (start refused, or the seed write failed) tears down immediately,
+# before `continue` -- the app was never going to run, so there is
+# nothing to wait for. Every path that DOES launch the app (socket never
+# came up, or a completed Playwright run either way) tears down only
+# after `stop_pane` has already been called for that attempt -- i.e.
+# only once the app is confirmed closed. This is why the fix is
+# structural rather than a line at the end of the happy path: a journey
+# that fails, times out, or has this whole script
+# interrupted/killed mid-attempt must still reap its own keyring, or the
+# NEXT attempt's pre-flight (`start`'s own before-spawn daemon_count()
+# check) and the orphan guard both correctly refuse to run against the
+# leaked one -- trading one bug for a worse one.
+keyring_pending_stop=0
+
+keyring_stop_if_needed() {
+  if [ "$keyring_pending_stop" -eq 1 ]; then
+    bash scripts/ci/keyring-attempt.sh stop
+    keyring_pending_stop=0
+  fi
+}
+
+# EXIT fires on every way this script's own process ends -- normal
+# completion of the loop below, `exit 1` from the seed-requirements
+# validation failure above, or this script being killed by a signal that
+# isn't itself trapped. It is the backstop for the explicit
+# `keyring_stop_if_needed` calls inside the loop, not a replacement for
+# them (a trap that only fires when nothing else would is still
+# load-bearing, not decorative) -- this script has no `set -e` and
+# no ERR trap of its own (every failure inside the loop is handled by an
+# explicit `if`, matching this file's own "exit code is informational
+# only" header comment), so there is no competing trap to compose with
+# here, unlike keyring-attempt.sh's own ERR trap, which lives in that
+# script's own subprocess and fires independently.
+#
+# INT/TERM: a plain `trap ... EXIT` does NOT fire for an
+# untrapped signal -- bash terminates immediately on SIGINT/SIGTERM with
+# no handler, which is exactly the "interrupted" failure path this fix is
+# required to cover (a cancelled workflow run, or a job hitting its own
+# timeout-minutes, delivers one of these to this script's process tree).
+# Each handler tears down this attempt's keyring, un-traps itself, and
+# re-sends the same signal to this process so bash's own default
+# disposition still applies afterwards -- the script still ends up killed
+# by the signal it was killed by, it just reaps its keyring first.
+trap keyring_stop_if_needed EXIT
+trap 'keyring_stop_if_needed; trap - INT; kill -INT $$' INT
+trap 'keyring_stop_if_needed; trap - TERM; kill -TERM $$' TERM
+
 overall_exit=0
 
 for journey_file in e2e/journeys/*.journey.ts; do
@@ -145,25 +220,82 @@ for journey_file in e2e/journeys/*.journey.ts; do
     ")
     export PANE_JOURNEY_SEED_REQUIREMENTS="$seed_requirements"
 
-    # #470 seed hardening (Piece 1): re-assert the Secret Service unlock
-    # immediately before the one keychain-writing seed call, scoped to
-    # only the journeys that actually need one (any declared requirement
-    # today implies the keychain — see seed-requirements.json's own only
-    # entry, "openrouter-connected"). Traced cause (run 46526241789): the
-    # daemon's own unlocked state, once lost mid-job, never recovers on
-    # its own, because nothing re-asserted it — the first dismissed-prompt
-    # write took down every later Secret Service write in that same job,
-    # including unrelated journeys. Re-sending the unlock to an
-    # already-unlocked collection is a documented no-op (gnome-keyring-daemon's
-    # own client/daemon split), so this is safe even when nothing is
-    # wrong. Proven with numbers in CI: the "keyring-unlock-proof" job
-    # (.github/workflows/e2e-linux.yml) runs this exact line 40 times in
-    # one job, each a fresh process, the same way this loop does.
+    # #470 seed hardening (Piece 1), #598 rework: only the journeys that
+    # actually declare a capability needing the keychain (today, any
+    # non-empty seed_requirements -- see seed-requirements.json's own
+    # only entry, "openrouter-connected") get a keyring at all for this
+    # attempt. Scoped tightly to the one seed call that might write to
+    # it -- not the whole attempt (the app launch/playwright run below
+    # never touches Secret Service) -- so the daemon this attempt owns
+    # exists for the shortest window that's actually needed.
+    #
+    # #595 traced cause (run 46526241789): a job-wide daemon's unlocked
+    # state, once lost mid-job, never recovered on its own. #595's first
+    # fix (a shared re-unlock RPC against whatever daemon was already
+    # running) turned out itself incomplete: a real completed CI run
+    # (job 144416079785) showed that RPC returning an empty `unlocked`
+    # array and a non-null Prompt -- Secret Service's `Unlock()` has no
+    # password argument, so a second daemon with no cached secret
+    # degrades straight to asking for one, which headless CI can't answer.
+    #
+    # #598 rework (docs/audits/2026-12-03-scope-598-prompt-free-
+    # keyring.md, the authority on this mechanism): this attempt gets its
+    # OWN fresh daemon, created-and-unlocked atomically by
+    # `gnome-keyring-daemon --unlock` run when no daemon exists yet (the
+    # one documented non-interactive case of that flag), then killed and
+    # confirmed reaped right after -- nothing shared with any other
+    # attempt or journey, nothing left running for the next one to
+    # collide with. `scripts/ci/keyring-attempt.sh start` also runs
+    # Matt's pre-flight check (ownership + unlocked) before returning, so
+    # a Prompt-degradation-class failure fails HERE, named, instead of
+    # being discovered indirectly several steps later.
+    # Bundled, related fix (not one of Matt's three named rulings, but
+    # the same "no silent exit" theme, flagged in the handoff report
+    # before this push): a refused/failed `keyring-attempt.sh start`
+    # used to have NO effect on this loop at all -- its own exit code was
+    # never checked, so the seed write below ran anyway, against
+    # whatever Secret Service state actually existed (this is exactly
+    # how a real CI run reproduced the #595 error live: the refusal
+    # printed its own named ❌ reason and this loop proceeded past it
+    # silently). `keyring_ready` makes that failure visible to the retry
+    # loop instead of swallowed. `keyring_pending_stop` is set the moment
+    # `start` is attempted, not only once it reports success -- `start`'s
+    # own PID_FILE is written right after the daemon spawns, before its
+    # pre-flight checks run, so a `start` that fails AFTER spawning still
+    # leaves a real process behind that `keyring_stop_if_needed` must
+    # reap (see the "#598 teardown fix" block right below); a `start`
+    # that refused BEFORE spawning has no PID_FILE and `stop` is a
+    # documented no-op in that case either way.
+    keyring_ready=1
     if [ -n "$seed_requirements" ]; then
-      echo 'foobar' | gnome-keyring-daemon --unlock >/dev/null 2>&1 || true
+      keyring_pending_stop=1
+      if ! bash scripts/ci/keyring-attempt.sh start; then
+        keyring_ready=0
+      fi
     fi
 
-    if ! (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
+    # #598 teardown fix: do NOT stop the keyring here any more -- this used
+    # to run right after the seed write and before the app ever launched,
+    # which is the exact bug (see the header comment above `stop_pane`).
+    # `start` failing is still torn down immediately, right below, because
+    # that path never reaches the app launch either.
+    if [ "$keyring_ready" -ne 1 ]; then
+      keyring_stop_if_needed
+      echo "⚠️  ${name}: scripts/ci/keyring-attempt.sh start failed on attempt ${attempt} (see its own ❌ message above for the named reason) -- skipping the seed write this attempt rather than running it against an unconfirmed keyring, counting this as a failed attempt, trying again if attempts remain"
+      continue
+    fi
+
+    seed_ok=0
+    if (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
+      seed_ok=1
+    fi
+
+    if [ "$seed_ok" -ne 1 ]; then
+      # Seeding failed -- this attempt will not launch the app either, so
+      # there is nothing left for the keyring to stay up for. Tear down
+      # now rather than deferring to the app-close point below, which
+      # this attempt will never reach.
+      keyring_stop_if_needed
       echo "⚠️  ${name}: seeding failed on attempt ${attempt} — counting this as a failed attempt, trying again if attempts remain"
       continue
     fi
@@ -186,13 +318,23 @@ for journey_file in e2e/journeys/*.journey.ts; do
     if [ "$socket_ready" -ne 1 ]; then
       echo "⚠️  ${name}: test socket not found after 90s (attempt ${attempt})"
       tail -150 "/tmp/pane-test-${name}-attempt${attempt}.log" || true
+      # The app never came up, but it WAS launched with this attempt's
+      # keyring already in place -- correct per the fixed ordering. Reap
+      # it now that `stop_pane` has forced the app closed, same as the
+      # successful-launch path below.
       stop_pane
+      keyring_stop_if_needed
       continue
     fi
 
     npx playwright test --config=e2e/playwright.config.ts --project=journeys "$journey_file"
     test_exit=$?
+    # #598 teardown fix: the app has just been asked to close (`stop_pane`)
+    # -- only NOW does this attempt's keyring come down, whether the
+    # journey above passed or failed. Keyring start -> seed -> app launch
+    # -> app close -> keyring stop, the ordering Matt's diagnosis required.
     stop_pane
+    keyring_stop_if_needed
     echo "Playwright exit code for ${name} attempt ${attempt}: ${test_exit} (informational — see manifest.json/failure.json below for the real signal)"
 
     if [ -f "e2e/journeys-output/${name}/manifest.json" ]; then

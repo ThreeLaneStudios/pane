@@ -68,10 +68,19 @@ jobs:
           fetch-depth: 0
 
       # ──────────────────────────────────────────────────────────────────────
+      # CI reliability PR, piece (c): calls the ONE shared
+      # scripts/ci/apt-install.sh (retries + a per-connection timeout) --
+      # #432 named this exact install's own flakiness ("failed twice on
+      # runner DNS", apt-get at run time with no retry/timeout) as a gate
+      # that reddens for reasons unrelated to the PR's own diff. This is
+      # the retry/timeout mitigation Matt's CI reliability PR directs for
+      # every apt-get-based install step; #432's own preferred options
+      # (cache the binary, or drop the dependency entirely) remain open
+      # separately.
       - name: Install ripgrep
         run: |
           if ! command -v rg &>/dev/null; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep
+            bash scripts/ci/apt-install.sh -qq ripgrep
           fi
           rg --version
 

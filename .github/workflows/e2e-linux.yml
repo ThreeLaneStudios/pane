@@ -56,9 +56,44 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # #598: raised from 20 to 30 -- the branch's slowest completed `smoke`
+    # run so far is 9m31s (run 47176208701), more than double of which is
+    # still under the old 20min budget on paper, but a slow apt mirror (the
+    # actual bottleneck, not the keyring mechanism or the tests -- see
+    # keyring-unlock-forced-lock's own comment below) already blew past the
+    # old 20min limit once for real and got cancelled (run 47164739416) --
+    # a cancelled run is a floor, not a measurement, so it isn't the basis
+    # for this number, but it is why 30 carries real headroom past the
+    # slowest *completed* run instead of landing just above it.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      # Matt's addition 2 (#598 rework): print who owns the Secret Service
+      # BEFORE this job's own setup touches gnome-keyring at all, so the
+      # first real CI run shows where a second keyring (if any) comes
+      # from. Reed's prior audit measured a baseline of 2 daemons, not 1,
+      # on this job and flagged the cause as unconfirmed -- D-Bus service
+      # activation of org.freedesktop.secrets (independent of anything
+      # this repo's own scripts spawn) is the leading hypothesis, not a
+      # proven fact (docs/audits/2026-12-03-scope-598-prompt-free-
+      # keyring.md §1). Diagnostic only -- no pass/fail effect, `|| true`
+      # throughout -- this step's job is evidence, not a gate. The real
+      # per-attempt guard (scripts/ci/keyring-attempt.sh's own
+      # before/after pgrep checks) is set from what THIS evidence shows,
+      # not from an assumption of either 1 or 2.
+      - name: Diagnostic -- Secret Service / gnome-keyring state at job start, before any setup
+        run: |
+          echo "--- gnome-keyring-daemon process count before this job touches it at all ---"
+          pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true
+          ps -eo pid,ppid,etimes,cmd 2>/dev/null | grep -i gnome-keyring | grep -v grep || echo "(no matching process)"
+          echo "--- who currently owns org.freedesktop.secrets on the session bus, if anyone ---"
+          dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets 2>&1 || echo "(no owner / query failed -- expected if nothing has touched the bus name yet)"
+          echo "--- is org.freedesktop.secrets D-Bus-activatable (would explain a daemon this repo never explicitly spawned)? ---"
+          busctl --user list-activatable-names 2>&1 | grep -i secrets || echo "(busctl unavailable, or no activatable match)"
+          echo "--- systemd --user units/unit-files matching secrets or keyring ---"
+          systemctl --user list-units --all 2>&1 | grep -i -E "secrets|keyring" || echo "(no matching unit)"
+          systemctl --user list-unit-files 2>&1 | grep -i -E "secrets|keyring" || echo "(no matching unit file)"
 
       # `runner.temp` is not available in jobs.<job_id>.env -- the `runner`
       # context only resolves inside steps. Hoisting it to job level (as a
@@ -93,10 +128,16 @@ jobs:
       # of those six images. It's installed anyway per Matt's instruction,
       # because real emoji usage exists elsewhere in the app (outside this
       # journey's path) -- see the same audit §2/§"Also covered".
+      # CI reliability PR, piece (c): calls the ONE shared
+      # scripts/ci/apt-install.sh (retries + a per-connection timeout on
+      # both apt-get calls -- see that script's own header for the
+      # traced slow-mirror incidents this fixes) instead of a bare
+      # apt-get update/install pair. Every dependency-install step in
+      # this repo now goes through this same script -- copies are how
+      # this drifted before.
       - name: Install Tauri 2.x Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash scripts/ci/apt-install.sh --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libxdo-dev \
@@ -232,29 +273,85 @@ jobs:
             echo "❌ mock OpenRouter did not report a port after 10s"; cat /tmp/mock-openrouter.log; exit 1
           fi
 
-      # #470 PR 4 (generate-an-image): the fixture's new third seeded
-      # agent ("Lumen", seed_journey_fixture.rs) writes a credential via
-      # the real `ai_configure_and_save` command -> `RealKeychain` ->
-      # (on Linux) a Secret Service D-Bus round trip (`keyring` crate,
-      # `sync-secret-service` feature) -- nothing else this fixture has
-      # ever seeded needed one (Scout/Juno are both credential-free
-      # `ollama` rows). Recipe matches the `dbus-secret-service` crate's
-      # own CI exactly (github.com/open-source-cooperative/
-      # dbus-secret-service, .github/workflows/ci.yaml) -- no
-      # `dbus-launch`/`dbus-run-session` needed: a GitHub-hosted
-      # ubuntu-latest runner already has a systemd user session bus
-      # running, which `gnome-keyring-daemon` registers against on its
-      # own. The login password ('foobar') is arbitrary and never reused
-      # anywhere -- only that the login keyring ends up unlocked matters.
-      # Started once, here, for the whole job (daemonized, outlives this
-      # step) -- covers both the smoke job's own "Seed journey fixture"
-      # step below AND every later per-journey reseed inside
-      # run-journeys-isolated.sh, the same way Xvfb/the two mock servers
-      # above are each started once per job, not once per journey.
-      - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
+      # #598 rework: no standing job-level daemon anymore -- only
+      # `generate-an-image` ever needs the keychain, and only inside
+      # scripts/ci/run-journeys-isolated.sh's own per-attempt loop, which
+      # now spawns and reaps its own fresh keyring per attempt (see
+      # scripts/ci/keyring-attempt.sh). This step installs the APT
+      # package only (`gnome-keyring-daemon`, the binary the per-attempt
+      # spawn needs to exist) -- it does not start any daemon itself.
+      - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
+        run: bash scripts/ci/apt-install.sh gnome-keyring
+
+      # Matt's ruling 1 (#598 follow-up, Reed's audit of 28aa4df): the
+      # gnome-keyring package's own install enables D-Bus activation of
+      # org.freedesktop.secrets -- confirmed on a real completed run
+      # (job 144502643743) by a real, untracked
+      # `/usr/bin/gnome-keyring-daemon --start --foreground
+      # --components=secrets` appearing mid-job. Disabled immediately
+      # after install, every time, not later and not once globally -- see
+      # scripts/ci/disable-keyring-autostart.sh's own header for the full
+      # mechanism and evidence.
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      # Matt's ruling 2: a check that cannot fail is not a check. Asserts
+      # org.freedesktop.secrets can no longer be D-Bus-activated, proving
+      # its own detection mechanism can fail (self-test) before trusting
+      # it to pass for real -- see
+      # scripts/ci/assert-keyring-autostart-disabled.sh's own header.
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
+
+      # Matt's requirement 4 (#598 rework): the per-attempt guard built
+      # into scripts/ci/keyring-attempt.sh's own start/stop (exactly one
+      # keyring per attempt: ==0 before spawn, ==1 after, ==0 again after
+      # kill) must be shown able to PASS (a correct cycle succeeds) AND
+      # able to FAIL (a real violation is refused) -- Reed's prior finding
+      # on the old design: shown able to fail (count=3) but never shown
+      # able to pass (reaping the forged daemon still left count=2,
+      # because that guard's own baseline was never actually 0 to begin
+      # with -- a guard that cannot pass is as useless as one that cannot
+      # fail). This exercises the REAL script on the real runner, both
+      # directions, before a single journey attempt ever calls it for
+      # real.
+      - name: Keyring-per-attempt guard self-test (scripts/ci/keyring-attempt.sh can PASS and can FAIL)
         run: |
-          sudo apt-get install -y gnome-keyring
-          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+          # Matt's ruling 3: no silent exits in the proof steps this PR
+          # owns. Prints the line/command on any unguarded failure here,
+          # not just the two paths this step already decides explicitly.
+          trap 'echo "❌ died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
+          echo "=== direction 1: a real start/stop cycle must PASS ==="
+          bash scripts/ci/keyring-attempt.sh start
+          bash scripts/ci/keyring-attempt.sh stop
+          echo "✅ PASS direction proven: a correct cycle succeeds end to end (spawn, pre-flight ownership+unlocked check, kill, reap-confirmed)."
+
+          echo "=== direction 2: start must FAIL when a daemon already exists ==="
+          # Forge a conflicting process with argv[0] overridden to
+          # "gnome-keyring-daemon" (via exec -a) -- its real `comm` stays
+          # "sleep", no real second keyring daemon or Secret Service side
+          # effect at all -- the same truncation-proof forge this suite
+          # has used since commit 3f45a04, now proving
+          # keyring-attempt.sh's own refusal path, not a standalone
+          # pgrep check.
+          exec -a gnome-keyring-daemon sleep 30 &
+          forged_pid=$!
+          if bash scripts/ci/keyring-attempt.sh start; then
+            echo "❌ keyring-attempt.sh start unexpectedly SUCCEEDED with a conflicting process already present -- the guard cannot fail and is not a guard."
+            kill "$forged_pid" 2>/dev/null || true
+            wait "$forged_pid" 2>/dev/null || true
+            exit 1
+          fi
+          echo "✅ FAIL direction proven: start correctly refused to spawn a second daemon on top of an existing process."
+          kill "$forged_pid" 2>/dev/null || true
+          wait "$forged_pid" 2>/dev/null || true
+          leftover=$(pgrep -f gnome-keyring-daemon | wc -l | tr -d ' ')
+          if [ "$leftover" -ne 0 ]; then
+            echo "❌ ${leftover} gnome-keyring-daemon process(es) remain after the self-test's own cleanup -- the self-test itself leaked."
+            ps -eo pid,ppid,etimes,cmd | grep -i gnome-keyring | grep -v grep || true
+            exit 1
+          fi
+          echo "✅ self-test cleaned up after itself -- 0 gnome-keyring-daemon processes remain. Both directions proven before any real attempt runs."
 
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
       # starts clean"): Xvfb is started ONCE, here, and stays up for the
@@ -382,15 +479,63 @@ jobs:
       # #470 (fonts PR): the `smoke` project's testMatch now also picks up
       # e2e/tests/fonts.spec.ts (playwright.config.ts) -- the font-identity
       # check runs here, via this same existing step, no new workflow step.
+      #
+      # CI reliability PR, round 2 fix: `--workers=1`. Traced on run
+      # 46939039887 -- the smoke project's testMatch
+      # (`/(smoke|fonts)\.spec\.ts$/`) matches four spec files today
+      # (smoke, fonts, file-attach.smoke, frame-occlusion.smoke) spread
+      # across the SAME single already-running Pane process this job's
+      # prior "Start Pane under Xvfb" step launched -- there is only ever
+      # one app window ('main') for the whole smoke project to share.
+      # Playwright's default worker count on this runner is 2 (not 1),
+      # so two different spec files start concurrently; the job's log
+      # showed BOTH of the first two tests dispatched (one per worker)
+      # failing identically and immediately: "TauriPage command 'click'/
+      # 'eval' failed: window 'main' not found after retries (available
+      # windows: [])" -- then every later test (once the initial burst
+      # cleared) passed normally. Two concurrent clients issuing their
+      # first commands against one freshly-warm app window exhausts the
+      # plugin's window-lookup retry budget before the window's
+      # enumeration catches up; serializing the ONE process this project
+      # deliberately shares removes the concurrent access the race
+      # depends on. Every other project in this config (tier1/2/3,
+      # journeys) either isn't run in CI at all or already gets a fresh
+      # Pane process per test via run-journeys-isolated.sh, so this flag
+      # is scoped to this one invocation, not the shared config file.
       - name: Run smoke e2e test (existing e2e/tests/smoke.spec.ts + fonts.spec.ts)
-        run: npx playwright test --config=e2e/playwright.config.ts --project=smoke
+        run: npx playwright test --config=e2e/playwright.config.ts --project=smoke --workers=1
 
       # Smoke/fonts are done with this Pane process -- stop it here,
       # before the journeys loop below starts handing out its own fresh
       # one per journey/retry. Without this, the first journey's "fresh
       # app" would actually be competing with this still-live one over
       # the same socket path.
+      #
+      # CI reliability PR, round 2 fix (piece (a), extended): `if:
+      # always()`. Traced on the SAME run 46939039887 -- this step, "Run
+      # every journey" below, and "Generate docs page" below all had NO
+      # `if:` at all, so GitHub Actions' default `if: success()`
+      # ("every previous step in the job succeeded") skipped all three
+      # outright the moment "Run smoke e2e test" above failed for its
+      # own, unrelated reason -- the exact downstream cascade piece (a)
+      # was supposed to eliminate, still present, just one layer up from
+      # where piece (a)'s original fix (the `|| code=$?` on "Run every
+      # journey"'s OWN script line, rule 20) looked. That original fix
+      # only protects this step's shell from aborting on run-journeys-
+      # isolated.sh's own exit code -- it does nothing once GitHub
+      # Actions has already decided to skip the step entirely because an
+      # EARLIER, different step failed. None of these three steps
+      # actually depend on the smoke/fonts test's own pass/fail: Pane
+      # must still be torn down before the journeys loop regardless of
+      # whether smoke.spec.ts passed, and every journey gets its own
+      # fresh process from Xvfb/the mocks/the build artifacts the smoke
+      # test never touches. `if: always()` on all three makes "record
+      # the result and continue" hold at the job-step level, not just
+      # inside one script's own shell -- see docs/spec/testing.md §25.13
+      # rule 20's amended text for the consolidated statement of both
+      # mechanisms.
       - name: Stop Pane (smoke/fonts done -- every journey below gets its own fresh process)
+        if: always()
         run: |
           kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
           rm -f /tmp/pane.pid /tmp/tauri-playwright.sock
@@ -409,11 +554,25 @@ jobs:
       # call -- "One Function Per Operation", not reimplemented per
       # caller) and docs/spec/testing.md §25.13 rule 13 for the rule this
       # keeps.
+      # CI reliability PR, piece (a): fixed the `set -e`-vs-`exit 0`
+      # masking bug Reed traced on #572 -- GitHub Actions' default shell
+      # (`bash -e {0}`) used to abort this step BEFORE it ever reached
+      # the `code=$?`/`echo`/`exit 0` lines below whenever
+      # run-journeys-isolated.sh exited non-zero, exactly like `set -e`
+      # stopping on any failing command. `|| code=$?` catches the exit
+      # code as a shell-level conditional on the SAME line (not via
+      # `continue-on-error:`, which only controls whether the job
+      # continues past a failed step -- it would not get this step's own
+      # shell to its `exit 0`), so docs generation and the later steps
+      # in this job now run even when one journey fails.
+      #
+      # Round 2: `if: always()` -- see "Stop Pane" above for the full
+      # reasoning (this step's own cascade, traced on the same run).
       - name: Run every journey (fresh app + fresh seed per journey and per retry -- §25.13 rule 13)
+        if: always()
         run: |
-          bash scripts/ci/run-journeys-isolated.sh
-          code=$?
-          echo "run-journeys-isolated.sh exit code: ${code} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read by the next step)"
+          bash scripts/ci/run-journeys-isolated.sh || code=$?
+          echo "run-journeys-isolated.sh exit code: ${code:-0} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read by the next step)"
           exit 0
 
       # #470 docs-template PR: consumes the SAME run's manifest.json +
@@ -431,7 +590,13 @@ jobs:
       # generate.ts's own header comment for why that standalone-HTML
       # proof is removed rather than kept alongside the new real-site
       # screenshot below.
+      #
+      # Round 2: `if: always()` -- see "Stop Pane" above for the full
+      # reasoning. This step's own content is unaffected by the smoke
+      # test's pass/fail; it was only ever skipped as a side effect of
+      # that unrelated step's default `if:`.
       - name: Generate docs page (create-an-agent)
+        if: always()
         run: |
           node e2e/docs-template/generate.ts \
             --manifest e2e/journeys-output/create-an-agent/manifest.json \
@@ -446,6 +611,69 @@ jobs:
           if [ -f /tmp/xvfb.pid ]; then
             kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true
           fi
+
+      # #598 rework: no standing job-level daemon exists anymore -- every
+      # attempt that needed one (the two generate-an-image attempts
+      # above, plus this job's own earlier self-test) spawned its own and
+      # killed+reap-confirmed it immediately after, via
+      # scripts/ci/keyring-attempt.sh. The real assertion therefore moves
+      # from "≤1 for the whole job" to "==0 at job teardown" -- nothing
+      # should be left running at all, by construction. This step re-runs
+      # the low-level `pgrep -f` forge/reap self-test (the mechanism
+      # every per-attempt check above is built on) once more here as a
+      # final, general proof the detection primitive itself still works
+      # at job end, independent of the keyring-attempt.sh-specific
+      # PASS/FAIL self-test run earlier.
+      - name: Verify no orphaned gnome-keyring-daemon processes
+        if: always()
+        run: |
+          # Matt's ruling 3: no silent exits in the proof steps this PR
+          # owns -- see the guard self-test step above for the same line.
+          trap 'echo "❌ died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
+          # `-f` (full command line), not `-x` (exact `comm`):
+          # `gnome-keyring-daemon` is 20 characters, Linux truncates
+          # `comm` to 15 (`TASK_COMM_LEN`), so `pgrep -x
+          # gnome-keyring-daemon` matches nothing, ever -- this guard
+          # was reporting 0 unconditionally while `ps aux` in the same
+          # step showed real orphans. `-f` matches /proc/<pid>/cmdline,
+          # which is not truncated.
+          echo "--- pgrep -f mechanism self-test: forging a detectable extra process ---"
+          exec -a gnome-keyring-daemon sleep 30 &
+          forged_pid=$!
+          forged_count=$(pgrep -f gnome-keyring-daemon | wc -l | tr -d ' ')
+          echo "count with the forged process present: ${forged_count}"
+          if [ "$forged_count" -lt 1 ]; then
+            echo "❌ pgrep -f mechanism self-test: a forged extra process did not raise the count at all -- this detection mechanism cannot see an orphan."
+            kill "$forged_pid" 2>/dev/null || true
+            exit 1
+          fi
+          echo "✅ self-test phase 1: guard sees ${forged_count} with a forged process present -- it CAN fail."
+          kill "$forged_pid" 2>/dev/null || true
+          wait "$forged_pid" 2>/dev/null || true
+          clean_count=$(pgrep -f gnome-keyring-daemon | wc -l | tr -d ' ')
+          echo "count after the forged process is reaped: ${clean_count}"
+          if [ "$clean_count" -ne 0 ]; then
+            echo "❌ pgrep -f mechanism self-test: the count did not return to 0 after reaping the forged process -- either cleanup failed or a real orphan already exists. Cannot prove the guard can pass without a false signal either way."
+            ps -eo pid,ppid,etimes,cmd | grep -i gnome-keyring | grep -v grep || true
+            exit 1
+          fi
+          echo "✅ self-test phase 2: guard reports ${clean_count} with no forged process present -- it CAN pass. Both directions proven."
+
+          echo "--- real teardown check ---"
+          count=$(pgrep -f gnome-keyring-daemon | wc -l | tr -d ' ')
+          echo "gnome-keyring-daemon process count at teardown: ${count}"
+          # pid, parent pid, age in seconds, full cmd -- distinguishes a
+          # process this job's own per-attempt spawns started (ppid
+          # traceable, age matches job timeline) from one spawned by
+          # something else entirely (a different ppid, e.g. a D-Bus
+          # activation daemon or systemd -- see this job's own job-start
+          # diagnostic step for whether that's a real risk here).
+          ps -eo pid,ppid,etimes,cmd | grep -i gnome-keyring | grep -v grep || true
+          if [ "$count" -ne 0 ]; then
+            echo "❌ ${count} gnome-keyring-daemon process(es) running at teardown -- expected exactly 0. Every attempt that spawned one (scripts/ci/keyring-attempt.sh) is supposed to kill and reap-confirm it before returning; a nonzero count here means something didn't."
+            exit 1
+          fi
+          echo "✅ 0 gnome-keyring-daemon processes remain at teardown -- nothing shared, nothing left running."
 
       # #470 PR 4: new state this PR introduces (a second background
       # process) needs its own teardown, parallel to "Stop Xvfb" above --
@@ -739,50 +967,142 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-  # #470 seed hardening, Matt's Addition 1: prove the Piece 1 re-unlock fix
-  # with numbers, in CI, in this PR -- not asserted, not traced-only.
-  # Independent of the `smoke` job above (no frontend build, no Xvfb, no
-  # Pane launch at all -- this job never needs the app, only the Rust seed
-  # step and a real Secret Service). Runs the exact keychain-writing seed
-  # call (`cargo test --lib seed_journey_fixture -- --ignored --nocapture`,
-  # forced into the "openrouter-connected" path via
-  # `PANE_JOURNEY_SEED_REQUIREMENTS`) 40 times in this one job, each a
-  # fresh process -- the same shape `run-journeys-isolated.sh`'s own loop
-  # uses for a real journey, including the SAME re-unlock-before-each-write
-  # line that script now runs (see that script's own comment for the
-  # traced cause: run 46526241789, commit 6a3c8496 -- 6 Secret Service
-  # writes succeeded, the 7th hit "unlock prompt was dismissed," and every
-  # subsequent write in that job failed too, ~1-in-8 observed). Collects
-  # every attempt's result (never stops early on one failure -- the whole
-  # point of the count is seeing how many of the 40 actually failed, not
-  # just the first) and fails the job at the end if any did, printing each
-  # failing attempt's own captured output.
-  keyring-unlock-proof:
+      # PR 594 fix 3 (Reed's audit, 2026-12-02; regression traced to #590
+      # piece (a), `e2bae86`): "Run every journey" above deliberately
+      # never aborts and always `exit 0`s -- that's rule 20, and it's
+      # still correct: a failing journey must not skip teardown, docs
+      # generation, or any artifact upload, all of which run unconditionally
+      # above via their own `if: always()`. But record-and-continue at the
+      # STEP level was never paired with anything that converts a
+      # recorded failure into this JOB's own exit status. Before #590,
+      # `run-journeys-isolated.sh` exiting non-zero aborted this step
+      # under `bash -e {0}}` by accident, which happened to fail the job
+      # too -- an accidental gate, over-correcting (it also killed every
+      # OTHER journey's teardown, the actual #572 bug), but a gate.
+      # After #590 piece (a), nothing reads that exit code at all. The
+      # ONLY downstream consumer of any journey's manifest.json in this
+      # entire job is "Generate docs page" above, and it only ever reads
+      # `create-an-agent`'s -- confirmed by exhaustive grep of this file
+      # for `journeys-output` (Reed's audit, Q1). The other nine journeys
+      # (including `notifications`) have had zero effect on this job's
+      # exit code since #590 landed, regardless of which one fails or why
+      # -- general, not notifications-specific.
+      #
+      # This step is the missing final piece: the SAME per-journey
+      # manifest.json/failure.json read `journeys.yml`'s `bump-journeys`
+      # job's "Collect per-journey pass/fail" step already does (§25.13
+      # rule 13's per-journey isolation is what makes manifest.json's
+      # presence alone a trustworthy per-journey signal in the first
+      # place) -- but, unlike that job (deliberately report-only, never a
+      # merge gate, Matt's ruling), this one `exit 1`s when any journey
+      # has no manifest.json, because THIS job (`smoke`, on a
+      # `pull_request` trigger) is the one place in the repo meant to let
+      # a PR "prove itself green (or honestly red) before merge" (this
+      # file's own header comment). Never `continue-on-error:` -- that key
+      # only controls whether the JOB continues past a failed STEP, which
+      # is backwards here: every reporting/upload step above already ran
+      # (that's rule 20's job), and this step's own job is only to decide
+      # the job's final exit, last, after everything else already
+      # happened. `if: always()` so a failure anywhere earlier in the job
+      # still reaches this accounting (and still gets counted as a job
+      # failure) rather than this step itself being skipped by the
+      # default `if: success()`.
+      - name: Gate on every journey's own result (§25.13 rule 13/20 -- the real per-journey signal, read and finally acted on)
+        if: always()
+        run: |
+          total=0
+          failed=0
+          failed_names=""
+          for journey_file in e2e/journeys/*.journey.ts; do
+            name=$(basename "$journey_file" .journey.ts)
+            total=$((total + 1))
+            manifest="e2e/journeys-output/${name}/manifest.json"
+            if [ -f "$manifest" ]; then
+              echo "✅ ${name}: passed"
+              continue
+            fi
+            failed=$((failed + 1))
+            failed_names="${failed_names} ${name}"
+            failure="e2e/journeys-output/${name}/failure.json"
+            if [ -f "$failure" ]; then
+              step=$(node -e "const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(String(j.step))" "$failure")
+              echo "❌ ${name}: step '${step}' failed (no manifest.json)"
+            else
+              echo "❌ ${name}: no manifest.json and no failure.json -- never started or crashed before its first step (see pane-test-${name}-attempt*.log)"
+            fi
+          done
+          echo "---- ${total} journeys, ${failed} failed ----"
+          if [ "$failed" -ne 0 ]; then
+            echo "❌ smoke job: ${failed}/${total} journey(s) failed (${failed_names# }) -- failing this job now. Every reporting/teardown/upload step above already ran (record-and-continue, unaffected by this) -- this is the only step whose job is turning a recorded failure into a red check. See the pane-journey-screenshots / pane-journey-process-logs artifacts uploaded above for the evidence."
+            exit 1
+          fi
+          echo "✅ smoke job: all ${total} journeys passed."
+
+  # #598 rework: PERMANENT CI proof that the fresh-keyring-per-attempt
+  # mechanism works, replacing `keyring-unlock-proof` (Matt's ruling 4)
+  # and reworking #595's own first forced-lock design (Matt's ruling 2 --
+  # still no separate instrumentation round; the shape survives, the
+  # content changes to match the new mechanism). That retired job never
+  # launched the Pane app -- no Xvfb, no frontend build, no
+  # `target/debug/pane` -- so it could not reproduce the app-launch churn
+  # against the Secret Service session that #595's real failure needed;
+  # its 0/40 measured a different, narrower claim (see
+  # docs/audits/2026-12-03-scope-595-keyring-locked-collection.md, Q3).
+  #
+  # Non-vacuity, both directions, in this one job
+  # (docs/audits/2026-12-03-scope-598-prompt-free-keyring.md §3.3, the
+  # authority on this job's new shape):
+  #   Phase 1 -- UNCHANGED: force-lock the collection, try the OLD
+  #   `gnome-keyring-daemon --unlock` primitive (no `--replace`/`-C`,
+  #   exactly what #595 traced) against the ALREADY-RUNNING daemon this
+  #   job's own bootstrap started, attempt a real Secret Service write --
+  #   this MUST fail with the #595 error. If it doesn't, the forced-lock
+  #   setup isn't exercising the bug and this test would prove nothing.
+  #   Phase 2 -- REWORKED: no longer force-locks the SAME daemon and
+  #   retries an RPC against it (that was #598's own now-dead mechanism,
+  #   not #595's). Instead: kill whatever daemon exists, confirm the
+  #   count reaches 0, spawn a brand-new one with `--unlock`
+  #   (create+unlock atomically, via scripts/ci/keyring-attempt.sh), then
+  #   attempt the same write -- this MUST succeed. This is a STRONGER
+  #   proof than the retired RPC-based Phase 2: it doesn't depend on an
+  #   `Unlock()` RPC reaching the right listener at all; it depends only
+  #   on "does a daemon that was never locked, because it is brand new,
+  #   serve a write."
+  # Independent of the `smoke` job above: no frontend build, no Xvfb, no
+  # Pane launch -- only the Rust seed step and a real Secret Service.
+  keyring-unlock-forced-lock:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # #598: raised from 15 to 35 -- the branch's slowest COMPLETED run of
+    # this job is 14m21s (run 47176208701, conclusion "failure" from the
+    # Phase-2 silent-exit bug fixed by this same PR's earlier commits, not
+    # a timeout -- it ran to completion under the old 15min budget, so its
+    # duration is a real measurement), not the 13m49s success quoted in
+    # earlier handoffs. Double of 14m21s is ~28m42s; 35 leaves real
+    # headroom above that floor rather than clearing it by a few minutes.
+    # Almost all of the time (~11 of 13-14 min on every run) is apt-get
+    # install, not the keyring mechanism or the tests -- the same shared
+    # bottleneck that drove `smoke`'s own raise above.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+
+      # Matt's addition 2 (#598 rework) -- see the `smoke` job's own
+      # identical step for the full reasoning. Diagnostic only.
+      - name: Diagnostic -- Secret Service / gnome-keyring state at job start, before any setup
+        run: |
+          echo "--- gnome-keyring-daemon process count before this job touches it at all ---"
+          pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true
+          ps -eo pid,ppid,etimes,cmd 2>/dev/null | grep -i gnome-keyring | grep -v grep || echo "(no matching process)"
+          echo "--- who currently owns org.freedesktop.secrets on the session bus, if anyone ---"
+          dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets 2>&1 || echo "(no owner / query failed -- expected if nothing has touched the bus name yet)"
+          echo "--- is org.freedesktop.secrets D-Bus-activatable? ---"
+          busctl --user list-activatable-names 2>&1 | grep -i secrets || echo "(busctl unavailable, or no activatable match)"
 
       - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
         run: |
           echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
           echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
           echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
-
-      # Only what compiling the crate (and the one real credential write)
-      # needs -- no xvfb, no fonts, no frontend build, no `pane` binary:
-      # this job never launches the app.
-      - name: Install Tauri 2.x Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libxdo-dev \
-            build-essential \
-            pkg-config \
-            curl \
-            file
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -792,75 +1112,220 @@ jobs:
         with:
           workspaces: src-tauri
 
-      # Only used for the small per-attempt JSON readback below (checking
-      # seed-manifest.json's own recorded outcome) -- same `node`, same
-      # version, as the `smoke` job above, not a different toolchain.
+      # Same system deps the retired `keyring-unlock-proof` job's own
+      # identical step installed -- compiling src-tauri at all (even for
+      # `cargo test --lib`, no GUI) links against GTK/WebKit, so these
+      # are required even though this job never opens a display.
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          bash scripts/ci/apt-install.sh --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file
+
+      # Package install only here -- Phase 1 below needs an
+      # ALREADY-RUNNING daemon to exist (that's the scenario it's
+      # deliberately reproducing: the old primitive against a daemon
+      # that's already up), so this job's own first
+      # `keyring-attempt.sh start` call (inside the forced-lock proof
+      # step itself, not here) is what actually spawns it -- this step
+      # only installs the binary.
+      - name: Install gnome-keyring package
+        run: bash scripts/ci/apt-install.sh gnome-keyring
+
+      # Matt's ruling 1 -- see the `smoke` job's own identical step for
+      # the full mechanism/evidence. This job's own Phase 1 below
+      # deliberately spawns daemons directly via the real binary (never
+      # relying on D-Bus activation), so disabling activation here does
+      # not interfere with that; it only closes off the one path this
+      # job itself never uses on purpose.
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      # Matt's ruling 2 -- see the `smoke` job's own identical step.
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
+
+      # One `cargo build` up front, same reasoning as the retired
+      # `keyring-unlock-proof` job's own identical step: isolates the two
+      # phases below to the Secret Service round trip itself, not
+      # incremental-compile noise on the first attempt.
+      # Same `node`, same version, as every other job here -- used below
+      # for the small per-attempt JSON readback (seed-manifest.json's own
+      # recorded outcome), same as the retired `keyring-unlock-proof`
+      # job's identical need.
       - name: Install Node
         uses: actions/setup-node@v4
         with:
           node-version: '26'
 
-      # Same recipe as the mitigation step in the `smoke` job above (see
-      # that step's own comment for why no `dbus-launch`/`dbus-run-session`
-      # is needed on a GitHub-hosted `ubuntu-latest` runner).
-      - name: Install and start gnome-keyring (Secret Service)
-        run: |
-          sudo apt-get install -y gnome-keyring
-          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
-
-      # One `cargo build` up front so every one of the 40 attempts below
-      # compiles nothing new (the crate, and the crsqlite resource copy
-      # `tauri-build`'s build script performs, both already exist) --
-      # isolates each attempt's own timing/behavior to exactly the seed
-      # step itself and the Secret Service round trip it makes, not
-      # incremental-compile noise on attempt 1.
       - name: Pre-build the seed step once (cargo test --lib, compile only)
         working-directory: src-tauri
         run: cargo test --lib seed_journey_fixture --no-run
 
-      - name: Run the keychain-writing seed 40 times, each a fresh process
+      # The actual forced-lock proof -- both directions, one step, so the
+      # PR shows both outcomes from a single deterministic run rather
+      # than needing two separate pushes to demonstrate "fails, then
+      # passes."
+      - name: Forced-lock proof -- old primitive fails, new primitive recovers
         env:
           PANE_JOURNEY_SEED_REQUIREMENTS: openrouter-connected
         run: |
-          mkdir -p /tmp/keyring-proof-logs
-          failures=0
-          for attempt in $(seq 1 40); do
-            echo "=== keyring-unlock-proof: attempt ${attempt}/40 — fresh process ==="
+          set -uo pipefail
+          # Deliberately NOT -e: both attempts below are expected to
+          # fail or succeed on purpose -- this step decides pass/fail
+          # itself, explicitly, below.
+          #
+          # That comment was never true in practice until this line:
+          # GitHub Actions' own default shell for a `run:` step with no
+          # `shell:` key is `bash -e {0}` (confirmed on this exact job's
+          # log line, run 47176208701: `shell: /usr/bin/bash -e {0}`)
+          # -- errexit is already ON before this script's first line
+          # ever runs, and `set -uo pipefail` only ADDS `u`/`pipefail`;
+          # it never touches (and cannot remove) the `e` the shell
+          # started with. Diagnosed directly against that run: Phase 2's
+          # cleanup loop below (`remaining=$(pgrep -f gnome-keyring-daemon
+          # ... )`) is a bare assignment, not `if`/`&&`-guarded, and
+          # `pgrep` exits 1, by design, the moment it finds zero matches
+          # -- which is this loop's own SUCCESS condition, the exact
+          # state it's polling for. With `pipefail` surfacing that 1 as
+          # the whole pipeline's exit status, and `-e` silently still
+          # active, that success case killed the step with zero output
+          # between "=== Phase 2 ===" and GitHub's own generic "Process
+          # completed with exit code 1" -- same mechanism, same root
+          # cause, as scripts/ci/keyring-attempt.sh's `daemon_count()`
+          # fix above, a second independent occurrence inside this
+          # step's own inline script. `set +e` here makes the comment's
+          # original, always-intended claim literally true: every
+          # meaningful outcome in this step is already decided by hand,
+          # via `must()`/explicit `if` checks, below -- nothing depends
+          # on errexit, so nothing should be exposed to it by accident.
+          set +e
 
-            # Piece 1's own fix under test: re-assert the unlock
-            # immediately before this attempt's one keychain write.
-            echo 'foobar' | gnome-keyring-daemon --unlock >/dev/null 2>&1 || true
+          # Matt's ruling 3: no silent exits, even in a step that runs
+          # with `set +e` on purpose. The ERR trap fires independent of
+          # errexit (bash runs it on any unguarded command's nonzero
+          # exit, regardless of `-e`) -- so if something here fails in a
+          # way `must()`/the explicit `if` checks below don't already
+          # name, it's still printed, not swallowed by `set +e` into
+          # total silence (which would be worse than the old silent
+          # *death*: a silent *continue* into a later phase run against
+          # state nothing confirmed).
+          trap 'echo "⚠️  non-fatal (set +e by design): line ${LINENO} (${BASH_COMMAND}) returned nonzero -- printed so nothing here fails invisibly; see must()/explicit checks below for this step'"'"'s real pass/fail logic." >&2' ERR
 
+          lock_collection() {
+            dbus-send --session --print-reply \
+              --dest=org.freedesktop.secrets \
+              /org/freedesktop/secrets \
+              org.freedesktop.Secret.Service.Lock \
+              array:objpath:/org/freedesktop/secrets/aliases/default
+          }
+
+          # attempt_write succeeds only if BOTH the cargo test process
+          # exits 0 AND the capability outcome it records is "ok" --
+          # seed_journey_fixture treats a keychain-write failure as a
+          # WARNING, not a panic (so other seeded state still gets
+          # written), so the process itself exits 0 even when the
+          # Secret Service write failed. The recorded outcome in
+          # seed-manifest.json is the real signal, same as the retired
+          # keyring-unlock-proof job's own 40-attempt loop checked it.
+          attempt_write() {
             rm -rf "$PANE_TEST_ROOT"
             mkdir -p "$PANE_TEST_ROOT"
-
-            log="/tmp/keyring-proof-logs/attempt-${attempt}.log"
-            if (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture) > "$log" 2>&1; then
-              outcome=$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('${PANE_TEST_ROOT}/seed-manifest.json','utf8')).outcomes['openrouter-connected'].status)")
-              if [ "$outcome" = "ok" ]; then
-                echo "✅ attempt ${attempt}: ok"
-              else
-                echo "❌ attempt ${attempt}: seed test passed but capability outcome was \"${outcome}\", not \"ok\" -- see ${log}"
-                failures=$((failures + 1))
-              fi
-            else
-              echo "❌ attempt ${attempt}: cargo test failed -- see ${log}"
-              tail -40 "$log"
-              failures=$((failures + 1))
+            if ! (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture) > /tmp/forced-lock-attempt.log 2>&1; then
+              return 1
             fi
-          done
-          echo "=== keyring-unlock-proof: ${failures}/40 attempts failed ==="
-          if [ "$failures" -ne 0 ]; then
-            echo "❌ keyring-unlock-proof: ${failures} of 40 attempts failed -- see the per-attempt logs above and the uploaded artifact. Not rerunning until diagnosed (process rule)."
+            outcome=$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('${PANE_TEST_ROOT}/seed-manifest.json','utf8')).outcomes['openrouter-connected'].status)" 2>>/tmp/forced-lock-attempt.log)
+            [ "$outcome" = "ok" ]
+          }
+
+          # This step runs without `set -e` (both Phase 1/Phase 2
+          # attempt_write calls are expected to fail or succeed on
+          # purpose, decided explicitly below) -- so every
+          # keyring-attempt.sh call here checks its own exit code by
+          # hand; nothing is allowed to fail silently and let a later
+          # phase run against a daemon that was never actually ready.
+          must() {
+            if ! "$@"; then
+              echo "❌ forced-lock proof: \`$*\` failed -- aborting before any later phase runs against an uncertain keyring state."
+              exit 1
+            fi
+          }
+
+          echo "=== bootstrap: spawn the ALREADY-RUNNING daemon Phase 1 needs to reproduce the old bug against ==="
+          must bash scripts/ci/keyring-attempt.sh start
+
+          echo "=== Phase 1: force-lock, then the OLD primitive (expected to FAIL) -- UNCHANGED from #595 ==="
+          lock_collection
+          echo 'foobar' | gnome-keyring-daemon --unlock >/dev/null 2>&1 || true
+          if attempt_write; then
+            echo "❌ forced-lock proof: the OLD primitive (gnome-keyring-daemon --unlock, no --replace) unexpectedly recovered a forced-locked collection (outcome recorded \"ok\")."
+            echo "   This would make the test vacuous (hard stop condition) -- see the uploaded forced-lock-attempt.log."
+            cat /tmp/forced-lock-attempt.log
             exit 1
           fi
-          echo "✅ keyring-unlock-proof: 0/40 attempts failed"
+          if ! grep -q "Cannot create an item in a locked collection" /tmp/forced-lock-attempt.log; then
+            echo "❌ forced-lock proof: the OLD primitive's write failed, but not with the #595 error -- cause unknown, not assumed. See the uploaded forced-lock-attempt.log."
+            cat /tmp/forced-lock-attempt.log
+            exit 1
+          fi
+          echo "✅ Phase 1: old primitive failed as expected -- \"Cannot create an item in a locked collection\" reproduced on demand, deterministically."
 
-      - name: Upload per-attempt logs
+          echo "=== Phase 2: kill every gnome-keyring-daemon process, confirm zero, spawn fresh with --unlock, write (expected to PASS) -- #598 rework ==="
+          # No RPC-against-a-possibly-wrong-listener in this phase at
+          # all. Note Phase 1's OLD primitive (the bare `echo 'foobar' |
+          # gnome-keyring-daemon --unlock` above, no --replace) is
+          # deliberately the #595 bug itself -- per
+          # scripts/ci/keyring-attempt.sh's own header, that exact call
+          # spawns an UNTRACKED second daemon process, so a plain
+          # `keyring-attempt.sh stop` (which only kills the ONE pid it
+          # tracked from the bootstrap) would not be enough here. This
+          # phase kills every matching process directly, confirms the
+          # real count reaches 0, THEN hands off to the real production
+          # script for the actual fresh-spawn this rework's mechanism
+          # depends on.
+          pkill -f gnome-keyring-daemon 2>/dev/null || true
+          cleaned=0
+          for _ in $(seq 1 20); do
+            # `|| true` here is the same fix as scripts/ci/keyring-attempt.sh's
+            # daemon_count() (commit 28aa4df): under this step's own
+            # `pipefail`, pgrep's documented exit-1-on-no-match would
+            # otherwise surface as this bare assignment's own exit
+            # status the instant cleanup actually succeeds -- its own
+            # SUCCESS condition. `set +e` above already stops that from
+            # killing the script, but without `|| true` it would still
+            # fire the new ERR trap on every successful reap, which is
+            # noise, not evidence, for an outcome this loop's own `if`
+            # below already reports correctly.
+            remaining=$(pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true)
+            if [ "$remaining" -eq 0 ]; then cleaned=1; break; fi
+            sleep 0.1
+          done
+          if [ "$cleaned" -ne 1 ]; then
+            echo "❌ forced-lock proof: gnome-keyring-daemon process(es) remained after killing everything -- cannot start Phase 2 clean."
+            ps -eo pid,ppid,etimes,cmd | grep -i gnome-keyring | grep -v grep || true
+            exit 1
+          fi
+          rm -f "${KEYRING_ATTEMPT_PID_FILE:-/tmp/keyring-attempt-daemon.pid}"
+          echo "✅ confirmed 0 gnome-keyring-daemon processes before Phase 2's fresh spawn."
+          must bash scripts/ci/keyring-attempt.sh start
+          if ! attempt_write; then
+            echo "❌ forced-lock proof: a brand-new keyring (scripts/ci/keyring-attempt.sh) did NOT recover the collection -- the fix does not work. See the uploaded forced-lock-attempt.log."
+            cat /tmp/forced-lock-attempt.log
+            exit 1
+          fi
+          echo "✅ Phase 2: a fresh, newly-created keyring served the write with no forced-lock recovery needed at all -- credential write succeeded (outcome \"ok\"). Both directions proven in this one run."
+          must bash scripts/ci/keyring-attempt.sh stop
+
+      - name: Upload forced-lock proof log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: keyring-unlock-proof-logs
-          path: /tmp/keyring-proof-logs/*
+          name: keyring-forced-lock-proof-log
+          path: /tmp/forced-lock-attempt.log
           retention-days: 14
           if-no-files-found: warn

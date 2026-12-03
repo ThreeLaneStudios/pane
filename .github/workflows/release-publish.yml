@@ -139,10 +139,14 @@ jobs:
             src-tauri
             src-gateway
 
+      # CI reliability PR, piece (c): calls the ONE shared
+      # scripts/ci/apt-install.sh (retries + a per-connection timeout on
+      # both apt-get calls) instead of a bare apt-get update/install
+      # pair -- see that script's own header for the traced slow-mirror
+      # incidents this fixes (#586: 203 kB/s and 53.2 kB/s installs).
       - name: Install Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          bash scripts/ci/apt-install.sh \
             build-essential \
             dpkg-dev \
             libayatana-appindicator3-dev \

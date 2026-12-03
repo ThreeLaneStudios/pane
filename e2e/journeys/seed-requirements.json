@@ -1,3 +1,4 @@
 {
-  "generate-an-image": ["openrouter-connected"]
+  "generate-an-image": ["openrouter-connected"],
+  "notifications": ["due-tasks-seeded"]
 }

@@ -125,6 +125,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Matt's addition 2 (#598 rework) -- see e2e-linux.yml's `smoke`
+      # job's own identical step for the full reasoning. Diagnostic only,
+      # no pass/fail effect.
+      - name: Diagnostic -- Secret Service / gnome-keyring state at job start, before any setup
+        run: |
+          echo "--- gnome-keyring-daemon process count before this job touches it at all ---"
+          pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true
+          ps -eo pid,ppid,etimes,cmd 2>/dev/null | grep -i gnome-keyring | grep -v grep || echo "(no matching process)"
+          echo "--- who currently owns org.freedesktop.secrets on the session bus, if anyone ---"
+          dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets 2>&1 || echo "(no owner / query failed -- expected if nothing has touched the bus name yet)"
+          echo "--- is org.freedesktop.secrets D-Bus-activatable? ---"
+          busctl --user list-activatable-names 2>&1 | grep -i secrets || echo "(busctl unavailable, or no activatable match)"
+
       # ---------------------------------------------------------------
       # Install/build/seed/launch -- duplicated from e2e-linux.yml by
       # design (see this file's header comment). Keep these steps in
@@ -137,10 +150,15 @@ jobs:
           echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
           echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
 
+      # CI reliability PR, piece (c): calls the ONE shared
+      # scripts/ci/apt-install.sh (retries + a per-connection timeout
+      # on both apt-get calls -- see that script's own header for the
+      # traced slow-mirror incidents this fixes) instead of a bare
+      # apt-get update/install pair. Every dependency-install step in
+      # this repo now goes through this same script.
       - name: Install Tauri 2.x Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash scripts/ci/apt-install.sh --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libxdo-dev \
@@ -225,14 +243,26 @@ jobs:
             echo "❌ mock OpenRouter did not report a port after 10s"; cat /tmp/mock-openrouter.log; exit 1
           fi
 
-      # #470 PR 4 (generate-an-image): see e2e-linux.yml's own identical
-      # step for the full reasoning (duplicated here by this file's own
-      # design). Started once for the whole job -- covers every
-      # per-journey reseed inside run-journeys-isolated.sh below.
-      - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
-        run: |
-          sudo apt-get install -y gnome-keyring
-          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+      # #598 rework: no standing job-level daemon -- see e2e-linux.yml's
+      # `smoke` job's own identical step for the full reasoning
+      # (duplicated here by this file's own design). Package install
+      # only; the daemon is spawned fresh per attempt inside
+      # scripts/ci/run-journeys-isolated.sh's own loop (see
+      # scripts/ci/keyring-attempt.sh).
+      - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
+        run: bash scripts/ci/apt-install.sh gnome-keyring
+
+      # Matt's ruling 1 (#598 follow-up) -- see e2e-linux.yml's `smoke`
+      # job's own identical step for the full mechanism/evidence
+      # (duplicated here by this file's own design, same as the install
+      # step above it).
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      # Matt's ruling 2 -- see e2e-linux.yml's `smoke` job's own identical
+      # step.
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
 
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
       # starts clean"): Xvfb is started ONCE, here, and stays up for the
@@ -276,11 +306,27 @@ jobs:
       # manifest.json as the LAST line of a journey that completed every
       # step. Skip decisions below key off that file's presence, not off
       # this step's exit code.
+      # CI reliability PR, piece (a): fixed the `set -e`-vs-`exit 0`
+      # masking bug Reed traced on #572 -- under GitHub Actions' default
+      # shell (`bash -e {0}`), a failing `bash scripts/ci/run-journeys-isolated.sh`
+      # used to abort this step's shell BEFORE it ever reached the
+      # `code=$?`/`echo`/`exit 0` lines below, exactly the way `set -e`
+      # stops on any non-zero command. The `|| code=$?` on the next line
+      # catches the script's exit code AS A SHELL-LEVEL CONDITIONAL
+      # (not via `continue-on-error:`, which only controls whether the
+      # JOB continues past a failed STEP -- it does not let later `run:`
+      # lines in the SAME step execute after an earlier one fails under
+      # `set -e`, so it could never get this step to its own `exit 0`).
+      # Confirmed this is the exact cause of run 46703864906's silent
+      # bump-time report (CI reliability PR, piece (b)): generate-an-image
+      # failed that run (unrelated Secret Service/D-Bus flake, not this
+      # PR's to fix), run-journeys-isolated.sh's own `overall_exit` was 1,
+      # and this step died on that exit code before recording anything --
+      # the same one-fault cascade Reed named on #572, here at bump time.
       - name: Run every journey (fresh app + fresh seed per journey and per retry -- §25.13 rule 13)
         run: |
-          bash scripts/ci/run-journeys-isolated.sh
-          code=$?
-          echo "run-journeys-isolated.sh exit code: ${code} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read in the next step)"
+          bash scripts/ci/run-journeys-isolated.sh || code=$?
+          echo "run-journeys-isolated.sh exit code: ${code:-0} (informational -- the real per-journey pass/fail signal is manifest.json's presence under e2e/journeys-output/, read in the next step)"
           exit 0
 
       # ---------------------------------------------------------------
@@ -315,6 +361,7 @@ jobs:
             ["generate-an-image"]="generate-an-image"
             ["answer-a-few-questions"]="answer-a-few-questions"
             ["upload-documents"]="upload-documents"
+            ["notifications"]="notifications"
           )
 
           mkdir -p /tmp/journey-status
@@ -832,6 +879,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Matt's addition 2 (#598 rework) -- see e2e-linux.yml's `smoke`
+      # job's own identical step for the full reasoning. Diagnostic only,
+      # no pass/fail effect.
+      - name: Diagnostic -- Secret Service / gnome-keyring state at job start, before any setup
+        run: |
+          echo "--- gnome-keyring-daemon process count before this job touches it at all ---"
+          pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true
+          ps -eo pid,ppid,etimes,cmd 2>/dev/null | grep -i gnome-keyring | grep -v grep || echo "(no matching process)"
+          echo "--- who currently owns org.freedesktop.secrets on the session bus, if anyone ---"
+          dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets 2>&1 || echo "(no owner / query failed -- expected if nothing has touched the bus name yet)"
+          echo "--- is org.freedesktop.secrets D-Bus-activatable? ---"
+          busctl --user list-activatable-names 2>&1 | grep -i secrets || echo "(busctl unavailable, or no activatable match)"
+
       # ---------------------------------------------------------------
       # Install/build/seed/launch -- duplicated from the `publish` job
       # above (itself duplicated from e2e-linux.yml by design; see this
@@ -845,10 +905,15 @@ jobs:
           echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
           echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
 
+      # CI reliability PR, piece (c): calls the ONE shared
+      # scripts/ci/apt-install.sh (retries + a per-connection timeout
+      # on both apt-get calls -- see that script's own header for the
+      # traced slow-mirror incidents this fixes) instead of a bare
+      # apt-get update/install pair. Every dependency-install step in
+      # this repo now goes through this same script.
       - name: Install Tauri 2.x Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash scripts/ci/apt-install.sh --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libxdo-dev \
@@ -932,15 +997,22 @@ jobs:
             echo "❌ mock OpenRouter did not report a port after 10s"; cat /tmp/mock-openrouter.log; exit 1
           fi
 
-      # #470 PR 4 (generate-an-image): see the `publish` job's own
-      # identical step above for the full reasoning (duplicated here by
-      # this file's own design). Started once for the whole job --
-      # covers every per-journey reseed inside run-journeys-isolated.sh
-      # below.
-      - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
-        run: |
-          sudo apt-get install -y gnome-keyring
-          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+      # #598 rework: no standing job-level daemon -- see the `publish`
+      # job's own identical step above / e2e-linux.yml's `smoke` job for
+      # the full reasoning. Package install only; the daemon is spawned
+      # fresh per attempt inside scripts/ci/run-journeys-isolated.sh's
+      # own loop (see scripts/ci/keyring-attempt.sh).
+      - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
+        run: bash scripts/ci/apt-install.sh gnome-keyring
+
+      # Matt's ruling 1 -- see the `publish` job's own identical step
+      # above / e2e-linux.yml's `smoke` job for the full reasoning.
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      # Matt's ruling 2 -- see the `publish` job's own identical step.
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
 
       # #470 Coverage PR 1 fix pass 1 -- see the `publish` job's own
       # "Start virtual display (Xvfb)" step above for the full reasoning.
@@ -974,11 +1046,15 @@ jobs:
       # every journey (and every retry of it) here gets a freshly
       # started Pane process and a freshly seeded fixture -- §25.13 rule
       # 13.
+      # CI reliability PR, piece (a): same fix, same cause, as the
+      # `publish` job's own identical step above -- see that step's own
+      # comment for the full reasoning (Reed's #572 trace; confirmed as
+      # the direct cause of run 46703864906's silent bump-time report,
+      # CI reliability PR piece (b)).
       - name: Run every journey (fresh app + fresh seed per journey and per retry -- §25.13 rule 13)
         run: |
-          bash scripts/ci/run-journeys-isolated.sh
-          code=$?
-          echo "run-journeys-isolated.sh exit code: ${code} (informational -- the real per-journey pass/fail signal is read from manifest.json/failure.json under e2e/journeys-output/ in the next step)"
+          bash scripts/ci/run-journeys-isolated.sh || code=$?
+          echo "run-journeys-isolated.sh exit code: ${code:-0} (informational -- the real per-journey pass/fail signal is read from manifest.json/failure.json under e2e/journeys-output/ in the next step)"
           exit 0
 
       - name: Stop Xvfb (and any stray Pane process -- run-journeys-isolated.sh stops its own after every attempt)
@@ -1014,8 +1090,24 @@ jobs:
       # passed."; any failure is one line per failed journey naming its
       # failed step, with passing journeys NOT listed individually.
       # ---------------------------------------------------------------
+      #
+      # CI reliability PR, piece (b): `if: always()` -- this step used to
+      # have no `if:` at all, so a failure in ANY earlier step in this
+      # job (most consequentially, "Run every journey" under the piece
+      # (a) bug, run 46703864906) skipped this step entirely, which in
+      # turn skipped the PR-comment step below and starved the artifact
+      # upload -- a bump that looked green with no message at all. This
+      # step's own body is already defensive (every manifest/failure.json
+      # read is behind an `[ -f ... ]` check), so it produces a real,
+      # non-vacuous message even when `e2e/journeys-output/` is empty or
+      # missing outright (every journey glob-matched from source files on
+      # disk, not from prior output) -- the "Ensure..." step right after
+      # this one is the remaining backstop, for the case where THIS
+      # step's own script errors out before writing /tmp/bump-message.txt
+      # at all (e.g. a `node -e` crash on a malformed failure.json).
       - name: Collect per-journey pass/fail (file-glob discovery, no journey list)
         id: collect
+        if: always()
         run: |
           set -e
           : > /tmp/bump-journey-failures.txt
@@ -1070,6 +1162,28 @@ jobs:
           echo "---- bump-time journeys message ----"
           cat /tmp/bump-message.txt
 
+      # CI reliability PR, piece (b) -- "the report must never be
+      # silent": whenever /tmp/bump-message.txt doesn't exist or is
+      # empty (the `collect` step above failed outright before writing
+      # it, or was itself skipped because something even earlier in this
+      # job died, e.g. the install/build steps), write a named,
+      # honest fallback here instead of letting the comment/Discord
+      # steps below find nothing. `if: always()` -- this step's whole
+      # point is running even when everything before it in this job
+      # failed; a report that can't be built is exactly the case this
+      # step exists for.
+      - name: Ensure a bump-time message exists even if the report failed to build (piece (b) -- never silent)
+        if: always()
+        run: |
+          if [ ! -s /tmp/bump-message.txt ]; then
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "⚠️ Bump-time journeys report failed to build this run (an earlier step in this job did not complete) -- see ${RUN_URL} for the actual journey results." > /tmp/bump-message.txt
+            echo "ℹ️  /tmp/bump-message.txt was missing/empty -- wrote the fallback above instead."
+          else
+            echo "ℹ️  /tmp/bump-message.txt already has real content -- nothing to do."
+          fi
+          touch /tmp/bump-journey-failures.txt
+
       # The PR comment is the record (Matt's ruling 2) -- plain text,
       # the SAME literal message Discord's `content` gets below. A PR
       # comment can't carry an inline image without hosting it first
@@ -1077,11 +1191,17 @@ jobs:
       # into the repo, or using the Issues "attachments" API, isn't a
       # clean scripted path and isn't a write this report-only check
       # should need) -- the failing screenshot itself goes to Discord
-      # only, via a real multipart file upload (next step). Default
-      # step condition (no `if:`) -- if an earlier required step in this
-      # job failed, this step (and the ones after it) correctly don't
-      # run and don't post a misleading result.
+      # only, via a real multipart file upload (next step).
+      #
+      # CI reliability PR, piece (b): `if: always()` -- this step used
+      # to have no `if:` (so it silently never ran when an earlier step
+      # failed, piece (b)'s whole bug). The "Ensure..." step just above
+      # guarantees /tmp/bump-message.txt always has real-or-fallback
+      # content by the time this runs, so the comment it posts is never
+      # misleading -- either the real pass/fail result, or an explicit
+      # "report failed, see run" line.
       - name: Comment pass/fail result on the bump PR
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1174,14 +1294,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # CI reliability PR, piece (b): this step's own id + no `if:`
+      # change here -- it's still the plain happy-path download. What
+      # changed is every step AFTER it in this job: each now carries
+      # `if: always()` and handles this step having failed (artifact
+      # never uploaded) by falling back to a named "report failed"
+      # message, instead of the whole rest of the job silently never
+      # running (piece (b)'s bug, for the Discord side specifically).
       - name: Download bump-time message + failure manifest
+        id: download
         uses: actions/download-artifact@v4
         with:
           name: bump-journeys-message
           path: /tmp
 
       - name: Download failing screenshot(s), if any
-        if: needs.bump-journeys.outputs.failed != '0'
+        if: always() && needs.bump-journeys.outputs.failed != '0'
         uses: actions/download-artifact@v4
         with:
           name: bump-journey-failure-screenshots
@@ -1190,15 +1318,35 @@ jobs:
       # Same literal text as the PR comment -- sent as `content`, not an
       # embed field, so an all-pass run renders as exactly the one line
       # Matt's ruling 3 specifies.
+      #
+      # CI reliability PR, piece (b): `if: always()` -- runs even when
+      # the download step above failed (e.g. `bump-journeys` never
+      # uploaded the artifact at all). Falls back to a named "report
+      # failed, see run" message when /tmp/bump-message.txt isn't there
+      # to read, rather than this step itself failing and taking the
+      # rest of the job down with it (piece (b)'s whole point: never
+      # silent, on the Discord side too).
       - name: Build Discord payload (content field, same literal text as the PR comment)
+        if: always()
         run: |
-          node -e "process.stdout.write(JSON.stringify({content: require('fs').readFileSync('/tmp/bump-message.txt','utf8').trimEnd()}))" > /tmp/discord-payload.json
+          if [ -s /tmp/bump-message.txt ]; then
+            MSG=$(cat /tmp/bump-message.txt)
+          else
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            MSG="⚠️ Bump-time journeys report failed to build this run (no message artifact was found) -- see ${RUN_URL} for the actual journey results."
+          fi
+          node -e "process.stdout.write(JSON.stringify({content: process.argv[1]}))" "$MSG" > /tmp/discord-payload.json
 
       # Rebuilds the same real-screenshot-file list the removed in-job
       # step used to build inline, from the downloaded failure manifest
       # -- one path per failed journey that actually had a screenshot.
+      # `if: always()` -- same reasoning as the payload step above;
+      # already defensive (`[ -f ... ]` before every read), so it's a
+      # safe no-op (empty shot list) when the failure manifest never
+      # downloaded.
       - name: Collect downloaded screenshot file list
         id: shots
+        if: always()
         run: |
           : > /tmp/shot-list.txt
           if [ -f /tmp/bump-journey-failures.txt ]; then
@@ -1222,8 +1370,14 @@ jobs:
       # change 1's whole point -- via the shared script; see its header
       # for the exact rule. This step's own exit code IS this job's
       # redness; nothing here uses `continue-on-error`.
+      #
+      # CI reliability PR, piece (b): `if: always()` -- posts whatever
+      # `/tmp/discord-payload.json` ended up holding (the real result, or
+      # the "report failed" fallback built above) even when an earlier
+      # step in this job failed.
       - name: Post bump-time result to Discord (shared script -- see its header for the "empty is not zero" rule)
         id: discord
+        if: always()
         env:
           DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
         run: |
@@ -1231,22 +1385,38 @@ jobs:
           bash scripts/ci/post-discord-webhook.sh /tmp/discord-payload.json "${SHOTS[@]}"
 
       # #470 §25.13 PR 488 round 2, change 1 ("the PR comment also gets a
-      # line saying Discord delivery failed"): only runs when the step
-      # above actually failed (`if: failure()` -- the default, no-`if:`
-      # behaviour already skips this on success, this is just explicit).
-      # `--edit-last` replaces the SAME comment `bump-journeys`'s own
-      # "Comment pass/fail result on the bump PR" step posted (same bot
-      # identity, same token) with the original message plus one
-      # appended, named line -- not a second, separate comment.
+      # line saying Discord delivery failed"): replaces the SAME comment
+      # `bump-journeys`'s own "Comment pass/fail result on the bump PR"
+      # step posted (same bot identity, same token) with the original
+      # message plus one appended, named line -- not a second, separate
+      # comment.
+      #
+      # CI reliability PR, piece (b): condition narrowed from `failure()`
+      # to `steps.discord.outcome == 'failure'` -- `failure()` would also
+      # fire here if the EARLIER "Download bump-time message" step
+      # failed but the Discord POST above still succeeded (now possible,
+      # since that POST step is `if: always()` and falls back to a real
+      # "report failed" message rather than failing itself) -- that
+      # combination is not a Discord delivery failure and must not claim
+      # to be one. This checks the POST step's own outcome specifically.
       - name: Append "Discord delivery failed" line to the bump PR comment (failed post only)
-        if: failure()
+        if: steps.discord.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           {
-            cat /tmp/bump-message.txt
+            # CI reliability PR, piece (b): /tmp/bump-message.txt may not
+            # exist here at all (the earlier "Download bump-time message"
+            # step can fail independently of the Discord POST step this
+            # condition is keyed on) -- fall back rather than letting
+            # `cat` fail this step under `set -e`.
+            if [ -s /tmp/bump-message.txt ]; then
+              cat /tmp/bump-message.txt
+            else
+              echo "⚠️ Bump-time journeys report failed to build this run (no message artifact was found) -- see ${RUN_URL} for the actual journey results."
+            fi
             echo
             echo "⚠️ Discord delivery failed — see ${RUN_URL} for the actual HTTP status. This never blocks the bump."
           } > /tmp/bump-message-with-discord-failure.txt
