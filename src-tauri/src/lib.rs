@@ -1385,6 +1385,7 @@ pub fn run() {
             ai::mcp_connections::connection_reauth_oauth,
             ai::mcp_connections::connection_oauth_sign_in_start,
             ai::mcp_connections::connection_oauth_sign_in_cancel,
+            ai::mcp_connections::connection_oauth_sign_in_submit_pasted_client_id,
             ai::mcp_connections::connection_set_tool_label,
             ai::mcp_connections::connection_set_tool_enabled,
             ai::mcp_connections::connection_mark_tools_reviewed,

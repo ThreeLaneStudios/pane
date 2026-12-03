@@ -562,6 +562,20 @@ export async function connectionOauthSignInCancel(): Promise<boolean> {
   return invoke('connection_oauth_sign_in_cancel', {});
 }
 
+/** Design screen 7's "Continue to sign-in" submit (ruling 12's pasted
+ *  route): `connectionId` is the SAME connection `connectionOauthSignInStart`
+ *  returned as `RequiresPastedClientId`. `clientSecret` is optional — not
+ *  every service issues one. Both values go straight to the backend's
+ *  existing keychain writers; never logged, never echoed back on
+ *  failure. */
+export async function connectionOauthSignInSubmitPastedClientId(
+  connectionId: string,
+  clientId: string,
+  clientSecret: string | null,
+): Promise<ConnectionSummary> {
+  return invoke('connection_oauth_sign_in_submit_pasted_client_id', { connectionId, clientId, clientSecret });
+}
+
 export async function connectionSetToolLabel(connectionId: string, paneName: string, label: string): Promise<void> {
   return invoke('connection_set_tool_label', { connectionId, paneName, label });
 }

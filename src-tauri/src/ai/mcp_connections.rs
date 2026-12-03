@@ -820,6 +820,123 @@ pub fn connection_oauth_sign_in_cancel(pending: State<'_, mcp_oauth::PendingOAut
     pending.cancel()
 }
 
+/// Design screen 7's "Continue to sign-in" submit (ruling 12's pasted
+/// route): `connection_id` is the SAME provisional row `connection_oauth_
+/// sign_in_start` left in `RequiresPastedClientId` — by construction, that
+/// row's `oauth_meta.client_id` is still unset (that outcome is only ever
+/// reached when neither CIMD nor DCR registered one), so this never
+/// overwrites an already-registered client. Routes through `mcp_oauth::
+/// continue_pasted_oauth_sign_in` — piece 2's own DCR -> CIMD -> pasted
+/// chain's pasted branch, already built, not reimplemented here — which
+/// in turn calls `register_with_pasted_client_id` for the empty-id
+/// validation ("Paste the client ID the service gave you.", existing
+/// sanctioned copy, piece 3). `client_id`/`client_secret` are passed
+/// through to that existing path and the `secrets.rs` keychain writers it
+/// calls — never logged, never echoed into an error string, never
+/// written to `connections`/`secrets` as plaintext.
+///
+/// Same atomicity as `connection_oauth_sign_in_start`: this connection has
+/// never had a single completed sign-in by the time this command can even
+/// be called, so any outcome other than `Signed` rolls the whole
+/// connection back via `connection_delete_impl` — see this piece's own
+/// completion report for why that's a deliberate choice here, not merely
+/// inherited, and flagged as an open question.
+#[tauri::command]
+pub async fn connection_oauth_sign_in_submit_pasted_client_id(
+    app: tauri::AppHandle,
+    connection_id: String,
+    client_id: String,
+    client_secret: Option<String>,
+    db: State<'_, DbState>,
+    pending: State<'_, mcp_oauth::PendingOAuthSignIn>,
+) -> Result<ConnectionSummary, String> {
+    eprintln!(
+        "[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id called with: connection_id={}",
+        connection_id
+    );
+    connection_oauth_sign_in_submit_pasted_client_id_via(
+        db.inner(),
+        &connection_id,
+        client_id,
+        client_secret,
+        pending.inner(),
+        move |auth_url: String| {
+            let app = app.clone();
+            async move {
+                #[allow(deprecated)]
+                app.shell().open(auth_url, None).map_err(|e| format!("couldn't open the browser: {}", e))
+            }
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connection_oauth_sign_in_submit_pasted_client_id_via<F, Fut>(
+    db: &DbState,
+    connection_id: &str,
+    client_id: String,
+    client_secret: Option<String>,
+    pending: &mcp_oauth::PendingOAuthSignIn,
+    open_browser: F,
+) -> Result<ConnectionSummary, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let (name, url, origin, auth_type) = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        conn.query_row(
+            "SELECT name, url, origin, auth_type FROM connections WHERE id = ?1",
+            params![connection_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+        )
+        .map_err(|_| "Connection not found.".to_string())?
+    };
+    if auth_type != "oauth" {
+        return Err("This connection doesn't use sign-in.".to_string());
+    }
+    let oauth_meta = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        read_oauth_meta(&conn, connection_id)?
+            .ok_or_else(|| "Pane has no pinned sign-in details for this connection yet.".to_string())?
+    };
+
+    let cancel_rx = pending.install();
+    let result = mcp_oauth::continue_pasted_oauth_sign_in(
+        db,
+        connection_id,
+        &name,
+        &origin,
+        &url,
+        &oauth_meta,
+        client_id,
+        client_secret,
+        open_browser,
+        cancel_rx,
+    )
+    .await;
+    pending.clear();
+
+    if let Err(e) = result {
+        eprintln!(
+            "[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: sign-in failed for {}: {:?}",
+            connection_id, e
+        );
+        let msg = e.user_message(&name);
+        connection_delete_impl(db, connection_id).await?;
+        return Err(msg);
+    }
+
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    conn.execute(
+        "UPDATE connections SET status = 'connected', updated_at = datetime('now') WHERE id = ?1",
+        params![connection_id],
+    )
+    .map_err(|e| format!("connection_oauth_sign_in_submit_pasted_client_id: update failed: {}", e))?;
+    connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
+}
+
 /// Writes discovered tools: insert new ones at the hinted label
 /// (`label_source = 'service'`), and for EXISTING rows, update
 /// description/input_schema/content_hash in place while applying
@@ -2715,5 +2832,101 @@ mod tests {
             !pending.cancel(),
             "an attempt that concluded on its own (Refused, never cancelled) must leave the slot cleared — a later click must not falsely report a cancellation"
         );
+    }
+
+    // ── connection_oauth_sign_in_submit_pasted_client_id_via (screen 7) ─────
+
+    #[tokio::test]
+    async fn connection_oauth_sign_in_submit_pasted_client_id_via_errors_when_connection_not_found() {
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let result = connection_oauth_sign_in_submit_pasted_client_id_via(
+            &db,
+            "missing",
+            "client-1".to_string(),
+            None,
+            &pending,
+            |_: String| async { panic!("must never open the browser for a connection that doesn't exist") },
+        )
+        .await;
+        assert_eq!(result, Err("Connection not found.".to_string()));
+    }
+
+    #[tokio::test]
+    async fn connection_oauth_sign_in_submit_pasted_client_id_via_errors_when_the_connection_is_not_oauth() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "needs_reauth"); // auth_type 'api_key'
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let result = connection_oauth_sign_in_submit_pasted_client_id_via(
+            &db,
+            "c1",
+            "client-1".to_string(),
+            None,
+            &pending,
+            |_: String| async { panic!("must never open the browser for a non-oauth connection") },
+        )
+        .await;
+        assert_eq!(result, Err("This connection doesn't use sign-in.".to_string()));
+    }
+
+    #[tokio::test]
+    async fn connection_oauth_sign_in_submit_pasted_client_id_via_errors_when_no_oauth_meta_is_pinned_yet() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let result = connection_oauth_sign_in_submit_pasted_client_id_via(
+            &db,
+            "c1",
+            "client-1".to_string(),
+            None,
+            &pending,
+            |_: String| async { panic!("must never open the browser with nothing pinned") },
+        )
+        .await;
+        assert_eq!(result, Err("Pane has no pinned sign-in details for this connection yet.".to_string()));
+    }
+
+    /// Red reason: the command didn't exist, so there was no way to
+    /// prove a refused pasted-client-id attempt rolls the WHOLE
+    /// connection back — including a client secret that registration
+    /// (the pasted path's own `persist_registration_outcome` call) had
+    /// already written to the keychain before the interactive flow ever
+    /// opened a browser. Also proves the secret value never leaks into
+    /// the returned error string.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_submit_pasted_client_id_via_rolls_back_fully_when_the_service_refuses() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        write_oauth_meta(&conn, "c1", &oauth_meta_pasted_only()).unwrap();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+
+        let secret_sentinel = "super-secret-client-value-xyz";
+        let result = connection_oauth_sign_in_submit_pasted_client_id_via(
+            &db,
+            "c1",
+            "pasted-client-1".to_string(),
+            Some(secret_sentinel.to_string()),
+            &pending,
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
+                Ok(())
+            },
+        )
+        .await;
+
+        let err = result.unwrap_err();
+        assert_eq!(err, "Riverside refused the sign-in. Nothing was saved.");
+        assert!(!err.contains(secret_sentinel), "the pasted client secret must never appear in a returned error string");
+        assert_eq!(connection_count(&db), 0, "a connection that never completed ANY sign-in must not survive a refused pasted attempt");
+        assert_eq!(secret_count(&db), 0, "the client secret registration already wrote must be rolled back too");
     }
 }
