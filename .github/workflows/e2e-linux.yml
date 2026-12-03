@@ -1120,6 +1120,32 @@ jobs:
           # Deliberately NOT -e: both attempts below are expected to
           # fail or succeed on purpose -- this step decides pass/fail
           # itself, explicitly, below.
+          #
+          # That comment was never true in practice until this line:
+          # GitHub Actions' own default shell for a `run:` step with no
+          # `shell:` key is `bash -e {0}` (confirmed on this exact job's
+          # log line, run 47176208701: `shell: /usr/bin/bash -e {0}`)
+          # -- errexit is already ON before this script's first line
+          # ever runs, and `set -uo pipefail` only ADDS `u`/`pipefail`;
+          # it never touches (and cannot remove) the `e` the shell
+          # started with. Diagnosed directly against that run: Phase 2's
+          # cleanup loop below (`remaining=$(pgrep -f gnome-keyring-daemon
+          # ... )`) is a bare assignment, not `if`/`&&`-guarded, and
+          # `pgrep` exits 1, by design, the moment it finds zero matches
+          # -- which is this loop's own SUCCESS condition, the exact
+          # state it's polling for. With `pipefail` surfacing that 1 as
+          # the whole pipeline's exit status, and `-e` silently still
+          # active, that success case killed the step with zero output
+          # between "=== Phase 2 ===" and GitHub's own generic "Process
+          # completed with exit code 1" -- same mechanism, same root
+          # cause, as scripts/ci/keyring-attempt.sh's `daemon_count()`
+          # fix above, a second independent occurrence inside this
+          # step's own inline script. `set +e` here makes the comment's
+          # original, always-intended claim literally true: every
+          # meaningful outcome in this step is already decided by hand,
+          # via `must()`/explicit `if` checks, below -- nothing depends
+          # on errexit, so nothing should be exposed to it by accident.
+          set +e
 
           lock_collection() {
             dbus-send --session --print-reply \
