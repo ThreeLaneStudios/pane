@@ -4,7 +4,21 @@
 
   Design screens 3 (connected, tools + activity), 4 (needs_reauth, "Re-
   enter the key"), 5 (error, "Pane couldn't reach X"), 6 (connected, empty
-  tools/activity), plus the Edit-address (14) and Disconnect (15) dialogs.
+  tools/activity), plus the Edit-address (14) and Disconnect (15) dialogs
+  (`connections-design.html`, build PR 2, api_key connections).
+
+  Build PR 3 piece 7, screen 9 (`signin-design.html`, #553): an oauth
+  connection's Disconnect confirmation is the SAME `ConfirmDialog` screen
+  15 already drives from this same button, branched only on
+  `detail.summary.auth_type` for the one paragraph of body copy that
+  differs — screen 9's own text names the best-effort RFC 7009
+  revocation step (`connection_delete`/`connection_delete_impl`,
+  `revoke_tokens_best_effort`, ruling 16) that an api_key connection
+  never has. That revocation never errors and is never retried from
+  here (ruling 16: a non-2xx reply, a connection failure, or no pinned
+  OAuth metadata are all logged and swallowed; ruling 6: no
+  `connection_usage_log` row for it) — this dialog's copy accordingly
+  never implies a retry step, only describes what Disconnect does.
 
   Needs_reauth/error (screens 4-5): the design shows ONLY the header +
   switch + banner for these two states, no Tools/Recent-activity section
@@ -342,6 +356,16 @@
   const visibleTools = $derived(showAllTools ? filteredTools : filteredTools.slice(0, 6));
   const counts = $derived(detail ? quickFilterCounts(detail.tools) : null);
   const showBanner = $derived(detail ? detail.summary.status === 'needs_reauth' || detail.summary.status === 'error' : false);
+
+  // Design screen 9 (`signin-design.html`, build PR 3 piece 7, #553) vs
+  // screen 15 (`connections-design.html`, build PR 2) — same dialog,
+  // branched only on auth_type for this one paragraph (see this file's
+  // header comment).
+  const disconnectMessage = $derived(
+    detail && detail.summary.auth_type === 'oauth'
+      ? `Agents lose ${detail.summary.name}'s tools right away. Pane asks ${detail.summary.name} to cancel the sign-in, removes it from your system keychain, and deletes your tool choices and activity history for this connection. This can't be undone.`
+      : "Agents lose this connection's tools right away. The key is removed from your system keychain, and your tool choices and activity history for this connection are deleted. This can't be undone.",
+  );
 </script>
 
 <div class="connection-detail" data-testid="connection-detail">
@@ -607,7 +631,7 @@
 {#if showDisconnect && detail}
   <ConfirmDialog
     title={`Disconnect ${detail.summary.name}?`}
-    message="Agents lose this connection's tools right away. The key is removed from your system keychain, and your tool choices and activity history for this connection are deleted. This can't be undone."
+    message={disconnectMessage}
     confirmLabel={disconnecting ? 'Disconnecting…' : 'Disconnect'}
     confirmColor="#DC2626"
     error={disconnectError}

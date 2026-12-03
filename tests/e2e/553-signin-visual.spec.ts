@@ -23,14 +23,19 @@ import { getTauriMockScript } from './tauri-mock';
  *     `_submit_pasted_client_id`) now exist for real (landed `9210cba`
  *     through `de45feb`) — this session's own second `describe` block
  *     below, plus `SIGNIN_SETTINGS_SEED`'s extended mock, drives them.
- *   - Session 3: screen 9 (Disconnect a sign-in connection). Reuses
- *     `connectionSummary()`/`secret()`/`setupSigninSettings()` below
- *     exactly as session 1 does for screens 2-3 — an oauth connection's
- *     Disconnect dialog is the SAME `ConfirmDialog` component PR 2's
- *     own screen 15 already drives, just opened from an oauth
- *     connection's detail page, so no new mock command should be
- *     needed; confirm this directly against `ConnectionDetail.svelte`
- *     before assuming it.
+ *   - Session 3 (this session): screen 9 (Disconnect a sign-in
+ *     connection). Reuses `connectionSummary()`/`secret()`/
+ *     `setupSigninSettings()` below exactly as session 1 does for
+ *     screens 2-3. Confirmed directly against `ConnectionDetail.svelte`:
+ *     it IS the same `ConfirmDialog` component PR 2's own screen 15
+ *     already drives (no new mock command needed — `connection_delete`
+ *     is never invoked by this screen's own test, same as screen 15's),
+ *     but NOT the same body copy — screen 9's own text names the
+ *     best-effort revocation step ("Pane asks Riverside to cancel the
+ *     sign-in") an api_key connection never has, so
+ *     `ConnectionDetail.svelte` now branches that one paragraph on
+ *     `auth_type`, same shape as `AddConnectionFlow.svelte`'s own
+ *     `created.auth_type` branch for screen 8 vs screen 13's one line.
  *
  * Harness mechanism: identical to the other two 553 visual specs —
  * `vite dev` + a mocked `window.__TAURI_INTERNALS__.invoke`, with
@@ -476,5 +481,34 @@ test.describe('#553 sign-in connections — visual (design screens 4-8, Add conn
     await page.waitForSelector('[data-testid="add-connection-done-dialog"]');
     await page.waitForSelector("text=You're signed in. Pane found 140 tools.");
     await expect(page).toHaveScreenshot('08-oauth-connected.png', { fullPage: false });
+  });
+});
+
+/** Screen 9 (piece 7 session 3, #553): an oauth connection's Disconnect
+ *  confirmation. Confirmed directly against `ConnectionDetail.svelte`
+ *  (per this describe block's own header note, and session 2's comment
+ *  above) that this is NOT the byte-identical `ConfirmDialog` message
+ *  `553-connections-visual.spec.ts`'s own screen 15 already commits —
+ *  screen 9's own copy names the best-effort revocation step
+ *  ("Pane asks Riverside to cancel the sign-in") an api_key connection
+ *  never has, so no new mock command is needed (`connection_delete`
+ *  is never invoked by this test — same as screen 15's own test, which
+ *  only opens the dialog and screenshots it, never confirms), but the
+ *  dialog's BODY TEXT is a real, auth_type-branched difference. */
+test.describe('#553 sign-in connections — visual (design screen 9, Disconnect)', () => {
+  test('9. Disconnect a sign-in connection', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await freezeClock(page);
+    await setupSigninSettings(page, {
+      connections: [connectionSummary()],
+    });
+    await page.click('[data-testid="connection-row"]');
+    await page.waitForSelector('[data-testid="disconnect-btn"]');
+    await page.click('[data-testid="disconnect-btn"]');
+    await page.waitForSelector('text=Disconnect Riverside?');
+    await page.waitForSelector(
+      "text=Agents lose Riverside's tools right away. Pane asks Riverside to cancel the sign-in, removes it from your system keychain, and deletes your tool choices and activity history for this connection. This can't be undone.",
+    );
+    await expect(page).toHaveScreenshot('09-disconnect-signin.png', { fullPage: false });
   });
 });
