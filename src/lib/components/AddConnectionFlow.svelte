@@ -35,7 +35,7 @@
     connectionOauthSignInCancel,
     connectionOauthSignInSubmitPastedClientId,
   } from '$lib/api';
-  import type { SecretSummary, ConnectionSummary, ProbeOutcome, OAuthSignInOutcome } from '$lib/types';
+  import type { SecretSummary, ConnectionSummary, ProbeOutcome, OAuthSignInOutcome, OAuthSubmitOutcome } from '$lib/types';
   import { normalizeConnectionName, autoKeyNamePreview } from '$lib/connectionsHelpers';
 
   interface Props {
@@ -283,39 +283,59 @@
     oauthStarting = false;
   }
 
-  /** Screen 7's "Continue to sign-in" (ruling 12's pasted route). */
+  /** Screen 7's "Continue to sign-in" (ruling 12's pasted route).
+   *
+   *  Reads `OAuthSubmitOutcome` (ruling 2, screens follow-up round,
+   *  #553, 2026-12-03) — the structured outcome replaces the OLD plain
+   *  `ConnectionSummary`-on-success / bare-error-string-on-failure shape
+   *  this function used to pattern-match, including the removed
+   *  `"Connection not found."` text-sniffing workaround that used to
+   *  stand in for "did this submit roll the connection back" (see this
+   *  piece's own prior handoff). `retryable` and `connection_survived`
+   *  are two independent facts (session A mutation-tested their
+   *  independence specifically — a failure that is not retryable can
+   *  still report `connection_survived: true`) — each is read for its
+   *  own purpose below, never inferred from the other. */
   async function submitOauthClientId() {
     if (oauthSubmitting || !oauthConnectionId) return;
     oauthSubmitting = true;
     oauthClientIdError = null;
     try {
-      const summary = await connectionOauthSignInSubmitPastedClientId(
+      const outcome: OAuthSubmitOutcome = await connectionOauthSignInSubmitPastedClientId(
         oauthConnectionId,
         oauthClientId.trim(),
         oauthClientSecret.trim() ? oauthClientSecret.trim() : null,
       );
-      await completeWithSummary(summary);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      if (message === 'Connection not found.') {
-        // Defensive (SOUL.md §5): ruling 1 only names TWO failure shapes
-        // as retryable-in-place on this screen (`ClientIdRejected`, and a
-        // `Refused` callback whose code is `invalid_client`/`unauthorized_
-        // client`) — but the SECOND of those shares its exact message
-        // text with every other, non-retryable `Refused` code, which DOES
-        // roll the connection back (`SignInError::user_message`, same
-        // string either way; see this piece's own handoff). This command
-        // can only ever return "Connection not found." when THIS SAME
-        // connection_id no longer resolves to a row — i.e. a prior submit
-        // on this screen already rolled it back non-retryably. There is
-        // nothing left to retry against, so this sends the user back to
-        // start rather than resubmitting against a dead id forever.
-        resetOauthState();
-        addressError = "That sign-in attempt didn't finish. Start again.";
-        step = 'name';
+      if (outcome.kind === 'Signed') {
+        await completeWithSummary(outcome.connection);
+      } else if (outcome.retryable) {
+        // Ruling 1 (previous round, #553, 2026-12-03): a rejected or
+        // mistyped client id stays on screen 7, retryable, against the
+        // SAME connection — never rolled back to screen 1. `retryable`
+        // alone governs this screen's routing; every failure the backend
+        // marks retryable also reports `connection_survived: true`, but
+        // this branch is keyed on `retryable` itself, not derived from
+        // `connection_survived`. `outcome.message` is already the ruled
+        // copy — shown verbatim, never reformatted.
+        oauthClientIdError = outcome.message;
       } else {
-        oauthClientIdError = message;
+        // Not retryable — this exact submit against this exact connection
+        // has nothing left to retry against, whether or not the row
+        // itself survived (`connection_survived` distinguishes a genuine
+        // rollback from a defensive-only "this row was never going to
+        // work" case — see `connection_oauth_sign_in_submit_pasted_client_id_via`'s
+        // own doc comment — but either way there is no in-place retry to
+        // offer here, so both land back on screen 1). `outcome.message`
+        // is the ruled copy, shown verbatim.
+        resetOauthState();
+        addressError = outcome.message;
+        step = 'name';
       }
+    } catch (e) {
+      // Whatever's left after `OAuthSubmitOutcome` covers every named
+      // sign-in failure above — a genuinely unexpected error (e.g. a DB
+      // failure), not a sign-in outcome at all.
+      oauthClientIdError = e instanceof Error ? e.message : String(e);
     } finally {
       oauthSubmitting = false;
     }

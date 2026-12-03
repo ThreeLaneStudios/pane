@@ -77,8 +77,14 @@ const SIGNIN_SETTINGS_SEED = `
       oauthStartError: null, // string -> connection_oauth_sign_in_start rejects with this (ruling 14/4's exact copy)
       oauthStartNeverResolves: false, // screen 5: leaves the call pending so the waiting screen holds still for its screenshot
       oauthCancelCalled: false, // set true by the mock when connection_oauth_sign_in_cancel fires — proves screen 5's Cancel reaches the command
-      oauthSubmitError: null, // string -> connection_oauth_sign_in_submit_pasted_client_id rejects with this
-      oauthSubmitConnection: null, // ConnectionSummary -> connection_oauth_sign_in_submit_pasted_client_id resolves with this
+      // OAuthSubmitOutcome (ruling 2, screens follow-up round, #553,
+      // 2026-12-03) -> connection_oauth_sign_in_submit_pasted_client_id
+      // resolves with this ALWAYS (it never rejects for a named sign-in
+      // failure any more — the real command returns Ok(Failed {...}),
+      // never Err, for every named failure; only a genuinely unexpected
+      // error would reject, which this mock has no reason to model).
+      // { kind: 'Signed', connection } | { kind: 'Failed', message, retryable, connection_survived }.
+      oauthSubmitOutcome: null,
     };
 
     function summaryFor(c) { return c; }
@@ -162,8 +168,7 @@ const SIGNIN_SETTINGS_SEED = `
       }
 
       if (cmd === 'connection_oauth_sign_in_submit_pasted_client_id') {
-        if (t.oauthSubmitError) throw t.oauthSubmitError;
-        return t.oauthSubmitConnection;
+        return t.oauthSubmitOutcome;
       }
 
       return originalInvoke(cmd, args);
@@ -427,6 +432,72 @@ test.describe('#553 sign-in connections — visual (design screens 4-8, Add conn
     await page.click('[data-testid="add-connection-oauth-start-btn"]');
     await page.waitForSelector('[data-testid="add-connection-oauth-client-id-dialog"]');
     await expect(page).toHaveScreenshot('07-oauth-needs-app-id.png', { fullPage: false });
+  });
+
+  test('7b. A retryable client-id rejection stays on screen 7, not rolled back', async ({ page }) => {
+    // Ruling 1 (previous round, #553, 2026-12-03) + ruling 2 (this
+    // round): `retryable: true` is read directly off the structured
+    // `OAuthSubmitOutcome`, never inferred from the message text (the
+    // removed `"Connection not found."` workaround used to do exactly
+    // that). Not one of the nine design-shot baselines — a real-assertion
+    // proof that the wiring, not just the pixels, is correct.
+    await openAddConnectionDialog(page, {
+      oauthStartOutcome: { kind: 'RequiresPastedClientId', connection_id: 'c-riverside-provisional' },
+    });
+    await submitNameAndAddress(page);
+    await page.waitForSelector('[data-testid="add-connection-oauth-consent-dialog"]');
+    await page.click('[data-testid="add-connection-oauth-start-btn"]');
+    await page.waitForSelector('[data-testid="add-connection-oauth-client-id-dialog"]');
+    await page.fill('[data-testid="add-connection-oauth-client-id-input"]', 'wrong-id');
+    await page.evaluate(() => {
+      const t = (window as any).__PANE_SIGNIN_TEST__;
+      t.oauthSubmitOutcome = {
+        kind: 'Failed',
+        message: "Riverside didn't recognize that client ID.",
+        retryable: true,
+        connection_survived: true,
+      };
+    });
+    await page.click('[data-testid="add-connection-oauth-client-id-submit-btn"]');
+    // Still screen 7 — the error renders on the SAME dialog, never a
+    // bounce back to screen 1 (`add-connection-dialog`).
+    await page.waitForSelector('[data-testid="add-connection-oauth-client-id-error"]');
+    await expect(page.locator('[data-testid="add-connection-oauth-client-id-error"]')).toHaveText(
+      "Riverside didn't recognize that client ID.",
+    );
+    await expect(page.locator('[data-testid="add-connection-oauth-client-id-dialog"]')).toBeVisible();
+    await expect(page.locator('[data-testid="add-connection-dialog"]')).toHaveCount(0);
+  });
+
+  test('7c. A non-retryable submit failure rolls back to screen 1', async ({ page }) => {
+    // The mirror case: `retryable: false` sends the user back to screen 1
+    // (`add-connection-dialog`) with `outcome.message` shown verbatim as
+    // the address error, same destination as the OLD `"Connection not
+    // found."` text-sniffing workaround used to land on, now reached
+    // through the structured field instead of a message-text match.
+    await openAddConnectionDialog(page, {
+      oauthStartOutcome: { kind: 'RequiresPastedClientId', connection_id: 'c-riverside-provisional' },
+    });
+    await submitNameAndAddress(page);
+    await page.waitForSelector('[data-testid="add-connection-oauth-consent-dialog"]');
+    await page.click('[data-testid="add-connection-oauth-start-btn"]');
+    await page.waitForSelector('[data-testid="add-connection-oauth-client-id-dialog"]');
+    await page.fill('[data-testid="add-connection-oauth-client-id-input"]', 'some-id');
+    await page.evaluate(() => {
+      const t = (window as any).__PANE_SIGNIN_TEST__;
+      t.oauthSubmitOutcome = {
+        kind: 'Failed',
+        message: 'Connection not found.',
+        retryable: false,
+        connection_survived: false,
+      };
+    });
+    await page.click('[data-testid="add-connection-oauth-client-id-submit-btn"]');
+    // Back on screen 1 — the name/address dialog — with the outcome's own
+    // message shown verbatim as the address error, never reformatted.
+    await page.waitForSelector('[data-testid="add-connection-dialog"]');
+    await page.waitForSelector('text=Connection not found.');
+    await expect(page.locator('[data-testid="add-connection-oauth-client-id-dialog"]')).toHaveCount(0);
   });
 
   test('8. Add connection: connected', async ({ page }) => {
