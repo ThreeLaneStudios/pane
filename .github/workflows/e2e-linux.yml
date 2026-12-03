@@ -962,6 +962,21 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # Same system deps the retired `keyring-unlock-proof` job's own
+      # identical step installed -- compiling src-tauri at all (even for
+      # `cargo test --lib`, no GUI) links against GTK/WebKit, so these
+      # are required even though this job never opens a display.
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          bash scripts/ci/apt-install.sh --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file
+
       # Same recipe as the `smoke` job's own identical step -- bootstraps
       # the one daemon this job runs, through the same shared helper
       # (#595 ruling 5: no caller rolls its own).
@@ -974,6 +989,15 @@ jobs:
       # `keyring-unlock-proof` job's own identical step: isolates the two
       # phases below to the Secret Service round trip itself, not
       # incremental-compile noise on the first attempt.
+      # Same `node`, same version, as every other job here -- used below
+      # for the small per-attempt JSON readback (seed-manifest.json's own
+      # recorded outcome), same as the retired `keyring-unlock-proof`
+      # job's identical need.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
       - name: Pre-build the seed step once (cargo test --lib, compile only)
         working-directory: src-tauri
         run: cargo test --lib seed_journey_fixture --no-run
