@@ -3152,6 +3152,63 @@ mod disconnect_tests {
         assert!(!ok, "a connection failure (the same class as a timeout) must report false, never panic or propagate an error");
     }
 
+    /// Build PR 3 piece 6 finishing session (#553, 2026-12-02): a DIFFERENT
+    /// non-2xx status than the 400 above, WITH a response body (a real
+    /// revocation endpoint can reply with an error body, e.g. an RFC
+    /// 6749 §5.2 `{"error":"..."}` JSON) — proving the body's presence/
+    /// content never changes the ruling-16 outcome, only the status code
+    /// does.
+    #[tokio::test]
+    async fn revoke_token_via_returns_false_on_a_503_response_with_a_body_still_never_panicking() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/revoke")
+            .with_status(503)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"error": "temporarily_unavailable"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::new();
+        let ok = revoke_token_via(client, &format!("{}/revoke", server.url()), "refresh-tok-1", "refresh_token", "pane-client-1", None).await;
+
+        assert!(!ok, "ruling 16: a 503 (with a real error body) is still a failure to REPORT, not an error to propagate");
+        assert!(mock.matched_async().await, "the request must still have reached the endpoint exactly once");
+    }
+
+    /// Build PR 3 piece 6 finishing session (#553, 2026-12-02): a genuine
+    /// TIMEOUT — distinct from `..._returns_false_when_the_request_itself_
+    /// fails` above, which is an IMMEDIATE connection refusal (port 1),
+    /// never a timeout. `revoke_token_via` only awaits `.send()`, which
+    /// resolves once the response STATUS LINE/headers arrive — mockito's
+    /// own `with_chunked_body` callback runs AFTER headers are already
+    /// sent (confirmed experimentally: a 3-second sleep there still let
+    /// `.send()` resolve near-instantly), so it cannot produce a real
+    /// client-side timeout for this exact call shape. A bare `TcpListener`
+    /// that accepts the connection and then writes NOTHING — not even a
+    /// status line — until after the client's own timeout has already
+    /// elapsed is what actually reproduces `reqwest::Error::is_timeout()`,
+    /// the real-world cause (besides a non-2xx reply) ruling 16 names.
+    #[tokio::test]
+    async fn revoke_token_via_returns_false_on_a_timeout_never_panicking() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                // Hold the connection open, writing nothing at all, well
+                // past the client's configured timeout below.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                drop(stream);
+            }
+        });
+
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(100)).build().unwrap();
+        let ok = revoke_token_via(client, &format!("http://{}/revoke", addr), "refresh-tok-1", "refresh_token", "pane-client-1", None).await;
+
+        assert!(!ok, "a timeout must report false, never panic or propagate an error");
+    }
+
     // ── revoke_tokens_best_effort (the production wrapper) ────────────────
 
     #[tokio::test]

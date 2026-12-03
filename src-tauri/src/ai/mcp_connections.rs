@@ -1719,6 +1719,77 @@ mod tests {
         assert_eq!(usage_count, 0, "ruling 6: revocation is never logged to connection_usage_log, success or failure");
     }
 
+    /// Build PR 3 piece 6 finishing session (#553, 2026-12-02): a SECOND,
+    /// previously-untested failure branch through the SAME real
+    /// `open_guarded_connection` production path the test above already
+    /// exercises — that one fails at the TCP-connect step (a real
+    /// connection refusal, reached AFTER the scheme/hostname checks pass);
+    /// this one fails EARLIER, at the scheme check itself, before any
+    /// network attempt at all (a pinned `http://` revocation endpoint —
+    /// `open_guarded_connection` is `https`-only with no exception).
+    /// `mcp_oauth.rs`'s own `disconnect_tests` module header comment
+    /// explains why a genuine non-2xx/timeout HTTP response can't be
+    /// driven through this exact production step (`open_guarded_
+    /// connection` is `https`-only; mockito has no TLS server in this
+    /// crate's dependency set) — those two arms are proven directly
+    /// against `revoke_token_via`, the injected-client mechanism, in that
+    /// module instead. This test and the one below prove ruling 16's
+    /// "disconnect completes in full regardless" property for the OTHER
+    /// two real ways `revoke_tokens_best_effort`'s own guarded-connection
+    /// step can fail.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_delete_still_tears_down_fully_when_the_revocation_endpoint_scheme_is_refused() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        let mut meta = sample_oauth_meta("https://riverside.com");
+        meta.client_id = Some("pane-client-1".to_string());
+        meta.endpoints.revocation_endpoint = Some("http://riverside.com/revoke".to_string());
+        write_oauth_meta(&conn, "c1", &meta).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), crate::secrets::TokenExpiry::NotStated).unwrap();
+        let db = DbState::new(conn);
+
+        connection_delete_impl(&db, "c1").await.unwrap();
+
+        let conn = db.0.lock().unwrap();
+        let secrets_count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let conn_count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        let usage_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
+        assert_eq!((secrets_count, conn_count), (0, 0), "a scheme-refused revocation endpoint must never block the keychain delete or the row delete");
+        assert_eq!(usage_count, 0, "ruling 6: revocation is never logged to connection_usage_log, success or failure");
+    }
+
+    /// A THIRD distinct real failure branch: a revocation endpoint that
+    /// resolves to an address the net guard's own SSRF blocklist refuses
+    /// (link-local, same blocklist every other MCP network call in this
+    /// codebase shares) — `net_guard::hostname_precheck`'s rejection, not
+    /// the scheme check above and not a bare TCP connect failure.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_delete_still_tears_down_fully_when_the_revocation_endpoint_is_blocked_by_the_net_guard() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        let mut meta = sample_oauth_meta("https://riverside.com");
+        meta.client_id = Some("pane-client-1".to_string());
+        meta.endpoints.revocation_endpoint = Some("https://169.254.169.254/revoke".to_string());
+        write_oauth_meta(&conn, "c1", &meta).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), crate::secrets::TokenExpiry::NotStated).unwrap();
+        let db = DbState::new(conn);
+
+        connection_delete_impl(&db, "c1").await.unwrap();
+
+        let conn = db.0.lock().unwrap();
+        let secrets_count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let conn_count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        let usage_count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
+        assert_eq!((secrets_count, conn_count), (0, 0), "a net-guard-blocked revocation endpoint must never block the keychain delete or the row delete");
+        assert_eq!(usage_count, 0, "ruling 6: revocation is never logged to connection_usage_log, success or failure");
+    }
+
     // ── OAuth discovery metadata (§41.2/§41.3/§41.5, build PR 3 piece 2) ──
 
     fn sample_oauth_meta(issuer: &str) -> mcp_transport::OAuthMeta {
