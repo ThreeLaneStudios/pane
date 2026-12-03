@@ -153,14 +153,24 @@ for journey_file in e2e/journeys/*.journey.ts; do
     # daemon's own unlocked state, once lost mid-job, never recovers on
     # its own, because nothing re-asserted it — the first dismissed-prompt
     # write took down every later Secret Service write in that same job,
-    # including unrelated journeys. Re-sending the unlock to an
-    # already-unlocked collection is a documented no-op (gnome-keyring-daemon's
-    # own client/daemon split), so this is safe even when nothing is
-    # wrong. Proven with numbers in CI: the "keyring-unlock-proof" job
-    # (.github/workflows/e2e-linux.yml) runs this exact line 40 times in
-    # one job, each a fresh process, the same way this loop does.
+    # including unrelated journeys.
+    #
+    # #595 fix: this used to be a bare `echo 'foobar' |
+    # gnome-keyring-daemon --unlock`, swallowed with `|| true`. Reed's
+    # audit (docs/audits/2026-12-03-scope-595-keyring-locked-collection.md,
+    # Q2) traced that invocation to the actual bug: with neither
+    # `--replace` nor `-C`, it has no documented path back to the daemon
+    # already running from job start -- it just starts ANOTHER daemon
+    # process, and the failing job's exactly-3 orphaned
+    # `gnome-keyring-daemon` processes matched exactly 3 such invocations,
+    # 1:1. Now routed through the one shared scripts/ci/keyring-unlock.sh
+    # (direct Secret Service `Unlock()` against whichever daemon is
+    # actually running, never a new process) -- no caller rolls its own
+    # unlock. No longer swallowed with `|| true`: a real failure here is
+    # now real signal (the old bare invocation never reliably worked
+    # anyway, so there was nothing worth "falling back" past).
     if [ -n "$seed_requirements" ]; then
-      echo 'foobar' | gnome-keyring-daemon --unlock >/dev/null 2>&1 || true
+      bash scripts/ci/keyring-unlock.sh
     fi
 
     if ! (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then

@@ -236,10 +236,12 @@ jobs:
       # per-journey reseed inside run-journeys-isolated.sh below.
       # CI reliability PR, piece (c): shared script, same reasoning
       # as the "Install Tauri 2.x Linux build dependencies" step above.
+      # #595: routed through the one shared scripts/ci/keyring-unlock.sh
+      # (see e2e-linux.yml's own identical step for the full reasoning).
       - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
         run: |
           bash scripts/ci/apt-install.sh gnome-keyring
-          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+          bash scripts/ci/keyring-unlock.sh
 
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
       # starts clean"): Xvfb is started ONCE, here, and stays up for the
@@ -968,10 +970,13 @@ jobs:
       # below.
       # CI reliability PR, piece (c): shared script, same reasoning
       # as the "Install Tauri 2.x Linux build dependencies" step above.
+      # #595: routed through the one shared scripts/ci/keyring-unlock.sh
+      # (see the `publish` job's own identical step above / e2e-linux.yml
+      # for the full reasoning).
       - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
         run: |
           bash scripts/ci/apt-install.sh gnome-keyring
-          gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+          bash scripts/ci/keyring-unlock.sh
 
       # #470 Coverage PR 1 fix pass 1 -- see the `publish` job's own
       # "Start virtual display (Xvfb)" step above for the full reasoning.
