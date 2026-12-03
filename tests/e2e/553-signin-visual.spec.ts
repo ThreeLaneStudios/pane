@@ -395,4 +395,19 @@ test.describe('#553 sign-in connections — visual (design screens 4-8, Add conn
     await page.click('[data-testid="add-connection-oauth-cancel-btn"]');
     await page.waitForFunction(() => (window as any).__PANE_SIGNIN_TEST__.oauthCancelCalled === true);
   });
+
+  test('6. Add connection: sign-in did not finish', async ({ page }) => {
+    // Ruling 14's TimedOut copy, verbatim — screen 6 is screen 4's own
+    // template plus whatever message `connection_oauth_sign_in_start`
+    // rejected with; this is the one `signin-design.html`'s own image
+    // happens to show, not a second string invented for the test.
+    await openAddConnectionDialog(page, {
+      oauthStartError: "Sign-in didn't finish. The 5-minute wait ended before Riverside sent you back. Nothing was saved.",
+    });
+    await submitNameAndAddress(page);
+    await page.waitForSelector('[data-testid="add-connection-oauth-consent-dialog"]');
+    await page.click('[data-testid="add-connection-oauth-start-btn"]');
+    await page.waitForSelector('[data-testid="add-connection-oauth-error-dialog"]');
+    await expect(page).toHaveScreenshot('06-oauth-did-not-finish.png', { fullPage: false });
+  });
 });
