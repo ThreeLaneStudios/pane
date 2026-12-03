@@ -1,0 +1,263 @@
+name: pane-driver proof (#585 PR 2 of 4)
+
+# A PERMANENT CI step (unlike #590's temp proof workflow, added and
+# removed inside one PR to prove a one-off behavior -- this one stays on
+# `main`), proving `pane-driver` (`e2e/pane-driver/`) against the REAL
+# debug Pane build, never a stub or a mock of the plugin socket.
+#
+# Matt's requirement on #585 PR 2: "against the real debug build, the
+# tool lists a screen's elements, clicks one, and shows the screen
+# changed." Three states, each named in this job's own log output, so a
+# silent pass can never mean "did nothing" (the failure mode this
+# project has hit repeatedly -- #594's gate, #598's keyring proof):
+#
+#   STATE 1 -- elements listed:  `pane-driver read` against the real
+#     running app, asserted to return at least one clickable element.
+#   STATE 2 -- click performed:  `pane-driver click "title=Settings"`
+#     against the real app, asserted to return `{ok: true}`.
+#   STATE 3 -- screen verifiably changed: a screenshot taken immediately
+#     before the click and another immediately after are compared by
+#     DECODED PIXELS (`e2e/docs-template/compare-images.ts`, the same
+#     mechanism #493 established for exactly this -- see that script's
+#     own header for why a byte/git-diff comparison is not a real check:
+#     PNG encoding carries run-to-run noise that makes two screenshots of
+#     the IDENTICAL screen differ as bytes almost every run). Identical
+#     decoded pixels fails this job -- a click that cannot be shown to
+#     have done anything is unproven, not merely unremarkable.
+#
+# The click target, "title=Settings" (the sidebar's Settings icon,
+# `getByTitle('Settings')` -- the exact selector
+# `create-an-agent.journey.ts`'s own first step already uses to leave
+# Home), is a static sidebar element present regardless of seed state --
+# this job seeds only the unconditional base fixture (Scout/Juno, no
+# capability token), the same "so Pane starts past onboarding" seed call
+# `e2e-linux.yml`'s own `smoke` job already makes, needing no keyring
+# (scripts/ci/run-journeys-isolated.sh's own `openrouter-connected`/
+# `anthropic-connected` keychain writes are gated on a NON-empty
+# capability list; this job passes none) -- #598's keyring work is not
+# touched by this file.
+#
+# What this does NOT prove: a real hover. `pane-driver` has no `hover`
+# verb at all (docs/spec/testing.md §25.13 rule 26, `e2e/pane-driver/
+# cli.ts`'s own `--help` text) -- the known WebKitGTK limitation #592
+# tracks, not something this job's three states attempt to work around.
+#
+# Deliberately a NEW workflow file, not an edit to e2e-linux.yml or
+# journeys.yml -- same acknowledged-duplication convention
+# `leak-scan-proof.yml` (#585 PR 1) already states for itself: some
+# install/build steps below are copied from those files' own `smoke` job
+# rather than refactored into a shared composite action, which is out of
+# this PR's scope.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/pane-driver-proof.yml'
+      - 'e2e/pane-driver/**'
+      - 'e2e/journeys/_frame.ts'
+      - 'e2e/journeys/_fill.ts'
+      - 'e2e/journeys/_image.ts'
+      - 'e2e/helpers/screenshot.ts'
+      - 'e2e/docs-template/compare-images.ts'
+      - 'e2e/fixtures.ts'
+      - 'scripts/ci/apt-install.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  pane-driver-proof:
+    name: Prove pane-driver lists elements, clicks one, and the screen verifiably changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute test paths (PANE_TEST_MODE/ROOT/DB)
+        run: |
+          echo "PANE_TEST_MODE=1" >> "$GITHUB_ENV"
+          echo "PANE_TEST_ROOT=${RUNNER_TEMP}/pane-test-root" >> "$GITHUB_ENV"
+          echo "PANE_TEST_DB=${RUNNER_TEMP}/pane-test-root/test.db" >> "$GITHUB_ENV"
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          bash scripts/ci/apt-install.sh --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file \
+            xvfb
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build frontend (populates build/, embedded via frontendDist)
+        run: pnpm build
+
+      - name: Build Pane (debug, embedded frontend)
+        working-directory: src-tauri
+        run: cargo build --bin pane --features tauri/custom-protocol
+
+      # No capability token -- this job seeds only the unconditional base
+      # fixture (Scout/Juno). `run-journeys-isolated.sh`'s own keyring gate
+      # only spins one up when the requested capability list is non-empty;
+      # an empty (unset) PANE_JOURNEY_SEED_REQUIREMENTS needs none, so this
+      # job never touches #598's keyring mechanism at all.
+      - name: Seed journey fixture (so Pane starts past onboarding)
+        working-directory: src-tauri
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          cargo test --lib seed_journey_fixture -- --ignored --nocapture 2>&1 | tee /tmp/pane-driver-seed.log
+
+      - name: Disable GTK cursor blink (CI-wide; keeps the on-screen caret static, never touches the app)
+        run: |
+          mkdir -p "$HOME/.config/gtk-3.0"
+          cat > "$HOME/.config/gtk-3.0/settings.ini" <<'EOF'
+          [Settings]
+          gtk-cursor-blink=false
+          EOF
+
+      - name: Start virtual display (Xvfb)
+        run: |
+          Xvfb :99 -screen 0 2560x1700x24 &
+          echo $! > /tmp/xvfb.pid
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "GDK_SCALE=2" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if [ -e /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb ready on :99 after ${i}s"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ ! -e /tmp/.X11-unix/X99 ]; then
+            echo "❌ Xvfb did not start after 15s"
+            exit 1
+          fi
+
+      - name: Start Pane under Xvfb, wait for the test socket
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          rm -f /tmp/tauri-playwright.sock
+          ./src-tauri/target/debug/pane > /tmp/pane-driver-pane.log 2>&1 &
+          echo $! > /tmp/pane.pid
+          echo "Pane starting (PID $(cat /tmp/pane.pid)), waiting for test socket..."
+          for i in $(seq 1 90); do
+            if [ -e /tmp/tauri-playwright.sock ]; then
+              echo "✅ test socket ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+          if [ ! -e /tmp/tauri-playwright.sock ]; then
+            echo "❌ test socket not found after 90s"
+            tail -150 /tmp/pane-driver-pane.log
+            exit 1
+          fi
+
+      # The real proof -- three named states, an ERR trap (per the
+      # scripts/ci/ convention: prints the failing line and command), and
+      # a hard failure if the before/after screenshots decode to
+      # identical pixels (a click that cannot be shown to have done
+      # anything is unproven, not merely unremarkable).
+      - name: Run pane-driver against the real debug build (read, click, verify screen changed)
+        run: |
+          set -uo pipefail
+          trap 'echo "❌ pane-driver-proof died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
+
+          echo "=== STATE 1: read (list elements) ==="
+          if ! node e2e/pane-driver/cli.ts read > /tmp/pane-driver-read.json; then
+            echo "❌ pane-driver read failed:"; cat /tmp/pane-driver-read.json; exit 1
+          fi
+          cat /tmp/pane-driver-read.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-read.json', 'utf8'));
+            if (!d.ok) { console.error('❌ read returned ok:false -- ' + d.error); process.exit(1); }
+            const n = d.result.elements.length;
+            if (n < 1) { console.error('❌ read returned zero clickable elements -- nothing to prove STATE 2/3 against'); process.exit(1); }
+            console.log('✅ STATE 1: elements listed (' + n + ' clickable element(s), ' + d.result.elementCountTotal + ' total on screen)');
+          "
+
+          echo "=== Baseline screenshot, before the click ==="
+          if ! node e2e/pane-driver/cli.ts screenshot /tmp/pane-driver-before.png > /tmp/pane-driver-before.json; then
+            echo "❌ pane-driver screenshot (before) failed:"; cat /tmp/pane-driver-before.json; exit 1
+          fi
+          cat /tmp/pane-driver-before.json
+
+          echo "=== STATE 2: click (title=Settings -- the sidebar's Settings icon, present regardless of seed state) ==="
+          if ! node e2e/pane-driver/cli.ts click "title=Settings" > /tmp/pane-driver-click.json; then
+            echo "❌ pane-driver click failed:"; cat /tmp/pane-driver-click.json; exit 1
+          fi
+          cat /tmp/pane-driver-click.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-click.json', 'utf8'));
+            if (!d.ok) { console.error('❌ click returned ok:false -- ' + d.error); process.exit(1); }
+            console.log('✅ STATE 2: click performed (title=Settings)');
+          "
+
+          echo "=== Screenshot after the click ==="
+          if ! node e2e/pane-driver/cli.ts screenshot /tmp/pane-driver-after.png > /tmp/pane-driver-after.json; then
+            echo "❌ pane-driver screenshot (after) failed:"; cat /tmp/pane-driver-after.json; exit 1
+          fi
+          cat /tmp/pane-driver-after.json
+
+          echo "=== STATE 3: verify the screen genuinely changed (decoded-pixel compare, #493's mechanism) ==="
+          if node e2e/docs-template/compare-images.ts /tmp/pane-driver-before.png /tmp/pane-driver-after.png 2>/tmp/pane-driver-compare.err; then
+            echo "❌ pane-driver-proof: the before/after screenshots decode to IDENTICAL pixels -- the click did not verifiably change the screen. A click that cannot be shown to do anything is unproven." >&2
+            cat /tmp/pane-driver-compare.err >&2 || true
+            exit 1
+          else
+            compare_exit=$?
+            if [ "$compare_exit" -ne 1 ]; then
+              echo "❌ pane-driver-proof: compare-images.ts hard-failed (exit ${compare_exit}), not a clean 'different' result:" >&2
+              cat /tmp/pane-driver-compare.err >&2
+              exit 1
+            fi
+            cat /tmp/pane-driver-compare.err
+            echo "✅ STATE 3: screen verifiably changed (before/after screenshots decode to different pixels)"
+          fi
+
+          echo "=== pane-driver-proof: all three states proven against the real debug build ==="
+
+      - name: Stop Pane
+        if: always()
+        run: |
+          if [ -f /tmp/pane.pid ]; then
+            kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
+            rm -f /tmp/pane.pid
+          fi
+          rm -f /tmp/tauri-playwright.sock
+
+      - name: Upload before/after screenshots and the pane-driver logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pane-driver-proof
+          path: |
+            /tmp/pane-driver-before.png
+            /tmp/pane-driver-after.png
+            /tmp/pane-driver-read.json
+            /tmp/pane-driver-click.json
+            /tmp/pane-driver-seed.log
+            /tmp/pane-driver-pane.log
+          retention-days: 14
+          if-no-files-found: warn
