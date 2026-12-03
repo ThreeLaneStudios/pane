@@ -28,6 +28,12 @@ pub mod image_gen;
 // tools (`connection_tools_search`/`connection_tool_call`) dispatch into.
 pub mod mcp_connections;
 pub mod mcp_transport;
+// Build PR 3 piece 3 (#553): client registration (DCR, CIMD, pasted) —
+// the writer of `oauth_meta.client_id` and the connection's one sign-in
+// entry's `client_secret` field. Not a tool-dispatch file (no entry in
+// `secrets.rs`'s `TOOL_DISPATCH_FILES`), same category as
+// `mcp_connections.rs`/`mcp_transport.rs` above.
+pub mod mcp_oauth;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

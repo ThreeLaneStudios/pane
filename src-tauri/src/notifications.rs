@@ -89,6 +89,9 @@ struct SupabaseNotificationRow {
 /// of the six existing types) needs.
 pub const NOTIF_TYPE_AGENT_MESSAGE: &str = "agent_message";
 pub const NOTIF_TYPE_JOB_FAILED: &str = "job_failed";
+/// §41.5's Refresh bullet / ruling 8 (#553, build PR 3 piece 5): "the
+/// connection becomes `needs_reauth`, one bell notification is raised."
+pub const NOTIF_TYPE_CONNECTION_NEEDS_REAUTH: &str = "connection_needs_reauth";
 
 /// Insert a notification row into the `notifications` table.
 ///
@@ -427,6 +430,192 @@ pub fn emit_or_update_job_failed_notification<R: tauri::Runtime>(
             );
             eprintln!("[notifications] job_failed streak started for job {} (attempt {} of {})", job_id, attempt, max_attempts);
         }
+    }
+}
+
+// ─── §41.5 Refresh / ruling 8 (#553, build PR 3 piece 5): connection needs_reauth ─
+
+/// §41.5's Refresh bullet: "the connection becomes `needs_reauth`, one
+/// bell notification is raised, and nothing retries in a loop." Scoped
+/// per-CONNECTION (not per-failure, not per-streak the way
+/// `emit_or_update_job_failed_notification`'s `job_id` + `streak_started_at`
+/// key is) — deliberately the simplest shape that satisfies "exactly one
+/// notification, no retry loop": every refresh failure for a connection
+/// that is ALREADY `needs_reauth` updates this SAME row in place, never a
+/// second one, matching ruling 8's own "one `needs_reauth` status, no new
+/// column" minimalism rather than inventing a streak-id concept ruling 8
+/// doesn't ask for. (A connection that later signs in again and then fails
+/// a FUTURE refresh reuses/updates this same row rather than minting a
+/// fresh unread one — a deliberate simplification, named in `mcp_oauth.rs`'s
+/// refresh orchestration doc comment and the build PR 3 piece 5 handoff,
+/// not a gap discovered after the fact.)
+///
+/// `mcp_oauth.rs`'s `apply_refresh_failure` is this function's only
+/// caller — the exact split `emit_or_update_job_failed_notification`
+/// already establishes between the DB-dedup mechanism (here) and the
+/// caller that decides WHEN a failure happened.
+pub fn emit_or_update_connection_needs_reauth_notification<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &DbState,
+    connection_id: &str,
+    connection_name: &str,
+    reason_line: &str,
+) {
+    let idem_key = format!("connection_needs_reauth:{}", connection_id);
+    let title = format!("{} needs you to sign in again", connection_name);
+    let body = reason_line.to_string();
+
+    let existing_id: Option<String> = match db.0.lock() {
+        Ok(conn) => conn
+            .query_row("SELECT id FROM notifications WHERE idem_key = ?1", params![idem_key], |r| r.get(0))
+            .optional()
+            .unwrap_or(None),
+        Err(e) => {
+            eprintln!("[notifications] emit_or_update_connection_needs_reauth_notification: lock failed: {}", e);
+            return;
+        }
+    };
+
+    match existing_id {
+        Some(row_id) => {
+            let updated = match db.0.lock() {
+                Ok(conn) => conn
+                    .execute("UPDATE notifications SET title = ?1, body = ?2 WHERE id = ?3", params![title, body, row_id])
+                    .map_err(|e| format!("{}", e)),
+                Err(e) => Err(format!("lock failed: {}", e)),
+            };
+            if let Err(e) = updated {
+                eprintln!("[notifications] connection_needs_reauth update failed for {}: {}", connection_id, e);
+                return;
+            }
+            app.emit(
+                "pane-notification",
+                NotificationEvent {
+                    id: row_id,
+                    r#type: NOTIF_TYPE_CONNECTION_NEEDS_REAUTH.to_string(),
+                    title,
+                    body,
+                    source: "system".to_string(),
+                    created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                },
+            )
+            .ok();
+            eprintln!("[notifications] connection_needs_reauth updated in place for {}", connection_id);
+        }
+        None => {
+            process_notification(
+                app,
+                db,
+                NOTIF_TYPE_CONNECTION_NEEDS_REAUTH,
+                &title,
+                &body,
+                "system",
+                Some("connection"),
+                Some(connection_id),
+                Some(idem_key.as_str()),
+                None,
+                true,
+            );
+            eprintln!("[notifications] connection_needs_reauth raised for {}", connection_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod connection_needs_reauth_notification_tests_pr3_piece5 {
+    use super::*;
+    use crate::database::DbState;
+
+    fn make_mock_app() -> tauri::App<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build")
+    }
+
+    fn make_db() -> DbState {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        DbState::new(conn)
+    }
+
+    fn row_count_for(db: &DbState, connection_id: &str) -> i64 {
+        db.0.lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE type = 'connection_needs_reauth' AND idem_key = ?1",
+                params![format!("connection_needs_reauth:{}", connection_id)],
+                |r| r.get(0),
+            )
+            .unwrap_or(-1)
+    }
+
+    /// §41.5's "exactly one notification... and nothing retries in a
+    /// loop": three consecutive refresh failures for the SAME connection
+    /// must leave exactly one row, its copy reflecting the LATEST reason.
+    #[test]
+    fn three_consecutive_refresh_failures_leave_exactly_one_row() {
+        let db = make_db();
+        let app = make_mock_app();
+        let handle = app.handle();
+
+        emit_or_update_connection_needs_reauth_notification(handle, &db, "conn-1", "Riverside", "Riverside stopped accepting your sign-in.");
+        assert_eq!(row_count_for(&db, "conn-1"), 1, "the first failure must insert exactly one row");
+
+        emit_or_update_connection_needs_reauth_notification(handle, &db, "conn-1", "Riverside", "Riverside stopped accepting your sign-in.");
+        emit_or_update_connection_needs_reauth_notification(handle, &db, "conn-1", "Riverside", "Riverside stopped accepting your sign-in.");
+        assert_eq!(row_count_for(&db, "conn-1"), 1, "repeated failures must update the SAME row, never insert a second one — no retry-loop spam");
+
+        let (title, body): (String, String) = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT title, body FROM notifications WHERE type = 'connection_needs_reauth'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(title, "Riverside needs you to sign in again");
+        assert_eq!(body, "Riverside stopped accepting your sign-in.");
+    }
+
+    /// Two different connections each get their own row — the dedup key
+    /// is scoped per-connection, not global.
+    #[test]
+    fn two_different_connections_each_get_their_own_row() {
+        let db = make_db();
+        let app = make_mock_app();
+        let handle = app.handle();
+
+        emit_or_update_connection_needs_reauth_notification(handle, &db, "conn-1", "Riverside", "Riverside stopped accepting your sign-in.");
+        emit_or_update_connection_needs_reauth_notification(handle, &db, "conn-2", "Acme", "Acme stopped accepting your sign-in.");
+
+        assert_eq!(row_count_for(&db, "conn-1"), 1);
+        assert_eq!(row_count_for(&db, "conn-2"), 1);
+    }
+
+    /// A later failure's reason line replaces the body in place — the
+    /// user always sees the most recent explanation, not the first one.
+    #[test]
+    fn a_later_failure_updates_the_reason_line_in_place() {
+        let db = make_db();
+        let app = make_mock_app();
+        let handle = app.handle();
+
+        emit_or_update_connection_needs_reauth_notification(handle, &db, "conn-1", "Riverside", "Riverside stopped accepting your sign-in.");
+        emit_or_update_connection_needs_reauth_notification(
+            handle,
+            &db,
+            "conn-1",
+            "Riverside",
+            "Riverside's sign-in pages changed since you connected. Sign in again to confirm.",
+        );
+
+        assert_eq!(row_count_for(&db, "conn-1"), 1);
+        let body: String = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM notifications WHERE type = 'connection_needs_reauth'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, "Riverside's sign-in pages changed since you connected. Sign in again to confirm.");
     }
 }
 

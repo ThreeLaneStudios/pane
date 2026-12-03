@@ -1,14 +1,24 @@
 <!--
   AddConnectionFlow.svelte — Settings › Connections tab, Add connection
-  (§41.2, §41.6, §41.8, ADR-0071, build PR 2, #553)
+  (§41.2, §41.6, §41.8, ADR-0071, build PR 2 + build PR 3 piece 7, #553)
 
   Design screens 7 (name+address), 8 (errors), 9 (checking the address —
   same step-1 template, a grey status line in the error line's position
   per ruling 15, dialog height unchanged), 10 (paste a key), 11 (use a
-  saved secret, ruling 5), 12 (key rejected), 13 (connected). The API-key
-  branch only — OAuth (a "Sign in" button on this same screen) is PR 3's
-  addition; ruling 14's inline sign-in-not-supported line stands in for
-  it here, on step 1, never a separate screen.
+  saved secret, ruling 5), 12 (key rejected), 13 (connected) — those
+  numbers are `connections-design.html`'s own. The API-key branch.
+
+  Build PR 3 piece 7 adds `signin-design.html` screens 4-8, the OAuth
+  sub-flow entered from THIS SAME step 1 the moment `connection_probe_
+  address` answers `OAuthRequired`: 4 (consent + "Sign in with your
+  browser"), 5 (waiting on `connection_oauth_sign_in_start`'s own long
+  await), 6 (that same call's failure — same template as 4, plus
+  whatever message it returned), 7 (ruling 12's `RequiresPastedClientId`
+  pause), 8 (`Signed` — shares this file's `done` step/markup with the
+  api_key path, branched only on `created.auth_type` for the one line of
+  copy that differs). Ruling 14's old inline "doesn't support yet" notice
+  (build PR 2) is gone — replaced by this real flow, now that the three
+  commands it needs actually exist.
 
   Ruling 4: the key header/scheme (`Authorization: Bearer`) is fixed, not
   editable — the "How the key is sent" disclosure states this, it is
@@ -16,8 +26,16 @@
 -->
 <script lang="ts">
   import { tick } from 'svelte';
-  import { connectionCheckNameAndAddress, connectionProbeAddress, connectionCreate, connectionDetail } from '$lib/api';
-  import type { SecretSummary, ConnectionSummary, ProbeOutcome } from '$lib/types';
+  import {
+    connectionCheckNameAndAddress,
+    connectionProbeAddress,
+    connectionCreate,
+    connectionDetail,
+    connectionOauthSignInStart,
+    connectionOauthSignInCancel,
+    connectionOauthSignInSubmitPastedClientId,
+  } from '$lib/api';
+  import type { SecretSummary, ConnectionSummary, ProbeOutcome, OAuthSignInOutcome, OAuthSubmitOutcome } from '$lib/types';
   import { normalizeConnectionName, autoKeyNamePreview } from '$lib/connectionsHelpers';
 
   interface Props {
@@ -29,7 +47,7 @@
   }
   let { existingNames, unboundSecrets, allSecretNames = [], onDone, onCancel }: Props = $props();
 
-  type Step = 'name' | 'key' | 'done';
+  type Step = 'name' | 'key' | 'oauth-consent' | 'oauth-waiting' | 'oauth-error' | 'oauth-client-id' | 'done';
   let step = $state<Step>('name');
   let checking = $state(false);
 
@@ -37,8 +55,27 @@
   let address = $state('');
   let nameError = $state<string | null>(null);
   let addressError = $state<string | null>(null);
-  let oauthNotice = $state(false);
   let nameInput: HTMLInputElement | null = $state(null);
+
+  // Step 2 (oauth sign-in, design screens 4-8, build PR 3 piece 7, #553).
+  // `oauthConnectionId` is set once a sign-in reaches ruling 12's
+  // RequiresPastedClientId pause (screen 7) — the SAME provisional
+  // connection id every later submit/retry on that screen reuses.
+  // `connectionOauthSignInStart` itself never reuses an id — every call
+  // inserts a brand-new row (ruling 2).
+  let oauthConnectionId = $state<string | null>(null);
+  let oauthStarting = $state(false);
+  let oauthError = $state<string | null>(null);
+  let oauthClientId = $state('');
+  let oauthClientSecret = $state('');
+  let oauthClientSecretShow = $state(false);
+  let oauthClientIdError = $state<string | null>(null);
+  let oauthSubmitting = $state(false);
+  // Ruling 2's static, port-less redirect address (`PANE_STATIC_
+  // REDIRECT_URI`, `mcp_oauth.rs`) — screen 7's displayed value is this
+  // exact constant, never the live ephemeral-port address, by design
+  // (RFC 8252 §7.3's loopback port-wildcard matching).
+  const OAUTH_STATIC_REDIRECT_URI = 'http://127.0.0.1/callback';
 
   // Step 2 (key).
   let keySourceKind = $state<'new' | 'existing'>('new');
@@ -84,7 +121,6 @@
 
   async function submitNameAddress() {
     if (checking) return;
-    oauthNotice = false;
     if (!localValidate()) return;
 
     checking = true;
@@ -114,8 +150,10 @@
           creating = false;
           break;
         case 'OAuthRequired':
-          // Ruling 14: one inline line, nothing saved, no separate screen.
-          oauthNotice = true;
+          // Build PR 3 piece 7 (#553): screen 4, the real sub-flow —
+          // ruling 14's old inline notice (build PR 2) only ever stood in
+          // for this until the sign-in commands existed.
+          step = 'oauth-consent';
           break;
         case 'Unreachable':
           addressError = "Pane couldn't reach this address.";
@@ -136,27 +174,35 @@
     }
   }
 
+  /** Shared by the api_key path's `connection_create` (screen 13) and
+   *  the oauth path's `Signed`/pasted-client-id completions (screen 8) —
+   *  one function, not two copies of the same tool-stats fetch. */
+  async function completeWithSummary(summary: ConnectionSummary) {
+    created = summary;
+    try {
+      const detail = await connectionDetail(summary.id);
+      createdToolStats = {
+        reads: detail.tools.filter((t) => t.label === 'reads').length,
+        acts: detail.tools.filter((t) => t.label === 'acts').length,
+        deletes: detail.tools.filter((t) => t.label === 'deletes').length,
+        total: detail.tools.length,
+      };
+    } catch (detailErr) {
+      // Screen 8/13 still shows a sensible total even if the breakdown
+      // fetch itself fails — never block "connected"/"is connected" on a
+      // second call.
+      createdToolStats = { reads: 0, acts: 0, deletes: 0, total: summary.tool_count };
+      console.error('[AddConnectionFlow] connectionDetail (for tool breakdown) failed:', detailErr);
+    }
+    step = 'done';
+  }
+
   async function finishCreate(keySource: { kind: 'None' } | { kind: 'NewKey'; value: string } | { kind: 'ExistingSecret'; secret_id: string }) {
     creating = true;
     keyError = null;
     try {
       const summary = await connectionCreate(name.trim(), address.trim(), keySource);
-      created = summary;
-      try {
-        const detail = await connectionDetail(summary.id);
-        createdToolStats = {
-          reads: detail.tools.filter((t) => t.label === 'reads').length,
-          acts: detail.tools.filter((t) => t.label === 'acts').length,
-          deletes: detail.tools.filter((t) => t.label === 'deletes').length,
-          total: detail.tools.length,
-        };
-      } catch (detailErr) {
-        // Screen 13 still shows a sensible total even if the breakdown
-        // fetch itself fails — never block "connected" on a second call.
-        createdToolStats = { reads: 0, acts: 0, deletes: 0, total: summary.tool_count };
-        console.error('[AddConnectionFlow] connectionDetail (for tool breakdown) failed:', detailErr);
-      }
-      step = 'done';
+      await completeWithSummary(summary);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       if (step === 'key') {
@@ -166,6 +212,132 @@
       }
     } finally {
       creating = false;
+    }
+  }
+
+  /** Screen 4's "Sign in with your browser" AND screen 6's "Try again" —
+   *  the same call, re-driven from scratch (`connection_oauth_sign_in_
+   *  start` always inserts a brand-new provisional row, ruling 2; there
+   *  is nothing from a prior failed attempt to resume here). Screen 5 is
+   *  shown for this whole call's duration — it is one long await, not a
+   *  polled status. */
+  async function startOauthSignIn() {
+    if (oauthStarting) return;
+    oauthStarting = true;
+    oauthError = null;
+    step = 'oauth-waiting';
+    try {
+      const outcome: OAuthSignInOutcome = await connectionOauthSignInStart(name.trim(), address.trim());
+      if (outcome.kind === 'Signed') {
+        await completeWithSummary(outcome.connection);
+      } else {
+        // Ruling 12: not a failure — screen 7, same provisional connection.
+        oauthConnectionId = outcome.connection_id;
+        oauthClientId = '';
+        oauthClientSecret = '';
+        oauthClientSecretShow = false;
+        oauthClientIdError = null;
+        step = 'oauth-client-id';
+      }
+    } catch (e) {
+      // Ruling 14's five strings, or ruling 4's discovery-failure copy —
+      // already the exact user-facing text (`SignInError::user_message`/
+      // `OAuthDiscoveryError::user_message`), never reformatted here.
+      oauthError = e instanceof Error ? e.message : String(e);
+      step = 'oauth-error';
+    } finally {
+      oauthStarting = false;
+    }
+  }
+
+  /** Screen 5's Cancel. Fire-and-forget on purpose: the outstanding
+   *  `startOauthSignIn` await above is the one source of truth for the
+   *  step transition — it resolves with `SignInError::Cancelled`'s own
+   *  message and lands on screen 6 through that same catch block, never
+   *  a second, racing transition fired from here. */
+  async function cancelOauthSignIn() {
+    try {
+      await connectionOauthSignInCancel();
+    } catch (e) {
+      console.error('[AddConnectionFlow] connectionOauthSignInCancel failed:', e);
+    }
+  }
+
+  function backToName() {
+    step = 'name';
+    oauthError = null;
+  }
+
+  function backToOauthConsent() {
+    step = 'oauth-consent';
+    oauthClientIdError = null;
+  }
+
+  function resetOauthState() {
+    oauthConnectionId = null;
+    oauthError = null;
+    oauthClientId = '';
+    oauthClientSecret = '';
+    oauthClientSecretShow = false;
+    oauthClientIdError = null;
+    oauthStarting = false;
+  }
+
+  /** Screen 7's "Continue to sign-in" (ruling 12's pasted route).
+   *
+   *  Reads `OAuthSubmitOutcome` (ruling 2, screens follow-up round,
+   *  #553, 2026-12-03) — the structured outcome replaces the OLD plain
+   *  `ConnectionSummary`-on-success / bare-error-string-on-failure shape
+   *  this function used to pattern-match, including the removed
+   *  `"Connection not found."` text-sniffing workaround that used to
+   *  stand in for "did this submit roll the connection back" (see this
+   *  piece's own prior handoff). `retryable` and `connection_survived`
+   *  are two independent facts (session A mutation-tested their
+   *  independence specifically — a failure that is not retryable can
+   *  still report `connection_survived: true`) — each is read for its
+   *  own purpose below, never inferred from the other. */
+  async function submitOauthClientId() {
+    if (oauthSubmitting || !oauthConnectionId) return;
+    oauthSubmitting = true;
+    oauthClientIdError = null;
+    try {
+      const outcome: OAuthSubmitOutcome = await connectionOauthSignInSubmitPastedClientId(
+        oauthConnectionId,
+        oauthClientId.trim(),
+        oauthClientSecret.trim() ? oauthClientSecret.trim() : null,
+      );
+      if (outcome.kind === 'Signed') {
+        await completeWithSummary(outcome.connection);
+      } else if (outcome.retryable) {
+        // Ruling 1 (previous round, #553, 2026-12-03): a rejected or
+        // mistyped client id stays on screen 7, retryable, against the
+        // SAME connection — never rolled back to screen 1. `retryable`
+        // alone governs this screen's routing; every failure the backend
+        // marks retryable also reports `connection_survived: true`, but
+        // this branch is keyed on `retryable` itself, not derived from
+        // `connection_survived`. `outcome.message` is already the ruled
+        // copy — shown verbatim, never reformatted.
+        oauthClientIdError = outcome.message;
+      } else {
+        // Not retryable — this exact submit against this exact connection
+        // has nothing left to retry against, whether or not the row
+        // itself survived (`connection_survived` distinguishes a genuine
+        // rollback from a defensive-only "this row was never going to
+        // work" case — see `connection_oauth_sign_in_submit_pasted_client_id_via`'s
+        // own doc comment — but either way there is no in-place retry to
+        // offer here, so both land back on screen 1). `outcome.message`
+        // is the ruled copy, shown verbatim.
+        resetOauthState();
+        addressError = outcome.message;
+        step = 'name';
+      }
+    } catch (e) {
+      // Whatever's left after `OAuthSubmitOutcome` covers every named
+      // sign-in failure above — a genuinely unexpected error (e.g. a DB
+      // failure), not a sign-in outcome at all.
+      oauthClientIdError = e instanceof Error ? e.message : String(e);
+    } finally {
+      oauthSubmitting = false;
     }
   }
 
@@ -241,9 +413,6 @@
         <div class="field-hint">The service's MCP address. It must start with https.</div>
       {/if}
     </div>
-    {#if oauthNotice}
-      <div class="form-notice" data-testid="oauth-notice">This service uses sign-in, which Pane doesn't support yet.</div>
-    {/if}
     <div class="dialog-actions">
       <button class="dialog-btn cancel-btn" disabled={checking} onclick={onCancel}>Cancel</button>
       <button class="dialog-btn save-btn" disabled={checking} onclick={submitNameAddress} data-testid="add-connection-continue-btn">{checking ? 'Checking…' : 'Continue'}</button>
@@ -300,13 +469,103 @@
       <button class="dialog-btn save-btn" disabled={creating} onclick={submitKey} data-testid="add-connection-save-btn">{creating ? 'Connecting…' : 'Save and test'}</button>
     </div>
   </div>
+{:else if step === 'oauth-consent'}
+  <!-- Design screen 4 (signin-design.html), build PR 3 piece 7, #553. -->
+  <div role="dialog" aria-label="Add connection, sign in" class="dialog" tabindex="-1" onkeydown={dialogKeydown(startOauthSignIn, backToName)} data-testid="add-connection-oauth-consent-dialog">
+    <div>
+      <div class="step-label">Step 2 of 3</div>
+      <div class="dialog-title">{name} uses sign-in</div>
+    </div>
+    <div class="form-notice">Pane sends your sign-in only to {address.trim()}. That service can act as you within whatever you approve on its page.</div>
+    <div class="section-desc">Your browser opens {name}'s own sign-in page. You sign in there and approve what Pane may do. Pane never sees your password.</div>
+    <div class="dialog-actions">
+      <button class="dialog-btn cancel-btn" onclick={backToName} data-testid="add-connection-oauth-back-btn">Back</button>
+      <button class="dialog-btn save-btn" onclick={startOauthSignIn} data-testid="add-connection-oauth-start-btn">Sign in with your browser</button>
+    </div>
+  </div>
+{:else if step === 'oauth-waiting'}
+  <!-- Design screen 5. Matt's ruling 1 (screens follow-up round 2,
+       #553, 2026-12-03) drops "Open the sign-in page again" rather than
+       building it — it had no backend command behind it (none of
+       connection_oauth_sign_in_start/_cancel/_submit_pasted_client_id
+       re-opens anything) and was rendered inert, flagged in piece 7's
+       own handoff. signin-design.html's own screen 5 image is updated
+       to match (the button is gone there too, not just here). -->
+  <div role="dialog" aria-label="Add connection, waiting for sign-in" class="dialog" tabindex="-1" onkeydown={dialogKeydown(() => {}, cancelOauthSignIn)} data-testid="add-connection-oauth-waiting-dialog">
+    <div>
+      <div class="step-label">Step 2 of 3</div>
+      <div class="dialog-title">Finish signing in to {name}</div>
+    </div>
+    <div class="status-notice" role="status">Waiting for you to finish in your browser…</div>
+    <div class="section-desc">When you approve on {name}'s page, this window continues by itself. The wait ends after 5 minutes.</div>
+    <div class="dialog-actions">
+      <button class="dialog-btn cancel-btn" onclick={cancelOauthSignIn} data-testid="add-connection-oauth-cancel-btn">Cancel</button>
+      <button class="dialog-btn save-btn" disabled data-testid="add-connection-oauth-waiting-btn">Waiting…</button>
+    </div>
+  </div>
+{:else if step === 'oauth-error'}
+  <!-- Design screen 6 — screen 4's own template, plus whichever message
+       connection_oauth_sign_in_start rejected with (ruling 14's five
+       strings, or ruling 4's discovery-failure copy), verbatim. -->
+  <div role="dialog" aria-label="Add connection, sign-in did not finish" class="dialog" tabindex="-1" onkeydown={dialogKeydown(startOauthSignIn, backToName)} data-testid="add-connection-oauth-error-dialog">
+    <div>
+      <div class="step-label">Step 2 of 3</div>
+      <div class="dialog-title">{name} uses sign-in</div>
+    </div>
+    <div class="form-notice">Pane sends your sign-in only to {address.trim()}. That service can act as you within whatever you approve on its page.</div>
+    <div class="error-notice" role="alert" data-testid="add-connection-oauth-error">{oauthError}</div>
+    <div class="dialog-actions">
+      <button class="dialog-btn cancel-btn" onclick={backToName} data-testid="add-connection-oauth-back-btn">Back</button>
+      <button class="dialog-btn save-btn" onclick={startOauthSignIn} data-testid="add-connection-oauth-retry-btn">Try again</button>
+    </div>
+  </div>
+{:else if step === 'oauth-client-id'}
+  <!-- Design screen 7, ruling 12's pasted route. A rejected/mistyped id
+       (ruling 1) re-renders this SAME screen with `oauthClientIdError`
+       set — there is no separate design image for that state; screen 7's
+       own baseline is this screen's default (no-error) render. -->
+  <div role="dialog" aria-label="Add connection, paste an app ID" class="dialog" tabindex="-1" onkeydown={dialogKeydown(submitOauthClientId, backToOauthConsent)} data-testid="add-connection-oauth-client-id-dialog">
+    <div>
+      <div class="step-label">Step 2 of 3</div>
+      <div class="dialog-title">{name} needs an app ID first</div>
+    </div>
+    <div class="section-desc">This service doesn't let Pane introduce itself automatically. Create an app in the service's developer settings, then paste what it gives you.</div>
+    {#if oauthClientIdError}
+      <div class="error-notice" role="alert" data-testid="add-connection-oauth-client-id-error">{oauthClientIdError}</div>
+    {/if}
+    <div class="field">
+      <label for="add-conn-oauth-client-id">Client ID</label>
+      <input id="add-conn-oauth-client-id" type="text" placeholder="From the service's developer settings" bind:value={oauthClientId} data-testid="add-connection-oauth-client-id-input" />
+    </div>
+    <div class="field">
+      <label for="add-conn-oauth-client-secret">Client secret (if the service gave you one)</label>
+      <div class="value-row">
+        <input id="add-conn-oauth-client-secret" type={oauthClientSecretShow ? 'text' : 'password'} bind:value={oauthClientSecret} data-testid="add-connection-oauth-client-secret-input" />
+        <button type="button" aria-pressed={oauthClientSecretShow} class="show-btn" onclick={() => (oauthClientSecretShow = !oauthClientSecretShow)}>{oauthClientSecretShow ? 'Hide' : 'Show'}</button>
+      </div>
+      <div class="field-hint">Saved to your system keychain. After saving it can't be viewed again.</div>
+    </div>
+    <div class="field">
+      <label for="add-conn-oauth-redirect">Return address to enter there</label>
+      <input id="add-conn-oauth-redirect" type="text" readonly value={OAUTH_STATIC_REDIRECT_URI} data-testid="add-connection-oauth-redirect-input" />
+      <div class="field-hint">Copy this into the service's settings where it asks for a redirect or callback address.</div>
+    </div>
+    <div class="dialog-actions">
+      <button class="dialog-btn cancel-btn" disabled={oauthSubmitting} onclick={backToOauthConsent} data-testid="add-connection-oauth-client-id-back-btn">Back</button>
+      <button class="dialog-btn save-btn" disabled={oauthSubmitting} onclick={submitOauthClientId} data-testid="add-connection-oauth-client-id-submit-btn">{oauthSubmitting ? 'Connecting…' : 'Continue to sign-in'}</button>
+    </div>
+  </div>
 {:else if step === 'done' && created}
   <div role="dialog" aria-label="Add connection, connected" class="dialog" tabindex="-1" data-testid="add-connection-done-dialog">
     <div>
       <div class="step-label">Step 3 of 3</div>
       <div class="dialog-title">{created.name} is connected</div>
     </div>
-    <div class="success-notice">The key worked. Pane found {createdToolStats.total} {createdToolStats.total === 1 ? 'tool' : 'tools'}.</div>
+    <!-- Design screen 8 (oauth) vs screen 13 (api_key) differ in this
+         ONE line only — branched on `created.auth_type`, never a second
+         copy of the stats row/section-desc below, which are identical
+         text in both design images. -->
+    <div class="success-notice">{created.auth_type === 'oauth' ? `You're signed in. Pane found ${createdToolStats.total} ${createdToolStats.total === 1 ? 'tool' : 'tools'}.` : `The key worked. Pane found ${createdToolStats.total} ${createdToolStats.total === 1 ? 'tool' : 'tools'}.`}</div>
     <div class="stats-row">
       <div class="stat-card"><div class="stat-num">{createdToolStats.reads}</div><div class="stat-label">Reads</div></div>
       <div class="stat-card"><div class="stat-num amber-text">{createdToolStats.acts}</div><div class="stat-label">Acts</div></div>
@@ -437,6 +696,30 @@
     border-radius: 6px;
     font-size: 12px;
     color: #fcd34d;
+    line-height: 1.5;
+  }
+
+  /* Design screen 6's alert box (also reused, unstyled difference, for
+     screen 7's ruling-1 error state — no separate design image for
+     that). */
+  .error-notice {
+    padding: 10px 12px;
+    background: rgba(239, 68, 68, 0.08);
+    border: 1px solid rgba(239, 68, 68, 0.25);
+    border-radius: 6px;
+    font-size: 12px;
+    color: #fca5a5;
+    line-height: 1.5;
+  }
+
+  /* Design screen 5's grey "waiting" status box. */
+  .status-notice {
+    padding: 10px 12px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 6px;
+    font-size: 12px;
+    color: #c9c9d2;
     line-height: 1.5;
   }
 

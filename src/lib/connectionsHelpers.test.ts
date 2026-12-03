@@ -9,6 +9,9 @@ import {
   toolMatchesQuickFilter,
   filterTools,
   autoKeyNamePreview,
+  needsReauthListNotice,
+  oauthMetaLine,
+  oauthNeedsReauthBannerBody,
   type QuickFilter,
 } from './connectionsHelpers';
 import type { ConnectionSummary, ConnectionToolRow } from './types';
@@ -51,6 +54,8 @@ function conn(overrides: Partial<ConnectionSummary> = {}): ConnectionSummary {
     secret_name: 'GitHub token (agent)',
     tool_count: 42,
     changed_tool_count: 0,
+    oauth_signed_in_at: null,
+    oauth_expires_at: null,
     ...overrides,
   };
 }
@@ -91,6 +96,94 @@ describe('connectionBadge', () => {
   it('shows "Error" (red) for error', () => {
     const b = connectionBadge(conn({ status: 'error' }));
     expect(b.text).toBe('Error');
+  });
+
+  it('shows "Sign in again" (not "Needs key") for an oauth connection in needs_reauth (piece 7, #553)', () => {
+    const b = connectionBadge(conn({ auth_type: 'oauth', status: 'needs_reauth' }));
+    expect(b.text).toBe('Sign in again');
+  });
+
+  it('an oauth connection still shows "Needs key"\'s own colours scheme reused, not a new palette', () => {
+    const oauthBadge = connectionBadge(conn({ auth_type: 'oauth', status: 'needs_reauth' }));
+    const apiKeyBadge = connectionBadge(conn({ auth_type: 'api_key', status: 'needs_reauth' }));
+    expect(oauthBadge.bg).toBe(apiKeyBadge.bg);
+    expect(oauthBadge.border).toBe(apiKeyBadge.border);
+    expect(oauthBadge.color).toBe(apiKeyBadge.color);
+  });
+});
+
+describe('needsReauthListNotice (design screen 1, piece 7, #553)', () => {
+  it('shows the literal sign-in-ended line for an oauth connection, with no name or date', () => {
+    expect(needsReauthListNotice(conn({ auth_type: 'oauth', status: 'needs_reauth' }))).toBe(
+      'Your sign-in ended. Sign in again to use this connection',
+    );
+  });
+
+  it('keeps the existing api_key wording unchanged', () => {
+    expect(needsReauthListNotice(conn({ auth_type: 'api_key', status: 'needs_reauth' }))).toBe(
+      'Re-enter the key to use this connection',
+    );
+  });
+});
+
+describe('oauthMetaLine (design screens 2-3, piece 7, #553)', () => {
+  const now = new Date('2026-12-02T18:00:00Z');
+
+  it('screen 2 (needs_reauth): "Signed in <date> · Last used <date>", no expiry clause', () => {
+    const line = oauthMetaLine(
+      conn({
+        auth_type: 'oauth',
+        status: 'needs_reauth',
+        oauth_signed_in_at: '2026-11-23 10:00:00',
+        oauth_expires_at: '2026-11-30T12:00:00Z',
+        last_used_at: '2026-11-30 10:00:00',
+      }),
+      now,
+    );
+    expect(line).toBe('Signed in Nov 23, 2026 · Last used Nov 30, 2026');
+  });
+
+  it('screen 3 (connected): includes "Sign-in lasts until <date>" in the middle', () => {
+    const line = oauthMetaLine(
+      conn({
+        auth_type: 'oauth',
+        status: 'connected',
+        oauth_signed_in_at: '2026-12-02 10:00:00',
+        oauth_expires_at: '2026-12-09T12:00:00Z',
+        last_used_at: '2026-12-02 17:55:00',
+      }),
+      now,
+    );
+    expect(line).toBe('Signed in Dec 2, 2026 · Sign-in lasts until Dec 9, 2026 · Last used 5 minutes ago');
+  });
+
+  it('omits the sign-in-lasts-until clause when no expiry is known, without rendering "null"', () => {
+    const line = oauthMetaLine(
+      conn({ auth_type: 'oauth', status: 'connected', oauth_signed_in_at: '2026-12-02 10:00:00', oauth_expires_at: null, last_used_at: null }),
+      now,
+    );
+    expect(line).not.toContain('null');
+    expect(line).not.toContain('Sign-in lasts until');
+  });
+});
+
+describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
+  it('renders the literal shipped copy when a known expiry is available', () => {
+    const body = oauthNeedsReauthBannerBody(
+      conn({ name: 'Riverside', auth_type: 'oauth', status: 'needs_reauth', oauth_expires_at: '2026-11-30T12:00:00Z' }),
+    );
+    expect(body).toBe(
+      "Your Riverside sign-in ended on Nov 30, 2026. Agents can't use Riverside until you sign in again. Your tool choices are kept.",
+    );
+  });
+
+  it('falls back to ruling 15\'s second reason line (Matt-authorized, never invented) when no expiry is known', () => {
+    const body = oauthNeedsReauthBannerBody(
+      conn({ name: 'Riverside', auth_type: 'oauth', status: 'needs_reauth', oauth_expires_at: null }),
+    );
+    expect(body).toBe(
+      "Riverside stopped accepting your sign-in. Agents can't use Riverside until you sign in again. Your tool choices are kept.",
+    );
   });
 });
 

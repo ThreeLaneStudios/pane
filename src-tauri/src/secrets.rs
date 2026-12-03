@@ -415,28 +415,56 @@ fn secrets_delete_impl(conn: &Connection, secret_id: &str) -> Result<(), String>
 // not the "helper that returns the account string" shape that would reopen
 // the one-reader hole.
 
-/// Ruling 12: a pasted key is auto-named "<Connection name> key", colliding
-/// to " key 2", " key 3", and so on — never an error, unlike every other
-/// secret name collision in this module. Returns the first available name;
-/// the caller (`mcp_connections.rs`) passes it straight to
-/// `bind_secret_to_connection`, which still re-checks uniqueness itself
-/// (belt-and-suspenders against a race between this probe and the insert,
-/// same reasoning `name_taken` already documents for every other write
-/// path here).
-pub(crate) fn generate_unique_secret_name(conn: &Connection, connection_name: &str) -> Result<String, String> {
-    let base = format!("{} key", connection_name.trim());
+/// Shared by `generate_unique_secret_name` (ruling 12, PR 2, " key" suffix)
+/// and `generate_unique_oauth_secret_name` (ruling 11, PR 3 design rulings,
+/// " sign-in" suffix) — one function per operation (the task's own hard
+/// constraint): both public wrappers below delegate here instead of each
+/// re-implementing the same probe-then-number loop. Returns the first
+/// available "<connection_name> <suffix>" name, colliding to "<base> 2",
+/// "<base> 3", and so on — never an error, unlike every other secret name
+/// collision in this module. The caller still re-checks uniqueness itself
+/// at the actual insert (belt-and-suspenders against a race between this
+/// probe and the insert, same reasoning `name_taken` already documents for
+/// every other write path here).
+fn generate_unique_secret_name_with_suffix(
+    conn: &Connection,
+    connection_name: &str,
+    suffix: &str,
+) -> Result<String, String> {
+    let base = format!("{} {}", connection_name.trim(), suffix);
     if !name_taken(conn, &base, None)? {
         return Ok(base);
     }
     // Capped at a sane bound so a pathological run of collisions can't spin
-    // forever; 999 connections sharing one name has no realistic PR-2 case.
+    // forever; 999 connections sharing one name has no realistic case.
     for n in 2..1000 {
         let candidate = format!("{} {}", base, n);
         if !name_taken(conn, &candidate, None)? {
             return Ok(candidate);
         }
     }
-    Err("Couldn't find a free name for this key.".to_string())
+    Err(format!("Couldn't find a free name for this {}.", suffix))
+}
+
+/// Ruling 12: a pasted key is auto-named "<Connection name> key", colliding
+/// to " key 2", " key 3", and so on. Returns the first available name; the
+/// caller (`mcp_connections.rs`) passes it straight to
+/// `bind_secret_to_connection`.
+pub(crate) fn generate_unique_secret_name(conn: &Connection, connection_name: &str) -> Result<String, String> {
+    generate_unique_secret_name_with_suffix(conn, connection_name, "key")
+}
+
+/// Ruling 11 (PR 3 design rulings, #553, 2026-12-02): "The sign-in appears
+/// in the Secrets list as one row, kind 'Sign-in', auto-named '<Connection
+/// name> sign-in', with the same numbered fallback as ruling 12 of PR 2 if
+/// the name is taken." Build PR 3 piece 3's one caller is
+/// `mcp_oauth::persist_registration_outcome`, whenever a registration path
+/// (DCR or pasted) actually produced a client secret to store — CIMD and a
+/// pasted client id with no secret never call this, since there is
+/// nothing yet to put in the connection's one sign-in entry (ruling 3).
+#[allow(dead_code)] // no production caller until mcp_oauth.rs's registration flow is wired into a Tauri command (piece 4); exercised directly by this file's and mcp_oauth.rs's own tests
+pub(crate) fn generate_unique_oauth_secret_name(conn: &Connection, connection_name: &str) -> Result<String, String> {
+    generate_unique_secret_name_with_suffix(conn, connection_name, "sign-in")
 }
 
 /// §41.3: bind a freshly-pasted key to a connection, in one operation —
@@ -487,6 +515,300 @@ pub(crate) fn bind_secret_to_connection(
     Ok(())
 }
 
+/// Ruling 10 (#553, Matt, 2026-12-02): "Sign-in expiry is shown when the
+/// service states it... When the service does not state it, the line is
+/// omitted." A bare `Option<String>` can express that binary rendering
+/// decision, but it cannot tell apart the two different REASONS a value
+/// can be absent — which matters because build PR 3 piece 5's refresh
+/// path can hit either one on a token response that carries no
+/// `expires_in`: a plain absence (the service's token response simply
+/// doesn't name one — `NotStated`) versus a value that was present but
+/// unusable (`Unknown` — see `from_expires_in`'s own doc comment for the
+/// one case this guards: an `expires_in` so large that adding it to the
+/// current instant overflows `chrono`'s representable range; no
+/// `unwrap()` on that network-supplied number, ever). Both omit ruling
+/// 10's line identically (`render_date()` returns `None` for either), so
+/// this distinction has no user-visible effect today — it exists so a
+/// future consumer (or an audit) can tell "the service has never stated
+/// an expiry for this token" apart from "Pane couldn't make sense of
+/// what it was told," instead of both collapsing into one silent `None`
+/// that looks identical for two different reasons.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub(crate) enum TokenExpiry {
+    /// The service's token response named a usable `expires_in`; this is
+    /// the resulting instant, as RFC 3339.
+    At(String),
+    /// The service's token response (sign-in or a later refresh) had no
+    /// `expires_in` field at all.
+    #[default]
+    NotStated,
+    /// The service's token response DID carry an `expires_in`, but Pane
+    /// could not turn it into a usable expiry (see `from_expires_in`).
+    Unknown,
+}
+
+impl TokenExpiry {
+    /// Builds the stored shape from a token response's own `expires_in`
+    /// (seconds from now) — the ONE place this computation happens,
+    /// shared by the sign-in path (build PR 3 piece 4) and the refresh
+    /// path (piece 5), so neither recomputes it its own way. Defensive
+    /// against a hostile or buggy service's number: `Duration::try_seconds`
+    /// (not `Duration::seconds`, which panics by construction on an
+    /// out-of-range value — `TimeDelta::seconds out of bounds`, hit
+    /// directly by `i64::MAX` — before `checked_add_signed` ever gets a
+    /// chance to run) combined with `checked_add_signed`'s own overflow
+    /// check, unlike the bare `+` the sign-in path used before this
+    /// existed — an absurd `expires_in` now degrades to `Unknown`
+    /// (logged) instead of a wrapped/garbage instant presented to the
+    /// user as a real date, or a panic.
+    pub(crate) fn from_expires_in(expires_in: Option<i64>) -> Self {
+        match expires_in {
+            None => TokenExpiry::NotStated,
+            Some(secs) => match chrono::Duration::try_seconds(secs).and_then(|d| chrono::Utc::now().checked_add_signed(d)) {
+                Some(at) => TokenExpiry::At(at.to_rfc3339()),
+                None => {
+                    eprintln!(
+                        "[SECRETS] TokenExpiry::from_expires_in: expires_in={} could not be added to the current instant — recording Unknown rather than a garbage date",
+                        secs
+                    );
+                    TokenExpiry::Unknown
+                }
+            },
+        }
+    }
+
+    /// Ruling 10's binary rendering decision, in one place: `Some(date)`
+    /// when (and only when) the "Sign-in lasts until" line should show;
+    /// `None` for either reason it should not. Piece 7 calls this rather
+    /// than matching the enum directly when it renders the line, so a
+    /// third reason to omit it never needs a second matching call site.
+    /// Piece 7 wiring (#553): `connection_detail_impl` (`mcp_connections.rs`)
+    /// is the production caller, for screens 2-3's "sign-in ended on"/
+    /// "Sign-in lasts until" dates.
+    pub(crate) fn render_date(&self) -> Option<&str> {
+        match self {
+            TokenExpiry::At(date) => Some(date.as_str()),
+            TokenExpiry::NotStated | TokenExpiry::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub(crate) struct OAuthSecretBlob {
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expiry: TokenExpiry,
+}
+
+/// Ruling 3 (#553, Matt, 2026-12-02): "A client secret issued by
+/// registration is stored the same way as a pasted one — inside that
+/// connection's one sign-in entry. It gets no separate row in the Secrets
+/// list." Build PR 3 piece 3's one writer of an `oauth`-kind secret row:
+/// called once, at registration time, ONLY when a client secret actually
+/// exists to store (DCR issuing one, or the user pasting one on screen
+/// 7) — CIMD and a pasted client id with no secret never call this, so
+/// no oauth secrets row exists for those connections until piece 4
+/// creates one to hold the first access/refresh token pair. The partial
+/// unique index on `secrets.connection_id` (§41.2: "one secret per
+/// connection") is what actually enforces "one sign-in entry, never a
+/// second row" — this function relies on that constraint the exact same
+/// way `bind_secret_to_connection` already does for `api_key` rows,
+/// rather than re-checking it itself. Same keychain-write-before-DB-row,
+/// rollback-on-DB-failure shape as `bind_secret_to_connection` — one
+/// function per operation, this is that operation's `oauth`-kind sibling,
+/// not a second ad hoc write path.
+#[allow(dead_code)] // no production caller until mcp_oauth.rs's registration flow is wired into a Tauri command (piece 4); exercised directly by this file's and mcp_oauth.rs's own tests
+pub(crate) fn bind_oauth_secret_to_connection(
+    conn: &Connection,
+    secret_id: &str,
+    name: &str,
+    connection_id: &str,
+    bound_origin: &str,
+    client_secret: &str,
+) -> Result<(), String> {
+    let client_secret = trim_value(client_secret);
+    if client_secret.chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
+
+    let blob = OAuthSecretBlob { client_secret: Some(client_secret.to_string()), ..Default::default() };
+    let serialized =
+        serde_json::to_string(&blob).map_err(|e| format!("bind_oauth_secret_to_connection: serialize failed: {}", e))?;
+
+    let account = keychain_account(secret_id);
+    crate::keychain::store_password(&account, &serialized).map_err(|e| {
+        eprintln!("[SECRETS] bind_oauth_secret_to_connection: keychain store failed for {}: {}", account, e);
+        SAVE_FAILED_ERROR.to_string()
+    })?;
+
+    let insert_result = conn.execute(
+        "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+         VALUES (?1, ?2, 'oauth', ?3, ?4, datetime('now'), datetime('now'), NULL)",
+        params![secret_id, name, connection_id, bound_origin],
+    );
+
+    if let Err(e) = insert_result {
+        eprintln!(
+            "[SECRETS] bind_oauth_secret_to_connection: DB insert failed ({}), rolling back keychain entry {}",
+            e, account
+        );
+        if let Err(rollback_err) = crate::keychain::delete_password(&account) {
+            eprintln!(
+                "[SECRETS] bind_oauth_secret_to_connection: CRITICAL — keychain rollback also failed for {}: {}",
+                account, rollback_err
+            );
+        }
+        return Err(SAVE_FAILED_ERROR.to_string());
+    }
+
+    Ok(())
+}
+
+/// Test-only escape hatch, sibling to `test_keychain_entry_exists_for`
+/// below: reads back an `oauth`-kind blob's `client_secret` field without
+/// `mcp_oauth.rs`'s own tests needing to write a `"secret_` literal next
+/// to a keychain call themselves, which would trip the one-reader scan.
+/// `#[cfg(test)]`-only; proves storage actually happened without ever
+/// giving `bind_oauth_secret_to_connection`'s own return type a way to
+/// carry the value (it returns `Result<(), String>` — there is nowhere to
+/// put one).
+fn oauth_secret_blob_for(secret_id: &str) -> Option<OAuthSecretBlob> {
+    let raw = crate::keychain::get_password(&keychain_account(secret_id)).ok().flatten()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(test)]
+pub(crate) fn test_oauth_secret_blob_for(secret_id: &str) -> Option<OAuthSecretBlob> {
+    oauth_secret_blob_for(secret_id)
+}
+
+/// Build PR 3 piece 4 (#553): the ONE write for a token pair landing in
+/// the connection's one sign-in entry — ruling 5 (#553, Matt,
+/// 2026-12-02): "Token refresh replaces the stored blob in one write. No
+/// two-phase write." This function IS that one write, for both cases:
+///
+///   - **No `secrets` row yet** (CIMD or a pasted client id with no
+///     secret — `persist_registration_outcome`, piece 3, never created
+///     one for those): this is the FIRST token this connection has ever
+///     received, so a fresh row is created — same keychain-write-before-
+///     DB-row, rollback-on-DB-failure shape every other writer in this
+///     file already uses, named via `generate_unique_oauth_secret_name`
+///     (ruling 11).
+///   - **A `secrets` row already exists** (DCR or a pasted client id
+///     issued a secret — piece 3 — or this is a later refresh, piece 5):
+///     the existing blob's `client_secret` is read back and carried
+///     forward into the replacement blob, so writing a fresh token pair
+///     never silently drops a client secret a prior write already
+///     stored. The row itself is not re-inserted — only the keychain
+///     blob and `updated_at` change — preserving `secrets.id`/
+///     `created_at`/`name` exactly as piece 3 (or an earlier call to this
+///     same function) left them.
+///
+/// The partial unique index on `secrets.connection_id` (§41.2) is what
+/// actually enforces "one sign-in entry, never a second row" — this
+/// function relies on that constraint the same way `bind_oauth_secret_to_
+/// connection` already does, it does not re-check it itself.
+pub(crate) fn store_oauth_tokens(
+    conn: &Connection,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expiry: TokenExpiry,
+) -> Result<(), String> {
+    let access_token = trim_value(access_token);
+    if access_token.is_empty() {
+        return Err("Pane didn't receive an access token.".to_string());
+    }
+
+    let existing_id: Option<String> = conn
+        .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("store_oauth_tokens: lookup failed: {}", e))?;
+
+    let existing_client_secret = existing_id.as_deref().and_then(oauth_secret_blob_for).and_then(|b| b.client_secret);
+
+    let blob = OAuthSecretBlob {
+        client_secret: existing_client_secret,
+        access_token: Some(access_token.to_string()),
+        refresh_token: refresh_token.map(|s| s.to_string()),
+        expiry,
+    };
+    let serialized = serde_json::to_string(&blob).map_err(|e| format!("store_oauth_tokens: serialize failed: {}", e))?;
+
+    match existing_id {
+        Some(secret_id) => {
+            let account = keychain_account(&secret_id);
+            crate::keychain::store_password(&account, &serialized).map_err(|e| {
+                eprintln!("[SECRETS] store_oauth_tokens: keychain store failed for {}: {}", account, e);
+                SAVE_FAILED_ERROR.to_string()
+            })?;
+            conn.execute("UPDATE secrets SET updated_at = datetime('now') WHERE id = ?1", params![secret_id])
+                .map_err(|e| format!("store_oauth_tokens: touching updated_at failed: {}", e))?;
+            Ok(())
+        }
+        None => {
+            let secret_id = Uuid::new_v4().to_string();
+            let name = generate_unique_oauth_secret_name(conn, connection_name)?;
+            let account = keychain_account(&secret_id);
+            crate::keychain::store_password(&account, &serialized).map_err(|e| {
+                eprintln!("[SECRETS] store_oauth_tokens: keychain store failed for {}: {}", account, e);
+                SAVE_FAILED_ERROR.to_string()
+            })?;
+            let insert_result = conn.execute(
+                "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+                 VALUES (?1, ?2, 'oauth', ?3, ?4, datetime('now'), datetime('now'), NULL)",
+                params![secret_id, name, connection_id, bound_origin],
+            );
+            if let Err(e) = insert_result {
+                eprintln!("[SECRETS] store_oauth_tokens: DB insert failed ({}), rolling back keychain entry {}", e, account);
+                if let Err(rollback_err) = crate::keychain::delete_password(&account) {
+                    eprintln!("[SECRETS] store_oauth_tokens: CRITICAL — keychain rollback also failed for {}: {}", account, rollback_err);
+                }
+                return Err(SAVE_FAILED_ERROR.to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Build PR 3 piece 5 (#553): a second, narrower reader exactly like
+/// `value_for_connection` above — scoped to the one case `with_secret`
+/// cannot cover (the async refresh orchestration in `mcp_oauth.rs`
+/// needing the STRUCTURED blob — `refresh_token`, `client_secret`,
+/// `expiry` — not just the bearer string `value_for_connection` returns).
+/// Still never returns the raw `secret_<id>` account string, and the
+/// caller never gets a value to put anywhere but back into another
+/// `store_oauth_tokens` write or a `TokenExpiry::render_date()` check.
+/// Deliberately does NOT stamp `last_used_at` — a refresh read is not a
+/// tool "use" in the §41.6 sense `value_for_connection`'s own stamp is
+/// for, and ruling 6 keeps that distinction everywhere else in this PR.
+///
+/// `value_for_connection` below is the ONE shared bearer reader for both
+/// `api_key` and `oauth` connections — this function exists only because
+/// the refresh orchestration needs the full structured blob
+/// (`refresh_token`/`client_secret`/`expiry`), which a bearer string
+/// alone can't carry; it is not a second, parallel bearer-extraction
+/// path. If `value_for_connection`'s own oauth-blob parsing ever needs
+/// to change, this function's `oauth_secret_blob_for` call is the one
+/// other place that reads the same JSON shape — kept in sync by sharing
+/// `OAuthSecretBlob`/`oauth_secret_blob_for`, not by duplicating the
+/// `serde_json::from_str` call.
+pub(crate) fn oauth_tokens_for_connection(conn: &Connection, connection_id: &str) -> Result<Option<OAuthSecretBlob>, String> {
+    let secret_id: Option<String> = conn
+        .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("oauth_tokens_for_connection: lookup failed: {}", e))?;
+    let Some(secret_id) = secret_id else { return Ok(None) };
+    Ok(oauth_secret_blob_for(&secret_id))
+}
+
 /// §41.2/ruling 13: the connection-delete cascade — delete the keychain
 /// entry FIRST and abort if that fails (same ordering `secrets_delete_impl`
 /// already uses), then the `secrets` row. Returns `Ok(())` with no row
@@ -525,27 +847,96 @@ pub(crate) fn delete_secret_for_connection(conn: &Connection, connection_id: &st
 /// already knows which connection it is re-testing. `keychain_account`
 /// stays private; this is still the only file that ever formats a
 /// `secret_<id>` account string.
+///
+/// **Build PR 3 piece 6/7 fix session (#553/#593, 2026-12-03) — real
+/// production defect fixed here, confirmed by Reed's audit of the frozen
+/// `7982e38` tree and independently re-confirmed this session by direct
+/// read of this function's pre-fix body.** For an `oauth`-kind secret,
+/// the keychain value is `OAuthSecretBlob`'s own serialized JSON
+/// (`store_oauth_tokens` above is the one writer) — `{"access_token":
+/// ...,"refresh_token":...,"client_secret":...,"expiry":...}` — never a
+/// bare bearer string. This function used to return that raw JSON
+/// verbatim for EVERY kind, which meant every real OAuth tool call
+/// (`chat.rs`'s dispatch path, and `connection_test`'s "Test" probe —
+/// the two existing callers, both unchanged by this fix) sent
+/// `Authorization: Bearer {"access_token":...,"refresh_token":...}` —
+/// the WHOLE blob, refresh token included — instead of the bare access
+/// token. No real, spec-compliant OAuth-protected MCP server accepts
+/// that; the refresh token was also transmitted on every single tool
+/// call, a secret-exposure concern independent of the malformed-header
+/// one.
+///
+/// **Shape detection: the row's own `kind` column, not the stored
+/// value's shape.** `kind` is the authoritative, already-written record
+/// of what this row's blob IS — `store_oauth_tokens`/`bind_oauth_secret_
+/// to_connection` are the only writers of `kind = 'oauth'`, and
+/// `secrets_add_impl`/`bind_secret_to_connection` are the only writers
+/// of `kind = 'api_key'` (or any other recognised kind) — so asking
+/// "what kind of row is this" never requires guessing from the bytes.
+/// Sniffing the stored value instead (e.g. "does it parse as JSON with
+/// an `access_token` field") would be the weaker, data-dependent check:
+/// a pasted `api_key` value that happens to BE valid JSON (unlikely, but
+/// not impossible — nothing stops a user pasting a JSON blob as a plain
+/// API key) would then get mis-extracted, whereas `kind` is set once,
+/// by one writer, and never inferred from content.
+///
+/// **On a mismatch between `kind` and the stored bytes — fail loud,
+/// never silent, never fall back to the raw blob.** An `oauth`-kind row
+/// whose stored value is not valid `OAuthSecretBlob` JSON, or is valid
+/// JSON missing `access_token` (the brief window between `bind_oauth_
+/// secret_to_connection` persisting a bare `client_secret` at
+/// registration and `store_oauth_tokens` landing the first real token
+/// pair — ADR-0071's piece 3/4 split), is an `Err`, propagated by every
+/// caller (`chat.rs`'s `?`, `mcp_connections.rs`'s `connection_test`) as
+/// a visible connection error — never `Ok(None)` (which a caller could
+/// read as "no credential bound at all," a materially different and
+/// less actionable state) and never `Ok(Some(raw_json_blob))` (the exact
+/// defect this fix closes). The error text names the connection id only
+/// — never any fragment of the stored value — so a malformed/leaked-
+/// looking payload can never ride along in a log line or an error
+/// surfaced to model context.
 pub(crate) fn value_for_connection(conn: &Connection, connection_id: &str) -> Result<Option<String>, String> {
-    let secret_id: Option<String> = conn
+    let secret: Option<(String, String)> = conn
         .query_row(
-            "SELECT id FROM secrets WHERE connection_id = ?1",
+            "SELECT id, kind FROM secrets WHERE connection_id = ?1",
             params![connection_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|e| format!("value_for_connection: lookup failed: {}", e))?;
-    let Some(secret_id) = secret_id else { return Ok(None) };
+    let Some((secret_id, kind)) = secret else { return Ok(None) };
     let account = keychain_account(&secret_id);
-    let value = crate::keychain::get_password(&account)
+    let raw_value = crate::keychain::get_password(&account)
         .map_err(|e| format!("value_for_connection: keychain read failed: {}", e))?;
-    if value.is_some() {
+    if raw_value.is_some() {
         if let Err(e) =
             conn.execute("UPDATE secrets SET last_used_at = datetime('now') WHERE id = ?1", params![secret_id])
         {
             eprintln!("[SECRETS] value_for_connection: failed to stamp last_used_at: {}", e);
         }
     }
-    Ok(value)
+    let Some(raw_value) = raw_value else { return Ok(None) };
+
+    if kind == "oauth" {
+        let blob: OAuthSecretBlob = serde_json::from_str(&raw_value).map_err(|e| {
+            format!(
+                "value_for_connection: connection {}'s stored oauth secret is not a valid oauth blob ({}) — refusing to send it as a bearer value",
+                connection_id, e
+            )
+        })?;
+        let access_token = blob.access_token.ok_or_else(|| {
+            format!(
+                "value_for_connection: connection {}'s stored oauth secret has no access token yet — refusing to send a bearer value",
+                connection_id
+            )
+        })?;
+        Ok(Some(access_token))
+    } else {
+        // Every other kind (`api_key` today) stores a raw string, never a
+        // structured blob — returned byte-for-byte unchanged, exactly as
+        // this function always did before this fix.
+        Ok(Some(raw_value))
+    }
 }
 
 /// Build PR 2 addition, screen 4's "Re-enter key" button (ruling 13/17):
@@ -1158,6 +1549,416 @@ mod tests {
 
         let name = generate_unique_secret_name(&conn, "GitHub").unwrap();
         assert_eq!(name, "GitHub key 3");
+    }
+
+    // ── generate_unique_oauth_secret_name (ruling 11, PR 3 piece 3) ───────
+
+    #[test]
+    fn generate_unique_oauth_secret_name_returns_base_when_free() {
+        let conn = setup_db();
+        let name = generate_unique_oauth_secret_name(&conn, "Riverside").unwrap();
+        assert_eq!(name, "Riverside sign-in");
+    }
+
+    #[test]
+    fn generate_unique_oauth_secret_name_collides_to_numbered_suffix() {
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Riverside sign-in", None, "2026-01-01 00:00:00");
+        let name = generate_unique_oauth_secret_name(&conn, "Riverside").unwrap();
+        assert_eq!(name, "Riverside sign-in 2");
+    }
+
+    #[test]
+    fn generate_unique_oauth_secret_name_and_generate_unique_secret_name_do_not_collide_with_each_other() {
+        // The " key" and " sign-in" suffixes share one base-name probe
+        // (`generate_unique_secret_name_with_suffix`) but must never widen
+        // each other's numbering — a connection could plausibly end up with
+        // both an existing api_key row from a PAST connect attempt and a
+        // fresh oauth row, and each needs its own independent name space.
+        let conn = setup_db();
+        insert_secret(&conn, "s1", "Riverside key", None, "2026-01-01 00:00:00");
+        let name = generate_unique_oauth_secret_name(&conn, "Riverside").unwrap();
+        assert_eq!(name, "Riverside sign-in", "an existing ' key' row must not force the ' sign-in' name to collide");
+    }
+
+    // ── bind_oauth_secret_to_connection (ruling 3, PR 3 piece 3) ──────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn bind_oauth_secret_to_connection_stores_the_blob_and_never_returns_it() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+
+        let result =
+            bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "conn-1", "https://riverside.com", "dcr-secret-xyz");
+
+        // The function's own return type is `Result<(), String>` — there is
+        // nowhere in it to put a secret value. The ONLY way to prove the
+        // value was actually stored is the test-only keychain escape
+        // hatch below, never this call's own return.
+        assert_eq!(result, Ok(()));
+
+        let blob = test_oauth_secret_blob_for("sec-1").expect("the oauth blob must be stored under secret_sec-1");
+        assert_eq!(blob.client_secret, Some("dcr-secret-xyz".to_string()));
+        assert_eq!(blob.access_token, None, "piece 3 never writes a token field — pieces 4/5 do, into this same blob");
+        assert_eq!(blob.refresh_token, None);
+
+        let (kind, connection_id, bound_origin): (String, Option<String>, Option<String>) = conn
+            .query_row("SELECT kind, connection_id, bound_origin FROM secrets WHERE id = 'sec-1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(kind, "oauth", "ruling 3: an oauth-issued secret is kind 'oauth', not 'api_key'");
+        assert_eq!(connection_id, Some("conn-1".to_string()));
+        assert_eq!(bound_origin, Some("https://riverside.com".to_string()));
+
+        // No command in this codebase returns `SecretSummary` with a value
+        // field at all — confirmed by the type itself having none. This
+        // assertion walks the actual list path (`secrets_list_impl`) one
+        // more time to prove the row is visible there WITHOUT the secret,
+        // not just that the type permits it.
+        let listed = secrets_list_impl(&conn).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, "oauth");
+        let serialized = serde_json::to_string(&listed).unwrap();
+        assert!(!serialized.contains("dcr-secret-xyz"), "the client secret must never appear in anything secrets_list can serialize");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn bind_oauth_secret_to_connection_rejects_short_value() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        let err = bind_oauth_secret_to_connection(&conn, "sec-1", "x", "conn-1", "https://x.com", "short").unwrap_err();
+        assert_eq!(err, SHORT_VALUE_ERROR);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "a rejected value must leave no row and no keychain entry");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn bind_oauth_secret_to_connection_rolls_back_keychain_on_db_failure() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_all_oauth_inserts BEFORE INSERT ON secrets
+             BEGIN SELECT RAISE(FAIL, 'simulated insert failure'); END;",
+        )
+        .unwrap();
+
+        let err = bind_oauth_secret_to_connection(&conn, "sec-1", "x", "conn-1", "https://x.com", "dcr-secret-xyz")
+            .unwrap_err();
+        assert_eq!(err, SAVE_FAILED_ERROR);
+        assert!(test_oauth_secret_blob_for("sec-1").is_none(), "the keychain write must be rolled back when the DB insert fails");
+    }
+
+    // ── store_oauth_tokens (ruling 5, PR 3 piece 4) ───────────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_creates_a_fresh_row_when_none_exists_yet() {
+        // CIMD/pasted-with-no-secret shape (piece 3): no `secrets` row for
+        // this connection at all before the first token ever lands.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+
+        store_oauth_tokens(
+            &conn,
+            "conn-1",
+            "Riverside",
+            "https://riverside.com",
+            "access-tok-1",
+            Some("refresh-tok-1"),
+            TokenExpiry::At("2026-12-02T20:00:00Z".to_string()),
+        )
+        .unwrap();
+
+        let (secret_id, kind, name): (String, String, String) = conn
+            .query_row("SELECT id, kind, name FROM secrets WHERE connection_id = 'conn-1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(kind, "oauth");
+        assert_eq!(name, "Riverside sign-in", "ruling 11's auto-name, same as a client-secret-only row would have used");
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "ruling 3: exactly one sign-in entry");
+
+        let blob = test_oauth_secret_blob_for(&secret_id).expect("the token blob must be stored");
+        assert_eq!(blob.access_token, Some("access-tok-1".to_string()));
+        assert_eq!(blob.refresh_token, Some("refresh-tok-1".to_string()));
+        assert_eq!(blob.expiry, TokenExpiry::At("2026-12-02T20:00:00Z".to_string()));
+        assert_eq!(blob.client_secret, None, "no client secret existed before this write, and none was given");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_merges_into_an_existing_row_without_losing_the_client_secret() {
+        // DCR/pasted-with-secret shape (piece 3): a row already exists,
+        // carrying a client secret `persist_registration_outcome` stored —
+        // ruling 5's "one write" must not silently drop it.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "conn-1", "https://riverside.com", "dcr-secret-xyz").unwrap();
+
+        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated).unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "the existing row is updated in place — a second row is never created for the same connection");
+
+        let blob = test_oauth_secret_blob_for("sec-1").unwrap();
+        assert_eq!(blob.client_secret, Some("dcr-secret-xyz".to_string()), "a token write must carry the existing client secret forward");
+        assert_eq!(blob.access_token, Some("access-tok-1".to_string()));
+        assert_eq!(blob.refresh_token, Some("refresh-tok-1".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_a_second_call_replaces_the_blob_in_one_write_ruling_5() {
+        // "Token refresh replaces the stored blob in one write. No
+        // two-phase write." (ruling 5) — a second call with a rotated
+        // refresh token fully replaces the previous token fields, still
+        // in exactly one row.
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", Some("refresh-tok-1"), TokenExpiry::NotStated).unwrap();
+
+        store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-2", Some("refresh-tok-2"), TokenExpiry::NotStated).unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        let secret_id: String = conn.query_row("SELECT id FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        let blob = test_oauth_secret_blob_for(&secret_id).unwrap();
+        assert_eq!(blob.access_token, Some("access-tok-2".to_string()), "the OLD access token must not survive the replacement");
+        assert_eq!(blob.refresh_token, Some("refresh-tok-2".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_rejects_an_empty_access_token() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+
+        let err = store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "   ", None, TokenExpiry::NotStated).unwrap_err();
+        assert!(err.contains("access token"));
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "nothing is stored when there is no access token to store");
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn store_oauth_tokens_never_returns_the_token() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+
+        let result = store_oauth_tokens(&conn, "conn-1", "Riverside", "https://riverside.com", "access-tok-1", None, TokenExpiry::NotStated);
+        // `Result<(), String>` — there is nowhere in this return value for
+        // a token to hide, success or failure.
+        assert_eq!(result, Ok(()));
+    }
+
+    // ── TokenExpiry / oauth_tokens_for_connection (ruling 10, PR 3 piece 5) ─
+
+    #[test]
+    fn token_expiry_not_stated_and_unknown_are_distinct_but_both_omit_ruling_10s_line() {
+        // Ruling 10: the task's own wording ("what you store must
+        // distinguish 'service gave no expiry' from 'expiry unknown'")
+        // means these must be two real, unequal variants — not two names
+        // for the same `None` — while still rendering identically (both
+        // omit the "Sign-in lasts until" line).
+        assert_ne!(TokenExpiry::NotStated, TokenExpiry::Unknown);
+        assert_eq!(TokenExpiry::NotStated.render_date(), None);
+        assert_eq!(TokenExpiry::Unknown.render_date(), None);
+        assert_eq!(TokenExpiry::At("2026-12-09T00:00:00Z".to_string()).render_date(), Some("2026-12-09T00:00:00Z"));
+    }
+
+    #[test]
+    fn token_expiry_from_expires_in_none_is_not_stated() {
+        assert_eq!(TokenExpiry::from_expires_in(None), TokenExpiry::NotStated);
+    }
+
+    #[test]
+    fn token_expiry_from_expires_in_some_is_a_concrete_future_instant() {
+        let before = chrono::Utc::now();
+        match TokenExpiry::from_expires_in(Some(3600)) {
+            TokenExpiry::At(date) => {
+                let parsed = chrono::DateTime::parse_from_rfc3339(&date).unwrap().with_timezone(&chrono::Utc);
+                assert!(parsed > before + chrono::Duration::seconds(3599));
+                assert!(parsed < before + chrono::Duration::seconds(3601));
+            }
+            other => panic!("expected At(..), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn token_expiry_from_expires_in_an_overflowing_value_is_unknown_not_a_panic() {
+        // Defensive coding (SOUL.md §5): no `unwrap()`/panic on a
+        // network-supplied number. `i64::MAX` seconds added to "now"
+        // overflows `chrono`'s representable range.
+        assert_eq!(TokenExpiry::from_expires_in(Some(i64::MAX)), TokenExpiry::Unknown);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn oauth_tokens_for_connection_returns_none_when_nothing_is_stored_yet() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        assert_eq!(oauth_tokens_for_connection(&conn, "conn-1").unwrap(), None);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn oauth_tokens_for_connection_returns_the_structured_blob_without_touching_last_used_at() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        store_oauth_tokens(
+            &conn,
+            "conn-1",
+            "Riverside",
+            "https://riverside.com",
+            "access-tok-1",
+            Some("refresh-tok-1"),
+            TokenExpiry::At("2026-12-09T00:00:00Z".to_string()),
+        )
+        .unwrap();
+
+        let blob = oauth_tokens_for_connection(&conn, "conn-1").unwrap().expect("a blob must exist");
+        assert_eq!(blob.access_token, Some("access-tok-1".to_string()));
+        assert_eq!(blob.refresh_token, Some("refresh-tok-1".to_string()));
+        assert_eq!(blob.expiry, TokenExpiry::At("2026-12-09T00:00:00Z".to_string()));
+
+        let last_used: Option<String> =
+            conn.query_row("SELECT last_used_at FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(last_used, None, "a refresh-orchestration read is not a tool 'use' (ruling 6's distinction)");
+    }
+
+    // ── value_for_connection: kind-aware bearer extraction (build PR 3
+    // piece 6/7 fix session, #553/#593, 2026-12-03) ────────────────────────
+    //
+    // Before this fix, `value_for_connection` had NO test at all — the
+    // defect it carried (returning an `oauth` secret's whole stored JSON
+    // blob, refresh token and all, as the bearer value) survived six PR 3
+    // pieces because nothing here, and nothing at either dispatch call
+    // site, ever asserted on the extracted value's actual content. These
+    // five tests are that missing coverage, not a rewrite of anything
+    // pre-existing.
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_returns_none_when_the_connection_has_no_secret_at_all() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        assert_eq!(value_for_connection(&conn, "conn-1").unwrap(), None);
+    }
+
+    /// Red-first (confirmed against this function's pre-fix body, which
+    /// had no `kind` branch at all): `value_for_connection` returned the
+    /// WHOLE stored JSON blob — `{"client_secret":null,"access_token":
+    /// "ACCESS-TOKEN-RAW","refresh_token":"REFRESH-TOKEN-RAW",...}` —
+    /// verbatim, which is exactly what every real OAuth tool call would
+    /// have sent, literally, as the `Authorization: Bearer <that JSON>`
+    /// header value. This test pins the fix: only the bare `access_token`
+    /// comes back, and neither the refresh token nor the JSON shape is
+    /// anywhere in it.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_returns_only_the_access_token_for_an_oauth_secret_not_the_whole_blob() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        store_oauth_tokens(
+            &conn,
+            "conn-1",
+            "Riverside",
+            "https://riverside.com",
+            "ACCESS-TOKEN-RAW",
+            Some("REFRESH-TOKEN-RAW"),
+            TokenExpiry::NotStated,
+        )
+        .unwrap();
+
+        let bearer = value_for_connection(&conn, "conn-1").unwrap();
+
+        assert_eq!(bearer, Some("ACCESS-TOKEN-RAW".to_string()), "only the bare access token must come back, usable directly as a Bearer header value");
+        let bearer = bearer.unwrap();
+        assert!(!bearer.contains("REFRESH-TOKEN-RAW"), "the refresh token must never leak into the bearer value");
+        assert!(!bearer.contains('{'), "the raw JSON shape must never leak into the bearer value");
+        assert!(!bearer.contains("client_secret"), "the stored blob's own field names must never leak into the bearer value");
+    }
+
+    /// Regression guard for the fix above, the OTHER storage shape this
+    /// one function must keep serving byte-for-byte: an `api_key`
+    /// secret's raw stored value (a plain string, never JSON) must be
+    /// returned exactly as stored — the `kind`-aware branch must not
+    /// touch this path at all.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_returns_the_raw_value_unchanged_for_an_api_key_secret() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "GitHub");
+        insert_secret(&conn, "sec-1", "GitHub key", None, "2026-01-01 00:00:00");
+        conn.execute("UPDATE secrets SET connection_id = 'conn-1' WHERE id = 'sec-1'", []).unwrap();
+        crate::keychain::store_password(&keychain_account("sec-1"), "ghp_plainapikeyvalue").unwrap();
+
+        let bearer = value_for_connection(&conn, "conn-1").unwrap();
+
+        assert_eq!(bearer, Some("ghp_plainapikeyvalue".to_string()), "an api_key secret's raw value must be returned exactly as stored, unchanged by this fix");
+    }
+
+    /// Loud-failure path 1/2: a `kind = 'oauth'` row whose stored bytes
+    /// are not even valid JSON (corruption, a manual keychain edit, a
+    /// future bug elsewhere) must surface as a named `Err`, never as
+    /// `Ok(None)` (silently indistinguishable from "no secret at all")
+    /// and never as `Ok(Some(the_corrupt_bytes))` (the exact
+    /// never-fall-back-to-the-raw-blob rule this fix exists to enforce).
+    /// The corrupt payload itself deliberately contains a token-shaped
+    /// substring, to prove the error text doesn't echo it.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_fails_loud_on_a_malformed_oauth_blob_never_returning_the_raw_bytes() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        conn.execute(
+            "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+             VALUES ('sec-1', 'Riverside sign-in', 'oauth', 'conn-1', 'https://riverside.com', datetime('now'), datetime('now'), NULL)",
+            [],
+        )
+        .unwrap();
+        let corrupt = "{\"access_token\":\"LOOKS-LIKE-A-TOKEN-ABC123\", not valid json past here";
+        crate::keychain::store_password(&keychain_account("sec-1"), corrupt).unwrap();
+
+        let err = value_for_connection(&conn, "conn-1").unwrap_err();
+        assert!(err.contains("conn-1"), "the error must name the connection, got: {}", err);
+        assert!(!err.contains("LOOKS-LIKE-A-TOKEN-ABC123"), "the error must never echo any fragment of the stored bytes, got: {}", err);
+    }
+
+    /// Loud-failure path 2/2: a `kind = 'oauth'` row that parses as
+    /// valid `OAuthSecretBlob` JSON but has no `access_token` yet — the
+    /// real window between `bind_oauth_secret_to_connection` persisting
+    /// a bare `client_secret` at registration (piece 3) and `store_
+    /// oauth_tokens` landing the first real token pair (piece 4) — must
+    /// also `Err`, never silently hand back `None` or the client secret.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_fails_loud_when_an_oauth_row_has_no_access_token_yet() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "conn-1", "https://riverside.com", "dcr-client-secret-abc").unwrap();
+
+        let err = value_for_connection(&conn, "conn-1").unwrap_err();
+        assert!(err.contains("conn-1"), "the error must name the connection, got: {}", err);
+        assert!(!err.contains("dcr-client-secret-abc"), "the error must never echo the client secret, got: {}", err);
     }
 
     // ── bind_secret_to_connection (§41.3) ─────────────────────────────────

@@ -4,7 +4,21 @@
 
   Design screens 3 (connected, tools + activity), 4 (needs_reauth, "Re-
   enter the key"), 5 (error, "Pane couldn't reach X"), 6 (connected, empty
-  tools/activity), plus the Edit-address (14) and Disconnect (15) dialogs.
+  tools/activity), plus the Edit-address (14) and Disconnect (15) dialogs
+  (`connections-design.html`, build PR 2, api_key connections).
+
+  Build PR 3 piece 7, screen 9 (`signin-design.html`, #553): an oauth
+  connection's Disconnect confirmation is the SAME `ConfirmDialog` screen
+  15 already drives from this same button, branched only on
+  `detail.summary.auth_type` for the one paragraph of body copy that
+  differs — screen 9's own text names the best-effort RFC 7009
+  revocation step (`connection_delete`/`connection_delete_impl`,
+  `revoke_tokens_best_effort`, ruling 16) that an api_key connection
+  never has. That revocation never errors and is never retried from
+  here (ruling 16: a non-2xx reply, a connection failure, or no pinned
+  OAuth metadata are all logged and swallowed; ruling 6: no
+  `connection_usage_log` row for it) — this dialog's copy accordingly
+  never implies a retry step, only describes what Disconnect does.
 
   Needs_reauth/error (screens 4-5): the design shows ONLY the header +
   switch + banner for these two states, no Tools/Recent-activity section
@@ -38,9 +52,10 @@
     connectionSetToolLabel,
     connectionSetToolEnabled,
     connectionRebindKey,
+    connectionReauthOauth,
   } from '$lib/api';
   import type { ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
-  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, type QuickFilter } from '$lib/connectionsHelpers';
+  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, type QuickFilter } from '$lib/connectionsHelpers';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
@@ -89,6 +104,15 @@
   let reenterKeyError = $state<string | null>(null);
   let reenterKeySaving = $state(false);
 
+  // Sign in again (screen 2's button, oauth connections only). No design
+  // screen specifies a waiting/cancel dialog for this flow (unlike the
+  // Add-connection flow's own screens 4-6) — the button disables and
+  // relabels itself for the one `await`, matching the existing `testing`
+  // pattern above, and a failure surfaces inline on this same banner
+  // rather than inventing a second dialog.
+  let reauthing = $state(false);
+  let reauthError = $state<string | null>(null);
+
   $effect(() => {
     void load();
   });
@@ -116,6 +140,21 @@
       console.error('[ConnectionDetail] connectionTest failed:', e);
     } finally {
       testing = false;
+    }
+  }
+
+  async function runReauth() {
+    if (reauthing) return;
+    reauthing = true;
+    reauthError = null;
+    try {
+      await connectionReauthOauth(connectionId);
+      await load();
+    } catch (e) {
+      reauthError = e instanceof Error ? e.message : String(e);
+      console.error('[ConnectionDetail] connectionReauthOauth failed:', e);
+    } finally {
+      reauthing = false;
     }
   }
 
@@ -317,6 +356,16 @@
   const visibleTools = $derived(showAllTools ? filteredTools : filteredTools.slice(0, 6));
   const counts = $derived(detail ? quickFilterCounts(detail.tools) : null);
   const showBanner = $derived(detail ? detail.summary.status === 'needs_reauth' || detail.summary.status === 'error' : false);
+
+  // Design screen 9 (`signin-design.html`, build PR 3 piece 7, #553) vs
+  // screen 15 (`connections-design.html`, build PR 2) — same dialog,
+  // branched only on auth_type for this one paragraph (see this file's
+  // header comment).
+  const disconnectMessage = $derived(
+    detail && detail.summary.auth_type === 'oauth'
+      ? `Agents lose ${detail.summary.name}'s tools right away. Pane asks ${detail.summary.name} to cancel the sign-in, removes it from your system keychain, and deletes your tool choices and activity history for this connection. This can't be undone.`
+      : "Agents lose this connection's tools right away. The key is removed from your system keychain, and your tool choices and activity history for this connection are deleted. This can't be undone.",
+  );
 </script>
 
 <div class="connection-detail" data-testid="connection-detail">
@@ -339,7 +388,11 @@
         </div>
         <div class="conn-url">{detail.summary.url}</div>
         <div class="conn-meta">
-          {#if detail.summary.secret_name}Key: {detail.summary.secret_name} · {/if}Connected {formatDate(detail.summary.created_at)} · {lastUsedPhrase(detail.summary.last_used_at)}
+          {#if detail.summary.auth_type === 'oauth'}
+            {oauthMetaLine(detail.summary)}
+          {:else}
+            {#if detail.summary.secret_name}Key: {detail.summary.secret_name} · {/if}Connected {formatDate(detail.summary.created_at)} · {lastUsedPhrase(detail.summary.last_used_at)}
+          {/if}
         </div>
       </div>
       <div class="header-actions">
@@ -369,7 +422,16 @@
     </div>
 
     {#if showBanner}
-      {#if detail.summary.status === 'needs_reauth'}
+      {#if detail.summary.status === 'needs_reauth' && detail.summary.auth_type === 'oauth'}
+        <div class="status-banner amber" data-testid="needs-reauth-banner">
+          <div class="min0">
+            <div class="banner-title amber-text">Sign in again</div>
+            <div class="banner-desc amber-sub">{oauthNeedsReauthBannerBody(detail.summary)}</div>
+            {#if reauthError}<div class="field-error" role="alert" data-testid="reauth-error">{reauthError}</div>{/if}
+          </div>
+          <button class="primary-btn" onclick={runReauth} disabled={reauthing} data-testid="sign-in-again-btn">{reauthing ? 'Signing in…' : 'Sign in again'}</button>
+        </div>
+      {:else if detail.summary.status === 'needs_reauth'}
         <div class="status-banner amber" data-testid="needs-reauth-banner">
           <div class="min0">
             <div class="banner-title amber-text">Re-enter the key</div>
@@ -569,7 +631,7 @@
 {#if showDisconnect && detail}
   <ConfirmDialog
     title={`Disconnect ${detail.summary.name}?`}
-    message="Agents lose this connection's tools right away. The key is removed from your system keychain, and your tool choices and activity history for this connection are deleted. This can't be undone."
+    message={disconnectMessage}
     confirmLabel={disconnecting ? 'Disconnecting…' : 'Disconnect'}
     confirmColor="#DC2626"
     error={disconnectError}

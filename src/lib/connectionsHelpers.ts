@@ -45,6 +45,11 @@ export interface Badge {
 
 const BADGE_CONNECTED: Badge = { text: 'Connected', bg: 'rgba(0,228,228,0.1)', border: 'rgba(0,228,228,0.3)', color: '#7df3f3' };
 const BADGE_NEEDS_KEY: Badge = { text: 'Needs key', bg: 'rgba(245,158,11,0.1)', border: 'rgba(245,158,11,0.35)', color: '#fcd34d' };
+/** Piece 7 (#553, signin-design.html screens 1-2): same amber styling as
+ *  `BADGE_NEEDS_KEY`, different text — an `oauth` connection's needs_
+ *  reauth badge reads "Sign in again," never "Needs key" (there is no
+ *  key to re-enter for a sign-in connection). */
+const BADGE_SIGN_IN_AGAIN: Badge = { text: 'Sign in again', bg: 'rgba(245,158,11,0.1)', border: 'rgba(245,158,11,0.35)', color: '#fcd34d' };
 const BADGE_ERROR: Badge = { text: 'Error', bg: 'rgba(239,68,68,0.1)', border: 'rgba(239,68,68,0.35)', color: '#fca5a5' };
 const BADGE_OFF: Badge = { text: 'Off', bg: 'rgba(255,255,255,0.05)', border: 'rgba(255,255,255,0.12)', color: '#b4b4be' };
 
@@ -56,12 +61,60 @@ export function connectionBadge(summary: ConnectionSummary): Badge {
   if (!summary.enabled) return BADGE_OFF;
   switch (summary.status) {
     case 'needs_reauth':
-      return BADGE_NEEDS_KEY;
+      return summary.auth_type === 'oauth' ? BADGE_SIGN_IN_AGAIN : BADGE_NEEDS_KEY;
     case 'error':
       return BADGE_ERROR;
     default:
       return BADGE_CONNECTED;
   }
+}
+
+/** Design screen 1's connections-list notice line for a `needs_reauth`
+ *  row: literal, unparameterized text for `oauth` (signin-design.html,
+ *  the Riverside row — no name, no date, unlike the detail page's own
+ *  banner) vs. the existing `api_key` wording PR 2 already ships. */
+export function needsReauthListNotice(summary: ConnectionSummary): string {
+  return summary.auth_type === 'oauth'
+    ? 'Your sign-in ended. Sign in again to use this connection'
+    : 'Re-enter the key to use this connection';
+}
+
+/** Design screens 2-3's header meta line for an `oauth` connection:
+ *  "Signed in <date>" always first when known; "Sign-in lasts until
+ *  <date>" (ruling 10) only when a stated, not-yet-omitted expiry is
+ *  known (never shown at all on screen 2, since a `needs_reauth`
+ *  connection's sign-in has already ended); then the same `lastUsedPhrase`
+ *  every other connection screen already uses. Falls back to just the
+ *  last-used phrase if `oauth_signed_in_at` is somehow unknown — no
+ *  design screen depicts that state, but this must never render the
+ *  literal string "null" into a date slot. */
+export function oauthMetaLine(summary: ConnectionSummary, now: Date = new Date()): string {
+  const parts: string[] = [];
+  if (summary.oauth_signed_in_at) {
+    parts.push(`Signed in ${formatDate(summary.oauth_signed_in_at)}`);
+  }
+  if (summary.status !== 'needs_reauth' && summary.oauth_expires_at) {
+    parts.push(`Sign-in lasts until ${formatDate(summary.oauth_expires_at)}`);
+  }
+  parts.push(lastUsedPhrase(summary.last_used_at, now));
+  return parts.join(' · ');
+}
+
+/** Design screen 2's needs_reauth banner body for an `oauth` connection:
+ *  the literal shipped copy ("Your <Name> sign-in ended on <date>...")
+ *  when a known expiry is available to fill `<date>` — the real,
+ *  common case a refresh failure or an expired token produces
+ *  (ruling 15's own first reason line, same date source). Falls back to
+ *  ruling 15's second line ("<Name> stopped accepting your sign-in."),
+ *  Matt-authorized text from the same ruling, never invented, for the
+ *  one case no numbered screen depicts: no stated expiry to name a date
+ *  from. Both end in the same fixed policy sentence the design always
+ *  appends, regardless of which reason line precedes it. */
+export function oauthNeedsReauthBannerBody(summary: ConnectionSummary): string {
+  const reason = summary.oauth_expires_at
+    ? `Your ${summary.name} sign-in ended on ${formatDate(summary.oauth_expires_at)}.`
+    : `${summary.name} stopped accepting your sign-in.`;
+  return `${reason} Agents can't use ${summary.name} until you sign in again. Your tool choices are kept.`;
 }
 
 /** Design screen 3's "Connected Nov 30, 2026" — always absolute, never

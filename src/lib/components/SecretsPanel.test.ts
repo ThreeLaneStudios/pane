@@ -115,10 +115,48 @@ describe('SecretsPanel — populated list (screens 1/10)', () => {
     await vi.waitFor(() => expect(screen.getByTestId('secrets-list')).toBeTruthy());
 
     expect(screen.getByText('GitHub token')).toBeTruthy();
-    // Design ruling 9: fixed strings, regardless of actual bound_origin/last_used_at.
+    // Design ruling 9: "Not used by a connection yet" is the fixed
+    // string for an UNBOUND secret (connection_name/bound_origin both
+    // null here) — still literal for that case. "Last used: never" is
+    // ALSO still correct here because this fixture's own last_used_at is
+    // null (see makeSecret's default) — not because it's a fixed string
+    // regardless of the real value; see the piece-7 test below for the
+    // bound-and-used case this used to get wrong.
     expect(screen.getByText('API key · Not used by a connection yet')).toBeTruthy();
     expect(screen.getByText('Last used: never')).toBeTruthy();
     expect(screen.getByText('Added Nov 30, 2026')).toBeTruthy();
+  });
+
+  it('derives "Last used" from the real last_used_at for a bound, used secret (piece 7, #553 — corrects a PR 2 gap confirmed against connections-design.html and signin-design.html)', async () => {
+    secretsListMock.mockResolvedValue([
+      makeSecret({
+        id: 's1',
+        name: 'Riverside sign-in',
+        kind: 'oauth',
+        connection_name: 'Riverside',
+        bound_origin: 'https://mcp.riverside.com',
+        created_at: '2026-11-23 10:00:00',
+        last_used_at: '2026-11-30 10:00:00',
+      }),
+    ]);
+    render(SecretsPanel);
+    await vi.waitFor(() => expect(screen.getByTestId('secrets-list')).toBeTruthy());
+
+    expect(screen.getByText('Sign-in · Used by Riverside · https://mcp.riverside.com')).toBeTruthy();
+    expect(screen.getByText('Last used: Nov 30, 2026')).toBeTruthy();
+  });
+
+  it('hides the Replace button for a sign-in (oauth) secret, keeps it for an api_key secret (piece 7, #553)', async () => {
+    secretsListMock.mockResolvedValue([
+      makeSecret({ id: 's1', name: 'Riverside sign-in', kind: 'oauth' }),
+      makeSecret({ id: 's2', name: 'GitHub token', kind: 'api_key' }),
+    ]);
+    render(SecretsPanel);
+    await vi.waitFor(() => expect(screen.getByTestId('secrets-list')).toBeTruthy());
+
+    const rows = screen.getAllByTestId('secret-row');
+    expect(within(rows[0]).queryByTestId('replace-secret-btn')).toBeNull();
+    expect(within(rows[1]).getByTestId('replace-secret-btn')).toBeTruthy();
   });
 
   it('renders rows in the order the backend returned them (newest-first is the backend\'s job, ruling 4)', async () => {

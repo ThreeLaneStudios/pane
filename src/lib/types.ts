@@ -128,6 +128,18 @@ export interface ConnectionSummary {
   secret_name: string | null;
   tool_count: number;
   changed_tool_count: number;
+  /** Piece 7 (#553): the oauth connection's own sign-in entry's last
+   *  write (original sign-in or any later re-auth/refresh) — `null` for
+   *  `api_key`/`none`, or for an `oauth` connection with no sign-in
+   *  entry yet. Design screens 2-3's "Signed in <date>" line. */
+  oauth_signed_in_at: string | null;
+  /** Piece 7 (#553): the stored token expiry (ruling 10), populated only
+   *  by `connection_detail` (never `connections_list` — it costs a
+   *  keychain read). Design screen 3's "Sign-in lasts until <date>"
+   *  line; also screen 2's "sign-in ended on <date>" when that date has
+   *  already passed. `null` for `api_key`/`none`, or when the service
+   *  never stated an expiry. */
+  oauth_expires_at: string | null;
 }
 
 /** A single tool row on the connection detail screen (design screen 3).
@@ -186,6 +198,29 @@ export type KeySource =
   | { kind: 'None' }
   | { kind: 'NewKey'; value: string }
   | { kind: 'ExistingSecret'; secret_id: string };
+
+/** Mirrors the backend's `OAuthSignInOutcome` (design screens 4-8, build
+ *  PR 3 piece 7, #553). `Signed` is a completed sign-in (screen 8);
+ *  `RequiresPastedClientId` is ruling 12's named next step (screen 7),
+ *  not a failure — `connection_id` is the SAME provisional connection to
+ *  pass into `connectionOauthSignInSubmitPastedClientId`. */
+export type OAuthSignInOutcome =
+  | { kind: 'Signed'; connection: ConnectionSummary }
+  | { kind: 'RequiresPastedClientId'; connection_id: string };
+
+/** Mirrors the backend's `OAuthSubmitOutcome` (design screen 7, ruling 2
+ *  of the screens follow-up round, #553, 2026-12-03). Replaces the bare
+ *  `ConnectionSummary` this command used to return on success and the
+ *  bare error string it used to return on failure — including the
+ *  removed `"Connection not found."` text-sniffing workaround. `Failed`
+ *  carries `retryable` and `connection_survived` as two independent
+ *  booleans; read both, never infer one from the other (a failure that
+ *  is not retryable can still have `connection_survived: true`, e.g.
+ *  this connection doesn't use sign-in — the row is untouched but
+ *  resubmitting the same client id would fail identically). */
+export type OAuthSubmitOutcome =
+  | { kind: 'Signed'; connection: ConnectionSummary }
+  | { kind: 'Failed'; message: string; retryable: boolean; connection_survived: boolean };
 
 export interface TrashItem {
   id: string;

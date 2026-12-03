@@ -21,16 +21,33 @@
   save is ever displayed again — `addValue`/`replaceValue` are cleared
   immediately on dialog close either way.
 
-  PR 1 scope (design ruling 9): every row renders the fixed strings "Not
-  used by a connection yet" and "Last used: never" — literally, not derived
-  from `bound_origin`/`last_used_at` — because every secret PR 1 can create
-  is in exactly that state (no connection-binding UI exists until PR 2) and
-  nothing on this screen may suggest otherwise.
+  PR 1 scope note, corrected in piece 7 (#553, signin-design.html screen
+  1): PR 1 rendered the fixed strings "Not used by a connection yet" and
+  "Last used: never" on every row, literally, because every secret PR 1
+  could create was in exactly that state. Build PR 2 (Reed's PR 2 scope
+  audit §1.3) derived "Used by <connection>" from `connection_name`/
+  `bound_origin` once real binding existed, but its own "Last used" line
+  was left as the literal PR 1 string — confirmed wrong against BOTH
+  `connections-design.html` (line 100: "Last used: 2 hours ago" for a
+  bound, used secret) and `signin-design.html` ("Last used: Nov 30,
+  2026"/"Last used: 2 hours ago") by direct read of both files, not
+  assumed. Fixed here: derived from `secret.last_used_at` via the same
+  `lastUsedLabel` every connection screen already uses (relative under
+  24h, absolute beyond — secrets section always prefixes "Last used: ",
+  unlike the connections list's own colon-only-for-never convention;
+  confirmed by reading every occurrence in both design files, not
+  assumed). `connections-design.html`'s OWN already-committed baseline
+  (`01-connections-and-secrets-webkit-darwin.png`, PR 2) still shows the
+  old, wrong "never" text and needs regenerating to match its own design
+  now that this is fixed — flagged in this session's handoff, not
+  silently left stale.
 -->
+
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { secretsList, secretsAdd, secretsReplace, secretsRename, secretsDelete } from '$lib/api';
   import type { SecretSummary } from '$lib/types';
+  import { lastUsedLabel } from '$lib/connectionsHelpers';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   const SHORT_VALUE_ERROR = 'A secret must be at least 8 characters.';
@@ -92,8 +109,14 @@
     }
   }
 
+  // Piece 7 (#553, signin-design.html screen 1): a sign-in (oauth)
+  // secret's own list-row label reads "Sign-in," not "OAuth" — the
+  // literal shipped copy ("Sign-in · Used by Riverside ·
+  // https://mcp.riverside.com"). Corrects the placeholder text an
+  // earlier PR 3 piece shipped before this screen existed to check it
+  // against.
   function kindLabel(kind: string): string {
-    return kind === 'oauth' ? 'OAuth' : 'API key';
+    return kind === 'oauth' ? 'Sign-in' : 'API key';
   }
 
   function formatDate(iso: string): string {
@@ -370,11 +393,20 @@
           </div>
           <div class="secret-dates">
             <div>Added {formatDate(secret.created_at)}</div>
-            <div>Last used: never</div>
+            <div>Last used: {secret.last_used_at ? lastUsedLabel(secret.last_used_at) : 'never'}</div>
           </div>
           <div class="secret-actions">
             <button class="action-btn" onclick={() => openRename(secret)} data-testid="rename-secret-btn">Rename</button>
-            <button class="action-btn" onclick={() => openReplace(secret)} data-testid="replace-secret-btn">Replace</button>
+            {#if secret.kind !== 'oauth'}
+              <!-- Piece 7 (#553, signin-design.html screen 1): a sign-in
+                   secret's own row shows Rename/Delete only, no Replace
+                   — confirmed by direct read of the design HTML (the
+                   Riverside sign-in row has two buttons, the GitHub
+                   token row has three). There is no "paste a new value"
+                   action for a sign-in; replacing happens through
+                   "Sign in again" on the connection itself. -->
+              <button class="action-btn" onclick={() => openReplace(secret)} data-testid="replace-secret-btn">Replace</button>
+            {/if}
             <button class="action-btn delete-btn" onclick={() => openDelete(secret)} data-testid="delete-secret-btn">Delete</button>
           </div>
         </div>

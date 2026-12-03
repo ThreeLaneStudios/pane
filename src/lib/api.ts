@@ -1,5 +1,5 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
-import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary, ConnectionSummary, ConnectionDetail, EditAddressCheck, ProbeOutcome, KeySource } from '$lib/types';
+import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary, ConnectionSummary, ConnectionDetail, EditAddressCheck, ProbeOutcome, KeySource, OAuthSignInOutcome, OAuthSubmitOutcome } from '$lib/types';
 // #2972 stage 3 (§34.1.2): the one shared app-sender helper every app-
 // initiated mutation below dispatches the data-changed event through,
 // instead of each call site hand-rolling its own bare
@@ -531,6 +531,52 @@ export async function connectionTest(connectionId: string): Promise<ConnectionSu
 
 export async function connectionRebindKey(connectionId: string, value: string): Promise<ConnectionSummary> {
   return invoke('connection_rebind_key', { connectionId, value });
+}
+
+/** Design screen 2's "Sign in again" button (piece 7, #553): opens the
+ *  system browser and awaits the pinned-client re-auth flow end to end
+ *  (the backend's own `reauth_oauth_connection`, capped at 5 minutes).
+ *  No cancel affordance — no design screen specifies one for this flow. */
+export async function connectionReauthOauth(connectionId: string): Promise<ConnectionSummary> {
+  return invoke('connection_reauth_oauth', { connectionId });
+}
+
+/** Design screens 4-8's whole "Add connection" sign-in path (piece 7,
+ *  #553): binds a loopback listener, registers a client (CIMD -> DCR ->
+ *  pasted), and — for the two automatic routes — opens the system
+ *  browser and awaits the sign-in end to end. Resolves to
+ *  `RequiresPastedClientId` (ruling 12, screen 7) rather than rejecting
+ *  when neither automatic route is available; `connectionOauthSignInSubmit
+ *  PastedClientId` continues that SAME connection. Any other failure
+ *  (cancelled, refused, timed out) leaves nothing behind — the backend's
+ *  own atomicity guarantee, not something this wrapper re-implements. */
+export async function connectionOauthSignInStart(name: string, address: string): Promise<OAuthSignInOutcome> {
+  return invoke('connection_oauth_sign_in_start', { name, address });
+}
+
+/** Design screen 5's Cancel button: fires whatever sign-in attempt
+ *  (`connectionOauthSignInStart` or `connectionOauthSignInSubmitPastedClientId`)
+ *  is currently in flight. `true` when something was actually cancelled;
+ *  `false` — a no-op, not an error — when nothing was. */
+export async function connectionOauthSignInCancel(): Promise<boolean> {
+  return invoke('connection_oauth_sign_in_cancel', {});
+}
+
+/** Design screen 7's "Continue to sign-in" submit (ruling 12's pasted
+ *  route): `connectionId` is the SAME connection `connectionOauthSignInStart`
+ *  returned as `RequiresPastedClientId`. `clientSecret` is optional — not
+ *  every service issues one. Both values go straight to the backend's
+ *  existing keychain writers; never logged, never echoed back on
+ *  failure. Returns `OAuthSubmitOutcome` (ruling 2 of the screens
+ *  follow-up round, #553, 2026-12-03) rather than throwing on a sign-in
+ *  failure — read `Failed.retryable`/`Failed.connection_survived`, never
+ *  the removed `"Connection not found."` string-sniffing workaround. */
+export async function connectionOauthSignInSubmitPastedClientId(
+  connectionId: string,
+  clientId: string,
+  clientSecret: string | null,
+): Promise<OAuthSubmitOutcome> {
+  return invoke('connection_oauth_sign_in_submit_pasted_client_id', { connectionId, clientId, clientSecret });
 }
 
 export async function connectionSetToolLabel(connectionId: string, paneName: string, label: string): Promise<void> {

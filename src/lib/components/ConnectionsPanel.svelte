@@ -19,7 +19,7 @@
   import { onMount, tick } from 'svelte';
   import { connectionsList, secretsList } from '$lib/api';
   import type { ConnectionSummary, SecretSummary } from '$lib/types';
-  import { connectionBadge, lastUsedPhrase } from '$lib/connectionsHelpers';
+  import { connectionBadge, lastUsedPhrase, needsReauthListNotice } from '$lib/connectionsHelpers';
   import ConnectionDetail from './ConnectionDetail.svelte';
   import AddConnectionFlow from './AddConnectionFlow.svelte';
 
@@ -135,7 +135,7 @@
               <div class="connection-url">{c.url}</div>
               <div class="connection-meta">{c.tool_count} tools · {lastUsedPhrase(c.last_used_at)}</div>
               {#if c.enabled && c.status === 'needs_reauth'}
-                <div class="connection-notice">Re-enter the key to use this connection</div>
+                <div class="connection-notice">{needsReauthListNotice(c)}</div>
               {:else if c.enabled && c.status === 'connected' && c.changed_tool_count > 0}
                 <div class="connection-notice">{c.changed_tool_count} {c.changed_tool_count === 1 ? 'tool' : 'tools'} changed since you connected</div>
               {/if}
