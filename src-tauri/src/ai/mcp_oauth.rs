@@ -1443,7 +1443,7 @@ pub(crate) fn apply_refresh_failure<R: tauri::Runtime>(
             format!("{}'s sign-in pages changed since you connected. Sign in again to confirm.", connection_name)
         }
         RefreshFailureReason::StorageFailed => {
-            format!("{} accepted your sign-in, but Pane couldn't save it. Sign in again.", connection_name)
+            format!("{} accepted your sign-in, but Pane couldn't save it to your system keychain. Sign in again.", connection_name)
         }
         RefreshFailureReason::Rejected => match last_known_expiry_in_the_past(db, connection_id) {
             Some(date) => format!("Your sign-in ended on {}.", format_sign_in_date(&date)),
@@ -3863,8 +3863,8 @@ mod refresh_tests {
 
         let last_error: String = db.0.lock().unwrap().query_row("SELECT last_error FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
         assert_eq!(
-            last_error, "Riverside accepted your sign-in, but Pane couldn't save it. Sign in again.",
-            "the new sixth ruling-15 line, honest that Pane's OWN storage failed — not the service"
+            last_error, "Riverside accepted your sign-in, but Pane couldn't save it to your system keychain. Sign in again.",
+            "the new sixth ruling-15 line, honest that Pane's OWN storage failed — not the service, and platform-neutral per ruling 16's wording"
         );
         assert_ne!(
             last_error, "Riverside stopped accepting your sign-in.",
