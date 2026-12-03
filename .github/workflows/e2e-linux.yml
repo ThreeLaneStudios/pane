@@ -545,7 +545,49 @@ jobs:
       - name: Verify no orphaned gnome-keyring-daemon processes
         if: always()
         run: |
-          count=$(pgrep -x gnome-keyring-daemon | wc -l | tr -d ' ')
+          # `-f` (full command line), not `-x` (exact `comm`):
+          # `gnome-keyring-daemon` is 20 characters, Linux truncates
+          # `comm` to 15 (`TASK_COMM_LEN`), so `pgrep -x
+          # gnome-keyring-daemon` matches nothing, ever -- this guard
+          # was reporting 0 unconditionally while `ps aux` in the same
+          # step showed real orphans. `-f` matches /proc/<pid>/cmdline,
+          # which is not truncated.
+          #
+          # Self-test first: a guard that can only ever report 0 is not
+          # a guard (the exact defect class #594's gate had). Forge a
+          # harmless process whose argv[0] is overridden to
+          # "gnome-keyring-daemon" (via `exec -a`) -- its real `comm` is
+          # still "sleep" (truncation-proof, doesn't touch the real
+          # daemon or Secret Service state at all), so this proves the
+          # `-f` pattern against cmdline independently of whether a real
+          # daemon happens to be running. Prove the count rises above 1
+          # (the guard CAN fail), kill it with `wait` (no sleep, no
+          # polling -- it's a direct child of this shell), then prove
+          # the count drops back to the real teardown value (the guard
+          # CAN pass) before trusting that same check for its real job.
+          echo "--- orphan-guard self-test: forging a detectable extra process ---"
+          exec -a gnome-keyring-daemon sleep 30 &
+          forged_pid=$!
+          forged_count=$(pgrep -f gnome-keyring-daemon | wc -l | tr -d ' ')
+          echo "count with the forged process present: ${forged_count}"
+          if [ "$forged_count" -le 1 ]; then
+            echo "❌ orphan-guard self-test: a forged extra process did not raise the count above 1 -- this guard cannot detect an orphan and is not a guard."
+            kill "$forged_pid" 2>/dev/null || true
+            exit 1
+          fi
+          echo "✅ self-test phase 1: guard sees ${forged_count} (>1) with a forged orphan present -- it CAN fail."
+          kill "$forged_pid" 2>/dev/null || true
+          wait "$forged_pid" 2>/dev/null || true
+          clean_count=$(pgrep -f gnome-keyring-daemon | wc -l | tr -d ' ')
+          echo "count after the forged process is reaped: ${clean_count}"
+          if [ "$clean_count" -gt 1 ]; then
+            echo "❌ orphan-guard self-test: the count stayed above 1 after reaping the forged process -- either cleanup failed or a real orphan already exists. Cannot prove the guard can pass without a false signal either way."
+            exit 1
+          fi
+          echo "✅ self-test phase 2: guard reports ${clean_count} with no forged orphan present -- it CAN pass. Both directions proven."
+
+          echo "--- real teardown check ---"
+          count=$(pgrep -f gnome-keyring-daemon | wc -l | tr -d ' ')
           echo "gnome-keyring-daemon process count at teardown: ${count}"
           ps aux | grep -i gnome-keyring | grep -v grep || true
           if [ "$count" -gt 1 ]; then

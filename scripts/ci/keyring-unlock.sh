@@ -58,7 +58,14 @@ COLLECTION_PATH="/org/freedesktop/secrets/aliases/default"
 # below instead of spawning a second process -- this is the only place a
 # new `gnome-keyring-daemon` process is ever created, and it only happens
 # once per job.
-if ! pgrep -x gnome-keyring-daemon >/dev/null 2>&1; then
+# `-f` (match the full command line), not `-x` (match `comm`, exact):
+# `gnome-keyring-daemon` is 20 characters and Linux truncates `comm` to
+# 15 (`TASK_COMM_LEN`), so `pgrep -x gnome-keyring-daemon` matches
+# nothing, ever -- the bug this guard existed to prevent (a second
+# daemon spawned every call) was happening silently because the guard
+# itself could never see the daemon it was guarding against. `-f`
+# matches against /proc/<pid>/cmdline, which is not truncated.
+if ! pgrep -f gnome-keyring-daemon >/dev/null 2>&1; then
   echo "keyring-unlock.sh: no gnome-keyring-daemon running yet -- starting it"
   gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
 fi
