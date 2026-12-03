@@ -55,15 +55,38 @@
 # the literal bytes of every uploaded artifact) and the explicit sentence
 # where that workflow states what it uploads vs. what it doesn't.
 #
-# Usage: assert-no-key-leak.sh <path> [path ...]
-#   Each path may be a file or a directory (scanned recursively). At least
-#   one path is required for the REAL scan -- the self-test above runs
-#   regardless, using its own isolated scratch directory, never the paths
-#   given here.
-# Exit: 0 if the self-test detects its own forged marker AND the real scan
-# finds zero hits across every given path; 1 otherwise (self-test couldn't
-# observe its own leak -- vacuous, refuses to proceed; or the real scan
-# found at least one hit -- named, with the offending file(s) printed).
+# --required vs. --optional: a missing path means one of two different
+# things, and this script tells them apart rather than treating every
+# miss the same way (the bug this correction fixes -- see below).
+#   --required <path> [path ...]  A path the caller expects to exist by
+#     the time this script runs, because some earlier step was supposed
+#     to produce it (a log file opened with `>` before a command runs, a
+#     screenshot a Playwright spec is supposed to have written). Missing
+#     here means that step never ran, or failed before writing it -- a
+#     real failure, named, not "nothing to leak." Treating a never-ran
+#     step as a pass is how a scan reports health it never actually
+#     checked -- same family as #598's "empty is not zero" lesson,
+#     applied to presence instead of count.
+#   --optional <path> [path ...]  A path the caller already knows may
+#     legitimately not exist even on a fully successful run (today, only
+#     `e2e/playwright-report/`, which the workflow's own
+#     `leak-scan-playwright-report` upload step already marks
+#     `if-no-files-found: warn`, not `error` -- this script mirrors that
+#     existing distinction rather than inventing a new one). Missing here
+#     really is "nothing to leak," exactly as originally documented.
+# At least one --required path is mandatory (a scan asserting nothing is
+# not a scan); --optional may be omitted.
+#
+# Usage: assert-no-key-leak.sh --required <path> [path ...] [--optional <path> [path ...]]
+#   Each path may be a file or a directory (scanned recursively). The
+#   self-test above runs regardless of either list, using its own
+#   isolated scratch directory, never a path given here.
+# Exit: 0 if the self-test detects its own forged marker AND every
+# --required path exists AND the real scan finds zero hits across every
+# given path; 1 otherwise (self-test couldn't observe its own leak --
+# vacuous, refuses to proceed; a --required path is missing -- named,
+# with the reason; or the real scan found at least one hit -- named, with
+# the offending file(s) printed).
 # =============================================================================
 set -euo pipefail
 trap 'echo "❌ assert-no-key-leak.sh died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
@@ -93,13 +116,23 @@ fi
 # diffable-as-binary in .gitattributes, which is irrelevant here (this
 # scans a working tree of CI-produced output, not a git diff) -- NOT
 # passed, deliberately, so nothing is silently excluded.
+#
+# ALWAYS returns 0 (prints hit file names, or nothing) -- deliberately,
+# per this repo's own repeated lesson about a bare assignment dying
+# silently under `set -e`/`pipefail` the moment a called command's exit
+# code means "nothing found" rather than "this failed"
+# (`daemon_count()`'s `pgrep` miss, `docs/spec/testing.md` §25.13 rule 24's
+# correction history). The real signal here is always the STRING this
+# function prints (empty = no hits), never its own exit code -- every
+# caller below reads it that way.
+#
+# Existence of $1 is NOT this function's job -- a missing path means
+# different things depending on whether the caller marked it --required
+# or --optional (see this script's own header), a decision this function
+# has no way to make for itself. Every call site below checks existence
+# first and decides what a miss means BEFORE ever calling this.
 scan_dir_for_marker() {
   local target="$1"
-  if [ ! -e "$target" ]; then
-    # A path that doesn't exist yet (e.g. a log a failed-before-writing
-    # step never produced) has nothing to leak -- not a scan failure.
-    return 1
-  fi
   grep -r -a -l -F -- "$MARKER" "$target" 2>/dev/null || true
 }
 
@@ -129,22 +162,83 @@ cleanup_self_test
 trap - EXIT
 
 # ---------------------------------------------------------------------------
-# Real scan.
+# Real scan. Paths arrive in two groups, `--required`/`--optional`, so a
+# missing path can be told apart as "the step that should have produced
+# this never ran" (a failure, named) vs. "this one was never guaranteed
+# to exist" (not a failure) -- see this script's own header.
 # ---------------------------------------------------------------------------
-if [ "$#" -eq 0 ]; then
-  echo "❌ assert-no-key-leak.sh: no paths given to scan -- usage: assert-no-key-leak.sh <path> [path ...]" >&2
+required_paths=()
+optional_paths=()
+current_list="required_paths"
+saw_flag=0
+for arg in "$@"; do
+  case "$arg" in
+    --required)
+      current_list="required_paths"
+      saw_flag=1
+      ;;
+    --optional)
+      current_list="optional_paths"
+      saw_flag=1
+      ;;
+    *)
+      if [ "$current_list" = "required_paths" ]; then
+        required_paths+=("$arg")
+      else
+        optional_paths+=("$arg")
+      fi
+      ;;
+  esac
+done
+
+if [ "$saw_flag" -eq 0 ] || [ "${#required_paths[@]}" -eq 0 ]; then
+  echo "❌ assert-no-key-leak.sh: no --required path(s) given -- usage: assert-no-key-leak.sh --required <path> [path ...] [--optional <path> [path ...]]. A scan with nothing it insists on covering is not a scan." >&2
   exit 1
 fi
 
-echo "=== real scan: zero hits required across $# path(s) ==="
+total_paths=$(( ${#required_paths[@]} + ${#optional_paths[@]} ))
+echo "=== real scan: zero hits required across ${total_paths} path(s) (${#required_paths[@]} required, ${#optional_paths[@]} optional) ==="
+
+missing_required=()
 all_hits=""
-for path in "$@"; do
-  echo "--- scanning: ${path} ---"
+
+for path in "${required_paths[@]}"; do
+  echo "--- scanning (required): ${path} ---"
+  if [ ! -e "$path" ]; then
+    missing_required+=("$path")
+    continue
+  fi
   hits="$(scan_dir_for_marker "$path")"
   if [ -n "$hits" ]; then
     all_hits="${all_hits}${hits}"$'\n'
   fi
 done
+
+# Guarded with a length check before expanding -- an empty array
+# expanded as "${arr[@]}" under `set -u` is treated as an unbound
+# variable by some shells (observed directly: bash 3.2, still macOS's
+# /bin/bash), even though the array itself was declared. --optional is
+# legitimately omittable, so this path must not depend on which bash
+# happens to run it.
+if [ "${#optional_paths[@]}" -gt 0 ]; then
+  for path in "${optional_paths[@]}"; do
+    echo "--- scanning (optional): ${path} ---"
+    if [ ! -e "$path" ]; then
+      echo "    (optional path does not exist -- nothing to scan, not a failure)"
+      continue
+    fi
+    hits="$(scan_dir_for_marker "$path")"
+    if [ -n "$hits" ]; then
+      all_hits="${all_hits}${hits}"$'\n'
+    fi
+  done
+fi
+
+if [ "${#missing_required[@]}" -gt 0 ]; then
+  echo "❌ assert-no-key-leak.sh FAIL -- required path(s) missing. A required path is missing because the step that was supposed to produce it never ran, or failed before writing it -- this scan never actually covered that content, so it cannot report zero hits as meaningful. Missing:" >&2
+  printf '  %s\n' "${missing_required[@]}" >&2
+  exit 1
+fi
 
 if [ -n "$all_hits" ]; then
   echo "❌ assert-no-key-leak.sh FAIL -- the anthropic-connected seed fixture's marker key was found in:" >&2
@@ -152,4 +246,4 @@ if [ -n "$all_hits" ]; then
   echo "This marker is never sent over the network and is only ever seeded straight to the OS keychain -- a hit here means it leaked into rendered/logged output, which is exactly the failure this check exists to catch." >&2
   exit 1
 fi
-echo "✅ assert-no-key-leak.sh PASS -- zero hits across $# path(s)."
+echo "✅ assert-no-key-leak.sh PASS -- zero hits across ${total_paths} path(s) (${#required_paths[@]} required, all present; ${#optional_paths[@]} optional)."

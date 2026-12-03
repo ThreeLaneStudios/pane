@@ -202,14 +202,25 @@ jobs:
       # Every path an upload-artifact step below names is listed here,
       # character for character, so nothing uploaded ever escapes this
       # scan (the exact failure mode item 2 warns about).
+      # --required vs. --optional mirrors this job's own upload steps
+      # below: the three paths whose uploads are `if-no-files-found:
+      # error` (the seed log, the Pane process log, the screenshot) are
+      # --required here too -- if any of them doesn't exist by now, the
+      # step that should have produced it never ran, which is a scan
+      # failure with a named reason, not a silent skip. The Playwright
+      # HTML report's own upload is `if-no-files-found: warn` (it may
+      # legitimately not exist if the spec never got far enough to run
+      # at all), so it is --optional here for the same reason.
       - name: Scan for the marker BEFORE uploading anything (pre-upload gate)
         if: always()
         run: |
           bash scripts/ci/assert-no-key-leak.sh \
-            /tmp/leak-scan-seed.log \
-            /tmp/leak-scan-pane-test.log \
-            e2e/playwright-report \
-            e2e/test-results/leak-scan-anthropic.png
+            --required \
+              /tmp/leak-scan-seed.log \
+              /tmp/leak-scan-pane-test.log \
+              e2e/test-results/leak-scan-anthropic.png \
+            --optional \
+              e2e/playwright-report
 
       - name: Upload seed step log
         if: always()
@@ -262,6 +273,13 @@ jobs:
           path: /tmp/leak-scan-downloaded
           merge-multiple: false
 
+      # --required: by the time this step runs, the pre-upload gate above
+      # has already confirmed the required artifacts exist and the
+      # upload steps for them (`if-no-files-found: error`) have already
+      # succeeded, so this directory should always have been populated
+      # by `actions/download-artifact` -- a missing/empty result here is
+      # a real gap in the upload/download round-trip, not something to
+      # skip past quietly.
       - name: Scan for the marker AFTER downloading the uploaded artifacts (post-upload gate)
         if: always()
-        run: bash scripts/ci/assert-no-key-leak.sh /tmp/leak-scan-downloaded
+        run: bash scripts/ci/assert-no-key-leak.sh --required /tmp/leak-scan-downloaded
