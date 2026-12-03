@@ -977,14 +977,14 @@ pub enum OAuthDiscoveryError {
     AsMetadataMissingPkceSupport,
 }
 
-// `user_message` itself still has no caller — `probe_capability_via`
-// discards `OAuthDiscoveryError`'s content via `.ok()` (the enum's
-// VARIANTS are live, constructed by `discover_oauth_metadata`, which is
-// why the enum's own `#[allow(dead_code)]` was removed above; this
-// METHOD is the one piece of this chain a later piece — the one that
-// surfaces a connect-time discovery failure to the user — still needs to
-// wire in).
-#[allow(dead_code)]
+// Piece 7 wiring (#553): `mcp_oauth::ensure_oauth_meta_pinned_via` is now
+// the live caller — it calls `discover_oauth_metadata` directly (not
+// `probe_capability_via`, which still discards this type via `.ok()` for
+// a DIFFERENT reason: that call site runs before any connection row
+// exists to pin a result against, §1 of Reed's PR 3 scope, so a discovery
+// failure there degrades to `oauth_meta: None` deliberately — "OAuth is
+// still required even if Pane couldn't learn how to use it yet," per that
+// function's own doc comment; it is not this piece's job to change that).
 impl OAuthDiscoveryError {
     /// Reed's scope's own example copy for this failure class (§2, Piece
     /// 2's test list): "This service's sign-in isn't set up the way Pane
@@ -993,6 +993,22 @@ impl OAuthDiscoveryError {
     /// requires to use it — so one message, interpolated with the
     /// connection's own name, covers all of them. The named variant itself
     /// (not this string) is what a test asserts against.
+    ///
+    /// Build PR 3 piece 7 finding (#553), flagged rather than silently
+    /// shipped: `signin-design.html`'s nine screens and Matt's 18 build-PR-3
+    /// design rulings sanction exact copy for ruling 14's five interactive-
+    /// flow failures and ruling 15's five `needs_reauth` reason lines —
+    /// neither list contains this sentence. It is Reed's own PLACEHOLDER
+    /// suggestion from the scope document, not copy Matt has ever ruled on
+    /// (the `Blocked` branch is the one exception: that string is the
+    /// pre-existing, already-shipped `ADDRESS_NOT_ALLOWED` constant, not
+    /// new wording). Piece 7 wires this method in because the alternative
+    /// — leaving a connect-time discovery failure silently swallowed — is
+    /// a worse, silent-failure outcome than surfacing ALREADY-WRITTEN code
+    /// with unapproved wording; it does not invent anything new. Matt's
+    /// sign-off on this specific sentence (or replacement wording for the
+    /// six non-`Blocked` variants) is still an open question — see the
+    /// piece 7 completion report.
     pub fn user_message(&self, name: &str) -> String {
         match self {
             OAuthDiscoveryError::Blocked(msg) => msg.clone(),

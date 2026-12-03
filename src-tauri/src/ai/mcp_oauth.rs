@@ -993,7 +993,7 @@ where
 /// left it to land in piece 3 or 4; piece 3 explicitly didn't, so this is
 /// where it lands). Reads the connection's already-pinned `oauth_meta`
 /// FIRST (§41.3: "endpoints were pinned by piece 2 — use them, do not
-/// re-derive at use time") and only re-probes when nothing is pinned
+/// re-derive at use time") and only re-discovers when nothing is pinned
 /// yet — the one gap left by `connection_probe_address` running BEFORE
 /// any connection row exists to persist against (§1 of Reed's PR 3
 /// scope). This is deliberately NOT ruling 9's re-discovery-and-compare
@@ -1001,34 +1001,57 @@ where
 /// pin and flip to `needs_reauth` on a mismatch) — this function only
 /// ever runs when there is nothing pinned yet to compare against, so
 /// there is no comparison to make.
-async fn ensure_oauth_meta_pinned_via<P, Fut>(
+///
+/// Piece 7 wiring (#553): calls `mcp_transport::discover_oauth_metadata`
+/// DIRECTLY rather than `mcp_transport::probe_capability` — by the time
+/// this runs, the connection's own flow already knows OAuth is required
+/// (the unauthenticated `initialize` 401/`WWW-Authenticate` round trip
+/// that establishes that fact already happened once, in step 1's
+/// `connection_probe_address`; re-running it here would just re-derive
+/// the same "OAuth is required" fact a second time for no reason). This
+/// is also what finally wires `OAuthDiscoveryError::user_message` — the
+/// method `mcp_transport.rs`'s own doc comment names as still needing a
+/// caller: a real discovery failure here is now the NAMED variant's own
+/// sanctioned string (interpolated with the connection's name), not a
+/// hand-duplicated generic string that silently dropped the name entirely
+/// (the string this function used to return, verbatim, had no `{name}`
+/// in it at all — a copy bug this fixes as a side effect of wiring the
+/// real type through).
+async fn ensure_oauth_meta_pinned_via<D, Fut>(
     conn: &rusqlite::Connection,
     connection_id: &str,
-    probe: P,
+    connection_name: &str,
+    discover: D,
 ) -> Result<OAuthMeta, String>
 where
-    P: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<mcp_transport::CapabilityProbe, String>>,
+    D: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<OAuthMeta, mcp_transport::OAuthDiscoveryError>>,
 {
     if let Some(meta) = mcp_connections::read_oauth_meta(conn, connection_id)? {
         return Ok(meta);
     }
-    match probe().await? {
-        mcp_transport::CapabilityProbe::OAuthRequired { oauth_meta: Some(meta) } => {
+    match discover().await {
+        Ok(meta) => {
             mcp_connections::write_oauth_meta(conn, connection_id, &meta)?;
             Ok(meta)
         }
-        mcp_transport::CapabilityProbe::OAuthRequired { oauth_meta: None } => {
-            Err("This service's sign-in isn't set up the way Pane expects.".to_string())
+        Err(e) => {
+            eprintln!("[OAUTH] ensure_oauth_meta_pinned_via: discovery failed for {}: {:?}", connection_name, e);
+            Err(e.user_message(connection_name))
         }
-        _ => Err("Pane couldn't confirm this connection still needs sign-in.".to_string()),
     }
 }
 
-/// Production entry point: probes the connection's own live address.
-#[allow(dead_code)] // no production caller until piece 7 wires the full sign-in command around this and `run_authorization_code_sign_in`; exercised directly by this module's own tests via `ensure_oauth_meta_pinned_via`
-pub(crate) async fn ensure_oauth_meta_pinned(conn: &rusqlite::Connection, connection_id: &str, address: &str) -> Result<OAuthMeta, String> {
-    ensure_oauth_meta_pinned_via(conn, connection_id, || mcp_transport::probe_capability(address)).await
+/// Production entry point: discovers against the connection's own live
+/// address directly (see `ensure_oauth_meta_pinned_via`'s own doc comment
+/// for why this calls `discover_oauth_metadata`, not `probe_capability`).
+pub(crate) async fn ensure_oauth_meta_pinned(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    connection_name: &str,
+    address: &str,
+) -> Result<OAuthMeta, String> {
+    ensure_oauth_meta_pinned_via(conn, connection_id, connection_name, || mcp_transport::discover_oauth_metadata(address, None)).await
 }
 
 // ─── Refresh (build PR 3 piece 5, #553) ───────────────────────────────────
@@ -3033,14 +3056,14 @@ mod tests {
     // ── ensure_oauth_meta_pinned_via: consuming OAuthRequired's payload ───
 
     #[tokio::test]
-    async fn ensure_oauth_meta_pinned_via_returns_the_existing_pin_without_probing() {
+    async fn ensure_oauth_meta_pinned_via_returns_the_existing_pin_without_discovering() {
         let conn = setup_db();
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
         let meta = oauth_meta_with(Some("https://riverside.com/register"), false);
         mcp_connections::write_oauth_meta(&conn, "c1", &meta).unwrap();
 
-        let result = ensure_oauth_meta_pinned_via(&conn, "c1", || async {
-            panic!("must never probe when oauth_meta is already pinned — §41.3: use it, do not re-derive at use time");
+        let result = ensure_oauth_meta_pinned_via(&conn, "c1", "Riverside", || async {
+            panic!("must never re-discover when oauth_meta is already pinned — §41.3: use it, do not re-derive at use time");
         })
         .await
         .unwrap();
@@ -3049,44 +3072,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_oauth_meta_pinned_via_probes_and_pins_when_nothing_pinned_yet() {
+    async fn ensure_oauth_meta_pinned_via_discovers_and_pins_when_nothing_pinned_yet() {
         let conn = setup_db();
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
         let meta = oauth_meta_with(Some("https://riverside.com/register"), true);
 
-        let probe_result = meta.clone();
-        let result = ensure_oauth_meta_pinned_via(&conn, "c1", || async move {
-            Ok(mcp_transport::CapabilityProbe::OAuthRequired { oauth_meta: Some(probe_result) })
-        })
-        .await
-        .unwrap();
+        let discovered = meta.clone();
+        let result = ensure_oauth_meta_pinned_via(&conn, "c1", "Riverside", || async move { Ok(discovered) }).await.unwrap();
 
         assert_eq!(result, meta);
         let stored = mcp_connections::read_oauth_meta(&conn, "c1").unwrap().unwrap();
-        assert_eq!(stored, meta, "the probed metadata must actually be pinned, not just returned to the caller");
+        assert_eq!(stored, meta, "the discovered metadata must actually be pinned, not just returned to the caller");
     }
 
+    /// Piece 7 wiring: a real discovery failure now surfaces the NAMED
+    /// `OAuthDiscoveryError` variant's own `user_message`, interpolated
+    /// with the connection's name — not a hand-duplicated, unnamed string
+    /// (the pre-wiring code's own string had no `{name}` in it at all).
     #[tokio::test]
-    async fn ensure_oauth_meta_pinned_via_errors_when_oauth_required_carries_no_metadata() {
+    async fn ensure_oauth_meta_pinned_via_errors_with_the_named_variants_user_message_when_discovery_fails() {
         let conn = setup_db();
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
 
-        let err = ensure_oauth_meta_pinned_via(&conn, "c1", || async { Ok(mcp_transport::CapabilityProbe::OAuthRequired { oauth_meta: None }) })
-            .await
-            .unwrap_err();
+        let err = ensure_oauth_meta_pinned_via(&conn, "c1", "Riverside", || async {
+            Err(mcp_transport::OAuthDiscoveryError::PrmNoAuthorizationServers)
+        })
+        .await
+        .unwrap_err();
 
-        assert!(err.contains("isn't set up the way Pane expects"));
+        assert_eq!(err, "Riverside's sign-in isn't set up the way Pane expects.");
         assert!(mcp_connections::read_oauth_meta(&conn, "c1").unwrap().is_none(), "nothing is pinned when discovery itself failed");
     }
 
+    /// The `Blocked` variant's own message passes through verbatim (the
+    /// pre-existing, already-shipped `ADDRESS_NOT_ALLOWED` string in
+    /// production — this test just proves the plumbing, not that specific
+    /// constant, so it uses its own literal).
     #[tokio::test]
-    async fn ensure_oauth_meta_pinned_via_errors_on_any_other_probe_outcome() {
+    async fn ensure_oauth_meta_pinned_via_passes_through_blocked_s_own_message_unmodified() {
         let conn = setup_db();
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
 
-        let err = ensure_oauth_meta_pinned_via(&conn, "c1", || async { Ok(mcp_transport::CapabilityProbe::ApiKeyRequired) }).await.unwrap_err();
+        let err = ensure_oauth_meta_pinned_via(&conn, "c1", "Riverside", || async {
+            Err(mcp_transport::OAuthDiscoveryError::Blocked("Pane only connects to https addresses on the public internet.".to_string()))
+        })
+        .await
+        .unwrap_err();
 
-        assert!(err.contains("couldn't confirm"));
+        assert_eq!(err, "Pane only connects to https addresses on the public internet.");
     }
 }
 
