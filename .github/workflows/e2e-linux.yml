@@ -56,7 +56,16 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # #598: raised from 20 to 30 -- the branch's slowest completed `smoke`
+    # run so far is 9m31s (run 47176208701), more than double of which is
+    # still under the old 20min budget on paper, but a slow apt mirror (the
+    # actual bottleneck, not the keyring mechanism or the tests -- see
+    # keyring-unlock-forced-lock's own comment below) already blew past the
+    # old 20min limit once for real and got cancelled (run 47164739416) --
+    # a cancelled run is a floor, not a measurement, so it isn't the basis
+    # for this number, but it is why 30 carries real headroom past the
+    # slowest *completed* run instead of landing just above it.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -1063,7 +1072,17 @@ jobs:
   # Pane launch -- only the Rust seed step and a real Secret Service.
   keyring-unlock-forced-lock:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # #598: raised from 15 to 35 -- the branch's slowest COMPLETED run of
+    # this job is 14m21s (run 47176208701, conclusion "failure" from the
+    # Phase-2 silent-exit bug fixed by this same PR's earlier commits, not
+    # a timeout -- it ran to completion under the old 15min budget, so its
+    # duration is a real measurement), not the 13m49s success quoted in
+    # earlier handoffs. Double of 14m21s is ~28m42s; 35 leaves real
+    # headroom above that floor rather than clearing it by a few minutes.
+    # Almost all of the time (~11 of 13-14 min on every run) is apt-get
+    # install, not the keyring mechanism or the tests -- the same shared
+    # bottleneck that drove `smoke`'s own raise above.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
