@@ -410,4 +410,17 @@ test.describe('#553 sign-in connections — visual (design screens 4-8, Add conn
     await page.waitForSelector('[data-testid="add-connection-oauth-error-dialog"]');
     await expect(page).toHaveScreenshot('06-oauth-did-not-finish.png', { fullPage: false });
   });
+
+  test('7. Add connection: service needs an app ID', async ({ page }) => {
+    // Ruling 12: not a failure — `connection_oauth_sign_in_start`
+    // resolves (never rejects) to this outcome.
+    await openAddConnectionDialog(page, {
+      oauthStartOutcome: { kind: 'RequiresPastedClientId', connection_id: 'c-riverside-provisional' },
+    });
+    await submitNameAndAddress(page);
+    await page.waitForSelector('[data-testid="add-connection-oauth-consent-dialog"]');
+    await page.click('[data-testid="add-connection-oauth-start-btn"]');
+    await page.waitForSelector('[data-testid="add-connection-oauth-client-id-dialog"]');
+    await expect(page).toHaveScreenshot('07-oauth-needs-app-id.png', { fullPage: false });
+  });
 });
