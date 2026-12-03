@@ -3892,9 +3892,25 @@ mod tests {
     // ── reauth_oauth_connection: an EXISTING connection's "Sign in again" ──
 
     /// Proves re-auth skips registration entirely — the stored client id
-    /// is reused, never re-registered, and no registration mock exists
-    /// at all in this test (a call to one would panic the whole test
-    /// process, since nothing is listening there).
+    /// is reused, never re-registered. The `/register` mock below is
+    /// mocked with `.expect(0)` — §41 PR 3 correction session (#553,
+    /// 2026-12-03): this is the "bites" proof, not merely "nothing is
+    /// listening there" — the mock SERVER is live and WOULD answer a
+    /// registration request if one were made; `.expect(0)`/`matched_
+    /// async()` after the run proves none ever was, by request count, not
+    /// by the test process panicking if one had been.
+    ///
+    /// Red reason this test failed before this correction session: it
+    /// called `reauth_oauth_connection` (production), whose token client
+    /// is always `mcp_transport::open_guarded_connection`'s net-guarded,
+    /// HTTPS-only one — which refuses mockito's plain-HTTP loopback
+    /// server by construction (`ADDRESS_NOT_ALLOWED`, "Pane only connects
+    /// to https addresses on the public internet."), so the token
+    /// exchange this test asserts on could never actually be reached.
+    /// Fixed by calling the new `reauth_oauth_connection_via` test seam
+    /// with an injected client instead — assertions UNCHANGED, still
+    /// proving the pinned `client_id`/`client_secret` are reused and no
+    /// second sign-in entry is created.
     #[tokio::test]
     #[serial_test::serial(keychain_override)]
     async fn reauth_oauth_connection_reuses_the_existing_client_id_and_secret_without_reregistering() {
@@ -3905,6 +3921,14 @@ mod tests {
             .unwrap();
 
         let mut server = mockito::Server::new_async().await;
+        let register_mock = server
+            .mock("POST", "/register")
+            .with_status(201)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"client_id": "second-client-should-never-be-used"}).to_string())
+            .expect(0)
+            .create_async()
+            .await;
         let mock = server
             .mock("POST", "/token")
             .match_body(mockito::Matcher::AllOf(vec![
@@ -3918,20 +3942,25 @@ mod tests {
             .create_async()
             .await;
 
-        let mut oauth_meta = oauth_meta_with(None, false);
+        // A `registration_endpoint` IS offered (and the mock above WOULD
+        // answer it) — the point of `.expect(0)` is that reauth skips
+        // registration even when an automatic route exists, not merely
+        // when none does.
+        let mut oauth_meta = oauth_meta_with(Some(&format!("{}/register", server.url())), false);
         oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
         oauth_meta.client_id = Some("already-registered-client".to_string());
         mcp_connections::write_oauth_meta(&conn, "c1", &oauth_meta).unwrap();
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         let db = crate::database::DbState::new(conn);
-        let result = reauth_oauth_connection(
+        let result = reauth_oauth_connection_via(
             &db,
             "c1",
             "Riverside",
             "https://riverside.com",
             "https://riverside.com/mcp",
             &oauth_meta,
+            Some(reqwest::Client::new()),
             |auth_url: String| async move {
                 assert_eq!(query_param(&auth_url, "client_id").unwrap(), "already-registered-client");
                 let state = query_param(&auth_url, "state").unwrap();
@@ -3945,6 +3974,12 @@ mod tests {
 
         assert_eq!(result, Ok(()));
         assert!(mock.matched_async().await, "the client_secret already stored must be reused on the token exchange");
+        // `.expect(0)` above: `matched_async()` is true exactly when the
+        // mock was hit the expected (zero) number of times.
+        assert!(
+            register_mock.matched_async().await,
+            "re-auth must never register a second client, even though a registration_endpoint is offered and live"
+        );
         let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1, "re-auth must never create a second sign-in entry");
     }
