@@ -6399,6 +6399,133 @@ mod oauth_dispatch_wiring_tests {
             }
         }
     }
+
+    /// §41 build PR 3 piece 7 finishing session (#553/#593, 2026-12-03,
+    /// Matt's ruling): "an authorization rejection at ANY step of a
+    /// connection call is `KeyRejected` — the handshake and the tool call
+    /// alike." `c_a`/`c_b` above (and their own doc comments, captured
+    /// before this fix existed) proved the gap this test closes: a 401
+    /// returned ONLY by the `tools/call` round trip — `initialize`
+    /// succeeds on every attempt here, never 401 — used to fall straight
+    /// through to `ConnectError::Other("Tool call failed: ...")`, which
+    /// this function's `Err(ConnectError::KeyRejected) => ...` reactive
+    /// branch never matches, so the access token was never refreshed or
+    /// retried. Same seeding (far-future expiry, so the ONLY refresh this
+    /// test can produce is the reactive one, never piece 5's proactive
+    /// branch) and same request-count proof shape as `c_a` — `init_mock`
+    /// matches every `initialize` attempt (both succeed, never the 401
+    /// source), `toolcall_fail_mock`/`toolcall_ok_mock` each `.expect(1)`
+    /// (first attempt's `tools/call` is 401, the retry's `tools/call`
+    /// succeeds), and `token_mock.expect(1)` (exactly one refresh, fired
+    /// by the `tools/call` 401, not by `initialize`).
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn e_401_on_tools_call_triggers_one_refresh_and_one_retry_that_succeeds() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+
+        // Far-future expiry — piece 5's proactive branch must not fire; the
+        // ONLY refresh this test can produce is the reactive one.
+        let far_future = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://riverside.com", &format!("{}/token", server.url()), "access-tok-1", "refresh-tok-1", far_future);
+
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-NEW", "refresh_token": "refresh-tok-NEW", "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        // `initialize` succeeds on EVERY attempt — the 401 this test proves
+        // never comes from here, unlike `c_a`/`c_b` above.
+        let init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .expect(2)
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        // The FIRST attempt's `tools/call` — 401. Created first, default
+        // expectation (exactly 1 hit) — mockito serves the earliest-
+        // created not-yet-satisfied matching mock, so request #1 lands
+        // here.
+        let toolcall_fail_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        // The RETRY's `tools/call` — 200. Created second; once the mock
+        // above has its one hit, this is the next matching mock in
+        // creation order, so request #2 (and only #2) lands here.
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "you are Riverside"}], "isError": false }
+        });
+        let toolcall_ok_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let app = make_mock_app();
+        let handle = app.handle();
+        let refresh_state = OAuthRefreshState::default();
+        let client = reqwest::Client::new();
+
+        let outcome = call_remote_tool_with_oauth_refresh_via(
+            handle,
+            &db,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "oauth",
+            "https://unused.invalid/mcp",
+            "whoami",
+            serde_json::json!({}),
+            false,
+            Some((format!("{}/mcp", server.url()), client)),
+        )
+        .await;
+
+        init_mock.assert_async().await;
+        token_mock.assert_async().await;
+        toolcall_fail_mock.assert_async().await;
+        toolcall_ok_mock.assert_async().await;
+
+        match outcome {
+            Ok(result) => {
+                assert!(!result.is_error, "the retried call must succeed, not report an error");
+                assert_eq!(result.text, "you are Riverside");
+            }
+            Err(e) => panic!("expected the retry to succeed after the reactive refresh triggered by a tools/call 401, got {:?}", e),
+        }
+    }
 }
 
 /// §4.6.10 item 10 — taint, end-to-end, both halves. Half A: a §4.6.7 error

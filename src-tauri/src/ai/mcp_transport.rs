@@ -754,6 +754,22 @@ pub fn content_hash_for(description: &str, input_schema: &serde_json::Value) -> 
     format!("{:x}", hasher.finalize())
 }
 
+/// Whether a `Display`'d connection-call error's text looks like an
+/// authorization rejection (401/403/"unauthorized"/"forbidden") — the one
+/// predicate `classify_initialize_error` (the `initialize` handshake) and
+/// `call_remote_tool_via`'s `tools/call` error mapping both call, so
+/// "what counts as an authorization rejection" has exactly one definition
+/// shared by every step of a connection call, not two hand-copied
+/// substring lists that could drift apart. `rmcp` does not expose a typed
+/// HTTP status on EITHER error type (see this module's header comment),
+/// so this stays substring matching on `Display` text — a real, if
+/// imprecise, mechanism, not a stub; documented here rather than presented
+/// as exact. Takes the already-lowercased text so neither call site lower-
+/// cases its own error text twice.
+fn text_signals_auth_rejection(lower: &str) -> bool {
+    lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden")
+}
+
 /// Best-effort classification of `rmcp`'s own client-side initialize error
 /// into Pane's screen-level categories. `rmcp` 2.2.0's `ClientInitializeError`
 /// does not carry a typed HTTP status (see this module's header comment),
@@ -764,7 +780,7 @@ pub fn content_hash_for(description: &str, input_schema: &serde_json::Value) -> 
 fn classify_initialize_error(e: &rmcp::service::ClientInitializeError) -> ConnectError {
     let text = e.to_string();
     let lower = text.to_lowercase();
-    if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") {
+    if text_signals_auth_rejection(&lower) {
         ConnectError::KeyRejected
     } else if lower.contains("timed out") || lower.contains("timeout") {
         ConnectError::TimedOut
@@ -1486,7 +1502,31 @@ pub(crate) async fn call_remote_tool_via(
     // failing closed for a capability-less handler.
     let call_result = running.call_tool_once(params).await;
     let _ = running.cancel().await;
-    let response = call_result.map_err(|e| ConnectError::Other(format!("Tool call failed: {}", e)))?;
+    // An authorization rejection at ANY step of a connection call is
+    // `ConnectError::KeyRejected` — the `initialize` handshake above and
+    // this `tools/call` round trip alike (Matt, 2026-12-03, #553): before
+    // this check, a 401/403 here fell straight through to the generic
+    // `Other(...)` arm below, so an access token that expired between a
+    // successful handshake and the tool call itself was never refreshed
+    // or retried by `chat.rs`'s `call_remote_tool_with_oauth_refresh_via`
+    // (the only caller that reacts to `KeyRejected`), and a pasted-key
+    // connection's user ended up reading a raw "Tool call failed: ..."
+    // string instead of §41.5's key-rejected wording. Reuses `classify_
+    // initialize_error`'s own `text_signals_auth_rejection` predicate
+    // rather than a second, hand-copied substring list — one source of
+    // truth for what counts as an authorization rejection, shared by both
+    // steps. Every other error (timeout, unreachable, anything
+    // unrecognized) keeps the EXACT `Other(format!("Tool call failed:
+    // {}", e))` shape this already had — no behaviour change for any
+    // failure that isn't an authorization rejection.
+    let response = call_result.map_err(|e| {
+        let text = format!("Tool call failed: {}", e);
+        if text_signals_auth_rejection(&text.to_lowercase()) {
+            ConnectError::KeyRejected
+        } else {
+            ConnectError::Other(text)
+        }
+    })?;
 
     // `call_tool_once`'s success type is `CallToolResponse` (new in `rmcp`
     // 3.x, SEP-2322 MRTR), not the bare `CallToolResult` 2.2.0 returned
@@ -2277,6 +2317,71 @@ mod tests {
 
         assert_eq!(outcome.text, "Found 3 open issues");
         assert!(!outcome.is_error);
+    }
+
+    /// §41 build PR 3 piece 7 finishing session (#553/#593, 2026-12-03,
+    /// Matt's ruling): "an authorization rejection at ANY step of a
+    /// connection call is `KeyRejected` — the handshake and the tool call
+    /// alike." Before the fix this test is written against, a 401 from
+    /// the `tools/call` round trip (NOT `initialize` — the handshake here
+    /// succeeds normally) fell through to the generic `Other(format!(
+    /// "Tool call failed: {}", e))` arm, which for a pasted-key (`api_
+    /// key`) connection — no refresh path at all — meant the user read a
+    /// raw "Tool call failed: ..." string instead of §41.5's key-rejected
+    /// wording (`ConnectError::KeyRejected::user_message`, proven above by
+    /// `key_rejected_user_message_interpolates_the_connection_name`).
+    #[tokio::test]
+    async fn call_remote_tool_via_401_on_tools_call_is_classified_as_key_rejected() {
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        // `initialize` succeeds — this test's whole point is proving the
+        // `tools/call` round trip itself classifies a 401, not the
+        // handshake (already covered by `classify_initialize_error`'s own
+        // tests).
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await;
+        // The `tools/call` request itself — 401, no body at all, matching
+        // a real pasted-key service's own rejection on an expired/revoked
+        // key (not a JSON-RPC error envelope; `rmcp`'s HTTP transport
+        // surfaces a non-2xx status as a transport-level error before any
+        // JSON-RPC body is even parsed).
+        let _call_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(401)
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let result = call_remote_tool_via(url, client, "search_issues", serde_json::json!({"query": "open"}), Some("pasted-key-789")).await;
+
+        assert_eq!(
+            result,
+            Err(ConnectError::KeyRejected),
+            "a 401 on the tools/call round trip must classify as KeyRejected, not Other(\"Tool call failed: ...\"), so a pasted-key connection reads §41.5's key-rejected wording instead of a raw transport string: {:?}",
+            result
+        );
     }
 
     #[tokio::test]
