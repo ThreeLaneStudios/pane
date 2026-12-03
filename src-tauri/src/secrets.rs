@@ -789,6 +789,17 @@ pub(crate) fn store_oauth_tokens(
 /// Deliberately does NOT stamp `last_used_at` — a refresh read is not a
 /// tool "use" in the §41.6 sense `value_for_connection`'s own stamp is
 /// for, and ruling 6 keeps that distinction everywhere else in this PR.
+///
+/// `value_for_connection` below is the ONE shared bearer reader for both
+/// `api_key` and `oauth` connections — this function exists only because
+/// the refresh orchestration needs the full structured blob
+/// (`refresh_token`/`client_secret`/`expiry`), which a bearer string
+/// alone can't carry; it is not a second, parallel bearer-extraction
+/// path. If `value_for_connection`'s own oauth-blob parsing ever needs
+/// to change, this function's `oauth_secret_blob_for` call is the one
+/// other place that reads the same JSON shape — kept in sync by sharing
+/// `OAuthSecretBlob`/`oauth_secret_blob_for`, not by duplicating the
+/// `serde_json::from_str` call.
 pub(crate) fn oauth_tokens_for_connection(conn: &Connection, connection_id: &str) -> Result<Option<OAuthSecretBlob>, String> {
     let secret_id: Option<String> = conn
         .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |r| r.get(0))
@@ -836,27 +847,96 @@ pub(crate) fn delete_secret_for_connection(conn: &Connection, connection_id: &st
 /// already knows which connection it is re-testing. `keychain_account`
 /// stays private; this is still the only file that ever formats a
 /// `secret_<id>` account string.
+///
+/// **Build PR 3 piece 6/7 fix session (#553/#593, 2026-12-03) — real
+/// production defect fixed here, confirmed by Reed's audit of the frozen
+/// `7982e38` tree and independently re-confirmed this session by direct
+/// read of this function's pre-fix body.** For an `oauth`-kind secret,
+/// the keychain value is `OAuthSecretBlob`'s own serialized JSON
+/// (`store_oauth_tokens` above is the one writer) — `{"access_token":
+/// ...,"refresh_token":...,"client_secret":...,"expiry":...}` — never a
+/// bare bearer string. This function used to return that raw JSON
+/// verbatim for EVERY kind, which meant every real OAuth tool call
+/// (`chat.rs`'s dispatch path, and `connection_test`'s "Test" probe —
+/// the two existing callers, both unchanged by this fix) sent
+/// `Authorization: Bearer {"access_token":...,"refresh_token":...}` —
+/// the WHOLE blob, refresh token included — instead of the bare access
+/// token. No real, spec-compliant OAuth-protected MCP server accepts
+/// that; the refresh token was also transmitted on every single tool
+/// call, a secret-exposure concern independent of the malformed-header
+/// one.
+///
+/// **Shape detection: the row's own `kind` column, not the stored
+/// value's shape.** `kind` is the authoritative, already-written record
+/// of what this row's blob IS — `store_oauth_tokens`/`bind_oauth_secret_
+/// to_connection` are the only writers of `kind = 'oauth'`, and
+/// `secrets_add_impl`/`bind_secret_to_connection` are the only writers
+/// of `kind = 'api_key'` (or any other recognised kind) — so asking
+/// "what kind of row is this" never requires guessing from the bytes.
+/// Sniffing the stored value instead (e.g. "does it parse as JSON with
+/// an `access_token` field") would be the weaker, data-dependent check:
+/// a pasted `api_key` value that happens to BE valid JSON (unlikely, but
+/// not impossible — nothing stops a user pasting a JSON blob as a plain
+/// API key) would then get mis-extracted, whereas `kind` is set once,
+/// by one writer, and never inferred from content.
+///
+/// **On a mismatch between `kind` and the stored bytes — fail loud,
+/// never silent, never fall back to the raw blob.** An `oauth`-kind row
+/// whose stored value is not valid `OAuthSecretBlob` JSON, or is valid
+/// JSON missing `access_token` (the brief window between `bind_oauth_
+/// secret_to_connection` persisting a bare `client_secret` at
+/// registration and `store_oauth_tokens` landing the first real token
+/// pair — ADR-0071's piece 3/4 split), is an `Err`, propagated by every
+/// caller (`chat.rs`'s `?`, `mcp_connections.rs`'s `connection_test`) as
+/// a visible connection error — never `Ok(None)` (which a caller could
+/// read as "no credential bound at all," a materially different and
+/// less actionable state) and never `Ok(Some(raw_json_blob))` (the exact
+/// defect this fix closes). The error text names the connection id only
+/// — never any fragment of the stored value — so a malformed/leaked-
+/// looking payload can never ride along in a log line or an error
+/// surfaced to model context.
 pub(crate) fn value_for_connection(conn: &Connection, connection_id: &str) -> Result<Option<String>, String> {
-    let secret_id: Option<String> = conn
+    let secret: Option<(String, String)> = conn
         .query_row(
-            "SELECT id FROM secrets WHERE connection_id = ?1",
+            "SELECT id, kind FROM secrets WHERE connection_id = ?1",
             params![connection_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|e| format!("value_for_connection: lookup failed: {}", e))?;
-    let Some(secret_id) = secret_id else { return Ok(None) };
+    let Some((secret_id, kind)) = secret else { return Ok(None) };
     let account = keychain_account(&secret_id);
-    let value = crate::keychain::get_password(&account)
+    let raw_value = crate::keychain::get_password(&account)
         .map_err(|e| format!("value_for_connection: keychain read failed: {}", e))?;
-    if value.is_some() {
+    if raw_value.is_some() {
         if let Err(e) =
             conn.execute("UPDATE secrets SET last_used_at = datetime('now') WHERE id = ?1", params![secret_id])
         {
             eprintln!("[SECRETS] value_for_connection: failed to stamp last_used_at: {}", e);
         }
     }
-    Ok(value)
+    let Some(raw_value) = raw_value else { return Ok(None) };
+
+    if kind == "oauth" {
+        let blob: OAuthSecretBlob = serde_json::from_str(&raw_value).map_err(|e| {
+            format!(
+                "value_for_connection: connection {}'s stored oauth secret is not a valid oauth blob ({}) — refusing to send it as a bearer value",
+                connection_id, e
+            )
+        })?;
+        let access_token = blob.access_token.ok_or_else(|| {
+            format!(
+                "value_for_connection: connection {}'s stored oauth secret has no access token yet — refusing to send a bearer value",
+                connection_id
+            )
+        })?;
+        Ok(Some(access_token))
+    } else {
+        // Every other kind (`api_key` today) stores a raw string, never a
+        // structured blob — returned byte-for-byte unchanged, exactly as
+        // this function always did before this fix.
+        Ok(Some(raw_value))
+    }
 }
 
 /// Build PR 2 addition, screen 4's "Re-enter key" button (ruling 13/17):
@@ -1757,6 +1837,128 @@ mod tests {
         let last_used: Option<String> =
             conn.query_row("SELECT last_used_at FROM secrets WHERE connection_id = 'conn-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(last_used, None, "a refresh-orchestration read is not a tool 'use' (ruling 6's distinction)");
+    }
+
+    // ── value_for_connection: kind-aware bearer extraction (build PR 3
+    // piece 6/7 fix session, #553/#593, 2026-12-03) ────────────────────────
+    //
+    // Before this fix, `value_for_connection` had NO test at all — the
+    // defect it carried (returning an `oauth` secret's whole stored JSON
+    // blob, refresh token and all, as the bearer value) survived six PR 3
+    // pieces because nothing here, and nothing at either dispatch call
+    // site, ever asserted on the extracted value's actual content. These
+    // five tests are that missing coverage, not a rewrite of anything
+    // pre-existing.
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_returns_none_when_the_connection_has_no_secret_at_all() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        assert_eq!(value_for_connection(&conn, "conn-1").unwrap(), None);
+    }
+
+    /// Red-first (confirmed against this function's pre-fix body, which
+    /// had no `kind` branch at all): `value_for_connection` returned the
+    /// WHOLE stored JSON blob — `{"client_secret":null,"access_token":
+    /// "ACCESS-TOKEN-RAW","refresh_token":"REFRESH-TOKEN-RAW",...}` —
+    /// verbatim, which is exactly what every real OAuth tool call would
+    /// have sent, literally, as the `Authorization: Bearer <that JSON>`
+    /// header value. This test pins the fix: only the bare `access_token`
+    /// comes back, and neither the refresh token nor the JSON shape is
+    /// anywhere in it.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_returns_only_the_access_token_for_an_oauth_secret_not_the_whole_blob() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        store_oauth_tokens(
+            &conn,
+            "conn-1",
+            "Riverside",
+            "https://riverside.com",
+            "ACCESS-TOKEN-RAW",
+            Some("REFRESH-TOKEN-RAW"),
+            TokenExpiry::NotStated,
+        )
+        .unwrap();
+
+        let bearer = value_for_connection(&conn, "conn-1").unwrap();
+
+        assert_eq!(bearer, Some("ACCESS-TOKEN-RAW".to_string()), "only the bare access token must come back, usable directly as a Bearer header value");
+        let bearer = bearer.unwrap();
+        assert!(!bearer.contains("REFRESH-TOKEN-RAW"), "the refresh token must never leak into the bearer value");
+        assert!(!bearer.contains('{'), "the raw JSON shape must never leak into the bearer value");
+        assert!(!bearer.contains("client_secret"), "the stored blob's own field names must never leak into the bearer value");
+    }
+
+    /// Regression guard for the fix above, the OTHER storage shape this
+    /// one function must keep serving byte-for-byte: an `api_key`
+    /// secret's raw stored value (a plain string, never JSON) must be
+    /// returned exactly as stored — the `kind`-aware branch must not
+    /// touch this path at all.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_returns_the_raw_value_unchanged_for_an_api_key_secret() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "GitHub");
+        insert_secret(&conn, "sec-1", "GitHub key", None, "2026-01-01 00:00:00");
+        conn.execute("UPDATE secrets SET connection_id = 'conn-1' WHERE id = 'sec-1'", []).unwrap();
+        crate::keychain::store_password(&keychain_account("sec-1"), "ghp_plainapikeyvalue").unwrap();
+
+        let bearer = value_for_connection(&conn, "conn-1").unwrap();
+
+        assert_eq!(bearer, Some("ghp_plainapikeyvalue".to_string()), "an api_key secret's raw value must be returned exactly as stored, unchanged by this fix");
+    }
+
+    /// Loud-failure path 1/2: a `kind = 'oauth'` row whose stored bytes
+    /// are not even valid JSON (corruption, a manual keychain edit, a
+    /// future bug elsewhere) must surface as a named `Err`, never as
+    /// `Ok(None)` (silently indistinguishable from "no secret at all")
+    /// and never as `Ok(Some(the_corrupt_bytes))` (the exact
+    /// never-fall-back-to-the-raw-blob rule this fix exists to enforce).
+    /// The corrupt payload itself deliberately contains a token-shaped
+    /// substring, to prove the error text doesn't echo it.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_fails_loud_on_a_malformed_oauth_blob_never_returning_the_raw_bytes() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        conn.execute(
+            "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+             VALUES ('sec-1', 'Riverside sign-in', 'oauth', 'conn-1', 'https://riverside.com', datetime('now'), datetime('now'), NULL)",
+            [],
+        )
+        .unwrap();
+        let corrupt = "{\"access_token\":\"LOOKS-LIKE-A-TOKEN-ABC123\", not valid json past here";
+        crate::keychain::store_password(&keychain_account("sec-1"), corrupt).unwrap();
+
+        let err = value_for_connection(&conn, "conn-1").unwrap_err();
+        assert!(err.contains("conn-1"), "the error must name the connection, got: {}", err);
+        assert!(!err.contains("LOOKS-LIKE-A-TOKEN-ABC123"), "the error must never echo any fragment of the stored bytes, got: {}", err);
+    }
+
+    /// Loud-failure path 2/2: a `kind = 'oauth'` row that parses as
+    /// valid `OAuthSecretBlob` JSON but has no `access_token` yet — the
+    /// real window between `bind_oauth_secret_to_connection` persisting
+    /// a bare `client_secret` at registration (piece 3) and `store_
+    /// oauth_tokens` landing the first real token pair (piece 4) — must
+    /// also `Err`, never silently hand back `None` or the client secret.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_fails_loud_when_an_oauth_row_has_no_access_token_yet() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection_row(&conn, "conn-1", "Riverside");
+        bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "conn-1", "https://riverside.com", "dcr-client-secret-abc").unwrap();
+
+        let err = value_for_connection(&conn, "conn-1").unwrap_err();
+        assert!(err.contains("conn-1"), "the error must name the connection, got: {}", err);
+        assert!(!err.contains("dcr-client-secret-abc"), "the error must never echo the client secret, got: {}", err);
     }
 
     // ── bind_secret_to_connection (§41.3) ─────────────────────────────────
