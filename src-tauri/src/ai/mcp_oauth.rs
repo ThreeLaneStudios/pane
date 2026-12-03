@@ -1590,6 +1590,18 @@ impl PendingOAuthSignIn {
             None => false,
         }
     }
+
+    /// Ruling 3 (screens follow-up round, #553, Matt, 2026-12-03),
+    /// `mcp_connections.rs`'s `clear_abandoned_oauth_sign_in_by_name`'s
+    /// one caller: a non-mutating peek at whether ANY attempt currently
+    /// holds this slot. Deliberately NOT `cancel()` — that function
+    /// FIRES the cancel signal and TAKES the slot, both wrong for a
+    /// caller that only wants to know "is something live right now,"
+    /// not stop it. `true` exactly when `install()` has run for some
+    /// attempt and neither `clear()` nor `cancel()` has run for it yet.
+    pub(crate) fn is_live(&self) -> bool {
+        self.cancel_tx.lock().unwrap().is_some()
+    }
 }
 
 /// Ruling 9's once-per-launch bookkeeping, and the single-flight lock

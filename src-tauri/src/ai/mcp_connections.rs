@@ -381,15 +381,100 @@ fn sweep_orphaned_oauth_sign_ins(conn: &Connection, in_progress: &HashSet<String
             "[CONNECTIONS] sweep_orphaned_oauth_sign_ins: removing orphaned provisional sign-in {} (no live flow owns it, no tools ever discovered)",
             connection_id
         );
-        crate::secrets::delete_secret_for_connection(conn, &connection_id)?;
-        conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
-            .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: tools delete failed: {}", e))?;
-        conn.execute("DELETE FROM connection_usage_log WHERE connection_id = ?1", params![connection_id])
-            .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: usage log delete failed: {}", e))?;
-        conn.execute("DELETE FROM connections WHERE id = ?1", params![connection_id])
-            .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: connection delete failed: {}", e))?;
+        delete_provisional_oauth_row(conn, &connection_id)?;
     }
     Ok(())
+}
+
+/// The cascade both `sweep_orphaned_oauth_sign_ins` above and
+/// `clear_abandoned_oauth_sign_in_by_name` below tear a never-completed
+/// provisional oauth row down with — one function, so there is exactly
+/// one place that knows everything a provisional row can have left
+/// behind (any already-written secret, any — in practice never any, by
+/// this predicate's own definition — discovered tool, any usage-log row)
+/// rather than two copies of the same four statements drifting apart.
+fn delete_provisional_oauth_row(conn: &Connection, connection_id: &str) -> Result<(), String> {
+    crate::secrets::delete_secret_for_connection(conn, connection_id)?;
+    conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
+        .map_err(|e| format!("delete_provisional_oauth_row: tools delete failed: {}", e))?;
+    conn.execute("DELETE FROM connection_usage_log WHERE connection_id = ?1", params![connection_id])
+        .map_err(|e| format!("delete_provisional_oauth_row: usage log delete failed: {}", e))?;
+    conn.execute("DELETE FROM connections WHERE id = ?1", params![connection_id])
+        .map_err(|e| format!("delete_provisional_oauth_row: connection delete failed: {}", e))?;
+    Ok(())
+}
+
+/// Ruling 3 (screens follow-up round, #553, Matt, 2026-12-03): "Starting
+/// a sign-in clears any abandoned in-progress row with the same name, so
+/// Back and retry does not collide." `connection_oauth_sign_in_start_via`
+/// calls this BEFORE its own `name_taken` check, so an abandoned row
+/// under this exact name never blocks a fresh attempt the way it did
+/// before this ruling (screen 7 -> Back -> retry from screen 4, same
+/// name, previously hit "A connection named X already exists.").
+///
+/// **"Abandoned," precisely, reuses the EXACT same provisional-row
+/// predicate `sweep_orphaned_oauth_sign_ins` already established** —
+/// `auth_type = 'oauth' AND status = 'needs_reauth' AND` no
+/// `connection_tools` row, that function's own doc comment's reasoning
+/// for why this distinguishes a row that never finished ANY sign-in from
+/// a genuine, previously-connected row that is `needs_reauth` for a real
+/// cause — not a second, invented definition, and inheriting that
+/// function's own documented pre-release-only edge case unchanged.
+///
+/// **What's deliberately NOT reused: `ConnectionRuntimeState.oauth_sign_
+/// ins_in_progress`, the set `sweep_orphaned_oauth_sign_ins` checks for
+/// "a live flow claims this."** That set stays marked for the ENTIRE
+/// `RequiresPastedClientId` pause and ruling 1's retryable-at-screen-7
+/// window BY DESIGN (ruling 2's own doc comment: "neither of those means
+/// the sign-in is over") — which means it is exactly WRONG for this
+/// ruling's purpose: a row sitting at screen 7 because the user walked
+/// away (Back, then a fresh attempt under the same name) is STILL in
+/// that set, indistinguishable by it alone from a row the user is about
+/// to come back and finish. `PendingOAuthSignIn::is_live()` is the
+/// correct guard instead: it is non-empty ONLY for the literal duration
+/// of an active await on a browser callback (`install()` right before
+/// that await, `clear()` right after, in BOTH `connection_oauth_sign_in_
+/// start_via` and `connection_oauth_sign_in_submit_pasted_client_id_via`,
+/// on every outcome) — false the instant screen 7 is just sitting there
+/// with nothing happening, true for the whole window this ruling must
+/// never touch. A single global slot, so this check is deliberately
+/// conservative rather than matching the live flow's own connection id:
+/// if ANYTHING is live anywhere, nothing is cleared at all, even a
+/// same-named row that live flow doesn't actually own — the worst case
+/// of that conservatism is a name-collision error the caller would have
+/// gotten anyway if the row really were still claimed.
+///
+/// Called with the DB lock already held by the caller, same convention
+/// `connection_oauth_sign_in_start_via`'s own `name_taken`/`unique_slug`
+/// calls already use inside that same locked block. Returns the ids
+/// actually cleared, so the caller can also drop them from `ConnectionRuntimeState.oauth_sign_ins_in_progress`
+/// (idempotent cleanup, same reasoning `clear_oauth_sign_in_in_progress`'s
+/// own doc comment already gives — ids are UUIDs, never reused, but a
+/// stale entry costs nothing to clean up and nothing to leave, so clean
+/// it up).
+fn clear_abandoned_oauth_sign_in_by_name(conn: &Connection, name: &str, pending: &mcp_oauth::PendingOAuthSignIn) -> Result<Vec<String>, String> {
+    if pending.is_live() {
+        return Ok(Vec::new());
+    }
+    let candidates: Vec<String> = conn
+        .prepare(
+            "SELECT c.id FROM connections c
+             WHERE LOWER(c.name) = LOWER(?1) AND c.auth_type = 'oauth' AND c.status = 'needs_reauth'
+               AND NOT EXISTS (SELECT 1 FROM connection_tools ct WHERE ct.connection_id = c.id)",
+        )
+        .map_err(|e| format!("clear_abandoned_oauth_sign_in_by_name: prepare failed: {}", e))?
+        .query_map(params![name], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("clear_abandoned_oauth_sign_in_by_name: query failed: {}", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("clear_abandoned_oauth_sign_in_by_name: collect failed: {}", e))?;
+    for connection_id in &candidates {
+        eprintln!(
+            "[CONNECTIONS] clear_abandoned_oauth_sign_in_by_name: clearing abandoned provisional sign-in {} (same name \"{}\" as a new attempt, no live flow claims it)",
+            connection_id, name
+        );
+        delete_provisional_oauth_row(conn, connection_id)?;
+    }
+    Ok(candidates)
 }
 
 fn connections_list_impl(
@@ -869,6 +954,14 @@ where
     let connection_id = Uuid::new_v4().to_string();
     {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        // Ruling 3: clear an abandoned same-name row BEFORE the
+        // name-taken check below — otherwise an abandoned attempt
+        // (screen 7 -> Back -> retry here, same name) would still be
+        // "taken" and block this fresh attempt with "already exists."
+        let cleared = clear_abandoned_oauth_sign_in_by_name(&conn, &name, pending)?;
+        for cleared_id in &cleared {
+            clear_oauth_sign_in_in_progress(runtime, cleared_id)?;
+        }
         if name_taken(&conn, &name, None)? {
             return Err(format!("A connection named \"{}\" already exists.", name));
         }
@@ -3048,6 +3141,141 @@ mod tests {
         assert_eq!(auth_type, "oauth");
         assert!(client_id.is_some(), "endpoints must be pinned even though no client_id was registered");
         assert_eq!(secret_count(&db), 0);
+    }
+
+    // ── Ruling 3 (screens follow-up round, #553, Matt, 2026-12-03):
+    // "Starting a sign-in clears any abandoned in-progress row with the
+    // same name, so Back and retry does not collide."
+
+    /// Red reason: before this ruling, an abandoned provisional row left
+    /// behind under the SAME name (screen 7 -> Back -> retry from screen
+    /// 4, exactly the collision ruling 3 names) made `name_taken` refuse
+    /// the fresh attempt. Against the pre-ruling-3 code this assertion
+    /// failed with `result == Err("A connection named \"Riverside\"
+    /// already exists.".to_string())`, not `Ok(RequiresPastedClientId
+    /// { .. })` — proven by temporarily commenting out the
+    /// `clear_abandoned_oauth_sign_in_by_name` call at the top of
+    /// `connection_oauth_sign_in_start_via` and re-running this test,
+    /// which reproduced exactly that error and was reverted after.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_start_via_clears_an_abandoned_same_name_row_before_inserting() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "old", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'old'", []).unwrap();
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-old", "Riverside sign-in", "old", "https://riverside.com", "abandoned-secret-xyz").unwrap();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+        let meta = oauth_meta_pasted_only();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            &runtime,
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            |_auth_url: String| async { panic!("the browser must never open for this test") },
+        )
+        .await
+        .unwrap();
+
+        let new_connection_id = match result {
+            OAuthSignInOutcome::RequiresPastedClientId { connection_id } => connection_id,
+            other => panic!("expected RequiresPastedClientId, got {:?}", other),
+        };
+        assert_ne!(new_connection_id, "old", "the fresh attempt is a brand-new row, never a reuse of the abandoned one's id");
+        assert_eq!(connection_count(&db), 1, "the abandoned row must be gone, leaving exactly the new attempt's row");
+        assert_eq!(secret_count(&db), 0, "the abandoned row's own secret must be gone too — the same cascade sweep_orphaned_oauth_sign_ins already performs");
+    }
+
+    /// The first of the two "never clears" cases the task names.
+    /// Mutation-tested: temporarily removing the `pending.is_live()`
+    /// guard inside `clear_abandoned_oauth_sign_in_by_name` (always
+    /// attempting the clear) made this test fail — the "old" row's
+    /// secret disappeared (`secret_count` went to 0, not 1) and
+    /// `name_taken` no longer refused the fresh attempt — confirming the
+    /// guard is what this test actually exercises, not a vacuous pass.
+    /// Reverted after capturing that failure.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_start_via_never_clears_a_row_belonging_to_a_live_sign_in() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "old", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'old'", []).unwrap();
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-old", "Riverside sign-in", "old", "https://riverside.com", "live-secret-xyz").unwrap();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+
+        // Simulates a real live attempt holding the one global slot —
+        // `install()` is the exact call `connection_oauth_sign_in_start_
+        // via`/`connection_oauth_sign_in_submit_pasted_client_id_via`
+        // make right before their own await on a browser callback; this
+        // test never completes that await, so the slot stays live for
+        // the whole test, same as a genuinely in-flight attempt would.
+        let _cancel_rx = pending.install();
+        assert!(pending.is_live());
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            &runtime,
+            |_addr: String| async { panic!("must never discover while the old row is still live and name-blocked") },
+            |_auth_url: String| async { panic!("must never open the browser while the old row is still live and name-blocked") },
+        )
+        .await;
+
+        assert_eq!(
+            result,
+            Err("A connection named \"Riverside\" already exists.".to_string()),
+            "the live row must still be seen as taken — nothing was cleared out from under it"
+        );
+        assert_eq!(connection_count(&db), 1, "the live row must survive untouched");
+        assert_eq!(secret_count(&db), 1, "the live row's own secret must survive untouched");
+    }
+
+    /// The second of the two "never clears" cases the task names: a
+    /// genuinely connected service sharing the name must never be
+    /// mistaken for an abandoned provisional row. Distinguished purely
+    /// by `status` (`connected`, not `needs_reauth`) — the SAME
+    /// predicate `sweep_orphaned_oauth_sign_ins` already uses, reused
+    /// rather than reinvented.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_start_via_never_clears_a_connected_connection_with_the_same_name() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "live", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'live'", []).unwrap();
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-live", "Riverside sign-in", "live", "https://riverside.com", "connected-secret-xyz").unwrap();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            &runtime,
+            |_addr: String| async { panic!("must never discover — a real connected connection already owns this name") },
+            |_auth_url: String| async { panic!("must never open the browser — a real connected connection already owns this name") },
+        )
+        .await;
+
+        assert_eq!(
+            result,
+            Err("A connection named \"Riverside\" already exists.".to_string()),
+            "a real, connected connection sharing the name must still be reported as taken"
+        );
+        assert_eq!(connection_count(&db), 1, "the connected row must survive untouched");
+        assert_eq!(secret_count(&db), 1, "the connected row's own secret must survive untouched");
     }
 
     // ── connection_oauth_sign_in_cancel (design screen 5's Cancel) ──────────
