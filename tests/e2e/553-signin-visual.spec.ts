@@ -368,4 +368,31 @@ test.describe('#553 sign-in connections — visual (design screens 4-8, Add conn
     await expect(page).toHaveScreenshot('04-oauth-uses-sign-in.png', { fullPage: false });
   });
 
+  test('5. Add connection: waiting for the browser', async ({ page }) => {
+    // `oauthStartNeverResolves`: `connection_oauth_sign_in_start` is one
+    // long await on the real command (bind -> register -> open browser
+    // -> wait up to 5 minutes), not a polled status — this screen's own
+    // screenshot is only honest if it's taken while that call is
+    // GENUINELY still pending, not merely before an already-resolved
+    // mock settles.
+    await openAddConnectionDialog(page, { oauthStartNeverResolves: true });
+    await submitNameAndAddress(page);
+    await page.waitForSelector('[data-testid="add-connection-oauth-consent-dialog"]');
+    await page.click('[data-testid="add-connection-oauth-start-btn"]');
+    await page.waitForSelector('[data-testid="add-connection-oauth-waiting-dialog"]');
+    await expect(page).toHaveScreenshot('05-oauth-waiting.png', { fullPage: false });
+  });
+
+  test('5b. Cancel on the waiting screen reaches connection_oauth_sign_in_cancel', async ({ page }) => {
+    // Not one of the five design-shot baselines (no screenshot here) —
+    // a real-assertion proof that screen 5's Cancel button is actually
+    // wired to the command, not just styled to look like a button.
+    await openAddConnectionDialog(page, { oauthStartNeverResolves: true });
+    await submitNameAndAddress(page);
+    await page.waitForSelector('[data-testid="add-connection-oauth-consent-dialog"]');
+    await page.click('[data-testid="add-connection-oauth-start-btn"]');
+    await page.waitForSelector('[data-testid="add-connection-oauth-waiting-dialog"]');
+    await page.click('[data-testid="add-connection-oauth-cancel-btn"]');
+    await page.waitForFunction(() => (window as any).__PANE_SIGNIN_TEST__.oauthCancelCalled === true);
+  });
 });
