@@ -145,35 +145,49 @@ for journey_file in e2e/journeys/*.journey.ts; do
     ")
     export PANE_JOURNEY_SEED_REQUIREMENTS="$seed_requirements"
 
-    # #470 seed hardening (Piece 1): re-assert the Secret Service unlock
-    # immediately before the one keychain-writing seed call, scoped to
-    # only the journeys that actually need one (any declared requirement
-    # today implies the keychain — see seed-requirements.json's own only
-    # entry, "openrouter-connected"). Traced cause (run 46526241789): the
-    # daemon's own unlocked state, once lost mid-job, never recovers on
-    # its own, because nothing re-asserted it — the first dismissed-prompt
-    # write took down every later Secret Service write in that same job,
-    # including unrelated journeys.
+    # #470 seed hardening (Piece 1), #598 rework: only the journeys that
+    # actually declare a capability needing the keychain (today, any
+    # non-empty seed_requirements -- see seed-requirements.json's own
+    # only entry, "openrouter-connected") get a keyring at all for this
+    # attempt. Scoped tightly to the one seed call that might write to
+    # it -- not the whole attempt (the app launch/playwright run below
+    # never touches Secret Service) -- so the daemon this attempt owns
+    # exists for the shortest window that's actually needed.
     #
-    # #595 fix: this used to be a bare `echo 'foobar' |
-    # gnome-keyring-daemon --unlock`, swallowed with `|| true`. Reed's
-    # audit (docs/audits/2026-12-03-scope-595-keyring-locked-collection.md,
-    # Q2) traced that invocation to the actual bug: with neither
-    # `--replace` nor `-C`, it has no documented path back to the daemon
-    # already running from job start -- it just starts ANOTHER daemon
-    # process, and the failing job's exactly-3 orphaned
-    # `gnome-keyring-daemon` processes matched exactly 3 such invocations,
-    # 1:1. Now routed through the one shared scripts/ci/keyring-unlock.sh
-    # (direct Secret Service `Unlock()` against whichever daemon is
-    # actually running, never a new process) -- no caller rolls its own
-    # unlock. No longer swallowed with `|| true`: a real failure here is
-    # now real signal (the old bare invocation never reliably worked
-    # anyway, so there was nothing worth "falling back" past).
+    # #595 traced cause (run 46526241789): a job-wide daemon's unlocked
+    # state, once lost mid-job, never recovered on its own. #595's first
+    # fix (a shared re-unlock RPC against whatever daemon was already
+    # running) turned out itself incomplete: a real completed CI run
+    # (job 144416079785) showed that RPC returning an empty `unlocked`
+    # array and a non-null Prompt -- Secret Service's `Unlock()` has no
+    # password argument, so a second daemon with no cached secret
+    # degrades straight to asking for one, which headless CI can't answer.
+    #
+    # #598 rework (docs/audits/2026-12-03-scope-598-prompt-free-
+    # keyring.md, the authority on this mechanism): this attempt gets its
+    # OWN fresh daemon, created-and-unlocked atomically by
+    # `gnome-keyring-daemon --unlock` run when no daemon exists yet (the
+    # one documented non-interactive case of that flag), then killed and
+    # confirmed reaped right after -- nothing shared with any other
+    # attempt or journey, nothing left running for the next one to
+    # collide with. `scripts/ci/keyring-attempt.sh start` also runs
+    # Matt's pre-flight check (ownership + unlocked) before returning, so
+    # a Prompt-degradation-class failure fails HERE, named, instead of
+    # being discovered indirectly several steps later.
     if [ -n "$seed_requirements" ]; then
-      bash scripts/ci/keyring-unlock.sh
+      bash scripts/ci/keyring-attempt.sh start
     fi
 
-    if ! (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
+    seed_ok=0
+    if (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
+      seed_ok=1
+    fi
+
+    if [ -n "$seed_requirements" ]; then
+      bash scripts/ci/keyring-attempt.sh stop
+    fi
+
+    if [ "$seed_ok" -ne 1 ]; then
       echo "⚠️  ${name}: seeding failed on attempt ${attempt} — counting this as a failed attempt, trying again if attempts remain"
       continue
     fi

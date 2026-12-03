@@ -125,6 +125,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Matt's addition 2 (#598 rework) -- see e2e-linux.yml's `smoke`
+      # job's own identical step for the full reasoning. Diagnostic only,
+      # no pass/fail effect.
+      - name: Diagnostic -- Secret Service / gnome-keyring state at job start, before any setup
+        run: |
+          echo "--- gnome-keyring-daemon process count before this job touches it at all ---"
+          pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true
+          ps -eo pid,ppid,etimes,cmd 2>/dev/null | grep -i gnome-keyring | grep -v grep || echo "(no matching process)"
+          echo "--- who currently owns org.freedesktop.secrets on the session bus, if anyone ---"
+          dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets 2>&1 || echo "(no owner / query failed -- expected if nothing has touched the bus name yet)"
+          echo "--- is org.freedesktop.secrets D-Bus-activatable? ---"
+          busctl --user list-activatable-names 2>&1 | grep -i secrets || echo "(busctl unavailable, or no activatable match)"
+
       # ---------------------------------------------------------------
       # Install/build/seed/launch -- duplicated from e2e-linux.yml by
       # design (see this file's header comment). Keep these steps in
@@ -230,18 +243,14 @@ jobs:
             echo "❌ mock OpenRouter did not report a port after 10s"; cat /tmp/mock-openrouter.log; exit 1
           fi
 
-      # #470 PR 4 (generate-an-image): see e2e-linux.yml's own identical
-      # step for the full reasoning (duplicated here by this file's own
-      # design). Started once for the whole job -- covers every
-      # per-journey reseed inside run-journeys-isolated.sh below.
-      # CI reliability PR, piece (c): shared script, same reasoning
-      # as the "Install Tauri 2.x Linux build dependencies" step above.
-      # #595: routed through the one shared scripts/ci/keyring-unlock.sh
-      # (see e2e-linux.yml's own identical step for the full reasoning).
-      - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
-        run: |
-          bash scripts/ci/apt-install.sh gnome-keyring
-          bash scripts/ci/keyring-unlock.sh
+      # #598 rework: no standing job-level daemon -- see e2e-linux.yml's
+      # `smoke` job's own identical step for the full reasoning
+      # (duplicated here by this file's own design). Package install
+      # only; the daemon is spawned fresh per attempt inside
+      # scripts/ci/run-journeys-isolated.sh's own loop (see
+      # scripts/ci/keyring-attempt.sh).
+      - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
+        run: bash scripts/ci/apt-install.sh gnome-keyring
 
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
       # starts clean"): Xvfb is started ONCE, here, and stays up for the
@@ -858,6 +867,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Matt's addition 2 (#598 rework) -- see e2e-linux.yml's `smoke`
+      # job's own identical step for the full reasoning. Diagnostic only,
+      # no pass/fail effect.
+      - name: Diagnostic -- Secret Service / gnome-keyring state at job start, before any setup
+        run: |
+          echo "--- gnome-keyring-daemon process count before this job touches it at all ---"
+          pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true
+          ps -eo pid,ppid,etimes,cmd 2>/dev/null | grep -i gnome-keyring | grep -v grep || echo "(no matching process)"
+          echo "--- who currently owns org.freedesktop.secrets on the session bus, if anyone ---"
+          dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets 2>&1 || echo "(no owner / query failed -- expected if nothing has touched the bus name yet)"
+          echo "--- is org.freedesktop.secrets D-Bus-activatable? ---"
+          busctl --user list-activatable-names 2>&1 | grep -i secrets || echo "(busctl unavailable, or no activatable match)"
+
       # ---------------------------------------------------------------
       # Install/build/seed/launch -- duplicated from the `publish` job
       # above (itself duplicated from e2e-linux.yml by design; see this
@@ -963,20 +985,13 @@ jobs:
             echo "❌ mock OpenRouter did not report a port after 10s"; cat /tmp/mock-openrouter.log; exit 1
           fi
 
-      # #470 PR 4 (generate-an-image): see the `publish` job's own
-      # identical step above for the full reasoning (duplicated here by
-      # this file's own design). Started once for the whole job --
-      # covers every per-journey reseed inside run-journeys-isolated.sh
-      # below.
-      # CI reliability PR, piece (c): shared script, same reasoning
-      # as the "Install Tauri 2.x Linux build dependencies" step above.
-      # #595: routed through the one shared scripts/ci/keyring-unlock.sh
-      # (see the `publish` job's own identical step above / e2e-linux.yml
-      # for the full reasoning).
-      - name: Install and start gnome-keyring (Secret Service for Lumen's credential write)
-        run: |
-          bash scripts/ci/apt-install.sh gnome-keyring
-          bash scripts/ci/keyring-unlock.sh
+      # #598 rework: no standing job-level daemon -- see the `publish`
+      # job's own identical step above / e2e-linux.yml's `smoke` job for
+      # the full reasoning. Package install only; the daemon is spawned
+      # fresh per attempt inside scripts/ci/run-journeys-isolated.sh's
+      # own loop (see scripts/ci/keyring-attempt.sh).
+      - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
+        run: bash scripts/ci/apt-install.sh gnome-keyring
 
       # #470 Coverage PR 1 fix pass 1 -- see the `publish` job's own
       # "Start virtual display (Xvfb)" step above for the full reasoning.
