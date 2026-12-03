@@ -208,6 +208,20 @@ export type OAuthSignInOutcome =
   | { kind: 'Signed'; connection: ConnectionSummary }
   | { kind: 'RequiresPastedClientId'; connection_id: string };
 
+/** Mirrors the backend's `OAuthSubmitOutcome` (design screen 7, ruling 2
+ *  of the screens follow-up round, #553, 2026-12-03). Replaces the bare
+ *  `ConnectionSummary` this command used to return on success and the
+ *  bare error string it used to return on failure — including the
+ *  removed `"Connection not found."` text-sniffing workaround. `Failed`
+ *  carries `retryable` and `connection_survived` as two independent
+ *  booleans; read both, never infer one from the other (a failure that
+ *  is not retryable can still have `connection_survived: true`, e.g.
+ *  this connection doesn't use sign-in — the row is untouched but
+ *  resubmitting the same client id would fail identically). */
+export type OAuthSubmitOutcome =
+  | { kind: 'Signed'; connection: ConnectionSummary }
+  | { kind: 'Failed'; message: string; retryable: boolean; connection_survived: boolean };
+
 export interface TrashItem {
   id: string;
   title: string;

@@ -961,6 +961,36 @@ pub fn connection_oauth_sign_in_cancel(pending: State<'_, mcp_oauth::PendingOAut
     pending.cancel()
 }
 
+/// Ruling 2 (screens follow-up round, #553, Matt, 2026-12-03): screen 7's
+/// submit no longer collapses a failure into a bare error string — the
+/// string alone could not tell the screen two separate facts it needs:
+/// whether THIS SAME failure is retryable in place, and whether the
+/// connection row this submission was aimed at still exists. The screens
+/// session's own workaround (sniffing the returned string for the exact
+/// text `"Connection not found."` to infer the row was gone) is the thing
+/// this type removes the need for.
+///
+/// Modeled on `OAuthSignInOutcome` above: same `#[serde(tag = "kind")]`
+/// shape, same `Signed { connection }` success case, so the frontend
+/// consumes both this command and `connection_oauth_sign_in_start`
+/// identically. `retryable` and `connection_survived` are two
+/// independent facts, reported as two separate fields — neither is
+/// inferred from the other, and the screen must not infer one from the
+/// other either. This type changes NOTHING about which failures roll
+/// back (`SignInError::is_retryable_client_id_rejection`, ruling 1's
+/// existing dividing line, below) — it only reports that existing
+/// decision honestly instead of through an error-string side channel.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind")]
+pub enum OAuthSubmitOutcome {
+    Signed { connection: ConnectionSummary },
+    Failed {
+        message: String,
+        retryable: bool,
+        connection_survived: bool,
+    },
+}
+
 /// Design screen 7's "Continue to sign-in" submit (ruling 12's pasted
 /// route): `connection_id` is the SAME provisional row `connection_oauth_
 /// sign_in_start` left in `RequiresPastedClientId` — by construction, that
@@ -991,7 +1021,7 @@ pub async fn connection_oauth_sign_in_submit_pasted_client_id(
     db: State<'_, DbState>,
     pending: State<'_, mcp_oauth::PendingOAuthSignIn>,
     runtime: State<'_, ConnectionRuntimeState>,
-) -> Result<ConnectionSummary, String> {
+) -> Result<OAuthSubmitOutcome, String> {
     eprintln!(
         "[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id called with: connection_id={}",
         connection_id
@@ -1023,27 +1053,64 @@ async fn connection_oauth_sign_in_submit_pasted_client_id_via<F, Fut>(
     pending: &mcp_oauth::PendingOAuthSignIn,
     runtime: &ConnectionRuntimeState,
     open_browser: F,
-) -> Result<ConnectionSummary, String>
+) -> Result<OAuthSubmitOutcome, String>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    let (name, url, origin, auth_type) = {
+    let lookup = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
         conn.query_row(
             "SELECT name, url, origin, auth_type FROM connections WHERE id = ?1",
             params![connection_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
         )
-        .map_err(|_| "Connection not found.".to_string())?
+    };
+    // Ruling 2: the row genuinely does not exist (never created, or
+    // already rolled back by an earlier non-retryable failure at this
+    // same screen) — `retryable: false` (there is nothing left here to
+    // retry against) AND `connection_survived: false`, reported as two
+    // explicit fields rather than left for the caller to infer from the
+    // message text the way the removed `"Connection not found."`
+    // workaround did.
+    let (name, url, origin, auth_type) = match lookup {
+        Ok(row) => row,
+        Err(_) => {
+            return Ok(OAuthSubmitOutcome::Failed {
+                message: "Connection not found.".to_string(),
+                retryable: false,
+                connection_survived: false,
+            });
+        }
     };
     if auth_type != "oauth" {
-        return Err("This connection doesn't use sign-in.".to_string());
+        // Defensive-only: `connection_id` only ever reaches this command
+        // via `RequiresPastedClientId`, always an `oauth` row. The row
+        // itself is untouched here, so it survived; retrying THIS same
+        // submit against it would fail identically, so not retryable.
+        return Ok(OAuthSubmitOutcome::Failed {
+            message: "This connection doesn't use sign-in.".to_string(),
+            retryable: false,
+            connection_survived: true,
+        });
     }
     let oauth_meta = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        read_oauth_meta(&conn, connection_id)?
-            .ok_or_else(|| "Pane has no pinned sign-in details for this connection yet.".to_string())?
+        match read_oauth_meta(&conn, connection_id)? {
+            Some(meta) => meta,
+            None => {
+                // Defensive-only, same reasoning as the auth_type check
+                // above: a `RequiresPastedClientId` row always has
+                // `oauth_meta` pinned by construction. Untouched row,
+                // so it survived; nothing changed, so retrying this
+                // exact submit would fail the same way again.
+                return Ok(OAuthSubmitOutcome::Failed {
+                    message: "Pane has no pinned sign-in details for this connection yet.".to_string(),
+                    retryable: false,
+                    connection_survived: true,
+                });
+            }
+        }
     };
 
     let cancel_rx = pending.install();
@@ -1092,11 +1159,20 @@ where
             // flow's own `RequiresPastedClientId` pause.
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             crate::secrets::delete_secret_for_connection(&conn, connection_id)?;
-            return Err(msg);
+            // Ruling 2: retryable, and the row (connection + pinned
+            // oauth_meta) is exactly what the comment above says it
+            // leaves untouched — reported as two explicit facts, not
+            // left for the screen to infer from this message's text.
+            return Ok(OAuthSubmitOutcome::Failed { message: msg, retryable: true, connection_survived: true });
         }
         clear_oauth_sign_in_in_progress(runtime, connection_id)?;
         connection_delete_impl(db, connection_id).await?;
-        return Err(msg);
+        // Ruling 2: not retryable (ruling 1's own dividing line said so),
+        // and the row is gone — `connection_delete_impl` just ran. Both
+        // flags faithfully report the rollback this branch already
+        // performs; this ruling changes nothing about WHICH failures
+        // land here, only how the outcome is surfaced.
+        return Ok(OAuthSubmitOutcome::Failed { message: msg, retryable: false, connection_survived: false });
     }
 
     clear_oauth_sign_in_in_progress(runtime, connection_id)?;
@@ -1110,7 +1186,8 @@ where
         params![connection_id],
     )
     .map_err(|e| format!("connection_oauth_sign_in_submit_pasted_client_id: update failed: {}", e))?;
-    connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
+    let summary = connection_detail_impl(&conn, connection_id, &HashSet::new())?.summary;
+    Ok(OAuthSubmitOutcome::Signed { connection: summary })
 }
 
 /// Ruling 3 (#553, Matt, 2026-12-03): "Screen 8 shows the tool count, so
@@ -3108,6 +3185,15 @@ mod tests {
 
     // ── connection_oauth_sign_in_submit_pasted_client_id_via (screen 7) ─────
 
+    /// Red reason (ruling 2): before this ruling, this case returned
+    /// `Err("Connection not found.".to_string())` — a bare string the
+    /// screen could only tell apart from every OTHER failure by sniffing
+    /// its exact text (the removed workaround). Asserting the structured
+    /// `Failed { retryable: false, connection_survived: false }` shape
+    /// against the OLD `Result<ConnectionSummary, String>` return type
+    /// failed to even compile; against the new type, before the match
+    /// arm below existed, it failed because the function still returned
+    /// `Err(...)`, not `Ok(Failed { .. })`.
     #[tokio::test]
     async fn connection_oauth_sign_in_submit_pasted_client_id_via_errors_when_connection_not_found() {
         let conn = setup_db();
@@ -3124,7 +3210,14 @@ mod tests {
             |_: String| async { panic!("must never open the browser for a connection that doesn't exist") },
         )
         .await;
-        assert_eq!(result, Err("Connection not found.".to_string()));
+        assert_eq!(
+            result,
+            Ok(OAuthSubmitOutcome::Failed {
+                message: "Connection not found.".to_string(),
+                retryable: false,
+                connection_survived: false,
+            })
+        );
     }
 
     #[tokio::test]
@@ -3144,7 +3237,14 @@ mod tests {
             |_: String| async { panic!("must never open the browser for a non-oauth connection") },
         )
         .await;
-        assert_eq!(result, Err("This connection doesn't use sign-in.".to_string()));
+        assert_eq!(
+            result,
+            Ok(OAuthSubmitOutcome::Failed {
+                message: "This connection doesn't use sign-in.".to_string(),
+                retryable: false,
+                connection_survived: true,
+            })
+        );
     }
 
     #[tokio::test]
@@ -3165,7 +3265,68 @@ mod tests {
             |_: String| async { panic!("must never open the browser with nothing pinned") },
         )
         .await;
-        assert_eq!(result, Err("Pane has no pinned sign-in details for this connection yet.".to_string()));
+        assert_eq!(
+            result,
+            Ok(OAuthSubmitOutcome::Failed {
+                message: "Pane has no pinned sign-in details for this connection yet.".to_string(),
+                retryable: false,
+                connection_survived: true,
+            })
+        );
+    }
+
+    /// Ruling 2's own matrix proof: three failure cases above/below that
+    /// land on the SAME `retryable: false` value but DIFFERENT
+    /// `connection_survived` values (not-found: false; not-oauth/no-meta:
+    /// true), plus the client-id-rejected case below (`retryable: true`,
+    /// `connection_survived: true`) — proving the two fields are
+    /// genuinely independent, never one collapsible into the other.
+    /// Mutation-tested: temporarily making `connection_survived` always
+    /// equal `retryable` (i.e. deriving it as `!retryable` or dropping
+    /// the field entirely and inferring it) breaks this exact test,
+    /// since `retryable: false` appears with BOTH `true` and `false` for
+    /// `connection_survived` here.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_submit_pasted_client_id_via_retryable_and_connection_survived_are_independent_facts() {
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+        let not_found = connection_oauth_sign_in_submit_pasted_client_id_via(
+            &db,
+            "missing",
+            "client-1".to_string(),
+            None,
+            &pending,
+            &runtime,
+            |_: String| async { panic!("must never open the browser") },
+        )
+        .await
+        .unwrap();
+        let (retryable_a, survived_a) = match not_found {
+            OAuthSubmitOutcome::Failed { retryable, connection_survived, .. } => (retryable, connection_survived),
+            OAuthSubmitOutcome::Signed { .. } => panic!("expected Failed"),
+        };
+        assert_eq!((retryable_a, survived_a), (false, false), "connection not found: not retryable, row did not survive (there was none)");
+
+        insert_connection(&db.0.lock().unwrap(), "c1", "GitHub", "https://api.github.com", "needs_reauth");
+        let runtime2 = ConnectionRuntimeState::default();
+        let not_oauth = connection_oauth_sign_in_submit_pasted_client_id_via(
+            &db,
+            "c1",
+            "client-1".to_string(),
+            None,
+            &pending,
+            &runtime2,
+            |_: String| async { panic!("must never open the browser") },
+        )
+        .await
+        .unwrap();
+        let (retryable_b, survived_b) = match not_oauth {
+            OAuthSubmitOutcome::Failed { retryable, connection_survived, .. } => (retryable, connection_survived),
+            OAuthSubmitOutcome::Signed { .. } => panic!("expected Failed"),
+        };
+        assert_eq!((retryable_b, survived_b), (false, true), "wrong auth_type: SAME retryable=false as above, but connection_survived=true — the two facts diverge");
     }
 
     /// Red reason: the command didn't exist, so there was no way to
@@ -3203,9 +3364,15 @@ mod tests {
         )
         .await;
 
-        let err = result.unwrap_err();
-        assert_eq!(err, "Riverside refused the sign-in. Nothing was saved.");
-        assert!(!err.contains(secret_sentinel), "the pasted client secret must never appear in a returned error string");
+        let outcome = result.unwrap();
+        let (message, retryable, connection_survived) = match outcome {
+            OAuthSubmitOutcome::Failed { message, retryable, connection_survived } => (message, retryable, connection_survived),
+            OAuthSubmitOutcome::Signed { .. } => panic!("expected Failed"),
+        };
+        assert_eq!(message, "Riverside refused the sign-in. Nothing was saved.");
+        assert!(!message.contains(secret_sentinel), "the pasted client secret must never appear in a returned error string");
+        assert!(!retryable, "access_denied is not a client-id rejection — ruling 1's existing dividing line, unchanged by ruling 2");
+        assert!(!connection_survived, "a connection that never completed ANY sign-in must not survive a refused pasted attempt");
         assert_eq!(connection_count(&db), 0, "a connection that never completed ANY sign-in must not survive a refused pasted attempt");
         assert_eq!(secret_count(&db), 0, "the client secret registration already wrote must be rolled back too");
     }
@@ -3244,7 +3411,14 @@ mod tests {
         )
         .await;
 
-        assert_eq!(result, Err("Paste the client ID the service gave you.".to_string()));
+        assert_eq!(
+            result,
+            Ok(OAuthSubmitOutcome::Failed {
+                message: "Paste the client ID the service gave you.".to_string(),
+                retryable: true,
+                connection_survived: true,
+            })
+        );
         assert_eq!(connection_count(&db), 1, "a mistyped client id must leave the in-progress sign-in intact for a retry");
         let status: String = db.0.lock().unwrap().query_row("SELECT status FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
         assert_eq!(status, "needs_reauth", "still screen 7's provisional status — never promoted, never torn down");
@@ -3285,9 +3459,15 @@ mod tests {
         )
         .await;
 
-        let err = result.unwrap_err();
-        assert_eq!(err, "Riverside refused the sign-in. Nothing was saved.");
-        assert!(!err.contains(secret_sentinel), "the rejected pasted client secret must never appear in a returned error string");
+        let outcome = result.unwrap();
+        let (message, retryable, connection_survived) = match outcome {
+            OAuthSubmitOutcome::Failed { message, retryable, connection_survived } => (message, retryable, connection_survived),
+            OAuthSubmitOutcome::Signed { .. } => panic!("expected Failed"),
+        };
+        assert_eq!(message, "Riverside refused the sign-in. Nothing was saved.");
+        assert!(!message.contains(secret_sentinel), "the rejected pasted client secret must never appear in a returned error string");
+        assert!(retryable, "invalid_client is ruling 1's client-id-rejection case — retryable");
+        assert!(connection_survived, "a retryable failure must leave the row in place for screen 7's own retry");
         assert_eq!(connection_count(&db), 1, "a rejected client id must leave the in-progress sign-in intact for a retry at screen 7");
         assert_eq!(
             secret_count(&db),
@@ -3323,7 +3503,13 @@ mod tests {
         )
         .await;
 
-        assert!(result.is_err());
+        let outcome = result.unwrap();
+        let (retryable, connection_survived) = match outcome {
+            OAuthSubmitOutcome::Failed { retryable, connection_survived, .. } => (retryable, connection_survived),
+            OAuthSubmitOutcome::Signed { .. } => panic!("expected Failed"),
+        };
+        assert!(!retryable, "a browser-open failure is unrelated to the client id and still rolls back fully");
+        assert!(!connection_survived, "a browser-open failure is unrelated to the client id and still rolls back fully");
         assert_eq!(connection_count(&db), 0, "a browser-open failure is unrelated to the client id and still rolls back fully");
     }
 
