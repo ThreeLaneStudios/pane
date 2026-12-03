@@ -924,6 +924,28 @@ where
             connection_id, e
         );
         let msg = e.user_message(&name);
+        if e.is_retryable_client_id_rejection() {
+            // Ruling 1 (#553, Matt, 2026-12-03): a rejected or mistyped
+            // client id stays on screen 7, retryable, against the SAME
+            // connection_id — not rolled back to screen 1. The pasted
+            // client id/secret THIS attempt may already have written
+            // (`register_and_persist_pasted_client`, which runs before
+            // the interactive flow that reported this error) is cleared
+            // via the same sanctioned `delete_secret_for_connection`
+            // reader `connection_edit_address`/`connection_delete_impl`
+            // already use — never a second, ad hoc DELETE — so a retry's
+            // own write doesn't collide with "one secret per connection."
+            // `oauth_meta`'s pinned endpoints stay exactly as they were;
+            // `write_oauth_meta`'s own merge rule overwrites `client_id`
+            // on the next successful attempt, never re-derived here.
+            eprintln!(
+                "[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: {} rejected the client id for {} — staying on screen 7, not rolling back",
+                msg, connection_id
+            );
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            crate::secrets::delete_secret_for_connection(&conn, connection_id)?;
+            return Err(msg);
+        }
         connection_delete_impl(db, connection_id).await?;
         return Err(msg);
     }
@@ -2928,5 +2950,116 @@ mod tests {
         assert!(!err.contains(secret_sentinel), "the pasted client secret must never appear in a returned error string");
         assert_eq!(connection_count(&db), 0, "a connection that never completed ANY sign-in must not survive a refused pasted attempt");
         assert_eq!(secret_count(&db), 0, "the client secret registration already wrote must be rolled back too");
+    }
+
+    // ── Ruling 1 (#553, Matt, 2026-12-03): a rejected or mistyped client
+    // id stays on screen 7, retryable — NOT rolled back to screen 1,
+    // overruling the blanket "any failure rolls back" the two tests
+    // above encode. `access_denied` above is deliberately left
+    // unchanged: that is the service's user declining CONSENT, not a
+    // response to the client id, so it stays a full rollback — see
+    // `SignInError::is_retryable_client_id_rejection`'s own doc comment
+    // for the full line this session draws.
+
+    /// Red reason: before this fix, EVERY `Err` out of
+    /// `continue_pasted_oauth_sign_in` — including this one, which never
+    /// even reaches the network — called `connection_delete_impl` and
+    /// returned, so `connection_count(&db)` was 0, not 1.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_submit_pasted_client_id_via_stays_retryable_when_the_pasted_id_is_empty() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        write_oauth_meta(&conn, "c1", &oauth_meta_pasted_only()).unwrap();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+
+        let result = connection_oauth_sign_in_submit_pasted_client_id_via(
+            &db,
+            "c1",
+            "   ".to_string(), // blank after trim — Pane's own local validation, no network call at all
+            None,
+            &pending,
+            |_: String| async { panic!("must never open the browser for an empty pasted client id") },
+        )
+        .await;
+
+        assert_eq!(result, Err("Paste the client ID the service gave you.".to_string()));
+        assert_eq!(connection_count(&db), 1, "a mistyped client id must leave the in-progress sign-in intact for a retry");
+        let status: String = db.0.lock().unwrap().query_row("SELECT status FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "needs_reauth", "still screen 7's provisional status — never promoted, never torn down");
+    }
+
+    /// Red reason: before this fix, `SignInError::Refused` (produced
+    /// here by the fake authorization server's callback carrying
+    /// `error=invalid_client`) rolled the whole connection back exactly
+    /// like `access_denied` does — `connection_count(&db)` was 0, not 1,
+    /// and the already-written client secret was gone too (which this
+    /// test would not have been able to tell apart from "rolled back
+    /// correctly" without the `connection_count` assertion also passing).
+    #[tokio::test]
+    async fn connection_oauth_sign_in_submit_pasted_client_id_via_stays_retryable_when_the_service_rejects_the_client_id() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        write_oauth_meta(&conn, "c1", &oauth_meta_pasted_only()).unwrap();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+
+        let secret_sentinel = "super-secret-client-value-xyz";
+        let result = connection_oauth_sign_in_submit_pasted_client_id_via(
+            &db,
+            "c1",
+            "wrong-client-id".to_string(),
+            Some(secret_sentinel.to_string()),
+            &pending,
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "invalid_client"), ("state", &state)]));
+                Ok(())
+            },
+        )
+        .await;
+
+        let err = result.unwrap_err();
+        assert_eq!(err, "Riverside refused the sign-in. Nothing was saved.");
+        assert!(!err.contains(secret_sentinel), "the rejected pasted client secret must never appear in a returned error string");
+        assert_eq!(connection_count(&db), 1, "a rejected client id must leave the in-progress sign-in intact for a retry at screen 7");
+        assert_eq!(
+            secret_count(&db),
+            0,
+            "the now-known-bad secret THIS attempt wrote must be cleared, or a retry's own write collides with 'one secret per connection'"
+        );
+    }
+
+    /// The other half of the line this session draws: a failure that is
+    /// NOT a response to the client id at all (the browser itself never
+    /// opened) stays a full rollback, same as before ruling 1. Proves
+    /// `is_retryable_client_id_rejection` isn't accidentally `true` for
+    /// everything.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_submit_pasted_client_id_via_still_rolls_back_when_the_browser_cannot_open() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        write_oauth_meta(&conn, "c1", &oauth_meta_pasted_only()).unwrap();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+
+        let result = connection_oauth_sign_in_submit_pasted_client_id_via(
+            &db,
+            "c1",
+            "pasted-client-1".to_string(),
+            None,
+            &pending,
+            |_: String| async { Err("couldn't open the browser: no default handler".to_string()) },
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(connection_count(&db), 0, "a browser-open failure is unrelated to the client id and still rolls back fully");
     }
 }

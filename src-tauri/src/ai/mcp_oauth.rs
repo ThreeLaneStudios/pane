@@ -651,6 +651,17 @@ pub(crate) enum SignInError {
     /// ruling-14 copy strings because it isn't one of ruling 14's five
     /// named cases.
     Other(String),
+    /// Ruling 1 (#553, Matt, 2026-12-03), screen 7's pasted-client-id
+    /// submit only: Pane's OWN local validation rejected the pasted
+    /// value before any network call at all (today, exactly
+    /// `register_with_pasted_client_id`'s empty-after-trim check —
+    /// "Paste the client ID the service gave you."). Named apart from
+    /// `Other` on purpose: this is the one failure mode screen 7's own
+    /// caller must treat as retryable-in-place rather than rolling the
+    /// connection back (see `is_retryable_client_id_rejection` below),
+    /// and folding it into `Other` would have made that caller unable
+    /// to tell "you typed nothing" apart from "the DB lock failed."
+    ClientIdRejected(String),
 }
 
 impl SignInError {
@@ -675,6 +686,50 @@ impl SignInError {
                 format!("The reply from {} didn't match this sign-in, so Pane ignored it. Try again.", name)
             }
             SignInError::Other(msg) => msg.clone(),
+            SignInError::ClientIdRejected(msg) => msg.clone(),
+        }
+    }
+
+    /// Ruling 1 (#553, Matt, 2026-12-03): true for exactly the failure
+    /// signals that are a response to the CLIENT ID ITSELF, where
+    /// resubmitting a different one at screen 7 is the correct next
+    /// step — `ClientIdRejected` (Pane's own local validation, e.g. an
+    /// empty paste, caught before any network call) and a `Refused`
+    /// callback whose OAuth `error` code is one of the two RFC 6749
+    /// §5.2 codes that name a client-identification failure
+    /// (`invalid_client`, `unauthorized_client`).
+    ///
+    /// Every other `Refused` code — `access_denied` (the user declined
+    /// CONSENT, nothing to do with whether the client id was valid),
+    /// `invalid_scope`, `server_error`, anything else a service sends —
+    /// is NOT about the client id and stays genuinely fatal, same as
+    /// `TimedOut`, `Cancelled`, `BrowserCouldNotOpen`, `ReplyMismatch`,
+    /// and `Other`: none of those are the service telling us the
+    /// client id specifically was the problem, so retrying the same
+    /// submit with a different id would not address whatever actually
+    /// went wrong. Deliberately NOT string-sniffing `Other`'s payload
+    /// to widen this further — `Other` also carries unrelated Pane-side
+    /// failures (a DB lock error, a failed token-storage write after
+    /// the service already accepted the client id), and matching on
+    /// message text would be fragile and could misclassify one of
+    /// those as a client-id problem. If real-world testing shows a
+    /// client id rejection landing in `Other` more often than in
+    /// `Refused`, that is Matt's call to widen this, not a guess made
+    /// here — flagged in this piece's own handoff.
+    ///
+    /// `connection_oauth_sign_in_submit_pasted_client_id_via`
+    /// (`mcp_connections.rs`, screen 7's submit) is this method's one
+    /// call site. `connection_oauth_sign_in_start`/`connection_reauth_
+    /// oauth` never reach screen 7 and never call this.
+    pub(crate) fn is_retryable_client_id_rejection(&self) -> bool {
+        match self {
+            SignInError::ClientIdRejected(_) => true,
+            SignInError::Refused(code) => code == "invalid_client" || code == "unauthorized_client",
+            SignInError::TimedOut
+            | SignInError::Cancelled
+            | SignInError::BrowserCouldNotOpen
+            | SignInError::ReplyMismatch
+            | SignInError::Other(_) => false,
         }
     }
 }
@@ -1247,8 +1302,12 @@ where
 {
     {
         let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
+        // Ruling 1 (#553, Matt, 2026-12-03): this specific failure — Pane's
+        // own local validation, before any network call — is the "mistyped
+        // client id" case the caller must treat as retryable-in-place, so
+        // it gets its own variant rather than folding into `Other` below.
         register_and_persist_pasted_client(&conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone())
-            .map_err(SignInError::Other)?;
+            .map_err(SignInError::ClientIdRejected)?;
     }
     let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
     run_authorization_code_sign_in_via(
