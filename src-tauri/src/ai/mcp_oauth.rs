@@ -1755,6 +1755,37 @@ pub(crate) async fn refresh_tokens_for_dispatch(
     connection_id: &str,
     connection_name: &str,
 ) -> Result<RefreshOutcome, RefreshFailure> {
+    refresh_tokens_for_dispatch_via(db, refresh_state, connection_id, connection_name, None).await
+}
+
+/// Build PR 3 piece 6 finishing session (#553, 2026-12-02): the exact
+/// same production/test split every other mechanism function in this
+/// module already uses (`refresh_tokens`/`refresh_tokens_via`,
+/// `register_client`/`register_client_via`) — `refresh_tokens_for_
+/// dispatch` above is now a one-line wrapper that passes `None`, so
+/// production behaviour (including the EXACT point in this function's
+/// control flow where `open_guarded_connection` is called — after the
+/// single-flight lock, the concurrent-collapse check, and ruling 9's
+/// recheck, never before) is byte-for-byte unchanged. The ONLY new
+/// caller of `Some(client)` is `chat.rs`'s own dispatch tests
+/// (`oauth_dispatch_wiring_tests`) — proving `call_remote_tool_with_
+/// oauth_refresh`'s proactive/reactive/single-flight/failure wiring
+/// through a REAL call to this exact function, against a mock token
+/// endpoint, rather than a unit test of the refresh mechanism alone
+/// (which piece 5's own `refresh_tokens_via` tests already cover).
+/// `token_client_override` is deliberately NOT a generic/closure
+/// injection (which would have to move the guarded-connection-build
+/// earlier or later in this function's control flow to thread through
+/// cleanly) — it is a plain `Option` checked at the EXACT spot the real
+/// call already lived, so the `None` branch is pixel-for-pixel the
+/// pre-existing code.
+pub(crate) async fn refresh_tokens_for_dispatch_via(
+    db: &crate::database::DbState,
+    refresh_state: &OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+    token_client_override: Option<reqwest::Client>,
+) -> Result<RefreshOutcome, RefreshFailure> {
     let (pinned, client_id, bound_origin, resource_url, observed_refresh_token) = {
         let conn = db.0.lock().map_err(|e| RefreshFailure::rejected(format!("DB lock error: {}", e)))?;
         let pinned = mcp_connections::read_oauth_meta(&conn, connection_id)
@@ -1827,9 +1858,15 @@ pub(crate) async fn refresh_tokens_for_dispatch(
             .and_then(|b| b.client_secret)
     };
 
-    let (_, token_client) = mcp_transport::open_guarded_connection(&pinned.endpoints.token_endpoint, "Pane/oauth-token-refresh")
-        .await
-        .map_err(RefreshFailure::rejected)?;
+    let token_client = match token_client_override {
+        Some(c) => c,
+        None => {
+            mcp_transport::open_guarded_connection(&pinned.endpoints.token_endpoint, "Pane/oauth-token-refresh")
+                .await
+                .map_err(RefreshFailure::rejected)?
+                .1
+        }
+    };
 
     let response = exchange_refresh_token(token_client, &pinned.endpoints.token_endpoint, &client_id, client_secret.as_deref(), &observed_refresh_token)
         .await

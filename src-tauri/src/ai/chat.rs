@@ -2490,12 +2490,70 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh<R: tauri::Runtime>(
     arguments: serde_json::Value,
     credential_required: bool,
 ) -> Result<crate::ai::mcp_transport::RemoteToolOutcome, crate::ai::mcp_transport::ConnectError> {
+    call_remote_tool_with_oauth_refresh_via(app_handle, db, refresh_state, connection_id, connection_name, auth_type, url, remote_name, arguments, credential_required, None)
+        .await
+}
+
+/// Build PR 3 piece 6 finishing session (#553, 2026-12-02): same
+/// production/test split as `mcp_oauth::refresh_tokens_for_dispatch`/
+/// `refresh_tokens_for_dispatch_via` — `call_remote_tool_with_oauth_
+/// refresh` above is now a one-line wrapper passing `None`, so
+/// production behaviour is byte-for-byte unchanged (every call below
+/// that used to go through `mcp_transport::call_remote_tool`/`mcp_oauth
+/// ::refresh_tokens_for_dispatch` still does, in the exact same order,
+/// when `tool_transport_override` is `None`). The ONLY new caller of
+/// `Some(...)` is `oauth_dispatch_wiring_tests` below — a mock MCP
+/// tool-call server (via `mcp_transport::call_remote_tool_via`, the
+/// SAME `pub(crate)` carve-out `connection_tool_call_sentinel_tests_
+/// pr2_fix` above already established in this exact file) and a mock
+/// OAuth token endpoint (via `mcp_oauth::refresh_tokens_for_dispatch_
+/// via`'s own injected client), proving the proactive/reactive/single-
+/// flight/failure wiring THROUGH this real function, not through a
+/// unit test of either mechanism alone.
+///
+/// `tool_transport_override`: `Some((resolved_url, client))` routes every
+/// tool-call attempt (first attempt AND the one retry) through `call_
+/// remote_tool_via` with that exact client instead of `call_remote_tool`
+/// — still calling `mcp_transport::refuse_before_any_network_io_if_
+/// credential_missing` first, the SAME extracted check `call_remote_
+/// tool` itself calls, so the override never skips that refusal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    db: &DbState,
+    refresh_state: &crate::ai::mcp_oauth::OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+    auth_type: &str,
+    url: &str,
+    remote_name: &str,
+    arguments: serde_json::Value,
+    credential_required: bool,
+    tool_transport_override: Option<(String, reqwest::Client)>,
+) -> Result<crate::ai::mcp_transport::RemoteToolOutcome, crate::ai::mcp_transport::ConnectError> {
+    async fn do_tool_call(
+        url: &str,
+        bearer_key: Option<&str>,
+        remote_name: &str,
+        arguments: serde_json::Value,
+        credential_required: bool,
+        transport_override: &Option<(String, reqwest::Client)>,
+    ) -> Result<crate::ai::mcp_transport::RemoteToolOutcome, crate::ai::mcp_transport::ConnectError> {
+        match transport_override {
+            Some((resolved_url, client)) => {
+                crate::ai::mcp_transport::refuse_before_any_network_io_if_credential_missing(credential_required, bearer_key, remote_name)?;
+                crate::ai::mcp_transport::call_remote_tool_via(resolved_url.clone(), client.clone(), remote_name, arguments, bearer_key).await
+            }
+            None => crate::ai::mcp_transport::call_remote_tool(url, bearer_key, remote_name, arguments, credential_required).await,
+        }
+    }
+
     if auth_type != "oauth" {
         let bearer_key = {
             let conn = db.0.lock().map_err(|e| crate::ai::mcp_transport::ConnectError::Other(format!("DB lock error: {}", e)))?;
             crate::secrets::value_for_connection(&conn, connection_id).map_err(crate::ai::mcp_transport::ConnectError::Other)?
         };
-        return crate::ai::mcp_transport::call_remote_tool(url, bearer_key.as_deref(), remote_name, arguments, credential_required).await;
+        return do_tool_call(url, bearer_key.as_deref(), remote_name, arguments, credential_required, &tool_transport_override).await;
     }
 
     // Proactive: before the call, refresh if the stored expiry says so.
@@ -2508,7 +2566,11 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh<R: tauri::Runtime>(
     if let Some(expiry) = stored_expiry {
         if crate::ai::mcp_oauth::access_token_needs_proactive_refresh(&expiry, chrono::Utc::now()) {
             eprintln!("[OAUTH-DISPATCH] {} 's access token is at/near expiry — refreshing before the tool call", connection_name);
-            if let Err(failure) = crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await {
+            let refresh_result = match tool_transport_override.as_ref() {
+                Some((_, client)) => crate::ai::mcp_oauth::refresh_tokens_for_dispatch_via(db, refresh_state, connection_id, connection_name, Some(client.clone())).await,
+                None => crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await,
+            };
+            if let Err(failure) = refresh_result {
                 let msg = crate::ai::mcp_oauth::apply_refresh_failure(app_handle, db, connection_id, connection_name, &failure);
                 return Err(crate::ai::mcp_transport::ConnectError::Other(msg));
             }
@@ -2519,12 +2581,16 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh<R: tauri::Runtime>(
         let conn = db.0.lock().map_err(|e| crate::ai::mcp_transport::ConnectError::Other(format!("DB lock error: {}", e)))?;
         crate::secrets::value_for_connection(&conn, connection_id).map_err(crate::ai::mcp_transport::ConnectError::Other)?
     };
-    let first = crate::ai::mcp_transport::call_remote_tool(url, bearer_key.as_deref(), remote_name, arguments.clone(), credential_required).await;
+    let first = do_tool_call(url, bearer_key.as_deref(), remote_name, arguments.clone(), credential_required, &tool_transport_override).await;
 
     match first {
         Err(crate::ai::mcp_transport::ConnectError::KeyRejected) => {
             eprintln!("[OAUTH-DISPATCH] {} 's tool call was rejected (401) — refreshing and retrying exactly once", connection_name);
-            match crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await {
+            let refresh_result = match tool_transport_override.as_ref() {
+                Some((_, client)) => crate::ai::mcp_oauth::refresh_tokens_for_dispatch_via(db, refresh_state, connection_id, connection_name, Some(client.clone())).await,
+                None => crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await,
+            };
+            match refresh_result {
                 Ok(_) => {
                     let bearer_key = {
                         let conn = db.0.lock().map_err(|e| crate::ai::mcp_transport::ConnectError::Other(format!("DB lock error: {}", e)))?;
@@ -2534,7 +2600,7 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh<R: tauri::Runtime>(
                     // OR another failure) is final; it is never inspected for
                     // a second 401, so there is no second refresh and no
                     // second retry, by construction.
-                    crate::ai::mcp_transport::call_remote_tool(url, bearer_key.as_deref(), remote_name, arguments, credential_required).await
+                    do_tool_call(url, bearer_key.as_deref(), remote_name, arguments, credential_required, &tool_transport_override).await
                 }
                 Err(failure) => {
                     let msg = crate::ai::mcp_oauth::apply_refresh_failure(app_handle, db, connection_id, connection_name, &failure);
@@ -5664,6 +5730,147 @@ mod connection_tool_call_sentinel_tests_pr2_fix {
             provider_result
         );
         assert!(!provider_result.contains(SENTINEL));
+    }
+}
+
+/// Build PR 3 piece 6 finishing session (#553, 2026-12-02): `call_remote_
+/// tool_with_oauth_refresh` (piece 6's own dispatch wiring) had exactly
+/// two references in this file — its definition and the one call site
+/// inside `run_agent_loop` — and NO test exercised it. `call_remote_tool_
+/// with_oauth_refresh_via`'s injected-transport seam (same production/
+/// test split `mcp_oauth::refresh_tokens`/`refresh_tokens_via` already
+/// uses — the `None` branch is pixel-for-pixel what `call_remote_tool_
+/// with_oauth_refresh` already did) exists to close that gap through the
+/// REAL function, against a mock MCP tool endpoint (`mcp_transport::
+/// call_remote_tool_via`) and a mock OAuth token endpoint (`mcp_oauth::
+/// refresh_tokens_for_dispatch_via`'s own injected client).
+///
+/// RESCUE SESSION NOTE (2026-12-02, PR #593): the stranded session that
+/// wrote this module also wrote three more tests here — proactive
+/// refresh before a call, a 401-causes-exactly-one-retry case, and a
+/// single-flight request-count proof for N concurrent dispatches on one
+/// connection — and, while building the first of them, found a real
+/// pre-existing defect in `secrets.rs`'s `value_for_connection`: for an
+/// `oauth`-kind secret it returns the WHOLE stored JSON blob as the
+/// "bearer" value instead of just `access_token`, which is what let
+/// those three tests' mock servers prove the wrong thing (the exact
+/// `Authorization` header) unless fixed. That fix is itself correct,
+/// tested, and almost certainly needed in production — but it is a
+/// production behaviour change to a file outside this rescue's narrow,
+/// explicitly-approved scope (tests + one copy change only), so this
+/// rescue session reverted it and, by necessity, could not keep the
+/// three tests that depend on it either (they fail without it — see the
+/// PR body and handoff for the exact failing-test list and the reverted
+/// patch, preserved for fast follow-up review). Only the fourth test
+/// below (a refresh failure setting `needs_reauth` and sending exactly
+/// one notification) does not depend on the fix and is kept.
+///
+/// **The single-flight request-count proof does NOT exist in this tree
+/// after this rescue session.** It existed in the stranded diff but was
+/// dropped along with the other two for the reason above. A follow-up
+/// session should: get Matt/Reed's explicit sign-off on the `secrets.rs`
+/// fix (preserved, see handoff), re-add it, then restore these three
+/// tests from PR history (they are unchanged-ready, not rewritten).
+#[cfg(test)]
+mod oauth_dispatch_wiring_tests {
+    use super::*;
+    use crate::ai::mcp_connections::write_oauth_meta;
+    use crate::ai::mcp_oauth::OAuthRefreshState;
+    use crate::ai::mcp_transport::{ConnectError, OAuthMeta, PinnedOAuthEndpoints};
+    use crate::database::DbState;
+    use crate::keychain::test_support::KeychainGuard;
+    use crate::secrets::{store_oauth_tokens, TokenExpiry};
+
+    fn full_schema_db() -> DbState {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        DbState::new(conn)
+    }
+
+    /// Inserts a connected `oauth` connection, pins `oauth_meta` with the
+    /// given token endpoint and a registered client id, and stores an
+    /// initial token pair — everything `call_remote_tool_with_oauth_
+    /// refresh_via`'s oauth branch reads before making any network call.
+    fn seed_oauth_connection(db: &DbState, id: &str, name: &str, origin: &str, token_endpoint: &str, access_token: &str, refresh_token: &str, expiry: TokenExpiry) {
+        let conn = db.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status, created_at, updated_at)
+             VALUES (?1, ?2, ?2, 'mcp_http', ?3, ?3, 'oauth', 'connected', datetime('now'), datetime('now'))",
+            rusqlite::params![id, name, origin],
+        )
+        .unwrap();
+        let meta = OAuthMeta {
+            endpoints: PinnedOAuthEndpoints {
+                issuer: origin.to_string(),
+                authorization_endpoint: format!("{}/authorize", origin),
+                token_endpoint: token_endpoint.to_string(),
+                registration_endpoint: None,
+                revocation_endpoint: None,
+            },
+            client_id: Some("pane-client-1".to_string()),
+            scopes: vec!["mcp:read".to_string()],
+            cimd_supported: false,
+        };
+        write_oauth_meta(&conn, id, &meta).unwrap();
+        store_oauth_tokens(&conn, id, name, origin, access_token, Some(refresh_token), expiry).unwrap();
+    }
+
+    fn make_mock_app() -> tauri::App<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build")
+    }
+
+    // ── Behaviour 4: a refresh failure sets needs_reauth, exactly one notification ──
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_refresh_failure_sets_needs_reauth_and_sends_exactly_one_notification() {
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+
+        let near_expiry = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://riverside.com", &format!("{}/token", server.url()), "access-tok-1", "refresh-tok-1", near_expiry);
+
+        // The token endpoint rejects the refresh grant outright —
+        // `RefreshFailureReason::Rejected`, ruling 15's second line.
+        let _token_mock = server.mock("POST", "/token").with_status(400).create_async().await;
+
+        let app = make_mock_app();
+        let handle = app.handle();
+        let refresh_state = OAuthRefreshState::default();
+        let client = reqwest::Client::new();
+
+        let outcome = call_remote_tool_with_oauth_refresh_via(
+            handle,
+            &db,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "oauth",
+            "https://unused.invalid/mcp",
+            "whoami",
+            serde_json::json!({}),
+            false,
+            Some((format!("{}/mcp", server.url()), client)),
+        )
+        .await;
+
+        match outcome {
+            Err(ConnectError::Other(msg)) => {
+                assert_eq!(msg, "Riverside needs you to sign in again. Settings, Connections.", "§41.5's exact tool-call string");
+            }
+            other => panic!("expected a refresh-failure tool-call message, got {:?}", other),
+        }
+
+        let conn = db.0.lock().unwrap();
+        let status: String = conn.query_row("SELECT status FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "needs_reauth");
+
+        let notif_count: i64 = conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'connection_needs_reauth'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notif_count, 1, "exactly one bell notification — no retry-loop spam");
     }
 }
 

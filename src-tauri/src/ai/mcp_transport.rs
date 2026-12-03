@@ -1385,6 +1385,27 @@ pub async fn call_remote_tool(
     // connection, this is the one function that actually dials the
     // network for a tool call, so this is where the refusal has to live
     // to be unconditional rather than conditioned on any one path there.
+    refuse_before_any_network_io_if_credential_missing(credential_required, bearer_key, remote_name)?;
+    let (url, client) = open_guarded_connection(raw_url, "Pane/connections")
+        .await
+        .map_err(ConnectError::Other)?;
+    call_remote_tool_via(url.to_string(), client, remote_name, arguments, bearer_key).await
+}
+
+/// Finding 1(b), PR 2 fix session, factored into its own function (build
+/// PR 3 piece 6 finishing session, #553, 2026-12-02) so `chat.rs`'s own
+/// `call_remote_tool_with_oauth_refresh` — which, for an `oauth`
+/// connection, needs to call `call_remote_tool_via` directly in tests
+/// (injecting a mock transport, the same carve-out `call_remote_tool_via`
+/// itself already exists for) — enforces the EXACT same refuse-before-
+/// any-network-io rule rather than a second, hand-copied check. Zero
+/// behaviour change for `call_remote_tool` itself: this is a pure
+/// extraction, same condition, same message, same log line.
+pub(crate) fn refuse_before_any_network_io_if_credential_missing(
+    credential_required: bool,
+    bearer_key: Option<&str>,
+    remote_name: &str,
+) -> Result<(), ConnectError> {
     if credential_required && bearer_key.is_none() {
         eprintln!(
             "[MCP-TRANSPORT] call_remote_tool refused before any network I/O: credential_required=true, bearer_key=None, remote_name={}",
@@ -1394,10 +1415,7 @@ pub async fn call_remote_tool(
             "This connection has no saved key right now, so Pane won't call it. Re-enter the key and try again.".to_string(),
         ));
     }
-    let (url, client) = open_guarded_connection(raw_url, "Pane/connections")
-        .await
-        .map_err(ConnectError::Other)?;
-    call_remote_tool_via(url.to_string(), client, remote_name, arguments, bearer_key).await
+    Ok(())
 }
 
 /// Factored out from `call_remote_tool` so the test module below can drive
