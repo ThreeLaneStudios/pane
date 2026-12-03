@@ -379,11 +379,18 @@ function unionRects(boxes: Rect[]): Rect | null {
  * `.dropdown-list`) can render outside its DOM ancestor's visual box;
  * trusting nesting here would silently crop it out instead of correctly
  * forcing the climb to a bigger container.
+ *
+ * PR 594 fix pass (Matt's framing report on `notifications.journey.ts`):
+ * the candidate sweep itself (dialogs + the three app-shell slots + each
+ * slot's direct children) is unchanged from round 3 -- extracted below
+ * into `gatherCandidateRects` so `growFrameToAvoidForeignSlicing` (also
+ * new this pass) can reuse the exact same list rather than a second,
+ * separately-maintained copy of it (two copies is how the `.app`/
+ * `.main-content`/`.chat-panel` slot list would drift the next time one
+ * of them changes).
  */
-async function findSmallestContainingBoundary(tauriPage: TauriPage, union: Rect): Promise<Rect | null> {
-  return tauriPage.evaluate<Rect | null>(`(() => {
-    const union = ${JSON.stringify(union)};
-    const EPS = 0.5;
+async function gatherCandidateRects(tauriPage: TauriPage): Promise<Rect[]> {
+  return tauriPage.evaluate<Rect[]>(`(() => {
     const candidates = [];
     document.querySelectorAll('[role="dialog"][aria-modal="true"]').forEach((el) => candidates.push(el));
     const slots = ['.app', '.main-content', '.chat-panel'];
@@ -393,25 +400,125 @@ async function findSmallestContainingBoundary(tauriPage: TauriPage, union: Rect)
       candidates.push(slot);
       Array.from(slot.children).forEach((child) => candidates.push(child));
     });
-    let best = null;
-    let bestArea = Infinity;
-    for (const el of candidates) {
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      const contains =
-        r.left <= union.x + EPS &&
-        r.top <= union.y + EPS &&
-        r.right >= union.x + union.width - EPS &&
-        r.bottom >= union.y + union.height - EPS;
-      if (!contains) continue;
-      const area = r.width * r.height;
-      if (area < bestArea) {
-        bestArea = area;
-        best = { x: r.left, y: r.top, width: r.width, height: r.height };
-      }
-    }
-    return best;
+    return candidates
+      .map((el) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      })
+      .filter((r) => r.width > 0 && r.height > 0);
   })()`);
+}
+
+async function findSmallestContainingBoundary(tauriPage: TauriPage, union: Rect): Promise<Rect | null> {
+  const candidates = await gatherCandidateRects(tauriPage);
+  const EPS = 0.5;
+  let best: Rect | null = null;
+  let bestArea = Infinity;
+  for (const r of candidates) {
+    const contains =
+      r.x <= union.x + EPS &&
+      r.y <= union.y + EPS &&
+      r.x + r.width >= union.x + union.width - EPS &&
+      r.y + r.height >= union.y + union.height - EPS;
+    if (!contains) continue;
+    const area = r.width * r.height;
+    if (area < bestArea) {
+      bestArea = area;
+      best = r;
+    }
+  }
+  return best;
+}
+
+/**
+ * PR 594 fix pass -- Matt's framing report on `notifications.journey.ts`
+ * (CI run 46985786416, green despite the journey having failed at step
+ * 5): "Image 4 is a thin sliver of the sidebar. Images 2 and 3 cut the
+ * left sidebar off mid-icon." Traced, with pixel measurements, not
+ * guessed: step `back-home-with-a-notification`'s touched elements
+ * (the bell, its badge) sit entirely inside `.sidebar` (a direct child
+ * of `.app`, ~40-56 CSS px wide) -- `findSmallestContainingBoundary`
+ * correctly picks `.sidebar` itself as the smallest candidate
+ * containing them, and `FRAME_PADDING_PX` on a container that narrow
+ * produces a frame barely wider than the sidebar alone (measured:
+ * 128 native px, the "thin sliver"). Step `open-the-task`'s touched
+ * elements sit inside a wider panel one icon-rail-width to the RIGHT of
+ * the sidebar -- the chosen boundary's own left edge sits flush against
+ * the sidebar's right edge, and the flat 24px pad on that side, applied
+ * with no knowledge that a DIFFERENT, unrelated UI region starts right
+ * there, bleeds partway into the sidebar's icon column (measured: a
+ * 16px CSS bleed into a ~40-56px-wide column, slicing every icon in it
+ * roughly through its own middle) instead of either staying out of it
+ * or showing it whole.
+ *
+ * One general rule fixes both, in this shared helper, with no per-step
+ * opt-in and no branching on what kind of element is involved (journeys
+ * never see this function at all): after the union is padded, re-check
+ * the result against the SAME candidate sweep `findSmallestContainingBoundary`
+ * already uses. A candidate that is already part of the chosen boundary's
+ * own ancestry (it fully contains, or is fully contained by, the
+ * ORIGINAL -- pre-padding -- boundary) is doing exactly what rule 11
+ * already intends (cropping a smaller view out of a larger container)
+ * and is left alone, which is what stops this from ever ballooning back
+ * out to `.main-content`/`.app` just because the frame is, as designed,
+ * a strict crop of one of them. A candidate that the original boundary
+ * never touched at all -- a genuine, disjoint sibling region, exactly
+ * what `.sidebar` is to `open-the-task`'s own chosen boundary, and what
+ * `.main-content` is to `back-home-with-a-notification`'s -- is where
+ * this applies: if the padded (or already-grown) frame overlaps that
+ * sibling PARTIALLY (some of it, not none, not all), the frame grows to
+ * contain that sibling in full, never leaves it half-shown. Repeated to
+ * a fixed point (a grown frame can newly brush a second sibling; it
+ * cannot re-open a question already settled about the first, since
+ * growing only ever extends outward) and finally re-clipped to the
+ * viewport -- the same clamp `padAndClip` already applies, reused here
+ * rather than re-derived.
+ */
+function rectsOverlap(a: Rect, b: Rect, eps = 0.5): boolean {
+  const iw = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const ih = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return iw > eps && ih > eps;
+}
+
+function rectContains(outer: Rect, inner: Rect, eps = 0.5): boolean {
+  return (
+    inner.x >= outer.x - eps &&
+    inner.y >= outer.y - eps &&
+    inner.x + inner.width <= outer.x + outer.width + eps &&
+    inner.y + inner.height <= outer.y + outer.height + eps
+  );
+}
+
+function clipToViewport(rect: Rect, viewport: { width: number; height: number }): Rect {
+  const x0 = Math.max(0, rect.x);
+  const y0 = Math.max(0, rect.y);
+  const x1 = Math.min(viewport.width, rect.x + rect.width);
+  const y1 = Math.min(viewport.height, rect.y + rect.height);
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+async function growFrameToAvoidForeignSlicing(
+  tauriPage: TauriPage,
+  paddedFrame: Rect,
+  originalBoundary: Rect,
+  viewport: { width: number; height: number },
+): Promise<Rect> {
+  const candidates = await gatherCandidateRects(tauriPage);
+  // Eligible siblings only: candidates the ORIGINAL (pre-padding) boundary
+  // never overlapped at all. Anything the boundary already overlaps is an
+  // ancestor (`.app`/`.main-content` containing a narrower chosen panel)
+  // or the boundary itself -- cropping inside those is rule 11's whole
+  // point, not foreign slicing, so they're never candidates for growth.
+  const foreignSiblings = candidates.filter((c) => !rectsOverlap(c, originalBoundary));
+  let frame = paddedFrame;
+  for (let i = 0; i < foreignSiblings.length + 1; i++) {
+    const sliced = foreignSiblings.find(
+      (c) => rectsOverlap(frame, c) && !rectContains(frame, c) && !rectContains(c, frame),
+    );
+    if (!sliced) break;
+    frame = unionRects([frame, sliced]) as Rect;
+  }
+  return clipToViewport(frame, viewport);
 }
 
 /**
@@ -563,7 +670,16 @@ export async function deriveStepFrame(tauriPage: TauriPage, stepName: string, to
   }
 
   const viewport = await viewportSize(tauriPage);
-  const frame = padAndClip(boundary, FRAME_PADDING_PX, viewport);
+  const paddedFrame = padAndClip(boundary, FRAME_PADDING_PX, viewport);
+  // PR 594 fix pass: grows the padded frame, in-place, past any foreign
+  // sibling region (one the ORIGINAL boundary never touched at all) that
+  // the padding above left only partially showing -- see
+  // `growFrameToAvoidForeignSlicing`'s own header comment for the two
+  // real, measured `notifications` journey screenshots (a sidebar sliver
+  // and two mid-icon sidebar cuts) this generalizes a fix for. A no-op
+  // whenever the padded frame already lands cleanly (the common case for
+  // every other journey's steps today).
+  const frame = await growFrameToAvoidForeignSlicing(tauriPage, paddedFrame, boundary, viewport);
 
   // The hard gate: re-measure fresh, against the frame just derived --
   // never against the boxes collected above to build the union. Same

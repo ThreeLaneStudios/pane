@@ -231,6 +231,7 @@
   class="nt-pop nt-panel"
   style={`left: ${$sidebarCollapsed ? 52 : 224}px; bottom: 6px;`}
   role="dialog"
+  aria-modal="true"
   aria-label="Notifications"
 >
   <!-- Header -->

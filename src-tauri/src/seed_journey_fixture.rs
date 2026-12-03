@@ -125,6 +125,8 @@ mod tests {
     use crate::agents::{create_local_agent, upsert_agent, CreateAgentRequest, CreateLocalAgentRequest};
     use crate::ai::connections::ai_configure_and_save;
     use crate::database::{self, DbState};
+    use crate::notes::{create_note, CreateNoteRequest};
+    use crate::projects::{create_project_internal, CreateProjectRequest};
     use rusqlite::Connection;
     use std::path::PathBuf;
     use tauri::Manager;
@@ -170,7 +172,11 @@ mod tests {
     // tokens -- `run-journeys-isolated.sh` is the one place that resolves
     // a journey name to a capability list, via
     // `e2e/journeys/seed-requirements.json`.
-    const KNOWN_SEED_CAPABILITIES: &[&str] = &["openrouter-connected"];
+    // #470 notifications journey: a second token, "due-tasks-seeded" --
+    // see the dispatch arm below (gated the same `seed_requirements.
+    // iter().any(...)` way "openrouter-connected" already is) for what it
+    // creates and why.
+    const KNOWN_SEED_CAPABILITIES: &[&str] = &["openrouter-connected", "due-tasks-seeded"];
 
     /// §25.13 rule 16: the seed fails BY NAME, not a generic parse error
     /// and not silence, when `PANE_JOURNEY_SEED_REQUIREMENTS` carries a
@@ -588,6 +594,107 @@ mod tests {
                  real new user would see for every journey that doesn't need a connected \
                  OpenRouter agent."
             );
+        }
+
+        // Step 2d (#470 notifications journey, Matt's ruling on issue #470
+        // comment 7353442503): the "due-tasks-seeded" capability -- a
+        // project and a task with no due date, created through the SAME
+        // two real command paths the app's own UI uses, never raw SQL.
+        //
+        // `create_project_internal`, never the `#[tauri::command]`
+        // `create_project` wrapper around it: that command's own signature
+        // takes a real `tauri::AppHandle` (defaults to `AppHandle<Wry>`),
+        // which cannot be constructed from this test module's
+        // `tauri::test::mock_app()` -- `AppHandle<MockRuntime>` is a
+        // different concrete type (the exact mismatch this crate's own
+        // `projects.rs:846`/`:1433` comments already document, and the
+        // reason `projects.rs`'s own `mock_app`-based tests, e.g.
+        // `default_folder_and_duplicate_name_tests::setup()`, call
+        // `create_project_internal` directly too). `create_project_internal`
+        // is the SAME internal function the real command calls to do the
+        // actual creation work -- not a shortcut, the identical logic,
+        // minus only the `AppHandle`-only `pane-data-changed` emit, which
+        // is irrelevant here: this seed writes straight to
+        // `PANE_TEST_DB`, and the real `pane` binary that launches next,
+        // in a separate OS process, reads it fresh on its own next
+        // launch, same as every other row this file seeds. `create_note`
+        // needs no `AppHandle` at all (its own `#[tauri::command]`
+        // signature takes only `State<DbState>`), so it's called
+        // directly, through the real command, the same way the app's own
+        // "New Note"/"New Sheet" buttons do.
+        //
+        // `is_favorite: Some(true)` -- set here, at seed time, rather than
+        // leaving the journey to click `create-a-sheet.journey.ts`'s own
+        // "Add to favorites" checkbox: this project is SEEDED, not
+        // created through the journey's own UI, and `Sidebar.svelte`'s
+        // `pinnedProjects`/`categoryGroups` both filter on `is_favorite`
+        // -- an unfavorited seeded project would simply never appear in
+        // `.project-name-link` for the journey to click at all.
+        //
+        // Fatal on failure, unlike the openrouter/Lumen block above:
+        // neither `create_project_internal` nor `create_note` makes a
+        // network call or a real OS keychain round trip -- both are
+        // plain, already-exercised local DB writes, so a failure here is
+        // a real bug in this seed step, not infra flakiness, and should
+        // stop the whole seed loudly rather than let the notifications
+        // journey discover a missing project several steps later via an
+        // indirect UI timeout.
+        if seed_requirements.iter().any(|c| c == "due-tasks-seeded") {
+            let project_db_state = app.state::<DbState>();
+            let project = create_project_internal(
+                &CreateProjectRequest {
+                    name: "Website Launch".to_string(),
+                    description: None,
+                    color: None,
+                    category: None,
+                    first_folder_name: None,
+                    is_favorite: Some(true),
+                    agent_id: agent.id.clone(),
+                },
+                &project_db_state,
+            )
+            .expect("seed_journey_fixture: create_project_internal (due-tasks-seeded) failed");
+
+            let task = create_note(
+                CreateNoteRequest {
+                    project_id: project.id.clone(),
+                    folder_id: None,
+                    title: "Write the launch announcement".to_string(),
+                    content: None,
+                    tags: None,
+                    status: Some("todo".to_string()),
+                    priority: None,
+                    due_date: None,
+                    parent_id: None,
+                },
+                app.state::<DbState>(),
+            )
+            .expect("seed_journey_fixture: create_note (due-tasks-seeded) failed");
+
+            assert!(
+                project.is_favorite,
+                "seeded project must be is_favorite=1 -- otherwise it never appears in \
+                 Sidebar's .project-name-link list for the journey to open"
+            );
+            assert_eq!(
+                task.status.as_deref(),
+                Some("todo"),
+                "seeded task must have status='todo' -- the notifications journey's own Kanban \
+                 column"
+            );
+            assert_eq!(
+                task.due_date, None,
+                "seeded task must have NO due date -- the notifications journey's own trigger \
+                 sets it through the UI"
+            );
+
+            eprintln!(
+                "[seed_journey_fixture] seeded due-tasks-seeded: project id={} name={} \
+                 is_favorite={}, task id={} title={:?} status={:?} due_date={:?} (db={test_db})",
+                project.id, project.name, project.is_favorite,
+                task.id, task.title, task.status, task.due_date,
+            );
+            capability_outcomes.push(("due-tasks-seeded".to_string(), Ok(())));
         }
 
         // Step 3: ollama_endpoint -- a plain ai_settings write, the same
