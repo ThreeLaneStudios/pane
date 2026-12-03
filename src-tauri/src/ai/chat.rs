@@ -6526,6 +6526,243 @@ mod oauth_dispatch_wiring_tests {
             Err(e) => panic!("expected the retry to succeed after the reactive refresh triggered by a tools/call 401, got {:?}", e),
         }
     }
+
+    // ── Fix session (#553/#593, 2026-12-03): the actual `Authorization`
+    // header value, asserted directly ────────────────────────────────────
+    //
+    // `a_`/`b_`/`c_a`/`c_b`/`d_`/`e_` above all drive the real dispatch
+    // path, but every mock in every one of them matches on method/path/
+    // body only — NEVER on the `authorization` header's value (`b_`'s own
+    // `SpyKeychain` checks the KEYCHAIN's stored blob, not the outbound
+    // request). That is exactly the gap that let `value_for_connection`
+    // send a whole JSON blob — refresh token included — as the literal
+    // bearer value through six PR 3 pieces and six passing dispatch test
+    // suites: a wrong-but-syntactically-present header was invisible to
+    // every assertion. `f_`/`g_` below close that gap directly, on the
+    // one function still shared by both storage shapes.
+
+    /// Red-first: run against this fix session's own pre-fix
+    /// `value_for_connection` (the original `SELECT id FROM secrets`/
+    /// return-the-raw-keychain-value body, before the `kind` branch was
+    /// added), this test fails two ways at once — `call_mock`'s exact
+    /// header match never fires (the real header is the whole JSON blob,
+    /// not `Bearer ACCESS-TOK-REAL-F`), so the call 501s and `outcome`
+    /// comes back `Err`, AND `leak_trap_mock` (which matches ANY request
+    /// on this path whose `authorization` header contains the literal
+    /// text `refresh_token` or `{`) receives the request instead — it
+    /// gets hit once, its `.expect(0)` is violated, and `leak_trap_mock.
+    /// assert_async()` below panics with mockito's own "expected 0
+    /// requests, got 1" message, naming exactly what leaked rather than
+    /// a generic "the call failed" one. Seeded with a far-future expiry — piece 5's
+    /// proactive branch must not fire; this is a single, ordinary tool
+    /// call with no refresh involved at all, isolating the one thing
+    /// under test: what `value_for_connection` hands to the `Authorization`
+    /// header.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn f_oauth_dispatch_sends_bearer_access_token_only_never_the_whole_blob_or_the_refresh_token() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+
+        let far_future = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339());
+        seed_oauth_connection(
+            &db,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            &format!("{}/token", server.url()),
+            "ACCESS-TOK-REAL-F",
+            "REFRESH-SECRET-NEVER-SENT-F",
+            far_future,
+        );
+
+        // Catches the request FIRST if the bearer header carries any part
+        // of the JSON blob shape — never expected to be hit by correct
+        // code, so `.expect(0)` + the explicit `matched_async()` check
+        // below is the whole proof, not an incidental side effect of mock
+        // ordering.
+        let leak_trap_mock = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", mockito::Matcher::Regex(r".*(refresh_token|\{).*".to_string()))
+            .with_status(500)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let init_mock = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", "Bearer ACCESS-TOK-REAL-F")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", "Bearer ACCESS-TOK-REAL-F")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "you are Riverside"}], "isError": false }
+        });
+        let call_mock = server
+            .mock("POST", "/mcp")
+            // The exact header this test exists to pin — not a prefix, not
+            // a contains-check: the WHOLE header value, byte for byte.
+            .match_header("authorization", "Bearer ACCESS-TOK-REAL-F")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let app = make_mock_app();
+        let handle = app.handle();
+        let refresh_state = OAuthRefreshState::default();
+        let client = reqwest::Client::new();
+
+        let outcome = call_remote_tool_with_oauth_refresh_via(
+            handle,
+            &db,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "oauth",
+            "https://unused.invalid/mcp",
+            "whoami",
+            serde_json::json!({}),
+            false,
+            Some((format!("{}/mcp", server.url()), client)),
+        )
+        .await;
+
+        // `.expect(0)` above + `.assert_async()` here: panics with mockito's
+        // own "expected 0, got N" message if the Authorization header EVER
+        // contained a refresh_token fragment or a JSON brace on any of the
+        // three requests this call makes.
+        leak_trap_mock.assert_async().await;
+        init_mock.assert_async().await;
+        call_mock.assert_async().await;
+
+        match outcome {
+            Ok(result) => {
+                assert!(!result.is_error, "the tool call must succeed, not report an error");
+                assert_eq!(result.text, "you are Riverside");
+            }
+            Err(e) => panic!("expected the tool call to succeed with a bare-access-token bearer, got {:?}", e),
+        }
+    }
+
+    /// Regression guard, the other storage shape: an `api_key` connection
+    /// never goes through the oauth branch at all (`auth_type != "oauth"`
+    /// takes the early-return path), and its bound secret's raw stored
+    /// value must still be sent byte-for-byte unchanged as the bearer —
+    /// exactly as it was before this fix session, and exactly what the
+    /// `kind`-aware branch in `value_for_connection` must leave untouched.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn g_api_key_dispatch_still_sends_the_raw_stored_value_as_bearer_unchanged() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status, created_at, updated_at)
+                 VALUES ('c1', 'GitHub', 'github', 'mcp_http', ?1, 'https://api.githubcopilot.com', 'api_key', 'connected', datetime('now'), datetime('now'))",
+                rusqlite::params![format!("{}/mcp", server.url())],
+            )
+            .unwrap();
+            crate::secrets::bind_secret_to_connection(&conn, "sec-1", "GitHub key", "c1", "https://api.githubcopilot.com", "RAW-API-KEY-VALUE-G").unwrap();
+        }
+
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let init_mock = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", "Bearer RAW-API-KEY-VALUE-G")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", "Bearer RAW-API-KEY-VALUE-G")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "ok"}], "isError": false }
+        });
+        let call_mock = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", "Bearer RAW-API-KEY-VALUE-G")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let app = make_mock_app();
+        let handle = app.handle();
+        let refresh_state = OAuthRefreshState::default();
+        let client = reqwest::Client::new();
+
+        let outcome = call_remote_tool_with_oauth_refresh_via(
+            handle,
+            &db,
+            &refresh_state,
+            "c1",
+            "GitHub",
+            "api_key",
+            "https://unused.invalid/mcp",
+            "whoami",
+            serde_json::json!({}),
+            false,
+            Some((format!("{}/mcp", server.url()), client)),
+        )
+        .await;
+
+        init_mock.assert_async().await;
+        call_mock.assert_async().await;
+
+        match outcome {
+            Ok(result) => assert!(!result.is_error, "the tool call must succeed, not report an error"),
+            Err(e) => panic!("expected the api_key tool call to succeed with the raw stored key as bearer, got {:?}", e),
+        }
+    }
 }
 
 /// §4.6.10 item 10 — taint, end-to-end, both halves. Half A: a §4.6.7 error
