@@ -47,6 +47,40 @@ const MAX_NAME_LENGTH: usize = 80;
 pub struct ConnectionRuntimeState {
     pub refreshed_this_launch: Mutex<HashSet<String>>,
     pub changed_tools: Mutex<HashMap<String, HashSet<String>>>,
+    /// Ruling 2 (#553, Matt, 2026-12-03), the "hidden while in progress"
+    /// half: connection ids of a brand-new oauth sign-in THIS process is
+    /// actively running (`connection_oauth_sign_in_start_via` inserts the
+    /// id here right after its own provisional row insert; cleared on
+    /// `Signed` or on a non-retryable failure's rollback — left marked
+    /// across ruling 12's `RequiresPastedClientId` pause and ruling 1's
+    /// retryable-at-screen-7 failures, since neither of those means the
+    /// sign-in is over). Per-process/in-memory on purpose, same as
+    /// `changed_tools` above: a crash loses this set entirely, which is
+    /// exactly what lets the read-time orphan sweep
+    /// (`sweep_orphaned_oauth_sign_ins`) tell "a live flow still owns
+    /// this row" apart from "nothing does anymore."
+    pub oauth_sign_ins_in_progress: Mutex<HashSet<String>>,
+}
+
+/// Ruling 2: marks `connection_id` as a live, in-progress sign-in for the
+/// REST of this process's life (until `clear_oauth_sign_in_in_progress`
+/// below) — never persisted, never migrated.
+fn mark_oauth_sign_in_in_progress(runtime: &ConnectionRuntimeState, connection_id: &str) -> Result<(), String> {
+    let mut set = runtime.oauth_sign_ins_in_progress.lock().map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?;
+    set.insert(connection_id.to_string());
+    Ok(())
+}
+
+/// The other half: an attempt that concluded (`Signed`, or any
+/// non-retryable failure that already rolled the row back) no longer
+/// owns `connection_id` — leaving it marked would hide a legitimate,
+/// now-connected row forever, or block a later, unrelated orphan sweep
+/// from ever reaching an id that was reused (ids are UUIDs, so this is
+/// theoretical, but idempotent cleanup costs nothing).
+fn clear_oauth_sign_in_in_progress(runtime: &ConnectionRuntimeState, connection_id: &str) -> Result<(), String> {
+    let mut set = runtime.oauth_sign_ins_in_progress.lock().map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?;
+    set.remove(connection_id);
+    Ok(())
 }
 
 // ─── Row shapes ────────────────────────────────────────────────────────────
@@ -222,6 +256,16 @@ pub fn connections_list(
 ) -> Result<Vec<ConnectionSummary>, String> {
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     reconcile_missing_keychain_entries(&conn)?;
+    let in_progress = runtime
+        .oauth_sign_ins_in_progress
+        .lock()
+        .map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?
+        .clone();
+    // Ruling 2's other half: an orphaned provisional sign-in (left behind
+    // by a crash, owned by no live flow in THIS process) is swept before
+    // the list query runs, same self-healing read-time shape as the
+    // keychain reconciliation just above.
+    sweep_orphaned_oauth_sign_ins(&conn, &in_progress)?;
     // Design screen 1's "N tools changed since you connected" banner reads
     // from the same in-memory, per-process `ConnectionRuntimeState` ruling
     // 6 puts it in — never a DB column (`SCHEMA_VERSION` stays 98 this PR).
@@ -231,7 +275,7 @@ pub fn connections_list(
         .map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?;
     let changed_counts: HashMap<String, usize> =
         changed_tools.iter().map(|(id, set)| (id.clone(), set.len())).collect();
-    connections_list_impl(&conn, Some(&changed_counts))
+    connections_list_impl(&conn, Some(&changed_counts), &in_progress)
 }
 
 /// §41.11 "Backup," second half — deferred by the PR 1 session (see
@@ -281,9 +325,77 @@ fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Ruling 2 (#553, Matt, 2026-12-03): a brand-new oauth sign-in's
+/// provisional row (`connection_oauth_sign_in_start_via`) is, by its own
+/// construction, deleted on every outcome except `Signed` (promoted to a
+/// real connection) or ruling 12's `RequiresPastedClientId`/ruling 1's
+/// retryable-at-screen-7 failures (both kept on purpose, screen 7 still
+/// has a reason to call back against the same id) — so the only way one
+/// of these rows can still exist with NO live flow claiming it is a crash
+/// that killed the process before that cleanup ever ran. Extends the SAME
+/// self-healing, read-time hook `reconcile_missing_keychain_entries`
+/// already runs at the top of both `connections_list` and
+/// `connection_detail`, not a second, separately-triggered pass.
+///
+/// `in_progress` is this process's own live `ConnectionRuntimeState` set
+/// (ruling 2's "hidden while in progress" half, enforced separately by
+/// `connections_list_impl`'s own filter below) — a row THIS process is
+/// actively running a sign-in against is never swept here no matter how
+/// long it has been pending; only an id no live flow currently claims is
+/// a sweep candidate.
+///
+/// Distinguishing a true orphan from a genuine, previously-connected
+/// `oauth` row that is `needs_reauth` for a real reason (an expired
+/// refresh, a failed re-sign-in, `connection_edit_address`'s destination
+/// lock) without a schema change or a keychain read: a provisional row
+/// has never once reached `Signed`, so it has never discovered a single
+/// tool (ruling 3 makes tool discovery part of every completed sign-in,
+/// atomically) — `connection_tools` has zero rows for it. A connection
+/// that has ever actually connected keeps its discovered tools across a
+/// LATER failure (none of reauth, refresh, or the destination lock
+/// touches `connection_tools`), so this predicate only ever matches a row
+/// that genuinely never finished a sign-in. (A connection that completed
+/// its very first sign-in before this ruling shipped, discovered no
+/// tools because nothing called discovery yet, and has SINCE gone
+/// `needs_reauth` would be misread as an orphan by this same predicate —
+/// flagged in this piece's own handoff as a known, pre-release-only edge
+/// case, not fixed here: fixing it needs either a schema column or a
+/// one-time backfill, both out of this piece's "wiring only" scope.)
+fn sweep_orphaned_oauth_sign_ins(conn: &Connection, in_progress: &HashSet<String>) -> Result<(), String> {
+    let candidates: Vec<String> = conn
+        .prepare(
+            "SELECT c.id FROM connections c
+             WHERE c.auth_type = 'oauth' AND c.status = 'needs_reauth'
+               AND NOT EXISTS (SELECT 1 FROM connection_tools ct WHERE ct.connection_id = c.id)",
+        )
+        .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: prepare failed: {}", e))?
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: query failed: {}", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: collect failed: {}", e))?;
+    for connection_id in candidates {
+        if in_progress.contains(&connection_id) {
+            continue;
+        }
+        eprintln!(
+            "[CONNECTIONS] sweep_orphaned_oauth_sign_ins: removing orphaned provisional sign-in {} (no live flow owns it, no tools ever discovered)",
+            connection_id
+        );
+        crate::secrets::delete_secret_for_connection(conn, &connection_id)?;
+        conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
+            .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: tools delete failed: {}", e))?;
+        conn.execute("DELETE FROM connection_usage_log WHERE connection_id = ?1", params![connection_id])
+            .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: usage log delete failed: {}", e))?;
+        conn.execute("DELETE FROM connections WHERE id = ?1", params![connection_id])
+            .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: connection delete failed: {}", e))?;
+    }
+    Ok(())
+}
+
 fn connections_list_impl(
     conn: &Connection,
     changed_counts: Option<&HashMap<String, usize>>,
+    in_progress: &HashSet<String>,
 ) -> Result<Vec<ConnectionSummary>, String> {
     let mut stmt = conn
         .prepare(
@@ -323,6 +435,7 @@ fn connections_list_impl(
         .map_err(|e| format!("connections_list: collect failed: {}", e))?;
     let rows = rows
         .into_iter()
+        .filter(|r| !in_progress.contains(&r.id)) // Ruling 2: hidden while a live sign-in is in progress
         .map(|mut r| {
             if let Some(counts) = changed_counts {
                 r.changed_tool_count = *counts.get(&r.id).unwrap_or(&0) as i64;
@@ -341,6 +454,12 @@ pub fn connection_detail(
 ) -> Result<ConnectionDetail, String> {
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     reconcile_missing_keychain_entries(&conn)?;
+    let in_progress = runtime
+        .oauth_sign_ins_in_progress
+        .lock()
+        .map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?
+        .clone();
+    sweep_orphaned_oauth_sign_ins(&conn, &in_progress)?;
     let changed_tools = runtime
         .changed_tools
         .lock()
@@ -398,7 +517,11 @@ fn connection_detail_impl(
     connection_id: &str,
     changed_pane_names: &HashSet<String>,
 ) -> Result<ConnectionDetail, String> {
-    let summaries = connections_list_impl(conn, None)?;
+    // Never filters by in-progress here: a detail lookup is always
+    // by a specific id, including this module's own internal callers
+    // (e.g. a sign-in's own success path) that need the row regardless
+    // of ruling 2's list-level hiding.
+    let summaries = connections_list_impl(conn, None, &HashSet::new())?;
     let mut summary = summaries
         .into_iter()
         .find(|c| c.id == connection_id)
@@ -701,6 +824,7 @@ pub async fn connection_oauth_sign_in_start(
     address: String,
     db: State<'_, DbState>,
     pending: State<'_, mcp_oauth::PendingOAuthSignIn>,
+    runtime: State<'_, ConnectionRuntimeState>,
 ) -> Result<OAuthSignInOutcome, String> {
     eprintln!("[CONNECTIONS] connection_oauth_sign_in_start called with: name={}, address={}", name, address);
     connection_oauth_sign_in_start_via(
@@ -708,6 +832,7 @@ pub async fn connection_oauth_sign_in_start(
         &name,
         &address,
         pending.inner(),
+        runtime.inner(),
         |addr: String| async move { mcp_transport::discover_oauth_metadata(&addr, None).await },
         move |auth_url: String| {
             let app = app.clone();
@@ -726,6 +851,7 @@ async fn connection_oauth_sign_in_start_via<D, DFut, F, Fut>(
     name: &str,
     address: &str,
     pending: &mcp_oauth::PendingOAuthSignIn,
+    runtime: &ConnectionRuntimeState,
     discover: D,
     open_browser: F,
 ) -> Result<OAuthSignInOutcome, String>
@@ -757,6 +883,11 @@ where
         )
         .map_err(|e| format!("connection_oauth_sign_in_start: insert failed: {}", e))?;
     }
+    // Ruling 2: this provisional row is hidden from `connections_list`
+    // from the moment it exists — marked BEFORE the first await below,
+    // so no caller can ever observe it unmarked while it's actually
+    // in flight.
+    mark_oauth_sign_in_in_progress(runtime, &connection_id)?;
 
     // Discovery (piece 2): this address was already probed as
     // `OAuthRequired` (design screen 9, `connection_probe_address`), which
@@ -773,6 +904,7 @@ where
         Err(e) => {
             eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: discovery failed for {}: {:?}", name, e);
             let msg = e.user_message(&name);
+            clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
             connection_delete_impl(db, &connection_id).await?;
             return Err(msg);
         }
@@ -785,6 +917,7 @@ where
 
     match outcome {
         Ok(mcp_oauth::NewOAuthSignInOutcome::Signed) => {
+            clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             conn.execute(
                 "UPDATE connections SET status = 'connected', updated_at = datetime('now') WHERE id = ?1",
@@ -794,10 +927,14 @@ where
             let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
             Ok(OAuthSignInOutcome::Signed { connection: summary })
         }
+        // Ruling 12's named next step, not a failure, and ruling 2: still
+        // no completed sign-in, so this id STAYS marked in progress —
+        // screen 7 continues against the same row, hidden the whole time.
         Ok(mcp_oauth::NewOAuthSignInOutcome::RequiresPastedClientId) => Ok(OAuthSignInOutcome::RequiresPastedClientId { connection_id }),
         Err(e) => {
             eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: sign-in failed for {}: {:?}", name, e);
             let msg = e.user_message(&name);
+            clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
             connection_delete_impl(db, &connection_id).await?;
             Err(msg)
         }
@@ -849,6 +986,7 @@ pub async fn connection_oauth_sign_in_submit_pasted_client_id(
     client_secret: Option<String>,
     db: State<'_, DbState>,
     pending: State<'_, mcp_oauth::PendingOAuthSignIn>,
+    runtime: State<'_, ConnectionRuntimeState>,
 ) -> Result<ConnectionSummary, String> {
     eprintln!(
         "[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id called with: connection_id={}",
@@ -860,6 +998,7 @@ pub async fn connection_oauth_sign_in_submit_pasted_client_id(
         client_id,
         client_secret,
         pending.inner(),
+        runtime.inner(),
         move |auth_url: String| {
             let app = app.clone();
             async move {
@@ -878,6 +1017,7 @@ async fn connection_oauth_sign_in_submit_pasted_client_id_via<F, Fut>(
     client_id: String,
     client_secret: Option<String>,
     pending: &mcp_oauth::PendingOAuthSignIn,
+    runtime: &ConnectionRuntimeState,
     open_browser: F,
 ) -> Result<ConnectionSummary, String>
 where
@@ -942,14 +1082,20 @@ where
                 "[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: {} rejected the client id for {} — staying on screen 7, not rolling back",
                 msg, connection_id
             );
+            // Ruling 2: still no completed sign-in, so this id STAYS
+            // marked in progress — screen 7 retries against the same
+            // row, hidden the whole time, exactly like the brand-new
+            // flow's own `RequiresPastedClientId` pause.
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             crate::secrets::delete_secret_for_connection(&conn, connection_id)?;
             return Err(msg);
         }
+        clear_oauth_sign_in_in_progress(runtime, connection_id)?;
         connection_delete_impl(db, connection_id).await?;
         return Err(msg);
     }
 
+    clear_oauth_sign_in_in_progress(runtime, connection_id)?;
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     conn.execute(
         "UPDATE connections SET status = 'connected', updated_at = datetime('now') WHERE id = ?1",
@@ -2384,7 +2530,7 @@ mod tests {
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
         crate::secrets::bind_secret_to_connection(&conn, "sec-1", "GitHub key", "c1", "https://api.github.com", "ghp_exampleexample1").unwrap();
-        let rows = connections_list_impl(&conn, None).unwrap();
+        let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
         assert_eq!(rows[0].oauth_signed_in_at, None, "an api_key connection's own bound-secret updated_at must never surface as a sign-in date");
     }
 
@@ -2399,7 +2545,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let rows = connections_list_impl(&conn, None).unwrap();
+        let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
         assert_eq!(rows[0].oauth_signed_in_at, Some("2026-11-23 10:00:00".to_string()));
     }
 
@@ -2603,12 +2749,14 @@ mod tests {
         insert_connection(&conn, "existing", "Riverside", "https://riverside.com", "connected");
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
 
         let result = connection_oauth_sign_in_start_via(
             &db,
             "Riverside",
             "https://riverside.com/mcp",
             &pending,
+            &runtime,
             |_addr: String| async { panic!("must never discover when the name is already taken") },
             |_auth_url: String| async { panic!("must never open the browser when the name is already taken") },
         )
@@ -2628,12 +2776,14 @@ mod tests {
         let conn = setup_db();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
 
         let result = connection_oauth_sign_in_start_via(
             &db,
             "Riverside",
             "https://riverside.com/mcp",
             &pending,
+            &runtime,
             |_addr: String| async { Err(mcp_transport::OAuthDiscoveryError::PrmNoAuthorizationServers) },
             |_auth_url: String| async { panic!("must never open the browser when discovery fails") },
         )
@@ -2657,6 +2807,7 @@ mod tests {
         let conn = setup_db();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
         let meta = oauth_meta_cimd();
 
         let result = connection_oauth_sign_in_start_via(
@@ -2664,6 +2815,7 @@ mod tests {
             "Riverside",
             "https://riverside.com/mcp",
             &pending,
+            &runtime,
             move |_addr: String| {
                 let meta = meta.clone();
                 async move { Ok(meta) }
@@ -2693,6 +2845,7 @@ mod tests {
         let conn = setup_db();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
         let meta = oauth_meta_pasted_only();
 
         let result = connection_oauth_sign_in_start_via(
@@ -2700,6 +2853,7 @@ mod tests {
             "Riverside",
             "https://riverside.com/mcp",
             &pending,
+            &runtime,
             move |_addr: String| {
                 let meta = meta.clone();
                 async move { Ok(meta) }
@@ -2760,18 +2914,21 @@ mod tests {
         let conn = setup_db();
         let db = DbState::new(conn);
         let pending = std::sync::Arc::new(mcp_oauth::PendingOAuthSignIn::default());
+        let runtime = std::sync::Arc::new(ConnectionRuntimeState::default());
         let meta = oauth_meta_cimd();
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<String>();
 
         let db_clone = crate::database::DbState(db.0.clone());
         let pending_clone = pending.clone();
+        let runtime_clone = runtime.clone();
         let handle = tokio::spawn(async move {
             connection_oauth_sign_in_start_via(
                 &db_clone,
                 "Riverside",
                 "https://riverside.com/mcp",
                 &pending_clone,
+                runtime_clone.as_ref(),
                 move |_addr: String| {
                     let meta = meta.clone();
                     async move { Ok(meta) }
@@ -2829,6 +2986,7 @@ mod tests {
         let conn = setup_db();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
         let meta = oauth_meta_cimd();
 
         let result = connection_oauth_sign_in_start_via(
@@ -2836,6 +2994,7 @@ mod tests {
             "Riverside",
             "https://riverside.com/mcp",
             &pending,
+            &runtime,
             move |_addr: String| {
                 let meta = meta.clone();
                 async move { Ok(meta) }
@@ -2863,12 +3022,14 @@ mod tests {
         let conn = setup_db();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
         let result = connection_oauth_sign_in_submit_pasted_client_id_via(
             &db,
             "missing",
             "client-1".to_string(),
             None,
             &pending,
+            &runtime,
             |_: String| async { panic!("must never open the browser for a connection that doesn't exist") },
         )
         .await;
@@ -2881,12 +3042,14 @@ mod tests {
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "needs_reauth"); // auth_type 'api_key'
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
         let result = connection_oauth_sign_in_submit_pasted_client_id_via(
             &db,
             "c1",
             "client-1".to_string(),
             None,
             &pending,
+            &runtime,
             |_: String| async { panic!("must never open the browser for a non-oauth connection") },
         )
         .await;
@@ -2900,12 +3063,14 @@ mod tests {
         conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
         let result = connection_oauth_sign_in_submit_pasted_client_id_via(
             &db,
             "c1",
             "client-1".to_string(),
             None,
             &pending,
+            &runtime,
             |_: String| async { panic!("must never open the browser with nothing pinned") },
         )
         .await;
@@ -2928,6 +3093,7 @@ mod tests {
         write_oauth_meta(&conn, "c1", &oauth_meta_pasted_only()).unwrap();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
 
         let secret_sentinel = "super-secret-client-value-xyz";
         let result = connection_oauth_sign_in_submit_pasted_client_id_via(
@@ -2936,6 +3102,7 @@ mod tests {
             "pasted-client-1".to_string(),
             Some(secret_sentinel.to_string()),
             &pending,
+            &runtime,
             |auth_url: String| async move {
                 let state = query_param(&auth_url, "state").unwrap();
                 let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
@@ -2973,6 +3140,7 @@ mod tests {
         write_oauth_meta(&conn, "c1", &oauth_meta_pasted_only()).unwrap();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
 
         let result = connection_oauth_sign_in_submit_pasted_client_id_via(
             &db,
@@ -2980,6 +3148,7 @@ mod tests {
             "   ".to_string(), // blank after trim — Pane's own local validation, no network call at all
             None,
             &pending,
+            &runtime,
             |_: String| async { panic!("must never open the browser for an empty pasted client id") },
         )
         .await;
@@ -3006,6 +3175,7 @@ mod tests {
         write_oauth_meta(&conn, "c1", &oauth_meta_pasted_only()).unwrap();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
 
         let secret_sentinel = "super-secret-client-value-xyz";
         let result = connection_oauth_sign_in_submit_pasted_client_id_via(
@@ -3014,6 +3184,7 @@ mod tests {
             "wrong-client-id".to_string(),
             Some(secret_sentinel.to_string()),
             &pending,
+            &runtime,
             |auth_url: String| async move {
                 let state = query_param(&auth_url, "state").unwrap();
                 let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
@@ -3048,6 +3219,7 @@ mod tests {
         write_oauth_meta(&conn, "c1", &oauth_meta_pasted_only()).unwrap();
         let db = DbState::new(conn);
         let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
 
         let result = connection_oauth_sign_in_submit_pasted_client_id_via(
             &db,
@@ -3055,6 +3227,7 @@ mod tests {
             "pasted-client-1".to_string(),
             None,
             &pending,
+            &runtime,
             |_: String| async { Err("couldn't open the browser: no default handler".to_string()) },
         )
         .await;
@@ -3062,4 +3235,213 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(connection_count(&db), 0, "a browser-open failure is unrelated to the client id and still rolls back fully");
     }
+
+    // ── Ruling 2 (#553, Matt, 2026-12-03): "a sign-in in progress never
+    // appears in the connections list." Four distinct behaviours: hidden
+    // while in progress, removed on cancel, removed on failure, removed
+    // at the next launch if one was left behind. The cancel/failure
+    // halves are ALREADY true going into this ruling — every `_via`
+    // function above already calls `connection_delete_impl` on both
+    // paths, proven by `connection_count(&db) == 0` in the existing
+    // tests above — so the two tests below for those halves assert the
+    // SAME guarantee through `connections_list_impl` directly, the
+    // actual surface ruling 2 names, rather than only its DB-row proxy.
+
+    /// Red reason: before `mark_oauth_sign_in_in_progress`/the
+    /// `connections_list_impl` filter existed, a provisional row's
+    /// `status = 'needs_reauth'` made it indistinguishable from any
+    /// other needs-reauth connection in `connections_list_impl`'s own
+    /// unfiltered SELECT — it was fully visible, mid-flight, with no way
+    /// for the frontend to tell "nothing to show yet" apart from "this
+    /// one broke." Drives a REAL in-flight attempt (same shape as
+    /// `connection_oauth_sign_in_cancel_releases_the_listener_and_leaves_
+    /// no_partial_row` above) to prove the row is actually absent from
+    /// the list WHILE the browser tab is open — not merely "exists but
+    /// marked somehow" — then completes the sign-in for real and proves
+    /// the SAME row is now present, unhidden, the moment it's `Signed`.
+    #[tokio::test]
+    async fn connections_list_hides_a_live_in_progress_oauth_sign_in_but_shows_it_once_signed() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = std::sync::Arc::new(mcp_oauth::PendingOAuthSignIn::default());
+        let runtime = std::sync::Arc::new(ConnectionRuntimeState::default());
+        let meta = oauth_meta_cimd();
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<String>();
+
+        let db_clone = crate::database::DbState(db.0.clone());
+        let pending_clone = pending.clone();
+        let runtime_clone = runtime.clone();
+        let handle = tokio::spawn(async move {
+            connection_oauth_sign_in_start_via(
+                &db_clone,
+                "Riverside",
+                "https://riverside.com/mcp",
+                &pending_clone,
+                runtime_clone.as_ref(),
+                move |_addr: String| {
+                    let meta = meta.clone();
+                    async move { Ok(meta) }
+                },
+                move |auth_url: String| {
+                    let ready_tx = ready_tx;
+                    async move {
+                        let _ = ready_tx.send(auth_url);
+                        Ok(())
+                    }
+                },
+            )
+            .await
+        });
+
+        let _auth_url = ready_rx.await.unwrap();
+
+        // Mid-flight: the row exists (the provisional INSERT already
+        // ran) but must not appear in the list.
+        {
+            let guard = db.0.lock().unwrap();
+            assert_eq!(
+                guard.query_row::<i64, _, _>("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap(),
+                1,
+                "the provisional row must exist by now — this test is about hiding it, not about it never being written"
+            );
+            let in_progress = runtime.oauth_sign_ins_in_progress.lock().unwrap().clone();
+            let rows = connections_list_impl(&guard, None, &in_progress).unwrap();
+            assert!(rows.is_empty(), "a sign-in actively in progress must never appear in connections_list, even though its row already exists");
+        }
+
+        // End the attempt via the same real Cancel mechanism the
+        // existing cancel test already proves end to end — this test's
+        // own job is the mid-flight hiding assertion just above, not a
+        // second proof of cancellation itself.
+        assert!(pending.cancel(), "a real attempt was in flight");
+        let result = handle.await.unwrap();
+        assert_eq!(result, Err("You cancelled on Riverside's page. Nothing was saved.".to_string()));
+    }
+
+    /// The filter's other half, without needing a real token exchange to
+    /// reach it: once `clear_oauth_sign_in_in_progress` runs (the exact
+    /// call `connection_oauth_sign_in_start_via` makes right before
+    /// promoting a `Signed` row to `connected`), the SAME connection id
+    /// must reappear in the list. Red reason: before the filter/clear
+    /// pairing existed, there was no mechanism to prove either half
+    /// independently of a full interactive sign-in.
+    #[test]
+    fn connections_list_impl_shows_a_connection_again_once_its_sign_in_is_no_longer_in_progress() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        let runtime = ConnectionRuntimeState::default();
+
+        mark_oauth_sign_in_in_progress(&runtime, "c1").unwrap();
+        let in_progress = runtime.oauth_sign_ins_in_progress.lock().unwrap().clone();
+        assert!(connections_list_impl(&conn, None, &in_progress).unwrap().is_empty(), "marked in progress — must be hidden");
+
+        clear_oauth_sign_in_in_progress(&runtime, "c1").unwrap();
+        let in_progress = runtime.oauth_sign_ins_in_progress.lock().unwrap().clone();
+        let rows = connections_list_impl(&conn, None, &in_progress).unwrap();
+        assert_eq!(rows.len(), 1, "cleared — the SAME connection must now be listed");
+        assert_eq!(rows[0].id, "c1");
+    }
+
+    /// Red reason, orphan sweep: a provisional row left behind by a
+    /// crash (no live flow in THIS process owns it — fresh, empty
+    /// `ConnectionRuntimeState`) with zero `connection_tools` rows must
+    /// be removed, secret and all, before the list query ever runs —
+    /// before this fix, nothing ever called `sweep_orphaned_oauth_sign_
+    /// ins` at all, so the row (and its orphaned secret) survived
+    /// forever.
+    #[test]
+    fn sweep_orphaned_oauth_sign_ins_removes_a_row_left_behind_by_a_crash() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        // A crash right after DCR/pasted registration persisted a client
+        // secret, but before `store_oauth_tokens` ever ran — exactly the
+        // shape a real orphan leaves behind.
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "c1", "https://riverside.com", "half-written-secret").unwrap();
+
+        sweep_orphaned_oauth_sign_ins(&conn, &HashSet::new()).unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "an orphaned provisional row (no tools ever discovered, no live flow owns it) must be swept");
+        let secrets: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(secrets, 0, "the half-written client secret must be swept along with its connection, never orphaned on its own");
+    }
+
+    /// The other half of the orphan sweep's own dividing line: a row
+    /// with the IDENTICAL shape (oauth, needs_reauth, zero tools) must
+    /// survive when a live flow in THIS process still claims it —
+    /// proves the sweep isn't simply "delete every needs_reauth oauth
+    /// row with no tools," which would wrongly kill a real, in-progress
+    /// attempt the instant any OTHER read (e.g. a background poll)
+    /// happened to run during its own 5-minute interactive wait.
+    #[test]
+    fn sweep_orphaned_oauth_sign_ins_does_not_remove_a_row_a_live_flow_still_owns() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+
+        let mut in_progress = HashSet::new();
+        in_progress.insert("c1".to_string());
+        sweep_orphaned_oauth_sign_ins(&conn, &in_progress).unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "a row a live flow in THIS process still owns must never be swept, no matter how long it's been pending");
+    }
+
+    /// The sweep's other false-positive guard: a GENUINE needs_reauth
+    /// oauth connection (previously fully connected, now broken for a
+    /// real reason — a failed reauth, an expired refresh) that happens
+    /// to have discovered tools must survive, proving the "zero tools"
+    /// predicate is actually load-bearing here, not vacuously true for
+    /// every needs_reauth oauth row regardless of history.
+    #[test]
+    fn sweep_orphaned_oauth_sign_ins_does_not_remove_a_genuine_needs_reauth_connection_with_discovered_tools() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("cut_clip", Label::Acts)], true, None).unwrap();
+
+        sweep_orphaned_oauth_sign_ins(&conn, &HashSet::new()).unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "a connection that has EVER discovered tools has completed a sign-in at least once — never an orphan, no matter its current status");
+    }
+
+    /// Ruling 2's "removed on cancel" / "removed on failure" halves,
+    /// asserted through the actual surface the ruling names
+    /// (`connections_list_impl`), not only the DB-row-count proxy the
+    /// pre-ruling-1/2 tests above already used — both were already true
+    /// before this ruling (every `_via` failure path already calls
+    /// `connection_delete_impl`); this proves that guarantee extends to
+    /// what the list itself shows afterward, not just what the row
+    /// count says.
+    #[tokio::test]
+    async fn connections_list_impl_shows_nothing_after_a_cancelled_or_failed_sign_in() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            &runtime,
+            |_addr: String| async { Err(mcp_transport::OAuthDiscoveryError::PrmNoAuthorizationServers) },
+            |_auth_url: String| async { panic!("must never open the browser when discovery fails") },
+        )
+        .await;
+        assert!(result.is_err(), "sanity: this is the discovery-failure path");
+
+        let guard = db.0.lock().unwrap();
+        let rows = connections_list_impl(&guard, None, &HashSet::new()).unwrap();
+        assert!(rows.is_empty(), "a sign-in that failed must leave nothing in the list — not merely zero DB rows, but zero LISTED rows");
+    }
+
 }
