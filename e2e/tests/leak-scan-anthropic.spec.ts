@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from '../fixtures';
@@ -71,4 +72,18 @@ test('Settings -> AI -> Provider connections renders with no visible marker text
   // happen to exclude a real leak).
   const { onDisk } = await captureAndValidateScreenshot(tauriPage, SCREENSHOT_PATH, {});
   console.log('leak-scan-anthropic screenshot captured: on-disk bytes:', onDisk.length);
+
+  // TEMPORARY -- CI VERIFICATION ONLY, reverted in the very next commit.
+  // Deliberately plants the real marker into the real required
+  // screenshot path, to prove assert-no-key-leak.sh's real-scan path
+  // (not just its generic self-test) actually fails in a real CI run
+  // when a real leak is present in a real required path -- the third
+  // leg of the brief's "all three, from a finished run" bar, which is
+  // the one that makes the other two mean anything.
+  const markerPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..', '..', 'scripts', 'ci', 'leak-scan-marker.txt',
+  );
+  const marker = fs.readFileSync(markerPath, 'utf-8').trim();
+  fs.appendFileSync(SCREENSHOT_PATH, Buffer.from(`\nDELIBERATE-CI-VERIFICATION-LEAK: ${marker}\n`));
 });
