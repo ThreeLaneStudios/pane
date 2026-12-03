@@ -5872,6 +5872,182 @@ mod oauth_dispatch_wiring_tests {
         let notif_count: i64 = conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'connection_needs_reauth'", [], |r| r.get(0)).unwrap();
         assert_eq!(notif_count, 1, "exactly one bell notification — no retry-loop spam");
     }
+
+    // ── Piece 6, three dispatch tests (PR #593, §41 build PR 3 piece 6 of 7) ──
+    //
+    // All three drive the REAL dispatch path (`call_remote_tool_with_oauth_
+    // refresh_via`), never the refresh/transport mechanisms in isolation.
+    // Each sets `PANE_TEST_ROOT` itself (`#[serial(pane_test_root, ...)]`,
+    // the same convention this file's own `test_1565_*`/`test_2277_*`
+    // modules already use) rather than relying on another test in this
+    // binary happening to have set it first — `full_schema_db`'s migrations
+    // touch the filesystem (`ensure_reminders_sessions_renamed_once` →
+    // `set_ai_setting` → `flush_ai_to_config` → `get_config_path` →
+    // `get_pane_root`), which panics loudly if `PANE_TEST_ROOT` is unset.
+
+    /// A `KeychainProvider` test double that behaves like `MockKeychain`
+    /// (in-memory, functional `get`/`store`/`delete`) but ALSO keeps a
+    /// second, externally-held handle on its backing store — so a test
+    /// can observe what actually landed in "the keychain" after a call,
+    /// without needing a `crate::secrets::` reader. `chat.rs` is one of
+    /// `secrets.rs`'s own `TOOL_DISPATCH_FILES` (`test_one_reader_and_no_
+    /// tool_handler_writes_secrets`, §41.7/§41.11) — only a whitelisted
+    /// handful of `crate::secrets::` symbols may be referenced from this
+    /// file at all, and `oauth_tokens_for_connection` is deliberately not
+    /// one of them (it's `mcp_oauth.rs`'s own reader, not a dispatch-tree
+    /// one). This spy reads the keychain's own stored blob text directly
+    /// instead — zero `crate::secrets::`/`secrets::` reference needed —
+    /// which is also a MORE honest proof: it's the literal bytes
+    /// `store_oauth_tokens` wrote, not a value laundered back through
+    /// another reader function that could itself have a bug.
+    struct SpyKeychain {
+        store: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    }
+
+    impl SpyKeychain {
+        fn new() -> (Self, std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>) {
+            let store = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            (Self { store: store.clone() }, store)
+        }
+    }
+
+    impl crate::keychain::KeychainProvider for SpyKeychain {
+        fn store_password(&self, account: &str, password: &str) -> Result<(), String> {
+            self.store.lock().unwrap().insert(account.to_string(), password.to_string());
+            Ok(())
+        }
+        fn get_password(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.store.lock().unwrap().get(account).cloned())
+        }
+        fn delete_password(&self, account: &str) -> Result<(), String> {
+            self.store.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
+    /// A connected `oauth` connection whose stored expiry is at/near
+    /// expiry (`access_token_needs_proactive_refresh`'s own "due" case)
+    /// must be refreshed BEFORE the tool call is attempted at all — never
+    /// after a rejection. Proven two ways: (1) the `/mcp` mock never has a
+    /// 401 response configured anywhere in this test, so the ONLY way the
+    /// overall call can succeed is via the proactive branch (the reactive
+    /// branch requires an observed `KeyRejected`, which nothing here can
+    /// produce) — if the proactive refresh were skipped, the token
+    /// endpoint's `.expect(1)` would be violated (zero hits) even though
+    /// the tool call itself would still "succeed" against this permissive
+    /// mock; (2) the keychain's own stored blob, read back through
+    /// `SpyKeychain` after the call, holds the NEW access token the mock
+    /// token endpoint issued — not the seeded OLD one — proving the
+    /// refresh's own write actually landed before anything else ran.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn b_proactive_refresh_before_the_call_lands_the_new_token_and_never_sees_a_401() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let (spy, spy_store) = SpyKeychain::new();
+        let _kc = KeychainGuard::set_with(Box::new(spy));
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+
+        let near_expiry = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://riverside.com", &format!("{}/token", server.url()), "access-tok-OLD", "refresh-tok-OLD", near_expiry);
+
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-NEW", "refresh_token": "refresh-tok-NEW", "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        // No 401 is configured anywhere on `/mcp` — this round trip can only
+        // ever succeed, by construction, whether or not the refresh fired.
+        // The refresh's own `.expect(1)` above is what actually proves it did.
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "you are Riverside"}], "isError": false }
+        });
+        let toolcall_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let app = make_mock_app();
+        let handle = app.handle();
+        let refresh_state = OAuthRefreshState::default();
+        let client = reqwest::Client::new();
+
+        let outcome = call_remote_tool_with_oauth_refresh_via(
+            handle,
+            &db,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "oauth",
+            "https://unused.invalid/mcp",
+            "whoami",
+            serde_json::json!({}),
+            false,
+            Some((format!("{}/mcp", server.url()), client)),
+        )
+        .await;
+
+        token_mock.assert_async().await;
+        toolcall_mock.assert_async().await;
+
+        match outcome {
+            Ok(result) => {
+                assert!(!result.is_error, "the tool call must succeed, not report an error");
+                assert_eq!(result.text, "you are Riverside");
+            }
+            Err(e) => panic!("expected the tool call to succeed after the proactive refresh, got {:?}", e),
+        }
+
+        let stored = spy_store.lock().unwrap();
+        let stored_blobs: Vec<&String> = stored.values().collect();
+        assert!(
+            stored_blobs.iter().any(|v| v.contains("access-tok-NEW")),
+            "the keychain's own stored blob must hold the NEW access token the mock token endpoint issued: {:?}",
+            stored_blobs
+        );
+        assert!(
+            !stored_blobs.iter().any(|v| v.contains("access-tok-OLD")),
+            "the seeded OLD access token must not survive the refresh: {:?}",
+            stored_blobs
+        );
+        assert!(
+            stored_blobs.iter().any(|v| v.contains("refresh-tok-NEW")),
+            "the keychain's own stored blob must hold the NEW refresh token too: {:?}",
+            stored_blobs
+        );
+    }
 }
 
 /// §4.6.10 item 10 — taint, end-to-end, both halves. Half A: a §4.6.7 error
