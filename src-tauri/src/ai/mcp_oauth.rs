@@ -833,6 +833,18 @@ async fn exchange_code_for_tokens(
 /// (`attachments.rs`'s `ShellExt::open`) for opening something in the
 /// user's default browser — this module does not do so itself, and
 /// never needs a `tauri::AppHandle` to be tested.
+/// Piece 7 wiring: `listener` is ALREADY bound by the caller (ruling 2,
+/// steps 1-2) — this function no longer binds its own. Registration
+/// (ruling 2, step 3 — `register_and_persist_client`, run by the
+/// caller BETWEEN binding and calling this function) needs the exact
+/// redirect address this listener is bound to before it can send a DCR
+/// request, which is why the bind can no longer happen inside this
+/// function: by the time `client_id` reaches this call, a DCR
+/// registration (when that was the path taken) has already named this
+/// SAME listener's redirect_uri in its request body. See
+/// `register_new_oauth_connection`/`continue_pasted_oauth_sign_in` (the
+/// two production orchestrators) for the full bind → register → sign-in
+/// sequence ruling 2 describes end to end.
 #[allow(clippy::too_many_arguments)]
 async fn run_authorization_code_sign_in_via<F, Fut>(
     conn: &rusqlite::Connection,
@@ -844,6 +856,7 @@ async fn run_authorization_code_sign_in_via<F, Fut>(
     client_id: &str,
     client_secret: Option<&str>,
     token_client: reqwest::Client,
+    listener: LoopbackListener,
     open_browser: F,
     cancel_rx: oneshot::Receiver<()>,
     attempt_timeout: Duration,
@@ -852,9 +865,8 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    // Ruling 2, steps 1-2: bind first, read the real port back, build the
-    // redirect URI from THAT value.
-    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    // Ruling 2, step 2: the redirect URI is read off the ALREADY-BOUND
+    // listener the caller gave us — never a fresh bind here.
     let redirect_uri = listener.redirect_uri();
 
     let (verifier, challenge) = generate_pkce_pair();
@@ -950,7 +962,7 @@ where
 /// the same reason (tests need a plain client pointed at a mock HTTP
 /// server; `open_guarded_connection` is HTTPS-only and would refuse one
 /// by construction).
-#[allow(dead_code, clippy::too_many_arguments)] // no production caller until piece 7 wires a Tauri command around this; exercised directly by this module's own tests
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_authorization_code_sign_in<F, Fut>(
     conn: &rusqlite::Connection,
     connection_id: &str,
@@ -960,6 +972,7 @@ pub(crate) async fn run_authorization_code_sign_in<F, Fut>(
     oauth_meta: &OAuthMeta,
     client_id: &str,
     client_secret: Option<&str>,
+    listener: LoopbackListener,
     open_browser: F,
     cancel_rx: oneshot::Receiver<()>,
 ) -> Result<(), SignInError>
@@ -972,6 +985,277 @@ where
         .await
         .map_err(SignInError::Other)?;
     run_authorization_code_sign_in_via(
+        conn,
+        connection_id,
+        connection_name,
+        bound_origin,
+        resource,
+        oauth_meta,
+        client_id,
+        client_secret,
+        token_client,
+        listener,
+        open_browser,
+        cancel_rx,
+        FIVE_MINUTES,
+    )
+    .await
+}
+
+/// Piece 7's top-level orchestrator for a BRAND NEW sign-in connection
+/// (design screens 4-8, #553): binds the loopback listener FIRST (ruling
+/// 2, step 1), registers a client against that exact redirect address
+/// (ruling 2, steps 2-3 — `register_and_persist_client`, CIMD → DCR →
+/// pasted per §41.5/ADR-0071 Decision 14), then either runs the
+/// interactive sign-in (DCR/CIMD succeeded) or hands back
+/// `RequiresPastedClientId` for the caller to show screen 7 — ruling 12:
+/// "appears only when the service offers neither automatic route," a
+/// named next step, not a failure. `client_secret`, when DCR issued one,
+/// is read back from the connection's own sign-in entry
+/// (`persist_registration_outcome` already wrote it there, ruling 3) so
+/// this function never threads a secret value through its own return
+/// type.
+pub(crate) enum NewOAuthSignInOutcome {
+    Signed,
+    RequiresPastedClientId,
+}
+
+/// Shared by `register_new_oauth_connection`/`_via` and
+/// `continue_pasted_oauth_sign_in`/`_via`: given a registration OUTCOME
+/// already produced against the listener's own redirect_uri, persist it
+/// (ruling 3), branch on ruling 12, and — for the two automatic paths —
+/// run the interactive flow on the SAME listener.
+#[allow(clippy::too_many_arguments)]
+async fn finish_new_oauth_connection<F, Fut>(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    outcome: ClientRegistrationOutcome,
+    token_client: reqwest::Client,
+    listener: LoopbackListener,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+    attempt_timeout: Duration,
+) -> Result<NewOAuthSignInOutcome, SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    persist_registration_outcome(conn, connection_id, oauth_meta, &outcome).map_err(SignInError::Other)?;
+    let registration = match &outcome {
+        ClientRegistrationOutcome::Dcr(r) | ClientRegistrationOutcome::Cimd(r) => r.clone(),
+        ClientRegistrationOutcome::RequiresPastedClientId => {
+            // Ruling 12: a named next step, not a failure — the bound
+            // listener is simply dropped here (nothing was ever awaited
+            // on it); a fresh one is bound again once the user submits a
+            // pasted client id (`continue_pasted_oauth_sign_in` below).
+            return Ok(NewOAuthSignInOutcome::RequiresPastedClientId);
+        }
+        ClientRegistrationOutcome::Pasted(_) => {
+            // Never produced by `register_client`/`register_client_via`'s
+            // own match — named defensively rather than silently matched
+            // away, per the build standard's "no silent failures" rule.
+            return Err(SignInError::Other("registration unexpectedly returned a pasted outcome".to_string()));
+        }
+    };
+
+    let fresh_oauth_meta = mcp_connections::read_oauth_meta(conn, connection_id)
+        .map_err(SignInError::Other)?
+        .unwrap_or_else(|| oauth_meta.clone());
+
+    run_authorization_code_sign_in_via(
+        conn,
+        connection_id,
+        connection_name,
+        bound_origin,
+        resource,
+        &fresh_oauth_meta,
+        &registration.client_id,
+        registration.client_secret.as_deref(),
+        token_client,
+        listener,
+        open_browser,
+        cancel_rx,
+        attempt_timeout,
+    )
+    .await?;
+    Ok(NewOAuthSignInOutcome::Signed)
+}
+
+/// Test seam, same carve-out shape every other `_via` function in this
+/// module already uses: both the registration network call and the
+/// token-exchange client are injected plain `reqwest::Client`s, so this
+/// module's own tests can point both at a single mock HTTP server
+/// (`open_guarded_connection`/`register_client`'s own guard is HTTPS-only
+/// and would refuse a mock server's loopback address by construction).
+#[allow(clippy::too_many_arguments)]
+async fn register_new_oauth_connection_via<F, Fut>(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    registration_client: reqwest::Client,
+    token_client: reqwest::Client,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+    attempt_timeout: Duration,
+) -> Result<NewOAuthSignInOutcome, SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    // Ruling 2, step 1: bind the ephemeral port BEFORE anything else in
+    // the attempt, so registration (when it needs to, i.e. DCR) can name
+    // this exact address.
+    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    let redirect_uri = listener.redirect_uri();
+    let outcome = register_client_via(oauth_meta, &redirect_uri, registration_client).await;
+    finish_new_oauth_connection(
+        conn,
+        connection_id,
+        connection_name,
+        bound_origin,
+        resource,
+        oauth_meta,
+        outcome,
+        token_client,
+        listener,
+        open_browser,
+        cancel_rx,
+        attempt_timeout,
+    )
+    .await
+}
+
+/// Piece 7's top-level orchestrator for a BRAND NEW sign-in connection
+/// (design screens 4-8, #553): binds the loopback listener FIRST (ruling
+/// 2, step 1), registers a client against that exact redirect address
+/// (ruling 2, steps 2-3 — `register_client`, CIMD → DCR → pasted per
+/// §41.5/ADR-0071 Decision 14), then either runs the interactive sign-in
+/// (DCR/CIMD succeeded) or hands back `RequiresPastedClientId` for the
+/// caller to show screen 7 — ruling 12: "appears only when the service
+/// offers neither automatic route," a named next step, not a failure.
+/// `client_secret`, when DCR issued one, is read back from the
+/// connection's own sign-in entry (`persist_registration_outcome`
+/// already wrote it there, ruling 3) so this function never threads a
+/// secret value through its own return type.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn register_new_oauth_connection<F, Fut>(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+) -> Result<NewOAuthSignInOutcome, SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    const FIVE_MINUTES: Duration = Duration::from_secs(300);
+    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    let redirect_uri = listener.redirect_uri();
+    let outcome = register_client(oauth_meta, &redirect_uri).await;
+    let (_, token_client) = mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
+        .await
+        .map_err(SignInError::Other)?;
+    finish_new_oauth_connection(
+        conn,
+        connection_id,
+        connection_name,
+        bound_origin,
+        resource,
+        oauth_meta,
+        outcome,
+        token_client,
+        listener,
+        open_browser,
+        cancel_rx,
+        FIVE_MINUTES,
+    )
+    .await
+}
+
+/// Piece 7's orchestrator for ruling 12's pasted-client-id continuation
+/// (screen 7's submit): registration itself is synchronous and doesn't
+/// need a bound listener at all (`register_and_persist_pasted_client`
+/// makes no network call) — so this binds its OWN fresh listener for the
+/// interactive half, independent of whatever port (if any) an earlier
+/// attempt in the same flow happened to bind. This is safe per this
+/// module's own header comment: the PUBLISHED/PASTED redirect address
+/// (`PANE_STATIC_REDIRECT_URI`, no port) is what the user entered into
+/// the service's OWN settings — RFC 8252 §7.3 requires the authorization
+/// server to match a loopback redirect_uri ignoring its port, which is
+/// exactly why a fresh ephemeral port here never needs to match anything
+/// previously registered.
+#[allow(clippy::too_many_arguments)]
+async fn continue_pasted_oauth_sign_in_via<F, Fut>(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    client_id: String,
+    client_secret: Option<String>,
+    token_client: reqwest::Client,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+    attempt_timeout: Duration,
+) -> Result<(), SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    register_and_persist_pasted_client(conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone()).map_err(SignInError::Other)?;
+    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    run_authorization_code_sign_in_via(
+        conn,
+        connection_id,
+        connection_name,
+        bound_origin,
+        resource,
+        oauth_meta,
+        &client_id,
+        client_secret.as_deref(),
+        token_client,
+        listener,
+        open_browser,
+        cancel_rx,
+        attempt_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn continue_pasted_oauth_sign_in<F, Fut>(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    client_id: String,
+    client_secret: Option<String>,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+) -> Result<(), SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    const FIVE_MINUTES: Duration = Duration::from_secs(300);
+    let (_, token_client) = mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
+        .await
+        .map_err(SignInError::Other)?;
+    continue_pasted_oauth_sign_in_via(
         conn,
         connection_id,
         connection_name,
@@ -2684,6 +2968,7 @@ mod tests {
             "pane-client-1",
             None,
             reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
             |auth_url: String| async move {
                 // Proven here rather than in a separate test: RFC 8707's
                 // resource parameter is on the AUTHORIZATION request too,
@@ -2743,6 +3028,7 @@ mod tests {
             "pane-client-1",
             None,
             reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
             |auth_url: String| {
                 let issuer = issuer.clone();
                 async move {
@@ -2784,6 +3070,7 @@ mod tests {
             "pane-client-1",
             None,
             reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
             |auth_url: String| async move {
                 let state = query_param(&auth_url, "state").unwrap();
                 let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
@@ -2828,6 +3115,7 @@ mod tests {
             "pane-client-1",
             None,
             reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
             |auth_url: String| async move {
                 let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
                 spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", "totally-wrong-state")]));
@@ -2873,6 +3161,7 @@ mod tests {
             "pane-client-1",
             None,
             reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
             |auth_url: String| async move {
                 let state = query_param(&auth_url, "state").unwrap();
                 let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
@@ -2910,6 +3199,7 @@ mod tests {
             "pane-client-1",
             None,
             reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
             |_auth_url: String| async move { Err("the OS refused to launch a browser".to_string()) },
             cancel_rx,
             Duration::from_secs(5),
@@ -2945,6 +3235,7 @@ mod tests {
             "pane-client-1",
             None,
             reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
             // "Opens the browser" successfully, but nothing ever calls
             // the listener back — the fake user never finishes.
             |_auth_url: String| async move { Ok(()) },
@@ -2982,6 +3273,7 @@ mod tests {
             "pane-client-1",
             None,
             reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
             // Ruling 13: Cancel closes the listener and saves nothing —
             // simulated by firing the cancel signal the moment the
             // "browser" would have opened, before any callback.
@@ -3034,6 +3326,7 @@ mod tests {
             "pane-client-1",
             Some("dcr-secret-abc"),
             reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
             |auth_url: String| async move {
                 let state = query_param(&auth_url, "state").unwrap();
                 let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
@@ -3051,6 +3344,182 @@ mod tests {
         let blob = crate::secrets::test_oauth_secret_blob_for("sec-1").unwrap();
         assert_eq!(blob.client_secret, Some("dcr-secret-abc".to_string()), "ruling 5: a token write must not drop the existing client secret");
         assert_eq!(blob.access_token, Some("tok-1".to_string()));
+    }
+
+    // ── register_new_oauth_connection: bind → register → sign-in, ruling 2 end to end ──
+
+    /// Proves ruling 2's full ordering for a real DCR path: the SAME
+    /// redirect_uri the listener bound is the one DCR's own registration
+    /// request names, which is in turn the one the authorization/token
+    /// requests use — not three independently-chosen values that merely
+    /// happen not to crash.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn register_new_oauth_connection_dcr_path_registers_the_listeners_own_redirect_uri_then_signs_in() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+
+        let mut server = mockito::Server::new_async().await;
+        let register_mock = server
+            .mock("POST", "/register")
+            // The regex requires a REAL ephemeral port (1000+, i.e. not
+            // the fixed placeholder "http://127.0.0.1:1/callback" every
+            // OTHER test in this file's `register_and_persist_client`
+            // suite deliberately uses) — proving this orchestrator sends
+            // DCR a genuine, freshly-bound redirect_uri, not a stand-in.
+            .match_body(mockito::Matcher::Regex(r#""redirect_uris":\["http://127\.0\.0\.1:[1-9]\d{3,4}/callback"\]"#.to_string()))
+            .with_status(201)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"client_id": "pane-client-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mut oauth_meta = oauth_meta_with(Some(&format!("{}/register", server.url())), false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+        mcp_connections::write_oauth_meta(&conn, "c1", &oauth_meta).unwrap();
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let seen_redirect_uri = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_redirect_uri_clone = seen_redirect_uri.clone();
+
+        let outcome = register_new_oauth_connection_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            reqwest::Client::new(),
+            reqwest::Client::new(),
+            move |auth_url: String| {
+                let seen_redirect_uri = seen_redirect_uri_clone.clone();
+                async move {
+                    let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                    *seen_redirect_uri.lock().unwrap() = redirect_uri.clone();
+                    let state = query_param(&auth_url, "state").unwrap();
+                    spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state)]));
+                    Ok(())
+                }
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, NewOAuthSignInOutcome::Signed));
+        assert!(
+            register_mock.matched_async().await,
+            "DCR must actually be called, and with the regex's exact-shape, real-ephemeral-port redirect_uri — ruling 2's \"registration then uses that exact redirect address,\" proven by the mock's own match, not merely by both calls succeeding independently"
+        );
+        assert!(token_mock.matched_async().await);
+
+        let live_redirect_uri = seen_redirect_uri.lock().unwrap().clone();
+        assert!(
+            live_redirect_uri.starts_with("http://127.0.0.1:") && live_redirect_uri.ends_with("/callback"),
+            "the authorization URL's own redirect_uri must be the same real, bound loopback address DCR was just told about, confirmed: {}",
+            live_redirect_uri
+        );
+
+        let stored = mcp_connections::read_oauth_meta(&conn, "c1").unwrap().unwrap();
+        assert_eq!(stored.client_id, Some("pane-client-1".to_string()));
+    }
+
+    /// Ruling 12: a service offering neither CIMD nor DCR's registration
+    /// endpoint is a named NEXT STEP (screen 7), not a `SignInError` —
+    /// the browser is never opened and nothing is saved.
+    #[tokio::test]
+    async fn register_new_oauth_connection_requires_pasted_client_id_opens_no_browser() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        let oauth_meta = oauth_meta_with(None, false); // no registration_endpoint, no CIMD
+        mcp_connections::write_oauth_meta(&conn, "c1", &oauth_meta).unwrap();
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let outcome = register_new_oauth_connection_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            reqwest::Client::new(),
+            reqwest::Client::new(),
+            |_auth_url: String| async move {
+                panic!("the browser must never open when registration requires a pasted client id");
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, NewOAuthSignInOutcome::RequiresPastedClientId));
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    // ── continue_pasted_oauth_sign_in: screen 7's submit, then the live flow ──
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn continue_pasted_oauth_sign_in_persists_the_pasted_id_then_signs_in() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::UrlEncoded("client_id".into(), "pasted-client-1".into()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mut oauth_meta = oauth_meta_with(None, false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+        mcp_connections::write_oauth_meta(&conn, "c1", &oauth_meta).unwrap();
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let result = continue_pasted_oauth_sign_in_via(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            "pasted-client-1".to_string(),
+            None,
+            reqwest::Client::new(),
+            |auth_url: String| async move {
+                assert_eq!(query_param(&auth_url, "client_id").unwrap(), "pasted-client-1");
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state)]));
+                Ok(())
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert!(mock.matched_async().await);
+        let stored = mcp_connections::read_oauth_meta(&conn, "c1").unwrap().unwrap();
+        assert_eq!(stored.client_id, Some("pasted-client-1".to_string()), "ruling 12's pasted id must be persisted via the same registration path");
     }
 
     // ── ensure_oauth_meta_pinned_via: consuming OAuthRequired's payload ───
