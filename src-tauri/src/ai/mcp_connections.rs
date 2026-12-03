@@ -648,6 +648,162 @@ enum BindPlan {
     ExistingSecret(String),
 }
 
+// ─── Add connection flow, sign-in branch (design screens 4-8, build PR 3
+// piece 7, #553) ────────────────────────────────────────────────────────
+//
+// Named per `mcp_oauth.rs`'s own PendingOAuthSignIn doc comment, which
+// already anticipated this exact command name: `connection_oauth_sign_in_
+// start` binds the loopback listener and runs piece 3/4's bind -> register
+// -> sign-in order (`mcp_oauth::register_new_oauth_connection`, already
+// built and tested in that module — never reimplemented here), the SAME
+// order `connection_reauth_oauth` already follows for an EXISTING
+// connection's re-sign-in. The difference here is atomicity: a brand new
+// connection has no history worth preserving, so ANY outcome other than
+// `Signed` or `RequiresPastedClientId` (ruling 12's named next step, not a
+// failure) rolls the whole attempt back via `connection_delete_impl` — no
+// `connections` row, no `secrets` row, no keychain entry, no pinned
+// `oauth_meta` survives an abandoned, refused, or errored attempt.
+//
+// The orchestrators this calls into (`register_new_oauth_connection`,
+// `mcp_oauth::ensure_oauth_meta_pinned_via`) both require an EXISTING
+// `connection_id` to persist into (`write_oauth_meta`/`persist_
+// registration_outcome` both `UPDATE ... WHERE id = ?`) — so a minimal
+// provisional row (`status = 'needs_reauth'`, the one of the three
+// Rust-validated status values, §41.2, that fits "not yet usable") is
+// inserted FIRST, before discovery or registration ever runs, then either
+// promoted to `status = 'connected'` (Signed), left as-is for screen 7's
+// continuation (RequiresPastedClientId — `oauth_meta`'s endpoints are
+// still worth keeping pinned; `client_id` was never set on this branch),
+// or deleted outright (every other outcome).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind")]
+pub enum OAuthSignInOutcome {
+    Signed { connection: ConnectionSummary },
+    /// Ruling 12: screen 7's cue, not a failure — `connection_id` lets
+    /// the frontend call `connection_oauth_sign_in_submit_pasted_client_id`
+    /// against the SAME row, whose `oauth_meta` endpoints are already
+    /// pinned.
+    RequiresPastedClientId { connection_id: String },
+}
+
+/// Design screens 4-8's whole "Add connection" sign-in path. Split into
+/// this thin command and `connection_oauth_sign_in_start_via` below (same
+/// `_via` seam shape `connection_reauth_oauth`/`connection_reauth_oauth_
+/// via` already use) so a test can inject a fake `discover`/`open_browser`
+/// instead of a real network round trip or a real shelled-out browser.
+/// `pending` is the SAME `PendingOAuthSignIn` slot `connection_oauth_sign_
+/// in_cancel` fires — this is that guard's first production wiring (it
+/// previously had no caller at all).
+#[tauri::command]
+pub async fn connection_oauth_sign_in_start(
+    app: tauri::AppHandle,
+    name: String,
+    address: String,
+    db: State<'_, DbState>,
+    pending: State<'_, mcp_oauth::PendingOAuthSignIn>,
+) -> Result<OAuthSignInOutcome, String> {
+    eprintln!("[CONNECTIONS] connection_oauth_sign_in_start called with: name={}, address={}", name, address);
+    connection_oauth_sign_in_start_via(
+        db.inner(),
+        &name,
+        &address,
+        pending.inner(),
+        |addr: String| async move { mcp_transport::discover_oauth_metadata(&addr, None).await },
+        move |auth_url: String| {
+            let app = app.clone();
+            async move {
+                #[allow(deprecated)]
+                app.shell().open(auth_url, None).map_err(|e| format!("couldn't open the browser: {}", e))
+            }
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connection_oauth_sign_in_start_via<D, DFut, F, Fut>(
+    db: &DbState,
+    name: &str,
+    address: &str,
+    pending: &mcp_oauth::PendingOAuthSignIn,
+    discover: D,
+    open_browser: F,
+) -> Result<OAuthSignInOutcome, String>
+where
+    D: FnOnce(String) -> DFut,
+    DFut: std::future::Future<Output = Result<mcp_transport::OAuthMeta, mcp_transport::OAuthDiscoveryError>>,
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let name = normalize_name(name)?;
+    let url = validate_address(address)?;
+    let origin = origin_of(&url);
+    let resource = url.to_string();
+
+    let connection_id = Uuid::new_v4().to_string();
+    {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        if name_taken(&conn, &name, None)? {
+            return Err(format!("A connection named \"{}\" already exists.", name));
+        }
+        let slug = unique_slug(&conn, &name)?;
+        conn.execute(
+            "INSERT INTO connections
+                (id, name, slug, kind, url, origin, auth_type, enabled, status,
+                 jobs_may_act, created_at, updated_at, last_used_at)
+             VALUES (?1, ?2, ?3, 'mcp_http', ?4, ?5, 'oauth', 1, 'needs_reauth', 0,
+                     datetime('now'), datetime('now'), NULL)",
+            params![connection_id, name, slug, resource, origin],
+        )
+        .map_err(|e| format!("connection_oauth_sign_in_start: insert failed: {}", e))?;
+    }
+
+    // Discovery (piece 2): this address was already probed as
+    // `OAuthRequired` (design screen 9, `connection_probe_address`), which
+    // deliberately drops any `oauth_meta` it found — §1 of Reed's PR 3
+    // scope, "a partial connection row is never left behind on failure,"
+    // meant there was nowhere to pin it yet at that point. There is one
+    // now, so this re-discovers and pins for real.
+    let oauth_meta = match discover(resource.clone()).await {
+        Ok(meta) => {
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            write_oauth_meta(&conn, &connection_id, &meta)?;
+            meta
+        }
+        Err(e) => {
+            eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: discovery failed for {}: {:?}", name, e);
+            let msg = e.user_message(&name);
+            connection_delete_impl(db, &connection_id).await?;
+            return Err(msg);
+        }
+    };
+
+    let cancel_rx = pending.install();
+    let outcome =
+        mcp_oauth::register_new_oauth_connection(db, &connection_id, &name, &origin, &resource, &oauth_meta, open_browser, cancel_rx).await;
+    pending.clear();
+
+    match outcome {
+        Ok(mcp_oauth::NewOAuthSignInOutcome::Signed) => {
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            conn.execute(
+                "UPDATE connections SET status = 'connected', updated_at = datetime('now') WHERE id = ?1",
+                params![connection_id],
+            )
+            .map_err(|e| format!("connection_oauth_sign_in_start: update failed: {}", e))?;
+            let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
+            Ok(OAuthSignInOutcome::Signed { connection: summary })
+        }
+        Ok(mcp_oauth::NewOAuthSignInOutcome::RequiresPastedClientId) => Ok(OAuthSignInOutcome::RequiresPastedClientId { connection_id }),
+        Err(e) => {
+            eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: sign-in failed for {}: {:?}", name, e);
+            let msg = e.user_message(&name);
+            connection_delete_impl(db, &connection_id).await?;
+            Err(msg)
+        }
+    }
+}
+
 /// Writes discovered tools: insert new ones at the hinted label
 /// (`label_source = 'service'`), and for EXISTING rows, update
 /// description/input_schema/content_hash in place while applying
@@ -2248,5 +2404,172 @@ mod tests {
             db.0.lock().unwrap().query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(status, "needs_reauth");
         assert_eq!(last_error, Some("Riverside refused the sign-in. Nothing was saved.".to_string()));
+    }
+
+    // ── connection_oauth_sign_in_start_via (design screens 4-8, brand new) ──
+
+    fn oauth_meta_cimd() -> mcp_transport::OAuthMeta {
+        mcp_transport::OAuthMeta {
+            endpoints: mcp_transport::PinnedOAuthEndpoints {
+                issuer: "https://riverside.com".to_string(),
+                authorization_endpoint: "https://riverside.com/authorize".to_string(),
+                token_endpoint: "https://riverside.com/token".to_string(),
+                registration_endpoint: None,
+                revocation_endpoint: None,
+            },
+            client_id: None,
+            scopes: vec!["mcp:read".to_string()],
+            cimd_supported: true, // registration is local/synchronous — no mock server needed
+        }
+    }
+
+    fn oauth_meta_pasted_only() -> mcp_transport::OAuthMeta {
+        let mut m = oauth_meta_cimd();
+        m.cimd_supported = false; // and registration_endpoint is already None -> RequiresPastedClientId
+        m
+    }
+
+    fn connection_count(db: &DbState) -> i64 {
+        db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap()
+    }
+
+    fn secret_count(db: &DbState) -> i64 {
+        db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Red reason: before this command existed there was no name-
+    /// collision gate at all for the oauth path (the function didn't
+    /// exist) — this proves the SAME gate `connection_create` already
+    /// uses applies here too, and that nothing is inserted when it
+    /// fires (not even the provisional row).
+    #[tokio::test]
+    async fn connection_oauth_sign_in_start_via_errors_when_the_name_is_already_taken() {
+        let conn = setup_db();
+        insert_connection(&conn, "existing", "Riverside", "https://riverside.com", "connected");
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            |_addr: String| async { panic!("must never discover when the name is already taken") },
+            |_auth_url: String| async { panic!("must never open the browser when the name is already taken") },
+        )
+        .await;
+
+        assert_eq!(result, Err("A connection named \"Riverside\" already exists.".to_string()));
+        assert_eq!(connection_count(&db), 1, "no provisional row must be inserted on a name collision");
+    }
+
+    /// Red reason: `connection_oauth_sign_in_start_via` didn't exist at
+    /// all, so there was no way to prove a discovery failure leaves
+    /// nothing behind. This is the atomicity requirement's discovery
+    /// branch: the provisional row this function itself inserts must be
+    /// gone again once discovery (piece 2) reports a named failure.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_start_via_rolls_back_when_discovery_fails() {
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            |_addr: String| async { Err(mcp_transport::OAuthDiscoveryError::PrmNoAuthorizationServers) },
+            |_auth_url: String| async { panic!("must never open the browser when discovery fails") },
+        )
+        .await;
+
+        assert_eq!(result, Err("Riverside's sign-in isn't set up the way Pane expects.".to_string()));
+        assert_eq!(connection_count(&db), 0, "a discovery failure must leave no connections row behind");
+    }
+
+    /// Red reason: same as above — no rollback path existed yet. This is
+    /// the headline atomicity test the piece's own scope calls out by
+    /// name: a service that REFUSES the interactive sign-in (not a
+    /// discovery failure, not a cancel) must still leave the database
+    /// exactly as it was before this command ran — no `connections` row,
+    /// no `secrets` row (CIMD here produces a `client_id` with no
+    /// secret, so this also proves a secret-less registration doesn't
+    /// somehow still leave a stray row), no keychain entry.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_start_via_rolls_back_fully_when_the_service_refuses() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let meta = oauth_meta_cimd();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
+                Ok(())
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err("Riverside refused the sign-in. Nothing was saved.".to_string()));
+        assert_eq!(connection_count(&db), 0, "ruling-14 Refused must leave no connections row — unlike reauth, there is no prior history to preserve");
+        assert_eq!(secret_count(&db), 0, "no secrets row must survive either");
+    }
+
+    /// Red reason: no code path produced `RequiresPastedClientId` from
+    /// this command at all yet. Proves ruling 12's one sanctioned
+    /// exception to "nothing saved": the provisional row (and its pinned
+    /// endpoints) survives so screen 7's submit has something to
+    /// continue — but no secret and no client_id are pinned, and the
+    /// browser is never opened.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_start_via_keeps_the_row_when_a_pasted_client_id_is_required() {
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let meta = oauth_meta_pasted_only();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            |_auth_url: String| async { panic!("the browser must never open when a pasted client id is required") },
+        )
+        .await
+        .unwrap();
+
+        let connection_id = match result {
+            OAuthSignInOutcome::RequiresPastedClientId { connection_id } => connection_id,
+            other => panic!("expected RequiresPastedClientId, got {:?}", other),
+        };
+        assert_eq!(connection_count(&db), 1, "ruling 12's named next step keeps the row");
+        let (status, auth_type, client_id): (String, String, Option<String>) = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT status, auth_type, oauth_meta FROM connections WHERE id = ?1", params![connection_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(status, "needs_reauth");
+        assert_eq!(auth_type, "oauth");
+        assert!(client_id.is_some(), "endpoints must be pinned even though no client_id was registered");
+        assert_eq!(secret_count(&db), 0);
     }
 }

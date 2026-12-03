@@ -1,5 +1,5 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
-import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary, ConnectionSummary, ConnectionDetail, EditAddressCheck, ProbeOutcome, KeySource } from '$lib/types';
+import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary, ConnectionSummary, ConnectionDetail, EditAddressCheck, ProbeOutcome, KeySource, OAuthSignInOutcome } from '$lib/types';
 // #2972 stage 3 (§34.1.2): the one shared app-sender helper every app-
 // initiated mutation below dispatches the data-changed event through,
 // instead of each call site hand-rolling its own bare
@@ -539,6 +539,19 @@ export async function connectionRebindKey(connectionId: string, value: string): 
  *  No cancel affordance — no design screen specifies one for this flow. */
 export async function connectionReauthOauth(connectionId: string): Promise<ConnectionSummary> {
   return invoke('connection_reauth_oauth', { connectionId });
+}
+
+/** Design screens 4-8's whole "Add connection" sign-in path (piece 7,
+ *  #553): binds a loopback listener, registers a client (CIMD -> DCR ->
+ *  pasted), and — for the two automatic routes — opens the system
+ *  browser and awaits the sign-in end to end. Resolves to
+ *  `RequiresPastedClientId` (ruling 12, screen 7) rather than rejecting
+ *  when neither automatic route is available; `connectionOauthSignInSubmit
+ *  PastedClientId` continues that SAME connection. Any other failure
+ *  (cancelled, refused, timed out) leaves nothing behind — the backend's
+ *  own atomicity guarantee, not something this wrapper re-implements. */
+export async function connectionOauthSignInStart(name: string, address: string): Promise<OAuthSignInOutcome> {
+  return invoke('connection_oauth_sign_in_start', { name, address });
 }
 
 export async function connectionSetToolLabel(connectionId: string, paneName: string, label: string): Promise<void> {

@@ -199,6 +199,15 @@ export type KeySource =
   | { kind: 'NewKey'; value: string }
   | { kind: 'ExistingSecret'; secret_id: string };
 
+/** Mirrors the backend's `OAuthSignInOutcome` (design screens 4-8, build
+ *  PR 3 piece 7, #553). `Signed` is a completed sign-in (screen 8);
+ *  `RequiresPastedClientId` is ruling 12's named next step (screen 7),
+ *  not a failure — `connection_id` is the SAME provisional connection to
+ *  pass into `connectionOauthSignInSubmitPastedClientId`. */
+export type OAuthSignInOutcome =
+  | { kind: 'Signed'; connection: ConnectionSummary }
+  | { kind: 'RequiresPastedClientId'; connection_id: string };
+
 export interface TrashItem {
   id: string;
   title: string;

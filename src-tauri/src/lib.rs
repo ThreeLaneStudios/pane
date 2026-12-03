@@ -1383,6 +1383,7 @@ pub fn run() {
             ai::mcp_connections::connection_test,
             ai::mcp_connections::connection_rebind_key,
             ai::mcp_connections::connection_reauth_oauth,
+            ai::mcp_connections::connection_oauth_sign_in_start,
             ai::mcp_connections::connection_set_tool_label,
             ai::mcp_connections::connection_set_tool_enabled,
             ai::mcp_connections::connection_mark_tools_reviewed,
@@ -1957,6 +1958,13 @@ fn complete_db_dependent_startup(
             // single-flight refresh lock registry, both in-memory for the
             // same reason `ConnectionRuntimeState` above is.
             app.manage(ai::mcp_oauth::OAuthRefreshState::default());
+            // Build PR 3 piece 7 (#553): the single in-flight-sign-in
+            // cancel slot `connection_oauth_sign_in_start`/`_submit_pasted_
+            // client_id` install before awaiting their own loopback
+            // callback, and `connection_oauth_sign_in_cancel` fires — this
+            // struct already existed (`mcp_oauth.rs`) but had no caller
+            // until this piece wired it in.
+            app.manage(ai::mcp_oauth::PendingOAuthSignIn::default());
 
             // #2522 ADR-0063 Stage 2: the `AiConfig`/`AiStateWrapper` startup cache is
             // retired — runtime + model are now resolved fresh from `ai_agents` on every
