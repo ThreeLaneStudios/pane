@@ -1245,13 +1245,64 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    register_new_oauth_connection_token_via(db, connection_id, connection_name, bound_origin, resource, oauth_meta, None, open_browser, cancel_rx).await
+}
+
+/// §41 PR 3 correction session (#553, 2026-12-03, Matt): the test seam
+/// `connection_oauth_sign_in_start_via` (`mcp_connections.rs`) needs to
+/// prove its own `Signed` branch actually runs tool discovery — which
+/// means reaching a REAL `Signed` outcome from THIS orchestrator against
+/// a mock token endpoint, something `register_new_oauth_connection`
+/// above could never do (its token client is always the net-guarded,
+/// HTTPS-only one `open_guarded_connection` builds). Same shape/reasoning
+/// as `refresh_tokens_for_dispatch`/`_via` (`mcp_oauth.rs`, piece 6): one
+/// plain `Option<reqwest::Client>` parameter, resolved via a `match` at
+/// the EXACT point the real call already lived — not a generic/closure,
+/// because (per that function's own doc comment) that would require
+/// restructuring this function's control flow for no benefit. `pub(crate)`
+/// — not module-private like `register_new_oauth_connection_via` below —
+/// because `connection_oauth_sign_in_start_via` (a different file) is the
+/// one production-shaped caller that needs to thread an override down to
+/// this exact spot; every REAL production call site (the `None` arm of
+/// `register_new_oauth_connection` above, and `connection_oauth_sign_in_
+/// start_via`'s own `None` branch) still resolves to the SAME `register_
+/// client` + `open_guarded_connection` pair, in the SAME order, as
+/// before this function existed — `Some(...)` is only ever constructed by
+/// this module's own tests and by `connection_oauth_sign_in_start_via`'s
+/// test-only `Some` branch. `registration_client` is deliberately NOT
+/// made overridable here — Item 1's scope is the TOKEN-exchange client
+/// only; a CIMD-supporting `oauth_meta` (no network call at all for
+/// registration) is how this seam's own tests avoid needing a mock
+/// registration endpoint too.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn register_new_oauth_connection_token_via<F, Fut>(
+    db: &crate::database::DbState,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    token_client_override: Option<reqwest::Client>,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+) -> Result<NewOAuthSignInOutcome, SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     const FIVE_MINUTES: Duration = Duration::from_secs(300);
     let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
     let redirect_uri = listener.redirect_uri();
     let outcome = register_client(oauth_meta, &redirect_uri).await;
-    let (_, token_client) = mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
-        .await
-        .map_err(SignInError::Other)?;
+    let token_client = match token_client_override {
+        Some(c) => c,
+        None => {
+            mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
+                .await
+                .map_err(SignInError::Other)?
+                .1
+        }
+    };
     finish_new_oauth_connection(
         db,
         connection_id,
@@ -1281,6 +1332,17 @@ where
 /// server to match a loopback redirect_uri ignoring its port, which is
 /// exactly why a fresh ephemeral port here never needs to match anything
 /// previously registered.
+/// Build PR 3 §41 correction session (#553, 2026-12-03, Matt): `token_
+/// client` is now `token_client_override: Option<reqwest::Client>` —
+/// same shape/reasoning as `refresh_tokens_for_dispatch_via`'s own
+/// parameter of the same name: resolved via a `match` at the EXACT spot
+/// the real call already lived (now moved to the TOP of this function,
+/// matching the production wrapper's own original order — token-client
+/// resolution, THEN `register_and_persist_pasted_client`, THEN the
+/// listener bind — so a resolution failure still leaves nothing
+/// persisted, exactly as before). `continue_pasted_oauth_sign_in` below
+/// is the thin wrapper every real caller still uses, passing `None`;
+/// `Some(...)` is confined to this module's own tests.
 #[allow(clippy::too_many_arguments)]
 async fn continue_pasted_oauth_sign_in_via<F, Fut>(
     db: &crate::database::DbState,
@@ -1291,7 +1353,7 @@ async fn continue_pasted_oauth_sign_in_via<F, Fut>(
     oauth_meta: &OAuthMeta,
     client_id: String,
     client_secret: Option<String>,
-    token_client: reqwest::Client,
+    token_client_override: Option<reqwest::Client>,
     open_browser: F,
     cancel_rx: oneshot::Receiver<()>,
     attempt_timeout: Duration,
@@ -1300,6 +1362,15 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    let token_client = match token_client_override {
+        Some(c) => c,
+        None => {
+            mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
+                .await
+                .map_err(SignInError::Other)?
+                .1
+        }
+    };
     {
         let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
         // Ruling 1 (#553, Matt, 2026-12-03): this specific failure — Pane's
@@ -1346,9 +1417,6 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     const FIVE_MINUTES: Duration = Duration::from_secs(300);
-    let (_, token_client) = mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
-        .await
-        .map_err(SignInError::Other)?;
     continue_pasted_oauth_sign_in_via(
         db,
         connection_id,
@@ -1358,7 +1426,7 @@ where
         oauth_meta,
         client_id,
         client_secret,
-        token_client,
+        None,
         open_browser,
         cancel_rx,
         FIVE_MINUTES,
@@ -1393,6 +1461,47 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    reauth_oauth_connection_via(db, connection_id, connection_name, bound_origin, resource, oauth_meta, None, open_browser, cancel_rx).await
+}
+
+/// §41 PR 3 correction session (#553, 2026-12-03, Matt): closes the one
+/// orchestrator in this module that had NO test seam at all —
+/// `reauth_oauth_connection` above hardcoded `run_authorization_code_
+/// sign_in`'s own net-guarded, HTTPS-only token client, so no test could
+/// ever reach a mock token endpoint to prove `reauth_oauth_connection_
+/// reuses_the_existing_client_id_and_secret_without_reregistering`'s own
+/// claim for real (#553, the regression this correction session fixes).
+/// Same shape/reasoning as `refresh_tokens_for_dispatch_via`'s own
+/// `token_client_override` (piece 6, `mcp_oauth.rs`): a plain
+/// `Option<reqwest::Client>`, resolved via `match` at the EXACT point —
+/// right before the interactive flow's own token exchange — the real
+/// call already lived, NOT a generic/closure (that function's own doc
+/// comment's reasoning applies identically here: it would just move
+/// where the guarded-connection-build happens in this function's control
+/// flow for no benefit). The `None` branch calls `run_authorization_
+/// code_sign_in` UNCHANGED — the exact same call, with the exact same
+/// arguments, `reauth_oauth_connection` made directly before this
+/// function existed — so production's code path is untouched, not just
+/// equivalent. `Some(...)` is confined to this module's own tests —
+/// module-private (no `pub`), the same stronger-than-`pub(crate)` bar
+/// `register_client_via`/`continue_pasted_oauth_sign_in_via` already set
+/// (confined to callers inside THIS file, which only `#[cfg(test)] mod
+/// tests` below is).
+async fn reauth_oauth_connection_via<F, Fut>(
+    db: &crate::database::DbState,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    token_client_override: Option<reqwest::Client>,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+) -> Result<(), SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     let Some(client_id) = oauth_meta.client_id.clone() else {
         return Err(SignInError::Other("Pane has no registered sign-in client for this connection yet.".to_string()));
     };
@@ -1401,20 +1510,43 @@ where
         crate::secrets::oauth_tokens_for_connection(&conn, connection_id).map_err(SignInError::Other)?.and_then(|b| b.client_secret)
     };
     let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
-    run_authorization_code_sign_in(
-        db,
-        connection_id,
-        connection_name,
-        bound_origin,
-        resource,
-        oauth_meta,
-        &client_id,
-        client_secret.as_deref(),
-        listener,
-        open_browser,
-        cancel_rx,
-    )
-    .await
+    match token_client_override {
+        None => {
+            run_authorization_code_sign_in(
+                db,
+                connection_id,
+                connection_name,
+                bound_origin,
+                resource,
+                oauth_meta,
+                &client_id,
+                client_secret.as_deref(),
+                listener,
+                open_browser,
+                cancel_rx,
+            )
+            .await
+        }
+        Some(token_client) => {
+            const FIVE_MINUTES: Duration = Duration::from_secs(300);
+            run_authorization_code_sign_in_via(
+                db,
+                connection_id,
+                connection_name,
+                bound_origin,
+                resource,
+                oauth_meta,
+                &client_id,
+                client_secret.as_deref(),
+                token_client,
+                listener,
+                open_browser,
+                cancel_rx,
+                FIVE_MINUTES,
+            )
+            .await
+        }
+    }
 }
 
 /// Piece 4's consumer of `CapabilityProbe::OAuthRequired`'s metadata
@@ -3738,7 +3870,7 @@ mod tests {
             &oauth_meta,
             "pasted-client-1".to_string(),
             None,
-            reqwest::Client::new(),
+            Some(reqwest::Client::new()),
             |auth_url: String| async move {
                 assert_eq!(query_param(&auth_url, "client_id").unwrap(), "pasted-client-1");
                 let state = query_param(&auth_url, "state").unwrap();
