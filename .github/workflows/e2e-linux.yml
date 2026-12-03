@@ -1023,17 +1023,29 @@ jobs:
               array:objpath:/org/freedesktop/secrets/aliases/default
           }
 
+          # attempt_write succeeds only if BOTH the cargo test process
+          # exits 0 AND the capability outcome it records is "ok" --
+          # seed_journey_fixture treats a keychain-write failure as a
+          # WARNING, not a panic (so other seeded state still gets
+          # written), so the process itself exits 0 even when the
+          # Secret Service write failed. The recorded outcome in
+          # seed-manifest.json is the real signal, same as the retired
+          # keyring-unlock-proof job's own 40-attempt loop checked it.
           attempt_write() {
             rm -rf "$PANE_TEST_ROOT"
             mkdir -p "$PANE_TEST_ROOT"
-            (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture) > /tmp/forced-lock-attempt.log 2>&1
+            if ! (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture) > /tmp/forced-lock-attempt.log 2>&1; then
+              return 1
+            fi
+            outcome=$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('${PANE_TEST_ROOT}/seed-manifest.json','utf8')).outcomes['openrouter-connected'].status)" 2>>/tmp/forced-lock-attempt.log)
+            [ "$outcome" = "ok" ]
           }
 
           echo "=== Phase 1: force-lock, then the OLD primitive (expected to FAIL) ==="
           lock_collection
           echo 'foobar' | gnome-keyring-daemon --unlock >/dev/null 2>&1 || true
           if attempt_write; then
-            echo "❌ forced-lock proof: the OLD primitive (gnome-keyring-daemon --unlock, no --replace) unexpectedly SUCCEEDED against a forced-locked collection."
+            echo "❌ forced-lock proof: the OLD primitive (gnome-keyring-daemon --unlock, no --replace) unexpectedly recovered a forced-locked collection (outcome recorded \"ok\")."
             echo "   This would make the test vacuous (#595 brief's hard stop condition) -- see the uploaded forced-lock-attempt.log."
             cat /tmp/forced-lock-attempt.log
             exit 1
@@ -1053,12 +1065,7 @@ jobs:
             cat /tmp/forced-lock-attempt.log
             exit 1
           fi
-          outcome=$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('${PANE_TEST_ROOT}/seed-manifest.json','utf8')).outcomes['openrouter-connected'].status)")
-          if [ "$outcome" != "ok" ]; then
-            echo "❌ forced-lock proof: seed process exited 0 but the recorded capability outcome was \"${outcome}\", not \"ok\"."
-            exit 1
-          fi
-          echo "✅ Phase 2: new primitive recovered from a forced lock -- credential write succeeded. Both directions proven in this one run."
+          echo "✅ Phase 2: new primitive recovered from a forced lock -- credential write succeeded (outcome \"ok\"). Both directions proven in this one run."
 
       - name: Upload forced-lock proof log
         if: always()
