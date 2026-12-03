@@ -464,10 +464,13 @@
     </div>
   </div>
 {:else if step === 'oauth-waiting'}
-  <!-- Design screen 5. "Open the sign-in page again" has no backend
-       command behind it (none of connection_oauth_sign_in_start/_cancel/
-       _submit_pasted_client_id re-opens anything) — flagged in this
-       piece's own handoff, rendered inert rather than invented. -->
+  <!-- Design screen 5. Matt's ruling 1 (screens follow-up round 2,
+       #553, 2026-12-03) drops "Open the sign-in page again" rather than
+       building it — it had no backend command behind it (none of
+       connection_oauth_sign_in_start/_cancel/_submit_pasted_client_id
+       re-opens anything) and was rendered inert, flagged in piece 7's
+       own handoff. signin-design.html's own screen 5 image is updated
+       to match (the button is gone there too, not just here). -->
   <div role="dialog" aria-label="Add connection, waiting for sign-in" class="dialog" tabindex="-1" onkeydown={dialogKeydown(() => {}, cancelOauthSignIn)} data-testid="add-connection-oauth-waiting-dialog">
     <div>
       <div class="step-label">Step 2 of 3</div>
@@ -475,9 +478,6 @@
     </div>
     <div class="status-notice" role="status">Waiting for you to finish in your browser…</div>
     <div class="section-desc">When you approve on {name}'s page, this window continues by itself. The wait ends after 5 minutes.</div>
-    <div>
-      <button type="button" class="show-btn" data-testid="add-connection-oauth-reopen-btn">Open the sign-in page again</button>
-    </div>
     <div class="dialog-actions">
       <button class="dialog-btn cancel-btn" onclick={cancelOauthSignIn} data-testid="add-connection-oauth-cancel-btn">Cancel</button>
       <button class="dialog-btn save-btn" disabled data-testid="add-connection-oauth-waiting-btn">Waiting…</button>
