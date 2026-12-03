@@ -431,7 +431,7 @@ Example:
 - **Never take a "quick fix" that bypasses a gate.** Speed now = pain later.
 - **Never let tests stay red.** Fix or revert - no "we'll get to it."
 - **Never file external issues (upstream repos, etc.) without Matt's explicit permission.**
-- **One Stia run per branch, in a fresh worktree.** Push after every commit - if a run dies, the next run continues from the already-pushed commits on that branch; that is the safety net, never a reason to re-run the same branch from scratch or to open a second worktree for it.
+- **One Stia run per branch, in a fresh worktree.** Push after every commit - if a run dies, the next run continues from the already-pushed commits on that branch, never a reason to re-run the same branch from scratch or to open a second worktree for it - but that push is necessary, not sufficient: it cannot recover edits that were never committed, and briefing builders to push has already failed in practice (three of #575's four builder sessions stranded work on one disk, two of those entirely uncommitted). The actual durability mechanism is tracked in #575 and lives in the coding-agent tooling, outside this repo.
 - **Never push an empty commit to retrigger CI.** If CI needs re-running, re-run the CI job - don't manufacture a commit to do it.
 - **Acceptance for an open PR is CI green on the final SHA plus Reed's PASS.** Not CI green alone, not Reed's PASS alone, and never an intermediate SHA superseded by a later push.
 - **Never share GitHub credentials or tokens between human and agent accounts.** Each identity (Matt, Brit, Stia, Reed) has its own GitHub account. Agents never authenticate as Matt. Matt never gives agents his credentials. Cross-identity authentication collapses every gate that depends on "Matt approved."
