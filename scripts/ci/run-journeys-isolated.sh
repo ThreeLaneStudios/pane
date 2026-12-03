@@ -174,17 +174,42 @@ for journey_file in e2e/journeys/*.journey.ts; do
     # Matt's pre-flight check (ownership + unlocked) before returning, so
     # a Prompt-degradation-class failure fails HERE, named, instead of
     # being discovered indirectly several steps later.
+    # Bundled, related fix (not one of Matt's three named rulings, but
+    # the same "no silent exit" theme, flagged in the handoff report
+    # before this push): a refused/failed `keyring-attempt.sh start`
+    # used to have NO effect on this loop at all -- its own exit code was
+    # never checked, so the seed write below ran anyway, against
+    # whatever Secret Service state actually existed (this is exactly
+    # how a real CI run reproduced the #595 error live: the refusal
+    # printed its own named ❌ reason and this loop proceeded past it
+    # silently). `keyring_ready` makes that failure visible to the retry
+    # loop instead of swallowed. `stop` is still called unconditionally
+    # on the same condition as before -- `start`'s own PID_FILE is
+    # written right after the daemon spawns, before its pre-flight
+    # checks run, so a `start` that fails AFTER spawning still needs
+    # `stop` to clean up; a `start` that refused BEFORE spawning has no
+    # PID_FILE and `stop` is a documented no-op in that case either way.
+    keyring_ready=1
     if [ -n "$seed_requirements" ]; then
-      bash scripts/ci/keyring-attempt.sh start
+      if ! bash scripts/ci/keyring-attempt.sh start; then
+        keyring_ready=0
+      fi
     fi
 
     seed_ok=0
-    if (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
-      seed_ok=1
+    if [ "$keyring_ready" -eq 1 ]; then
+      if (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
+        seed_ok=1
+      fi
     fi
 
     if [ -n "$seed_requirements" ]; then
       bash scripts/ci/keyring-attempt.sh stop
+    fi
+
+    if [ "$keyring_ready" -ne 1 ]; then
+      echo "⚠️  ${name}: scripts/ci/keyring-attempt.sh start failed on attempt ${attempt} (see its own ❌ message above for the named reason) -- skipping the seed write this attempt rather than running it against an unconfirmed keyring, counting this as a failed attempt, trying again if attempts remain"
+      continue
     fi
 
     if [ "$seed_ok" -ne 1 ]; then

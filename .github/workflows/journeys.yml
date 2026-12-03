@@ -252,6 +252,18 @@ jobs:
       - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
         run: bash scripts/ci/apt-install.sh gnome-keyring
 
+      # Matt's ruling 1 (#598 follow-up) -- see e2e-linux.yml's `smoke`
+      # job's own identical step for the full mechanism/evidence
+      # (duplicated here by this file's own design, same as the install
+      # step above it).
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      # Matt's ruling 2 -- see e2e-linux.yml's `smoke` job's own identical
+      # step.
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
+
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
       # starts clean"): Xvfb is started ONCE, here, and stays up for the
       # whole job -- it's the virtual DISPLAY, test infrastructure, not
@@ -992,6 +1004,15 @@ jobs:
       # own loop (see scripts/ci/keyring-attempt.sh).
       - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
         run: bash scripts/ci/apt-install.sh gnome-keyring
+
+      # Matt's ruling 1 -- see the `publish` job's own identical step
+      # above / e2e-linux.yml's `smoke` job for the full reasoning.
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      # Matt's ruling 2 -- see the `publish` job's own identical step.
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
 
       # #470 Coverage PR 1 fix pass 1 -- see the `publish` job's own
       # "Start virtual display (Xvfb)" step above for the full reasoning.

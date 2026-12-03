@@ -62,6 +62,17 @@
 # runtime dependency.
 # =============================================================================
 set -euo pipefail
+# Matt's ruling 3 (#598 follow-up): "every CI script... prints the line it
+# died on. No silent exits." This script has already died silently twice
+# (daemon_count() on a clean runner, fixed in 28aa4df; the identical
+# pattern a second time in the forced-lock job's own inline Phase 2) --
+# both times the only visible symptom was nothing between one echo and
+# GitHub's generic wrapper failure line. This trap is the general,
+# systemic fix: it fires on ANY future unguarded command failure in this
+# script (not just the two already-found instances), prints the exact
+# line number and command, and only then lets errexit terminate the
+# script -- so the next silent death, if there ever is one, isn't silent.
+trap 'echo "❌ keyring-attempt.sh died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
 SERVICE_DEST="org.freedesktop.secrets"
 SERVICE_PATH="/org/freedesktop/secrets"

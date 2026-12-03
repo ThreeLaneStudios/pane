@@ -274,6 +274,26 @@ jobs:
       - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
         run: bash scripts/ci/apt-install.sh gnome-keyring
 
+      # Matt's ruling 1 (#598 follow-up, Reed's audit of 28aa4df): the
+      # gnome-keyring package's own install enables D-Bus activation of
+      # org.freedesktop.secrets -- confirmed on a real completed run
+      # (job 144502643743) by a real, untracked
+      # `/usr/bin/gnome-keyring-daemon --start --foreground
+      # --components=secrets` appearing mid-job. Disabled immediately
+      # after install, every time, not later and not once globally -- see
+      # scripts/ci/disable-keyring-autostart.sh's own header for the full
+      # mechanism and evidence.
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      # Matt's ruling 2: a check that cannot fail is not a check. Asserts
+      # org.freedesktop.secrets can no longer be D-Bus-activated, proving
+      # its own detection mechanism can fail (self-test) before trusting
+      # it to pass for real -- see
+      # scripts/ci/assert-keyring-autostart-disabled.sh's own header.
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
+
       # Matt's requirement 4 (#598 rework): the per-attempt guard built
       # into scripts/ci/keyring-attempt.sh's own start/stop (exactly one
       # keyring per attempt: ==0 before spawn, ==1 after, ==0 again after
@@ -288,6 +308,10 @@ jobs:
       # real.
       - name: Keyring-per-attempt guard self-test (scripts/ci/keyring-attempt.sh can PASS and can FAIL)
         run: |
+          # Matt's ruling 3: no silent exits in the proof steps this PR
+          # owns. Prints the line/command on any unguarded failure here,
+          # not just the two paths this step already decides explicitly.
+          trap 'echo "❌ died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
           echo "=== direction 1: a real start/stop cycle must PASS ==="
           bash scripts/ci/keyring-attempt.sh start
           bash scripts/ci/keyring-attempt.sh stop
@@ -594,6 +618,9 @@ jobs:
       - name: Verify no orphaned gnome-keyring-daemon processes
         if: always()
         run: |
+          # Matt's ruling 3: no silent exits in the proof steps this PR
+          # owns -- see the guard self-test step above for the same line.
+          trap 'echo "❌ died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
           # `-f` (full command line), not `-x` (exact `comm`):
           # `gnome-keyring-daemon` is 20 characters, Linux truncates
           # `comm` to 15 (`TASK_COMM_LEN`), so `pgrep -x
@@ -1091,6 +1118,19 @@ jobs:
       - name: Install gnome-keyring package
         run: bash scripts/ci/apt-install.sh gnome-keyring
 
+      # Matt's ruling 1 -- see the `smoke` job's own identical step for
+      # the full mechanism/evidence. This job's own Phase 1 below
+      # deliberately spawns daemons directly via the real binary (never
+      # relying on D-Bus activation), so disabling activation here does
+      # not interfere with that; it only closes off the one path this
+      # job itself never uses on purpose.
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      # Matt's ruling 2 -- see the `smoke` job's own identical step.
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
+
       # One `cargo build` up front, same reasoning as the retired
       # `keyring-unlock-proof` job's own identical step: isolates the two
       # phases below to the Secret Service round trip itself, not
@@ -1146,6 +1186,17 @@ jobs:
           # via `must()`/explicit `if` checks, below -- nothing depends
           # on errexit, so nothing should be exposed to it by accident.
           set +e
+
+          # Matt's ruling 3: no silent exits, even in a step that runs
+          # with `set +e` on purpose. The ERR trap fires independent of
+          # errexit (bash runs it on any unguarded command's nonzero
+          # exit, regardless of `-e`) -- so if something here fails in a
+          # way `must()`/the explicit `if` checks below don't already
+          # name, it's still printed, not swallowed by `set +e` into
+          # total silence (which would be worse than the old silent
+          # *death*: a silent *continue* into a later phase run against
+          # state nothing confirmed).
+          trap 'echo "⚠️  non-fatal (set +e by design): line ${LINENO} (${BASH_COMMAND}) returned nonzero -- printed so nothing here fails invisibly; see must()/explicit checks below for this step'"'"'s real pass/fail logic." >&2' ERR
 
           lock_collection() {
             dbus-send --session --print-reply \
@@ -1221,7 +1272,17 @@ jobs:
           pkill -f gnome-keyring-daemon 2>/dev/null || true
           cleaned=0
           for _ in $(seq 1 20); do
-            remaining=$(pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ')
+            # `|| true` here is the same fix as scripts/ci/keyring-attempt.sh's
+            # daemon_count() (commit 28aa4df): under this step's own
+            # `pipefail`, pgrep's documented exit-1-on-no-match would
+            # otherwise surface as this bare assignment's own exit
+            # status the instant cleanup actually succeeds -- its own
+            # SUCCESS condition. `set +e` above already stops that from
+            # killing the script, but without `|| true` it would still
+            # fire the new ERR trap on every successful reap, which is
+            # noise, not evidence, for an outcome this loop's own `if`
+            # below already reports correctly.
+            remaining=$(pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true)
             if [ "$remaining" -eq 0 ]; then cleaned=1; break; fi
             sleep 0.1
           done
