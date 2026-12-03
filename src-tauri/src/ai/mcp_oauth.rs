@@ -112,6 +112,7 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -459,15 +460,33 @@ fn persist_registration_outcome(
 /// inserted until..." pattern means the connection row exists by the
 /// time sign-in starts) — see this module's header comment for exactly
 /// when piece 4 must call this relative to binding its loopback port.
-#[allow(dead_code)] // no production caller until piece 4 wires the sign-in flow; exercised directly by this module's own tests
+///
+/// Takes `&DbState`, not a bare `&rusqlite::Connection` — piece 7 finding
+/// (#553): this function's own caller chain ultimately runs inside a
+/// real `#[tauri::command] async fn`, whose returned future the Tauri
+/// runtime requires to be `Send`. A bare `&rusqlite::Connection` held
+/// across the `register_client(...).await` above would make this
+/// function's own future `!Send` (`Connection` is `Send` but not `Sync`,
+/// so a reference to it is not `Send` either — the exact same
+/// constraint `revoke_tokens_best_effort`'s own doc comment already
+/// names for a DIFFERENT function in this file), which the compiler only
+/// catches once something actually tries to register this as a
+/// `#[tauri::command]` — confirmed directly, not assumed: piece 3/4's
+/// original `&rusqlite::Connection` signature compiled cleanly and
+/// passed every one of this module's own direct-call unit tests, and
+/// only failed once piece 7 wired a real command around it. Fixed here
+/// by locking only for the final, synchronous persist step — the same
+/// short-lived-lock convention `recheck_endpoints_at_test`/
+/// `revoke_tokens_best_effort` already use.
 pub async fn register_and_persist_client(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     oauth_meta: &OAuthMeta,
     loopback_redirect_uri: &str,
 ) -> Result<ClientRegistrationOutcome, String> {
     let outcome = register_client(oauth_meta, loopback_redirect_uri).await;
-    persist_registration_outcome(conn, connection_id, oauth_meta, &outcome)?;
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    persist_registration_outcome(&conn, connection_id, oauth_meta, &outcome)?;
     Ok(outcome)
 }
 
@@ -845,9 +864,19 @@ async fn exchange_code_for_tokens(
 /// `register_new_oauth_connection`/`continue_pasted_oauth_sign_in` (the
 /// two production orchestrators) for the full bind → register → sign-in
 /// sequence ruling 2 describes end to end.
+/// Piece 7 Send-safety finding (#553), same as `register_and_persist_
+/// client`'s own doc comment: takes `&DbState`, not a bare
+/// `&rusqlite::Connection` — this function's own chain of awaits
+/// (`open_browser`, `listener.await_callback`, `exchange_code_for_
+/// tokens`) would otherwise make ANY `#[tauri::command]` wrapping it
+/// (even indirectly) produce a non-`Send` future, confirmed directly by
+/// registering a throwaway command around the pre-fix signature and
+/// reading the compiler's own error. `conn` is only actually NEEDED at
+/// the very last line (`store_oauth_tokens`) — locked there, briefly,
+/// after every await has already completed.
 #[allow(clippy::too_many_arguments)]
 async fn run_authorization_code_sign_in_via<F, Fut>(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
     bound_origin: &str,
@@ -938,16 +967,19 @@ where
 
     let expiry = crate::secrets::TokenExpiry::from_expires_in(tokens.expires_in);
 
-    crate::secrets::store_oauth_tokens(
-        conn,
-        connection_id,
-        connection_name,
-        bound_origin,
-        &tokens.access_token,
-        tokens.refresh_token.as_deref(),
-        expiry,
-    )
-    .map_err(SignInError::Other)?;
+    {
+        let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
+        crate::secrets::store_oauth_tokens(
+            &conn,
+            connection_id,
+            connection_name,
+            bound_origin,
+            &tokens.access_token,
+            tokens.refresh_token.as_deref(),
+            expiry,
+        )
+        .map_err(SignInError::Other)?;
+    }
 
     eprintln!("[OAUTH] run_authorization_code_sign_in: {} signed in successfully; tokens stored", connection_name);
     Ok(())
@@ -964,7 +996,7 @@ where
 /// by construction).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_authorization_code_sign_in<F, Fut>(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
     bound_origin: &str,
@@ -985,7 +1017,7 @@ where
         .await
         .map_err(SignInError::Other)?;
     run_authorization_code_sign_in_via(
-        conn,
+        db,
         connection_id,
         connection_name,
         bound_origin,
@@ -1027,7 +1059,7 @@ pub(crate) enum NewOAuthSignInOutcome {
 /// run the interactive flow on the SAME listener.
 #[allow(clippy::too_many_arguments)]
 async fn finish_new_oauth_connection<F, Fut>(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
     bound_origin: &str,
@@ -1044,7 +1076,11 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    persist_registration_outcome(conn, connection_id, oauth_meta, &outcome).map_err(SignInError::Other)?;
+    let fresh_oauth_meta = {
+        let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
+        persist_registration_outcome(&conn, connection_id, oauth_meta, &outcome).map_err(SignInError::Other)?;
+        mcp_connections::read_oauth_meta(&conn, connection_id).map_err(SignInError::Other)?.unwrap_or_else(|| oauth_meta.clone())
+    };
     let registration = match &outcome {
         ClientRegistrationOutcome::Dcr(r) | ClientRegistrationOutcome::Cimd(r) => r.clone(),
         ClientRegistrationOutcome::RequiresPastedClientId => {
@@ -1062,12 +1098,8 @@ where
         }
     };
 
-    let fresh_oauth_meta = mcp_connections::read_oauth_meta(conn, connection_id)
-        .map_err(SignInError::Other)?
-        .unwrap_or_else(|| oauth_meta.clone());
-
     run_authorization_code_sign_in_via(
-        conn,
+        db,
         connection_id,
         connection_name,
         bound_origin,
@@ -1093,7 +1125,7 @@ where
 /// and would refuse a mock server's loopback address by construction).
 #[allow(clippy::too_many_arguments)]
 async fn register_new_oauth_connection_via<F, Fut>(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
     bound_origin: &str,
@@ -1116,7 +1148,7 @@ where
     let redirect_uri = listener.redirect_uri();
     let outcome = register_client_via(oauth_meta, &redirect_uri, registration_client).await;
     finish_new_oauth_connection(
-        conn,
+        db,
         connection_id,
         connection_name,
         bound_origin,
@@ -1146,7 +1178,7 @@ where
 /// secret value through its own return type.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn register_new_oauth_connection<F, Fut>(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
     bound_origin: &str,
@@ -1167,7 +1199,7 @@ where
         .await
         .map_err(SignInError::Other)?;
     finish_new_oauth_connection(
-        conn,
+        db,
         connection_id,
         connection_name,
         bound_origin,
@@ -1197,7 +1229,7 @@ where
 /// previously registered.
 #[allow(clippy::too_many_arguments)]
 async fn continue_pasted_oauth_sign_in_via<F, Fut>(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
     bound_origin: &str,
@@ -1214,10 +1246,14 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    register_and_persist_pasted_client(conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone()).map_err(SignInError::Other)?;
+    {
+        let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
+        register_and_persist_pasted_client(&conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone())
+            .map_err(SignInError::Other)?;
+    }
     let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
     run_authorization_code_sign_in_via(
-        conn,
+        db,
         connection_id,
         connection_name,
         bound_origin,
@@ -1236,7 +1272,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn continue_pasted_oauth_sign_in<F, Fut>(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
     bound_origin: &str,
@@ -1256,7 +1292,7 @@ where
         .await
         .map_err(SignInError::Other)?;
     continue_pasted_oauth_sign_in_via(
-        conn,
+        db,
         connection_id,
         connection_name,
         bound_origin,
@@ -1268,6 +1304,57 @@ where
         open_browser,
         cancel_rx,
         FIVE_MINUTES,
+    )
+    .await
+}
+
+/// Piece 7's orchestrator for an EXISTING connection's "Sign in again"
+/// button (design screen 2, `needs_reauth`): unlike a brand-new
+/// connection, a client is ALREADY registered (`oauth_meta.client_id`,
+/// pinned the first time this connection ever signed in) — registration
+/// is never re-run on a re-auth attempt. Re-running DCR here would
+/// register a SECOND client with the authorization server and almost
+/// certainly return a DIFFERENT `client_secret`, silently orphaning
+/// whatever secret is already stored (ruling 3's "one sign-in entry")
+/// without ever revoking the first registration — so this function
+/// reads the existing `client_id`/`client_secret` back and skips
+/// `register_client` entirely, binding only a fresh listener for THIS
+/// attempt's port (RFC 8252 §7.3 is why a different port than the one
+/// originally registered is fine).
+pub(crate) async fn reauth_oauth_connection<F, Fut>(
+    db: &crate::database::DbState,
+    connection_id: &str,
+    connection_name: &str,
+    bound_origin: &str,
+    resource: &str,
+    oauth_meta: &OAuthMeta,
+    open_browser: F,
+    cancel_rx: oneshot::Receiver<()>,
+) -> Result<(), SignInError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let Some(client_id) = oauth_meta.client_id.clone() else {
+        return Err(SignInError::Other("Pane has no registered sign-in client for this connection yet.".to_string()));
+    };
+    let client_secret = {
+        let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
+        crate::secrets::oauth_tokens_for_connection(&conn, connection_id).map_err(SignInError::Other)?.and_then(|b| b.client_secret)
+    };
+    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    run_authorization_code_sign_in(
+        db,
+        connection_id,
+        connection_name,
+        bound_origin,
+        resource,
+        oauth_meta,
+        &client_id,
+        client_secret.as_deref(),
+        listener,
+        open_browser,
+        cancel_rx,
     )
     .await
 }
@@ -1301,8 +1388,14 @@ where
 /// (the string this function used to return, verbatim, had no `{name}`
 /// in it at all — a copy bug this fixes as a side effect of wiring the
 /// real type through).
+///
+/// Takes `&DbState`, not a bare `&rusqlite::Connection` — the same
+/// Send-safety finding `register_and_persist_client`'s own doc comment
+/// names: a `&rusqlite::Connection` held across the `discover().await`
+/// below would make any `#[tauri::command]` wrapping this function
+/// (even indirectly) produce a non-`Send` future.
 async fn ensure_oauth_meta_pinned_via<D, Fut>(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
     discover: D,
@@ -1311,12 +1404,16 @@ where
     D: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<OAuthMeta, mcp_transport::OAuthDiscoveryError>>,
 {
-    if let Some(meta) = mcp_connections::read_oauth_meta(conn, connection_id)? {
-        return Ok(meta);
+    {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        if let Some(meta) = mcp_connections::read_oauth_meta(&conn, connection_id)? {
+            return Ok(meta);
+        }
     }
     match discover().await {
         Ok(meta) => {
-            mcp_connections::write_oauth_meta(conn, connection_id, &meta)?;
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            mcp_connections::write_oauth_meta(&conn, connection_id, &meta)?;
             Ok(meta)
         }
         Err(e) => {
@@ -1330,12 +1427,12 @@ where
 /// address directly (see `ensure_oauth_meta_pinned_via`'s own doc comment
 /// for why this calls `discover_oauth_metadata`, not `probe_capability`).
 pub(crate) async fn ensure_oauth_meta_pinned(
-    conn: &rusqlite::Connection,
+    db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
     address: &str,
 ) -> Result<OAuthMeta, String> {
-    ensure_oauth_meta_pinned_via(conn, connection_id, connection_name, || mcp_transport::discover_oauth_metadata(address, None)).await
+    ensure_oauth_meta_pinned_via(db, connection_id, connection_name, || mcp_transport::discover_oauth_metadata(address, None)).await
 }
 
 // ─── Refresh (build PR 3 piece 5, #553) ───────────────────────────────────
@@ -1381,6 +1478,61 @@ pub(crate) async fn ensure_oauth_meta_pinned(
 // stay out of — so THIS piece wires `recheck_endpoints_at_test` into it
 // directly, sharing the same once-per-launch cap with the refresh
 // trigger via one `OAuthRefreshState`.
+
+/// Piece 7's cancellation side-channel for an in-flight interactive
+/// sign-in attempt (ruling 13's Cancel button, design screen 5):
+/// `connection_oauth_sign_in_start`/`_submit_pasted_client_id`/
+/// `_reauth_start` install a fresh `oneshot::Sender` here right before
+/// awaiting the loopback callback, and the separate
+/// `connection_oauth_sign_in_cancel` command — a different Tauri command
+/// invocation, running concurrently with the still-in-flight one — takes
+/// and fires it. One slot, not a map: the Add-connection dialog and a
+/// connection's "Sign in again" banner are both single, modal flows, so
+/// only one sign-in attempt is ever interactive at a time app-wide; a
+/// second `install()` before the first attempt finishes simply replaces
+/// the slot, which is correct — the first attempt's own listener still
+/// times out on its own five-minute cap regardless of what the slot now
+/// points at, it just can no longer be cancelled early, an acceptable
+/// residual the single-attempt-at-a-time UI never actually exercises.
+#[derive(Default)]
+pub struct PendingOAuthSignIn {
+    cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl PendingOAuthSignIn {
+    /// Installs a fresh cancel channel for a new attempt, returning the
+    /// receiver half to hand to `run_authorization_code_sign_in`.
+    pub(crate) fn install(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.cancel_tx.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Clears the slot once an attempt has concluded (success OR
+    /// failure) — a stale sender left in the slot after its own attempt
+    /// already ended would let a LATER, unrelated cancel click silently
+    /// no-op against a channel nobody is listening on anymore; clearing
+    /// it makes `cancel()`'s `false` return meaningful ("nothing is
+    /// actually in flight") rather than ambiguous.
+    pub(crate) fn clear(&self) {
+        *self.cancel_tx.lock().unwrap() = None;
+    }
+
+    /// Fires the cancel signal for whatever attempt currently holds the
+    /// slot. `true` when something was actually cancelled; `false` when
+    /// no attempt was in flight (a no-op, not an error — the Cancel
+    /// button can be clicked after an attempt already resolved on its
+    /// own, e.g. a race with the five-minute timeout).
+    pub(crate) fn cancel(&self) -> bool {
+        match self.cancel_tx.lock().unwrap().take() {
+            Some(tx) => {
+                let _ = tx.send(());
+                true
+            }
+            None => false,
+        }
+    }
+}
 
 /// Ruling 9's once-per-launch bookkeeping, and the single-flight lock
 /// registry — both deliberately in-memory, not a DB column
@@ -2664,11 +2816,12 @@ mod tests {
         // trip is already proven directly above via
         // `register_via_dcr`/`register_client_via`.
         let oauth_meta = oauth_meta_with(Some(&format!("{}/register", server.url())), true);
-        let outcome = register_and_persist_client(&conn, "c1", &oauth_meta, "http://127.0.0.1:1/callback").await.unwrap();
+        let db = crate::database::DbState::new(conn);
+        let outcome = register_and_persist_client(&db, "c1", &oauth_meta, "http://127.0.0.1:1/callback").await.unwrap();
 
         assert_eq!(outcome, ClientRegistrationOutcome::Cimd(ClientRegistration { client_id: PANE_CIMD_URL.to_string(), client_secret: None }));
         assert!(mock.matched_async().await, "CIMD short-circuits before DCR's endpoint is ever reached (0 hits expected)");
-        let stored = mcp_connections::read_oauth_meta(&conn, "c1").unwrap().unwrap();
+        let stored = mcp_connections::read_oauth_meta(&db.0.lock().unwrap(), "c1").unwrap().unwrap();
         assert_eq!(stored.client_id, Some(PANE_CIMD_URL.to_string()));
     }
 
@@ -2958,8 +3111,9 @@ mod tests {
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
 
+        let db = crate::database::DbState::new(conn);
         let result = run_authorization_code_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -2989,7 +3143,7 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert!(mock.matched_async().await);
 
-        let secret_id: String = conn.query_row("SELECT id FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        let secret_id: String = db.0.lock().unwrap().query_row("SELECT id FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
         let blob = crate::secrets::test_oauth_secret_blob_for(&secret_id).expect("tokens must be stored");
         assert_eq!(blob.access_token, Some("tok-access-1".to_string()));
         assert_eq!(blob.refresh_token, Some("tok-refresh-1".to_string()));
@@ -3018,8 +3172,9 @@ mod tests {
         let issuer = oauth_meta.endpoints.issuer.clone();
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let result = run_authorization_code_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3060,8 +3215,9 @@ mod tests {
         oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let result = run_authorization_code_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3087,7 +3243,7 @@ mod tests {
 
         assert_eq!(result, Err(SignInError::ReplyMismatch));
         assert!(mock.matched_async().await, "zero token requests when iss doesn't match");
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0, "nothing was saved");
     }
 
@@ -3105,8 +3261,9 @@ mod tests {
         oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let result = run_authorization_code_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3133,7 +3290,7 @@ mod tests {
             "ruling 14's exact copy"
         );
         assert!(mock.matched_async().await, "zero token requests must happen when state doesn't match — proven by the mock's own call count, not inferred from the final result alone");
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0, "nothing was saved");
     }
 
@@ -3151,8 +3308,9 @@ mod tests {
         oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let result = run_authorization_code_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3176,7 +3334,7 @@ mod tests {
         assert_eq!(result, Err(SignInError::Refused("access_denied".to_string())));
         assert_eq!(result.unwrap_err().user_message("Riverside"), "Riverside refused the sign-in. Nothing was saved.", "ruling 14's exact copy");
         assert!(mock.matched_async().await, "zero token requests when the authorization server itself refused");
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -3189,8 +3347,9 @@ mod tests {
         let oauth_meta = oauth_meta_with(None, false);
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let result = run_authorization_code_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3212,7 +3371,7 @@ mod tests {
             "Pane couldn't open your browser. Copy this link and open it yourself.",
             "ruling 14's exact copy — no <Name> interpolation in this one"
         );
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0, "nothing was saved — the listener bound in step 1 is simply dropped, never awaited");
     }
 
@@ -3225,8 +3384,9 @@ mod tests {
         let oauth_meta = oauth_meta_with(None, false);
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let result = run_authorization_code_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3250,7 +3410,7 @@ mod tests {
             "Sign-in didn't finish. The 5-minute wait ended before Riverside sent you back. Nothing was saved.",
             "ruling 14's exact copy (the real 5-minute constant lives in `run_authorization_code_sign_in`'s own `FIVE_MINUTES`; this test injects a short one so it doesn't block for 5 real minutes, matching the no-sleep-fake-the-duration convention)"
         );
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -3263,8 +3423,9 @@ mod tests {
         let oauth_meta = oauth_meta_with(None, false);
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let result = run_authorization_code_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3288,7 +3449,7 @@ mod tests {
 
         assert_eq!(result, Err(SignInError::Cancelled));
         assert_eq!(result.unwrap_err().user_message("Riverside"), "You cancelled on Riverside's page. Nothing was saved.", "ruling 14's exact copy");
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -3316,8 +3477,9 @@ mod tests {
         oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let result = run_authorization_code_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3339,7 +3501,7 @@ mod tests {
         .await;
 
         assert_eq!(result, Ok(()));
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1, "ruling 3: the existing row is reused, never duplicated");
         let blob = crate::secrets::test_oauth_secret_blob_for("sec-1").unwrap();
         assert_eq!(blob.client_secret, Some("dcr-secret-abc".to_string()), "ruling 5: a token write must not drop the existing client secret");
@@ -3392,8 +3554,9 @@ mod tests {
         let seen_redirect_uri = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let seen_redirect_uri_clone = seen_redirect_uri.clone();
 
+        let db = crate::database::DbState::new(conn);
         let outcome = register_new_oauth_connection_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3431,7 +3594,7 @@ mod tests {
             live_redirect_uri
         );
 
-        let stored = mcp_connections::read_oauth_meta(&conn, "c1").unwrap().unwrap();
+        let stored = mcp_connections::read_oauth_meta(&db.0.lock().unwrap(), "c1").unwrap().unwrap();
         assert_eq!(stored.client_id, Some("pane-client-1".to_string()));
     }
 
@@ -3446,8 +3609,9 @@ mod tests {
         mcp_connections::write_oauth_meta(&conn, "c1", &oauth_meta).unwrap();
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let outcome = register_new_oauth_connection_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3465,7 +3629,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(outcome, NewOAuthSignInOutcome::RequiresPastedClientId));
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -3494,8 +3658,9 @@ mod tests {
         mcp_connections::write_oauth_meta(&conn, "c1", &oauth_meta).unwrap();
 
         let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
         let result = continue_pasted_oauth_sign_in_via(
-            &conn,
+            &db,
             "c1",
             "Riverside",
             "https://riverside.com",
@@ -3518,8 +3683,93 @@ mod tests {
 
         assert_eq!(result, Ok(()));
         assert!(mock.matched_async().await);
-        let stored = mcp_connections::read_oauth_meta(&conn, "c1").unwrap().unwrap();
+        let stored = mcp_connections::read_oauth_meta(&db.0.lock().unwrap(), "c1").unwrap().unwrap();
         assert_eq!(stored.client_id, Some("pasted-client-1".to_string()), "ruling 12's pasted id must be persisted via the same registration path");
+    }
+
+    // ── reauth_oauth_connection: an EXISTING connection's "Sign in again" ──
+
+    /// Proves re-auth skips registration entirely — the stored client id
+    /// is reused, never re-registered, and no registration mock exists
+    /// at all in this test (a call to one would panic the whole test
+    /// process, since nothing is listening there).
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn reauth_oauth_connection_reuses_the_existing_client_id_and_secret_without_reregistering() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "c1", "https://riverside.com", "dcr-secret-abc")
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::AllOf(vec![
+                mockito::Matcher::UrlEncoded("client_id".into(), "already-registered-client".into()),
+                mockito::Matcher::UrlEncoded("client_secret".into(), "dcr-secret-abc".into()),
+            ]))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mut oauth_meta = oauth_meta_with(None, false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+        oauth_meta.client_id = Some("already-registered-client".to_string());
+        mcp_connections::write_oauth_meta(&conn, "c1", &oauth_meta).unwrap();
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
+        let result = reauth_oauth_connection(
+            &db,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            |auth_url: String| async move {
+                assert_eq!(query_param(&auth_url, "client_id").unwrap(), "already-registered-client");
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state)]));
+                Ok(())
+            },
+            cancel_rx,
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert!(mock.matched_async().await, "the client_secret already stored must be reused on the token exchange");
+        let count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "re-auth must never create a second sign-in entry");
+    }
+
+    #[tokio::test]
+    async fn reauth_oauth_connection_errors_named_when_no_client_id_is_pinned_yet() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        let oauth_meta = oauth_meta_with(None, false); // client_id: None
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let db = crate::database::DbState::new(conn);
+        let result = reauth_oauth_connection(
+            &db,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta,
+            |_auth_url: String| async move {
+                panic!("must never open the browser with no registered client id");
+            },
+            cancel_rx,
+        )
+        .await;
+
+        assert_eq!(result, Err(SignInError::Other("Pane has no registered sign-in client for this connection yet.".to_string())));
     }
 
     // ── ensure_oauth_meta_pinned_via: consuming OAuthRequired's payload ───
@@ -3531,7 +3781,8 @@ mod tests {
         let meta = oauth_meta_with(Some("https://riverside.com/register"), false);
         mcp_connections::write_oauth_meta(&conn, "c1", &meta).unwrap();
 
-        let result = ensure_oauth_meta_pinned_via(&conn, "c1", "Riverside", || async {
+        let db = crate::database::DbState::new(conn);
+        let result = ensure_oauth_meta_pinned_via(&db, "c1", "Riverside", || async {
             panic!("must never re-discover when oauth_meta is already pinned — §41.3: use it, do not re-derive at use time");
         })
         .await
@@ -3547,10 +3798,11 @@ mod tests {
         let meta = oauth_meta_with(Some("https://riverside.com/register"), true);
 
         let discovered = meta.clone();
-        let result = ensure_oauth_meta_pinned_via(&conn, "c1", "Riverside", || async move { Ok(discovered) }).await.unwrap();
+        let db = crate::database::DbState::new(conn);
+        let result = ensure_oauth_meta_pinned_via(&db, "c1", "Riverside", || async move { Ok(discovered) }).await.unwrap();
 
         assert_eq!(result, meta);
-        let stored = mcp_connections::read_oauth_meta(&conn, "c1").unwrap().unwrap();
+        let stored = mcp_connections::read_oauth_meta(&db.0.lock().unwrap(), "c1").unwrap().unwrap();
         assert_eq!(stored, meta, "the discovered metadata must actually be pinned, not just returned to the caller");
     }
 
@@ -3563,14 +3815,15 @@ mod tests {
         let conn = setup_db();
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
 
-        let err = ensure_oauth_meta_pinned_via(&conn, "c1", "Riverside", || async {
+        let db = crate::database::DbState::new(conn);
+        let err = ensure_oauth_meta_pinned_via(&db, "c1", "Riverside", || async {
             Err(mcp_transport::OAuthDiscoveryError::PrmNoAuthorizationServers)
         })
         .await
         .unwrap_err();
 
         assert_eq!(err, "Riverside's sign-in isn't set up the way Pane expects.");
-        assert!(mcp_connections::read_oauth_meta(&conn, "c1").unwrap().is_none(), "nothing is pinned when discovery itself failed");
+        assert!(mcp_connections::read_oauth_meta(&db.0.lock().unwrap(), "c1").unwrap().is_none(), "nothing is pinned when discovery itself failed");
     }
 
     /// The `Blocked` variant's own message passes through verbatim (the
@@ -3582,7 +3835,8 @@ mod tests {
         let conn = setup_db();
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
 
-        let err = ensure_oauth_meta_pinned_via(&conn, "c1", "Riverside", || async {
+        let db = crate::database::DbState::new(conn);
+        let err = ensure_oauth_meta_pinned_via(&db, "c1", "Riverside", || async {
             Err(mcp_transport::OAuthDiscoveryError::Blocked("Pane only connects to https addresses on the public internet.".to_string()))
         })
         .await
