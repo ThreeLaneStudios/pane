@@ -423,4 +423,58 @@ test.describe('#553 sign-in connections — visual (design screens 4-8, Add conn
     await page.waitForSelector('[data-testid="add-connection-oauth-client-id-dialog"]');
     await expect(page).toHaveScreenshot('07-oauth-needs-app-id.png', { fullPage: false });
   });
+
+  test('8. Add connection: connected', async ({ page }) => {
+    // Ruling 3: screen 8 shows a REAL tool count — `connection_oauth_
+    // sign_in_start`'s mocked `Signed` outcome resolves with `tool_
+    // count: 140`, and the `connection_detail` breakdown this screen's
+    // own stats row fetches afterward is seeded to add up to exactly
+    // that (96 reads + 38 acts + 6 deletes), matching the design's own
+    // numbers — never a mock seeded to zero, which would silently hide
+    // the one real gap this piece's own backend session named (reaching
+    // the `Signed` branch live is structurally untestable today; see
+    // this session's own report).
+    const summary = connectionSummary({
+      id: 'c-riverside-new',
+      name: 'Riverside',
+      slug: 'riverside',
+      url: 'https://mcp.riverside.com',
+      origin: 'https://mcp.riverside.com',
+      auth_type: 'oauth',
+      status: 'connected',
+      created_at: '2026-12-03 10:00:00',
+      last_used_at: null,
+      tool_count: 140,
+      oauth_signed_in_at: '2026-12-03 10:00:00',
+      oauth_expires_at: '2026-12-10T12:00:00Z',
+    });
+    await openAddConnectionDialog(page, { oauthStartOutcome: { kind: 'Signed', connection: summary } });
+    // Seeded AFTER `openAddConnectionDialog` (see this describe block's
+    // own header comment) so `ConnectionsPanel`'s already-completed
+    // initial `connections_list` fetch, and the `existingNames` prop it
+    // already handed `AddConnectionFlow`, never see this row — only
+    // `connection_oauth_sign_in_start`'s mocked `Signed` outcome above,
+    // and the later `connection_detail` call below, do.
+    await page.evaluate(
+      (args) => {
+        const t = (window as any).__PANE_SIGNIN_TEST__;
+        t.connections.push(args.summary);
+        t.toolsByConnection[args.summary.id] = args.tools;
+      },
+      {
+        summary,
+        tools: [
+          ...Array.from({ length: 96 }, (_, i) => toolRow('reads', `read_tool_${i}`)),
+          ...Array.from({ length: 38 }, (_, i) => toolRow('acts', `act_tool_${i}`)),
+          ...Array.from({ length: 6 }, (_, i) => toolRow('deletes', `delete_tool_${i}`)),
+        ],
+      },
+    );
+    await submitNameAndAddress(page);
+    await page.waitForSelector('[data-testid="add-connection-oauth-consent-dialog"]');
+    await page.click('[data-testid="add-connection-oauth-start-btn"]');
+    await page.waitForSelector('[data-testid="add-connection-done-dialog"]');
+    await page.waitForSelector("text=You're signed in. Pane found 140 tools.");
+    await expect(page).toHaveScreenshot('08-oauth-connected.png', { fullPage: false });
+  });
 });
