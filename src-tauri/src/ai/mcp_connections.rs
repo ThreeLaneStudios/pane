@@ -804,6 +804,22 @@ where
     }
 }
 
+/// Design screen 5's Cancel button: fires whatever in-flight sign-in
+/// attempt currently holds `PendingOAuthSignIn`'s one slot — installed by
+/// `connection_oauth_sign_in_start`/`connection_oauth_sign_in_submit_
+/// pasted_client_id` right before they await the loopback callback — the
+/// SAME guard those two already use, not a second one. `true` when an
+/// attempt was actually in flight and got cancelled; `false` — a no-op,
+/// not an error — when nothing was (e.g. a stale click after the attempt
+/// already resolved on its own). Closes that attempt's bound listener and
+/// saves nothing (`SignInError::Cancelled`, surfaced by whichever `_via`
+/// function was awaiting it).
+#[tauri::command]
+pub fn connection_oauth_sign_in_cancel(pending: State<'_, mcp_oauth::PendingOAuthSignIn>) -> bool {
+    eprintln!("[CONNECTIONS] connection_oauth_sign_in_cancel called");
+    pending.cancel()
+}
+
 /// Writes discovered tools: insert new ones at the hinted label
 /// (`label_source = 'service'`), and for EXISTING rows, update
 /// description/input_schema/content_hash in place while applying
@@ -2571,5 +2587,133 @@ mod tests {
         assert_eq!(auth_type, "oauth");
         assert!(client_id.is_some(), "endpoints must be pinned even though no client_id was registered");
         assert_eq!(secret_count(&db), 0);
+    }
+
+    // ── connection_oauth_sign_in_cancel (design screen 5's Cancel) ──────────
+
+    /// Red reason: `PendingOAuthSignIn` had no caller at all before this
+    /// piece, so `.cancel()` had never been exercised against a real
+    /// no-op case.
+    #[test]
+    fn connection_oauth_sign_in_cancel_is_a_no_op_when_nothing_is_in_flight() {
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        assert!(!pending.cancel(), "nothing installed yet — must be a no-op, not an error");
+    }
+
+    /// Red reason: before this piece wired `PendingOAuthSignIn` into
+    /// `connection_oauth_sign_in_start_via`, there was no in-flight
+    /// attempt for `connection_oauth_sign_in_cancel` to ever cancel —
+    /// this is the full, real mechanism: the SAME guard both commands
+    /// share. Proves what the piece's own scope requires: (1) the
+    /// listener's bound port is actually released — re-bound
+    /// successfully immediately after cancelling, not merely "the
+    /// function returned an error"; (2) no partial `connections` row
+    /// survives. (NOTE: a second `cancel()` call afterward returning
+    /// `false` here is NOT itself proof `PendingOAuthSignIn::clear()`
+    /// ran — `cancel()`'s own `Option::take()` already empties the slot
+    /// on the firing call, with or without a later `clear()`; confirmed
+    /// by mutation-testing this exact line while writing this test.
+    /// `clear()`'s real job — the slot NOT staying armed with a stale
+    /// sender after an attempt concludes WITHOUT ever being cancelled —
+    /// is the next test below.)
+    #[tokio::test]
+    async fn connection_oauth_sign_in_cancel_releases_the_listener_and_leaves_no_partial_row() {
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = std::sync::Arc::new(mcp_oauth::PendingOAuthSignIn::default());
+        let meta = oauth_meta_cimd();
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<String>();
+
+        let db_clone = crate::database::DbState(db.0.clone());
+        let pending_clone = pending.clone();
+        let handle = tokio::spawn(async move {
+            connection_oauth_sign_in_start_via(
+                &db_clone,
+                "Riverside",
+                "https://riverside.com/mcp",
+                &pending_clone,
+                move |_addr: String| {
+                    let meta = meta.clone();
+                    async move { Ok(meta) }
+                },
+                move |auth_url: String| {
+                    let ready_tx = ready_tx;
+                    async move {
+                        // The browser "opened" successfully; the listener is
+                        // now waiting in `await_callback`'s own `select!`.
+                        // Never fires a callback — this IS the user leaving
+                        // the browser open and clicking Cancel instead.
+                        let _ = ready_tx.send(auth_url);
+                        Ok(())
+                    }
+                },
+            )
+            .await
+        });
+
+        let auth_url = ready_rx.await.unwrap();
+        let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+        let port: u16 = url::Url::parse(&redirect_uri).unwrap().port().unwrap();
+
+        let cancelled = pending.cancel();
+        assert!(cancelled, "a real attempt was in flight — cancel must report it actually cancelled something");
+
+        let result = handle.await.unwrap();
+        assert_eq!(result, Err("You cancelled on Riverside's page. Nothing was saved.".to_string()));
+        assert_eq!(connection_count(&db), 0, "a cancelled brand-new sign-in must leave no partial row");
+
+        // (1) The listener's TcpListener must have been dropped by now —
+        // a fresh bind on the EXACT SAME port must succeed.
+        let rebound = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", port)).await;
+        assert!(rebound.is_ok(), "the cancelled attempt's loopback listener must release its port, not leak it");
+
+        assert!(!pending.cancel(), "cancel() firing is itself idempotent — see this test's own doc comment for why this alone doesn't prove clear() ran");
+    }
+
+    /// Red reason: `connection_oauth_sign_in_start_via` didn't call
+    /// `pending.clear()` at all until this piece wired it — without it,
+    /// an attempt that concludes on its own (here, `Refused`, never
+    /// cancelled) leaves its original `cancel_tx` sitting in the slot.
+    /// `PendingOAuthSignIn::cancel()`'s own `Option::take()` would then
+    /// find THAT stale sender on a later, unrelated click, report `true`
+    /// ("something was cancelled") when nothing was actually in flight
+    /// anymore, and fire into a receiver whose owning future has long
+    /// since been dropped — the exact "dangling oneshot receiver" the
+    /// piece's own scope calls out. This is the test
+    /// `connection_oauth_sign_in_cancel_releases_the_listener_and_leaves_
+    /// no_partial_row` above cannot cover, because firing `cancel()`
+    /// itself already empties the slot regardless of `clear()`.
+    #[tokio::test]
+    async fn connection_oauth_sign_in_cancel_is_a_no_op_after_a_sign_in_concludes_on_its_own() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let meta = oauth_meta_cimd();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(result, Err("Riverside refused the sign-in. Nothing was saved.".to_string()));
+
+        assert!(
+            !pending.cancel(),
+            "an attempt that concluded on its own (Refused, never cancelled) must leave the slot cleared — a later click must not falsely report a cancellation"
+        );
     }
 }

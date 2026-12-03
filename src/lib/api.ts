@@ -554,6 +554,14 @@ export async function connectionOauthSignInStart(name: string, address: string):
   return invoke('connection_oauth_sign_in_start', { name, address });
 }
 
+/** Design screen 5's Cancel button: fires whatever sign-in attempt
+ *  (`connectionOauthSignInStart` or `connectionOauthSignInSubmitPastedClientId`)
+ *  is currently in flight. `true` when something was actually cancelled;
+ *  `false` — a no-op, not an error — when nothing was. */
+export async function connectionOauthSignInCancel(): Promise<boolean> {
+  return invoke('connection_oauth_sign_in_cancel', {});
+}
+
 export async function connectionSetToolLabel(connectionId: string, paneName: string, label: string): Promise<void> {
   return invoke('connection_set_tool_label', { connectionId, paneName, label });
 }
