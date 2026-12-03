@@ -2878,7 +2878,9 @@ mod tests {
         )
         .await;
 
-        assert_eq!(result, Err("Riverside's sign-in isn't set up the way Pane expects.".to_string()));
+        // Ruling 4 (#553, Matt, 2026-12-03): exact malformed-reply copy,
+        // not the old placeholder this test asserted before that ruling.
+        assert_eq!(result, Err("Riverside's sign-in setup didn't answer the way Pane expects. Nothing was saved.".to_string()));
         assert_eq!(connection_count(&db), 0, "a discovery failure must leave no connections row behind");
     }
 

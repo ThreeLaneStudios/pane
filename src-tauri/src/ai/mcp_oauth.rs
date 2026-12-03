@@ -3880,7 +3880,10 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert_eq!(err, "Riverside's sign-in isn't set up the way Pane expects.");
+        // Ruling 4 (#553, Matt, 2026-12-03): `PrmNoAuthorizationServers` is
+        // one of the malformed-reply variants — exact copy, not the old
+        // placeholder this test asserted before that ruling.
+        assert_eq!(err, "Riverside's sign-in setup didn't answer the way Pane expects. Nothing was saved.");
         assert!(mcp_connections::read_oauth_meta(&db.0.lock().unwrap(), "c1").unwrap().is_none(), "nothing is pinned when discovery itself failed");
     }
 

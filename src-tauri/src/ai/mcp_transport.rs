@@ -998,21 +998,48 @@ impl OAuthDiscoveryError {
     /// shipped: `signin-design.html`'s nine screens and Matt's 18 build-PR-3
     /// design rulings sanction exact copy for ruling 14's five interactive-
     /// flow failures and ruling 15's five `needs_reauth` reason lines —
-    /// neither list contains this sentence. It is Reed's own PLACEHOLDER
-    /// suggestion from the scope document, not copy Matt has ever ruled on
-    /// (the `Blocked` branch is the one exception: that string is the
-    /// pre-existing, already-shipped `ADDRESS_NOT_ALLOWED` constant, not
-    /// new wording). Piece 7 wires this method in because the alternative
-    /// — leaving a connect-time discovery failure silently swallowed — is
-    /// a worse, silent-failure outcome than surfacing ALREADY-WRITTEN code
-    /// with unapproved wording; it does not invent anything new. Matt's
-    /// sign-off on this specific sentence (or replacement wording for the
-    /// six non-`Blocked` variants) is still an open question — see the
-    /// piece 7 completion report.
+    /// neither list contained this sentence; it was Reed's own PLACEHOLDER
+    /// suggestion from the scope document, surfaced by piece 7 because the
+    /// alternative — leaving a connect-time discovery failure silently
+    /// swallowed — was a worse, silent-failure outcome than shipping
+    /// ALREADY-WRITTEN code with unapproved wording, flagged as an open
+    /// question rather than invented and left unflagged.
+    ///
+    /// Ruling 4 (#553, Matt, 2026-12-03) replaces that placeholder with
+    /// exact, ruled copy, verbatim — punctuation, capitalisation, wording:
+    /// `Unreachable` ("Pane couldn't reach this address. Check it and try
+    /// again.") for both well-known-candidate-exhaustion variants
+    /// (`PrmUnreachable`/`AsMetadataUnreachable` — a connect/non-2xx
+    /// failure across every URL tried, never an "it answered but wrong"
+    /// case); `Blocked` keeps its own stored message unchanged (the
+    /// pre-existing, already-shipped `ADDRESS_NOT_ALLOWED` constant — it
+    /// was never the unapproved placeholder); every OTHER variant —
+    /// `PrmMalformed`, `PrmNoAuthorizationServers`, `AsMetadataMalformed`,
+    /// and `AsMetadataMissingPkceSupport` — gets the malformed-reply line
+    /// ("<Name>'s sign-in setup didn't answer the way Pane expects.
+    /// Nothing was saved."). Ruling 4's own wording names the first three
+    /// explicitly plus "any other malformed-reply variant"; this reads
+    /// `AsMetadataMissingPkceSupport` (a well-formed JSON reply that is
+    /// simply insufficient — no S256 support) as falling into that same
+    /// catch-all, since the alternative is leaving it on the exact
+    /// placeholder ruling 4 exists to remove — flagged explicitly in this
+    /// piece's own handoff as a reading, not a second ruling, since Matt's
+    /// text did not name this specific variant. Exhaustive match, no
+    /// wildcard, on purpose: a future variant added to this enum must make
+    /// its own deliberate choice here, never silently inherit one bucket
+    /// by default.
     pub fn user_message(&self, name: &str) -> String {
         match self {
             OAuthDiscoveryError::Blocked(msg) => msg.clone(),
-            _ => format!("{}'s sign-in isn't set up the way Pane expects.", name),
+            OAuthDiscoveryError::PrmUnreachable(_) | OAuthDiscoveryError::AsMetadataUnreachable(_) => {
+                "Pane couldn't reach this address. Check it and try again.".to_string()
+            }
+            OAuthDiscoveryError::PrmMalformed(_)
+            | OAuthDiscoveryError::PrmNoAuthorizationServers
+            | OAuthDiscoveryError::AsMetadataMalformed(_)
+            | OAuthDiscoveryError::AsMetadataMissingPkceSupport => {
+                format!("{}'s sign-in setup didn't answer the way Pane expects. Nothing was saved.", name)
+            }
         }
     }
 }
@@ -2260,15 +2287,72 @@ mod tests {
         assert_eq!(result, Err(OAuthDiscoveryError::AsMetadataMissingPkceSupport));
     }
 
+    // ── OAuthDiscoveryError::user_message (ruling 4, #553, Matt,
+    // 2026-12-03 — the exact copy, replacing Reed's unapproved
+    // placeholder: "This service's sign-in isn't set up the way Pane
+    // expects.") Ship these strings verbatim: punctuation, capitalisation,
+    // wording.
+
+    /// Red reason: before this fix, EVERY variant (including `Unreachable`
+    /// and `Blocked`) fell through the old single-sentence placeholder
+    /// `_ => format!("{}'s sign-in isn't set up the way Pane expects.",
+    /// name)` — `PrmUnreachable`/`AsMetadataUnreachable` got the
+    /// malformed-reply wording too, which is wrong (a 404/connect failure
+    /// across every well-known candidate is not "an answer that didn't
+    /// match," it's "Pane never got an answer at all").
     #[test]
-    fn oauth_discovery_error_user_message_interpolates_the_connection_name() {
+    fn oauth_discovery_error_user_message_uses_the_unreachable_copy_for_both_unreachable_variants() {
         assert_eq!(
-            OAuthDiscoveryError::PrmNoAuthorizationServers.user_message("Riverside"),
-            "Riverside's sign-in isn't set up the way Pane expects."
+            OAuthDiscoveryError::PrmUnreachable(vec!["https://riverside.com/.well-known/oauth-protected-resource".to_string()])
+                .user_message("Riverside"),
+            "Pane couldn't reach this address. Check it and try again."
         );
         assert_eq!(
-            OAuthDiscoveryError::AsMetadataMissingPkceSupport.user_message("Team wiki"),
-            "Team wiki's sign-in isn't set up the way Pane expects."
+            OAuthDiscoveryError::AsMetadataUnreachable(vec!["https://riverside.com/.well-known/oauth-authorization-server".to_string()])
+                .user_message("Riverside"),
+            "Pane couldn't reach this address. Check it and try again."
+        );
+    }
+
+    /// Red reason: before this fix, every one of these four variants
+    /// returned the OLD placeholder sentence ("Riverside's sign-in isn't
+    /// set up the way Pane expects.") — this test asserts the NEW exact
+    /// ruling-4 copy instead, verbatim, for all four malformed-reply
+    /// variants named by the ruling plus `AsMetadataMissingPkceSupport`
+    /// (a well-formed-but-insufficient reply, folded into the same
+    /// "didn't answer the way Pane expects" bucket the ruling's own "and
+    /// any other malformed-reply variant" names generically — flagged as
+    /// an explicit reading in this piece's own handoff since Matt's ruling
+    /// text did not name this specific variant).
+    #[test]
+    fn oauth_discovery_error_user_message_uses_the_malformed_reply_copy_for_every_malformed_variant() {
+        for err in [
+            OAuthDiscoveryError::PrmMalformed("couldn't parse the protected-resource metadata: EOF".to_string()),
+            OAuthDiscoveryError::PrmNoAuthorizationServers,
+            OAuthDiscoveryError::AsMetadataMalformed("couldn't parse the authorization server's metadata: EOF".to_string()),
+            OAuthDiscoveryError::AsMetadataMissingPkceSupport,
+        ] {
+            assert_eq!(err.user_message("Riverside"), "Riverside's sign-in setup didn't answer the way Pane expects. Nothing was saved.");
+        }
+        assert_eq!(
+            OAuthDiscoveryError::PrmNoAuthorizationServers.user_message("Team wiki"),
+            "Team wiki's sign-in setup didn't answer the way Pane expects. Nothing was saved.",
+            "<Name> must interpolate per connection, not a fixed string"
+        );
+    }
+
+    /// `Blocked`'s own stored message is the pre-existing, already-shipped
+    /// `ADDRESS_NOT_ALLOWED` constant (ruling 4 names it verbatim too, but
+    /// it was never the unapproved placeholder to begin with) — this
+    /// guards against a future edit accidentally routing it through the
+    /// malformed-reply or unreachable copy instead of returning its own
+    /// stored value unchanged.
+    #[test]
+    fn oauth_discovery_error_user_message_blocked_returns_its_own_stored_message_unchanged() {
+        assert_eq!(
+            OAuthDiscoveryError::Blocked("Pane only connects to https addresses on the public internet.".to_string())
+                .user_message("Riverside"),
+            "Pane only connects to https addresses on the public internet."
         );
     }
 
