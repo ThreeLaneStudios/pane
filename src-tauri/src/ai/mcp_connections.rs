@@ -926,12 +926,42 @@ pub async fn connection_oauth_sign_in_start(
                 app.shell().open(auth_url, None).map_err(|e| format!("couldn't open the browser: {}", e))
             }
         },
+        None,
+        |addr: String, bearer: Option<String>| async move { mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await },
     )
     .await
 }
 
+/// §41 PR 3 correction session (#553, 2026-12-03, Matt): two new
+/// parameters, same injectable shape `discover`/`open_browser` above
+/// already use for this exact function.
+///
+/// `token_client_override: Option<reqwest::Client>` — threaded straight
+/// into `mcp_oauth::register_new_oauth_connection_token_via` (same
+/// `Option<reqwest::Client>` shape/reasoning as `refresh_tokens_for_
+/// dispatch_via`), resolved via the `match` right below instead of
+/// inside that function, so the REAL production call site below
+/// (`None`) is `mcp_oauth::register_new_oauth_connection` ITSELF —
+/// unchanged, not merely "the same function with None passed in" —
+/// `register_new_oauth_connection_token_via` is only ever reached from
+/// here when a test supplies `Some(...)`.
+///
+/// `discover_tools: DT` — the whole tool-discovery step, injected the
+/// same way `discover`/`open_browser` already are. Production's own
+/// call site below passes the EXACT closure `discover_tools_after_sign_
+/// in`'s own body already wraps around `mcp_transport::discover_with_
+/// rmcp` — so `discover_tools_after_sign_in_via` is called directly
+/// below (bypassing that thin wrapper) with byte-for-byte the same
+/// closure, not a re-implementation of it.
+///
+/// Together these are what let `connection_oauth_sign_in_start_via_
+/// signed_reaches_signed_and_runs_tool_discovery` (this file's own test
+/// module) reach a REAL `Signed` outcome against a mock token endpoint
+/// AND observe the discovery mock's own request count — converting
+/// "the `Signed` branch calls discovery" from a code-inspection claim
+/// into an observed fact (#553, 7d791ee's own gap, closed here).
 #[allow(clippy::too_many_arguments)]
-async fn connection_oauth_sign_in_start_via<D, DFut, F, Fut>(
+async fn connection_oauth_sign_in_start_via<D, DFut, F, Fut, DT, DTFut>(
     db: &DbState,
     name: &str,
     address: &str,
@@ -939,12 +969,16 @@ async fn connection_oauth_sign_in_start_via<D, DFut, F, Fut>(
     runtime: &ConnectionRuntimeState,
     discover: D,
     open_browser: F,
+    token_client_override: Option<reqwest::Client>,
+    discover_tools: DT,
 ) -> Result<OAuthSignInOutcome, String>
 where
     D: FnOnce(String) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::OAuthMeta, mcp_transport::OAuthDiscoveryError>>,
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
+    DT: FnOnce(String, Option<String>) -> DTFut,
+    DTFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
     let name = normalize_name(name)?;
     let url = validate_address(address)?;
@@ -1004,8 +1038,18 @@ where
     };
 
     let cancel_rx = pending.install();
-    let outcome =
-        mcp_oauth::register_new_oauth_connection(db, &connection_id, &name, &origin, &resource, &oauth_meta, open_browser, cancel_rx).await;
+    // Item 1 (#553, 2026-12-03 correction session): the ONLY real
+    // production call here is the `None` arm — `mcp_oauth::register_
+    // new_oauth_connection`, unchanged. `Some(...)` (the `_token_via`
+    // arm) is only ever reached by this file's own test for the
+    // `Signed`-reaches-discovery proof.
+    let outcome = match token_client_override {
+        Some(client) => {
+            mcp_oauth::register_new_oauth_connection_token_via(db, &connection_id, &name, &origin, &resource, &oauth_meta, Some(client), open_browser, cancel_rx)
+                .await
+        }
+        None => mcp_oauth::register_new_oauth_connection(db, &connection_id, &name, &origin, &resource, &oauth_meta, open_browser, cancel_rx).await,
+    };
     pending.clear();
 
     match outcome {
@@ -1013,8 +1057,12 @@ where
             clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
             // Ruling 3: screen 8 shows the tool count, so discovery runs
             // BEFORE the summary below is built — never after, and
-            // never a second discovery path.
-            discover_tools_after_sign_in(db, &connection_id, &resource).await?;
+            // never a second discovery path. Calls `_via` directly with
+            // the injected `discover_tools` closure — production's own
+            // call site above passes the SAME closure `discover_tools_
+            // after_sign_in` wraps internally, so this is byte-for-byte
+            // identical to calling that thin wrapper.
+            discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             conn.execute(
                 "UPDATE connections SET status = 'connected', updated_at = datetime('now') WHERE id = ?1",
@@ -3018,6 +3066,8 @@ mod tests {
             &runtime,
             |_addr: String| async { panic!("must never discover when the name is already taken") },
             |_auth_url: String| async { panic!("must never open the browser when the name is already taken") },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
         )
         .await;
 
@@ -3045,6 +3095,8 @@ mod tests {
             &runtime,
             |_addr: String| async { Err(mcp_transport::OAuthDiscoveryError::PrmNoAuthorizationServers) },
             |_auth_url: String| async { panic!("must never open the browser when discovery fails") },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
         )
         .await;
 
@@ -3087,6 +3139,8 @@ mod tests {
                 spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
                 Ok(())
             },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
         )
         .await;
 
@@ -3120,6 +3174,8 @@ mod tests {
                 async move { Ok(meta) }
             },
             |_auth_url: String| async { panic!("the browser must never open when a pasted client id is required") },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
         )
         .await
         .unwrap();
@@ -3180,6 +3236,8 @@ mod tests {
                 async move { Ok(meta) }
             },
             |_auth_url: String| async { panic!("the browser must never open for this test") },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
         )
         .await
         .unwrap();
@@ -3229,6 +3287,8 @@ mod tests {
             &runtime,
             |_addr: String| async { panic!("must never discover while the old row is still live and name-blocked") },
             |_auth_url: String| async { panic!("must never open the browser while the old row is still live and name-blocked") },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
         )
         .await;
 
@@ -3266,6 +3326,8 @@ mod tests {
             &runtime,
             |_addr: String| async { panic!("must never discover — a real connected connection already owns this name") },
             |_auth_url: String| async { panic!("must never open the browser — a real connected connection already owns this name") },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
         )
         .await;
 
@@ -3276,6 +3338,113 @@ mod tests {
         );
         assert_eq!(connection_count(&db), 1, "the connected row must survive untouched");
         assert_eq!(secret_count(&db), 1, "the connected row's own secret must survive untouched");
+    }
+
+    /// §41 PR 3 correction session (#553, 2026-12-03, Matt, ruling 3 of
+    /// that session): the highest-risk unproven claim in this PR —
+    /// Reed's own read was that the `Signed` branch above unconditionally
+    /// calls `discover_tools_after_sign_in`(`_via`) and is the ONLY path
+    /// to `Signed`, but until this correction session that was a
+    /// code-inspection claim plus an `eprintln!` trace (7d791ee), never
+    /// an observed fact — the real `register_new_oauth_connection`'s
+    /// net-guarded, HTTPS-only token client made it impossible to drive
+    /// a REAL `Signed` outcome against a mock in a `cargo test` run.
+    ///
+    /// Proof here is entirely by mock request count, not inspection or a
+    /// log line: `token_mock` proves the token exchange that produces
+    /// `Signed` actually happened; `discovery_probe_mock` proves the
+    /// `discover_tools` closure this test hands to `connection_oauth_
+    /// sign_in_start_via` was actually CALLED by the real `Signed` match
+    /// arm — the closure's own body makes a real HTTP request to this
+    /// mock before returning its canned `DiscoveryResult`, so a request
+    /// landing there is only possible if the production code's own
+    /// `Signed` branch really did invoke it. Screen 8 shows the tool
+    /// count this discovery call populates — this is the test standing
+    /// between that number being real and being decorative.
+    ///
+    /// Red reason (captured before `token_client_override`/`discover_
+    /// tools` existed on this function): calling the production,
+    /// no-override path against this same mock token endpoint fails with
+    /// `mcp_transport::ADDRESS_NOT_ALLOWED`'s own string, "Pane only
+    /// connects to https addresses on the public internet." — the exact
+    /// same net-guard refusal `reauth_oauth_connection_reuses_the_
+    /// existing_client_id_and_secret_without_reregistering` (`mcp_oauth.
+    /// rs`) hit for the same reason, confirmed directly against this
+    /// function's own code path while building this test.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_oauth_sign_in_start_via_signed_reaches_signed_and_runs_tool_discovery() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+
+        let mut server = mockito::Server::new_async().await;
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        // Stands in for the real discovery round trip
+        // (`mcp_transport::discover_with_rmcp`) — this test's own
+        // `discover_tools` closure below hits THIS mock directly, so a
+        // hit here is only possible if the real `Signed` branch actually
+        // called that closure.
+        let discovery_probe_mock = server.mock("GET", "/discovery-probe").with_status(200).expect(1).create_async().await;
+
+        let mut meta = oauth_meta_cimd(); // cimd_supported — no registration mock needed
+        meta.endpoints.token_endpoint = format!("{}/token", server.url());
+        let discovery_probe_url = format!("{}/discovery-probe", server.url());
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            &runtime,
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state)]));
+                Ok(())
+            },
+            Some(reqwest::Client::new()),
+            move |_addr: String, _bearer: Option<String>| async move {
+                // The real proof: an actual network request to the mock,
+                // not a canned return value the test handed itself.
+                reqwest::get(&discovery_probe_url).await.expect("the discovery probe mock must be reachable");
+                Ok(oauth_discovery_result("2026-07-28", &["cut_clip"]))
+            },
+        )
+        .await;
+
+        let connection_id = match result {
+            Ok(OAuthSignInOutcome::Signed { connection }) => connection.id,
+            other => panic!("expected Signed, got {:?}", other),
+        };
+
+        assert!(token_mock.matched_async().await, "the token exchange that produces Signed must actually have happened");
+        assert!(
+            discovery_probe_mock.matched_async().await,
+            "the Signed branch must actually run tool discovery — proven by the discovery mock's own request count, not by inspection"
+        );
+
+        let guard = db.0.lock().unwrap();
+        let (status, protocol_version): (String, Option<String>) = guard
+            .query_row("SELECT status, protocol_version FROM connections WHERE id = ?1", params![connection_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "connected");
+        assert_eq!(protocol_version, Some("2026-07-28".to_string()), "screen 8 needs protocol_version populated, not only the tool count");
+        let tool_count: i64 = guard.query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = ?1", params![connection_id], |r| r.get(0)).unwrap();
+        assert_eq!(tool_count, 1, "the discovered tool must actually be written through the real Signed-branch call, not merely claimed");
     }
 
     // ── connection_oauth_sign_in_cancel (design screen 5's Cancel) ──────────
@@ -3340,6 +3509,8 @@ mod tests {
                         Ok(())
                     }
                 },
+                None,
+                |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
             )
             .await
         });
@@ -3401,6 +3572,8 @@ mod tests {
                 spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
                 Ok(())
             },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
         )
         .await;
         assert_eq!(result, Err("Riverside refused the sign-in. Nothing was saved.".to_string()));
@@ -3796,6 +3969,8 @@ mod tests {
                         Ok(())
                     }
                 },
+                None,
+                |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
             )
             .await
         });
@@ -3940,6 +4115,8 @@ mod tests {
             &runtime,
             |_addr: String| async { Err(mcp_transport::OAuthDiscoveryError::PrmNoAuthorizationServers) },
             |_auth_url: String| async { panic!("must never open the browser when discovery fails") },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
         )
         .await;
         assert!(result.is_err(), "sanity: this is the discovery-failure path");
