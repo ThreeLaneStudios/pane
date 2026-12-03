@@ -6278,6 +6278,127 @@ mod oauth_dispatch_wiring_tests {
             ),
         }
     }
+
+    /// Piece 5's single-flight guarantee (`OAuthRefreshState::lock_for`),
+    /// proven through the REAL dispatch path rather than a unit test of
+    /// `refresh_tokens_for_dispatch` alone: `N` (4) concurrent calls to
+    /// `call_remote_tool_with_oauth_refresh_via`, same `connection_id`,
+    /// same single `OAuthRefreshState` passed to all four, all seeded at
+    /// a near-expiry so every one of them independently decides (before
+    /// any of them has refreshed anything) that it needs a proactive
+    /// refresh. The token endpoint's response carries an artificial
+    /// delay (`with_chunked_body` sleeping the mock server's OWN worker
+    /// thread, not this test's executor) so the race window is real
+    /// rather than an accident of how `tokio::join!` happens to poll —
+    /// every one of the four futures gets a chance to read the SAME
+    /// stale stored refresh token before the first one's request lands.
+    /// `token_mock.expect(1)` is the whole proof: if the single-flight
+    /// lock's post-acquire re-check (`current_refresh_token.as_deref()
+    /// != Some(observed_refresh_token...)`) didn't actually collapse the
+    /// other three callers, this would be 4, not 1.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn d_four_concurrent_calls_on_the_same_connection_produce_exactly_one_token_request() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+
+        let near_expiry = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://riverside.com", &format!("{}/token", server.url()), "access-tok-OLD", "refresh-tok-OLD", near_expiry);
+
+        let token_body = serde_json::json!({"access_token": "access-tok-NEW", "refresh_token": "refresh-tok-NEW", "expires_in": 3600}).to_string();
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            // Artificial delay on the mock server's own worker thread —
+            // widens the race window so all four callers have a real
+            // chance to read the stale refresh token before this
+            // request's response lands, rather than relying on
+            // incidental executor scheduling.
+            .with_chunked_body(move |w| {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                w.write_all(token_body.as_bytes())
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        let _init_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "you are Riverside"}], "isError": false }
+        });
+        let _toolcall_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .create_async()
+            .await;
+
+        let app = make_mock_app();
+        let handle = app.handle();
+        let refresh_state = OAuthRefreshState::default();
+
+        let fire = || {
+            let handle = handle.clone();
+            let db = &db;
+            let refresh_state = &refresh_state;
+            let client = reqwest::Client::new();
+            let mcp_url = format!("{}/mcp", server.url());
+            async move {
+                call_remote_tool_with_oauth_refresh_via(
+                    &handle,
+                    db,
+                    refresh_state,
+                    "c1",
+                    "Riverside",
+                    "oauth",
+                    "https://unused.invalid/mcp",
+                    "whoami",
+                    serde_json::json!({}),
+                    false,
+                    Some((mcp_url, client)),
+                )
+                .await
+            }
+        };
+
+        let (r1, r2, r3, r4) = tokio::join!(fire(), fire(), fire(), fire());
+
+        token_mock.assert_async().await;
+
+        for (i, r) in [r1, r2, r3, r4].into_iter().enumerate() {
+            match r {
+                Ok(result) => assert!(!result.is_error, "call #{} must succeed, not report an error", i),
+                Err(e) => panic!("call #{} expected to succeed, got {:?}", i, e),
+            }
+        }
+    }
 }
 
 /// §4.6.10 item 10 — taint, end-to-end, both halves. Half A: a §4.6.7 error
