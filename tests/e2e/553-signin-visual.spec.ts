@@ -11,19 +11,18 @@ import { getTauriMockScript } from './tauri-mock';
  *
  * **This is the SHARED harness for all nine signin-design.html screens,
  * split across three frontend sessions of piece 7:**
- *   - Session 1 (this one): screens 1-3 (the connections-tab list row
- *     and the per-connection detail states) — this file's own `test()`
- *     blocks below.
- *   - Session 2: screens 4-8 (Add connection's sign-in sub-flow). Add a
- *     new `test()` block per screen to THIS file's existing
- *     `describe` (or a second `describe` in this same file — either is
- *     fine, just don't duplicate the seed/mock machinery below). Extend
- *     `SIGNIN_SETTINGS_SEED`'s mocked `invoke` with whatever NEW
- *     `connection_*` commands the Add-connection oauth sub-flow needs —
- *     none exist as real backend commands yet (session 1 found and
- *     reported this; see the PR body/handoff), so session 2 will also
- *     need to decide, with Matt if this isn't already ruled on, what
- *     the mocked shape of that not-yet-built command surface is.
+ *   - Session 1: screens 1-3 (the connections-tab list row and the
+ *     per-connection detail states) — this file's first `describe`
+ *     block.
+ *   - Session 2 (this one): screens 4-8 (`AddConnectionFlow.svelte`'s
+ *     oauth sub-flow — `connection_probe_address` answering
+ *     `OAuthRequired` through screen 4's consent, screen 5's wait,
+ *     screen 6's failure, screen 7's pasted-client-id pause, and
+ *     screen 8's `Signed` completion). The three commands session 1
+ *     found missing (`connection_oauth_sign_in_start`/`_cancel`/
+ *     `_submit_pasted_client_id`) now exist for real (landed `9210cba`
+ *     through `de45feb`) — this session's own second `describe` block
+ *     below, plus `SIGNIN_SETTINGS_SEED`'s extended mock, drives them.
  *   - Session 3: screen 9 (Disconnect a sign-in connection). Reuses
  *     `connectionSummary()`/`secret()`/`setupSigninSettings()` below
  *     exactly as session 1 does for screens 2-3 — an oauth connection's
@@ -41,7 +40,14 @@ import { getTauriMockScript } from './tauri-mock';
  * other 553 spec's state shape). `addInitScript` only re-runs on
  * navigation, so all per-test behaviour must live in already-injected
  * state the mocked `invoke` reads at call time — never captured in a
- * closure over a `page.evaluate` call's own arguments.
+ * closure over a `page.evaluate` call's own arguments. Screens 4-8's
+ * own tests below follow that same rule: `t.connections`/`t.tools
+ * ByConnection` for a connection the oauth flow is ABOUT to create are
+ * pushed via a mid-test `page.evaluate` (after `ConnectionsPanel` has
+ * already mounted and fetched its own initial `connections_list`, so
+ * the dialog's `existingNames` prop never sees the new row and never
+ * false-positives a name collision), never baked into `setupSigninSettings`'s
+ * own initial seed.
  */
 
 const SIGNIN_SETTINGS_SEED = `
@@ -54,6 +60,20 @@ const SIGNIN_SETTINGS_SEED = `
       toolsByConnection: {},
       activityByConnection: {},
       reauthError: null, // string -> connection_reauth_oauth rejects with this message
+
+      // Screens 4-8 (piece 7 session 2, #553): AddConnectionFlow's oauth
+      // sub-flow. \`connection_check_name_and_address\` and
+      // \`connection_probe_address\` are the SAME two step-1 calls the
+      // api_key path already drives (session 1 never needed them —
+      // screens 1-3 never open AddConnectionFlow at all).
+      checkNameAndAddressError: null, // string -> connection_check_name_and_address rejects with this
+      probeOutcome: 'OAuthRequired', // connection_probe_address's return value
+      oauthStartOutcome: null, // { kind: 'Signed', connection } | { kind: 'RequiresPastedClientId', connection_id }
+      oauthStartError: null, // string -> connection_oauth_sign_in_start rejects with this (ruling 14/4's exact copy)
+      oauthStartNeverResolves: false, // screen 5: leaves the call pending so the waiting screen holds still for its screenshot
+      oauthCancelCalled: false, // set true by the mock when connection_oauth_sign_in_cancel fires — proves screen 5's Cancel reaches the command
+      oauthSubmitError: null, // string -> connection_oauth_sign_in_submit_pasted_client_id rejects with this
+      oauthSubmitConnection: null, // ConnectionSummary -> connection_oauth_sign_in_submit_pasted_client_id resolves with this
     };
 
     function summaryFor(c) { return c; }
@@ -108,6 +128,39 @@ const SIGNIN_SETTINGS_SEED = `
 
       if (cmd === 'connection_mark_tools_reviewed') return null;
 
+      // Screens 4-8 (piece 7 session 2, #553). \`connection_check_name_
+      // and_address\`/\`connection_probe_address\` mirror the real step-1
+      // gate \`AddConnectionFlow.svelte\` already calls before ever
+      // reaching screen 4.
+      if (cmd === 'connection_check_name_and_address') {
+        if (t.checkNameAndAddressError) throw t.checkNameAndAddressError;
+        return null;
+      }
+
+      if (cmd === 'connection_probe_address') return t.probeOutcome;
+
+      // Design screens 4-8's whole sub-flow start (screen 4's "Sign in
+      // with your browser"). \`oauthStartNeverResolves\` models screen 5's
+      // own real shape — this is one long await on the real command, not
+      // a polled status — by returning a promise the test never
+      // resolves, so the waiting screen's own screenshot is taken while
+      // genuinely pending, not merely before a resolved mock settles.
+      if (cmd === 'connection_oauth_sign_in_start') {
+        if (t.oauthStartNeverResolves) return new Promise(() => {});
+        if (t.oauthStartError) throw t.oauthStartError;
+        return t.oauthStartOutcome;
+      }
+
+      if (cmd === 'connection_oauth_sign_in_cancel') {
+        t.oauthCancelCalled = true;
+        return true;
+      }
+
+      if (cmd === 'connection_oauth_sign_in_submit_pasted_client_id') {
+        if (t.oauthSubmitError) throw t.oauthSubmitError;
+        return t.oauthSubmitConnection;
+      }
+
       return originalInvoke(cmd, args);
     };
   })();
@@ -153,6 +206,22 @@ function connectionSummary(overrides: Record<string, unknown> = {}) {
     oauth_signed_in_at: '2026-11-23 10:00:00',
     oauth_expires_at: '2026-11-30T12:00:00Z',
     ...overrides,
+  };
+}
+
+/** A minimal `ConnectionToolRow` — screen 8's stats row only ever reads
+ *  `.label` (`completeWithSummary`, `AddConnectionFlow.svelte`), so the
+ *  other fields are filled with harmless placeholders rather than
+ *  omitted, keeping the shape honest for anything that later reads it. */
+function toolRow(label: 'reads' | 'acts' | 'deletes', remoteName: string) {
+  return {
+    remote_name: remoteName,
+    pane_name: remoteName,
+    description: '',
+    label,
+    label_source: 'default',
+    enabled: true,
+    changed: false,
   };
 }
 
@@ -266,4 +335,37 @@ test.describe('#553 sign-in connections — visual (design screens 1-3)', () => 
     await page.waitForSelector('text=This service didn\'t list any tools. Press Test to check again.');
     await expect(page).toHaveScreenshot('03-signed-in.png', { fullPage: false });
   });
+});
+
+/** Screens 4-8 (piece 7 session 2, #553): `AddConnectionFlow.svelte`'s
+ *  oauth sub-flow, entered from an empty connections list's own "Add
+ *  connection" button (`add-connection-btn-empty` — the SAME element
+ *  `553-connections-visual.spec.ts`'s screens 9-13 already open from).
+ *  1280x900, matching every api_key-path Add-connection screen in that
+ *  same sibling spec, NOT `signin-design.html`'s own 520px mockup frame
+ *  — `AddConnectionFlow.svelte` is one real, fixed-position dialog over
+ *  whatever Settings page is behind it, same as the api_key screens
+ *  already committed under that sibling spec's baselines; there is no
+ *  separate 520px-isolated rendering mode to match instead. */
+async function openAddConnectionDialog(page: Page, seed: Partial<Record<string, unknown>> = {}) {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await setupSigninSettings(page, { connections: [], secrets: [], probeOutcome: 'OAuthRequired', ...seed });
+  await page.click('[data-testid="add-connection-btn-empty"]');
+  await page.waitForSelector('[data-testid="add-connection-dialog"]');
+}
+
+async function submitNameAndAddress(page: Page, name = 'Riverside', address = 'https://mcp.riverside.com') {
+  await page.fill('[data-testid="add-connection-name-input"]', name);
+  await page.fill('[data-testid="add-connection-address-input"]', address);
+  await page.click('[data-testid="add-connection-continue-btn"]');
+}
+
+test.describe('#553 sign-in connections — visual (design screens 4-8, Add connection oauth sub-flow)', () => {
+  test('4. Add connection: this service uses sign-in', async ({ page }) => {
+    await openAddConnectionDialog(page);
+    await submitNameAndAddress(page);
+    await page.waitForSelector('[data-testid="add-connection-oauth-consent-dialog"]');
+    await expect(page).toHaveScreenshot('04-oauth-uses-sign-in.png', { fullPage: false });
+  });
+
 });
