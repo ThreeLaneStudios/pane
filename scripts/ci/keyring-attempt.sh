@@ -70,7 +70,29 @@ COLLECTION_PATH="/org/freedesktop/secrets/aliases/default"
 PID_FILE="${KEYRING_ATTEMPT_PID_FILE:-/tmp/keyring-attempt-daemon.pid}"
 
 daemon_count() {
-  pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' '
+  # `|| true` is load-bearing, not decoration -- diagnosed against a real
+  # failed run (#598 CI run 47164739416 attempt 1, job 144461597691):
+  # under this script's own `set -euo pipefail`, `pgrep`'s documented
+  # exit status of 1 when it finds NO matching process -- i.e. the
+  # correct, expected count==0 reading on a clean runner, confirmed by
+  # that same job's job-start diagnostic step printing "0" for this exact
+  # pgrep -- becomes, under pipefail, the exit status of the whole
+  # `pgrep | wc -l | tr -d ' '` pipeline (wc/tr both succeed, so pipefail
+  # surfaces pgrep's own nonzero code). `before_count="$(daemon_count)"`
+  # is a bare assignment, not inside an if/&&/||/!-guarded context, so
+  # errexit kills the script on that assignment BEFORE the explicit
+  # `[ "$before_count" -ne 0 ]` refusal check below ever runs -- silently,
+  # with none of this script's own named error messages printed (matches
+  # the observed log exactly: nothing between the "bootstrap" echo and
+  # the generic `must` wrapper's failure line). This is a shell-plumbing
+  # bug in how the count is computed, not a defect in the refusal check
+  # itself: the check's own logic (refuse when count != 0, pass when
+  # count == 0) is correct and unchanged by this fix. `|| true` only
+  # stops "found nothing" from being mistaken for "this function failed"
+  # -- the printed count is unaffected, so every numeric comparison below
+  # (`-ne 0`, `-eq 1`, `-eq 0`) still sees the real value in all cases,
+  # including the genuinely-bad-state case this guard exists to catch.
+  pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true
 }
 
 start() {
