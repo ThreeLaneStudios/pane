@@ -582,9 +582,9 @@ impl TokenExpiry {
     /// `None` for either reason it should not. Piece 7 calls this rather
     /// than matching the enum directly when it renders the line, so a
     /// third reason to omit it never needs a second matching call site.
-    /// No production caller yet (piece 7 is the one that renders ruling
-    /// 10's line) — exercised directly by this module's own tests.
-    #[allow(dead_code)]
+    /// Piece 7 wiring (#553): `connection_detail_impl` (`mcp_connections.rs`)
+    /// is the production caller, for screens 2-3's "sign-in ended on"/
+    /// "Sign-in lasts until" dates.
     pub(crate) fn render_date(&self) -> Option<&str> {
         match self {
             TokenExpiry::At(date) => Some(date.as_str()),

@@ -533,6 +533,14 @@ export async function connectionRebindKey(connectionId: string, value: string): 
   return invoke('connection_rebind_key', { connectionId, value });
 }
 
+/** Design screen 2's "Sign in again" button (piece 7, #553): opens the
+ *  system browser and awaits the pinned-client re-auth flow end to end
+ *  (the backend's own `reauth_oauth_connection`, capped at 5 minutes).
+ *  No cancel affordance — no design screen specifies one for this flow. */
+export async function connectionReauthOauth(connectionId: string): Promise<ConnectionSummary> {
+  return invoke('connection_reauth_oauth', { connectionId });
+}
+
 export async function connectionSetToolLabel(connectionId: string, paneName: string, label: string): Promise<void> {
   return invoke('connection_set_tool_label', { connectionId, paneName, label });
 }

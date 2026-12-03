@@ -38,9 +38,10 @@
     connectionSetToolLabel,
     connectionSetToolEnabled,
     connectionRebindKey,
+    connectionReauthOauth,
   } from '$lib/api';
   import type { ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
-  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, type QuickFilter } from '$lib/connectionsHelpers';
+  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, type QuickFilter } from '$lib/connectionsHelpers';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
@@ -89,6 +90,15 @@
   let reenterKeyError = $state<string | null>(null);
   let reenterKeySaving = $state(false);
 
+  // Sign in again (screen 2's button, oauth connections only). No design
+  // screen specifies a waiting/cancel dialog for this flow (unlike the
+  // Add-connection flow's own screens 4-6) — the button disables and
+  // relabels itself for the one `await`, matching the existing `testing`
+  // pattern above, and a failure surfaces inline on this same banner
+  // rather than inventing a second dialog.
+  let reauthing = $state(false);
+  let reauthError = $state<string | null>(null);
+
   $effect(() => {
     void load();
   });
@@ -116,6 +126,21 @@
       console.error('[ConnectionDetail] connectionTest failed:', e);
     } finally {
       testing = false;
+    }
+  }
+
+  async function runReauth() {
+    if (reauthing) return;
+    reauthing = true;
+    reauthError = null;
+    try {
+      await connectionReauthOauth(connectionId);
+      await load();
+    } catch (e) {
+      reauthError = e instanceof Error ? e.message : String(e);
+      console.error('[ConnectionDetail] connectionReauthOauth failed:', e);
+    } finally {
+      reauthing = false;
     }
   }
 
@@ -339,7 +364,11 @@
         </div>
         <div class="conn-url">{detail.summary.url}</div>
         <div class="conn-meta">
-          {#if detail.summary.secret_name}Key: {detail.summary.secret_name} · {/if}Connected {formatDate(detail.summary.created_at)} · {lastUsedPhrase(detail.summary.last_used_at)}
+          {#if detail.summary.auth_type === 'oauth'}
+            {oauthMetaLine(detail.summary)}
+          {:else}
+            {#if detail.summary.secret_name}Key: {detail.summary.secret_name} · {/if}Connected {formatDate(detail.summary.created_at)} · {lastUsedPhrase(detail.summary.last_used_at)}
+          {/if}
         </div>
       </div>
       <div class="header-actions">
@@ -369,7 +398,16 @@
     </div>
 
     {#if showBanner}
-      {#if detail.summary.status === 'needs_reauth'}
+      {#if detail.summary.status === 'needs_reauth' && detail.summary.auth_type === 'oauth'}
+        <div class="status-banner amber" data-testid="needs-reauth-banner">
+          <div class="min0">
+            <div class="banner-title amber-text">Sign in again</div>
+            <div class="banner-desc amber-sub">{oauthNeedsReauthBannerBody(detail.summary)}</div>
+            {#if reauthError}<div class="field-error" role="alert" data-testid="reauth-error">{reauthError}</div>{/if}
+          </div>
+          <button class="primary-btn" onclick={runReauth} disabled={reauthing} data-testid="sign-in-again-btn">{reauthing ? 'Signing in…' : 'Sign in again'}</button>
+        </div>
+      {:else if detail.summary.status === 'needs_reauth'}
         <div class="status-banner amber" data-testid="needs-reauth-banner">
           <div class="min0">
             <div class="banner-title amber-text">Re-enter the key</div>

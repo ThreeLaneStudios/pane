@@ -21,6 +21,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tauri::State;
+// Piece 7 wiring (#553): `connection_reauth_oauth`'s own browser-opening
+// closure, matching `attachments.rs`'s `open_attachment_externally`
+// convention (the one other place this codebase shells out to the OS
+// default handler) — no second convention for "open this in the user's
+// browser".
+use tauri_plugin_shell::ShellExt;
 use uuid::Uuid;
 
 const MAX_NAME_LENGTH: usize = 80;
@@ -62,6 +68,29 @@ pub struct ConnectionSummary {
     pub secret_name: Option<String>,
     pub tool_count: i64,
     pub changed_tool_count: i64,
+    /// Piece 7 wiring (#553, design screens 2-3): when `auth_type` is
+    /// `oauth`, the connection's own sign-in entry's `updated_at` — the
+    /// last time `store_oauth_tokens` wrote to it, by either the original
+    /// sign-in or any later re-auth/refresh. A plain DB column (never a
+    /// keychain read), so `connections_list_impl`'s one query already
+    /// produces it for every row at no extra cost — `NULL` for an
+    /// `api_key`/`none` connection or an `oauth` one with no sign-in entry
+    /// yet (the SQL `CASE` below, not a second query).
+    pub oauth_signed_in_at: Option<String>,
+    /// Piece 7 wiring: ruling 10's "Sign-in lasts until <date>" line
+    /// (screen 3) needs the stored token expiry, which lives inside the
+    /// keychain-encrypted `oauth` blob — `TokenExpiry::render_date()`'s own
+    /// doc comment names this exact field as its first production caller.
+    /// Unlike `oauth_signed_in_at` above, this is NOT populated by
+    /// `connections_list_impl` (a keychain read per row on every list
+    /// fetch would be wasteful, and no design screen in 1-3 shows this on
+    /// the LIST): always `None` from the list, populated only by
+    /// `connection_detail_impl` for an `oauth` connection, via the same
+    /// sanctioned `secrets::oauth_tokens_for_connection` reader
+    /// `stored_access_token_expiry` (`mcp_oauth.rs`) already uses for the
+    /// dispatch-side proactive-refresh check — never a second, divergent
+    /// keychain read.
+    pub oauth_expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -260,7 +289,8 @@ fn connections_list_impl(
         .prepare(
             "SELECT c.id, c.name, c.slug, c.url, c.origin, c.auth_type, c.enabled, c.status,
                     c.last_error, c.created_at, c.last_used_at, s.name,
-                    (SELECT COUNT(*) FROM connection_tools ct WHERE ct.connection_id = c.id)
+                    (SELECT COUNT(*) FROM connection_tools ct WHERE ct.connection_id = c.id),
+                    CASE WHEN c.auth_type = 'oauth' THEN s.updated_at ELSE NULL END
              FROM connections c
              LEFT JOIN secrets s ON s.connection_id = c.id
              ORDER BY c.created_at DESC, c.id DESC",
@@ -284,6 +314,8 @@ fn connections_list_impl(
                 secret_name: row.get(11)?,
                 tool_count: row.get(12)?,
                 changed_tool_count: 0,
+                oauth_signed_in_at: row.get(13)?,
+                oauth_expires_at: None,
             })
         })
         .map_err(|e| format!("connections_list: query failed: {}", e))?
@@ -372,6 +404,20 @@ fn connection_detail_impl(
         .find(|c| c.id == connection_id)
         .ok_or_else(|| "Connection not found.".to_string())?;
     summary.changed_tool_count = changed_pane_names.len() as i64;
+
+    // Piece 7 wiring, design screens 2-3: the stored expiry lives inside
+    // the keychain-encrypted blob, so this is the one place (detail, not
+    // list) that pays for the keychain read — via the same sanctioned
+    // `oauth_tokens_for_connection` reader `mcp_oauth.rs`'s own
+    // `stored_access_token_expiry`/`last_known_expiry_in_the_past` already
+    // use, never a second, divergent read. `render_date()` collapses
+    // `NotStated`/`Unknown` to `None` on purpose (ruling 10) — screen 2's
+    // `needs_reauth` banner and screen 3's "Sign-in lasts until" line both
+    // treat an absent date as "nothing to show," never as an error.
+    if summary.auth_type == "oauth" {
+        summary.oauth_expires_at = crate::secrets::oauth_tokens_for_connection(conn, connection_id)?
+            .and_then(|blob| blob.expiry.render_date().map(|s| s.to_string()));
+    }
 
     let mut stmt = conn
         .prepare(
@@ -1034,6 +1080,98 @@ pub async fn connection_rebind_key(
     .map_err(|e| format!("connection_rebind_key: update failed: {}", e))?;
     let all_changed = accumulate_changed_tools(&runtime, &connection_id, newly_changed)?;
     connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
+}
+
+/// Design screen 2's "Sign in again" button, for an existing `oauth`
+/// connection in `needs_reauth`. No design screen specifies a waiting/
+/// cancel dialog for this flow (unlike the brand-new-connection flow's
+/// screens 4-6, a different session's scope) — the same kind of gap
+/// `connection_rebind_key`'s own doc comment names for screen 4's button,
+/// resolved the same way: the least invented thing, not a stand-in
+/// screen. This command holds its own `cancel_tx` for the whole call and
+/// never exposes a way to send on it, so there is no Cancel affordance;
+/// the wait still ends on its own at `reauth_oauth_connection`'s 5-minute
+/// cap. The frontend shows a disabled, relabelled button for the
+/// duration of this one `await` — see `ConnectionDetail.svelte`.
+///
+/// Split into this thin command and `connection_reauth_oauth_via` below
+/// (same `_via` seam shape every orchestrator in `mcp_oauth.rs` already
+/// uses) so a test can inject a fake `open_browser` instead of actually
+/// shelling out — `tauri_plugin_shell::ShellExt::open` is only ever
+/// called from this wrapper, matching `attachments.rs`'s own convention
+/// (`open_attachment_externally`), per `run_authorization_code_sign_in_
+/// via`'s own doc comment naming this exact convention as what "piece 7"
+/// should use.
+#[tauri::command]
+pub async fn connection_reauth_oauth(
+    app: tauri::AppHandle,
+    connection_id: String,
+    db: State<'_, DbState>,
+) -> Result<ConnectionSummary, String> {
+    eprintln!("[CONNECTIONS] connection_reauth_oauth called with: connection_id={}", connection_id);
+    connection_reauth_oauth_via(db.inner(), &connection_id, move |auth_url: String| {
+        let app = app.clone();
+        async move {
+            #[allow(deprecated)]
+            app.shell().open(auth_url, None).map_err(|e| format!("couldn't open the browser: {}", e))
+        }
+    })
+    .await
+}
+
+async fn connection_reauth_oauth_via<F, Fut>(
+    db: &DbState,
+    connection_id: &str,
+    open_browser: F,
+) -> Result<ConnectionSummary, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let (name, url, origin, auth_type) = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        conn.query_row(
+            "SELECT name, url, origin, auth_type FROM connections WHERE id = ?1",
+            params![connection_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+        )
+        .map_err(|_| "Connection not found.".to_string())?
+    };
+    if auth_type != "oauth" {
+        return Err("This connection doesn't use sign-in.".to_string());
+    }
+    let oauth_meta = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        read_oauth_meta(&conn, connection_id)?
+            .ok_or_else(|| "Pane has no pinned sign-in details for this connection yet.".to_string())?
+    };
+
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let result = mcp_oauth::reauth_oauth_connection(
+        db,
+        connection_id,
+        &name,
+        &origin,
+        &url,
+        &oauth_meta,
+        open_browser,
+        cancel_rx,
+    )
+    .await;
+
+    if let Err(e) = result {
+        eprintln!("[CONNECTIONS] connection_reauth_oauth: sign-in failed for {}: {:?}", connection_id, e);
+        let conn = db.0.lock().map_err(|lock_err| format!("DB lock error: {}", lock_err))?;
+        conn.execute(
+            "UPDATE connections SET status = 'needs_reauth', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![e.user_message(&name), connection_id],
+        )
+        .map_err(|db_err| format!("connection_reauth_oauth: update failed: {}", db_err))?;
+        return Err(e.user_message(&name));
+    }
+
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
 }
 
 // ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────
@@ -1926,5 +2064,189 @@ mod tests {
         let changed_tools = runtime.changed_tools.lock().unwrap();
         assert!(!changed_tools.contains_key("c1"), "reviewed connection must be cleared");
         assert!(changed_tools.contains_key("c2"), "an unrelated connection's changed set must survive");
+    }
+
+    // ── oauth_signed_in_at / oauth_expires_at (design screens 2-3) ─────
+
+    #[test]
+    fn connections_list_impl_leaves_oauth_signed_in_at_null_for_an_api_key_connection() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        crate::secrets::bind_secret_to_connection(&conn, "sec-1", "GitHub key", "c1", "https://api.github.com", "ghp_exampleexample1").unwrap();
+        let rows = connections_list_impl(&conn, None).unwrap();
+        assert_eq!(rows[0].oauth_signed_in_at, None, "an api_key connection's own bound-secret updated_at must never surface as a sign-in date");
+    }
+
+    #[test]
+    fn connections_list_impl_reads_oauth_signed_in_at_from_the_bound_secrets_row() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        conn.execute(
+            "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at)
+             VALUES ('sec-1', 'Riverside sign-in', 'oauth', 'c1', 'https://riverside.com', '2026-11-23 10:00:00', '2026-11-23 10:00:00')",
+            [],
+        )
+        .unwrap();
+        let rows = connections_list_impl(&conn, None).unwrap();
+        assert_eq!(rows[0].oauth_signed_in_at, Some("2026-11-23 10:00:00".to_string()));
+    }
+
+    #[test]
+    fn connection_detail_impl_leaves_oauth_expires_at_null_for_an_api_key_connection() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        crate::secrets::bind_secret_to_connection(&conn, "sec-1", "GitHub key", "c1", "https://api.github.com", "ghp_exampleexample1").unwrap();
+        let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
+        assert_eq!(detail.summary.oauth_expires_at, None);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn connection_detail_impl_reads_oauth_expires_at_from_the_keychain_blob_when_known() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(
+            &conn,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "access-tok-1",
+            None,
+            crate::secrets::TokenExpiry::At("2026-12-09T00:00:00Z".to_string()),
+        )
+        .unwrap();
+        let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
+        assert_eq!(detail.summary.oauth_expires_at, Some("2026-12-09T00:00:00Z".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn connection_detail_impl_leaves_oauth_expires_at_null_when_the_service_never_stated_one() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", None, crate::secrets::TokenExpiry::NotStated).unwrap();
+        let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
+        assert_eq!(detail.summary.oauth_expires_at, None, "ruling 10: NotStated/Unknown must render as nothing to show, never an error");
+    }
+
+    // ── connection_reauth_oauth_via (design screen 2's "Sign in again") ──────
+
+    fn oauth_meta_for_test() -> mcp_transport::OAuthMeta {
+        mcp_transport::OAuthMeta {
+            endpoints: mcp_transport::PinnedOAuthEndpoints {
+                issuer: "https://riverside.com".to_string(),
+                authorization_endpoint: "https://riverside.com/authorize".to_string(),
+                token_endpoint: "https://riverside.com/token".to_string(),
+                registration_endpoint: None,
+                revocation_endpoint: None,
+            },
+            client_id: Some("already-registered-client".to_string()),
+            scopes: vec!["mcp:read".to_string()],
+            cimd_supported: false,
+        }
+    }
+
+    fn query_param(url_str: &str, key: &str) -> Option<String> {
+        url::Url::parse(url_str).ok()?.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
+    }
+
+    fn build_callback_query(pairs: &[(&str, &str)]) -> String {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in pairs {
+            serializer.append_pair(k, v);
+        }
+        serializer.finish()
+    }
+
+    /// Same simulated-browser shape `mcp_oauth.rs`'s own
+    /// `spawn_fake_callback` uses — not re-exported from there (its test
+    /// module is private), so this is a second, intentionally identical
+    /// copy scoped to this file's own tests.
+    fn spawn_fake_callback(redirect_uri: String, query: String) {
+        tokio::spawn(async move {
+            let _ = reqwest::Client::new().get(format!("{}?{}", redirect_uri, query)).send().await;
+        });
+    }
+
+    #[tokio::test]
+    async fn connection_reauth_oauth_via_errors_when_connection_not_found() {
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let result = connection_reauth_oauth_via(&db, "missing", |_: String| async { panic!("must never open the browser for a connection that doesn't exist") }).await;
+        assert_eq!(result, Err("Connection not found.".to_string()));
+    }
+
+    #[tokio::test]
+    async fn connection_reauth_oauth_via_errors_when_the_connection_is_not_oauth() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "needs_reauth"); // auth_type 'api_key'
+        let db = DbState::new(conn);
+        let result = connection_reauth_oauth_via(&db, "c1", |_: String| async { panic!("must never open the browser for a non-oauth connection") }).await;
+        assert_eq!(result, Err("This connection doesn't use sign-in.".to_string()));
+    }
+
+    #[tokio::test]
+    async fn connection_reauth_oauth_via_errors_when_no_oauth_meta_is_pinned_yet() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        let db = DbState::new(conn);
+        let result = connection_reauth_oauth_via(&db, "c1", |_: String| async { panic!("must never open the browser with nothing pinned") }).await;
+        assert_eq!(result, Err("Pane has no pinned sign-in details for this connection yet.".to_string()));
+    }
+
+    /// NOTE on coverage: a genuine happy-path test (a well-formed
+    /// callback carrying a real `code`, driving all the way through to a
+    /// stored token) is not reachable from THIS module's tests at all
+    /// right now — confirmed a pre-existing, already-merged defect while
+    /// writing this test, not something this session introduces or can
+    /// fix within "wiring" scope. See the PR body / handoff's stop-and-
+    /// report finding: `reauth_oauth_connection` (`mcp_oauth.rs`) has no
+    /// `_via` test seam (unlike every sibling orchestrator in that file)
+    /// and calls `mcp_transport::open_guarded_connection` on the token
+    /// endpoint directly, which hard-rejects any non-`https` scheme —
+    /// so a local mockito server (plain HTTP) can never reach the token
+    /// exchange. `mcp_oauth.rs`'s own existing unit test for this exact
+    /// function, `reauth_oauth_connection_reuses_the_existing_client_id_
+    /// and_secret_without_reregistering`, fails for the identical reason
+    /// on this branch's unmodified HEAD (confirmed via `git stash`
+    /// before writing any of this file's new tests) — not a flake, not
+    /// #599, a deterministic red test already on `main`. The three
+    /// error-path tests above and the `Refused` test below exercise
+    /// every line of this function's own new code (DB lookup, auth_type
+    /// gate, oauth_meta gate, and the failure write-back) without
+    /// needing the token exchange to ever run — `Refused` is returned
+    /// by `reauth_oauth_connection` before `exchange_code_for_tokens` is
+    /// ever called, so it is NOT blocked by this gap.
+
+    #[tokio::test]
+    async fn connection_reauth_oauth_via_writes_needs_reauth_and_last_error_when_the_service_refuses() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "c1", "https://riverside.com", "dcr-secret-abc").unwrap();
+        write_oauth_meta(&conn, "c1", &oauth_meta_for_test()).unwrap();
+
+        let db = DbState::new(conn);
+        let result = connection_reauth_oauth_via(&db, "c1", |auth_url: String| async move {
+            let state = query_param(&auth_url, "state").unwrap();
+            let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+            spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
+            Ok(())
+        })
+        .await;
+
+        assert_eq!(result, Err("Riverside refused the sign-in. Nothing was saved.".to_string()));
+
+        let (status, last_error): (String, Option<String>) =
+            db.0.lock().unwrap().query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "needs_reauth");
+        assert_eq!(last_error, Some("Riverside refused the sign-in. Nothing was saved.".to_string()));
     }
 }

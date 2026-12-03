@@ -128,6 +128,18 @@ export interface ConnectionSummary {
   secret_name: string | null;
   tool_count: number;
   changed_tool_count: number;
+  /** Piece 7 (#553): the oauth connection's own sign-in entry's last
+   *  write (original sign-in or any later re-auth/refresh) — `null` for
+   *  `api_key`/`none`, or for an `oauth` connection with no sign-in
+   *  entry yet. Design screens 2-3's "Signed in <date>" line. */
+  oauth_signed_in_at: string | null;
+  /** Piece 7 (#553): the stored token expiry (ruling 10), populated only
+   *  by `connection_detail` (never `connections_list` — it costs a
+   *  keychain read). Design screen 3's "Sign-in lasts until <date>"
+   *  line; also screen 2's "sign-in ended on <date>" when that date has
+   *  already passed. `null` for `api_key`/`none`, or when the service
+   *  never stated an expiry. */
+  oauth_expires_at: string | null;
 }
 
 /** A single tool row on the connection detail screen (design screen 3).

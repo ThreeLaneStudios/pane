@@ -1382,6 +1382,7 @@ pub fn run() {
             ai::mcp_connections::connection_delete,
             ai::mcp_connections::connection_test,
             ai::mcp_connections::connection_rebind_key,
+            ai::mcp_connections::connection_reauth_oauth,
             ai::mcp_connections::connection_set_tool_label,
             ai::mcp_connections::connection_set_tool_enabled,
             ai::mcp_connections::connection_mark_tools_reviewed,

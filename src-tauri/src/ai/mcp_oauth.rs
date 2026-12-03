@@ -657,11 +657,10 @@ impl SignInError {
     /// Ruling 14 (#553, design rulings, 2026-12-02) — exact copy, `<Name>`
     /// interpolated with the connection's own name. In every one of
     /// these five cases, nothing is saved (proven per-mode by this
-    /// module's own tests, not just asserted here). No production caller
-    /// yet (piece 7 is the one that surfaces this string on screen) —
-    /// exercised directly by this module's own tests, same convention as
-    /// `OAuthDiscoveryError::user_message` above.
-    #[allow(dead_code)]
+    /// module's own tests, not just asserted here). Piece 7 wiring
+    /// (#553): `connection_reauth_oauth` (`mcp_connections.rs`) is the
+    /// production caller, surfacing this string on screen 2 when
+    /// "Sign in again" fails.
     pub(crate) fn user_message(&self, name: &str) -> String {
         match self {
             SignInError::TimedOut => {
