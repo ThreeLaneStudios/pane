@@ -20,6 +20,31 @@ import { captureAndValidateScreenshot } from '../helpers/screenshot';
 // 'Settings').click()`, then the "AI" tab, then waiting on the real
 // "Provider connections" heading) rather than inventing a second way to
 // reach the same screen.
+//
+// Named plainly, not left to be inferred from `assert-no-key-leak.sh`'s
+// own header: the scan this spec feeds does NOT read this screenshot's
+// rendered PIXELS. `scripts/ci/assert-no-key-leak.sh` runs `grep -a`
+// against the PNG's raw file bytes -- it catches the marker if it exists
+// anywhere as a literal text copy (e.g. embedded in a PNG metadata/text
+// chunk), but an anti-aliased glyph rendering of the marker string is
+// image data, not a text copy of the string, and no grep-based check can
+// read glyphs back into text. `captureAndValidateScreenshot` below does
+// decode this PNG's pixels (`decodePng`), but only to sanity-check the
+// capture itself (non-blank, real color variation, a byte floor scaled
+// to pixel count) -- never to search decoded pixels for the marker. If
+// the marker were ever rendered on screen as visible text, this scan
+// would NOT catch it. What actually protects against that: the marker is
+// seeded directly by `seed_journey_fixture.rs`, never typed into
+// `NewProviderModal.svelte`'s plaintext `type="text"` API-key field by
+// anything this repo drives, and the only UI surface that ever displays
+// a connected provider's key at all (`ai/connections.rs`'s
+// `mask_secret`, rendered by `ProviderConnectionCard.svelte`) only ever
+// shows a masked prefix/suffix with the middle replaced by bullets --
+// never the literal marker, rendered or otherwise. This screenshot
+// exists to catch a regression in that masking (which WOULD put the
+// literal text back in the DOM, and therefore in the PNG's
+// text-scannable bytes), not to prove no key is ever shown on screen by
+// some other, unmasked path -- this spec makes no such claim.
 const SCREENSHOT_PATH = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -31,9 +56,14 @@ test('Settings -> AI -> Provider connections renders with no visible marker text
   await tauriPage.getByTitle('Settings').click();
   await tauriPage.getByText('AI', { exact: true }).click();
 
-  // Same wait `connect-anthropic.journey.ts`'s own first check step
-  // already uses and proves works in CI.
-  await tauriPage.waitForSelector('text=Provider connections', 10000);
+  // Same locator `connect-anthropic.journey.ts`'s own first check step
+  // already uses and proves works in CI (`tauriPage.getByText('Provider
+  // connections', { exact: true })`) -- `.waitFor()` (TauriLocator, not
+  // the raw `tauriPage.waitForSelector`, which only accepts a plain CSS
+  // selector string, not a Playwright `text=` engine string) gives this
+  // spec an explicit wait that journey's own check step gets "for free"
+  // from running one step later in a multi-step sequence.
+  await tauriPage.getByText('Provider connections', { exact: true }).waitFor(10000);
 
   // Whole-window screenshot, same posture as smoke.spec.ts (no crop --
   // this spec wants whatever the AI settings tab renders, including
