@@ -6048,6 +6048,236 @@ mod oauth_dispatch_wiring_tests {
             stored_blobs
         );
     }
+
+    // ── Piece 6, two more dispatch tests (PR #593, §41 build PR 3 piece 6
+    // of 7, #553) — test-only coverage of the already-merged dispatch
+    // wiring; no production change (`spec-skip:` / `spec-covered-by: #553`,
+    // see the CHANGELOG entry). ──
+    //
+    // A note on where a 401 actually becomes `ConnectError::KeyRejected`,
+    // established by direct probe against this exact function before
+    // either test below was written (the probe is gone; this is its
+    // finding): `call_remote_tool_via`'s `do_tool_call` makes TWO separate
+    // wire round trips per attempt — `client_info.serve(transport)` (the
+    // MCP `initialize` handshake, classified through `classify_
+    // initialize_error`, the ONLY call site that maps a 401 string to
+    // `ConnectError::KeyRejected`) and then `running.call_tool_once(params)`
+    // (the actual `tools/call` request, whose error is UNCONDITIONALLY
+    // wrapped as `ConnectError::Other(format!("Tool call failed: {}", e))`
+    // regardless of what status code produced it — verified directly: a
+    // 401 returned ONLY on `tools/call` with `initialize` left succeeding
+    // produces `Err(Other("Tool call failed: ... HTTP 401 ..."))`, never
+    // `KeyRejected`, so it is NEVER retried by the `Err(ConnectError::
+    // KeyRejected) => ...` branch below). So the only way to drive this
+    // function's reactive-401-retry branch at all is a 401 on the
+    // `initialize` step — which is exactly what both tests below mock.
+    // Each "call" in the prose below is one full `do_tool_call` attempt
+    // (one `initialize` round trip, i.e. one `client_info.serve(...)`),
+    // not one raw HTTP request to `/mcp` — a successful attempt is THREE
+    // raw requests (`initialize` + `notifications/initialized` +
+    // `tools/call`, as `b_...`'s own mocks already show); a failed
+    // attempt is exactly ONE (it never gets past `initialize`).
+
+    /// Half A: the first attempt's `initialize` comes back 401 (classified
+    /// `KeyRejected`) — one refresh fires, and the retry's own `initialize`
+    /// succeeds, so the retry's full round trip (init + initialized +
+    /// tools/call) runs and its result is the final, successful outcome.
+    /// Seeded with a FAR-future expiry so the proactive branch (piece 5's
+    /// `access_token_needs_proactive_refresh`) does not fire — the single
+    /// token request this test proves is attributable ONLY to the
+    /// reactive (on-401) path, never the proactive one. Proven by request
+    /// counts throughout: `init_fail_mock` (the first `initialize`
+    /// attempt) and `init_ok_mock` (the retry's `initialize`) each
+    /// `.expect(1)` — together, "the first call returns 401, the second
+    /// succeeds" — `token_mock.expect(1)` (exactly one refresh, not zero,
+    /// not two), and `toolcall_mock.expect(1)` (the tool call itself only
+    /// ever reaches `tools/call` on the successful retry).
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn c_a_single_401_triggers_one_refresh_and_one_retry_that_succeeds() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+
+        // Far-future expiry — piece 5's proactive branch must not fire;
+        // the ONLY refresh this test can produce is the reactive one.
+        let far_future = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://riverside.com", &format!("{}/token", server.url()), "access-tok-1", "refresh-tok-1", far_future);
+
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-NEW", "refresh_token": "refresh-tok-NEW", "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock-service", "version": "1.0"}
+            }
+        });
+        // The FIRST attempt's `initialize` — 401. Created first, default
+        // expectation (exactly 1 hit) — mockito serves the earliest-
+        // created not-yet-satisfied matching mock, so request #1 lands
+        // here.
+        let init_fail_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        // The RETRY's `initialize` — 200. Created second; once the mock
+        // above has its one hit, this is the next matching mock in
+        // creation order, so request #2 (and only #2) lands here.
+        let init_ok_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let _initialized_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_tool_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [{"type": "text", "text": "you are Riverside"}], "isError": false }
+        });
+        let toolcall_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call_tool_response.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let app = make_mock_app();
+        let handle = app.handle();
+        let refresh_state = OAuthRefreshState::default();
+        let client = reqwest::Client::new();
+
+        let outcome = call_remote_tool_with_oauth_refresh_via(
+            handle,
+            &db,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "oauth",
+            "https://unused.invalid/mcp",
+            "whoami",
+            serde_json::json!({}),
+            false,
+            Some((format!("{}/mcp", server.url()), client)),
+        )
+        .await;
+
+        init_fail_mock.assert_async().await;
+        init_ok_mock.assert_async().await;
+        token_mock.assert_async().await;
+        toolcall_mock.assert_async().await;
+
+        match outcome {
+            Ok(result) => {
+                assert!(!result.is_error, "the retried call must succeed, not report an error");
+                assert_eq!(result.text, "you are Riverside");
+            }
+            Err(e) => panic!("expected the retry to succeed after the reactive refresh, got {:?}", e),
+        }
+    }
+
+    /// Half B: EVERY `initialize` attempt (first AND retry) comes back
+    /// 401. The refresh itself succeeds (the token endpoint doesn't know
+    /// or care that the MCP service is about to reject the retry too) —
+    /// so this proves the "no second retry branch" claim on its own
+    /// terms: a refresh that succeeded, followed by a retry that is
+    /// STILL rejected, must surface as the retry's own `KeyRejected`
+    /// error, not loop back into `apply_refresh_failure`'s refresh-
+    /// failure message, and must not attempt a third `initialize`.
+    /// `init_fail_mock.expect(2)` is the whole proof: exactly two
+    /// `initialize` attempts ever happen — first + one retry, no more —
+    /// and since BOTH fail, no `notifications/initialized` or `tools/
+    /// call` request is ever sent at all (no mock registered for either;
+    /// if one fired, mockito would 501 it and the test would fail loudly
+    /// for the right reason).
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn c_b_a_second_401_on_the_retry_is_not_retried_again() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+
+        let far_future = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://riverside.com", &format!("{}/token", server.url()), "access-tok-1", "refresh-tok-1", far_future);
+
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "access-tok-NEW", "refresh_token": "refresh-tok-NEW", "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        // EVERY `initialize` attempt (first AND retry) — 401.
+        let init_fail_mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(401)
+            .expect(2)
+            .create_async()
+            .await;
+
+        let app = make_mock_app();
+        let handle = app.handle();
+        let refresh_state = OAuthRefreshState::default();
+        let client = reqwest::Client::new();
+
+        let outcome = call_remote_tool_with_oauth_refresh_via(
+            handle,
+            &db,
+            &refresh_state,
+            "c1",
+            "Riverside",
+            "oauth",
+            "https://unused.invalid/mcp",
+            "whoami",
+            serde_json::json!({}),
+            false,
+            Some((format!("{}/mcp", server.url()), client)),
+        )
+        .await;
+
+        // The proof: exactly two `initialize` attempts, never a third.
+        init_fail_mock.assert_async().await;
+        // The refresh itself succeeded — this is NOT a refresh-failure
+        // outcome (`apply_refresh_failure`'s "needs you to sign in again"
+        // string never fires here); it's the retry's own 401.
+        token_mock.assert_async().await;
+
+        match outcome {
+            Err(crate::ai::mcp_transport::ConnectError::KeyRejected) => {}
+            other => panic!(
+                "expected the retry's own 401 (ConnectError::KeyRejected) to surface as the final outcome, not a refresh-failure message or a success, got {:?}",
+                other
+            ),
+        }
+    }
 }
 
 /// §4.6.10 item 10 — taint, end-to-end, both halves. Half A: a §4.6.7 error
