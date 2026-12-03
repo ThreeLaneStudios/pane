@@ -22,6 +22,18 @@ export default defineConfig({
       testMatch: /(smoke|fonts)\.spec\.ts$/,
       timeout: 30000,
     },
+    // #585 PR 1 (the leak proof, item 2): its own project, deliberately
+    // separate from `smoke` -- this spec needs the real
+    // "anthropic-connected" seed capability active (the `smoke` project's
+    // own seed call, in e2e-linux.yml's "smoke" job, requests no extra
+    // capability and must stay that way), and it is run by its own new
+    // workflow (.github/workflows/leak-scan-proof.yml), never by
+    // e2e-linux.yml's or journeys.yml's existing jobs.
+    {
+      name: 'leak-scan',
+      testMatch: /leak-scan-anthropic\.spec\.ts$/,
+      timeout: 30000,
+    },
     {
       name: 'tier1',
       testDir: './tests/tier1',
