@@ -918,6 +918,10 @@ where
     match outcome {
         Ok(mcp_oauth::NewOAuthSignInOutcome::Signed) => {
             clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
+            // Ruling 3: screen 8 shows the tool count, so discovery runs
+            // BEFORE the summary below is built — never after, and
+            // never a second discovery path.
+            discover_tools_after_sign_in(db, &connection_id, &resource).await?;
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             conn.execute(
                 "UPDATE connections SET status = 'connected', updated_at = datetime('now') WHERE id = ?1",
@@ -1096,6 +1100,10 @@ where
     }
 
     clear_oauth_sign_in_in_progress(runtime, connection_id)?;
+    // Ruling 3: screen 8 shows the tool count here too — the pasted-
+    // client-id route is the OTHER way a sign-in completes, same
+    // requirement, same shared function, never a second discovery path.
+    discover_tools_after_sign_in(db, connection_id, &url).await?;
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     conn.execute(
         "UPDATE connections SET status = 'connected', updated_at = datetime('now') WHERE id = ?1",
@@ -1103,6 +1111,87 @@ where
     )
     .map_err(|e| format!("connection_oauth_sign_in_submit_pasted_client_id: update failed: {}", e))?;
     connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
+}
+
+/// Ruling 3 (#553, Matt, 2026-12-03): "Screen 8 shows the tool count, so
+/// this is part of PR 3" — a completed sign-in must populate tools (and
+/// `protocol_version`) before screen 8 ever renders. Called from the
+/// `Signed` branch of BOTH `connection_oauth_sign_in_start_via` and
+/// `connection_oauth_sign_in_submit_pasted_client_id_via` — one function,
+/// not two copies of the same four lines. Routes through the SAME
+/// authenticated discovery (`mcp_transport::discover_with_rmcp`) and the
+/// SAME writer (`upsert_discovered_tools`, below) `connection_create`'s
+/// own `api_key` path already uses — never a second discovery path, and
+/// `upsert_discovered_tools`'s own redaction-at-write-time (its doc
+/// comment above explains why the `bearer_key` pass-through there is
+/// kept even though the discovery boundary already redacts) applies
+/// here exactly as it does there.
+///
+/// The bearer value is read back through the ONE sanctioned reader
+/// (`secrets::value_for_connection` — the same one the real dispatch
+/// path and `connection_test` already use), never the raw access token
+/// this module just received from `store_oauth_tokens`'s own call
+/// inside `mcp_oauth.rs`, which never returns it to this caller at all
+/// (§41.4: no token crosses back out of that module's orchestrators).
+///
+/// A discovery failure here does NOT undo the sign-in: the user DID
+/// complete it, the connection is real and already `connected` by the
+/// time this runs — logged and swallowed, the same stance
+/// `connection_edit_address`'s own secondary effects take, never a
+/// second rollback bolted onto a success already committed. Screen 8
+/// shows zero tools in that rare case, identical to the already-shipped
+/// empty state for a service that genuinely offers none, and the next
+/// refresh (connect-time, Test, or once per launch, §41.6) tries again.
+async fn discover_tools_after_sign_in(db: &DbState, connection_id: &str, resource: &str) -> Result<(), String> {
+    discover_tools_after_sign_in_via(db, connection_id, resource, |addr: String, bearer: Option<String>| async move {
+        mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await
+    })
+    .await
+}
+
+/// Test seam for the function above — same shape every other injectable
+/// `_via` function in this module already uses, since the production
+/// entry point's own `mcp_transport::discover_with_rmcp` call is
+/// HTTPS-only (`open_guarded_connection`) and would refuse a plain-HTTP
+/// mock server by construction.
+async fn discover_tools_after_sign_in_via<D, DFut>(
+    db: &DbState,
+    connection_id: &str,
+    resource: &str,
+    discover: D,
+) -> Result<(), String>
+where
+    D: FnOnce(String, Option<String>) -> DFut,
+    DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
+{
+    let bearer_key = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        crate::secrets::value_for_connection(&conn, connection_id)?
+    };
+    let discovery = match discover(resource.to_string(), bearer_key.clone()).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!(
+                "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, leaving it connected with no tools yet: {:?}",
+                connection_id, e
+            );
+            return Ok(());
+        }
+    };
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    conn.execute(
+        "UPDATE connections SET protocol_version = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![discovery.protocol_version, connection_id],
+    )
+    .map_err(|e| format!("discover_tools_after_sign_in: protocol_version update failed: {}", e))?;
+    upsert_discovered_tools(&conn, connection_id, &discovery.tools, true, bearer_key.as_deref())?;
+    eprintln!(
+        "[CONNECTIONS] discover_tools_after_sign_in: discovered {} tool(s) for {}, protocol_version={:?}",
+        discovery.tools.len(),
+        connection_id,
+        discovery.protocol_version
+    );
+    Ok(())
 }
 
 /// Writes discovered tools: insert new ones at the hinted label
@@ -3444,4 +3533,81 @@ mod tests {
         assert!(rows.is_empty(), "a sign-in that failed must leave nothing in the list — not merely zero DB rows, but zero LISTED rows");
     }
 
+    // ── Ruling 3 (#553, Matt, 2026-12-03): "Screen 8 shows the tool
+    // count, so this is part of PR 3" — a completed sign-in must
+    // populate tools (and protocol_version) before screen 8 renders.
+    // `discover_tools_after_sign_in_via` is this mechanism's own test
+    // seam, same shape as every other injectable `_via` function in
+    // this module.
+
+    fn oauth_discovery_result(protocol_version: &str, tool_names: &[&str]) -> mcp_transport::DiscoveryResult {
+        mcp_transport::DiscoveryResult {
+            tools: tool_names.iter().map(|n| sample_tool(n, Label::Reads)).collect(),
+            protocol_version: Some(protocol_version.to_string()),
+        }
+    }
+
+    /// Red reason: `discover_tools_after_sign_in_via` didn't exist —
+    /// nothing discovered tools on a fresh oauth sign-in at all, the
+    /// exact gap piece 7's own prior session flagged. Also proves the
+    /// bearer value handed to discovery is the access token
+    /// `store_oauth_tokens` just wrote, read back through the ONE
+    /// sanctioned reader (`secrets::value_for_connection`) — never a
+    /// second, divergent read of the stored blob.
+    #[tokio::test]
+    async fn discover_tools_after_sign_in_via_populates_tools_and_protocol_version() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "fresh-access-token-xyz", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        let db = DbState::new(conn);
+
+        let seen_bearer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_bearer_clone = seen_bearer.clone();
+        discover_tools_after_sign_in_via(&db, "c1", "https://riverside.com/mcp", move |_addr: String, bearer: Option<String>| {
+            *seen_bearer_clone.lock().unwrap() = bearer;
+            async move { Ok(oauth_discovery_result("2026-07-28", &["cut_clip", "export_video"])) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(seen_bearer.lock().unwrap().as_deref(), Some("fresh-access-token-xyz"), "discovery must authenticate with the access token this sign-in just stored");
+
+        let guard = db.0.lock().unwrap();
+        let protocol_version: Option<String> =
+            guard.query_row("SELECT protocol_version FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(protocol_version, Some("2026-07-28".to_string()), "screen 8 needs protocol_version populated too, not only the tool count");
+        let tool_count: i64 = guard.query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tool_count, 2, "both discovered tools must be written, through the existing upsert_discovered_tools writer");
+    }
+
+    /// Red reason: before this fix, a discovery failure right after a
+    /// completed sign-in had no handling at all (the call didn't
+    /// exist). Proves the specific choice this piece makes: a secondary
+    /// failure here must NOT undo the sign-in that already succeeded —
+    /// the connection is real, `connected`, and simply shows zero tools
+    /// until the next refresh, the same stance `connection_edit_address`
+    /// already takes for its own secondary effects.
+    #[tokio::test]
+    async fn discover_tools_after_sign_in_via_does_not_fail_when_discovery_itself_fails() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "fresh-access-token-xyz", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        let db = DbState::new(conn);
+
+        let result = discover_tools_after_sign_in_via(&db, "c1", "https://riverside.com/mcp", |_addr: String, _bearer: Option<String>| async {
+            Err(mcp_transport::ConnectError::Unreachable)
+        })
+        .await;
+
+        assert!(result.is_ok(), "a post-sign-in discovery failure must never bubble up and undo an already-completed sign-in");
+        let guard = db.0.lock().unwrap();
+        let status: String = guard.query_row("SELECT status FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "connected", "the connection itself must stay exactly as the completed sign-in left it");
+        let tool_count: i64 = guard.query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tool_count, 0, "no tools were discovered — zero rows, not a crash, not a stale/partial write");
+    }
 }
