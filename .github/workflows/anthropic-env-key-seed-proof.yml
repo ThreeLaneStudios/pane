@@ -1,0 +1,224 @@
+name: Anthropic env-key seed proof (#585 seed-env PR)
+
+# Permanent CI step, like #605's leak-scan-proof.yml (not a temp proof
+# workflow added and removed in one PR). Proves TWO things about
+# src-tauri/src/seed_journey_fixture.rs's `anthropic_connected_key()`
+# (the function the "anthropic-connected" seed capability's dispatch arm
+# now calls instead of always seeding the hardcoded #605 marker):
+#
+#   1. Unset PANE_TEST_ANTHROPIC_KEY still seeds the existing fake marker
+#      (scripts/ci/leak-scan-marker.txt) -- byte-identical to this
+#      capability's behavior before this PR. A SET, non-empty
+#      PANE_TEST_ANTHROPIC_KEY instead wins and is actually what lands in
+#      the real OS keychain (proved by seed_journey_fixture's own
+#      in-process readback -- see that test's own doc comment -- which
+#      only records "ok" in seed-manifest.json when the stored value
+#      matches what this run supplied). This job proves BOTH directions
+#      in one run, against a SECOND, made-up marker
+#      (scripts/ci/leak-scan-marker-env-proof.txt) distinct from the
+#      first -- the distinctness is what lets this job tell "the env
+#      path really ran" apart from "the default silently fell through."
+#      Never a real Anthropic credential, same discipline as the first
+#      marker: never sent over the network, never printed (only a fixed,
+#      non-secret SOURCE NAME is ever logged).
+#
+#   2. scripts/ci/assert-anthropic-env-key-no-leak.sh (new; reuses
+#      scripts/ci/assert-no-key-leak.sh UNMODIFIED via a relocated copy --
+#      see that script's own header) confirms the existing leak scanner's
+#      detection mechanism generalizes to this second marker, not only
+#      the first, AND that this run's own real seed-step logs contain
+#      zero hits of it.
+#
+# No app launch, no Xvfb, no Playwright, no screenshot -- unlike
+# leak-scan-proof.yml, this proof is entirely about the seed step itself
+# (a `cargo test --lib ... --ignored` invocation), run twice, so this job
+# skips everything downstream of that.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/anthropic-env-key-seed-proof.yml'
+      - 'scripts/ci/assert-anthropic-env-key-no-leak.sh'
+      - 'scripts/ci/leak-scan-marker-env-proof.txt'
+      - 'scripts/ci/assert-no-key-leak.sh'
+      - 'scripts/ci/leak-scan-marker.txt'
+      - 'scripts/ci/keyring-attempt.sh'
+      - 'scripts/ci/disable-keyring-autostart.sh'
+      - 'scripts/ci/assert-keyring-autostart-disabled.sh'
+      - 'scripts/ci/apt-install.sh'
+      - 'src-tauri/src/seed_journey_fixture.rs'
+      - 'src-tauri/src/ai/connections.rs'
+      - 'src-tauri/src/ai/credential_migration.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  anthropic-env-key-seed-proof:
+    name: Seed anthropic-connected twice (unset + second marker via PANE_TEST_ANTHROPIC_KEY), prove no leak
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          bash scripts/ci/apt-install.sh --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      # Needed even though this job never launches the app: src-tauri's
+      # lib.rs calls `tauri::generate_context!()` unconditionally (not
+      # cfg-gated out for a test binary), which fails to compile at all
+      # if frontendDist ("../build") doesn't exist on disk yet -- the
+      # same reason leak-scan-proof.yml's job builds the frontend before
+      # its own `cargo build`.
+      - name: Build frontend (populates build/, so lib.rs's generate_context! compiles)
+        run: pnpm build
+
+      # This capability's one real OS-keychain dependency (Linux: D-Bus
+      # Secret Service via the `keyring` crate) -- same three steps every
+      # job that writes a credential already uses (#598); none of their
+      # mechanism is touched here, only called. No Xvfb/app launch in
+      # this job (unlike leak-scan-proof.yml): the seed step itself never
+      # needs a display, only the keyring.
+      - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
+        run: bash scripts/ci/apt-install.sh gnome-keyring
+
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
+
+      - name: Keyring start (scripts/ci/keyring-attempt.sh) -- must succeed, this job has no retry loop
+        run: |
+          if ! bash scripts/ci/keyring-attempt.sh start; then
+            echo "❌ keyring-attempt.sh start failed -- both seed runs below need a real keyring write, and this job seeds exactly twice (no retry loop)." >&2
+            exit 1
+          fi
+
+      # Run 1/2: PANE_TEST_ANTHROPIC_KEY UNSET -- must seed the existing
+      # fake marker, byte-identical to this capability's pre-this-PR
+      # behavior. A separate PANE_TEST_ROOT from run 2 below, so neither
+      # run's seeded DB/keychain state can affect the other's.
+      - name: Seed anthropic-connected -- PANE_TEST_ANTHROPIC_KEY UNSET (must fall back to the first marker)
+        working-directory: src-tauri
+        env:
+          PANE_TEST_MODE: '1'
+          PANE_TEST_ROOT: /tmp/anthropic-env-proof-unset
+          PANE_TEST_DB: /tmp/anthropic-env-proof-unset/test.db
+          PANE_JOURNEY_SEED_REQUIREMENTS: anthropic-connected
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          cargo test --lib seed_journey_fixture -- --ignored --nocapture 2>&1 \
+            | tee /tmp/anthropic-env-proof-unset-seed.log
+
+      - name: Assert run 1/2 sourced from the fake marker, not the env var
+        run: |
+          if ! grep -qF 'seeding from fake marker (PANE_TEST_ANTHROPIC_KEY unset)' /tmp/anthropic-env-proof-unset-seed.log; then
+            echo "❌ run 1/2 (unset) did not log the expected fake-marker source line -- unset behavior may have regressed." >&2
+            exit 1
+          fi
+          if grep -qF 'seeding from env var PANE_TEST_ANTHROPIC_KEY' /tmp/anthropic-env-proof-unset-seed.log; then
+            echo "❌ run 1/2 (unset) logged the ENV source line -- it should never have seen a set variable." >&2
+            exit 1
+          fi
+          status="$(jq -r '.outcomes["anthropic-connected"].status' /tmp/anthropic-env-proof-unset/seed-manifest.json)"
+          if [ "$status" != "ok" ]; then
+            echo "❌ run 1/2 (unset) seed-manifest.json anthropic-connected status is '${status}', not 'ok'" >&2
+            exit 1
+          fi
+          echo "✅ run 1/2 (unset) sourced from the fake marker, seed-manifest.json confirms status ok."
+
+      # Run 2/2: PANE_TEST_ANTHROPIC_KEY SET to the second, made-up
+      # marker (scripts/ci/leak-scan-marker-env-proof.txt -- distinct
+      # from the first, never a real credential). Must win over the
+      # fake marker AND be what the real keychain readback confirms was
+      # stored (seed_journey_fixture's own in-process check -- "ok" here
+      # is only reached when that readback matched; see that test's own
+      # doc comment).
+      - name: Seed anthropic-connected -- PANE_TEST_ANTHROPIC_KEY set to the second marker
+        working-directory: src-tauri
+        env:
+          PANE_TEST_MODE: '1'
+          PANE_TEST_ROOT: /tmp/anthropic-env-proof-env
+          PANE_TEST_DB: /tmp/anthropic-env-proof-env/test.db
+          PANE_JOURNEY_SEED_REQUIREMENTS: anthropic-connected
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          export PANE_TEST_ANTHROPIC_KEY="$(cat ../scripts/ci/leak-scan-marker-env-proof.txt)"
+          cargo test --lib seed_journey_fixture -- --ignored --nocapture 2>&1 \
+            | tee /tmp/anthropic-env-proof-env-seed.log
+
+      - name: Assert run 2/2 sourced from the env var, not the fake marker, and readback matched (outcome ok)
+        run: |
+          if ! grep -qF 'seeding from env var PANE_TEST_ANTHROPIC_KEY' /tmp/anthropic-env-proof-env-seed.log; then
+            echo "❌ run 2/2 (env set) did not log the expected env-var source line -- a set, non-empty override should always win." >&2
+            exit 1
+          fi
+          if grep -qF 'seeding from fake marker' /tmp/anthropic-env-proof-env-seed.log; then
+            echo "❌ run 2/2 (env set) logged the FAKE-MARKER source line -- the override did not win as expected." >&2
+            exit 1
+          fi
+          status="$(jq -r '.outcomes["anthropic-connected"].status' /tmp/anthropic-env-proof-env/seed-manifest.json)"
+          if [ "$status" != "ok" ]; then
+            reason="$(jq -r '.outcomes["anthropic-connected"].reason // "(none)"' /tmp/anthropic-env-proof-env/seed-manifest.json)"
+            echo "❌ run 2/2 (env set) seed-manifest.json anthropic-connected status is '${status}' (reason: ${reason}), not 'ok' -- this is also where a keychain-readback MISMATCH would surface, named, never printing either value." >&2
+            exit 1
+          fi
+          echo "✅ run 2/2 (env set) sourced from the env var, seed-manifest.json confirms status ok -- the real keychain readback matched the second marker this run supplied."
+
+      - name: Keyring stop (scripts/ci/keyring-attempt.sh)
+        if: always()
+        run: bash scripts/ci/keyring-attempt.sh stop
+
+      # The permanent leak proof itself -- see that script's own header
+      # for exactly what it reuses (scripts/ci/assert-no-key-leak.sh,
+      # unmodified) and what it checks (3 things: the relocated scanner
+      # detects a planted copy of the second marker, does not false-
+      # positive on a clean directory, and finds zero hits of the second
+      # marker across both of this job's own real seed logs above).
+      - name: Confirm the leak scanner catches the second marker when planted, and that it found none in these real logs
+        if: always()
+        run: |
+          bash scripts/ci/assert-anthropic-env-key-no-leak.sh \
+            /tmp/anthropic-env-proof-unset-seed.log \
+            /tmp/anthropic-env-proof-env-seed.log
+
+      - name: Upload seed step logs (both runs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anthropic-env-key-seed-proof-logs
+          path: |
+            /tmp/anthropic-env-proof-unset-seed.log
+            /tmp/anthropic-env-proof-env-seed.log
+            /tmp/anthropic-env-proof-unset/seed-manifest.json
+            /tmp/anthropic-env-proof-env/seed-manifest.json
+          retention-days: 14
+          if-no-files-found: error

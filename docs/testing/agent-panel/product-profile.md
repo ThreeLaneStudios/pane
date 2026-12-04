@@ -97,15 +97,18 @@ unresolved; any future one should be settled the same way, from merged evidence,
   into the merged `pane-tester-panel` workflow, and both secrets are set on that repo, as of
   now** — `tester-panel.yml` references `${{ secrets.ANTHROPIC_API_KEY }}` (the Claude Code
   action) and `${{ secrets.PANE_TEST_ANTHROPIC_KEY }}` (the seed step's own env), names only,
-  never a value or a fragment of one, here or anywhere else in this repo. **Open item for
-  Matt, carried over from that workflow's own PR report, not settled by this PR:** the
-  `anthropic-connected` seed arm (`seed_journey_fixture.rs`) still always seeds the
-  hardcoded, obviously-fake #605 marker key regardless of `PANE_TEST_ANTHROPIC_KEY` — wiring
-  that env var into a real credential path means editing app code, which is out of scope for
-  a docs-only PR (and was out of scope for the workflow PR that wired the name, by the same
-  rule). The marker-key behavior is correct and intentional for the permanent leak-scan proof
-  (`docs/spec/testing.md` §25.13 rule 25); real-key seeding for a tester's own Anthropic
-  connection is a future change, not yet built.
+  never a value or a fragment of one, here or anywhere else in this repo. **Resolved (seed-env
+  PR, #585):** the `anthropic-connected` seed arm (`seed_journey_fixture.rs`'s
+  `anthropic_connected_key()`) now reads `PANE_TEST_ANTHROPIC_KEY` from its own process
+  environment when the caller sets it (non-empty), and seeds that value for real through the
+  same `ai_configure_and_save` write path — falling back to the existing hardcoded, obviously-
+  fake #605 marker key only when the variable is unset, so every pre-existing invocation
+  (`leak-scan-proof.yml`'s own permanent proof included) seeds byte-identically to before.
+  The key itself is never logged, printed, hashed, or measured anywhere in that arm — only a
+  fixed, non-secret SOURCE NAME ("env var PANE_TEST_ANTHROPIC_KEY" vs "fake marker") is ever
+  written to a log line, proven with a second, made-up marker (never a real key) and a
+  permanent CI step, `.github/workflows/anthropic-env-key-seed-proof.yml` — see that
+  workflow's own header and `docs/spec/testing.md` §25.13 rule 27.
 - **Test accounts or workspaces, one per signed-in agent:** One Pane instance and one data
   folder per tester. No two testers share an instance. Settled (PR 4 of 4), from the merged
   `pane-tester-panel` workflow: isolation is job-level, not folder-naming on a shared machine
