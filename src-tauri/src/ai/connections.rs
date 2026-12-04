@@ -158,8 +158,8 @@ pub async fn ai_configure_and_save(
     simple_tier_model: Option<String>,
     db: State<'_, DbState>,
 ) -> Result<String, String> {
-    eprintln!("[ONBOARD] ai_configure_and_save called with provider: {}, model: {:?}, endpoint: {:?}, simple_tier_model: {:?}, api_key length: {}",
-              provider, model, endpoint, simple_tier_model, api_key.as_ref().map_or(0, |k| k.len()));
+    eprintln!("[ONBOARD] ai_configure_and_save called with provider: {}, model: {:?}, endpoint: {:?}, simple_tier_model: {:?}",
+              provider, model, endpoint, simple_tier_model);
 
     // Validate the provider name up front (no AiProvider construction needed anymore —
     // dispatch resolves its own AiProvider per-request from ai_agents.runtime_type).
@@ -397,10 +397,9 @@ pub async fn ai_configure_and_save(
     }
 
     eprintln!(
-        "[ai] Configured AND saved: {} / {} (key len: {})",
+        "[ai] Configured AND saved: {} / {}",
         provider,
-        model_name,
-        api_key.as_ref().map_or(0, |k| k.len())
+        model_name
     );
     Ok(format!(
         "AI configured and saved: {} / {}",

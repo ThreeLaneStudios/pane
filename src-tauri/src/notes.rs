@@ -2944,7 +2944,7 @@ pub fn get_ai_setting(db: State<DbState>, key: String) -> Result<Option<String>,
     if key == "onboarding_completed" || key == "provider" || key == "api_key" {
         if let Some(ref val) = result {
             let display_val = if key == "api_key" {
-                format!("[REDACTED, length: {}]", val.len())
+                "[REDACTED]".to_string()
             } else {
                 val.clone()
             };
@@ -2965,7 +2965,7 @@ pub fn set_ai_setting(db: State<DbState>, key: String, value: String) -> Result<
     // Credential keys are redacted here (matching get_ai_setting's api_key redaction
     // convention above) since this log is unconditional for every key, including secrets.
     let logged_value = if key == "internal_api_key" || key == "api_key" {
-        format!("[REDACTED, length: {}]", value.len())
+        "[REDACTED]".to_string()
     } else {
         value.clone()
     };
