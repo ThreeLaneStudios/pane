@@ -5198,11 +5198,7 @@ pub async fn sync_initial_import(
     token: String,
     db: tauri::State<'_, DbState>,
 ) -> Result<SyncImportOutcome, String> {
-    eprintln!(
-        "[SYNC] sync_initial_import called: url={}, token_prefix={}",
-        gateway_url,
-        &token.chars().take(8).collect::<String>()
-    );
+    eprintln!("[SYNC] sync_initial_import called: url={}", gateway_url);
 
     // #2647 D17 fix: resolve the main (`oc_id == "main"`) agent's gateway-side model
     // BEFORE the DB transaction, via the same `/v1/agents` endpoint + parsing logic
@@ -5729,11 +5725,7 @@ pub async fn check_oc_agent_collisions(
     token: String,
     db: tauri::State<'_, DbState>,
 ) -> Result<CollisionCheckResult, String> {
-    eprintln!(
-        "[REIMPORT] check_oc_agent_collisions: url={}, token_prefix={}",
-        url,
-        &token.chars().take(8).collect::<String>()
-    );
+    eprintln!("[REIMPORT] check_oc_agent_collisions: url={}", url);
 
     // Clone Arc so it can be moved into spawn_blocking
     let db_arc = db.0.clone();
@@ -5831,11 +5823,7 @@ pub async fn reimport_oc_agents(
     token: String,
     db: tauri::State<'_, DbState>,
 ) -> Result<Vec<String>, String> {
-    eprintln!(
-        "[REIMPORT] reimport_oc_agents: url={}, token_prefix={}",
-        url,
-        &token.chars().take(8).collect::<String>()
-    );
+    eprintln!("[REIMPORT] reimport_oc_agents: url={}", url);
 
     // Clone Arc so it can be moved into spawn_blocking.
     // Lock is acquired inside the closure — never held across an await point.

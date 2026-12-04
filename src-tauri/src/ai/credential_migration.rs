@@ -520,11 +520,33 @@ where
         Ok(Some(ref confirmed)) if confirmed == value => {
             eprintln!("[FEATURE-KEY-CONSOLIDATION] {} — backfill read-back confirmed", label);
         }
-        other => {
+        // #585 PR 5 fix (full-value exposure found during the sweep): this used to
+        // debug-format `other` directly (`{:?}` on the whole `Result<Option<String>, String>`),
+        // which for the `Ok(Some(mismatched_value))` arm printed the ACTUAL keychain-stored
+        // credential verbatim to stderr. Classify the outcome into a label with no secret
+        // material instead — mirrors `migrate_one_credential`'s already-safe
+        // "VALUE MISMATCH"/"returned None"/error-string-only handling above.
+        Ok(Some(_)) => {
             eprintln!(
-                "[FEATURE-KEY-CONSOLIDATION] {} — backfill read-back MISMATCH/failure ({:?}) — \
+                "[FEATURE-KEY-CONSOLIDATION] {} — backfill read-back VALUE MISMATCH — \
                  aborting, preserving feature-level copy",
-                label, other
+                label
+            );
+            return false;
+        }
+        Ok(None) => {
+            eprintln!(
+                "[FEATURE-KEY-CONSOLIDATION] {} — backfill read-back returned None — \
+                 aborting, preserving feature-level copy",
+                label
+            );
+            return false;
+        }
+        Err(e) => {
+            eprintln!(
+                "[FEATURE-KEY-CONSOLIDATION] {} — backfill read-back failed: {} — \
+                 aborting, preserving feature-level copy",
+                label, e
             );
             return false;
         }

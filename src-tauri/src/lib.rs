@@ -249,7 +249,7 @@ pub(crate) fn build_http_embed_fn(
                         .map_err(|e| format!("OpenRouter embed request failed: {}", e))?;
                     if !resp.status().is_success() {
                         let status = resp.status();
-                        let body_err = resp.text().unwrap_or_default();
+                        let body_err = crate::ai::chat::redact_secret_value(&resp.text().unwrap_or_default(), Some(&api_key));
                         return Err(format!("OpenRouter embed HTTP {}: {}", status, body_err));
                     }
                     let json: serde_json::Value = resp
@@ -365,7 +365,7 @@ pub(crate) fn build_http_embed_fn(
                         .map_err(|e| format!("Venice embed request failed: {}", e))?;
                     if !resp.status().is_success() {
                         let status = resp.status();
-                        let body_err = resp.text().unwrap_or_default();
+                        let body_err = crate::ai::chat::redact_secret_value(&resp.text().unwrap_or_default(), Some(&api_key));
                         return Err(format!("Venice embed HTTP {}: {}", status, body_err));
                     }
                     let json: serde_json::Value = resp
@@ -459,7 +459,7 @@ pub(crate) fn build_http_embed_batch_fn(
                         .map_err(|e| format!("OpenRouter embed request failed: {}", e))?;
                     if !resp.status().is_success() {
                         let status = resp.status();
-                        let body_err = resp.text().unwrap_or_default();
+                        let body_err = crate::ai::chat::redact_secret_value(&resp.text().unwrap_or_default(), Some(&api_key));
                         return Err(format!("OpenRouter embed HTTP {}: {}", status, body_err));
                     }
                     let json: serde_json::Value = resp
@@ -570,7 +570,7 @@ pub(crate) fn build_http_embed_batch_fn(
                         .map_err(|e| format!("Venice embed request failed: {}", e))?;
                     if !resp.status().is_success() {
                         let status = resp.status();
-                        let body_err = resp.text().unwrap_or_default();
+                        let body_err = crate::ai::chat::redact_secret_value(&resp.text().unwrap_or_default(), Some(&api_key));
                         return Err(format!("Venice embed HTTP {}: {}", status, body_err));
                     }
                     let json: serde_json::Value = resp

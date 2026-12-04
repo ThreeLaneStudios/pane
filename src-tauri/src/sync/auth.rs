@@ -149,7 +149,15 @@ pub(crate) async fn sign_in_with_url(
         .map_err(|e| SignInError::ServerError(format!("Failed to parse response: {}", e)))?;
 
     if !status.is_success() {
-        eprintln!("[SIGN_IN] GoTrue error response: status={}, body={:?}", status, body);
+        // #585 PR 5 sweep finding (judgment call settled per Part 3): logs GoTrue's
+        // own error response body on failure, which trusts GoTrue never echoes the
+        // submitted password back in an error body. Route through the existing
+        // secret redaction before logging, same as the provider-validate sites.
+        eprintln!(
+            "[SIGN_IN] GoTrue error response: status={}, body={}",
+            status,
+            crate::ai::chat::redact_secret_value(&body.to_string(), Some(password))
+        );
 
         // Keyed on status, not on GoTrue's error code — see SignInError's
         // doc comment. 400 covers both wrong-password and unknown-email;

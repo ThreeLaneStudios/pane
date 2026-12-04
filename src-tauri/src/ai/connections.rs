@@ -158,8 +158,8 @@ pub async fn ai_configure_and_save(
     simple_tier_model: Option<String>,
     db: State<'_, DbState>,
 ) -> Result<String, String> {
-    eprintln!("[ONBOARD] ai_configure_and_save called with provider: {}, model: {:?}, endpoint: {:?}, simple_tier_model: {:?}, api_key length: {}",
-              provider, model, endpoint, simple_tier_model, api_key.as_ref().map_or(0, |k| k.len()));
+    eprintln!("[ONBOARD] ai_configure_and_save called with provider: {}, model: {:?}, endpoint: {:?}, simple_tier_model: {:?}",
+              provider, model, endpoint, simple_tier_model);
 
     // Validate the provider name up front (no AiProvider construction needed anymore —
     // dispatch resolves its own AiProvider per-request from ai_agents.runtime_type).
@@ -397,10 +397,9 @@ pub async fn ai_configure_and_save(
     }
 
     eprintln!(
-        "[ai] Configured AND saved: {} / {} (key len: {})",
+        "[ai] Configured AND saved: {} / {}",
         provider,
-        model_name,
-        api_key.as_ref().map_or(0, |k| k.len())
+        model_name
     );
     Ok(format!(
         "AI configured and saved: {} / {}",
@@ -409,7 +408,12 @@ pub async fn ai_configure_and_save(
 }
 
 
-/// Health check: returns provider status without exposing the full key.
+/// Health check: returns provider status WITHOUT the key or anything
+/// derived from it (no value, no length, no prefix, no hash) — the payload
+/// crosses the Tauri IPC boundary into the webview, so anything secret-
+/// derived placed here is reachable by devtools, by a future
+/// `console.log(status)`, or by any error-reporting/telemetry hook that
+/// serializes a caught response. `has_key` is a presence boolean only.
 /// #2522 ADR-0063 Stage 2: retargeted from the `AiConfig` singleton to the
 /// designated default agent's resolved runtime config (D5's "designated
 /// default" fallback — this is a global status surface, not session-scoped).
@@ -422,33 +426,30 @@ pub fn ai_status(db: State<'_, DbState>) -> Result<serde_json::Value, String> {
             return Ok(serde_json::json!({
                 "provider": "none",
                 "model": "",
-                "key_length": 0,
-                "api_key": "",
+                "has_key": false,
                 "endpoint": serde_json::Value::Null,
                 "configured": false,
             }));
         }
     };
-    let (provider_name, key_len, api_key_val, endpoint_val) = match &cfg.provider {
-        AiProvider::OpenRouter { api_key } => ("openrouter", api_key.len(), api_key.clone(), None),
-        AiProvider::Anthropic { api_key } => ("anthropic", api_key.len(), api_key.clone(), None),
-        AiProvider::Ollama { endpoint } => ("ollama", 0, String::new(), Some(endpoint.clone())),
+    let (provider_name, has_key, endpoint_val) = match &cfg.provider {
+        AiProvider::OpenRouter { api_key } => ("openrouter", !api_key.is_empty(), None),
+        AiProvider::Anthropic { api_key } => ("anthropic", !api_key.is_empty(), None),
+        AiProvider::Ollama { endpoint } => ("ollama", false, Some(endpoint.clone())),
         AiProvider::OpenClaw { base_url, token, .. } => (
             "openclaw",
-            token.len(),
-            token.clone(),
+            !token.is_empty(),
             Some(base_url.clone()),
         ),
-        AiProvider::Venice { api_key, .. } => ("venice", api_key.len(), api_key.clone(), None),
-        AiProvider::None => ("none", 0, String::new(), None),
+        AiProvider::Venice { api_key, .. } => ("venice", !api_key.is_empty(), None),
+        AiProvider::None => ("none", false, None),
     };
     Ok(serde_json::json!({
         "provider": provider_name,
         "model": &cfg.model,
-        "key_length": key_len,
-        "api_key": api_key_val,
+        "has_key": has_key,
         "endpoint": endpoint_val,
-        "configured": provider_name != "none" && (key_len > 0 || provider_name == "ollama"),
+        "configured": provider_name != "none" && (has_key || provider_name == "ollama"),
     }))
 }
 
@@ -1220,7 +1221,11 @@ pub async fn validate_venice_key(api_key: Option<String>, db: State<'_, DbState>
         return Ok(());
     }
     let body = res.text().await.unwrap_or_default();
-    eprintln!("[VENICE_VALIDATE] Failed: HTTP {} - {}", status, body);
+    eprintln!(
+        "[VENICE_VALIDATE] Failed: HTTP {} - {}",
+        status,
+        crate::ai::chat::redact_secret_value(&body, Some(key.trim()))
+    );
     let msg = if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         "Invalid Venice API key. Get a key at https://venice.ai/settings/api".to_string()
     } else {

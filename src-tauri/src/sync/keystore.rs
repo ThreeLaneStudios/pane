@@ -117,10 +117,7 @@ fn decode_base64_key(encoded: &str) -> Result<Option<[u8; 32]>, String> {
         .map_err(|e| format!("[KEYSTORE] Failed to decode key: {}", e))?;
 
     if decoded.len() != 32 {
-        return Err(format!(
-            "[KEYSTORE] Invalid key length: expected 32, got {}",
-            decoded.len()
-        ));
+        return Err("[KEYSTORE] Invalid key length: expected 32 bytes".to_string());
     }
 
     let mut key = [0u8; 32];
