@@ -185,8 +185,42 @@ jobs:
           trap 'echo "❌ pane-driver-proof died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
           echo "=== STATE 1: read (list elements) ==="
-          if ! node e2e/pane-driver/cli.ts read > /tmp/pane-driver-read.json; then
-            echo "❌ pane-driver read failed:"; cat /tmp/pane-driver-read.json; exit 1
+          # The test socket being ready (the previous step's own wait) only
+          # proves the Rust/plugin side is up -- it says nothing about
+          # whether the webview has finished its JS bootstrap and mounted
+          # the real app yet. `e2e/fixtures.ts`'s own TauriPage fixture
+          # sleeps 2s after connecting for exactly this reason ("Wait
+          # briefly for the app to finish its... auth init"). Rather than
+          # a second, blind sleep duplicating that constant here, this
+          # polls `pane-driver read` itself (dogfooding the tool under
+          # test) until it reports a real, non-zero element count --
+          # waiting on real content, never a timer (§25.13 rule 8's own
+          # philosophy, applied to this bootstrap wait instead of a
+          # journey screenshot). Bounded at 30 attempts/1s -- generous
+          # headroom over the 2s fixtures.ts needs for the identical
+          # bootstrap.
+          read_ok=0
+          for attempt in $(seq 1 30); do
+            if node e2e/pane-driver/cli.ts read > /tmp/pane-driver-read.json 2>/tmp/pane-driver-read.err; then
+              count=$(node -e "
+                try {
+                  const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-read.json', 'utf8'));
+                  process.stdout.write(d.ok ? String(d.result.elementCountTotal) : '0');
+                } catch { process.stdout.write('0'); }
+              ")
+              if [ "$count" -gt 0 ] 2>/dev/null; then
+                read_ok=1
+                echo "✅ app finished its bootstrap after ${attempt} attempt(s) (${count} total element(s) on screen)"
+                break
+              fi
+            fi
+            sleep 1
+          done
+          if [ "$read_ok" -ne 1 ]; then
+            echo "❌ pane-driver read never reported a non-zero element count after 30 attempts (app bootstrap never finished, or read genuinely failed):"
+            cat /tmp/pane-driver-read.json 2>/dev/null || true
+            cat /tmp/pane-driver-read.err 2>/dev/null || true
+            exit 1
           fi
           cat /tmp/pane-driver-read.json
           node -e "
