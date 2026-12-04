@@ -210,6 +210,157 @@ mod tests {
         include_str!("../../scripts/ci/leak-scan-marker.txt").trim()
     }
 
+    /// #585 seed-env PR: resolves the value this dispatch arm hands to
+    /// `ai_configure_and_save("anthropic", ...)` -- `PANE_TEST_ANTHROPIC_KEY`
+    /// read straight from this process's own environment when the caller
+    /// sets it (non-empty; #3057 "empty is not zero" -- a set-but-empty
+    /// override is refused exactly like unset, never treated as "use the
+    /// empty string"), falling back to the existing
+    /// `anthropic_leak_scan_marker_key()` fake marker otherwise. Unset is
+    /// every pre-existing invocation of this test (`leak-scan-proof.yml`'s
+    /// job, any future journey that requests `"anthropic-connected"` without
+    /// setting this var, and this file's own self-tests below that don't
+    /// touch it) -- for all of those, this function returns byte-identical
+    /// output to before this change existed.
+    ///
+    /// Named `PANE_TEST_ANTHROPIC_KEY` per
+    /// `docs/testing/agent-panel/product-profile.md`'s own "Secret names"
+    /// line (#585 PR 1, item 3 -- named there, wired here for the first
+    /// time): "the real key Pane's own seed subprocess reads from its own
+    /// environment to seed the `anthropic-connected` capability for real."
+    /// A real key CAN reach this function through that variable in a future
+    /// tester-panel run -- this function's own shape is what keeps that
+    /// safe: it returns the SOURCE NAME (a fixed, non-secret string) as a
+    /// value independent of the key itself, so every caller below can log
+    /// "which source was used" without ever touching, let alone logging,
+    /// the second element of the tuple. §25.13 rule 25's own leak
+    /// discipline (never print/log/hash/measure the key) is extended by
+    /// this change to cover a REAL key arriving this way, not only the
+    /// fake marker it used to always be -- never relaxed.
+    fn anthropic_connected_key() -> (&'static str, String) {
+        match std::env::var("PANE_TEST_ANTHROPIC_KEY") {
+            Ok(value) if !value.is_empty() => ("env var PANE_TEST_ANTHROPIC_KEY", value),
+            _ => (
+                "fake marker (PANE_TEST_ANTHROPIC_KEY unset)",
+                anthropic_leak_scan_marker_key().to_string(),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    mod anthropic_connected_key_tests {
+        use super::*;
+        use serial_test::serial;
+
+        // These touch real process env state, so they're `#[serial]`-
+        // grouped with an RAII guard that restores the prior value on
+        // panic -- the same discipline `ai/provider.rs`'s
+        // `provider_base_url_resolver_tests` module already established
+        // for `resolve_test_base_url`'s own env-read tests (#512). Scoped
+        // to its own `#[serial(...)]` key so it never contends with that
+        // unrelated group's lock.
+        struct EnvVarGuard {
+            key: &'static str,
+            prior: Option<String>,
+        }
+
+        impl EnvVarGuard {
+            fn set(key: &'static str, value: &str) -> Self {
+                let prior = std::env::var(key).ok();
+                std::env::set_var(key, value);
+                Self { key, prior }
+            }
+
+            fn unset(key: &'static str) -> Self {
+                let prior = std::env::var(key).ok();
+                std::env::remove_var(key);
+                Self { key, prior }
+            }
+        }
+
+        impl Drop for EnvVarGuard {
+            fn drop(&mut self) {
+                match &self.prior {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        // Non-vacuity, direction 1: unset must fall through to the
+        // existing fake marker -- byte-identical to this function's
+        // pre-#585-seed-env behavior. Compared as a boolean
+        // (`==`/`assert!`, never `assert_eq!`) so even a FAILING run never
+        // formats either string into the panic message -- the fake marker
+        // is a fixture, not a secret, but this test's own shape should
+        // hold itself to the same discipline the real key's path must
+        // follow, not a looser one just because today's value happens to
+        // be safe to print.
+        #[test]
+        #[serial(pane_test_anthropic_key_env)]
+        fn anthropic_connected_key_unset_falls_back_to_marker() {
+            let _guard = EnvVarGuard::unset("PANE_TEST_ANTHROPIC_KEY");
+            let (source, value) = anthropic_connected_key();
+            assert_eq!(source, "fake marker (PANE_TEST_ANTHROPIC_KEY unset)");
+            assert!(
+                value == anthropic_leak_scan_marker_key(),
+                "unset PANE_TEST_ANTHROPIC_KEY must resolve to the existing fake marker, verbatim"
+            );
+        }
+
+        // Non-vacuity, direction 2: a set, non-empty override must win,
+        // and must be reported as having come from the env var source --
+        // the distinctness that makes the CI proof (a second, made-up
+        // marker threaded through this same variable) non-vacuous: if
+        // this test used the SAME literal as the fake marker, it could
+        // never tell "the env path ran" apart from "the env read silently
+        // no-op'd and the default fell through" by coincidence.
+        // Same `include_str!` single-source-of-truth shape
+        // `anthropic_leak_scan_marker_key()` already established for the
+        // FIRST marker: this file and the permanent CI proof
+        // (`scripts/ci/assert-anthropic-env-key-no-leak.sh`) both read
+        // `scripts/ci/leak-scan-marker-env-proof.txt` so the literal this
+        // test exercises and the literal the CI workflow actually threads
+        // through `PANE_TEST_ANTHROPIC_KEY` can never drift apart.
+        fn second_marker_key() -> &'static str {
+            include_str!("../../scripts/ci/leak-scan-marker-env-proof.txt").trim()
+        }
+
+        #[test]
+        #[serial(pane_test_anthropic_key_env)]
+        fn anthropic_connected_key_set_wins_and_reports_env_source() {
+            let selftest_marker = second_marker_key();
+            assert_ne!(
+                selftest_marker,
+                anthropic_leak_scan_marker_key(),
+                "the second marker must be distinct from the existing fake marker, or this test \
+                 (and the CI proof sharing this same file) could not tell the env path apart \
+                 from the default silently falling through"
+            );
+            let _guard = EnvVarGuard::set("PANE_TEST_ANTHROPIC_KEY", selftest_marker);
+            let (source, value) = anthropic_connected_key();
+            assert_eq!(source, "env var PANE_TEST_ANTHROPIC_KEY");
+            assert!(
+                value == selftest_marker,
+                "a set PANE_TEST_ANTHROPIC_KEY must win over the fake marker, verbatim"
+            );
+        }
+
+        // #3057 "empty is not zero": a set-but-EMPTY override must be
+        // refused exactly like unset, never treated as "use the empty
+        // string" -- same bar `resolve_test_base_url_empty_override_
+        // falls_through_to_default` already holds `ai/provider.rs`'s own
+        // resolver to.
+        #[test]
+        #[serial(pane_test_anthropic_key_env)]
+        fn anthropic_connected_key_empty_falls_back_to_marker() {
+            let _guard = EnvVarGuard::set("PANE_TEST_ANTHROPIC_KEY", "");
+            let (source, value) = anthropic_connected_key();
+            assert_eq!(source, "fake marker (PANE_TEST_ANTHROPIC_KEY unset)");
+            assert!(value == anthropic_leak_scan_marker_key());
+        }
+    }
+
     /// §25.13 rule 16: the seed fails BY NAME, not a generic parse error
     /// and not silence, when `PANE_JOURNEY_SEED_REQUIREMENTS` carries a
     /// token this function has never heard of -- a typo in
@@ -769,13 +920,25 @@ mod tests {
         // capability must never take down Scout/Juno or any journey that
         // doesn't request it.
         if seed_requirements.iter().any(|c| c == "anthropic-connected") {
-            let marker_key = anthropic_leak_scan_marker_key();
+            // #585 seed-env PR: `PANE_TEST_ANTHROPIC_KEY` when this
+            // process's own environment sets it (non-empty), else the
+            // same fake marker as before -- see `anthropic_connected_key`'s
+            // own doc comment above for the full contract and why unset
+            // behavior is byte-identical to pre-this-change. Only the
+            // SOURCE name (a fixed, non-secret string) is ever logged
+            // below -- `anthropic_key` itself is never printed, hashed,
+            // measured, or formatted into any message anywhere in this
+            // arm, success or failure, real key or fake marker alike.
+            let (anthropic_key_source, anthropic_key) = anthropic_connected_key();
+            eprintln!(
+                "[seed_journey_fixture] anthropic-connected: seeding from {anthropic_key_source} \
+                 (source name only -- never the key value itself)."
+            );
             match ai_configure_and_save(
                 "anthropic".to_string(),
-                // Deliberately fake -- see `anthropic_leak_scan_marker_key`'s
-                // own doc comment above. Never sent anywhere (see (a)
-                // above) and never printed below.
-                Some(marker_key.to_string()),
+                // Never sent anywhere (see (a) above) and never printed
+                // below, whichever source `anthropic_connected_key` chose.
+                Some(anthropic_key.clone()),
                 None,
                 None,
                 None,
@@ -825,7 +988,42 @@ mod tests {
                         anthropic_agent.is_active,
                         anthropic_agent.runtime_type,
                     );
-                    capability_outcomes.push(("anthropic-connected".to_string(), Ok(())));
+
+                    // #585 seed-env PR: "shown to be the one seeded" --
+                    // reads the value straight back out of the real OS
+                    // keychain through the existing
+                    // `credential_migration::read_provider_key` (the SAME
+                    // read path `ai_status`/the Settings card use, no new
+                    // mechanism), compares it to `anthropic_key` as a
+                    // BOOLEAN only (`==`, fed straight into `assert!`,
+                    // never `assert_eq!`), and folds the result into the
+                    // SAME existing capability_outcomes/seed-manifest.json
+                    // mechanism rule 16 already established -- never a
+                    // second, parallel outcome channel. Neither side of
+                    // the comparison is ever formatted into a message: a
+                    // mismatch names WHICH check failed, not what either
+                    // value was, so a future real key landing here on a
+                    // failing run is exactly as unprintable as it is on a
+                    // passing one.
+                    let stored_matches_seeded = {
+                        let db_state_readback = app.state::<DbState>();
+                        let conn_guard = db_state_readback.0.lock().expect("db mutex poisoned");
+                        crate::ai::credential_migration::read_provider_key(&conn_guard, "anthropic")
+                            .as_deref()
+                            == Some(anthropic_key.as_str())
+                    };
+                    if stored_matches_seeded {
+                        capability_outcomes.push(("anthropic-connected".to_string(), Ok(())));
+                    } else {
+                        capability_outcomes.push((
+                            "anthropic-connected".to_string(),
+                            Err(format!(
+                                "keychain readback did not match the key just supplied via \
+                                 {anthropic_key_source} -- neither value is logged here; see \
+                                 anthropic_connected_key's own doc comment"
+                            )),
+                        ));
+                    }
                 }
                 Err(e) => {
                     eprintln!(
