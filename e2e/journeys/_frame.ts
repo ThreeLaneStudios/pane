@@ -69,8 +69,20 @@
 // six steps (nothing here scrolls); flagged, not solved, here and in the
 // spec.
 import type { TauriPage } from '@srsholmes/tauri-playwright';
-import { universalFill } from './_fill';
-import { imageAwareIsVisible } from './_image';
+// #585 PR 2 of 4: `.ts` extensions added to these two relative imports --
+// a behavior-preserving fix, not a mechanism change. Playwright's and
+// Vitest's own bundler-based resolvers (the only two callers of this
+// file before this PR) accept either form; Node's own native ESM loader
+// (the one `pane-driver`'s `cli.ts` runs under -- plain `node file.ts`,
+// the same invocation `e2e/docs-template/compare-images.ts` already
+// uses) requires the extension on a relative specifier and throws
+// `ERR_MODULE_NOT_FOUND` without it. Making this file importable from a
+// plain-`node` entry point is what let `pane-driver` reuse
+// `withTouchedElementRecording` here instead of a second selector-
+// resolution implementation -- see `e2e/pane-driver/_driver.ts`'s own
+// header.
+import { universalFill } from './_fill.ts';
+import { imageAwareIsVisible } from './_image.ts';
 
 export type Rect = { x: number; y: number; width: number; height: number };
 

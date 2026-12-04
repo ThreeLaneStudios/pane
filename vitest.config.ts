@@ -60,10 +60,16 @@ export default defineConfig({
     // `page.ts`'s multi-fork rendering (§25.13 rule 18), same jsdom-free,
     // plain-Node-API shape `e2e/journeys/**/*.test.ts` was already widened
     // for (see that glob's own comment below).
+    // #585 PR 2 of 4: also collects `e2e/pane-driver/**/*.test.ts` -- the
+    // driver CLI's own self-test (`_driver.test.ts`), same jsdom
+    // environment `_fill.test.ts` already needs for the identical reason
+    // (exercising a webview-bound script string via `eval` against a
+    // real DOM, not a mock of its own logic).
     include: [
       'src/**/*.{test,spec}.{js,ts}',
       'e2e/journeys/**/*.test.ts',
       'e2e/docs-template/**/*.test.ts',
+      'e2e/pane-driver/**/*.test.ts',
     ],
     environment: 'jsdom',
     globals: true,
