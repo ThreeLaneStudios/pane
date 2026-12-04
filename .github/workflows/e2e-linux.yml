@@ -1150,6 +1150,44 @@ jobs:
       - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
         run: bash scripts/ci/assert-keyring-autostart-disabled.sh
 
+      # #608 Change 3 -- a check that cannot fail is not a check. Proves
+      # scripts/ci/keyring-attempt.sh's own bounded ownership wait
+      # (wait_for_secrets_owner, called by `start` before its pre-flight)
+      # can time out and fail with its own named reason when no keyring
+      # daemon is running at all -- the failing direction of the exact fix
+      # for #608's race. Calls the real `self-test-wait` subcommand, which
+      # calls the SAME function `start` uses below, never a
+      # reimplementation. Runs every time this job runs, not once
+      # manually.
+      - name: Keyring readiness wait self-test (scripts/ci/keyring-attempt.sh's bounded wait can FAIL with no keyring running) -- #608
+        run: bash scripts/ci/keyring-attempt.sh self-test-wait
+
+      # #608 Change 2 -- the forced-lock proof below (Phase 1/Phase 2)
+      # exercises exactly ONE start/stop cycle of
+      # scripts/ci/keyring-attempt.sh. That is exactly how the #608 race
+      # (a late-registering D-Bus bus name immediately after spawn)
+      # survived #598's three audit rounds on this same script: a
+      # single-cycle proof cannot distinguish "works" from "works most of
+      # the time" for a race this intermittent. 30 start/stop cycles here
+      # makes it reproducible in CI on every run instead of surfacing once
+      # a day in an unrelated PR. Each `start`/`stop` call still runs its
+      # own full pre-flight / reap-confirmation unchanged (stop()'s own
+      # bounded poll to 0 processes, exactly as it already did) -- this
+      # step adds no new assertion of its own, it only repeats the real
+      # calls enough times for an intermittent race to show up. GitHub
+      # Actions' default shell for a no-`shell:`-key `run:` step is
+      # `bash -e {0}`, so a single failing `start`/`stop` call anywhere in
+      # the loop aborts the step immediately -- any one cycle's failure
+      # fails the whole job; there is no threshold, no counting.
+      - name: Repeated keyring start/stop (30x) -- #608 Change 2
+        run: |
+          for i in $(seq 1 30); do
+            echo "=== cycle ${i}/30 ==="
+            bash scripts/ci/keyring-attempt.sh start
+            bash scripts/ci/keyring-attempt.sh stop
+          done
+          echo "✅ 30/30 start/stop cycles passed -- each one's own pre-flight and reap confirmation, unchanged."
+
       # One `cargo build` up front, same reasoning as the retired
       # `keyring-unlock-proof` job's own identical step: isolates the two
       # phases below to the Secret Service round trip itself, not

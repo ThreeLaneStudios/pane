@@ -37,9 +37,17 @@
 #
 # Usage:
 #   bash scripts/ci/keyring-attempt.sh start   # spawn a fresh daemon for
-#                                               # THIS attempt; preflight-
-#                                               # checks it before returning
+#                                               # THIS attempt; waits for
+#                                               # it to own the Secret
+#                                               # Service bus name (#608),
+#                                               # then preflight-checks it
+#                                               # before returning
 #   bash scripts/ci/keyring-attempt.sh stop    # kill it, confirm reaped
+#   bash scripts/ci/keyring-attempt.sh self-test-wait
+#                                               # #608: proves the bounded
+#                                               # ownership wait above can
+#                                               # fail (time out) with no
+#                                               # keyring daemon running
 #
 # Call `start` immediately before, and `stop` immediately after, the one
 # operation in an attempt that actually needs a credential (today, only
@@ -106,6 +114,60 @@ daemon_count() {
   pgrep -f gnome-keyring-daemon 2>/dev/null | wc -l | tr -d ' ' || true
 }
 
+# =============================================================================
+# wait_for_secrets_owner -- #608 fix: a bounded wait on the NAMED condition
+# "org.freedesktop.secrets has an owner on the session bus", polled
+# immediately after start() spawns the fresh daemon and BEFORE the
+# pre-flight below ever asks WHO that owner is.
+#
+# The race this closes: gnome-keyring-daemon --daemonize forks and returns
+# before the child has necessarily finished claiming its D-Bus bus name --
+# registration is asynchronous, not instantaneous. The pre-flight's own
+# owner query (unchanged by this fix -- it was never the bug) used to run
+# the instant the parent process returned; when registration landed a few
+# milliseconds late, the query saw no owner yet and refused with "does not
+# appear to own that name" -- naming a condition that was about to become
+# true a moment later. First observed on #605's first run of
+# keyring-unlock-forced-lock; intermittent by nature, which is why #598's
+# three audit rounds on this same script never caught it.
+#
+# This is a bounded wait on a NAMED fact, not a sleep and not a retry:
+#   - NOT a blind sleep -- it does not wait a fixed duration and hope; it
+#     polls org.freedesktop.DBus.NameHasOwner, the one specific fact that
+#     has to become true, and returns the instant it does.
+#   - NOT a retry -- nothing has failed yet when this runs; it is waiting
+#     for a fact that has not happened YET to become true, before the
+#     one operation that depends on it (the pre-flight) ever runs once.
+# Precedent already in this repo for this exact shape: stop()'s own
+# reap-confirmation loop below (a bounded poll on "process count reached
+# 0", not a sleep-and-hope either), and ee4cd9b's 30x1s bootstrap poll in
+# the pane-driver proof.
+#
+# Bound: 50 x 0.1s = 5s ceiling. Poll interval matches stop()'s own
+# existing reap-confirmation loop below, for consistency within this
+# file. NameHasOwner (not GetConnectionUnixProcessID, which the pre-flight
+# below uses) is the right primitive here: it answers only "is this name
+# currently claimed by anyone at all", never WHO -- the one fact this wait
+# needs before the pre-flight asks the WHO question, which this function
+# deliberately does not duplicate.
+#
+# On timeout, returns 1 and prints its own named reason -- the caller
+# (start(), or self_test_wait() below) decides what that means.
+# =============================================================================
+wait_for_secrets_owner() {
+  for _ in $(seq 1 50); do
+    if dbus-send --session --print-reply \
+         --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+         org.freedesktop.DBus.NameHasOwner \
+         "string:${SERVICE_DEST}" 2>/dev/null | grep -q 'boolean true'; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "❌ keyring-attempt.sh: ${SERVICE_DEST} never got an owner on the session bus within 5s -- D-Bus name registration did not complete in time (the #608 race: a freshly spawned daemon's bus-name registration is asynchronous, and this is the one fact this attempt needed to be true before asking who owns it)." >&2
+  return 1
+}
+
 start() {
   # Refuse to spawn a second daemon on top of one that's still there --
   # "nothing shared" depends on this being true BEFORE every spawn, not
@@ -136,6 +198,17 @@ start() {
     exit 1
   fi
   pgrep -f gnome-keyring-daemon > "$PID_FILE"
+
+  # #608 fix: bounded wait on the named condition "${SERVICE_DEST} has an
+  # owner on the session bus" -- see wait_for_secrets_owner's own header
+  # above for the full mechanism and why this is not a sleep or a retry.
+  # Runs BEFORE the pre-flight below, which is otherwise byte-for-byte
+  # unchanged: this wait does not loosen, move, or fold into that check --
+  # it only makes sure the fact the pre-flight is about to ask about has
+  # actually had a chance to become true first.
+  if ! wait_for_secrets_owner; then
+    exit 1
+  fi
 
   # --- Matt's pre-flight check: before this attempt's first real step,
   # name the reason now rather than discovering a Prompt three rounds
@@ -216,11 +289,53 @@ stop() {
   exit 1
 }
 
+# =============================================================================
+# self_test_wait -- #608 Change 3: "a check that cannot fail is not a
+# check" (the same standard #605's leak-scan self-test and #609's STATE 0
+# already hold themselves to, and rule 24/25 of docs/spec/testing.md
+# §25.13 already document for this suite's other self-tests). With no
+# keyring daemon spawned at all, org.freedesktop.secrets can never get an
+# owner -- the one condition wait_for_secrets_owner polls for -- so the
+# bounded wait above MUST time out and fail with its own named reason.
+#
+# Calls wait_for_secrets_owner DIRECTLY -- the exact same function start()
+# calls above, not a reimplementation or a copy of its logic. A self-test
+# calling a different function would prove nothing about the code that
+# actually ships in start().
+#
+# Scratch/isolated, cleaned up via mktemp -d + trap ... EXIT -- the same
+# pattern scripts/ci/assert-no-key-leak.sh and
+# scripts/ci/assert-keyring-autostart-disabled.sh already establish, so
+# this self-test's own residue can never poison the real proof that runs
+# after it in the same job. (This self-test spawns no daemon and writes
+# no PID file, so the scratch dir has nothing real to hold -- it exists
+# so the pattern, and the guarantee it gives a reader, is uniform across
+# every self-test in this suite rather than this one being a silent
+# exception.)
+# =============================================================================
+self_test_wait() {
+  local scratch
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/keyring-wait-self-test.XXXXXX")"
+  cleanup_self_test() { rm -rf "$scratch"; }
+  trap cleanup_self_test EXIT
+
+  echo "=== self-test: wait_for_secrets_owner must be able to FAIL (time out), not just report success ==="
+  if wait_for_secrets_owner; then
+    echo "❌ self-test: wait_for_secrets_owner returned SUCCESS with NO gnome-keyring-daemon running at all -- ${SERVICE_DEST} cannot have a real owner in this state, so this means the wait is not actually watching the condition it claims to; a check that cannot fail is not a check." >&2
+    exit 1
+  fi
+  echo "✅ self-test: wait_for_secrets_owner timed out and failed with its own named reason, as expected with no keyring daemon running -- the real wait code path start() depends on can fail."
+
+  cleanup_self_test
+  trap - EXIT
+}
+
 case "${1:-}" in
   start) start ;;
   stop) stop ;;
+  self-test-wait) self_test_wait ;;
   *)
-    echo "usage: keyring-attempt.sh {start|stop}" >&2
+    echo "usage: keyring-attempt.sh {start|stop|self-test-wait}" >&2
     exit 1
     ;;
 esac
