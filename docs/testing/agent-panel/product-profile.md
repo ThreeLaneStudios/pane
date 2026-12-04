@@ -1,7 +1,12 @@
 # Product profile
 
 Pane's answers for the tester panel. Draft for Matt to edit. Lines marked **MATT:** need his
-decision. Lines marked **TO CONFIRM** depend on Reed's scope of how testers reach Pane.
+decision — proposals and preferences, not facts, so settling them is his call, not something
+a later PR can read off merged code. Every line that WAS marked **TO CONFIRM** (facts that
+depended on Reed's scope of how testers reach Pane) is settled as of PR 4 of 4, against the
+merged `pane-driver` (#609), leak-scan seed (#605), and `pane-tester-panel` workflow — see
+each settled line's own inline note for exactly what it cites. No **TO CONFIRM** line remains
+unresolved; any future one should be settled the same way, from merged evidence, not intent.
 
 ## The product
 
@@ -57,29 +62,60 @@ decision. Lines marked **TO CONFIRM** depend on Reed's scope of how testers reac
 - **Production address:** None. Pane is a desktop app (macOS and Linux), not a website. The
   public surfaces are https://paneapp.ai, https://paneapp.ai/docs, and the Releases page.
 - **Preview or staging address:** None. Testers use a debug build of Pane, driven through the
-  test bridge the journeys use. **TO CONFIRM:** the exact launch command, how a tester reads
-  the screen and clicks, and which commit the build is made from.
+  test bridge the journeys use. Settled (PR 4 of 4), from the merged `pane-tester-panel`
+  workflow and `pane-driver` (#609): the shared `build` job checks out
+  `ThreeLaneStudios/pane` at the `pane_ref` input (a branch, tag, or commit SHA; defaults to
+  `main`) and builds the debug binary once — every tester job downloads that SAME build
+  artifact, never rebuilding. Each tester's own job then starts that binary directly
+  (`./pane/src-tauri/target/debug/pane`, with `PANE_TEST_MODE=1`) and waits for the test
+  socket (`/tmp/tauri-playwright.sock`) to appear. A tester reads the screen and clicks
+  through `pane-driver` (`e2e/pane-driver/`): `read` returns the visible text and clickable
+  elements as one JSON object; `click`/`fill` resolve a query the same way `read` reported
+  it; `screenshot` writes a PNG. See `e2e/pane-driver/README.md` and this folder's own
+  `github-run-guide.md` for the full mechanism — nothing here duplicates either.
 - **How agents sign in:** They do not. Pane has no account. Each tester gets a Pane instance
   that is already past onboarding, with one provider connected by the setup step. The
   onboarding tester gets a fresh instance with nothing set up.
 - **Which provider each tester's Pane uses:** Anthropic for most testers, on a test key with
-  a spend cap. The privacy persona (Marcus) runs on local Ollama, because his whole question
-  is whether a private setup works well, and that can only be judged on a private provider.
-  **MATT:** confirm, and name the Ollama model. Keep both choices the same on every run so
-  scores compare. Venice TEE models are a later addition, with their own persona or run.
-  **Secret names (#585 PR 1, item 3 — names only, not wired yet; the private repo's own
-  workflow is a later PR):** `ANTHROPIC_API_KEY` for the tester-driver's own Claude Code
-  session (`anthropic_api_key`/`claude_code_oauth_token` on `claude-code-base-action`), and
-  `PANE_TEST_ANTHROPIC_KEY` for the real key Pane's own seed subprocess reads from its own
-  environment to seed the `anthropic-connected` capability for real — never the tester
-  agent's shell, never a literal in source (the capability's PR 1 seed arm uses a hardcoded,
-  obviously-fake marker instead; see `docs/spec/testing.md` §25.13 rule 25). Two separate
-  keys, two separate threat surfaces (Reed's #585 rescope, item 4) — following this repo's
-  existing GitHub-App-secret naming precedent (`DOCS_APP_CLIENT_ID`/`DOCS_APP_PRIVATE_KEY`).
-  Neither name is referenced by any workflow yet.
+  a spend cap. **Marcus is excluded from every panel size — a standing decision, not a gap:**
+  he is deferred until a stronger local model exists to run him against, because his whole
+  question is whether a private, local setup works well, and judging that needs a model good
+  enough to make the judgment mean something. This is settled, not open — stated the same way
+  in this folder's own `github-run-guide.md` and in the merged `pane-tester-panel` workflow's
+  own `persona` input description ("Marcus is excluded — deferred until a strong local model
+  exists, Matt's standing ruling, not an omission"). Naming the Ollama model he would run on
+  is therefore not an open decision right now — it is settled when a persona or run for him
+  is actually proposed, not before. Keep the Anthropic choice the same on every run so scores
+  compare. Venice TEE models are a later addition, with their own persona or run.
+  **Secret names (#585 PR 1, item 3):** `ANTHROPIC_API_KEY` for the tester-driver's own Claude
+  Code session (`anthropic_api_key`/`claude_code_oauth_token` on `claude-code-base-action`),
+  and `PANE_TEST_ANTHROPIC_KEY` for the real key Pane's own seed subprocess would read from
+  its own environment to seed the `anthropic-connected` capability for real — never the
+  tester agent's shell, never a literal in source. Two separate keys, two separate threat
+  surfaces (Reed's #585 rescope, item 4) — following this repo's existing GitHub-App-secret
+  naming precedent (`DOCS_APP_CLIENT_ID`/`DOCS_APP_PRIVATE_KEY`). **Both names are now wired
+  into the merged `pane-tester-panel` workflow, and both secrets are set on that repo, as of
+  now** — `tester-panel.yml` references `${{ secrets.ANTHROPIC_API_KEY }}` (the Claude Code
+  action) and `${{ secrets.PANE_TEST_ANTHROPIC_KEY }}` (the seed step's own env), names only,
+  never a value or a fragment of one, here or anywhere else in this repo. **Open item for
+  Matt, carried over from that workflow's own PR report, not settled by this PR:** the
+  `anthropic-connected` seed arm (`seed_journey_fixture.rs`) still always seeds the
+  hardcoded, obviously-fake #605 marker key regardless of `PANE_TEST_ANTHROPIC_KEY` — wiring
+  that env var into a real credential path means editing app code, which is out of scope for
+  a docs-only PR (and was out of scope for the workflow PR that wired the name, by the same
+  rule). The marker-key behavior is correct and intentional for the permanent leak-scan proof
+  (`docs/spec/testing.md` §25.13 rule 25); real-key seeding for a tester's own Anthropic
+  connection is a future change, not yet built.
 - **Test accounts or workspaces, one per signed-in agent:** One Pane instance and one data
-  folder per tester. No two testers share an instance. **TO CONFIRM:** folder naming and how
-  many instances can run at once.
+  folder per tester. No two testers share an instance. Settled (PR 4 of 4), from the merged
+  `pane-tester-panel` workflow: isolation is job-level, not folder-naming on a shared machine
+  — each tester runs as its own matrix-parallel GitHub Actions job, on its own fresh runner
+  (its own VM), with its own `PANE_TEST_ROOT`/`PANE_TEST_DB` under that runner's own
+  `$RUNNER_TEMP`, so there is no shared machine for a naming scheme to disambiguate on. How
+  many run at once matches the chosen panel size — 2 for Quick, 9 for Standard, 11 for Full
+  (see `github-run-guide.md`'s own costs section for where those counts come from) — every
+  tester job `fail-fast: false`, genuinely parallel, bounded only by GitHub's own per-account
+  concurrent-job ceiling, which this workflow does not itself restrict further.
 - **Test email address for invitations and test sends:** Not applicable. Pane sends no email
   and has no invitations.
 - **Demo or example data to ignore:** Anything the setup step put there before the tester
