@@ -578,7 +578,15 @@ async fn brave_search(query: &str, count: i64, api_key: &str) -> Result<Vec<Sear
         let body = read_body_capped(response).await.unwrap_or_default();
         let body_preview_len = body.len().min(500);
         let body_preview = String::from_utf8_lossy(&body[..body_preview_len]);
-        eprintln!("[WEB-SEARCH] brave non-2xx status={} body={}", status.as_u16(), body_preview);
+        // #585 PR 5 sweep finding: logs Brave's own response body on failure, which
+        // trusts Brave never echoes the submitted `X-Subscription-Token` back in an
+        // error body. Route through the existing redaction (same helper/pattern as
+        // Part 3's provider-validate sites) before logging, same as those sites.
+        eprintln!(
+            "[WEB-SEARCH] brave non-2xx status={} body={}",
+            status.as_u16(),
+            crate::ai::chat::redact_secret_value(&body_preview, Some(api_key))
+        );
 
         const KEY_REJECTED_TEXT: &str = "Web search failed: Brave rejected the API key. It must be a Search API key, not another Brave key. Check the key in Settings → AI → Web Search.";
 
