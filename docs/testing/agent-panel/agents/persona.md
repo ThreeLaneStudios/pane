@@ -35,8 +35,20 @@ Report bugs in the brief's format.
 Then your verdict in character: would you switch, what would stop you, the 5 changes that
 would help someone like you most (ranked), and anything already perfect.
 
-Write `persona-{{NAME}}.md`: job table first, then details, bugs, verdict, top 5. Save a few
-key screenshots as `persona-shots/{{NAME}}-*`. Close your tabs.
+Before anything else in the file, write your status line as the very first line, exactly:
+
+## Status: <VALUE>
+
+`<VALUE>` must be exactly one of `OK`, `PARTIAL`, or `BLOCKED` — nothing else on that line
+(no period, no extra words, no other text). Use `BLOCKED` only if the environment itself
+stopped you from doing this job at all (the app would not start, pane-driver could not read
+or click anything, you were cut off before doing any of the jobs above for real) — a bad
+verdict or a product you would not switch to is `OK`, not `BLOCKED`. Use `PARTIAL` if you
+did real jobs but could not finish or verify all six. Use `OK` otherwise. This line is
+required: a report missing it, or carrying any other value, fails the job automatically.
+
+Write `persona-{{NAME}}.md`: the status line above, then the job table, then details, bugs,
+verdict, top 5. Save a few key screenshots as `persona-shots/{{NAME}}-*`. Close your tabs.
 
 Final reply: 10 lines at most: job scores, verdict in one line, top 3 recommendations, file
 path.

@@ -31,7 +31,19 @@ Record: minutes from the first click to the end of setup, and to the first real 
 every hesitation with the exact words on screen; bugs in the brief's format; a score from
 the rubric for each of steps 1 to 6.
 
-Write `onboarding.md`: the timings, a step table with scores, bugs, and the 3 changes that
-would most help a new user get started. Close your tabs.
+Before anything else in the file, write your status line as the very first line, exactly:
+
+## Status: <VALUE>
+
+`<VALUE>` must be exactly one of `OK`, `PARTIAL`, or `BLOCKED` — nothing else on that line
+(no period, no extra words, no other text). Use `BLOCKED` only if the environment itself
+stopped you from doing this job at all (the app would not start or respond, you were cut off
+before reaching setup) — a confusing or badly scored onboarding flow is `OK`, not `BLOCKED`.
+Use `PARTIAL` if you did real testing but could not finish or score all six steps. Use `OK`
+otherwise. This line is required: a report missing it, or carrying any other value, fails
+the job automatically.
+
+Write `onboarding.md`: the status line above, then the timings, a step table with scores,
+bugs, and the 3 changes that would most help a new user get started. Close your tabs.
 
 Final reply: 8 lines at most.
