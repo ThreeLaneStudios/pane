@@ -1221,7 +1221,11 @@ pub async fn validate_venice_key(api_key: Option<String>, db: State<'_, DbState>
         return Ok(());
     }
     let body = res.text().await.unwrap_or_default();
-    eprintln!("[VENICE_VALIDATE] Failed: HTTP {} - {}", status, body);
+    eprintln!(
+        "[VENICE_VALIDATE] Failed: HTTP {} - {}",
+        status,
+        crate::ai::chat::redact_secret_value(&body, Some(key.trim()))
+    );
     let msg = if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         "Invalid Venice API key. Get a key at https://venice.ai/settings/api".to_string()
     } else {

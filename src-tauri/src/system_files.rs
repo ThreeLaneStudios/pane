@@ -1013,13 +1013,20 @@ pub async fn validate_openrouter_key(api_key: Option<String>, db: tauri::State<'
     // Distinguish from 401 so the user doesn't go hunting for a new key.
     if status == reqwest::StatusCode::PAYMENT_REQUIRED {
         let error_text = response.text().await.unwrap_or_default();
-        eprintln!("[OPENROUTER_VALIDATE] 402 Payment Required: {}", error_text);
+        eprintln!(
+            "[OPENROUTER_VALIDATE] 402 Payment Required: {}",
+            crate::ai::chat::redact_secret_value(&error_text, Some(api_key.trim()))
+        );
         return Err("Your OpenRouter account is suspended — no credits available. Add credits at openrouter.ai/settings/credits. If you just added credits, it can take up to 30 seconds to reflect — try again shortly.".to_string());
     }
 
     if !status.is_success() {
         let error_text = response.text().await.unwrap_or_default();
-        eprintln!("[OPENROUTER_VALIDATE] Failed: HTTP {} - {}", status, error_text);
+        eprintln!(
+            "[OPENROUTER_VALIDATE] Failed: HTTP {} - {}",
+            status,
+            crate::ai::chat::redact_secret_value(&error_text, Some(api_key.trim()))
+        );
         return Err("Invalid API key — check your key at openrouter.ai/keys".to_string());
     }
 
@@ -1101,13 +1108,20 @@ pub async fn validate_anthropic_key(api_key: Option<String>, db: tauri::State<'_
         if crate::ai::anthropic::is_anthropic_billing_error(status, error_type, error_msg) {
             return Err("Key valid but insufficient credits. Add credits at console.anthropic.com".to_string());
         }
-        eprintln!("[ANTHROPIC_VALIDATE] Failed: 400 Bad Request - {}", body);
+        eprintln!(
+            "[ANTHROPIC_VALIDATE] Failed: 400 Bad Request - {}",
+            crate::ai::chat::redact_secret_value(&body, Some(api_key.trim()))
+        );
         return Err(format!("Validation failed: {}", body));
     }
 
     if !status.is_success() {
         let error_text = response.text().await.unwrap_or_default();
-        eprintln!("[ANTHROPIC_VALIDATE] Failed: HTTP {} - {}", status, error_text);
+        eprintln!(
+            "[ANTHROPIC_VALIDATE] Failed: HTTP {} - {}",
+            status,
+            crate::ai::chat::redact_secret_value(&error_text, Some(api_key.trim()))
+        );
         return Err(format!("Validation failed (HTTP {})", status));
     }
 
