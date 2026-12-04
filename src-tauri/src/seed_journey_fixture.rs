@@ -280,7 +280,7 @@ mod tests {
     /// step), never a value this file picked on its own.
     ///
     /// Not a secret: a model id is a public string (the same literal
-    /// `tester-panel.yml`'s own `model: "claude-sonnet-5-5"` input
+    /// `tester-panel.yml`'s own `model: "claude-sonnet-5-5"` input // CI-ALLOW: hardcoded-model
     /// already carries in the companion `pane-tester-panel` repo) -- this
     /// function's result is logged, and folded into `seed-manifest.json`,
     /// without any of `anthropic_connected_key()`'s source-name-only
@@ -345,10 +345,10 @@ mod tests {
         #[test]
         #[serial(pane_test_anthropic_model_env)]
         fn anthropic_model_override_set_wins() {
-            let _guard = EnvVarGuard::set("PANE_TEST_ANTHROPIC_MODEL", "claude-sonnet-5-5");
+            let _guard = EnvVarGuard::set("PANE_TEST_ANTHROPIC_MODEL", "claude-sonnet-5-5"); // CI-ALLOW: hardcoded-model
             assert_eq!(
                 anthropic_model_override(),
-                Some("claude-sonnet-5-5".to_string())
+                Some("claude-sonnet-5-5".to_string()) // CI-ALLOW: hardcoded-model
             );
         }
 
