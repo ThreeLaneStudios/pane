@@ -1,0 +1,228 @@
+name: Anthropic model seed proof (#585 seed-agent-model PR A)
+
+# Permanent CI step, like #605's leak-scan-proof.yml and the #585 seed-env
+# PR's anthropic-env-key-seed-proof.yml (not a temp proof workflow added
+# and removed in one PR). Proves TWO things about
+# src-tauri/src/seed_journey_fixture.rs's `anthropic_model_override()`
+# (the function the "anthropic-connected" seed capability's dispatch arm
+# now calls for the "Sable" agent's `model` field, which used to be a
+# hardcoded `None` literal):
+#
+#   1. UNSET PANE_TEST_ANTHROPIC_MODEL still seeds `model: None` --
+#      byte-identical to this capability's behavior before this PR. This
+#      is the regression guard for the ten already-merged journeys that
+#      share this fixture and have never set this variable.
+#
+#   2. A SET, non-empty PANE_TEST_ANTHROPIC_MODEL ("claude-sonnet-5-5" --
+#      the same literal the companion `pane-tester-panel` repo's own
+#      `tester-panel.yml` already carries as its `model:` input, per
+#      Matt's own confirmation it is current/"Active (latest)" against
+#      Anthropic's model docs) actually lands on the seeded Sable row --
+#      proved by the seed test's OWN in-process `assert_eq!` (the test
+#      fails loudly, not silently, if `upsert_agent` ever drops or
+#      alters the value) AND, independently, by this job reading
+#      `seed-manifest.json`'s own `outcomes["anthropic-connected"].model`
+#      field -- the SAME existing seed-outcome mechanism §25.13 rule 16
+#      established, never a second, parallel channel.
+#
+# A model id is not a secret (unlike `PANE_TEST_ANTHROPIC_KEY`'s own
+# proof workflow, this one does not need `scripts/ci/assert-no-key-leak.sh`
+# or a second marker file) -- both runs' logs and both seed-manifest.json
+# files are uploaded, and the model value is asserted directly, by name,
+# in this workflow's own `run:` steps.
+#
+# No app launch, no Xvfb, no Playwright, no screenshot -- this proof is
+# entirely about the seed step itself (a `cargo test --lib ... --ignored`
+# invocation), run twice, the same shape
+# anthropic-env-key-seed-proof.yml already established.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/anthropic-model-seed-proof.yml'
+      - 'scripts/ci/apt-install.sh'
+      - 'scripts/ci/keyring-attempt.sh'
+      - 'scripts/ci/disable-keyring-autostart.sh'
+      - 'scripts/ci/assert-keyring-autostart-disabled.sh'
+      - 'src-tauri/src/seed_journey_fixture.rs'
+      - 'src-tauri/src/agents.rs'
+      - 'src-tauri/src/ai/connections.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  anthropic-model-seed-proof:
+    name: Seed anthropic-connected twice (unset model + set via PANE_TEST_ANTHROPIC_MODEL), prove the seeded agent's model
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri 2.x Linux build dependencies
+        run: |
+          bash scripts/ci/apt-install.sh --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            curl \
+            file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      # Needed even though this job never launches the app: src-tauri's
+      # lib.rs calls `tauri::generate_context!()` unconditionally, which
+      # fails to compile at all if frontendDist ("../build") doesn't
+      # exist on disk yet -- same reason anthropic-env-key-seed-proof.yml
+      # and leak-scan-proof.yml both build the frontend before `cargo
+      # build`/`cargo test`.
+      - name: Build frontend (populates build/, so lib.rs's generate_context! compiles)
+        run: pnpm build
+
+      # The "anthropic-connected" capability's own real OS-keychain
+      # dependency (Linux: D-Bus Secret Service via the `keyring` crate)
+      # is unchanged by this PR -- `ai_configure_and_save("anthropic",
+      # ...)` still runs on both seed attempts below, model override or
+      # not. Same three steps every job that writes a credential already
+      # uses (#598); none of their mechanism is touched here, only
+      # called.
+      - name: Install gnome-keyring package (daemon is spawned fresh per attempt -- see scripts/ci/keyring-attempt.sh)
+        run: bash scripts/ci/apt-install.sh gnome-keyring
+
+      - name: Disable gnome-keyring D-Bus auto-start (Matt's ruling 1)
+        run: bash scripts/ci/disable-keyring-autostart.sh
+
+      - name: Assert org.freedesktop.secrets can no longer be auto-started (Matt's ruling 2)
+        run: bash scripts/ci/assert-keyring-autostart-disabled.sh
+
+      - name: Keyring start (scripts/ci/keyring-attempt.sh) -- must succeed, this job has no retry loop
+        run: |
+          if ! bash scripts/ci/keyring-attempt.sh start; then
+            echo "❌ keyring-attempt.sh start failed -- both seed runs below need a real keyring write, and this job seeds exactly twice (no retry loop)." >&2
+            exit 1
+          fi
+
+      # Run 1/2: PANE_TEST_ANTHROPIC_MODEL UNSET -- must seed model: None,
+      # byte-identical to this capability's pre-this-PR behavior. A
+      # separate PANE_TEST_ROOT from run 2 below, so neither run's seeded
+      # DB/keychain state can affect the other's.
+      - name: Seed anthropic-connected -- PANE_TEST_ANTHROPIC_MODEL UNSET (must stay model:None)
+        working-directory: src-tauri
+        env:
+          PANE_TEST_MODE: '1'
+          PANE_TEST_ROOT: /tmp/anthropic-model-proof-unset
+          PANE_TEST_DB: /tmp/anthropic-model-proof-unset/test.db
+          PANE_JOURNEY_SEED_REQUIREMENTS: anthropic-connected
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          cargo test --lib seed_journey_fixture -- --ignored --nocapture 2>&1 \
+            | tee /tmp/anthropic-model-proof-unset-seed.log
+
+      - name: Assert run 1/2 seeded model=None, and seed-manifest.json carries no "model" key
+        run: |
+          set -uo pipefail
+          trap 'echo "❌ anthropic-model-seed-proof run-1/2 assertion died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
+
+          if ! grep -qF 'anthropic-connected: seeding from' /tmp/anthropic-model-proof-unset-seed.log; then
+            echo "❌ run 1/2 (unset) never reached the anthropic-connected dispatch arm at all." >&2
+            exit 1
+          fi
+          if ! grep -qF 'model=None' /tmp/anthropic-model-proof-unset-seed.log; then
+            echo "❌ run 1/2 (unset) did not log model=None -- unset behavior may have regressed." >&2
+            exit 1
+          fi
+          seeded_row_line="$(grep 'seeded ai_agents row:.*anthropic connected' /tmp/anthropic-model-proof-unset-seed.log || true)"
+          if [ -z "$seeded_row_line" ]; then
+            echo "❌ run 1/2 (unset) found no 'seeded ai_agents row: ... anthropic connected' log line at all." >&2
+            exit 1
+          fi
+          if ! echo "$seeded_row_line" | grep -qF 'model=None'; then
+            echo "❌ run 1/2 (unset) Sable's own seeded-row log line did not show model=None: ${seeded_row_line}" >&2
+            exit 1
+          fi
+          status="$(jq -r '.outcomes["anthropic-connected"].status' /tmp/anthropic-model-proof-unset/seed-manifest.json)"
+          if [ "$status" != "ok" ]; then
+            echo "❌ run 1/2 (unset) seed-manifest.json anthropic-connected status is '${status}', not 'ok'" >&2
+            exit 1
+          fi
+          has_model_key="$(jq -r '.outcomes["anthropic-connected"] | has("model")' /tmp/anthropic-model-proof-unset/seed-manifest.json)"
+          if [ "$has_model_key" != "false" ]; then
+            echo "❌ run 1/2 (unset) seed-manifest.json's anthropic-connected outcome carries a \"model\" key when PANE_TEST_ANTHROPIC_MODEL was unset -- it must be entirely absent (Ok(None)), not present-but-null." >&2
+            exit 1
+          fi
+          echo "✅ run 1/2 (unset): Sable seeded with model=None, seed-manifest.json confirms status ok with no \"model\" key."
+
+      # Run 2/2: PANE_TEST_ANTHROPIC_MODEL SET to "claude-sonnet-5-5" --
+      # the same literal pane-tester-panel's own tester-panel.yml carries
+      # as its claude-code-base-action `model:` input (PR B, this same
+      # issue). Must win and land on the seeded Sable row.
+      - name: Seed anthropic-connected -- PANE_TEST_ANTHROPIC_MODEL set to claude-sonnet-5-5
+        working-directory: src-tauri
+        env:
+          PANE_TEST_MODE: '1'
+          PANE_TEST_ROOT: /tmp/anthropic-model-proof-set
+          PANE_TEST_DB: /tmp/anthropic-model-proof-set/test.db
+          PANE_JOURNEY_SEED_REQUIREMENTS: anthropic-connected
+          PANE_TEST_ANTHROPIC_MODEL: claude-sonnet-5-5
+        run: |
+          mkdir -p "$PANE_TEST_ROOT"
+          cargo test --lib seed_journey_fixture -- --ignored --nocapture 2>&1 \
+            | tee /tmp/anthropic-model-proof-set-seed.log
+
+      - name: Assert run 2/2 seeded model=Some("claude-sonnet-5-5"), and seed-manifest.json carries it
+        run: |
+          set -uo pipefail
+          trap 'echo "❌ anthropic-model-seed-proof run-2/2 assertion died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
+
+          if ! grep -qF 'model=Some("claude-sonnet-5-5")' /tmp/anthropic-model-proof-set-seed.log; then
+            echo "❌ run 2/2 (set) did not log model=Some(\"claude-sonnet-5-5\") -- the override did not win as expected." >&2
+            exit 1
+          fi
+          status="$(jq -r '.outcomes["anthropic-connected"].status' /tmp/anthropic-model-proof-set/seed-manifest.json)"
+          if [ "$status" != "ok" ]; then
+            reason="$(jq -r '.outcomes["anthropic-connected"].reason // "(none)"' /tmp/anthropic-model-proof-set/seed-manifest.json)"
+            echo "❌ run 2/2 (set) seed-manifest.json anthropic-connected status is '${status}' (reason: ${reason}), not 'ok'" >&2
+            exit 1
+          fi
+          manifest_model="$(jq -r '.outcomes["anthropic-connected"].model // "(missing)"' /tmp/anthropic-model-proof-set/seed-manifest.json)"
+          if [ "$manifest_model" != "claude-sonnet-5-5" ]; then
+            echo "❌ run 2/2 (set) seed-manifest.json's anthropic-connected.model is '${manifest_model}', not 'claude-sonnet-5-5' -- the model PR A's dispatch arm supplied did not reach seed-manifest.json." >&2
+            exit 1
+          fi
+          echo "✅ run 2/2 (set): Sable seeded with model=Some(\"claude-sonnet-5-5\"), seed-manifest.json's own outcome carries model=claude-sonnet-5-5."
+
+      - name: Keyring stop (scripts/ci/keyring-attempt.sh)
+        if: always()
+        run: bash scripts/ci/keyring-attempt.sh stop
+
+      - name: Upload seed step logs and manifests (both runs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anthropic-model-seed-proof-logs
+          path: |
+            /tmp/anthropic-model-proof-unset-seed.log
+            /tmp/anthropic-model-proof-set-seed.log
+            /tmp/anthropic-model-proof-unset/seed-manifest.json
+            /tmp/anthropic-model-proof-set/seed-manifest.json
+          retention-days: 14
+          if-no-files-found: error

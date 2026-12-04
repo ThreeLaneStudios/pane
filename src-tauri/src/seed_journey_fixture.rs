@@ -247,6 +247,124 @@ mod tests {
         }
     }
 
+    /// #585 PR A (seed-agent-model): resolves the MODEL value this
+    /// dispatch arm hands to the "Sable" agent's own `upsert_agent` call
+    /// below -- `PANE_TEST_ANTHROPIC_MODEL`, read straight from this
+    /// process's own environment, following the exact
+    /// `PANE_TEST_ANTHROPIC_<THING>` naming family `anthropic_connected_key()`'s
+    /// own `PANE_TEST_ANTHROPIC_KEY` (the #585 seed-env PR, §25.13 rule
+    /// 27) already established -- chosen for that naming consistency per
+    /// this PR's own brief, which also requires reporting the exact name
+    /// chosen so `pane-tester-panel` PR B reads the same one.
+    ///
+    /// `#3057` "empty is not zero": a set-but-empty override is refused
+    /// exactly like unset, never treated as "use the empty string."
+    /// Unset is every pre-existing invocation of this test -- ten
+    /// already-merged journeys share this fixture
+    /// (`e2e/journeys/seed-requirements.json`), none of which has ever
+    /// set this variable, and none of which has ever sent a real chat
+    /// turn through Sable -- so this function returns byte-identical
+    /// `None` for every one of them, and `upsert_agent`'s own
+    /// `model: None` write is therefore byte-identical to what this file
+    /// wrote before this PR existed. This is the regression guard this
+    /// PR's own CI proof (`.github/workflows/anthropic-model-seed-proof.yml`)
+    /// confirms directly, not merely asserts in prose.
+    ///
+    /// Reading an env var the CALLER supplies, never inventing one, is
+    /// the same boundary `ai/connections.rs:201`'s own "No hardcoded
+    /// model defaults -- model is set by user picker, not fabricated
+    /// here" comment draws for `ai_configure_and_save` -- this function
+    /// draws it the same way for the seed fixture: a model reaching
+    /// Sable through this path always came from a real caller's own
+    /// environment (a human running this test locally, or a CI workflow
+    /// step), never a value this file picked on its own.
+    ///
+    /// Not a secret: a model id is a public string (the same literal
+    /// `tester-panel.yml`'s own `model: "claude-sonnet-5-5"` input
+    /// already carries in the companion `pane-tester-panel` repo) -- this
+    /// function's result is logged, and folded into `seed-manifest.json`,
+    /// without any of `anthropic_connected_key()`'s source-name-only
+    /// discipline, because there is nothing here that discipline exists
+    /// to protect.
+    fn anthropic_model_override() -> Option<String> {
+        std::env::var("PANE_TEST_ANTHROPIC_MODEL")
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(test)]
+    mod anthropic_model_override_tests {
+        use super::*;
+        use serial_test::serial;
+
+        // Same RAII shape as `anthropic_connected_key_tests`'s own
+        // `EnvVarGuard` above -- a separate, local copy (not shared)
+        // because this module touches a DIFFERENT env var
+        // (`PANE_TEST_ANTHROPIC_MODEL`, never `PANE_TEST_ANTHROPIC_KEY`)
+        // and is scoped to its own `#[serial(...)]` lock so it never
+        // contends with that unrelated group.
+        struct EnvVarGuard {
+            key: &'static str,
+            prior: Option<String>,
+        }
+
+        impl EnvVarGuard {
+            fn set(key: &'static str, value: &str) -> Self {
+                let prior = std::env::var(key).ok();
+                std::env::set_var(key, value);
+                Self { key, prior }
+            }
+
+            fn unset(key: &'static str) -> Self {
+                let prior = std::env::var(key).ok();
+                std::env::remove_var(key);
+                Self { key, prior }
+            }
+        }
+
+        impl Drop for EnvVarGuard {
+            fn drop(&mut self) {
+                match &self.prior {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        // Non-vacuity, direction 1: unset must resolve to `None` --
+        // byte-identical to this fixture's pre-this-PR behavior (Sable's
+        // `model` field was a hardcoded `None` literal before this PR).
+        #[test]
+        #[serial(pane_test_anthropic_model_env)]
+        fn anthropic_model_override_unset_is_none() {
+            let _guard = EnvVarGuard::unset("PANE_TEST_ANTHROPIC_MODEL");
+            assert_eq!(anthropic_model_override(), None);
+        }
+
+        // Non-vacuity, direction 2: a set, non-empty override must win.
+        #[test]
+        #[serial(pane_test_anthropic_model_env)]
+        fn anthropic_model_override_set_wins() {
+            let _guard = EnvVarGuard::set("PANE_TEST_ANTHROPIC_MODEL", "claude-sonnet-5-5");
+            assert_eq!(
+                anthropic_model_override(),
+                Some("claude-sonnet-5-5".to_string())
+            );
+        }
+
+        // #3057 "empty is not zero": a set-but-EMPTY override must be
+        // refused exactly like unset, never treated as "use the empty
+        // string" -- same bar `anthropic_connected_key_tests`' own
+        // `anthropic_connected_key_empty_falls_back_to_marker` already
+        // holds the sibling key resolver to.
+        #[test]
+        #[serial(pane_test_anthropic_model_env)]
+        fn anthropic_model_override_empty_is_none() {
+            let _guard = EnvVarGuard::set("PANE_TEST_ANTHROPIC_MODEL", "");
+            assert_eq!(anthropic_model_override(), None);
+        }
+    }
+
     #[cfg(test)]
     mod anthropic_connected_key_tests {
         use super::*;
@@ -612,7 +730,17 @@ mod tests {
         // `seed-manifest.json` below so `_runner.ts`'s pre-flight check
         // can fail a journey immediately and by name instead of a UI
         // timeout discovering the same gap several steps later.
-        let mut capability_outcomes: Vec<(String, Result<(), String>)> = Vec::new();
+        // #585 PR A (seed-agent-model): the Ok side now carries
+        // `Option<String>` instead of bare `()` -- an optional per-
+        // capability metadata slot, folded into `seed-manifest.json`'s
+        // existing `"status": "ok"` object as a `"model"` key when
+        // `Some`, omitted when `None`. Every PRE-EXISTING success push
+        // below (openrouter-connected, due-tasks-seeded) passes `Ok(None)`
+        // -- byte-identical manifest output to before this change. Only
+        // the NEW anthropic-connected success push (below) ever passes
+        // `Ok(Some(model))`, so this is additive, not a second outcome
+        // channel (rule 16's own "never a second outcome channel" bar).
+        let mut capability_outcomes: Vec<(String, Result<Option<String>, String>)> = Vec::new();
 
         // Step 2c (#470 PR 4): the THIRD seeded agent, "Lumen" -- needed
         // only by the `generate-an-image` journey. §39.2's Settings -> AI
@@ -747,7 +875,7 @@ mod tests {
                     image_gen_agent.is_active,
                     image_gen_agent.runtime_type,
                 );
-                capability_outcomes.push(("openrouter-connected".to_string(), Ok(())));
+                capability_outcomes.push(("openrouter-connected".to_string(), Ok(None)));
             }
             Err(e) => {
                 eprintln!(
@@ -877,7 +1005,7 @@ mod tests {
                 project.id, project.name, project.is_favorite,
                 task.id, task.title, task.status, task.due_date,
             );
-            capability_outcomes.push(("due-tasks-seeded".to_string(), Ok(())));
+            capability_outcomes.push(("due-tasks-seeded".to_string(), Ok(None)));
         }
 
         // Step 2e (#585 PR 1, item 1 -- "anthropic-connected"): a fourth
@@ -930,9 +1058,22 @@ mod tests {
             // measured, or formatted into any message anywhere in this
             // arm, success or failure, real key or fake marker alike.
             let (anthropic_key_source, anthropic_key) = anthropic_connected_key();
+            // #585 PR A (seed-agent-model): resolved once, up front, so
+            // both the `upsert_agent` call below and the success-path
+            // assertion/log/manifest entry all read the exact same
+            // value -- never re-read `std::env::var` a second time (the
+            // exact duplicate-read risk `anthropic_connected_key`'s own
+            // single-resolution-point shape above already avoids for the
+            // key). `None` here (unset/empty `PANE_TEST_ANTHROPIC_MODEL`)
+            // is the byte-identical, pre-this-PR default every one of
+            // the ten already-merged journeys sharing this fixture still
+            // gets.
+            let anthropic_model = anthropic_model_override();
             eprintln!(
                 "[seed_journey_fixture] anthropic-connected: seeding from {anthropic_key_source} \
-                 (source name only -- never the key value itself)."
+                 (source name only -- never the key value itself); model={anthropic_model:?} \
+                 (not a secret -- None means PANE_TEST_ANTHROPIC_MODEL is unset/empty, byte- \
+                 identical to this fixture's pre-#585-PR-A behavior; Some(..) means a caller set it)."
             );
             match ai_configure_and_save(
                 "anthropic".to_string(),
@@ -952,7 +1093,17 @@ mod tests {
                             name: "Sable".to_string(),
                             role: None,
                             description: None,
-                            model: None,
+                            // #585 PR A (seed-agent-model): was a hardcoded
+                            // `None` literal -- the bug this PR exists to
+                            // fix (a real chat turn through Sable hits
+                            // `resolve_model_for_message`'s "No AI model
+                            // configured" error, `ai/chat.rs`). Now reads
+                            // `anthropic_model_override()`, resolved once
+                            // above -- `None` unless the caller's own
+                            // environment sets `PANE_TEST_ANTHROPIC_MODEL`,
+                            // which keeps every pre-existing journey
+                            // byte-identical (this PR's own stop condition).
+                            model: anthropic_model.clone(),
                             is_default: None,
                             workspace_path: None,
                             source: Some("ai_created".to_string()),
@@ -976,17 +1127,33 @@ mod tests {
                         "Sable must carry runtime_type='anthropic' -- the whole point of this \
                          capability"
                     );
-                    // Agent id/name/runtime_type only -- never the key itself
-                    // (same discipline the openrouter arm's own log line
-                    // holds itself to).
+                    // #585 PR A (seed-agent-model): the stored `model`
+                    // must be exactly what `anthropic_model_override()`
+                    // resolved above -- `None` when
+                    // `PANE_TEST_ANTHROPIC_MODEL` is unset/empty (the
+                    // regression guard for every journey sharing this
+                    // fixture), `Some(value)` when a caller sets it.
+                    assert_eq!(
+                        anthropic_agent.model, anthropic_model,
+                        "Sable's stored model must match anthropic_model_override()'s result \
+                         exactly -- a mismatch here means upsert_agent silently dropped or \
+                         altered the model this dispatch arm supplied"
+                    );
+                    // Agent id/name/runtime_type/model -- never the key
+                    // itself (same discipline the openrouter arm's own log
+                    // line holds itself to). A model id is not a secret
+                    // (`anthropic_model_override()`'s own doc comment), so
+                    // logging it here is fine.
                     eprintln!(
                         "[seed_journey_fixture] seeded ai_agents row: id={} name={} is_default={} \
-                         is_active={} runtime_type={:?} (db={test_db}) -- anthropic connected",
+                         is_active={} runtime_type={:?} model={:?} (db={test_db}) -- anthropic \
+                         connected",
                         anthropic_agent.id,
                         anthropic_agent.name,
                         anthropic_agent.is_default,
                         anthropic_agent.is_active,
                         anthropic_agent.runtime_type,
+                        anthropic_agent.model,
                     );
 
                     // #585 seed-env PR: "shown to be the one seeded" --
@@ -1013,7 +1180,18 @@ mod tests {
                             == Some(anthropic_key.as_str())
                     };
                     if stored_matches_seeded {
-                        capability_outcomes.push(("anthropic-connected".to_string(), Ok(())));
+                        // #585 PR A (seed-agent-model): the ONE site
+                        // where `Ok` carries `Some(model)` instead of
+                        // `None` -- a model id is not a secret (see
+                        // `anthropic_model_override()`'s own doc
+                        // comment), so it rides straight into
+                        // `seed-manifest.json` for the CI proof
+                        // (`anthropic-model-seed-proof.yml`) to read via
+                        // `jq '.outcomes["anthropic-connected"].model'`
+                        // -- the SAME existing manifest mechanism rule 16
+                        // established, never a second channel.
+                        capability_outcomes
+                            .push(("anthropic-connected".to_string(), Ok(anthropic_model.clone())));
                     } else {
                         capability_outcomes.push((
                             "anthropic-connected".to_string(),
@@ -1128,13 +1306,21 @@ mod tests {
         // a real bug (this seed step never ran, or ran against a
         // different `PANE_TEST_ROOT`), never a valid "no requirements"
         // signal.
+        // #585 PR A (seed-agent-model): `Ok` now carries `Option<String>`
+        // (see `capability_outcomes`'s own declaration above) -- `None`
+        // renders the exact same `{"status": "ok"}` object every
+        // pre-existing capability always has; `Some(model)` (only ever
+        // produced by the anthropic-connected success push above) adds
+        // one extra `"model"` key to that same object, never a second
+        // top-level field or a second outcome channel.
         let manifest = serde_json::json!({
             "requested": seed_requirements,
             "outcomes": capability_outcomes
                 .iter()
                 .map(|(capability, outcome)| {
                     let value = match outcome {
-                        Ok(()) => serde_json::json!({ "status": "ok" }),
+                        Ok(None) => serde_json::json!({ "status": "ok" }),
+                        Ok(Some(model)) => serde_json::json!({ "status": "ok", "model": model }),
                         Err(reason) => serde_json::json!({ "status": "error", "reason": reason }),
                     };
                     (capability.clone(), value)
