@@ -7,10 +7,25 @@ name: pane-driver proof (#585 PR 2 of 4)
 #
 # Matt's requirement on #585 PR 2: "against the real debug build, the
 # tool lists a screen's elements, clicks one, and shows the screen
-# changed." Three states, each named in this job's own log output, so a
+# changed." Four states, each named in this job's own log output, so a
 # silent pass can never mean "did nothing" (the failure mode this
 # project has hit repeatedly -- #594's gate, #598's keyring proof):
 #
+#   STATE 0 -- the screen-changed check proves it can report NO CHANGE:
+#     a permanent self-test (Matt's ruling, round 2 of this PR, closing
+#     Reed's WARN on `ee4cd9b`'s audit -- "the failing direction was
+#     verified once, manually, locally") feeds `compare-images.ts`
+#     (the SAME entry point STATE 3 below calls, never a reimplementation)
+#     two byte-identical files and requires exit 0 ("no change"). This is
+#     the INVERSE of #605's leak-scanner self-test, which plants a leak
+#     and requires detection (proving the check can FIRE) -- here the
+#     risk runs the other way: a comparison that reported "changed" for
+#     ANY input would pass the real STATE 3 below every single run while
+#     proving nothing, so this self-test proves the check is actually
+#     comparing, not just always returning true. Runs first, before
+#     anything else in this job, in its own isolated `mktemp -d` scratch
+#     dir with a `trap ... EXIT` cleanup -- a failed self-test's own
+#     files can never linger to poison the real STATE 1-3 proof below.
 #   STATE 1 -- elements listed:  `pane-driver read` against the real
 #     running app, asserted to return at least one clickable element.
 #   STATE 2 -- click performed:  `pane-driver click "title=Settings"`
@@ -109,6 +124,62 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install
+
+      # STATE 0 -- see this workflow's own header for the full rationale
+      # (the inverse of #605's leak-scanner self-test: that gate must
+      # prove it can FIRE, this gate must prove it can correctly report
+      # NO CHANGE, closing Reed's WARN on ee4cd9b's audit that the
+      # failing direction was "verified once, manually, locally"). Runs
+      # here, right after `pnpm install` and before any build step, both
+      # because `compare-images.ts` needs nothing else installed (it
+      # transitively imports `e2e/helpers/screenshot.ts`, which imports
+      # `@playwright/test` for its `expect` -- present once `pnpm
+      # install` has run, nothing more) and so a broken self-test fails
+      # fast, before the expensive Rust/frontend build and app launch
+      # below ever run at all.
+      - name: 'STATE 0 self-test: the screen-changed check must report NO CHANGE for two identical images'
+        run: |
+          set -uo pipefail
+          trap 'echo "❌ pane-driver-proof STATE 0 self-test died at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
+
+          SELF_TEST_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pane-driver-selftest.XXXXXX")"
+          cleanup_self_test() {
+            rm -rf "$SELF_TEST_DIR"
+          }
+          trap cleanup_self_test EXIT
+
+          echo "=== STATE 0: feed compare-images.ts two IDENTICAL images, require it to report NO CHANGE ==="
+          # Two genuinely identical files -- a real, already-in-repo PNG
+          # (#547's mock-openrouter cat-astronaut fixture, decodable,
+          # non-trivial, never a synthesized blank pair the real STATE 3
+          # comparison below would never see) copied byte-for-byte to a
+          # second scratch path. The CONTENT is irrelevant to this
+          # self-test -- compare-images.ts only ever compares decoded
+          # pixels between the two paths it's given -- only that both
+          # files are real, valid, identical PNGs.
+          cp e2e/journeys/fixtures/cat-astronaut.png "${SELF_TEST_DIR}/identical-a.png"
+          cp e2e/journeys/fixtures/cat-astronaut.png "${SELF_TEST_DIR}/identical-b.png"
+
+          # The EXACT SAME entry point STATE 3 below calls -- same file,
+          # same CLI invocation shape, never a reimplementation and never
+          # a different function. compare-images.ts's own documented exit
+          # codes: 0 = identical decoded pixels ("no change"), 1 =
+          # different pixels (or a missing old-path), 2 = hard decode
+          # error. Only exit 0 is a pass here -- this self-test exists
+          # precisely so that a check which wrongly reports "changed" (1)
+          # for identical input, or hard-fails to decode (2), is caught
+          # here and fails the job, instead of silently making every
+          # future STATE 3 "changed" result meaningless.
+          if node e2e/docs-template/compare-images.ts "${SELF_TEST_DIR}/identical-a.png" "${SELF_TEST_DIR}/identical-b.png"; then
+            echo "✅ STATE 0: compare-images.ts correctly reported NO CHANGE for two byte-identical images (exit 0) -- the screen-changed check genuinely compares, it does not just always say 'changed'. STATE 3's own 'changed' result below can be trusted."
+          else
+            self_test_exit=$?
+            echo "❌ pane-driver-proof STATE 0 FAILED -- compare-images.ts reported exit ${self_test_exit} for two BYTE-IDENTICAL files (expected exit 0, 'no change'). A screen-changed check that reports 'changed' for identical input would pass the real STATE 3 proof below every single run while proving nothing real. Refusing to proceed to the real before/after proof." >&2
+            exit 1
+          fi
+
+          cleanup_self_test
+          trap - EXIT
 
       - name: Build frontend (populates build/, embedded via frontendDist)
         run: pnpm build
