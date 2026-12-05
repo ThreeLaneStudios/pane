@@ -50,6 +50,22 @@ Record: minutes from the first click to the end of setup, and to the first real 
 every hesitation with the exact words on screen; bugs in the brief's format; a score from
 the rubric for each of steps 1 to 6.
 
+Reproduce every bug twice, then end that finding with its own line, exactly:
+
+Reproduced twice: yes
+
+or
+
+Reproduced twice: no
+
+Nothing else on that line -- not "Reproduced: yes", not "Reproduced twice? yes", no
+parenthetical explanation alongside it.
+
+Severity is exactly one of `Blocker`, `Serious`, `Annoying`, or `Cosmetic` -- those four
+words, nothing else (no "High/Medium/Low", no "P1", no "Critical"). Blocker, Serious, and
+Annoying bugs get filed as issues; Cosmetic bugs stay in this report and are never filed --
+knowing that, judge Cosmetic honestly rather than rounding it up.
+
 Before anything else in the file, write your status line as the very first line, exactly:
 
 ## Status: <VALUE>

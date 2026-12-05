@@ -17,8 +17,8 @@ instance.
 
 ## Starting a run
 
-1. Go to `ThreeLaneStudios/pane-tester-panel` → **Actions** → **Tester panel (#585 PR 3 of
-   4)** → **Run workflow**.
+1. Go to `ThreeLaneStudios/pane-tester-panel` → **Actions** → **Tester panel** → **Run
+   workflow**.
 2. Fill in the inputs:
    - **panel_size** — `quick`, `standard`, or `full` (see [Panel sizes](README.md#panel-sizes)
      in `README.md` for what each covers; the GitHub mechanism's own `full` is 11 testers, not

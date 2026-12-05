@@ -42,7 +42,22 @@ written down for any of it.
 Do not edit anything outside your area. Recheck every issue from the last run that falls in
 your area.
 
-Aim for 120 or more distinct actions. Reproduce every bug twice.
+Aim for 120 or more distinct actions. Reproduce every bug twice, then end that finding with
+its own line, exactly:
+
+Reproduced twice: yes
+
+or
+
+Reproduced twice: no
+
+Nothing else on that line -- not "Reproduced: yes", not "Reproduced twice? yes", no
+parenthetical explanation alongside it.
+
+Severity is exactly one of `Blocker`, `Serious`, `Annoying`, or `Cosmetic` -- those four
+words, nothing else (no "High/Medium/Low", no "P1", no "Critical"). Blocker, Serious, and
+Annoying bugs get filed as issues; Cosmetic bugs stay in this report and are never filed --
+knowing that, judge Cosmetic honestly rather than rounding it up.
 
 Before anything else in the file, write your status line as the very first line, exactly:
 
@@ -58,7 +73,8 @@ finish your area or verify everything this brief asks. Use `OK` otherwise. This 
 required: a report missing it, or carrying any other value, fails the job automatically.
 
 Write `bugs-{{AREA}}.md`: the status line above, then ranked bugs (IDs `{{AREA}}-1` ...) in
-the brief's format; a table of rechecks; what you covered and what worked well. Save proof
+the brief's format, each ending with the "Reproduced twice" line above; a table of rechecks;
+what you covered and what worked well. Save proof
 screenshots under `{{OUTPUT_DIR}}/{{AREA}}-evidence/`. Close your tab when done.
 
 Final reply: 12 lines at most: counts by severity, the top 5 bugs in one line each, recheck
