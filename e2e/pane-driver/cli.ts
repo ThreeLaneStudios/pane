@@ -16,7 +16,7 @@
 // (`/tmp/tauri-playwright.sock`, `e2e/fixtures.ts`'s own default) --
 // this tool never starts or stops the app.
 //
-// Usage: node e2e/pane-driver/cli.ts <read|click|fill|press|screenshot> [args...]
+// Usage: node e2e/pane-driver/cli.ts <read|click|fill|select|press|screenshot> [args...]
 import { PluginClient, TauriPage } from '@srsholmes/tauri-playwright';
 import { VERBS, isKnownVerb, runVerb } from './_driver.ts';
 
@@ -51,6 +51,14 @@ Usage:
       (docs/spec/testing.md §25.13 rule 14) -- works on <input>,
       <textarea>, and [contenteditable], never a second fill
       implementation.
+
+  pane-driver select <query> <value>
+      Resolves <query> the same way "click" does, then selects <value>
+      on it -- the target <option>'s "value" attribute, or its text when
+      it has none. Routes through tauri-plugin-playwright's own native
+      selectOption command (already correct -- sets the real property
+      and fires a real "change" event the app's own bind:value/onchange
+      listens for), never a second select implementation.
 
   pane-driver press <query> <key>
       Resolves <query> the same way "click" does, then dispatches a real

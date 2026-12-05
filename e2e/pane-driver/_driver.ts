@@ -51,18 +51,25 @@
 // -- see `cli.ts`'s `HELP` text and `docs/spec/testing.md` §25.13 rule 26
 // for the same limit stated in the tool's own docs and in spec.
 //
-// #632 adds a `press` verb (this commit) -- see `_press.ts`'s own
-// header for why it is NOT routed through `tauri-plugin-playwright`'s
-// native `press` command (no modifier support -- cannot represent a
-// real shortcut combo like "Control+k"). `select` and ambiguity
-// detection for `click`/`fill` land in their own, later commits on the
-// same issue -- see that issue's tracking comments for the full plan.
+// #632 adds a `press` verb (prior commit -- see `_press.ts`'s own
+// header) and, this commit, a `select` verb. `select` reuses the
+// native, already-correct `TauriPage.selectOption`/
+// `TauriLocator.selectOption` (confirmed by reading
+// `tauri-plugin-playwright-0.4.1/src/server.rs`'s own
+// `Command::SelectOption` directly -- `el.value = v; el.dispatchEvent(new
+// Event('change', {bubbles:true}))`, the exact recipe `_fill.ts`'s
+// `universalFill` already uses for a text field, just via a command
+// that isn't broken the way `fill`'s own native command is for anything
+// but an `HTMLInputElement` -- so there is nothing to work around here,
+// never a second "universalSelect" reimplementing the same two lines).
+// Ambiguity detection for `click`/`fill`/`select` lands in its own,
+// later commit on the same issue.
 import type { TauriPage } from '@srsholmes/tauri-playwright';
 import { withTouchedElementRecording, type TouchedElement } from '../journeys/_frame.ts';
 import { captureAndValidateScreenshot, type ScreenshotVariation } from '../helpers/screenshot.ts';
 import { universalPress } from './_press.ts';
 
-export const VERBS = ['read', 'click', 'fill', 'press', 'screenshot'] as const;
+export const VERBS = ['read', 'click', 'fill', 'select', 'press', 'screenshot'] as const;
 export type Verb = (typeof VERBS)[number];
 
 export function isKnownVerb(value: string): value is Verb {
@@ -309,6 +316,28 @@ export async function runVerb(tauriPage: TauriPage, verb: Verb, args: string[]):
         await resolved.locator.fill(text);
       }
       return { filled: query };
+    }
+    case 'select': {
+      const [query, value] = args;
+      if (!query || value === undefined) {
+        throw new Error(
+          'select requires a query and a value argument, e.g. `pane-driver select "testid=theme-select" "Dark"` ' +
+            '-- value is the target <option>\'s "value" attribute, or its text when it has none (the same ' +
+            'resolution a real `<select>.value = ...` assignment already follows)',
+        );
+      }
+      const touched: TouchedElement[] = [];
+      const page = withTouchedElementRecording(tauriPage, touched, 'action');
+      const resolved = resolveQuery(page, parseQuery(query));
+      // #632 Piece 1: `TauriPage.selectOption`/`TauriLocator.selectOption`
+      // are the plugin's own, ALREADY-CORRECT native commands -- see this
+      // file's own header for why there is nothing to work around here.
+      if ('selector' in resolved) {
+        await page.selectOption(resolved.selector, value);
+      } else {
+        await resolved.locator.selectOption(value);
+      }
+      return { selected: query, value };
     }
     case 'press': {
       const [query, key] = args;

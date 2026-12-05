@@ -9,12 +9,13 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { parseQuery, resolveQuery, READ_SCRIPT, VERBS, isKnownVerb, type ReadResult } from './_driver';
 import type { TauriPage } from '@srsholmes/tauri-playwright';
 
-describe('VERBS / isKnownVerb (#632: press)', () => {
-  it('lists exactly the five verbs this tool supports -- no hover', () => {
-    expect(VERBS).toEqual(['read', 'click', 'fill', 'press', 'screenshot']);
+describe('VERBS / isKnownVerb (#632: select, press)', () => {
+  it('lists exactly the six verbs this tool supports -- no hover', () => {
+    expect(VERBS).toEqual(['read', 'click', 'fill', 'select', 'press', 'screenshot']);
   });
 
-  it('accepts "press" as a known verb; still refuses "hover"', () => {
+  it('accepts "select" and "press" as known verbs; still refuses "hover"', () => {
+    expect(isKnownVerb('select')).toBe(true);
     expect(isKnownVerb('press')).toBe(true);
     expect(isKnownVerb('hover')).toBe(false);
   });
