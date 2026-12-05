@@ -529,10 +529,41 @@ jobs:
           restore_driver() {
             cp /tmp/_driver.ts.641-fixed e2e/pane-driver/_driver.ts
           }
-          git show 648cd66:e2e/pane-driver/_driver.ts > /tmp/_driver.ts.pre-641
+          # actions/checkout@v4 above takes its default fetch-depth (1,
+          # NOT fetch-depth: 0 -- Matt's explicit ruling: this job never
+          # pulls the repo's whole history just to reach back one commit),
+          # so 648cd66 is not an object this clone has -- `git show` on it
+          # fails with "fatal: invalid object name" (the exact crash this
+          # STATE 7 guard exists to catch; see this job's own history for
+          # the run where it happened). Fetching that ONE commit by its
+          # full 40-char object ID, still at --depth=1, pulls down only
+          # that commit's objects -- never the rest of history -- which is
+          # enough for `git show` below to resolve it. The short form
+          # ("648cd66") appears only in this job's own log messages, for a
+          # human reading the output; the fetch and `git show` themselves
+          # always use the full SHA, since a short hash cannot even be
+          # disambiguated against an object DB that doesn't have it yet.
+          PRE641_SHA="648cd667de613ac96690183bedcb1d73e802da47" # full SHA of 648cd66, the commit immediately before #641's fix
+          if ! git fetch --depth=1 origin "${PRE641_SHA}" > /tmp/pane-driver-fetch-648cd66.log 2>&1; then
+            echo "❌ pane-driver-proof STATE 7: 'git fetch --depth=1 origin ${PRE641_SHA}' failed -- cannot pull the pre-#641 commit (648cd66) by its full object ID, so the failing direction cannot be demonstrated at all:" >&2
+            cat /tmp/pane-driver-fetch-648cd66.log >&2
+            exit 1
+          fi
+          # Explicit exit-status check, not just the empty-file check
+          # below -- a failed `git show` (e.g. the object genuinely
+          # missing) must fail loudly as ITS OWN named reason, not be
+          # mistaken for the separate "git show succeeded but produced
+          # nothing" case the empty-file check below guards against. Both
+          # failure modes are real and both must be caught by name.
+          show_exit=0
+          git show "${PRE641_SHA}:e2e/pane-driver/_driver.ts" > /tmp/_driver.ts.pre-641 2>/tmp/pane-driver-show-648cd66.err || show_exit=$?
+          if [ "$show_exit" -ne 0 ]; then
+            echo "❌ pane-driver-proof STATE 7: 'git show ${PRE641_SHA}:e2e/pane-driver/_driver.ts' (648cd66) failed with exit ${show_exit} -- cannot demonstrate the failing direction at all, refusing to proceed on a vacuous check:" >&2
+            cat /tmp/pane-driver-show-648cd66.err >&2
+            exit 1
+          fi
           if [ ! -s /tmp/_driver.ts.pre-641 ]; then
-            echo "❌ pane-driver-proof STATE 7: 'git show 648cd66:e2e/pane-driver/_driver.ts' produced an empty file -- cannot demonstrate the failing direction at all, refusing to proceed on a vacuous check." >&2
-            restore_driver
+            echo "❌ pane-driver-proof STATE 7: 'git show ${PRE641_SHA}:e2e/pane-driver/_driver.ts' (648cd66) succeeded but produced an empty file -- cannot demonstrate the failing direction at all, refusing to proceed on a vacuous check." >&2
             exit 1
           fi
           cp /tmp/_driver.ts.pre-641 e2e/pane-driver/_driver.ts
