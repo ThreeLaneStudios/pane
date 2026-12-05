@@ -216,3 +216,139 @@ describe('SearchableSelect (generic core, #3171 PR 2)', () => {
     expect(filterItem).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * #597: the floating dropdown mounts its rows synchronously on focus
+ * but defers `dropdownTop`/`Left`/`Width` behind a double
+ * `requestAnimationFrame` (see `handleFocus`/`updateDropdownPosition`
+ * in the component). For that one-to-two-frame window the list is
+ * genuinely painted at the wrong place/size — a real reader (and
+ * `e2e/journeys/_frame.ts`'s `document.elementFromPoint` occlusion
+ * probe, and `tauri-plugin-playwright`'s own `wait_for_selector`/
+ * `is_visible` commands, which both gate on `getComputedStyle(el)
+ * .visibility !== 'hidden'`) would not find a real, usable dropdown
+ * there. The fix: `.dropdown-list` carries `visibility: hidden` until
+ * `dropdownPositioned` flips `true` (set only after BOTH
+ * `updateDropdownPosition()` calls have run), so the window where the
+ * dropdown is mounted-but-not-yet-positioned is now also a window
+ * where it is absent from hit-testing/painting, not merely
+ * mismeasured.
+ *
+ * Non-vacuity (reverting the component change reddens this test,
+ * documented in the PR description rather than committed, per
+ * §25.13's own "show both directions" bar): with the `visibility`
+ * binding removed and `dropdownPositioned` always effectively `true`
+ * (or the binding deleted outright), the FIRST assertion below —
+ * "hidden immediately after focus, before either rAF has run" — fails
+ * immediately: the real component (pre-fix) never sets
+ * `visibility: hidden` at all, so `list.style.visibility` reads `''`
+ * (the unset default, which `getComputedStyle` resolves to `'visible'`
+ * — exactly the state the occlusion probe and `tauri-plugin-
+ * playwright`'s auto-wait both currently treat as "there", wrongly, on
+ * the old code path), never `'hidden'`.
+ */
+describe('SearchableSelect floating dropdown stays hidden until positioned (#597)', () => {
+  function nextFrame(): Promise<void> {
+    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  }
+
+  // Not `@testing-library/dom`'s own `waitFor` -- this file's
+  // `vitest-setup.ts` (shared, every test file) replaces `globalThis
+  // .window` with a plain Tauri-mock object that has no `document`
+  // property, and that library's `waitFor` resolves its default
+  // container via `window.document`, so it throws
+  // ("Expected container to be an Element...") in THIS suite
+  // specifically, unrelated to anything this test is actually
+  // asserting. A small self-contained poll sidesteps that entirely.
+  async function waitUntil(predicate: () => boolean, timeoutMs = 1000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error('waitUntil: timed out');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  function baseProps(extra: Record<string, unknown> = {}) {
+    return {
+      items,
+      selectedId: '',
+      onSelect: vi.fn(),
+      getDisplayText: byLabel,
+      filterItem: (item: any, lower: string) => item.label.toLowerCase().includes(lower),
+      sortItems: (list: any[]) => list,
+      renderItem: labelSnippet(),
+      ...extra,
+    };
+  }
+
+  it('is visibility:hidden immediately after focus, before either positioning rAF has run', async () => {
+    const { container } = render(SearchableSelect, { props: baseProps() });
+
+    // Deliberately NOT awaited past the synchronous focus dispatch —
+    // this is the exact instant `handleFocus` has mounted the rows
+    // (isOpen=true) but has not yet run either queued
+    // `updateDropdownPosition()` call. The real race #597 describes.
+    await fireEvent.focus(container.querySelector('.select-input-field') as HTMLInputElement);
+
+    const list = container.querySelector('.dropdown-list') as HTMLElement;
+    expect(list).toBeTruthy();
+    // Rows exist in the DOM already (unchanged — this fix does not
+    // defer mounting, only visibility of the already-mounted list).
+    expect(container.querySelectorAll('.dropdown-item').length).toBe(items.length);
+    expect(list.style.visibility).toBe('hidden');
+  });
+
+  it('becomes visibility:visible only after both positioning rAFs have run', async () => {
+    const { container } = render(SearchableSelect, { props: baseProps() });
+
+    await fireEvent.focus(container.querySelector('.select-input-field') as HTMLInputElement);
+    const list = container.querySelector('.dropdown-list') as HTMLElement;
+    expect(list.style.visibility).toBe('hidden');
+
+    // Flush the double rAF the component itself schedules in
+    // `handleFocus` (one real frame per queued callback — matching the
+    // implementation's own nesting, not a fixed sleep).
+    await nextFrame();
+    await nextFrame();
+
+    await waitUntil(() => list.style.visibility === 'visible');
+    expect(list.style.visibility).toBe('visible');
+  });
+
+  it('re-focusing (another handleFocus call) goes hidden again before re-positioning', async () => {
+    const { container } = render(SearchableSelect, { props: baseProps() });
+    const input = container.querySelector('.select-input-field') as HTMLInputElement;
+
+    await fireEvent.focus(input);
+    await nextFrame();
+    await nextFrame();
+    const list = () => container.querySelector('.dropdown-list') as HTMLElement;
+    await waitUntil(() => list().style.visibility === 'visible');
+
+    // A second `focus` (handleBlur's own 200ms close-on-outside-click
+    // timer is irrelevant here — this asserts what `handleFocus` itself
+    // does on every call, independent of whether the previous open was
+    // ever formally closed): hidden again until the new round of
+    // positioning completes — never briefly showing the PREVIOUS open's
+    // (potentially stale) coordinates.
+    await fireEvent.focus(input);
+    expect(list().style.visibility).toBe('hidden');
+
+    await nextFrame();
+    await nextFrame();
+    await waitUntil(() => list().style.visibility === 'visible');
+    expect(list().style.visibility).toBe('visible');
+  });
+
+  it('inline mode is unaffected — no visibility binding, dropdown is visible on focus with no rAF to wait for', async () => {
+    const { container } = render(SearchableSelect, { props: baseProps({ inline: true }) });
+
+    await fireEvent.focus(container.querySelector('.select-input-field') as HTMLInputElement);
+
+    const list = container.querySelector('.dropdown-list-inline') as HTMLElement;
+    expect(list).toBeTruthy();
+    expect(list.style.visibility).toBe('');
+  });
+});
