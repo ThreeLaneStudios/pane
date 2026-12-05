@@ -16,7 +16,7 @@
 // (`/tmp/tauri-playwright.sock`, `e2e/fixtures.ts`'s own default) --
 // this tool never starts or stops the app.
 //
-// Usage: node e2e/pane-driver/cli.ts <read|click|fill|screenshot> [args...]
+// Usage: node e2e/pane-driver/cli.ts <read|click|fill|select|press|screenshot> [args...]
 import { PluginClient, TauriPage } from '@srsholmes/tauri-playwright';
 import { VERBS, isKnownVerb, runVerb } from './_driver.ts';
 
@@ -45,12 +45,36 @@ Usage:
       output always resolves the same element. A bare string with no
       recognized prefix is treated as a plain CSS selector.
 
+      A <query> that resolves to more than one real, visible element is
+      REFUSED, not guessed on: click/fill/select/press all count every
+      real match first and throw, naming the query and listing every
+      match (its "query" and label, capped at 6), before touching
+      anything. Make the query more specific -- e.g. use the exact
+      "query" field "read" reports for the one element you mean.
+
   pane-driver fill <query> <text>
       Resolves <query> the same way "click" does, then fills it. Routes
       through the journey runner's own universalFill
       (docs/spec/testing.md §25.13 rule 14) -- works on <input>,
       <textarea>, and [contenteditable], never a second fill
       implementation.
+
+  pane-driver select <query> <value>
+      Resolves <query> the same way "click" does, then selects <value>
+      on it -- the target <option>'s "value" attribute, or its text when
+      it has none. Routes through tauri-plugin-playwright's own native
+      selectOption command (already correct -- sets the real property
+      and fires a real "change" event the app's own bind:value/onchange
+      listens for), never a second select implementation.
+
+  pane-driver press <query> <key>
+      Resolves <query> the same way "click" does, then dispatches a real
+      keydown/keyup for <key> on it. <key> is a Playwright-style key
+      spec -- "+"-joined modifiers, the real key last ("Enter",
+      "Escape", "Control+k", "Shift+Tab"). NOT routed through the native
+      plugin's own "press" command -- that command cannot represent a
+      modifier at all (e2e/pane-driver/_press.ts's own header has the
+      full story); this builds the KeyboardEvent directly instead.
 
   pane-driver screenshot <path>
       Waits for the screen to be visually stable, then writes a PNG to

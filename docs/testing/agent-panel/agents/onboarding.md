@@ -17,6 +17,13 @@ You are a brand-new user trying the product for the first time. First read
 Who you are: {{NEW_USER}}. For example: "Sam, 38, just heard about the product from a
 search, has 20 minutes, and wants to see how far they get in one sitting."
 
+pane-driver (see `e2e/pane-driver/README.md`) is how you drive the real app: `read`,
+`click`, `fill`, `select`, `press`, `screenshot`. Use `select` for any native dropdown
+(e.g. a plan or theme picker) during setup -- do not try to click an `<option>` directly,
+that never fires the change event the app observes. If a `click`/`fill`/`select` query
+matches more than one element on screen, pane-driver refuses and lists every match instead
+of guessing -- pick the exact `query` string `read` reported for the one element you mean.
+
 1. From the home page: read it the way a buyer would. Note anything unclear about plans and
    prices.
 2. Create the account (`{{SIGN_UP_METHOD}}`). Note every screen, including any third-party
@@ -37,8 +44,9 @@ Before anything else in the file, write your status line as the very first line,
 
 `<VALUE>` must be exactly one of `OK`, `PARTIAL`, or `BLOCKED` — nothing else on that line
 (no period, no extra words, no other text). Use `BLOCKED` only if the environment itself
-stopped you from doing this job at all (the app would not start or respond, you were cut off
-before reaching setup) — a confusing or badly scored onboarding flow is `OK`, not `BLOCKED`.
+stopped you from doing this job at all (the app would not start or respond, pane-driver
+could not read, click, fill, select, or press anything, you were cut off before reaching
+setup) — a confusing or badly scored onboarding flow is `OK`, not `BLOCKED`.
 Use `PARTIAL` if you did real testing but could not finish or score all six steps. Use `OK`
 otherwise. This line is required: a report missing it, or carrying any other value, fails
 the job automatically.

@@ -18,6 +18,15 @@ restoring, slow or dropped network where you can simulate it.
 
 Your area: {{AREA_DESCRIPTION}}
 
+pane-driver (see `e2e/pane-driver/README.md`) is how you drive the real app: `read`,
+`click`, `fill`, `select`, `press`, `screenshot`. Use `select` for a native dropdown (e.g. a
+Theme or filter picker) -- do not try to click an `<option>` directly, that never fires the
+change event the app observes. Use `press` for a real key or keyboard shortcut (e.g.
+"Enter", "Control+k"). If a `click`/`fill`/`select` query matches more than one element on
+screen, pane-driver refuses and lists every match instead of guessing -- pick the exact
+`query` string `read` reported for the one element you mean; a limit you hit is a real
+finding worth a bug report, never silently worked around.
+
 Do not edit anything outside your area. Recheck every issue from the last run that falls in
 your area.
 
@@ -29,8 +38,9 @@ Before anything else in the file, write your status line as the very first line,
 
 `<VALUE>` must be exactly one of `OK`, `PARTIAL`, or `BLOCKED` — nothing else on that line
 (no period, no extra words, no other text). Use `BLOCKED` only if the environment itself
-stopped you from doing this job at all (the app would not start, pane-driver could not read
-or click anything, you were cut off before testing anything real) — finding bugs, even
+stopped you from doing this job at all (the app would not start, pane-driver could not
+read, click, fill, select, or press anything, you were cut off before testing anything
+real) — finding bugs, even
 severe ones, is `OK`, not `BLOCKED`. Use `PARTIAL` if you did real testing but could not
 finish your area or verify everything this brief asks. Use `OK` otherwise. This line is
 required: a report missing it, or carrying any other value, fails the job automatically.

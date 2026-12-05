@@ -6,8 +6,20 @@
 // here is standing in for the socket round trip, not mocking the script's
 // own logic).
 import { describe, it, expect, afterEach } from 'vitest';
-import { parseQuery, resolveQuery, READ_SCRIPT, type ReadResult } from './_driver';
+import { parseQuery, resolveQuery, READ_SCRIPT, VERBS, isKnownVerb, assertUnambiguous, type ReadResult } from './_driver';
 import type { TauriPage } from '@srsholmes/tauri-playwright';
+
+describe('VERBS / isKnownVerb (#632: select, press)', () => {
+  it('lists exactly the six verbs this tool supports -- no hover', () => {
+    expect(VERBS).toEqual(['read', 'click', 'fill', 'select', 'press', 'screenshot']);
+  });
+
+  it('accepts "select" and "press" as known verbs; still refuses "hover"', () => {
+    expect(isKnownVerb('select')).toBe(true);
+    expect(isKnownVerb('press')).toBe(true);
+    expect(isKnownVerb('hover')).toBe(false);
+  });
+});
 
 describe('parseQuery', () => {
   it('splits a recognized prefix from its value', () => {
@@ -144,5 +156,125 @@ describe('READ_SCRIPT -- the "read" verb\'s extraction logic (run against a real
     const result = evalReadScript();
     expect(result.textTruncated).toBe(true);
     expect(result.text.length).toBe(2001); // 2000 chars + the trailing ellipsis mark
+  });
+});
+
+/** `assertUnambiguous`'s own generated script runs for real against a
+ * real jsdom DOM here -- the same `eval`-backed `evaluate()` technique
+ * `_fill.test.ts`/`_press.test.ts` already established, standing in only
+ * for the socket round trip, never mocking the ambiguity logic itself
+ * (#632 Piece 3). */
+function fakeEvalPage(): TauriPage {
+  return { evaluate: <T>(script: string) => Promise.resolve(eval(script) as T) } as unknown as TauriPage;
+}
+
+describe('assertUnambiguous -- #632 Piece 3 (ambiguity detection)', () => {
+  it('is a no-op when a testid query matches exactly one real, visible element', async () => {
+    mount('<button data-testid="send-btn">Send</button>');
+    const btn = document.querySelector('button') as HTMLElement;
+    btn.getBoundingClientRect = () => ({ x: 0, y: 0, width: 80, height: 30, top: 0, left: 0, right: 80, bottom: 30 }) as DOMRect;
+
+    await expect(
+      assertUnambiguous(fakeEvalPage(), 'testid=send-btn', { kind: 'testid', value: 'send-btn' }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('is a no-op when a query matches nothing -- the caller\'s own "not found" handling runs unchanged', async () => {
+    mount('<div></div>');
+    await expect(
+      assertUnambiguous(fakeEvalPage(), 'testid=does-not-exist', { kind: 'testid', value: 'does-not-exist' }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('throws, naming the query and listing every real match, for a text query matching two visible elements -- the exact #632 "text=Send" shape (a Send button AND a "Send proposal" task card)', async () => {
+    mount('<button data-testid="send-btn">Send</button><div class="task-card">Send proposal</div>');
+    document.querySelectorAll('button, div.task-card').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 80, height: 30, top: 0, left: 0, right: 80, bottom: 30 }) as DOMRect;
+    });
+
+    const query = { kind: 'text' as const, value: 'Send' };
+    await expect(assertUnambiguous(fakeEvalPage(), 'text=Send', query)).rejects.toThrow(
+      /matched 2 elements, refusing to guess which one/,
+    );
+    await expect(assertUnambiguous(fakeEvalPage(), 'text=Send', query)).rejects.toThrow(/testid=send-btn/);
+  });
+
+  it('throws for a css query matching several real elements (a bare selector is not exempt from the guard)', async () => {
+    mount('<button class="btn">One</button><button class="btn">Two</button><button class="btn">Three</button>');
+    document.querySelectorAll('.btn').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 80, height: 30, top: 0, left: 0, right: 80, bottom: 30 }) as DOMRect;
+    });
+
+    await expect(
+      assertUnambiguous(fakeEvalPage(), 'css=.btn', { kind: 'css', value: '.btn' }),
+    ).rejects.toThrow(/matched 3 elements/);
+  });
+
+  it('does not count a hidden (zero-size) duplicate as ambiguous -- only real, visible, enabled matches count', async () => {
+    mount('<button data-testid="add-btn">Add</button><button data-testid="add-btn-ghost" style="display:none">Add</button>');
+    const visible = document.querySelector('[data-testid="add-btn"]') as HTMLElement;
+    visible.getBoundingClientRect = () => ({ x: 0, y: 0, width: 80, height: 30, top: 0, left: 0, right: 80, bottom: 30 }) as DOMRect;
+    const hidden = document.querySelector('[data-testid="add-btn-ghost"]') as HTMLElement;
+    hidden.getBoundingClientRect = () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }) as DOMRect;
+
+    await expect(
+      assertUnambiguous(fakeEvalPage(), 'text=Add', { kind: 'text', value: 'Add' }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('does not count a disabled duplicate as ambiguous', async () => {
+    mount('<button data-testid="save-btn">Save</button><button data-testid="save-btn-disabled" disabled>Save</button>');
+    document.querySelectorAll('button').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 80, height: 30, top: 0, left: 0, right: 80, bottom: 30 }) as DOMRect;
+    });
+
+    await expect(
+      assertUnambiguous(fakeEvalPage(), 'text=Save', { kind: 'text', value: 'Save' }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('throws for a label query matching two labeled controls (the #632 "text=Sable" agent-list-vs-picker shape, generalized to <label>)', async () => {
+    mount(
+      '<label for="a">Model</label><select id="a"></select>' +
+      '<label for="b">Model</label><select id="b"></select>',
+    );
+    document.querySelectorAll('select').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 80, height: 30, top: 0, left: 0, right: 80, bottom: 30 }) as DOMRect;
+    });
+
+    await expect(
+      assertUnambiguous(fakeEvalPage(), 'label=Model', { kind: 'label', value: 'Model' }),
+    ).rejects.toThrow(/matched 2 elements/);
+  });
+
+  it('throws for a role query (with a name filter) matching two elements', async () => {
+    mount(
+      '<div role="tab" aria-label="Settings">A</div><div role="tab" aria-label="Settings">B</div>',
+    );
+    document.querySelectorAll('[role="tab"]').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 80, height: 30, top: 0, left: 0, right: 80, bottom: 30 }) as DOMRect;
+    });
+
+    await expect(
+      assertUnambiguous(fakeEvalPage(), 'role=tab:Settings', { kind: 'role', role: 'tab', name: 'Settings' }),
+    ).rejects.toThrow(/matched 2 elements/);
+  });
+
+  it('caps the listed matches at 6 and reports "...and N more" for the rest', async () => {
+    const buttons = Array.from({ length: 9 }, (_, i) => `<button data-testid="btn-${i}">Row</button>`).join('');
+    mount(buttons);
+    document.querySelectorAll('button').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 80, height: 30, top: 0, left: 0, right: 80, bottom: 30 }) as DOMRect;
+    });
+
+    await expect(
+      assertUnambiguous(fakeEvalPage(), 'text=Row', { kind: 'text', value: 'Row' }),
+    ).rejects.toThrow(/matched 9 elements.*and 3 more/s);
   });
 });
