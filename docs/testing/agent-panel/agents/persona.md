@@ -51,7 +51,9 @@ written down for any of it.
 
 For each job record: did it do what you expected; time (minutes and clicks); where you
 hesitated (quote the exact words on screen); anything delightful; a score from the rubric.
-Report bugs in the brief's format.
+Report bugs as a table: ID, severity (see the rubric), where, steps, what happened, what
+should happen, screenshot, and a last column, Reproduced twice, holding exactly `yes` or
+`no` -- nothing else in that cell.
 
 Then your verdict in character: would you switch, what would stop you, the 5 changes that
 would help someone like you most (ranked), and anything already perfect.
