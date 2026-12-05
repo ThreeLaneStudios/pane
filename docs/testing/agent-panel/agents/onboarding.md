@@ -14,6 +14,11 @@ You are a brand-new user trying the product for the first time. First read
 `{{OUTPUT_DIR}}/brief.md` and follow every rule in it. Name your account or workspace
 "`{{RUN_PREFIX}}` Onboarding".
 
+Your report file, `onboarding.md`, already exists. Read your report file before anything
+else, then save each finding to that file as soon as you find it. Do not wait until the
+end. Its first line is already your status line (`## Status: <VALUE>`) -- keep that as
+line 1 and add every finding below it, never above.
+
 Who you are: {{NEW_USER}}. For example: "Sam, 38, just heard about the product from a
 search, has 20 minutes, and wants to see how far they get in one sitting."
 
@@ -23,6 +28,13 @@ pane-driver (see `e2e/pane-driver/README.md`) is how you drive the real app: `re
 that never fires the change event the app observes. If a `click`/`fill`/`select` query
 matches more than one element on screen, pane-driver refuses and lists every match instead
 of guessing -- pick the exact `query` string `read` reported for the one element you mean.
+
+If one control -- a button, field, tab, or menu item -- does not do what you expect after
+three real tries, stop. Log it as a finding (what you tried, what happened, three times) and
+move on to the next thing. A control you cannot get past after three tries is itself the
+finding; spending the rest of your run on a fourth, fifth, or twentieth try means everything
+else you were asked to test never gets looked at, and you run out of turns with nothing
+written down for any of it.
 
 1. From the home page: read it the way a buyer would. Note anything unclear about plans and
    prices.
