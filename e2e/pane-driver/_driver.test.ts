@@ -372,4 +372,32 @@ describe('runVerb("click") -- #641 (click must accept the exact text= query read
       /no element matched -- nothing to click/,
     );
   });
+
+  it('a testid-carrying ANCESTOR of the radio does not become a false extra match just because its own full descendant text happens to contain the query -- caught live against the real app (ns-sheet/sessions-drawer/app-loaded all matched text=JU Juno llama3.2 before this guard existed)', async () => {
+    mount(
+      '<div data-testid="app-loaded">' +
+        '<div data-testid="ns-sheet">' +
+        '<div role="radiogroup">' +
+        '<button role="radio" aria-checked="false" data-sel><span>JU</span> <span>Juno</span></button>' +
+        '</div>' +
+        '</div>' +
+        '</div>',
+    );
+    document.querySelectorAll('[data-testid], [role="radio"]').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 160, height: 40, top: 0, left: 0, right: 160, bottom: 40 }) as DOMRect;
+      (el as HTMLElement).scrollIntoView = () => {};
+    });
+
+    const radio = document.querySelector('[role="radio"]') as HTMLElement;
+    let clicked = 0;
+    radio.onclick = () => {
+      clicked += 1;
+    };
+
+    const result = await runVerb(fakeEvalPage(), 'click', ['text=JU Juno']);
+
+    expect(result).toEqual({ clicked: 'text=JU Juno' });
+    expect(clicked).toBe(1);
+  });
 });

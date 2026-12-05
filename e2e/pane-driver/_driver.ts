@@ -397,22 +397,47 @@ function matchExprFor(q: Query): string {
       // descendant-combined text (`compact(innerText)`, the SAME
       // computation `labelFor`/`queryFor` already use) when the
       // direct-child check finds nothing to compare at all -- but ONLY
-      // for an element `read` itself would ever draw a query from
-      // (`ACTIONABLE_SELECTOR`, JS_SHARED_HELPERS above): this can never
-      // manufacture a NEW ambiguous match against some arbitrary
+      // for an element `read`'s own `queryFor()` would ACTUALLY emit a
+      // `text=` query for, in the first place. An EARLIER version of
+      // this fix gated the fallback on `ACTIONABLE_SELECTOR` membership
+      // alone -- caught locally, against the real debug build, before
+      // this ever reached a PR: `ns-sheet`/`sessions-drawer`/
+      // `app-loaded` all carry a `data-testid` (so all match
+      // `ACTIONABLE_SELECTOR`, which explicitly includes `[data-testid]`
+      // -- see that constant's own definition above) and all have only
+      // element children (no direct text node either), so ALL THREE
+      // fell into the fallback and "matched" `text=JU Juno llama3.2`
+      // purely because their own full descendant text happens to
+      // CONTAIN that substring somewhere deep inside -- turning one real
+      // match into a FALSE four-way "ambiguous" refusal on the exact
+      // query this fix exists to make resolvable. `queryFor()`'s own
+      // priority order (testid > title > placeholder > text > css,
+      // JS_SHARED_HELPERS above) is the actual authority on "would read
+      // report a text= query for this element" -- an element carrying
+      // ANY of the three higher-priority attributes would never get a
+      // `text=` query from `read` regardless of its own text, so it must
+      // never enter this branch either. Checking all three explicitly
+      // (not just re-deriving `queryFor()` and comparing its prefix,
+      // which would also have to handle the `length <= 40` cutoff and
+      // recompute `compact()` a second time) keeps this one direct
+      // boolean condition cheap and exactly mirrors the three checks
+      // that run before `queryFor()` would ever reach its own `text`
+      // branch. This can still never manufacture a NEW ambiguous match
+      // against some arbitrary non-testid/title/placeholder
       // non-interactive wrapper `<div>` the way falling back to
       // `el.textContent` for every one of `querySelectorAll('*')`'s
       // results would (every ancestor up to `<body>` "contains" any
-      // substring that appears anywhere on the page). Strictly additive
-      // -- never removes a match the unmodified predicate already found
-      // (the #632 "text=Send" test, a plain leaf `<div>` with no element
-      // children, never reaches this branch at all; it still matches via
-      // the existing `else` arm below, byte-for-byte unchanged).
+      // substring that appears anywhere on the page) -- strictly
+      // additive, never removes a match the unmodified predicate already
+      // found (the #632 "text=Send" test, a plain leaf `<div>` with no
+      // element children, never reaches this branch at all; it still
+      // matches via the existing `else` arm below, byte-for-byte
+      // unchanged).
       return `Array.from(document.querySelectorAll('*')).filter(function(el){
         if (el.children.length > 0 && el.querySelector('*:not(br):not(wbr)')) {
           var direct = Array.from(el.childNodes).filter(function(n){ return n.nodeType === 3; }).map(function(n){ return n.textContent; }).join('');
           if (direct.trim()) return direct.includes(${JSON.stringify(q.value)});
-          if (el.matches(ACTIONABLE_SELECTOR)) {
+          if (el.matches(ACTIONABLE_SELECTOR) && !el.getAttribute('data-testid') && !el.getAttribute('title') && !el.getAttribute('placeholder')) {
             var full = compact(el.innerText !== undefined ? el.innerText : el.textContent);
             return full.includes(${JSON.stringify(q.value)});
           }

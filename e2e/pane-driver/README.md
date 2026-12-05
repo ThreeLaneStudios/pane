@@ -21,8 +21,8 @@ hook.
 
 | Verb | What it does | Reuses |
 | --- | --- | --- |
-| `read` | Prints the visible text (compact, truncated) and the clickable elements on screen, as one JSON object. | New — `tauriPage.evaluate()`, the same primitive every other file here is built on. |
-| `click <query>` | Resolves `<query>` and clicks it. | `e2e/journeys/_frame.ts`'s `withTouchedElementRecording` — the same wrapper every journey step runs through. |
+| `read` | Prints the visible text (compact, truncated) and the clickable elements on screen, as one JSON object. Each element carries an optional `checked` field (from `aria-checked`) for a radio/checkbox/switch — omitted entirely for anything else. | New — `tauriPage.evaluate()`, the same primitive every other file here is built on. |
+| `click <query>` | Resolves `<query>` and clicks it. | `e2e/journeys/_frame.ts`'s `withTouchedElementRecording` for most query kinds; a `text=`/`label=` query resolves instead through the SAME broadened, cross-descendant match the ambiguity guard already counted (#641 — see below), never the upstream library's own narrower `getByText`/`getByLabel`. |
 | `fill <query> <text>` | Resolves `<query>` the same way `click` does, then fills it. | The SAME wrapper, which routes `fill` through `e2e/journeys/_fill.ts`'s `universalFill` (§25.13 rule 14) — never a second fill implementation. |
 | `select <query> <value>` | Resolves `<query>` the same way `click` does, then selects `<value>` on it — the target `<option>`'s `value` attribute, or its text when it has none. | `tauri-plugin-playwright`'s own, already-correct native `selectOption` command (confirmed by reading `server.rs`'s `Command::SelectOption` directly: `el.value = v; el.dispatchEvent(new Event('change', {bubbles:true}))`, the exact recipe `universalFill` already uses for a text field) — never a second "universalSelect". |
 | `press <query> <key>` | Resolves `<query>` the same way `click` does, then dispatches a real `keydown`/`keyup` (with modifiers) for `<key>` on it — a Playwright-style spec, `"+"`-joined modifiers then the real key (`"Enter"`, `"Escape"`, `"Control+k"`, `"Shift+Tab"`). | New (`_press.ts`) — NOT the native plugin's own `press` command, which has no modifier support at all (`server.rs`'s `Command::Press` builds its `KeyboardEvent` as `{key, bubbles: true}` only, so it cannot represent a real shortcut combo). Built on `evaluate()`, the same primitive every other verb here uses. |
@@ -58,6 +58,25 @@ for the one element you mean. A limit you hit here (an ambiguous query
 you cannot make more specific) is a real finding worth reporting, never
 something to work around with a guess — an unreliable observation is
 worse than a blocked one.
+
+### `click` on a `text=`/`label=` query — resolves the same way `read` reported it (#641)
+
+A radio whose visible text is split across sibling elements (no text
+node directly under the control itself — `AgentCreateOverlay.svelte`'s
+provider picker and `AgentPickerRows.svelte`'s captain/crew picker both
+look like this) used to time out on `click`, with the real
+`"timeout waiting for element"` error, on the EXACT query `read` had
+just reported for it: `read`'s own query is computed from the
+element's full, cross-descendant text, but `@srsholmes/tauri-playwright`'s
+`getByText`/`getByLabel` only ever match an element's direct child text
+nodes, which is empty for this shape. `click` now resolves a `text=`/
+`label=` query through the same broadened match the ambiguity guard
+above already uses to count real candidates — so the two halves of the
+contract (`assertUnambiguous`'s count, and the element actually acted
+on) can never disagree again. Scoped to `click` only — `fill`/`select`/
+`press` still use the narrower native resolution for these two query
+kinds; nothing has reported any of those three broken against a
+radio-shaped target.
 
 Output: one line of JSON on stdout. `{"ok":true,"result":...}` and exit
 code 0 on success; `{"ok":false,"error":"..."}` and exit code 1 on
@@ -120,8 +139,13 @@ by decoded pixels, not an assumption — that the screen actually
 changed; selects a different option in a real `<select>` (the "When"
 frequency dropdown in the New job form) and verifies the screen changed
 the same way; presses Escape to close that same dialog and verifies the
-screen changed again; and runs an intentionally ambiguous `click` query
-and asserts it is REFUSED (`ok:false`, every match named) rather than
-silently clicking the first match. See that workflow's own header
-comment, or `docs/spec/testing.md` §25.13 rules 26 and 30, for the full
-mechanism.
+screen changed again; runs an intentionally ambiguous `click` query and
+asserts it is REFUSED (`ok:false`, every match named) rather than
+silently clicking the first match; and — STATE 7, #641 — clicks a real
+`role="radio"` control by the exact `text=` query `read` reports for
+it and confirms it ends up genuinely `checked:true`, both directions
+shown against the same running app (the pre-#641 driver swapped in and
+back, no rebuild): it times out exactly the way all four #641 reports
+described, then the fixed driver resolves and selects it. See that
+workflow's own header comment, or `docs/spec/testing.md` §25.13 rules
+26, 30, and 34, for the full mechanism.
