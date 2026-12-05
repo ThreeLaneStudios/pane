@@ -27,6 +27,13 @@ screen, pane-driver refuses and lists every match instead of guessing -- pick th
 `query` string `read` reported for the one element you mean; a limit you hit is a real
 finding worth a bug report, never silently worked around.
 
+If one control -- a button, field, tab, or menu item -- does not do what you expect after
+three real tries, stop. Log it as a finding (what you tried, what happened, three times) and
+move on to the next thing. A control you cannot get past after three tries is itself the
+finding; spending the rest of your run on a fourth, fifth, or twentieth try means everything
+else you were asked to test never gets looked at, and you run out of turns with nothing
+written down for any of it.
+
 Do not edit anything outside your area. Recheck every issue from the last run that falls in
 your area.
 
