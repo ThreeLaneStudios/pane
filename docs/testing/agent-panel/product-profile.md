@@ -68,11 +68,16 @@ unresolved; any future one should be settled the same way, from merged evidence,
   `main`) and builds the debug binary once — every tester job downloads that SAME build
   artifact, never rebuilding. Each tester's own job then starts that binary directly
   (`./pane/src-tauri/target/debug/pane`, with `PANE_TEST_MODE=1`) and waits for the test
-  socket (`/tmp/tauri-playwright.sock`) to appear. A tester reads the screen and clicks
-  through `pane-driver` (`e2e/pane-driver/`): `read` returns the visible text and clickable
-  elements as one JSON object; `click`/`fill` resolve a query the same way `read` reported
-  it; `screenshot` writes a PNG. See `e2e/pane-driver/README.md` and this folder's own
-  `github-run-guide.md` for the full mechanism — nothing here duplicates either.
+  socket (`/tmp/tauri-playwright.sock`) to appear. A tester reads the screen and acts on it
+  through `pane-driver` (`e2e/pane-driver/`), six verbs (#632): `read` returns the visible
+  text and clickable elements as one JSON object; `click`/`fill`/`select`/`press` resolve a
+  query the same way `read` reported it (`select` picks a native `<select>` option, e.g. a
+  Theme or filter dropdown; `press` sends a real key or keyboard shortcut, e.g.
+  "Control+k"); `screenshot` writes a PNG. A query matching more than one real element is
+  refused, not guessed on — `click`/`fill`/`select` all list every match and ask for a more
+  specific one rather than silently acting on the first. See `e2e/pane-driver/README.md` and
+  this folder's own `github-run-guide.md` for the full mechanism — nothing here duplicates
+  either.
 - **How agents sign in:** They do not. Pane has no account. Each tester gets a Pane instance
   that is already past onboarding, with one provider connected by the setup step. The
   onboarding tester gets a fresh instance with nothing set up.

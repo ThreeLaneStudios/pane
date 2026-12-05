@@ -7,9 +7,16 @@ name: pane-driver proof (#585 PR 2 of 4)
 #
 # Matt's requirement on #585 PR 2: "against the real debug build, the
 # tool lists a screen's elements, clicks one, and shows the screen
-# changed." Four states, each named in this job's own log output, so a
-# silent pass can never mean "did nothing" (the failure mode this
-# project has hit repeatedly -- #594's gate, #598's keyring proof):
+# changed." #632 widens this job to prove its three new pieces the same
+# way -- real before/after, never a reported success -- rather than a
+# separate workflow: STATE 4 proves an ambiguous query is REFUSED, not
+# guessed on; STATE 5 proves `select` changes a real `<select>` (the New
+# job dialog's own frequency dropdown) with a real before/after; STATE 6
+# proves `press` (a real keydown, not a click) closes that same dialog,
+# also with a real before/after. Seven states total, each named in this
+# job's own log output, so a silent pass can never mean "did nothing"
+# (the failure mode this project has hit repeatedly -- #594's gate,
+# #598's keyring proof):
 #
 #   STATE 0 -- the screen-changed check proves it can report NO CHANGE:
 #     a permanent self-test (Matt's ruling, round 2 of this PR, closing
@@ -39,6 +46,35 @@ name: pane-driver proof (#585 PR 2 of 4)
 #     the IDENTICAL screen differ as bytes almost every run). Identical
 #     decoded pixels fails this job -- a click that cannot be shown to
 #     have done anything is unproven, not merely unremarkable.
+#   STATE 4 -- an ambiguous query is refused, not guessed on (#632):
+#     runs right after STATE 1, while the app is still on the Home
+#     screen (before STATE 2 navigates away to Settings, below) -- the
+#     Home screen's own "+ New job" button is clicked once (unambiguous:
+#     before the dialog it opens exists, "New job" matches only the
+#     button). With the dialog now open, its own `<h3>` header ALSO
+#     reads "New job" -- the exact first-match-wins shape #632 reports
+#     (`text=Send` hitting a task card instead of the chat Send button):
+#     the SAME query now resolves to two real, visible elements.
+#     `pane-driver click "text=New job"` run again must return
+#     `ok:false`, naming the ambiguity and listing both matches -- not
+#     silently click whichever one the library's own first-match
+#     resolution would have picked.
+#   STATE 5 -- `select` changes a real `<select>`, real before/after
+#     (#632): the New job dialog's own frequency dropdown
+#     (`testid=frequency-select`, always present, no seed data needed --
+#     unlike the Settings "Theme" dropdown #632 named, which today has
+#     only one enabled `<option>` and so cannot show a real before/after
+#     at all; this job proves the mechanism against a dropdown that can)
+#     is switched from its default "Daily" to "Once", which swaps the
+#     dialog's time-of-day field for a datetime-local field -- a real,
+#     decoded-pixel-different visual change, compared the same way
+#     STATE 3 does.
+#   STATE 6 -- `press` changes the screen, real before/after (#632): a
+#     real `Escape` keydown dispatched on the dialog's own `.scrim`
+#     backdrop (which owns the only `keydown` listener that closes it)
+#     closes the New job dialog entirely -- proven the same decoded-pixel
+#     way, immediately after STATE 5 so the "before" image is the exact
+#     screen STATE 5 just left behind.
 #
 # The click target, "title=Settings" (the sidebar's Settings icon,
 # `getByTitle('Settings')` -- the exact selector
@@ -73,6 +109,7 @@ on:
       - 'e2e/journeys/_fill.ts'
       - 'e2e/journeys/_image.ts'
       - 'e2e/helpers/screenshot.ts'
+      - 'src/lib/components/ScheduledPanel.svelte'
       - 'e2e/docs-template/compare-images.ts'
       - 'e2e/fixtures.ts'
       - 'scripts/ci/apt-install.sh'
@@ -302,6 +339,102 @@ jobs:
             console.log('✅ STATE 1: elements listed (' + n + ' clickable element(s), ' + d.result.elementCountTotal + ' total on screen)');
           "
 
+          echo "=== Open the New job dialog (unambiguous click -- the sidebar's own '+ New job' button is the only real match before the dialog it opens exists) ==="
+          if ! node e2e/pane-driver/cli.ts click "text=New job" > /tmp/pane-driver-open-modal.json; then
+            echo "❌ pane-driver click \"text=New job\" (open) failed:"; cat /tmp/pane-driver-open-modal.json; exit 1
+          fi
+          cat /tmp/pane-driver-open-modal.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-open-modal.json', 'utf8'));
+            if (!d.ok) { console.error('❌ click \"text=New job\" (open) returned ok:false -- ' + d.error); process.exit(1); }
+          "
+
+          echo "=== STATE 4: an ambiguous click is REFUSED, not guessed on (the dialog's own <h3> header now ALSO reads 'New job', so the SAME query matches two real elements) ==="
+          if node e2e/pane-driver/cli.ts click "text=New job" > /tmp/pane-driver-ambiguous-click.json; then
+            echo "❌ pane-driver-proof: click \"text=New job\" SUCCEEDED while ambiguous (both the sidebar button and the dialog's own <h3> header read 'New job') -- it should have refused instead of guessing which one to click:" >&2
+            cat /tmp/pane-driver-ambiguous-click.json >&2
+            exit 1
+          fi
+          cat /tmp/pane-driver-ambiguous-click.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-ambiguous-click.json', 'utf8'));
+            if (d.ok) { console.error('❌ expected ok:false for an ambiguous query, got ok:true'); process.exit(1); }
+            if (!/matched \d+ elements, refusing to guess/.test(d.error)) { console.error('❌ refusal message did not name the ambiguity -- got: ' + d.error); process.exit(1); }
+            console.log('✅ STATE 4: ambiguous click refused -- ' + d.error);
+          "
+
+          echo "=== Screenshot before changing the frequency dropdown (New job dialog open, default 'Daily') ==="
+          if ! node e2e/pane-driver/cli.ts screenshot /tmp/pane-driver-select-before.png > /tmp/pane-driver-select-before.json; then
+            echo "❌ pane-driver screenshot (select before) failed:"; cat /tmp/pane-driver-select-before.json; exit 1
+          fi
+          cat /tmp/pane-driver-select-before.json
+
+          echo "=== STATE 5: select (the dialog's own frequency dropdown, testid=frequency-select -- 'Daily' to 'Once', which swaps the time-of-day field for a datetime-local field) ==="
+          if ! node e2e/pane-driver/cli.ts select "testid=frequency-select" "once" > /tmp/pane-driver-select.json; then
+            echo "❌ pane-driver select failed:"; cat /tmp/pane-driver-select.json; exit 1
+          fi
+          cat /tmp/pane-driver-select.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-select.json', 'utf8'));
+            if (!d.ok) { console.error('❌ select returned ok:false -- ' + d.error); process.exit(1); }
+            console.log('✅ STATE 5: select performed (frequency-select -> once)');
+          "
+
+          echo "=== Screenshot after the select ==="
+          if ! node e2e/pane-driver/cli.ts screenshot /tmp/pane-driver-select-after.png > /tmp/pane-driver-select-after.json; then
+            echo "❌ pane-driver screenshot (select after) failed:"; cat /tmp/pane-driver-select-after.json; exit 1
+          fi
+          cat /tmp/pane-driver-select-after.json
+
+          echo "=== verify select genuinely changed the screen (decoded-pixel compare, #493's mechanism, same entry point STATE 3 below calls) ==="
+          if node e2e/docs-template/compare-images.ts /tmp/pane-driver-select-before.png /tmp/pane-driver-select-after.png 2>/tmp/pane-driver-select-compare.err; then
+            echo "❌ pane-driver-proof: select's before/after screenshots decode to IDENTICAL pixels -- select did not verifiably change the screen." >&2
+            cat /tmp/pane-driver-select-compare.err >&2 || true
+            exit 1
+          else
+            select_compare_exit=$?
+            if [ "$select_compare_exit" -ne 1 ]; then
+              echo "❌ pane-driver-proof: compare-images.ts hard-failed (exit ${select_compare_exit}) on the select before/after pair:" >&2
+              cat /tmp/pane-driver-select-compare.err >&2
+              exit 1
+            fi
+            cat /tmp/pane-driver-select-compare.err
+            echo "✅ STATE 5: select verifiably changed the screen (before/after screenshots decode to different pixels)"
+          fi
+
+          echo "=== STATE 6: press (a real Escape keydown on the dialog's own .scrim backdrop, which owns the only keydown listener that closes it -- not a click) ==="
+          if ! node e2e/pane-driver/cli.ts press "css=.scrim" "Escape" > /tmp/pane-driver-press.json; then
+            echo "❌ pane-driver press failed:"; cat /tmp/pane-driver-press.json; exit 1
+          fi
+          cat /tmp/pane-driver-press.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-press.json', 'utf8'));
+            if (!d.ok) { console.error('❌ press returned ok:false -- ' + d.error); process.exit(1); }
+            console.log('✅ press performed (css=.scrim -> Escape)');
+          "
+
+          echo "=== Screenshot after the press (the dialog should now be closed) ==="
+          if ! node e2e/pane-driver/cli.ts screenshot /tmp/pane-driver-press-after.png > /tmp/pane-driver-press-after.json; then
+            echo "❌ pane-driver screenshot (press after) failed:"; cat /tmp/pane-driver-press-after.json; exit 1
+          fi
+          cat /tmp/pane-driver-press-after.json
+
+          echo "=== verify press genuinely changed the screen (decoded-pixel compare against the select-after screenshot taken immediately before this press) ==="
+          if node e2e/docs-template/compare-images.ts /tmp/pane-driver-select-after.png /tmp/pane-driver-press-after.png 2>/tmp/pane-driver-press-compare.err; then
+            echo "❌ pane-driver-proof: press's before/after screenshots decode to IDENTICAL pixels -- press did not verifiably change the screen." >&2
+            cat /tmp/pane-driver-press-compare.err >&2 || true
+            exit 1
+          else
+            press_compare_exit=$?
+            if [ "$press_compare_exit" -ne 1 ]; then
+              echo "❌ pane-driver-proof: compare-images.ts hard-failed (exit ${press_compare_exit}) on the press before/after pair:" >&2
+              cat /tmp/pane-driver-press-compare.err >&2
+              exit 1
+            fi
+            cat /tmp/pane-driver-press-compare.err
+            echo "✅ STATE 6: press verifiably changed the screen (before/after screenshots decode to different pixels, the dialog closed)"
+          fi
+
           echo "=== Baseline screenshot, before the click ==="
           if ! node e2e/pane-driver/cli.ts screenshot /tmp/pane-driver-before.png > /tmp/pane-driver-before.json; then
             echo "❌ pane-driver screenshot (before) failed:"; cat /tmp/pane-driver-before.json; exit 1
@@ -341,7 +474,7 @@ jobs:
             echo "✅ STATE 3: screen verifiably changed (before/after screenshots decode to different pixels)"
           fi
 
-          echo "=== pane-driver-proof: all three states proven against the real debug build ==="
+          echo "=== pane-driver-proof: all seven states proven against the real debug build ==="
 
       - name: Stop Pane
         if: always()
@@ -360,8 +493,14 @@ jobs:
           path: |
             /tmp/pane-driver-before.png
             /tmp/pane-driver-after.png
+            /tmp/pane-driver-select-before.png
+            /tmp/pane-driver-select-after.png
+            /tmp/pane-driver-press-after.png
             /tmp/pane-driver-read.json
             /tmp/pane-driver-click.json
+            /tmp/pane-driver-ambiguous-click.json
+            /tmp/pane-driver-select.json
+            /tmp/pane-driver-press.json
             /tmp/pane-driver-seed.log
             /tmp/pane-driver-pane.log
           retention-days: 14

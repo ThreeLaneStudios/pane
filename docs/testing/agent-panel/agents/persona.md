@@ -21,6 +21,15 @@ move her team onto this product."
 You use `{{TEST_ACCOUNT}}` (treat it as yours). Do these jobs in your own order, without
 reading help unless you get stuck:
 
+pane-driver (see `e2e/pane-driver/README.md`) is how you drive the real app: `read`,
+`click`, `fill`, `select`, `press`, `screenshot`. Use `select` to choose an option in a
+native dropdown (e.g. Settings → Theme) -- do not try to open it and click an `<option>`
+directly, that does not fire the change event the app observes. Use `press` for a real key
+or keyboard shortcut (e.g. "Enter", "Control+k") on a focused element. If a `click`/`fill`/
+`select` query matches more than one element on screen, pane-driver refuses and lists every
+match instead of guessing -- pick the exact `query` string `read` reported for the one
+element you mean.
+
 1. {{JOB_1}}
 2. {{JOB_2}}
 3. {{JOB_3}}
@@ -41,8 +50,9 @@ Before anything else in the file, write your status line as the very first line,
 
 `<VALUE>` must be exactly one of `OK`, `PARTIAL`, or `BLOCKED` — nothing else on that line
 (no period, no extra words, no other text). Use `BLOCKED` only if the environment itself
-stopped you from doing this job at all (the app would not start, pane-driver could not read
-or click anything, you were cut off before doing any of the jobs above for real) — a bad
+stopped you from doing this job at all (the app would not start, pane-driver could not
+read, click, fill, select, or press anything, you were cut off before doing any of the jobs
+above for real) — a bad
 verdict or a product you would not switch to is `OK`, not `BLOCKED`. Use `PARTIAL` if you
 did real jobs but could not finish or verify all six. Use `OK` otherwise. This line is
 required: a report missing it, or carrying any other value, fails the job automatically.

@@ -17,13 +17,15 @@ proven absent from release artifacts by `scripts/check-no-test-hooks-in-
 binary.sh`) — it adds no new way for a release build to carry a test
 hook.
 
-## Verbs — four, nothing more
+## Verbs — six, nothing more
 
 | Verb | What it does | Reuses |
 | --- | --- | --- |
 | `read` | Prints the visible text (compact, truncated) and the clickable elements on screen, as one JSON object. | New — `tauriPage.evaluate()`, the same primitive every other file here is built on. |
 | `click <query>` | Resolves `<query>` and clicks it. | `e2e/journeys/_frame.ts`'s `withTouchedElementRecording` — the same wrapper every journey step runs through. |
 | `fill <query> <text>` | Resolves `<query>` the same way `click` does, then fills it. | The SAME wrapper, which routes `fill` through `e2e/journeys/_fill.ts`'s `universalFill` (§25.13 rule 14) — never a second fill implementation. |
+| `select <query> <value>` | Resolves `<query>` the same way `click` does, then selects `<value>` on it — the target `<option>`'s `value` attribute, or its text when it has none. | `tauri-plugin-playwright`'s own, already-correct native `selectOption` command (confirmed by reading `server.rs`'s `Command::SelectOption` directly: `el.value = v; el.dispatchEvent(new Event('change', {bubbles:true}))`, the exact recipe `universalFill` already uses for a text field) — never a second "universalSelect". |
+| `press <query> <key>` | Resolves `<query>` the same way `click` does, then dispatches a real `keydown`/`keyup` (with modifiers) for `<key>` on it — a Playwright-style spec, `"+"`-joined modifiers then the real key (`"Enter"`, `"Escape"`, `"Control+k"`, `"Shift+Tab"`). | New (`_press.ts`) — NOT the native plugin's own `press` command, which has no modifier support at all (`server.rs`'s `Command::Press` builds its `KeyboardEvent` as `{key, bubbles: true}` only, so it cannot represent a real shortcut combo). Built on `evaluate()`, the same primitive every other verb here uses. |
 | `screenshot <path>` | Waits for visual stability, writes a PNG. | `e2e/helpers/screenshot.ts`'s `captureAndValidateScreenshot` (§25.13 rule 8's own stability wait and blank-frame rejection). |
 
 Each invocation does one socket round trip and exits — never a
@@ -34,9 +36,28 @@ between invocations; this tool never starts or stops the app.
 node e2e/pane-driver/cli.ts read
 node e2e/pane-driver/cli.ts click "title=Settings"
 node e2e/pane-driver/cli.ts fill "testid=agent-name-input" "My agent"
+node e2e/pane-driver/cli.ts select "testid=frequency-select" "daily"
+node e2e/pane-driver/cli.ts press "testid=chat-input" "Enter"
+node e2e/pane-driver/cli.ts press "css=body" "Control+k"
 node e2e/pane-driver/cli.ts screenshot /tmp/out.png
 node e2e/pane-driver/cli.ts --help
 ```
+
+### Ambiguity — refused, never guessed on
+
+`click`, `fill`, and `select` all count every REAL, visible, enabled
+element a query resolves to before acting. Zero or one match: unchanged
+behavior. Two or more: the verb throws instead of acting on the first
+match, naming the query, the total count, and every real match (its
+`query` string and label, capped at 6) — e.g. `text=Send` matching both
+a chat "Send" button and a task card titled "Send proposal" now refuses
+rather than silently clicking whichever one `tauri-plugin-playwright`'s
+own `Array.prototype.find`-based resolution happened to hit first. Make
+the query more specific — copy the exact `query` field `read` reports
+for the one element you mean. A limit you hit here (an ambiguous query
+you cannot make more specific) is a real finding worth reporting, never
+something to work around with a guess — an unreliable observation is
+worse than a blocked one.
 
 Output: one line of JSON on stdout. `{"ok":true,"result":...}` and exit
 code 0 on success; `{"ok":false,"error":"..."}` and exit code 1 on
@@ -79,16 +100,28 @@ for the same limit stated in the tool's own help output and in spec.
   `e2e/docs-template/compare-images.ts` already uses), never a build
   step.
 - `_driver.ts` — the pure logic: query parsing, verb dispatch, the
-  `read` extraction script. Kept separate from `cli.ts` so it can be
-  unit-tested without opening a socket.
+  `read` extraction script, and the ambiguity-detection guard
+  (`assertUnambiguous`) `click`/`fill`/`select`/`press` all run before
+  acting. Kept separate from `cli.ts` so it can be unit-tested without
+  opening a socket.
 - `_driver.test.ts` — the permanent self-test (`npm run test`, picked up
   by `vitest.config.ts`'s `include`).
+- `_press.ts` — `press`'s own implementation (`universalPress`, key-spec
+  parsing) — see that file's own header for why it does not route
+  through the native plugin's `press` command.
+- `_press.test.ts` — `_press.ts`'s own permanent self-test.
 
 ## CI proof
 
 `.github/workflows/pane-driver-proof.yml` is a permanent CI job (stays on
 `main`, not a one-off) that proves this tool against the real debug
-build: lists a screen's elements, clicks one, and verifies — by decoded
-pixels, not an assumption — that the screen actually changed. See that
-workflow's own header comment, or `docs/spec/testing.md` §25.13 rule 26,
-for the full mechanism.
+build, every run: lists a screen's elements; clicks one and verifies —
+by decoded pixels, not an assumption — that the screen actually
+changed; selects a different option in a real `<select>` (the "When"
+frequency dropdown in the New job form) and verifies the screen changed
+the same way; presses Escape to close that same dialog and verifies the
+screen changed again; and runs an intentionally ambiguous `click` query
+and asserts it is REFUSED (`ok:false`, every match named) rather than
+silently clicking the first match. See that workflow's own header
+comment, or `docs/spec/testing.md` §25.13 rules 26 and 30, for the full
+mechanism.
