@@ -51,9 +51,12 @@ written down for any of it.
 
 For each job record: did it do what you expected; time (minutes and clicks); where you
 hesitated (quote the exact words on screen); anything delightful; a score from the rubric.
-Report bugs as a table: ID, severity (see the rubric), where, steps, what happened, what
-should happen, screenshot, and a last column, Reproduced twice, holding exactly `yes` or
-`no` -- nothing else in that cell.
+Report bugs as a table: ID, severity, where, steps, what happened, what should happen,
+screenshot, and a last column, Reproduced twice, holding exactly `yes` or `no` -- nothing
+else in that cell. Severity is exactly one of `Blocker`, `Serious`, `Annoying`, or `Cosmetic`
+-- those four words, nothing else (no "High/Medium/Low", no "P1", no "Critical"). Blocker,
+Serious, and Annoying bugs get filed as issues; Cosmetic bugs stay in this report and are
+never filed -- knowing that, judge Cosmetic honestly rather than rounding it up.
 
 Then your verdict in character: would you switch, what would stop you, the 5 changes that
 would help someone like you most (ranked), and anything already perfect.

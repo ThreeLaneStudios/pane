@@ -54,6 +54,11 @@ Reproduced twice: no
 Nothing else on that line -- not "Reproduced: yes", not "Reproduced twice? yes", no
 parenthetical explanation alongside it.
 
+Severity is exactly one of `Blocker`, `Serious`, `Annoying`, or `Cosmetic` -- those four
+words, nothing else (no "High/Medium/Low", no "P1", no "Critical"). Blocker, Serious, and
+Annoying bugs get filed as issues; Cosmetic bugs stay in this report and are never filed --
+knowing that, judge Cosmetic honestly rather than rounding it up.
+
 Before anything else in the file, write your status line as the very first line, exactly:
 
 ## Status: <VALUE>
