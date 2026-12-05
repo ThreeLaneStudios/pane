@@ -45,6 +45,13 @@ Usage:
       output always resolves the same element. A bare string with no
       recognized prefix is treated as a plain CSS selector.
 
+      A <query> that resolves to more than one real, visible element is
+      REFUSED, not guessed on: click/fill/select/press all count every
+      real match first and throw, naming the query and listing every
+      match (its "query" and label, capped at 6), before touching
+      anything. Make the query more specific -- e.g. use the exact
+      "query" field "read" reports for the one element you mean.
+
   pane-driver fill <query> <text>
       Resolves <query> the same way "click" does, then fills it. Routes
       through the journey runner's own universalFill
