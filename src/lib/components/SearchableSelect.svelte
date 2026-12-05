@@ -163,6 +163,41 @@
   let dropdownWidth = $state(0);
   let dropdownPosition = $state<'below' | 'above'>('below');
 
+  // #597: `handleFocus` below mounts the floating dropdown's rows
+  // SYNCHRONOUSLY (isOpen=true -> the {#each} renders immediately) but
+  // defers the three coordinates above behind a double
+  // `requestAnimationFrame` (same function, unchanged by this fix -- see
+  // its own comment). For those one-to-two frames, `dropdownTop`/`Left`/
+  // `Width` are still their stale-or-zero defaults, so the list paints
+  // at the wrong place/size -- genuinely wrong, not a measurement
+  // artifact (confirmed, #597 issue + linked scope comment). A floating
+  // instance's rows must not be the thing a reader (or anything that
+  // hit-tests the page, e.g. `document.elementFromPoint`) sees there.
+  //
+  // `dropdownPositioned` gates exactly that: `false` from the moment
+  // `handleFocus` opens a floating instance until BOTH
+  // `updateDropdownPosition()` calls below have actually run (so
+  // `dropdownTop`/`Left`/`Width` are the real, final numbers, not an
+  // intermediate single-rAF read) -- bound to the dropdown-list's own
+  // `visibility` in the markup below. `visibility: hidden` (not
+  // `display: none`, not an off-screen position): it keeps the element
+  // laid out -- `updateDropdownPosition`'s own `actualHeight` read
+  // (`dropdownRef.getBoundingClientRect().height`) stays correct,
+  // untouched by this fix -- while making it genuinely absent from both
+  // painting AND hit-testing: `document.elementFromPoint` skips a
+  // `visibility: hidden` subtree entirely (it does not resolve to a
+  // hidden element, nor treat one as "this is what's here"), which is
+  // the exact probe `e2e/journeys/_frame.ts`'s occlusion check
+  // (`measureTouched`) uses. `visibility` is also inherited by default,
+  // so this one flag on `.dropdown-list` covers every `.dropdown-item`
+  // row beneath it without touching the row markup at all.
+  //
+  // Inline instances never touch this flag -- there is no coordinate
+  // math for them to wait on (`inline`'s own doc comment above,
+  // `updateDropdownPosition`'s guard clause below) -- so inline's dropdown
+  // stays exactly as visible, exactly as soon, as it always has.
+  let dropdownPositioned = $state(false);
+
   // #3178 (C57, third attempt): below this many px of room, "below"
   // stops being usable even with its own `overflow-y: auto` scroll — a
   // `.dropdown-item` row is ~36-40px (10px vertical padding + a 14px
@@ -232,9 +267,21 @@
     // entirely — there is no fixed-position box to place, so there is
     // nothing for `updateDropdownPosition` to compute.
     if (!inline) {
+      // #597: reset BEFORE scheduling the double rAF, synchronously with
+      // `isOpen = true` above — every (re)open of a floating instance
+      // (not just the first) starts hidden again, so a second open never
+      // briefly shows the previous open's now-stale coordinates while
+      // this round's two frames are still pending. Only set back to
+      // `true` once the SECOND `updateDropdownPosition()` call below has
+      // run — i.e. once `dropdownTop`/`Left`/`Width` are the real,
+      // final numbers — never after just the first.
+      dropdownPositioned = false;
       requestAnimationFrame(() => {
         updateDropdownPosition();
-        requestAnimationFrame(() => updateDropdownPosition());
+        requestAnimationFrame(() => {
+          updateDropdownPosition();
+          dropdownPositioned = true;
+        });
       });
     }
   }
@@ -353,6 +400,7 @@
         style:top="{dropdownTop}px"
         style:left="{dropdownLeft}px"
         style:width="{dropdownWidth}px"
+        style:visibility={dropdownPositioned ? 'visible' : 'hidden'}
       >
         {@render dropdownItems()}
       </div>
