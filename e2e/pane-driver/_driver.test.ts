@@ -6,7 +6,7 @@
 // here is standing in for the socket round trip, not mocking the script's
 // own logic).
 import { describe, it, expect, afterEach } from 'vitest';
-import { parseQuery, resolveQuery, READ_SCRIPT, VERBS, isKnownVerb, assertUnambiguous, type ReadResult } from './_driver';
+import { parseQuery, resolveQuery, READ_SCRIPT, VERBS, isKnownVerb, assertUnambiguous, runVerb, type ReadResult } from './_driver';
 import type { TauriPage } from '@srsholmes/tauri-playwright';
 
 describe('VERBS / isKnownVerb (#632: select, press)', () => {
@@ -157,6 +157,24 @@ describe('READ_SCRIPT -- the "read" verb\'s extraction logic (run against a real
     expect(result.textTruncated).toBe(true);
     expect(result.text.length).toBe(2001); // 2000 chars + the trailing ellipsis mark
   });
+
+  it('#641: reports a boolean "checked" field from aria-checked for a radio, and omits it entirely for a plain button', () => {
+    mount(
+      '<button role="radio" aria-checked="true" data-testid="r1">On</button>' +
+        '<button role="radio" aria-checked="false" data-testid="r2">Off</button>' +
+        '<button data-testid="plain">Plain</button>',
+    );
+    document.querySelectorAll('button').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 80, height: 30, top: 0, left: 0, right: 80, bottom: 30 }) as DOMRect;
+    });
+
+    const result = evalReadScript();
+    const byTestId = (id: string) => result.elements.find((e) => e.query === `testid=${id}`);
+    expect(byTestId('r1')?.checked).toBe(true);
+    expect(byTestId('r2')?.checked).toBe(false);
+    expect(byTestId('plain')?.checked).toBeUndefined();
+  });
 });
 
 /** `assertUnambiguous`'s own generated script runs for real against a
@@ -276,5 +294,110 @@ describe('assertUnambiguous -- #632 Piece 3 (ambiguity detection)', () => {
     await expect(
       assertUnambiguous(fakeEvalPage(), 'text=Row', { kind: 'text', value: 'Row' }),
     ).rejects.toThrow(/matched 9 elements.*and 3 more/s);
+  });
+});
+
+describe('runVerb("click") -- #641 (click must accept the exact text= query read reports for a radio whose label spans child elements)', () => {
+  /** The real shape (`AgentPickerRows.svelte`/`AgentCreateOverlay.svelte`,
+   * confirmed against the source, not invented): a `role="radio"` button
+   * whose visible text is split across sibling `<span>` children, with
+   * no text node directly under the button itself -- the exact DOM
+   * `@srsholmes/tauri-playwright`'s own `getByText` (direct-child-text-
+   * only) can never match, which is the literal #641 bug. */
+  function mountRadioGroup(): void {
+    // A literal whitespace text node between the two <span>s -- the same
+    // shape Svelte's own compiled markup leaves between adjacent sibling
+    // elements from the template source's indentation/newlines (confirmed
+    // against `AgentPickerRows.svelte` directly) -- is what makes
+    // `compact(el.textContent)` read "JU Juno" rather than "JUJuno".
+    // jsdom has no `innerText` (not undefined-checked away, genuinely
+    // absent), so the broadened match's `el.textContent` fallback is
+    // exactly what this test exercises, same as the real webview would
+    // reach for an element whose layout engine isn't available either.
+    mount(
+      '<div role="radiogroup">' +
+        '<button role="radio" aria-checked="true" data-sel><span>SA</span> <span>Scout</span></button>' +
+        '<button role="radio" aria-checked="false" data-sel><span>JU</span> <span>Juno</span></button>' +
+        '</div>',
+    );
+    document.querySelectorAll('[role="radio"]').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 160, height: 40, top: 0, left: 0, right: 160, bottom: 40 }) as DOMRect;
+      // jsdom implements no real layout engine, so `scrollIntoView`
+      // (real in every browser `universalClick` targets) doesn't exist
+      // at all here -- stubbed as a no-op purely so this test can run
+      // under jsdom; not something `universalClick` itself needed
+      // changed.
+      (el as HTMLElement).scrollIntoView = () => {};
+    });
+  }
+
+  it('resolves and clicks the SAME query read\'s own queryFor() would emit for the radio -- the library\'s native getByText cannot match this element at all', async () => {
+    mountRadioGroup();
+    const juno = document.querySelectorAll('[role="radio"]')[1] as HTMLElement;
+    let clicked = 0;
+    juno.onclick = () => {
+      clicked += 1;
+    };
+    // The exact string `queryFor()` (JS_SHARED_HELPERS) would compute for
+    // this element: compact(innerText) across both child <span>s.
+    const query = 'text=JU Juno';
+
+    const result = await runVerb(fakeEvalPage(), 'click', [query]);
+
+    expect(result).toEqual({ clicked: query });
+    expect(clicked).toBe(1);
+  });
+
+  it('refuses, still, when the SAME broadened query matches two real radios -- #641 does not reopen the #632 first-match-wins gap it closed', async () => {
+    mount(
+      '<div role="radiogroup">' +
+        '<button role="radio" data-sel><span>SA</span> <span>Scout</span></button>' +
+        '<button role="radio" data-sel><span>SA</span> <span>Scout</span></button>' +
+        '</div>',
+    );
+    document.querySelectorAll('[role="radio"]').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 160, height: 40, top: 0, left: 0, right: 160, bottom: 40 }) as DOMRect;
+    });
+
+    await expect(runVerb(fakeEvalPage(), 'click', ['text=SA Scout'])).rejects.toThrow(
+      /matched 2 elements, refusing to guess which one/,
+    );
+  });
+
+  it('throws a named error, not a hang, when the broadened query matches nothing real', async () => {
+    mountRadioGroup();
+    await expect(runVerb(fakeEvalPage(), 'click', ['text=does not exist anywhere'])).rejects.toThrow(
+      /no element matched -- nothing to click/,
+    );
+  });
+
+  it('a testid-carrying ANCESTOR of the radio does not become a false extra match just because its own full descendant text happens to contain the query -- caught live against the real app (ns-sheet/sessions-drawer/app-loaded all matched text=JU Juno llama3.2 before this guard existed)', async () => {
+    mount(
+      '<div data-testid="app-loaded">' +
+        '<div data-testid="ns-sheet">' +
+        '<div role="radiogroup">' +
+        '<button role="radio" aria-checked="false" data-sel><span>JU</span> <span>Juno</span></button>' +
+        '</div>' +
+        '</div>' +
+        '</div>',
+    );
+    document.querySelectorAll('[data-testid], [role="radio"]').forEach((el) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 160, height: 40, top: 0, left: 0, right: 160, bottom: 40 }) as DOMRect;
+      (el as HTMLElement).scrollIntoView = () => {};
+    });
+
+    const radio = document.querySelector('[role="radio"]') as HTMLElement;
+    let clicked = 0;
+    radio.onclick = () => {
+      clicked += 1;
+    };
+
+    const result = await runVerb(fakeEvalPage(), 'click', ['text=JU Juno']);
+
+    expect(result).toEqual({ clicked: 'text=JU Juno' });
+    expect(clicked).toBe(1);
   });
 });

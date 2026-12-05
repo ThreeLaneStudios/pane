@@ -164,9 +164,23 @@ export function resolveQuery(
  * string with no `${}` markers of its own, safe to splice into another
  * template literal via `${JS_SHARED_HELPERS}` (a MODULE-LOAD-TIME
  * substitution of this exact static text, not a per-call one).
+ *
+ * `ACTIONABLE_SELECTOR` (added for the #641 read/click radio fix) is the
+ * ONE definition of "which elements `read` ever draws a `query` from" --
+ * `READ_SCRIPT` below used to carry its own private copy of this exact
+ * string (`var SELECTOR = ...`), and `matchExprFor`'s `text` case (further
+ * down this file) had no equivalent at all. Hoisted here so both sides of
+ * the read/click contract -- "what read enumerates" and "what a `text=`
+ * query's broadened fallback is allowed to match" -- can never drift to
+ * two different element sets, which is exactly the kind of divergence
+ * #641 traced the underlying bug to in the first place.
  */
 const JS_SHARED_HELPERS = `
   var MAX_LABEL = 60;
+
+  var ACTIONABLE_SELECTOR = 'button, a[href], input, textarea, select, [role="button"], [role="link"], ' +
+    '[role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], [role="radio"], ' +
+    '[contenteditable="true"], [data-testid]';
 
   function compact(s) {
     return (s || '').replace(/\\s+/g, ' ').trim();
@@ -235,20 +249,30 @@ export const READ_SCRIPT = `(() => {
   var MAX_ELEMENTS = 40;
   var MAX_TEXT = 2000;
 
-  var SELECTOR = 'button, a[href], input, textarea, select, [role="button"], [role="link"], ' +
-    '[role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], [role="radio"], ' +
-    '[contenteditable="true"], [data-testid]';
-
-  var all = Array.prototype.slice.call(document.querySelectorAll(SELECTOR));
+  var all = Array.prototype.slice.call(document.querySelectorAll(ACTIONABLE_SELECTOR));
   var elements = [];
   for (var i = 0; i < all.length; i++) {
     var el = all[i];
     if (el.disabled) continue;
     if (!isVisible(el)) continue;
+    // #641: a radio/checkbox/switch's SELECTED state never shows up in
+    // its own label/query text (a radio's aria-checked attribute toggles
+    // with no visible text change at all -- see AgentPickerRows.svelte/
+    // AgentCreateOverlay.svelte's own radio markup, no backtick chars in
+    // this comment -- this whole script is itself one outer TS template
+    // literal, so a literal backtick here would terminate it early) --
+    // without this, a caller has no way through read to tell "did my
+    // click actually select it" apart from "did my click return" for
+    // exactly the control class this issue is about. Omitted (not
+    // false) for an element with no aria-checked attribute at all, so
+    // this stays compact for the vast majority of elements that aren't
+    // a radio/checkbox/switch.
+    var ariaChecked = el.getAttribute('aria-checked');
     elements.push({
       role: el.getAttribute('role') || el.tagName.toLowerCase(),
       label: labelFor(el),
       query: queryFor(el),
+      checked: ariaChecked === null ? undefined : ariaChecked === 'true',
     });
   }
 
@@ -265,7 +289,7 @@ export const READ_SCRIPT = `(() => {
   };
 })()`;
 
-export type ReadElement = { role: string; label: string; query: string };
+export type ReadElement = { role: string; label: string; query: string; checked?: boolean };
 export type ReadResult = {
   text: string;
   textTruncated: boolean;
@@ -353,15 +377,71 @@ function matchExprFor(q: Query): string {
       })()`;
     case 'text':
       // Mirrors `@srsholmes/tauri-playwright`'s `getByText` `_jsFind`
-      // predicate exactly (direct-child text nodes only when the
-      // element has real element children, else full `textContent`) --
-      // `.filter()` over ALL matches, where the library's own version
-      // uses `.find()` for the first one only.
+      // predicate (direct-child text nodes only when the element has
+      // real element children, else full `textContent`) -- `.filter()`
+      // over ALL matches, where the library's own version uses `.find()`
+      // for the first one only -- PLUS one addition (#641): the #585/
+      // #632 bug this file's own header now documents. `read`'s own
+      // `queryFor()` (JS_SHARED_HELPERS above) emits a `text=` query from
+      // an element's FULL `compact(innerText)`, spanning every descendant
+      // -- but the library's direct-child-only rule can structurally
+      // never match that value when the text is split across child
+      // elements with no real text node directly under the element
+      // itself (confirmed against a real build: `AgentCreateOverlay.svelte`'s
+      // provider-choice radio is `<button role="radio"><div>Anthropic</div>
+      // <div>sk-a...xxxx</div></button>` -- `direct` is a single space,
+      // `.trim()` is empty, so the ORIGINAL predicate returns `false` for
+      // every element on the page, `read`'s own query included; a #633
+      // reproduction against the real debug build confirmed `click`
+      // hanging on exactly this query). Falls back to the full
+      // descendant-combined text (`compact(innerText)`, the SAME
+      // computation `labelFor`/`queryFor` already use) when the
+      // direct-child check finds nothing to compare at all -- but ONLY
+      // for an element `read`'s own `queryFor()` would ACTUALLY emit a
+      // `text=` query for, in the first place. An EARLIER version of
+      // this fix gated the fallback on `ACTIONABLE_SELECTOR` membership
+      // alone -- caught locally, against the real debug build, before
+      // this ever reached a PR: `ns-sheet`/`sessions-drawer`/
+      // `app-loaded` all carry a `data-testid` (so all match
+      // `ACTIONABLE_SELECTOR`, which explicitly includes `[data-testid]`
+      // -- see that constant's own definition above) and all have only
+      // element children (no direct text node either), so ALL THREE
+      // fell into the fallback and "matched" `text=JU Juno llama3.2`
+      // purely because their own full descendant text happens to
+      // CONTAIN that substring somewhere deep inside -- turning one real
+      // match into a FALSE four-way "ambiguous" refusal on the exact
+      // query this fix exists to make resolvable. `queryFor()`'s own
+      // priority order (testid > title > placeholder > text > css,
+      // JS_SHARED_HELPERS above) is the actual authority on "would read
+      // report a text= query for this element" -- an element carrying
+      // ANY of the three higher-priority attributes would never get a
+      // `text=` query from `read` regardless of its own text, so it must
+      // never enter this branch either. Checking all three explicitly
+      // (not just re-deriving `queryFor()` and comparing its prefix,
+      // which would also have to handle the `length <= 40` cutoff and
+      // recompute `compact()` a second time) keeps this one direct
+      // boolean condition cheap and exactly mirrors the three checks
+      // that run before `queryFor()` would ever reach its own `text`
+      // branch. This can still never manufacture a NEW ambiguous match
+      // against some arbitrary non-testid/title/placeholder
+      // non-interactive wrapper `<div>` the way falling back to
+      // `el.textContent` for every one of `querySelectorAll('*')`'s
+      // results would (every ancestor up to `<body>` "contains" any
+      // substring that appears anywhere on the page) -- strictly
+      // additive, never removes a match the unmodified predicate already
+      // found (the #632 "text=Send" test, a plain leaf `<div>` with no
+      // element children, never reaches this branch at all; it still
+      // matches via the existing `else` arm below, byte-for-byte
+      // unchanged).
       return `Array.from(document.querySelectorAll('*')).filter(function(el){
         if (el.children.length > 0 && el.querySelector('*:not(br):not(wbr)')) {
           var direct = Array.from(el.childNodes).filter(function(n){ return n.nodeType === 3; }).map(function(n){ return n.textContent; }).join('');
-          if (!direct.trim()) return false;
-          return direct.includes(${JSON.stringify(q.value)});
+          if (direct.trim()) return direct.includes(${JSON.stringify(q.value)});
+          if (el.matches(ACTIONABLE_SELECTOR) && !el.getAttribute('data-testid') && !el.getAttribute('title') && !el.getAttribute('placeholder')) {
+            var full = compact(el.innerText !== undefined ? el.innerText : el.textContent);
+            return full.includes(${JSON.stringify(q.value)});
+          }
+          return false;
         }
         var t = el.textContent || '';
         return t.includes(${JSON.stringify(q.value)});
@@ -445,6 +525,16 @@ export async function assertUnambiguous(tauriPage: TauriPage, rawQuery: string, 
  * most one real candidate here specifically because every call site
  * below runs `assertUnambiguous` first and never reaches this function
  * when more than one real match exists.
+ *
+ * `press` ONLY -- still used for every query kind, `text`/`label`
+ * included. #641 fixed `click`'s own `text=`/`label=` resolution (see
+ * `textOrLabelResolveExprFor`/`universalClick` below) because that is
+ * the verb all four #641 reports actually hit; `press` was not
+ * reported broken for a radio (a radio is never a `press` target in
+ * practice) and is deliberately left on this narrower, native
+ * `loc._jsFind` path -- a real, open gap for `press`/`fill`/`select`
+ * against a radio-shaped `text=`/`label=` target, not silently papered
+ * over, just out of this fix's scope (nothing has reported it).
  */
 function resolveExprForResolved(resolved: { selector: string } | { locator: ReturnType<TauriPage['locator']> }): string {
   if ('selector' in resolved) {
@@ -452,6 +542,98 @@ function resolveExprForResolved(resolved: { selector: string } | { locator: Retu
   }
   const loc = resolved.locator as unknown as { selector?: string; _jsFind?: string };
   return loc._jsFind ?? `document.querySelector(${JSON.stringify(loc.selector)})`;
+}
+
+/**
+ * #641 fix -- the read/click contract for `text=`/`label=` queries.
+ *
+ * The bug, traced to its real cause (not assumed, not worked around):
+ * `@srsholmes/tauri-playwright`'s OWN `getByText`/`getByLabel` (`dist/
+ * index.js`, read directly -- see this file's own header, and
+ * `matchExprFor`'s `text` case above) resolve via a `_jsFind` expression
+ * that only ever looks at an element's DIRECT child text nodes once it
+ * has real element children -- never the full, cross-descendant text
+ * `read`'s own `queryFor()` (`labelFor`'s same `compact(innerText)`
+ * computation) reports back as the query to copy. For a radio whose
+ * label is split across sibling `<div>`s with no text node directly
+ * under the button itself (confirmed against a real build:
+ * `AgentCreateOverlay.svelte`'s "Choose a provider" step, and
+ * `AgentPickerRows.svelte`'s captain/crew picker -- both this PR's own
+ * `pane-driver-proof.yml` STATE 7 below exercises), that `_jsFind`
+ * NEVER matches anything, so `TauriLocator.click()`/`.fill()` -- which,
+ * for a `_jsFind`-based locator, polls that expression for up to 5s and
+ * then still has to round-trip back through `evaluate`'s own socket
+ * timeout -- hangs and times out on the EXACT query `read` just printed.
+ * Four testers hit this independently (run 47566066084): the provider
+ * chooser, the New Project agent picker, and the New Session captain
+ * picker all use one of these two components.
+ *
+ * `assertUnambiguous` above was already fixed (#632) to count real
+ * matches with this repo's OWN mirrored predicate rather than trust the
+ * library's `count()` (which is always 0 for a `_jsFind` locator in the
+ * first place -- see that section's header) -- #641 widens that SAME
+ * mirrored predicate (`matchExprFor`'s `text` case) to actually find the
+ * cross-descendant match, and this function is the other half, for
+ * `click` specifically: the REAL resolution `click` uses for a `text=`/
+ * `label=` query is now `candidatesExprFor`'s own first result, the
+ * exact same expression `assertUnambiguous` just counted -- never a
+ * second, independent "which real element" answer that could disagree
+ * with what was just counted (the literal shape of the original bug:
+ * `assertUnambiguous` and the real click used two different answers to
+ * "does this match anything"). Self-contained (splices its OWN copy of
+ * `JS_SHARED_HELPERS`, not relying on an outer script to have included
+ * it) -- `fill`/`select`/`press` are NOT wired through this (see
+ * `resolveExprForResolved`'s own header, and `universalClick`'s own
+ * "Scope note" below, for why: nothing has reported any of those three
+ * broken against a radio-shaped target).
+ */
+function textOrLabelResolveExprFor(q: Query): string {
+  return `(function(){ ${JS_SHARED_HELPERS} var candidates = ${candidatesExprFor(q)}; return candidates[0] || null; })()`;
+}
+
+/** `true` for the two query kinds whose NATIVE resolution
+ * (`@srsholmes/tauri-playwright`'s own `getByText`/`getByLabel`) is the
+ * narrow, direct-child-text-only `_jsFind` #641's own header documents --
+ * `testid`/`title`/`placeholder`/`role`/`css` all resolve via real CSS
+ * attribute selectors already (confirmed in this file's own original
+ * header comment: "the `_jsFind`-based locator (getByText/getByLabel)"
+ * names only these two), so only these two ever need the
+ * `textOrLabelResolveExprFor` bypass below. */
+function needsBroadenedTextResolution(q: Query): q is Query & { kind: 'text' | 'label' } {
+  return q.kind === 'text' || q.kind === 'label';
+}
+
+const CLICK_NO_ELEMENT_MARKER = 'CLICK_NO_ELEMENT';
+
+/**
+ * Dispatches a REAL click on `resolveExpr`'s resolved element --
+ * mirroring EXACTLY what `TauriLocator.click()` already does one layer
+ * down for a `_jsFind`-based locator (`el.scrollIntoView({block:
+ * "center"}); el.click();`, read directly from `dist/index.js`), just
+ * fed from `textOrLabelResolveExprFor`'s broadened match instead of the
+ * library's own narrower one -- never a second click implementation,
+ * the same action, a corrected target.
+ *
+ * Scope note (#641): only `click` is fixed by this function. `fill`,
+ * `select`, and `press` are untouched -- `fill`/`press` target text
+ * fields/keyboard-focusable controls, and `select` targets a native
+ * `<select>` element; none of #641's four real reports hit any of
+ * those three verbs, and a radio button (the one shape this bug is
+ * about) is never a `fill`/`select` target in the first place. Widening
+ * this fix to verbs nothing has actually reported broken would be
+ * scope creep this PR doesn't need.
+ */
+async function universalClick(page: TauriPage, resolveExpr: string): Promise<void> {
+  const script = `(() => {
+    const el = ${resolveExpr};
+    if (!el) {
+      throw new Error('${CLICK_NO_ELEMENT_MARKER}: no element matched -- nothing to click');
+    }
+    el.scrollIntoView({ block: 'center' });
+    el.click();
+    return null;
+  })()`;
+  await page.evaluate<null>(script);
 }
 
 /**
@@ -477,6 +659,26 @@ export async function runVerb(tauriPage: TauriPage, verb: Verb, args: string[]):
       // "ambiguity detection" section above for the mechanism. Zero or
       // one match: no-op, everything below is unchanged.
       await assertUnambiguous(tauriPage, query, parsedQuery);
+      // #641: a `text=`/`label=` query resolves through the SAME
+      // broadened, cross-descendant match `assertUnambiguous` just
+      // counted (`candidatesExprFor`/`matchExprFor`'s `text` case,
+      // `textOrLabelResolveExprFor` above) -- never the library's own
+      // `getByText`/`getByLabel`, whose narrow `_jsFind` (direct-child
+      // text nodes only) can structurally never match an element like a
+      // `role="radio"` button whose visible text is split across
+      // sibling `<span>`/`<div>` children with no text node directly
+      // under the button itself. Before this branch existed, `click`
+      // still called `resolveQuery` -> `page.getByText(...)` below for
+      // these two kinds, which is the literal #641 bug: `assertUnambiguous`
+      // correctly counted ONE real match while the actual click target
+      // resolution still used the library's own locator that matches
+      // ZERO elements for the exact same query -- two different answers
+      // to "does this match anything," resolved by making both halves
+      // use the one candidate list, never two.
+      if (needsBroadenedTextResolution(parsedQuery)) {
+        await universalClick(tauriPage, textOrLabelResolveExprFor(parsedQuery));
+        return { clicked: query };
+      }
       const touched: TouchedElement[] = [];
       const page = withTouchedElementRecording(tauriPage, touched, 'action');
       const resolved = resolveQuery(page, parsedQuery);

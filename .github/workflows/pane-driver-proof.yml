@@ -13,8 +13,11 @@ name: pane-driver proof (#585 PR 2 of 4)
 # guessed on; STATE 5 proves `select` changes a real `<select>` (the New
 # job dialog's own frequency dropdown) with a real before/after; STATE 6
 # proves `press` (a real keydown, not a click) closes that same dialog,
-# also with a real before/after. Seven states total, each named in this
-# job's own log output, so a silent pass can never mean "did nothing"
+# also with a real before/after. #641 adds an eighth, STATE 7, proving
+# `click` resolves the exact `text=` query `read` reports for a real
+# radio AND that the radio ends up genuinely selected. Eight states
+# total, each named in this job's own log output, so a silent pass can
+# never mean "did nothing"
 # (the failure mode this project has hit repeatedly -- #594's gate,
 # #598's keyring proof):
 #
@@ -75,6 +78,25 @@ name: pane-driver proof (#585 PR 2 of 4)
 #     closes the New job dialog entirely -- proven the same decoded-pixel
 #     way, immediately after STATE 5 so the "before" image is the exact
 #     screen STATE 5 just left behind.
+#   STATE 7 -- `click` resolves the EXACT `text=` query `read` reports
+#     for a real `role="radio"` control, and the radio is genuinely
+#     SELECTED afterward -- not merely that the click returned (#641).
+#     Opens Home > Sessions > New Session (`AgentPickerRows.svelte`'s
+#     captain radiogroup -- a `<button role="radio">` whose visible text
+#     is split across sibling `<span>` children with no text node
+#     directly under the button itself, the exact shape four testers hit
+#     on run 47566066084), finds the one real, currently-unselected
+#     radio by `read`'s own new `checked` field (never a hardcoded agent
+#     name), then proves BOTH directions against the SAME running app --
+#     never a rebuild, only `e2e/pane-driver/_driver.ts` itself swapped
+#     for the one commit immediately before this fix (`648cd66`) and
+#     back: the pre-#641 driver times out with the real
+#     "timeout waiting for element" error on that exact query (the
+#     literal error all four testers reported); the post-#641 driver
+#     resolves and clicks it, and a second `read` on the same query
+#     confirms `checked:true` -- a click landing on a label without
+#     checking the radio would show up here as `checked:false`, not as a
+#     passing job.
 #
 # The click target, "title=Settings" (the sidebar's Settings icon,
 # `getByTitle('Settings')` -- the exact selector
@@ -435,6 +457,172 @@ jobs:
             echo "✅ STATE 6: press verifiably changed the screen (before/after screenshots decode to different pixels, the dialog closed)"
           fi
 
+          echo "=== Open the New Session sheet (Home > Sessions > New Session) -- the real role=radio control STATE 7 below exercises ==="
+          if ! node e2e/pane-driver/cli.ts click "title=Open Sessions" > /tmp/pane-driver-open-sessions.json; then
+            echo "❌ pane-driver click \"title=Open Sessions\" failed:"; cat /tmp/pane-driver-open-sessions.json; exit 1
+          fi
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-open-sessions.json', 'utf8'));
+            if (!d.ok) { console.error('❌ click \"title=Open Sessions\" returned ok:false -- ' + d.error); process.exit(1); }
+          "
+          if ! node e2e/pane-driver/cli.ts click "title=New Session" > /tmp/pane-driver-open-new-session.json; then
+            echo "❌ pane-driver click \"title=New Session\" failed:"; cat /tmp/pane-driver-open-new-session.json; exit 1
+          fi
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-open-new-session.json', 'utf8'));
+            if (!d.ok) { console.error('❌ click \"title=New Session\" returned ok:false -- ' + d.error); process.exit(1); }
+          "
+
+          echo "=== wait for the sheet to actually mount (polls read for testid=ns-sheet -- real content, never a blind sleep, rule 8's own posture) ==="
+          sheet_ok=0
+          for attempt in $(seq 1 30); do
+            node e2e/pane-driver/cli.ts read > /tmp/pane-driver-read-sheet.json 2>/tmp/pane-driver-read-sheet.err || true
+            if node -e "
+              try {
+                const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-read-sheet.json', 'utf8'));
+                process.exit(d.ok && d.result.elements.some(function(e){ return e.query === 'testid=ns-sheet'; }) ? 0 : 1);
+              } catch { process.exit(1); }
+            "; then
+              sheet_ok=1
+              echo "✅ New Session sheet mounted after ${attempt} attempt(s)"
+              break
+            fi
+            sleep 1
+          done
+          if [ "$sheet_ok" -ne 1 ]; then
+            echo "❌ New Session sheet (testid=ns-sheet) never appeared in read's own output after 30 attempts:"
+            cat /tmp/pane-driver-read-sheet.json 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "=== STATE 7 setup: find a real, currently-UNSELECTED captain radio, by the EXACT query read reports for it (#641) ==="
+          # AgentPickerRows.svelte's captain radios (base fixture: Scout
+          # default/pre-selected, Juno not) render a <button role="radio">
+          # whose visible text is split across sibling <span> children
+          # with no text node directly under the button itself -- the
+          # exact shape all four #641 reports hit. `read`'s own `checked`
+          # field (this PR's own addition, from aria-checked) is what
+          # finds the one that ISN'T selected yet without hardcoding
+          # either agent's name -- which one the base fixture seeds as
+          # default captain is that fixture's own business, not this
+          # step's.
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-read-sheet.json', 'utf8'));
+            const radios = d.result.elements.filter(function(e){ return e.role === 'radio'; });
+            const unselected = radios.filter(function(e){ return e.checked === false; });
+            if (radios.length < 2) {
+              console.error('❌ expected at least 2 captain radios (Scout + Juno, the base fixture this job seeds), read reported ' + radios.length + ': ' + JSON.stringify(radios));
+              process.exit(1);
+            }
+            if (unselected.length !== 1) {
+              console.error('❌ expected exactly ONE unselected captain radio, found ' + unselected.length + ': ' + JSON.stringify(radios));
+              process.exit(1);
+            }
+            require('fs').writeFileSync('/tmp/pane-driver-radio-query.txt', unselected[0].query);
+            console.log('✅ STATE 7 target (currently unselected): ' + JSON.stringify(unselected[0]));
+          "
+          RADIO_QUERY="$(cat /tmp/pane-driver-radio-query.txt)"
+          echo "Target query: ${RADIO_QUERY}"
+
+          echo "=== STATE 7, FAILING DIRECTION: the pre-#641 driver (main@648cd66, the commit immediately before this fix) cannot resolve this EXACT query -- same running app, never rebuilt, only the pane-driver CLI script swapped ==="
+          cp e2e/pane-driver/_driver.ts /tmp/_driver.ts.641-fixed
+          restore_driver() {
+            cp /tmp/_driver.ts.641-fixed e2e/pane-driver/_driver.ts
+          }
+          # actions/checkout@v4 above takes its default fetch-depth (1,
+          # NOT fetch-depth: 0 -- Matt's explicit ruling: this job never
+          # pulls the repo's whole history just to reach back one commit),
+          # so 648cd66 is not an object this clone has -- `git show` on it
+          # fails with "fatal: invalid object name" (the exact crash this
+          # STATE 7 guard exists to catch; see this job's own history for
+          # the run where it happened). Fetching that ONE commit by its
+          # full 40-char object ID, still at --depth=1, pulls down only
+          # that commit's objects -- never the rest of history -- which is
+          # enough for `git show` below to resolve it. The short form
+          # ("648cd66") appears only in this job's own log messages, for a
+          # human reading the output; the fetch and `git show` themselves
+          # always use the full SHA, since a short hash cannot even be
+          # disambiguated against an object DB that doesn't have it yet.
+          PRE641_SHA="648cd667de613ac96690183bedcb1d73e802da47" # full SHA of 648cd66, the commit immediately before #641's fix
+          if ! git fetch --depth=1 origin "${PRE641_SHA}" > /tmp/pane-driver-fetch-648cd66.log 2>&1; then
+            echo "❌ pane-driver-proof STATE 7: 'git fetch --depth=1 origin ${PRE641_SHA}' failed -- cannot pull the pre-#641 commit (648cd66) by its full object ID, so the failing direction cannot be demonstrated at all:" >&2
+            cat /tmp/pane-driver-fetch-648cd66.log >&2
+            exit 1
+          fi
+          # Explicit exit-status check, not just the empty-file check
+          # below -- a failed `git show` (e.g. the object genuinely
+          # missing) must fail loudly as ITS OWN named reason, not be
+          # mistaken for the separate "git show succeeded but produced
+          # nothing" case the empty-file check below guards against. Both
+          # failure modes are real and both must be caught by name.
+          show_exit=0
+          git show "${PRE641_SHA}:e2e/pane-driver/_driver.ts" > /tmp/_driver.ts.pre-641 2>/tmp/pane-driver-show-648cd66.err || show_exit=$?
+          if [ "$show_exit" -ne 0 ]; then
+            echo "❌ pane-driver-proof STATE 7: 'git show ${PRE641_SHA}:e2e/pane-driver/_driver.ts' (648cd66) failed with exit ${show_exit} -- cannot demonstrate the failing direction at all, refusing to proceed on a vacuous check:" >&2
+            cat /tmp/pane-driver-show-648cd66.err >&2
+            exit 1
+          fi
+          if [ ! -s /tmp/_driver.ts.pre-641 ]; then
+            echo "❌ pane-driver-proof STATE 7: 'git show ${PRE641_SHA}:e2e/pane-driver/_driver.ts' (648cd66) succeeded but produced an empty file -- cannot demonstrate the failing direction at all, refusing to proceed on a vacuous check." >&2
+            exit 1
+          fi
+          cp /tmp/_driver.ts.pre-641 e2e/pane-driver/_driver.ts
+          if timeout 15 node e2e/pane-driver/cli.ts click "${RADIO_QUERY}" > /tmp/pane-driver-radio-click-prefix.json 2>/tmp/pane-driver-radio-click-prefix.err; then
+            restore_driver
+            echo "❌ pane-driver-proof STATE 7: the PRE-#641 driver (648cd66) unexpectedly SUCCEEDED clicking \"${RADIO_QUERY}\" -- the failing direction could not be demonstrated:" >&2
+            cat /tmp/pane-driver-radio-click-prefix.json >&2
+            exit 1
+          fi
+          restore_driver
+          if ! git diff --quiet -- e2e/pane-driver/_driver.ts; then
+            echo "❌ pane-driver-proof STATE 7: _driver.ts was not restored byte-for-byte after demonstrating the failing direction -- refusing to continue the real proof on a possibly-altered driver." >&2
+            exit 1
+          fi
+          cat /tmp/pane-driver-radio-click-prefix.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-radio-click-prefix.json', 'utf8'));
+            if (d.ok) { console.error('❌ expected ok:false from the pre-#641 driver, got ok:true'); process.exit(1); }
+            if (!/timeout waiting for element/.test(d.error)) { console.error('❌ expected the real \"timeout waiting for element\" error \`@srsholmes/tauri-playwright\`\\'s own locator raises, got: ' + d.error); process.exit(1); }
+            console.log('✅ STATE 7 (failing direction, pre-#641): timed out on the EXACT query read reports -- ' + d.error);
+          "
+
+          echo "=== STATE 7, PASSING DIRECTION: with the #641 fix restored, click resolves and clicks the EXACT SAME query ==="
+          if ! node e2e/pane-driver/cli.ts click "${RADIO_QUERY}" > /tmp/pane-driver-radio-click.json; then
+            echo "❌ pane-driver click \"${RADIO_QUERY}\" (post-#641) failed:"; cat /tmp/pane-driver-radio-click.json; exit 1
+          fi
+          cat /tmp/pane-driver-radio-click.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-radio-click.json', 'utf8'));
+            if (!d.ok) { console.error('❌ click returned ok:false -- ' + d.error); process.exit(1); }
+            console.log('✅ STATE 7 (passing direction): click succeeded on the exact query read reported for the radio');
+          "
+
+          echo "=== STATE 7: confirm the radio is genuinely SELECTED, not merely that the click returned -- read again, same query, must now report checked:true ==="
+          if ! node e2e/pane-driver/cli.ts read > /tmp/pane-driver-read-after-radio-click.json; then
+            echo "❌ pane-driver read (after radio click) failed:"; cat /tmp/pane-driver-read-after-radio-click.json; exit 1
+          fi
+          node -e "
+            const q = require('fs').readFileSync('/tmp/pane-driver-radio-query.txt', 'utf8');
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-read-after-radio-click.json', 'utf8'));
+            if (!d.ok) { console.error('❌ read returned ok:false -- ' + d.error); process.exit(1); }
+            const el = d.result.elements.find(function(e){ return e.query === q; });
+            if (!el) { console.error('❌ the same query (' + q + ') no longer appears in read\\'s own output at all'); process.exit(1); }
+            if (el.checked !== true) {
+              console.error('❌ pane-driver-proof STATE 7: click resolved and \"succeeded\" but the radio is NOT selected -- checked=' + JSON.stringify(el.checked) + ' (' + JSON.stringify(el) + '). A click landing on a label without checking the radio is the failure dressed as a pass.');
+              process.exit(1);
+            }
+            console.log('✅ STATE 7: the radio is genuinely SELECTED after the click (checked:true), not merely clicked -- ' + JSON.stringify(el));
+          "
+
+          echo "=== close the New Session sheet, returning Home to the idle screen the rest of this job (STATE 2/3 below) expects ==="
+          if ! node e2e/pane-driver/cli.ts click "testid=ns-scrim" > /tmp/pane-driver-close-sheet.json; then
+            echo "❌ pane-driver click \"testid=ns-scrim\" (close sheet) failed:"; cat /tmp/pane-driver-close-sheet.json; exit 1
+          fi
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-close-sheet.json', 'utf8'));
+            if (!d.ok) { console.error('❌ click \"testid=ns-scrim\" (close sheet) returned ok:false -- ' + d.error); process.exit(1); }
+          "
+
           echo "=== Baseline screenshot, before the click ==="
           if ! node e2e/pane-driver/cli.ts screenshot /tmp/pane-driver-before.png > /tmp/pane-driver-before.json; then
             echo "❌ pane-driver screenshot (before) failed:"; cat /tmp/pane-driver-before.json; exit 1
@@ -474,7 +662,7 @@ jobs:
             echo "✅ STATE 3: screen verifiably changed (before/after screenshots decode to different pixels)"
           fi
 
-          echo "=== pane-driver-proof: all seven states proven against the real debug build ==="
+          echo "=== pane-driver-proof: all eight states proven against the real debug build ==="
 
       - name: Stop Pane
         if: always()
@@ -501,6 +689,10 @@ jobs:
             /tmp/pane-driver-ambiguous-click.json
             /tmp/pane-driver-select.json
             /tmp/pane-driver-press.json
+            /tmp/pane-driver-read-sheet.json
+            /tmp/pane-driver-radio-click-prefix.json
+            /tmp/pane-driver-radio-click.json
+            /tmp/pane-driver-read-after-radio-click.json
             /tmp/pane-driver-seed.log
             /tmp/pane-driver-pane.log
           retention-days: 14
