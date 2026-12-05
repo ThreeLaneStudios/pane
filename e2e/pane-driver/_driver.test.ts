@@ -6,8 +6,19 @@
 // here is standing in for the socket round trip, not mocking the script's
 // own logic).
 import { describe, it, expect, afterEach } from 'vitest';
-import { parseQuery, resolveQuery, READ_SCRIPT, type ReadResult } from './_driver';
+import { parseQuery, resolveQuery, READ_SCRIPT, VERBS, isKnownVerb, type ReadResult } from './_driver';
 import type { TauriPage } from '@srsholmes/tauri-playwright';
+
+describe('VERBS / isKnownVerb (#632: press)', () => {
+  it('lists exactly the five verbs this tool supports -- no hover', () => {
+    expect(VERBS).toEqual(['read', 'click', 'fill', 'press', 'screenshot']);
+  });
+
+  it('accepts "press" as a known verb; still refuses "hover"', () => {
+    expect(isKnownVerb('press')).toBe(true);
+    expect(isKnownVerb('hover')).toBe(false);
+  });
+});
 
 describe('parseQuery', () => {
   it('splits a recognized prefix from its value', () => {

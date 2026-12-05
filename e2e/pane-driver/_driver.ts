@@ -50,11 +50,19 @@
 // plain language, rather than failing silently or papering over the gap)
 // -- see `cli.ts`'s `HELP` text and `docs/spec/testing.md` §25.13 rule 26
 // for the same limit stated in the tool's own docs and in spec.
+//
+// #632 adds a `press` verb (this commit) -- see `_press.ts`'s own
+// header for why it is NOT routed through `tauri-plugin-playwright`'s
+// native `press` command (no modifier support -- cannot represent a
+// real shortcut combo like "Control+k"). `select` and ambiguity
+// detection for `click`/`fill` land in their own, later commits on the
+// same issue -- see that issue's tracking comments for the full plan.
 import type { TauriPage } from '@srsholmes/tauri-playwright';
 import { withTouchedElementRecording, type TouchedElement } from '../journeys/_frame.ts';
 import { captureAndValidateScreenshot, type ScreenshotVariation } from '../helpers/screenshot.ts';
+import { universalPress } from './_press.ts';
 
-export const VERBS = ['read', 'click', 'fill', 'screenshot'] as const;
+export const VERBS = ['read', 'click', 'fill', 'press', 'screenshot'] as const;
 export type Verb = (typeof VERBS)[number];
 
 export function isKnownVerb(value: string): value is Verb {
@@ -237,6 +245,27 @@ export type ReadResult = {
 export type ScreenshotResult = { path: string; bytes: number; variation: ScreenshotVariation };
 
 /**
+ * For `press` only: derives the resolve-expression shape `_press.ts`'s
+ * `universalPress` (and `_fill.ts`'s `universalFill`) shares -- a JS
+ * expression, evaluated inside the webview, yielding the real element
+ * or `null` -- from whatever `resolveQuery` already resolved. Never a
+ * separate "which real element" implementation for `press`, just a
+ * different ACTION once that element is found. `_jsFind` is real but
+ * private-by-TS-convention-only on a `TauriLocator` (`_frame.ts`'s own
+ * `AnyLocator` type already documents and relies on this same fact for
+ * the identical reason) -- reading it here, rather than re-deriving a
+ * selector, is what keeps `press` targeting the exact same element
+ * `click`/`fill` would for a `text=`/`label=` query.
+ */
+function resolveExprForResolved(resolved: { selector: string } | { locator: ReturnType<TauriPage['locator']> }): string {
+  if ('selector' in resolved) {
+    return `document.querySelector(${JSON.stringify(resolved.selector)})`;
+  }
+  const loc = resolved.locator as unknown as { selector?: string; _jsFind?: string };
+  return loc._jsFind ?? `document.querySelector(${JSON.stringify(loc.selector)})`;
+}
+
+/**
  * Runs one verb against the real `tauriPage` and returns the value that
  * becomes `result` in the CLI's one-line `{ok, result}` JSON output
  * (`cli.ts`). Throws on any failure -- naming the real reason, never a
@@ -280,6 +309,26 @@ export async function runVerb(tauriPage: TauriPage, verb: Verb, args: string[]):
         await resolved.locator.fill(text);
       }
       return { filled: query };
+    }
+    case 'press': {
+      const [query, key] = args;
+      if (!query || key === undefined) {
+        throw new Error(
+          'press requires a query and a key argument, e.g. `pane-driver press "testid=chat-input" "Enter"` or ' +
+            '`pane-driver press "css=body" "Control+k"` for a document-level shortcut',
+        );
+      }
+      // #632 Piece 2: `press` bypasses the native `press` command
+      // entirely -- see `_press.ts`'s own header for why (no modifier
+      // support in the native command, confirmed by reading the Rust
+      // plugin's own source). `resolveQuery` still does the actual
+      // element resolution (unchanged, same as click/fill);
+      // `resolveExprForResolved` only translates that already-resolved
+      // target into the resolveExpr shape `universalPress` (and
+      // `universalFill`) share.
+      const resolved = resolveQuery(tauriPage, parseQuery(query));
+      await universalPress(tauriPage, resolveExprForResolved(resolved), key);
+      return { pressed: query, key };
     }
     case 'screenshot': {
       const [outPath] = args;
