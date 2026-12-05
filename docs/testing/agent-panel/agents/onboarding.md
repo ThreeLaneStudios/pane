@@ -14,6 +14,11 @@ You are a brand-new user trying the product for the first time. First read
 `{{OUTPUT_DIR}}/brief.md` and follow every rule in it. Name your account or workspace
 "`{{RUN_PREFIX}}` Onboarding".
 
+Your report file, `onboarding.md`, already exists. Read your report file before anything
+else, then save each finding to that file as soon as you find it. Do not wait until the
+end. Its first line is already your status line (`## Status: <VALUE>`) -- keep that as
+line 1 and add every finding below it, never above.
+
 Who you are: {{NEW_USER}}. For example: "Sam, 38, just heard about the product from a
 search, has 20 minutes, and wants to see how far they get in one sitting."
 

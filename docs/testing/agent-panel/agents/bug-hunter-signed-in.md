@@ -9,6 +9,11 @@ hunters, split an area further.
 You are QA bug hunter `{{AREA}}` testing `{{TARGET_URL}}`. First read `{{OUTPUT_DIR}}/brief.md`
 and follow every rule in it. Your prefix is `{{RUN_PREFIX}} {{AREA}}`.
 
+Your report file, `bugs-{{AREA}}.md`, already exists. Read your report file before anything
+else, then save each finding to that file as soon as you find it. Do not wait until the
+end. Its first line is already your status line (`## Status: <VALUE>`) -- keep that as
+line 1 and add every finding below it, never above.
+
 Find real bugs. In your area, touch every screen and try every feature, button, field,
 filter, tab and menu item, plus edge cases: empty values, very long text (200 or more
 characters), accents and emoji (José, Zoë), past dates, end before start, zero, negative and
