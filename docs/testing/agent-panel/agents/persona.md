@@ -34,7 +34,7 @@ element you mean.
 2. {{JOB_2}}
 3. {{JOB_3}}
 4. {{JOB_4}}
-5. {{JOB_5}}
+5. In Settings → AI → Link Embeds, turn "Enable link previews" off, then close and reopen Settings and confirm it reads off; turn it back on and confirm that too. (Checked against the app: Theme is not usable for this job — Settings → General → Theme has only one enabled option, `Dark`; `Light` is `disabled` and marked "coming soon," so it cannot be changed at all, let alone confirmed. Link previews is a real on/off setting with no provider or feature gate.)
 6. Try the paid features for real, if any, and decide whether the price is worth it to you.
 
 For each job record: did it do what you expected; time (minutes and clicks); where you
