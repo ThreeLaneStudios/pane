@@ -812,8 +812,17 @@ jobs:
       # (contents: read & write) since this job only ever reads. No
       # `permission-pull-requests` requested -- this job never opens a
       # PR against paneapp-ai (that's a later PR per the brief).
+      # #637 PR 3 (decision 2a): the docs preview steps below (mint through
+      # "Log paneapp-ai working-tree state") depend on another repository, its
+      # `release` branch, its credentials, and its links, none of which this pull
+      # request controls. So each is `continue-on-error: true`: a failure there shows
+      # its own red cross and a warning (see "Report a docs preview failure" before
+      # the gate), and does NOT decide `smoke` or `journeys-result`. The real
+      # publish build still runs at release (journeys.yml). Nothing else in this
+      # job is non-deciding, and a shape test fails if that changes.
       - name: Mint paneapp-ai installation token (scoped, read-only, ephemeral)
         if: env.HAS_DOCS_APP == 'true'
+        continue-on-error: true
         id: paneapp-ai-token
         uses: actions/create-github-app-token@v3
         with:
@@ -823,7 +832,9 @@ jobs:
           permission-contents: read
 
       - name: Checkout paneapp-ai (release) -- private repo, App-token auth, read-only, ephemeral
+        id: docs-checkout
         if: env.HAS_DOCS_APP == 'true'
+        continue-on-error: true
         uses: actions/checkout@v4
         with:
           repository: ThreeLaneStudios/paneapp-ai
@@ -833,7 +844,9 @@ jobs:
           persist-credentials: false
 
       - name: Install paneapp-ai dependencies
+        id: docs-install
         if: env.HAS_DOCS_APP == 'true'
+        continue-on-error: true
         working-directory: paneapp-ai-site
         run: npm ci
 
@@ -846,7 +859,9 @@ jobs:
       # the new 6 (entirely different naming schemes), so a plain copy
       # here is safe and doesn't silently clobber anything.
       - name: Drop the generated docs page + images into the paneapp-ai checkout
+        id: docs-drop-page
         if: env.HAS_DOCS_APP == 'true'
+        continue-on-error: true
         run: |
           cp e2e/docs-template-output/creating-an-agent/+page.svelte \
             paneapp-ai-site/src/routes/docs/creating-an-agent/+page.svelte
@@ -860,7 +875,9 @@ jobs:
       # step, not skipped. A broken link anywhere on the site (not just
       # this new page) fails this step and therefore this job.
       - name: Build paneapp-ai (npm run build -- includes short-link validation)
+        id: docs-build
         if: env.HAS_DOCS_APP == 'true'
+        continue-on-error: true
         working-directory: paneapp-ai-site
         run: npm run build
 
@@ -871,7 +888,9 @@ jobs:
       # this step. Scoped to chromium only (not the full browser matrix)
       # since this step only ever screenshots one page in one browser.
       - name: Install Playwright Chromium (screenshot tool for the real-site build only)
+        id: docs-playwright
         if: env.HAS_DOCS_APP == 'true'
+        continue-on-error: true
         run: npx playwright install --with-deps chromium
 
       # vite preview serves the actual `npm run build` output (adapter-
@@ -880,7 +899,9 @@ jobs:
       # this same file's existing "Start mock Ollama"/"Start Pane"
       # steps above rather than a fixed sleep.
       - name: Serve the built paneapp-ai site
+        id: docs-serve
         if: env.HAS_DOCS_APP == 'true'
+        continue-on-error: true
         working-directory: paneapp-ai-site
         run: |
           npm run preview -- --port 4321 --host 127.0.0.1 > /tmp/paneapp-ai-preview.log 2>&1 &
@@ -905,7 +926,9 @@ jobs:
       # journey's screenshots (this isn't journey code, but the same
       # "wait for a real signal, not a clock" preference applies).
       - name: Screenshot the real rendered /docs/creating-an-agent page
+        id: docs-screenshot
         if: env.HAS_DOCS_APP == 'true'
+        continue-on-error: true
         run: |
           mkdir -p e2e/docs-template-output/creating-an-agent/site-screenshot
           npx playwright screenshot \
@@ -928,7 +951,9 @@ jobs:
       # the actual guarantee is structural: no step anywhere in this file
       # runs `git commit`/`git push`/`gh pr create` against paneapp-ai-site).
       - name: Log paneapp-ai working-tree state (never committed/pushed)
+        id: docs-tree-log
         if: always() && env.HAS_DOCS_APP == 'true'
+        continue-on-error: true
         working-directory: paneapp-ai-site
         run: git status --porcelain || true
 
@@ -1060,6 +1085,44 @@ jobs:
           path: e2e/docs-template-output/*
           retention-days: 30
           if-no-files-found: error
+
+      # #637 PR 3 (decision 2a): says plainly which docs preview step failed. The
+      # steps above are non-deciding, so without this a failure would be only a red
+      # cross inside a green job. It reads outcomes only, never a secret, and always
+      # ends 0, so it cannot decide the job either. Values arrive through env.
+      - name: Report a docs preview failure (does not decide journeys-result)
+        if: always() && env.HAS_DOCS_APP == 'true'
+        env:
+          O_MINT: ${{ steps.paneapp-ai-token.outcome }}
+          O_CHECKOUT: ${{ steps.docs-checkout.outcome }}
+          O_INSTALL: ${{ steps.docs-install.outcome }}
+          O_DROP: ${{ steps.docs-drop-page.outcome }}
+          O_BUILD: ${{ steps.docs-build.outcome }}
+          O_PLAYWRIGHT: ${{ steps.docs-playwright.outcome }}
+          O_SERVE: ${{ steps.docs-serve.outcome }}
+          O_SCREENSHOT: ${{ steps.docs-screenshot.outcome }}
+          O_TREE_LOG: ${{ steps.docs-tree-log.outcome }}
+        run: |
+          failed=""
+          note() { # <step name> <outcome>
+            if [ "$2" = "failure" ]; then failed="${failed:+$failed, }$1"; fi
+          }
+          note "Mint paneapp-ai installation token" "$O_MINT"
+          note "Checkout paneapp-ai (release)" "$O_CHECKOUT"
+          note "Install paneapp-ai dependencies" "$O_INSTALL"
+          note "Drop the generated docs page" "$O_DROP"
+          note "Build paneapp-ai" "$O_BUILD"
+          note "Install Playwright Chromium" "$O_PLAYWRIGHT"
+          note "Serve the built paneapp-ai site" "$O_SERVE"
+          note "Screenshot the real rendered page" "$O_SCREENSHOT"
+          note "Log paneapp-ai working-tree state" "$O_TREE_LOG"
+          if [ -n "$failed" ]; then
+            echo "::warning title=Docs preview failed::docs preview FAILED at: $failed. This does not affect journeys-result."
+            printf '### Docs preview\n\ndocs preview FAILED at: %s. This does not affect journeys-result.\n' "$failed" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "docs preview: every step passed"
+          fi
+          exit 0
 
       # PR 594 fix 3 (Reed's audit, 2026-12-02; regression traced to #590
       # piece (a), `e2bae86`): "Run every journey" above deliberately
