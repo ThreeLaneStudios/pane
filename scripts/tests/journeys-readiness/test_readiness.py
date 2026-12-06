@@ -395,8 +395,11 @@ check("issue body: lists 20 run links", body.count("/actions/runs/") == 20, body
 check("issue body: classic branch protection clicks",
       all(t in body for t in ("Settings", "Branches", "Require status checks to pass before merging", "Save changes", "`main`")),
       body)
-check("issue body: says what to do if the check later flakes, and names #637",
-      "If the check later starts flaking" in body and "#637" in body and "remove" in body.lower(), body)
+flake = body.split("## If the check later flakes", 1)[-1].split("## Cleaning up", 1)[0]
+check("issue body: flake section says to remove the required check and open a new issue linking #637",
+      "If the check later starts flaking" in flake and "remove `journeys-result`" in flake
+      and "open a new issue" in flake.lower() and "#637" in flake and "flaking run" in flake, flake)
+check("issue body: flake section never says to reopen an issue", "reopen" not in flake.lower(), flake)
 check("issue body: says the workflow can be removed once the check is required",
       "can be removed" in body, body)
 check("issue body: says only the maintainer makes it required", "does not make" in body, body)
