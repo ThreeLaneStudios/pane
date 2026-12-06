@@ -38,9 +38,11 @@ on:
 
 permissions: {}
 
-# Two runs can never both open an issue.
+# Scheduled and dispatched runs share one group, so two runs can never both open an issue.
+# A pull request preview gets its own group per pull request, so it can never cancel or
+# queue behind the daily run.
 concurrency:
-  group: journeys-required-readiness
+  group: journeys-required-readiness-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'daily' }}
   cancel-in-progress: false
 
 jobs:
