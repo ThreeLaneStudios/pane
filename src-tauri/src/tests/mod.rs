@@ -27,6 +27,7 @@ mod test_identity_sot;
 mod test_sessions;
 mod test_rekey;
 mod test_context_assembly_2156;
+mod test_ai_provider_debug_redaction;
 
 // NOTE: Legacy tests below use functions that were refactored/removed.
 // The old tests (test_create_note, test_save_and_read_note, etc.) reference
