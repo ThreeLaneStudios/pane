@@ -1,4 +1,5 @@
 <script lang="ts">
+  // #637 throwaway proof: a harmless comment, no behaviour change.
   /**
    * SearchableSelect.svelte — #3171 PR 2, C51/C57.
    *
