@@ -131,6 +131,11 @@ else
   bad "step summary table lists each journey with its label"
 fi
 
+# --- gate: zero journeys is a failure, not a pass (Kitteh finding 4) -------------------------------
+new_tree g7; rm -f "$T/journeys"/*.journey.ts
+run_gate 0
+expect "zero journey files: exit 1, says no journeys found" 1 "no journey files found" "all 0 journeys passed"
+
 # --- gate: the script is not a no-op --------------------------------------------------------
 if [ ! -s "$GATE" ] || ! grep -q "FLAKED" "$GATE"; then
   bad "gate script is a real implementation (not a no-op)"
@@ -184,6 +189,44 @@ if grep -q 'open-image-generation' "$T/attempts/alpha/attempt1/failure.json" \
   ok "evidence: attempt 1 and attempt 2 are kept separately"
 else
   bad "evidence: attempt 1 and attempt 2 are kept separately"
+fi
+
+# --- evidence: an early-exit attempt never inherits an earlier attempt's failure.json (Kitteh finding 3) ---
+# Attempt 1 fails in Playwright at a named step and leaves failure.json live.
+# Attempt 2 exits early (seed) and never runs the app. Its record must say
+# 'seed', and nothing from attempt 1 may be copied into attempt2/.
+new_tree e5; fail_live alpha
+save alpha 1 failed
+save_early() { # <name> <attempt> <step>
+  (
+    export JOURNEYS_OUTPUT_DIR="$T/output" JOURNEYS_ATTEMPTS_DIR="$T/attempts"
+    # shellcheck disable=SC1090
+    source "$EVIDENCE"
+    journeys_save_attempt_evidence "$1" "$2" failed "$3"
+  )
+}
+save_early alpha 2 seed
+if grep -q '"step": *"seed"' "$T/attempts/alpha/attempt2.json"; then
+  ok "evidence: early-exit attempt records its own step (seed), not attempt 1's"
+else
+  bad "evidence: early-exit attempt records its own step (seed), not attempt 1's"
+fi
+if [ ! -e "$T/attempts/alpha/attempt2/failure.json" ] && [ ! -e "$T/attempts/alpha/attempt2/FAILED-open-image-generation.png" ]; then
+  ok "evidence: early-exit attempt copies no stale failure.json or screenshot"
+else
+  bad "evidence: early-exit attempt copies no stale failure.json or screenshot"
+fi
+if grep -q 'open-image-generation' "$T/attempts/alpha/attempt1/failure.json"; then
+  ok "evidence: attempt 1 evidence untouched by the early-exit attempt"
+else
+  bad "evidence: attempt 1 evidence untouched by the early-exit attempt"
+fi
+
+# --- runner: clears the live failure.json at the start of each attempt -------------------------------
+if grep -qE 'rm -f "e2e/journeys-output/\$\{name\}/failure\.json"' "$REPO_ROOT/scripts/ci/run-journeys-isolated.sh"; then
+  ok "runner: live failure.json is cleared at the start of each attempt"
+else
+  bad "runner: live failure.json is cleared at the start of each attempt"
 fi
 
 echo ""
