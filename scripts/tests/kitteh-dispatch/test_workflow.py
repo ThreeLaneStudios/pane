@@ -219,7 +219,7 @@ def mutate_text(text):
     yield from sub("checkout keeps credentials", "persist-credentials: false", "persist-credentials: true")
     yield from sub("write permission", "contents: read", "contents: write")
     yield from sub("extra permission", "pull-requests: read\n", "pull-requests: read\n  statuses: write\n")
-    yield from sub("no environment", "environment: kitteh-dispatch\n", "")
+    yield from sub("no environment", "    environment: kitteh-dispatch\n", "")
     yield from sub("wrong environment", "environment: kitteh-dispatch", "environment: production")
     yield from sub("secret in the decide step", "GH_TOKEN: ${{ github.token }}",
                    "GH_TOKEN: ${{ github.token }}\n          LEAK: ${{ secrets.KITTEH_DISPATCH_PRIVATE_KEY }}")

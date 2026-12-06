@@ -147,6 +147,15 @@ def changed_names(api, repo, number):
     return names
 
 
+def is_bump_only(names, bump_files):
+    """True when the changed names equal the bump allowlist exactly.
+
+    The one definition of "bump-only". kitteh-gate (below) and
+    scripts/kitteh-dispatch/decide.py both call it.
+    """
+    return bool(names) and set(names) == set(bump_files)
+
+
 def status_rule(api, cfg, repo, sha):
     """Return (ok, message, t_k)."""
     mine = []
@@ -211,7 +220,7 @@ def decide(api, cfg, repo, number):
     """Return (passed, [messages]). Raises GateError when it cannot decide."""
     _, sha, _ = read_pr(api, repo, number)
     names = changed_names(api, repo, number)
-    if names and names == set(cfg["bump_files"]):
+    if is_bump_only(names, cfg["bump_files"]):
         return True, ["PASS: bump-only PR (changed files equal the bump allowlist exactly)"]
     pr, _, _ = read_pr(api, repo, number)
     if need_int(pr, ["user", "id"], "PR author id") == cfg["dependabot_id"]:
