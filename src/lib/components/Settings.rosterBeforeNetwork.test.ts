@@ -33,12 +33,16 @@ type Handler = (args?: Record<string, unknown>) => unknown;
 // Per-test command overrides; anything not listed resolves to `null`, the
 // same "no saved value" answer the real backend gives on a fresh install.
 let handlers: Record<string, Handler> = {};
+// Commands whose callers need a real list back, not `null`.
+const DEFAULTS: Record<string, Handler> = {
+  get_agents: () => [],
+};
 const calls: string[] = [];
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
     calls.push(cmd);
-    const h = handlers[cmd];
+    const h = handlers[cmd] ?? DEFAULTS[cmd];
     if (h) return Promise.resolve().then(() => h(args));
     return Promise.resolve(null);
   }),
