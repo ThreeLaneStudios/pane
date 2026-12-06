@@ -207,6 +207,10 @@ for journey_file in e2e/journeys/*.journey.ts; do
     # that matches nothing (the common case — most attempts don't fail)
     # is a silent no-op, not an error.
     rm -f "e2e/journeys-output/${name}"/FAILED-*.png
+    # #637: also clear the live failure.json. An attempt that exits early
+    # (keyring, seed, app launch) never runs the app, so nothing else would
+    # remove the previous attempt's file.
+    rm -f "e2e/journeys-output/${name}/failure.json"
 
     # Fresh seed: wipe and reseed PANE_TEST_ROOT/PANE_TEST_DB before every
     # single attempt — never inherited from a different journey, and never
@@ -292,7 +296,7 @@ for journey_file in e2e/journeys/*.journey.ts; do
     if [ "$keyring_ready" -ne 1 ]; then
       keyring_stop_if_needed
       echo "⚠️  ${name}: scripts/ci/keyring-attempt.sh start failed on attempt ${attempt} (see its own ❌ message above for the named reason) -- skipping the seed write this attempt rather than running it against an unconfirmed keyring, counting this as a failed attempt, trying again if attempts remain"
-      journeys_save_attempt_evidence "$name" "$attempt" failed
+      journeys_save_attempt_evidence "$name" "$attempt" failed keyring-start
       continue
     fi
 
@@ -308,7 +312,7 @@ for journey_file in e2e/journeys/*.journey.ts; do
       # this attempt will never reach.
       keyring_stop_if_needed
       echo "⚠️  ${name}: seeding failed on attempt ${attempt} — counting this as a failed attempt, trying again if attempts remain"
-      journeys_save_attempt_evidence "$name" "$attempt" failed
+      journeys_save_attempt_evidence "$name" "$attempt" failed seed
       continue
     fi
 
@@ -336,7 +340,7 @@ for journey_file in e2e/journeys/*.journey.ts; do
       # successful-launch path below.
       stop_pane
       keyring_stop_if_needed
-      journeys_save_attempt_evidence "$name" "$attempt" failed
+      journeys_save_attempt_evidence "$name" "$attempt" failed app-launch
       continue
     fi
 

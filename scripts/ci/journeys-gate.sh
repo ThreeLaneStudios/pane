@@ -8,6 +8,9 @@
 #   passed  manifest.json exists and no attempt failed
 #   FLAKED  manifest.json exists but an earlier attempt failed (passed on retry)
 #   FAILED  no manifest.json
+# FLAKED relies on the per-attempt records (attempt*.json). If one is missing, a
+# retried journey reads as plain passed. PR 2's strict mode must fail closed
+# when a record is missing (Kitteh audit finding 6).
 # Exit code: 1 if any journey FAILED, or if any FLAKED and JOURNEYS_STRICT=1;
 # otherwise 0. JOURNEYS_STRICT defaults to 0 (a FLAKED journey is reported but
 # does not fail the job); a later PR turns it on.
@@ -79,6 +82,15 @@ for journey_file in "$JOURNEYS_DIR"/*.journey.ts; do
     rows="${rows}| ${name} | FAILED | never started or crashed before its first step |"$'\n'
   fi
 done
+
+# Zero journey files (wrong directory, moved folder) must not read as success.
+if [ "$total" -eq 0 ]; then
+  echo "❌ no journey files found in ${JOURNEYS_DIR} (*.journey.ts) -- failing: zero journeys is not a pass."
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    printf '### Journeys\n\nNo journey files found in `%s`. Failing.\n' "$JOURNEYS_DIR" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  exit 1
+fi
 
 if [ "$failed" -eq 0 ] && [ "$flaked" -eq 0 ]; then
   summary_line="All ${total} journeys passed."

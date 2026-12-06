@@ -3,7 +3,7 @@
 # journeys-evidence.sh (#637 PR 1)
 # =============================================================================
 # Source this file, then call:
-#   journeys_save_attempt_evidence <journey> <attempt> <passed|failed>
+#   journeys_save_attempt_evidence <journey> <attempt> <passed|failed> [early-exit-step]
 #
 # What it does, in plain words: after a journey attempt finishes, it writes a
 # small record of how that attempt went, and (for a failed attempt) copies the
@@ -18,11 +18,16 @@
 #     <attempts>/<journey>/attempt<N>.json      {journey, attempt, outcome, step}
 #     <attempts>/<journey>/attempt<N>/          FAILED-*.png and failure.json
 #
+# The optional fourth argument is for an attempt that exited before the app ran
+# (keyring-start, seed, app-launch). Such an attempt wrote no failure.json or
+# screenshot, so the record uses the given step and copies nothing from the live
+# folder (anything there is from an earlier attempt).
+#
 # It never fails the run: a problem saving evidence prints a warning and
 # returns 0, because losing the evidence must not change a journey's result.
 
 journeys_save_attempt_evidence() {
-  local name="${1:?journey name}" attempt="${2:?attempt number}" outcome="${3:?passed|failed}"
+  local name="${1:?journey name}" attempt="${2:?attempt number}" outcome="${3:?passed|failed}" early_step="${4:-}"
   local out_root="${JOURNEYS_OUTPUT_DIR:-e2e/journeys-output}"
   local att_root="${JOURNEYS_ATTEMPTS_DIR:-e2e/journeys-attempts}"
   local live="${out_root}/${name}"
@@ -36,7 +41,10 @@ journeys_save_attempt_evidence() {
 
   mkdir -p "${att_root}/${name}" || { echo "⚠️  journeys-evidence: cannot create ${att_root}/${name}"; return 0; }
 
-  if [ "$outcome" = "failed" ]; then
+  if [ "$outcome" = "failed" ] && [ -n "$early_step" ]; then
+    step="$early_step"
+    echo "journeys-evidence: ${name} attempt ${attempt} failed before the app ran (step: ${step}), no live evidence to keep"
+  elif [ "$outcome" = "failed" ]; then
     if [ -f "${live}/failure.json" ]; then
       step=$(node -e "try{const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));process.stdout.write(String(j.step))}catch(e){}" "${live}/failure.json")
     fi
