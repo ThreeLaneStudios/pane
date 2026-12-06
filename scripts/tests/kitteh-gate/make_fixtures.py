@@ -2,8 +2,8 @@
 """Builds the kitteh-gate test scenarios.
 
 Usage: make_fixtures.py OUTDIR
-Writes one JSON scenario per case into OUTDIR plus OUTDIR/manifest.tsv with the
-columns: name, expected exit code, text the output must contain, text the
+Writes one JSON scenario per case into OUTDIR plus OUTDIR/manifest.txt with the
+columns (separated by |): name, expected exit code, text the output must contain, text the
 output must NOT contain, env to set (k=v, comma separated), env to unset.
 
 Ids come from the environment (sourced from scripts/ci-guards/
@@ -70,7 +70,8 @@ def scen(statuses=(), events=(), labels=(), files=None, author_id=1234,
           "statuses": {sha: newest_first(list(statuses)), OLD: newest_first(list(old_statuses))},
           "events": sorted(events, key=lambda e: (e["created_at"], e["id"]))}
     sc.update(extra)
-    return sc
+    # Deep copy so a case that deletes a field cannot change a shared fixture.
+    return json.loads(json.dumps(sc))
 
 
 cases = []
@@ -111,6 +112,8 @@ case("label_named_not_kitteh_reviewed",
      scen(OK, [event("labeled", 20, label="not-" + LABEL)], ["not-" + LABEL]), 1, "LABEL:", "STATUS:")
 case("label_named_in_other_case",
      scen(OK, [event("labeled", 20, label="Kitteh-Reviewed")], ["Kitteh-Reviewed"]), 1, "LABEL:", "STATUS:")
+case("only_event_is_for_not_kitteh_reviewed_while_exact_label_is_on_pr",
+     scen(OK, [event("labeled", 20, label="not-" + LABEL)], [LABEL, "not-" + LABEL]), 1, "LABEL:", "STATUS:")
 case("pr_label_is_a_superstring_event_is_exact",
      scen(OK, GOOD_EVENT, ["not-" + LABEL]), 1, "LABEL:", "STATUS:")
 
@@ -137,7 +140,7 @@ case("rename_into_bump_file_from_core_path", scen(files=renamed), 1, "STATUS:")
 case("bump_only_extra_file_on_page_two",
      scen(files=bump_files + [{"filename": "src/late.ts", "status": "added"}], max_per_page=len(BUMP)),
      1, "STATUS:")
-case("dependabot_by_id_GREEN", scen(author_id=DEP, login="dependabot[bot]"), 0, "dependabot")
+case("dependabot_by_id_GREEN", scen(author_id=DEP, login="dependabot[bot]"), 0, "Dependabot")
 case("dependabot_login_with_other_id", scen(author_id=999, login="dependabot[bot]"), 1, "STATUS:")
 case("login_contains_dependabot_other_id", scen(author_id=998, login="not-dependabot-at-all"), 1, "STATUS:")
 
@@ -185,9 +188,9 @@ case("config_dependabot_id_missing", scen(OK, GOOD_EVENT, L), 2, "KITTEH_DEPENDA
 case("config_bump_allowlist_missing", scen(OK, GOOD_EVENT, L), 2, "BUMP_ALLOWLIST", unset="BUMP_ALLOWLIST")
 
 os.makedirs(OUT, exist_ok=True)
-with open(os.path.join(OUT, "manifest.tsv"), "w") as m:
+with open(os.path.join(OUT, "manifest.txt"), "w") as m:
     for name, sc, code, needle, absent, env, unset in cases:
         with open(os.path.join(OUT, name + ".json"), "w") as f:
             json.dump(sc, f)
-        m.write("\t".join([name, str(code), needle, absent, env, unset]) + "\n")
+        m.write("|".join([name, str(code), needle, absent, env, unset]) + "\n")
 print(f"wrote {len(cases)} scenarios to {OUT}")

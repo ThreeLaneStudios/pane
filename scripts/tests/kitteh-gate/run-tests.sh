@@ -35,7 +35,7 @@ echo ""
 
 python3 -I "$SCRIPT_DIR/make_fixtures.py" "$WORK/scenarios" >/dev/null || { echo "fixture build failed"; exit 1; }
 
-while IFS=$'\t' read -r name want_exit needle absent env_set env_unset; do
+while IFS='|' read -r name want_exit needle absent env_set env_unset; do
   out_file="$WORK/out.txt"
   (
     export PATH="$SCRIPT_DIR/fixtures:$PATH"
@@ -61,7 +61,7 @@ while IFS=$'\t' read -r name want_exit needle absent env_set env_unset; do
     bad "$name ($verdict)"
     sed 's/^/       | /' "$out_file" | head -8
   fi
-done <"$WORK/scenarios/manifest.tsv"
+done <"$WORK/scenarios/manifest.txt"
 
 # ---------------------------------------------------------------------------
 # core-paths.sh
