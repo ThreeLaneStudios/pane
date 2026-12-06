@@ -1,0 +1,34 @@
+name: CI - Kitteh Gate Self-Test
+
+# ThreeLaneStudios/pane-tester-panel#36, PR 2. Runs the kitteh-gate test
+# runner on the PR's own code, so a change to the gate or its tests proves
+# itself here. (kitteh-gate.yml runs from main, so it cannot do this.)
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  kitteh-gate-selftest:
+    name: kitteh-gate tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Run the kitteh-gate tests
+        run: bash scripts/tests/kitteh-gate/run-tests.sh
+
+      # core-paths.sh is read by Kitteh's audit, not by the gate. Sourcing it
+      # here wires it in and proves it loads cleanly under set -eu.
+      - name: core-paths.sh loads and holds a comment-free, non-empty array
+        run: |
+          set -euo pipefail
+          source scripts/ci-guards/core-paths.sh
+          test "${#CORE_PATHS[@]}" -gt 0
+          printf '%s\n' "${CORE_PATHS[@]}" | { ! grep -q '#' ; }
