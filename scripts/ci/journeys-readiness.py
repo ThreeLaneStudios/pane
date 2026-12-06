@@ -316,8 +316,9 @@ def render_issue(res, threshold):
               "After that, a pull request cannot merge while `journeys-result` is red or pending. Docs-only, bump-only, "
               "and Dependabot pull requests report green (\"Not applicable\"), so they are not blocked.", "",
               "## If the check later flakes", "",
-              "If the check later starts flaking, remove `journeys-result` from the required list with the same clicks "
-              "(untick it, then Save changes) and reopen #637 naming the journey and step. Do not re-run until green.", "",
+              "If the check later starts flaking, remove `journeys-result` from the required checks with the same classic "
+              "screen (Settings, then Branches, then the rule for `main`; untick it, then Save changes). Then open a new issue "
+              "that links #637 and the flaking run, and names the journey and step. Do not re-run until green.", "",
               "## Cleaning up", "",
               "Once `journeys-result` is required, this workflow (`journeys-required-readiness`), its script, and its tests "
               "can be removed. Close this issue and ask for the removal follow-up.", ""]
