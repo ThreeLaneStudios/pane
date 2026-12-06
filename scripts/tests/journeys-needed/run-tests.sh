@@ -26,49 +26,79 @@ FIX="$SCRIPT_DIR/fixtures"
 source "$REPO_ROOT/scripts/ci-guards/kitteh-gate-config.sh"
 
 # ---- mutant mode ------------------------------------------------------------
+# Each mutant is copied into its own sandbox laid out like the repo
+# (scripts/ci/<script> with scripts/ci-guards/ beside it), because the
+# classifier sources ../ci-guards/kitteh-gate-config.sh. Without that, every
+# mutant would fail for the same unrelated reason. Two checks keep this honest:
+#   control  the UNMUTATED script, run through the same sandbox, must pass the
+#            whole suite, or the mutant run is invalid and aborts (exit 2).
+#   cause    each mutant names the case that must catch it; it fails when that
+#            case did not fail (killed only by something unrelated) or when
+#            the suite passed (survived).
 if [ "${1:-}" = "--mutants" ]; then
   MWORK="$(mktemp -d)"
   trap 'rm -rf "$MWORK"' EXIT
-  killed=0; survived=0
-  # mutate <name> <script> <sed-expression>
-  mutate() {
-    local name="$1" src="$2" expr="$3" copy="$MWORK/$1.sh" env_name
-    sed -E "$expr" "$src" > "$copy"
-    if cmp -s "$src" "$copy"; then
-      echo "  MUTANT NOT APPLIED (pattern did not match): $name"; survived=$((survived + 1)); return
-    fi
-    case "$src" in
-      *journeys-needed.sh) env_name=NEEDED_UNDER_TEST ;;
-      *) env_name=RESULT_UNDER_TEST ;;
-    esac
-    if env "$env_name=$copy" bash "$0" >/dev/null 2>&1; then
-      echo "  SURVIVED: $name"; survived=$((survived + 1))
-    else
-      echo "  killed:   $name"; killed=$((killed + 1))
-    fi
+  killed=0; survived=0; unrelated=0
+  # sandbox <name> <src-script>: builds $MWORK/<name>/scripts/{ci,ci-guards}, prints the script path
+  sandbox() {
+    local d="$MWORK/$1"
+    mkdir -p "$d/scripts/ci" "$d/scripts/ci-guards"
+    cp "$REPO_ROOT"/scripts/ci-guards/kitteh-gate-config.sh "$REPO_ROOT"/scripts/ci-guards/bump-allowlist.sh "$d/scripts/ci-guards/"
+    cp "$2" "$d/scripts/ci/$(basename "$2")"
+    echo "$d/scripts/ci/$(basename "$2")"
   }
+  env_for() { case "$1" in *journeys-needed.sh) echo NEEDED_UNDER_TEST ;; *) echo RESULT_UNDER_TEST ;; esac; }
   N="$REPO_ROOT/scripts/ci/journeys-needed.sh"
   R="$REPO_ROOT/scripts/ci/journeys-result.sh"
-  echo "mutants of journeys-needed.sh"
-  mutate "dispatch-not-run"           "$N" 's/\[ "\$\{EVENT_NAME:-\}" = "workflow_dispatch" \]/false/'
-  mutate "dependabot-not-skipped"     "$N" 's/= "\$\{KITTEH_DEPENDABOT_ID\}"/= "0"/'
-  mutate "list-error-skips"           "$N" 's/-n "\$\{CHANGED_FILES_ERROR:-\}"/-z "${CHANGED_FILES_ERROR:-}"/'
-  mutate "empty-input-passes"         "$N" 's/\[ "\$\{#paths\[@\]\}" -eq 0 \]/false/'
-  mutate "bump-subset-skips"          "$N" 's/\[ "\$bump_sorted" = "\$paths_sorted" \]/[ -z "$(comm -23 <(echo "$paths_sorted") <(echo "$bump_sorted"))" ]/'
-  mutate "harness-e2e-dropped"        "$N" 's#e2e/\*[|]#e2e-never/*|#'
-  mutate "harness-scripts-ci-dropped" "$N" 's#scripts/ci/\*[|]#scripts/ci-never/*|#'
-  mutate "harness-workflow-dropped"   "$N" 's#[|]\.github/workflows/e2e-linux\.yml\)#|.github/workflows/never.yml)#'
-  mutate "skip-list-too-wide-src"     "$N" 's#src-gateway/\*\)#src-gateway/*|src/*)#'
-  mutate "skip-list-too-wide-tests"   "$N" 's#docs/\*[|]LICENSE[|]NOTICE#docs/*|tests/*|LICENSE|NOTICE#'
-  mutate "default-is-skip"            "$N" 's/^run_default=true$/run_default=false/'
-  echo "mutants of journeys-result.sh"
-  mutate "classify-failed-passes"     "$R" 's/if \[ "\$CLASSIFY_RESULT" != "success" \]; then/if false; then/'
-  mutate "smoke-skipped-passes"       "$R" 's/\[ "\$SMOKE_RESULT" = "success" \]/[ "$SMOKE_RESULT" = "success" -o "$SMOKE_RESULT" = "skipped" ]/'
-  mutate "smoke-failed-passes"        "$R" 's/\[ "\$SMOKE_RESULT" = "success" \]/true/'
-  mutate "smoke-anything-but-failed-passes" "$R" 's/\[ "\$SMOKE_RESULT" = "success" \]/[ "$SMOKE_RESULT" != "failure" ]/'
-  mutate "bad-run-value-passes"       "$R" 's/\[ "\$RUN" != "true" \]/false/'
-  echo "journeys-needed mutants: $killed killed, $survived survived"
-  [ "$survived" -eq 0 ]
+  # Control: the unmutated scripts through the same sandbox must pass everything.
+  if ! cout="$(env "NEEDED_UNDER_TEST=$(sandbox control-n "$N")" "RESULT_UNDER_TEST=$(sandbox control-r "$R")" bash "$0" 2>&1)"; then
+    echo "INVALID MUTANT RUN: the unmutated scripts fail the suite in the mutant sandbox:"
+    echo "$cout" | grep 'FAIL' | sed 's/^/    /'
+    exit 2
+  fi
+  echo "control: the unmutated scripts pass the whole suite through the mutant sandbox"
+  printf '%-34s %-9s %s\n' "mutant" "result" "killed by case (first failing cases)"
+  # mutate <name> <script> <expected-case regex> <sed-expression>
+  mutate() {
+    local name="$1" src="$2" want="$3" expr="$4" copy mpath out fails
+    mkdir -p "$MWORK/src"
+    sed -E "$expr" "$src" > "$MWORK/src/$(basename "$src")"
+    if cmp -s "$src" "$MWORK/src/$(basename "$src")"; then
+      printf '%-34s %-9s %s\n' "$name" "NOT-APPLIED" "pattern did not match"; survived=$((survived + 1)); return
+    fi
+    mpath="$(sandbox "$name" "$MWORK/src/$(basename "$src")")"
+    out="$(env "$(env_for "$src")=$mpath" bash "$0" 2>&1)"
+    if [ $? -eq 0 ]; then
+      printf '%-34s %-9s %s\n' "$name" "SURVIVED" "-"; survived=$((survived + 1)); return
+    fi
+    fails="$(grep -E '^  FAIL: ' <<<"$out" | sed 's/^  FAIL: //')"
+    if grep -qE -- "$want" <<<"$fails"; then
+      printf '%-34s %-9s %s\n' "$name" "killed" "$(grep -E -- "$want" <<<"$fails" | head -1)"
+      killed=$((killed + 1))
+    else
+      printf '%-34s %-9s %s\n' "$name" "UNRELATED" "wanted /$want/, failing cases: $(echo "$fails" | head -3 | tr '\n' ';')"
+      unrelated=$((unrelated + 1))
+    fi
+  }
+  mutate "dispatch-not-run"           "$N" 'workflow_dispatch with no list'  's/\[ "\$\{EVENT_NAME:-\}" = "workflow_dispatch" \]/false/'
+  mutate "dependabot-not-skipped"     "$N" 'Dependabot author id'            's/= "\$\{KITTEH_DEPENDABOT_ID\}"/= "0"/'
+  mutate "list-error-skips"           "$N" 'list could not be read'          's/-n "\$\{CHANGED_FILES_ERROR:-\}"/-z "${CHANGED_FILES_ERROR:-}"/'
+  mutate "empty-input-passes"         "$N" 'empty input|blank lines only'    's/\[ "\$\{#paths\[@\]\}" -eq 0 \]/false/'
+  mutate "bump-subset-skips"          "$N" 'four of the five bump files|bump set plus' 's/\[ "\$bump_sorted" = "\$paths_sorted" \]/[ -z "$(comm -23 <(echo "$paths_sorted") <(echo "$bump_sorted"))" ]/'
+  mutate "harness-e2e-dropped"        "$N" 'e2e/journeys/x.journey.ts'       's#e2e/\*[|]#e2e-never/*|#'
+  mutate "harness-scripts-ci-dropped" "$N" 'scripts/ci/run-journeys-isolated.sh' 's#scripts/ci/\*[|]#scripts/ci-never/*|#'
+  mutate "harness-workflow-dropped"   "$N" 'e2e-linux.yml: run, harness'     's#[|]\.github/workflows/e2e-linux\.yml\)#|.github/workflows/never.yml)#'
+  mutate "skip-list-too-wide-src"     "$N" 'an app file|src/docs/a.md|docs plus src' 's#src-gateway/\*\)#src-gateway/*|src/*)#'
+  mutate "skip-list-too-wide-tests"   "$N" "tests/a.test.ts"                 's#docs/\*[|]LICENSE[|]NOTICE#docs/*|tests/*|LICENSE|NOTICE#'
+  mutate "default-is-skip"            "$N" 'an app file|unknown top-level'   's/^run_default=true$/run_default=false/'
+  mutate "config-source-failure-silent" "$N" 'shared config cannot be read' 's/echo "journeys-needed.sh: WARNING:[^"]*" >&2/:/'
+  mutate "classify-failed-passes"     "$R" 'must fail: classify=failure|truth table' 's/if \[ "\$CLASSIFY_RESULT" != "success" \]; then/if false; then/'
+  mutate "smoke-skipped-passes"       "$R" 'must fail: classify=success run=true smoke=skipped|truth table' 's/\[ "\$SMOKE_RESULT" = "success" \]/[ "$SMOKE_RESULT" = "success" -o "$SMOKE_RESULT" = "skipped" ]/'
+  mutate "smoke-failed-passes"        "$R" 'must fail: classify=success run=true smoke=failure|truth table' 's/\[ "\$SMOKE_RESULT" = "success" \]/true/'
+  mutate "smoke-anything-but-failed-passes" "$R" 'must fail: classify=success run=true smoke=skipped|must fail: classify=success run=true smoke=cancelled|truth table' 's/\[ "\$SMOKE_RESULT" = "success" \]/[ "$SMOKE_RESULT" != "failure" ]/'
+  mutate "bad-run-value-passes"       "$R" 'run output is neither|run output missing|truth table' 's/\[ "\$RUN" != "true" \]/false/'
+  echo "journeys-needed mutants: $killed killed by the intended case, $unrelated killed by an unrelated case, $survived survived"
+  [ "$survived" -eq 0 ] && [ "$unrelated" -eq 0 ]
   exit $?
 fi
 
@@ -144,6 +174,17 @@ need "a human author on the same list: run"              true  false "package.js
 need "a login that only looks like Dependabot is not matched by name" true false "-" $PR "dependabot[bot]" "$(list_of package.json)"
 need "list could not be read: run, harness (never skip)" true  true  "could not" $PR $HUMAN - "git diff failed"
 need "list could not be read, even for a docs-only author list: run" true true "-" $PR $HUMAN "$FIX/docs-only.txt" "api error"
+
+# The shared config cannot be read (script copied without scripts/ci-guards/):
+# a visible warning naming the file, and the journeys run (fail safe), even for
+# the exact bump set, because the bump set is then unknown.
+NOCFG="$WORK/nocfg/scripts/ci"; mkdir -p "$NOCFG"; cp "$NEEDED" "$NOCFG/journeys-needed.sh"
+N_OUT="$(EVENT_NAME=pull_request PR_AUTHOR_ID="$HUMAN" CHANGED_FILES_ERROR="" bash "$NOCFG/journeys-needed.sh" < "$BUMP_LIST" 2>&1)"; N_RC=$?
+if [ "$N_RC" -eq 0 ] && out_has "run=true" && grep -q "WARNING: could not read the shared config .*kitteh-gate-config.sh" <<<"$N_OUT"; then
+  ok "shared config cannot be read: warning names the file, the journeys run (shared config cannot be read)"
+else
+  bad "shared config cannot be read: warning names the file, the journeys run (shared config cannot be read)"; echo "    rc=$N_RC out: $N_OUT"
+fi
 
 classify $PR $HUMAN -
 if [ "$N_RC" -ne 0 ] && ! out_has "run=false"; then ok "empty input: non-zero exit, no skip decision"; else bad "empty input: non-zero exit, no skip decision"; echo "    rc=$N_RC out: $N_OUT"; fi

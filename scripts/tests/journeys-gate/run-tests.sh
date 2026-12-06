@@ -22,31 +22,47 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 if [ "${1:-}" = "--mutants" ]; then
   MWORK="$(mktemp -d)"
   trap 'rm -rf "$MWORK"' EXIT
-  killed=0; survived=0
-  mutate() { # <name> <GATE|RUNNER> <sed-expression>
-    local name="$1" kind="$2" expr="$3" src copy="$MWORK/$1.sh"
+  killed=0; survived=0; unrelated=0
+  # Control: the unmutated scripts, copied and run through the same override
+  # path as a mutant, must pass the whole suite, or the mutant run is invalid.
+  cp "$REPO_ROOT/scripts/ci/journeys-gate.sh" "$MWORK/control-gate.sh"
+  cp "$REPO_ROOT/scripts/ci/run-journeys-isolated.sh" "$MWORK/control-runner.sh"
+  if ! cout="$(GATE_UNDER_TEST="$MWORK/control-gate.sh" RUNNER_UNDER_TEST="$MWORK/control-runner.sh" bash "$0" 2>&1)"; then
+    echo "INVALID MUTANT RUN: the unmutated scripts fail the suite through the override path:"
+    echo "$cout" | grep 'FAIL' | sed 's/^/    /'
+    exit 2
+  fi
+  echo "control: the unmutated scripts pass the whole suite through the override path"
+  printf '%-34s %-10s %s\n' "mutant" "result" "killed by case"
+  mutate() { # <name> <GATE|RUNNER> <expected-case regex> <sed-expression>
+    local name="$1" kind="$2" want="$3" expr="$4" src copy="$MWORK/$1.sh" out fails
     if [ "$kind" = "GATE" ]; then src="$REPO_ROOT/scripts/ci/journeys-gate.sh"; else src="$REPO_ROOT/scripts/ci/run-journeys-isolated.sh"; fi
     sed -E "$expr" "$src" > "$copy"
-    if cmp -s "$src" "$copy"; then echo "  MUTANT NOT APPLIED: $name"; survived=$((survived + 1)); return; fi
-    if env "${kind}_UNDER_TEST=$copy" bash "$0" >/dev/null 2>&1; then
-      echo "  SURVIVED: $name"; survived=$((survived + 1))
+    if cmp -s "$src" "$copy"; then printf '%-34s %-10s %s\n' "$name" "NOT-APPLIED" "-"; survived=$((survived + 1)); return; fi
+    out="$(env "${kind}_UNDER_TEST=$copy" bash "$0" 2>&1)"
+    if [ $? -eq 0 ]; then
+      printf '%-34s %-10s %s\n' "$name" "SURVIVED" "-"; survived=$((survived + 1)); return
+    fi
+    fails="$(grep -E '^  FAIL: ' <<<"$out" | sed 's/^  FAIL: //')"
+    if grep -qE -- "$want" <<<"$fails"; then
+      printf '%-34s %-10s %s\n' "$name" "killed" "$(grep -E -- "$want" <<<"$fails" | head -1)"; killed=$((killed + 1))
     else
-      echo "  killed:   $name"; killed=$((killed + 1))
+      printf '%-34s %-10s %s\n' "$name" "UNRELATED" "wanted /$want/, failing: $(head -3 <<<"$fails" | tr '\n' ';')"; unrelated=$((unrelated + 1))
     fi
   }
-  mutate "strict-ignores-flaked"          GATE   's/if \[ "\$flaked" -ne 0 \] \&\& \[ "\$STRICT" = "1" \]; then/if false; then/'
-  mutate "strict-ignores-missing-record"  GATE   's/if \[ "\$unverified" -ne 0 \] \&\& \[ "\$STRICT" = "1" \]; then/if false; then/'
-  mutate "missing-record-read-as-passed"  GATE   's/elif \[ "\$first_try_recorded" -ne 1 \]; then/elif false; then/'
-  mutate "failed-journey-not-fatal"       GATE   's/^if \[ "\$failed" -ne 0 \]; then$/if false; then/'
-  mutate "zero-journeys-passes"           GATE   's/if \[ "\$total" -eq 0 \]; then/if false; then/'
-  mutate "verdict-drops-the-step"         GATE   "s/broke at step '\\$\{step\}'/broke/"
-  mutate "flaked-not-labelled"            GATE   's/if \[ -n "\$first_fail_attempt" \]; then/if false; then/'
-  mutate "runner-never-saves-a-pass"      RUNNER 's/^( *)journeys_save_attempt_evidence "\$name" "\$attempt" passed$/\1:/'
-  mutate "runner-never-saves-a-failure"   RUNNER 's/^( *)journeys_save_attempt_evidence "\$name" "\$attempt" failed$/\1:/'
-  mutate "runner-seed-failure-unnamed"    RUNNER 's/failed seed$/failed/'
-  mutate "runner-keeps-stale-failure-json" RUNNER 's/^( *)rm -f "e2e\/journeys-output\/\$\{name\}\/failure\.json"$/\1:/'
-  echo "journeys-gate mutants: $killed killed, $survived survived"
-  [ "$survived" -eq 0 ]
+  mutate "strict-ignores-flaked"          GATE   'FLAKED strict: exit 1|strict FLAKED' 's/if \[ "\$flaked" -ne 0 \] \&\& \[ "\$STRICT" = "1" \]; then/if false; then/'
+  mutate "strict-ignores-missing-record"  GATE   'strict, passed journeys with NO attempt records|strict, retried journey whose attempt 1 record is missing|unreadable attempt record' 's/if \[ "\$unverified" -ne 0 \] \&\& \[ "\$STRICT" = "1" \]; then/if false; then/'
+  mutate "missing-record-read-as-passed"  GATE   'strict, retried journey whose attempt 1 record is missing|strict, passed journeys with NO attempt records' 's/elif \[ "\$first_try_recorded" -ne 1 \]; then/elif false; then/'
+  mutate "failed-journey-not-fatal"       GATE   'FAILED with failure.json: exit 1' 's/^if \[ "\$failed" -ne 0 \]; then$/if false; then/'
+  mutate "zero-journeys-passes"           GATE   'zero journey files' 's/if \[ "\$total" -eq 0 \]; then/if false; then/'
+  mutate "verdict-drops-the-step"         GATE   'verdict output: FAILED names the journey' "s/broke at step '\\$\{step\}'/broke/"
+  mutate "flaked-not-labelled"            GATE   'FLAKED|step summary table' 's/if \[ -n "\$first_fail_attempt" \]; then/if false; then/'
+  mutate "runner-never-saves-a-pass"      RUNNER 'runner: alpha attempt 2 recorded as passed|runner: beta recorded' 's/^( *)journeys_save_attempt_evidence "\$name" "\$attempt" passed$/\1:/'
+  mutate "runner-never-saves-a-failure"   RUNNER 'runner: alpha attempt 1 recorded as failed' 's/^( *)journeys_save_attempt_evidence "\$name" "\$attempt" failed$/\1:/'
+  mutate "runner-seed-failure-unnamed"    RUNNER 'runner: gamma attempt 2 \(seed failure\)' 's/failed seed$/failed/'
+  mutate "runner-keeps-stale-failure-json" RUNNER 'runner: alpha.s live failure.json was cleared|live failure.json is cleared' 's/^( *)rm -f "e2e\/journeys-output\/\$\{name\}\/failure\.json"$/\1:/'
+  echo "journeys-gate mutants: $killed killed by the intended case, $unrelated killed by an unrelated case, $survived survived"
+  [ "$survived" -eq 0 ] && [ "$unrelated" -eq 0 ]
   exit $?
 fi
 GATE="${GATE_UNDER_TEST:-$REPO_ROOT/scripts/ci/journeys-gate.sh}"

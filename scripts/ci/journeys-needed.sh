@@ -33,8 +33,15 @@
 # written out here.
 
 _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_shared_config="$_here/../ci-guards/kitteh-gate-config.sh"
 # shellcheck source=scripts/ci-guards/kitteh-gate-config.sh
-source "$_here/../ci-guards/kitteh-gate-config.sh"
+if ! source "$_shared_config"; then
+  # Fail safe: with no bump set and no Dependabot id nothing can be skipped for
+  # those two reasons, so the journeys run. Say so where a person will see it.
+  echo "journeys-needed.sh: WARNING: could not read the shared config ${_shared_config}; the bump set and the Dependabot id are unknown, so the journeys will run unless the paths are all docs or scripts" >&2
+  EXPECTED_FILES=()
+  KITTEH_DEPENDABOT_ID=""
+fi
 
 emit() { # <run> <harness> <reason>
   printf 'run=%s\nharness=%s\nreason=%s\n' "$1" "$2" "$(printf '%s' "$3" | tr -d '\r\n')"
