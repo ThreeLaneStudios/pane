@@ -796,6 +796,29 @@ Note: Rust const definitions (`pub(crate) const OC_PROTOCOL_MIN: u32 = 3`) do NO
 
 ---
 
+#### G10 — Forbid secret-derived values reaching `eprintln!`/`println!`/`dbg!` (#616)
+
+*Added: 2026-12-05 | PR #654 | Scope: `~/Shared/Pane/docs/audits/2026-12-05-scope-616-secret-logging-guard.md`*
+
+**NOT G9.** G9 is the shipped-binary test-hook scanner (`scripts/check-no-test-hooks-in-binary.sh`) — a different artifact (compiled binary vs. source) checking a different thing (test hooks vs. secret-derived logging). G7/G8 exist in `run-guards.sh`/the workflow but are not yet documented in this catalog (pre-existing gap, out of this PR's scope) — G10 is the next catalog entry after G6.
+
+**Problem:** #616 recorded three real defects on `main` (`ai_status` returning a raw API key over Tauri IPC, a `{:?}`-debug-formatted keychain read-back in `credential_migration.rs`, and six secret-derived length/prefix sites) — all fixed by PR #615, none of them gated by a CI check. Any future PR can reintroduce the identical shape with a single `eprintln!` line and nothing catches it.
+
+**Identifier list:** `scripts/ci-guards/secret-identifiers.txt` — `api_key`, `token`, `internal_api_key`, `client_secret`, `password`, `bearer`, `decoded`. Pulled from this repo's own `AiProvider`/connection/keystore struct and parameter names, not a generic security-blog list. Deliberately excludes bare `key`/`secret`/`credential` (fires on `HashMap` keys and loop variables — the over-broad failure mode this guard's own scope doc names as worse than no guard at all). **Errs false-negative, not false-positive** — a rename to a novel field name (e.g. `credential_blob`) is a stated, known gap, not a hidden one.
+
+**Mechanism (single-line scan, same convention as G1–G8):**
+1. Find every `eprintln!`/`println!`/`dbg!` call, whole tree (`src-tauri/src/` + `src-gateway/src/`, including test modules — same "test code is not excluded" stance as G6), no path filter.
+2. Strip the line's own quoted format-string literal(s) before matching — a secret word appearing only in descriptive log text (`"Loaded {} token(s) from disk"`) derives from no secret at all; only a bound argument is a risk.
+3. Flag the line if a `secret-identifiers.txt` name appears as a whole word in what's left, **unless** the line also routes through `redact_secret_value(` (`ai/chat.rs:2385`), `mask_secret(` (`connections.rs:519-527`), or reduces the value to a boolean via `.is_empty()` first.
+
+**Scope:** `src-tauri/src/`, `src-gateway/src/`. **Excludes:** `target/` only — no test-file exclusion (matches G6's stance, not G1/G3/G5's).
+**Allowlist:** `// CI-ALLOW: secret-logging` on the same line (Reed must approve in audit). None added in the initial landing PR (#654), matching #1320's own precedent.
+**Mode:** `G10_MODE=report` at land (PR #654). Flip to `fail` is a follow-up PR, once every hit this guard reports on `main` is fixed or `CI-ALLOW`'d — see PR #654's own body for the hit list run against `main` at land time.
+
+**Known, stated limits (not silently papered over):** single-line only — a macro call split across multiple source lines (a real, existing shape in this repo, e.g. `system_files.rs`'s already-safe multi-line `redact_secret_value(...)` calls) is not inspected past its own first line. No value-flow tracking — an identifier renamed one hop away (`let v = api_key.clone();`), passed across a function boundary, or reached only through a `#[derive(Debug)]` on a struct holding a secret field, is invisible to this guard by construction (identifier-based regex, not a `syn`-based taint pass). A `#[tauri::command]` returning a secret in its IPC payload (`ai_status`'s own original defect) is not a log call at all and is explicitly out of this guard's scope — a separate guard, not this one, per the scope doc's own Q3 recommendation.
+
+---
+
 ### Allowlist discipline
 
 Allowlist comments (`// CI-ALLOW: hardcoded-sampling`, `// CI-ALLOW: hardcoded-model`, `// CI-ALLOW: hardcoded-window`) suppress a single violation line in CI output. Rules:

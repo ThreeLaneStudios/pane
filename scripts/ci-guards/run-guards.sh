@@ -22,9 +22,18 @@
 #   G4:       // PICKER-SEED: <description>   (annotation, not allowlist)
 #   G5:       // CI-ALLOW: hardcoded-window
 #   G6:       (no allowlist; constants are the only sanctioned pattern)
+#   G10:      // CI-ALLOW: secret-logging
 #
 # Reed must approve any allowlist addition in audit.
-# Do NOT add any allowlists in the initial landing PR (#1320).
+# Do NOT add any allowlists in the initial landing PR (#1320). Same rule
+# applies to G10's own initial landing PR (#616) — report-only, unfiltered,
+# per #1320's own precedent.
+#
+# G10 (#616) is NOT G9 — G9 is already taken by the shipped-binary
+# test-hook scanner (scripts/check-no-test-hooks-in-binary.sh), a different
+# artifact (compiled binary vs. source) checking a different thing (test
+# hooks vs. secret-derived logging). See
+# ~/Shared/Pane/docs/audits/2026-12-05-scope-616-secret-logging-guard.md.
 #
 # Spec: docs/dev-hygiene-playbook.md — Appendix E: CI Guard Catalog (G1–G6)
 # Audit: ~/Shared/ExampleApp/docs/audits/2026-05-31-hardcoded-models-audit.md §7
@@ -342,6 +351,79 @@ guard_g8() {
   run_guard "G8" "$description" "" "$violations"
 }
 
+guard_g10() {
+  local description="Forbid secret-derived values (api_key/token/internal_api_key/client_secret/password/bearer/decoded — scripts/ci-guards/secret-identifiers.txt) reaching eprintln!/println!/dbg! — G10 (#616). NOT G9 — G9 is the shipped-binary test-hook scanner (check-no-test-hooks-in-binary.sh), a different artifact entirely."
+
+  local ident_file="${REPO_ROOT}/scripts/ci-guards/secret-identifiers.txt"
+  local idents
+  idents=$(grep -v '^[[:space:]]*#' "$ident_file" 2>/dev/null | grep -v '^[[:space:]]*$' | paste -sd '|' -)
+
+  if [[ -z "$idents" ]]; then
+    echo "G10: ${ident_file} missing or empty — cannot run" >&2
+    run_guard "G10" "$description" "CI-ALLOW: secret-logging" ""
+    return $?
+  fi
+
+  # Candidate lines: any eprintln!/println!/dbg! call, whole tree, no path
+  # filter and no test-file exclusion (src-tauri/src/ + src-gateway/src/,
+  # INCLUDING #[cfg(test)]/*_tests.rs — same "test code is not excluded"
+  # stance G6 already takes; a test that reintroduces real secret logging
+  # is still a real defect). Per #637's lesson, this guard's own workflow
+  # step also carries no `paths:` trigger filter — see
+  # forbid-hardcoded-constants.yml's header.
+  local candidates
+  candidates=$(rg --no-heading -n --type rust \
+    -e '(eprintln|println|dbg)!\s*\(' \
+    --glob '!target/**' \
+    "${REPO_ROOT}/src-tauri/src/" "${REPO_ROOT}/src-gateway/src/" 2>/dev/null || true)
+
+  # KNOWN, STATED LIMIT: this scan is single-line, same as every G1-G8
+  # pattern. A macro call split across multiple source lines (a real,
+  # existing shape elsewhere in this repo — e.g. system_files.rs's
+  # already-safe multi-line redact_secret_value(...) calls) is not
+  # inspected past its own first line. False-negative, not silently
+  # papered over — named here and in the PR body/CHANGELOG.
+  local violations=""
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    local filepath lineno content args_only
+    filepath=$(echo "$line" | cut -d: -f1)
+    lineno=$(echo "$line" | cut -d: -f2)
+    content=$(echo "$line" | cut -d: -f3-)
+
+    # Strip quoted format-string literals before matching an identifier —
+    # the word "token"/"api_key" appearing only in human-readable log TEXT
+    # (e.g. "Loaded {} token(s) from disk") derives from no secret at all;
+    # only a REAL bound argument is a risk. Without this, 23 real,
+    # currently-safe lines in this repo (checked directly, Step 4 of this
+    # PR) would be flagged as noise on day one — the exact "cries wolf,
+    # gets CI-ALLOW'd into silence" failure mode Reed's scope names.
+    args_only=$(echo "$content" | sed -E 's/"([^"\\]|\\.)*"//g')
+
+    if ! echo "$args_only" | grep -qE "\b(${idents})\b"; then
+      continue
+    fi
+
+    # Exemptions, checked on the STRIPPED arguments (not the raw line, so
+    # a string literal can't fake an exemption): already routed through
+    # this repo's own redaction/display helpers, or already reduced to a
+    # boolean before logging.
+    #   redact_secret_value( — ai/chat.rs:2385, the repo's reusable redactor
+    #   mask_secret(         — connections.rs:519-527, the intentional
+    #                          user-facing masked-display helper
+    #   .is_empty()          — "reduced to a boolean ... already" (scope Q2)
+    if echo "$args_only" | grep -qE 'redact_secret_value\(|mask_secret\(|\.is_empty\(\)'; then
+      continue
+    fi
+
+    violations="${violations}${filepath}:${lineno}:${content}"$'\n'
+  done <<< "$candidates"
+
+  violations=$(echo "$violations" | grep -v '^$' || true)
+
+  run_guard "G10" "$description" "CI-ALLOW: secret-logging" "$violations"
+}
+
 guard_g6() {
   local description="Forbid minProtocol/maxProtocol/protocol integer literals outside named constants in src-gateway/src/"
 
@@ -375,6 +457,7 @@ case "$COMMAND" in
   g6) guard_g6 ;;
   g7) guard_g7 ;;
   g8) guard_g8 ;;
+  g10) guard_g10 ;;
   all)
     guard_g1
     guard_g2
@@ -384,6 +467,7 @@ case "$COMMAND" in
     guard_g6
     guard_g7
     guard_g8
+    guard_g10
     echo ""
     echo "════════════════════════════════════════════════════════════════"
     if [[ "$OVERALL_EXIT" -eq 0 ]]; then
@@ -397,7 +481,7 @@ case "$COMMAND" in
     exec "$(dirname "$0")/tests/run-tests.sh"
     ;;
   *)
-    echo "Usage: run-guards.sh [g1|g2|g3|g4|g5|g6|g7|g8|all|test]" >&2
+    echo "Usage: run-guards.sh [g1|g2|g3|g4|g5|g6|g7|g8|g10|all|test]" >&2
     exit 1
     ;;
 esac

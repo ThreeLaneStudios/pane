@@ -3,8 +3,14 @@
 # CI Guard Unit Tests — G1–G6
 # =============================================================================
 # Tests: 2 per guard (catches violation, passes clean) = 12 total (G1–G5)
-#        + 2 G6 tests = 14 total
+#        + 2 G6 tests = 14 total, + 4 G8 tests = 18 total
+#        + 13 G10 tests (#616) = 31 total
 # Each test runs rg against a fixture file and asserts expected output.
+# G10 is the one exception to "runs rg directly against a fixture file":
+# its own detection has real filtering logic (quote-stripping + three
+# exemption paths) that a bare pattern pin can't faithfully exercise, so
+# its tests run the REAL guard_g10() end to end via run-guards.sh g10
+# against an mktemp-staged scratch tree instead (trap EXIT, residue-free).
 #
 # Run: scripts/ci-guards/tests/run-tests.sh
 # Also called by: run-guards.sh test
@@ -259,6 +265,107 @@ assert_no_match \
   "G8-clean: rm -rf of Pane.app/scratch-dir/PaneGateway-dmg never matches the anchored pattern" \
   'rm -rf.*~/Pane($|["'"'"'[:space:]/])' \
   "${FIXTURES}/g8_path_shape_safe.sh"
+
+# ---------------------------------------------------------------------------
+# G10 Tests: secret-derived values reaching eprintln!/println!/dbg! (#616)
+# ---------------------------------------------------------------------------
+echo ""
+echo "── G10: Secret-derived values reaching eprintln!/println!/dbg! ─────"
+
+# Unlike G1-G8 (bare `rg -e pattern` pins against tracked fixtures), G10's
+# own detection has real filtering logic (quote-stripping + three exemption
+# paths) that a bare pattern pin can't faithfully exercise. This runs the
+# REAL guard_g10() end to end, via run-guards.sh g10, with REPO_ROOT
+# pointed at a throwaway scratch tree — the SAME tracked fixture files as
+# every other guard (scripts/ci-guards/tests/fixtures/g10_*.rs, never
+# generated), staged into the src-tauri/src/ shape guard_g10() actually
+# scans. mktemp -d + trap EXIT, residue-free. "A guard that cannot be
+# shown failing is not a guard" — the same standard
+# assert-keyring-autostart-disabled.sh's forged file and #605/#609's
+# planted-marker self-tests already hold themselves to.
+G10_SCRATCH="$(mktemp -d)"
+trap 'rm -rf "${G10_SCRATCH}"' EXIT
+
+mkdir -p "${G10_SCRATCH}/src-tauri/src" "${G10_SCRATCH}/src-gateway/src" "${G10_SCRATCH}/scripts/ci-guards"
+cp "${SCRIPT_DIR}/../secret-identifiers.txt" "${G10_SCRATCH}/scripts/ci-guards/secret-identifiers.txt"
+
+RUN_GUARDS="${SCRIPT_DIR}/../run-guards.sh"
+
+run_g10_scan() {
+  # $1 = fixture file copied in as the sole file under scan this run.
+  cp "$1" "${G10_SCRATCH}/src-tauri/src/scan_target.rs"
+  REPO_ROOT="${G10_SCRATCH}" bash "${RUN_GUARDS}" g10 2>&1 || true
+}
+
+assert_g10_flagged() {
+  local test_name="$1" needle="$2"
+  if echo "${G10_VIOLATION_OUTPUT}" | grep -qF "$needle"; then
+    echo "  ✅ PASS: ${test_name}"
+    ((PASS++)) || true
+  else
+    echo "  ❌ FAIL: ${test_name}"
+    echo "     Expected G10 to flag a line containing: ${needle}"
+    ((FAIL++)) || true
+  fi
+}
+
+assert_g10_not_flagged() {
+  local test_name="$1" needle="$2"
+  if echo "${G10_CLEAN_OUTPUT}" | grep -qF "$needle"; then
+    echo "  ❌ FAIL: ${test_name}"
+    echo "     Expected G10 NOT to flag a line containing: ${needle}"
+    ((FAIL++)) || true
+  else
+    echo "  ✅ PASS: ${test_name}"
+    ((PASS++)) || true
+  fi
+}
+
+# --- Violation fixture: every one of the 7 forms must be individually flagged ---
+G10_VIOLATION_OUTPUT="$(run_g10_scan "${FIXTURES}/g10_violation.rs")"
+
+assert_g10_flagged "G10-value: flags bare api_key as a log argument" 'eprintln!("key: {}", api_key);'
+assert_g10_flagged "G10-length: flags api_key.len()" 'eprintln!("key len: {}", api_key.len());'
+assert_g10_flagged "G10-prefix: flags token.chars().take(N)" 'eprintln!("prefix: {}", &token.chars().take(8).collect::<String>());'
+assert_g10_flagged "G10-suffix: flags api_key[...-4..] slicing" 'eprintln!("suffix: {}", &api_key[api_key.len() - 4..]);'
+assert_g10_flagged "G10-hash: flags Sha256::digest(api_key...)" 'eprintln!("hash: {:x}", Sha256::digest(api_key.as_bytes()));'
+assert_g10_flagged "G10-masked: flags a hand-built 4+bullets+4 mask (mask_secret's own shape, not routed through it)" 'format!("{}...{}", &api_key[..4], &api_key[api_key.len() - 4..])'
+assert_g10_flagged "G10-debug: flags {:?} on a secret-named value" 'eprintln!("{:?}", api_key);'
+
+# Not just that specific strings appear — confirm run-guards.sh g10 itself
+# reports the full count for this 7-form, nothing-else fixture.
+if echo "${G10_VIOLATION_OUTPUT}" | grep -q 'G10 REPORT (7 violation(s))'; then
+  echo "  ✅ PASS: G10-count: exactly 7 violations reported for the 7-form violation fixture"
+  ((PASS++)) || true
+else
+  echo "  ❌ FAIL: G10-count: expected 'G10 REPORT (7 violation(s))' in output, got:"
+  echo "${G10_VIOLATION_OUTPUT}" | tail -5
+  ((FAIL++)) || true
+fi
+
+# --- Clean fixture: every line must pass, zero violations ---
+G10_CLEAN_OUTPUT="$(run_g10_scan "${FIXTURES}/g10_clean.rs")"
+
+if echo "${G10_CLEAN_OUTPUT}" | grep -q 'G10 PASS'; then
+  echo "  ✅ PASS: G10-clean-all: every clean-fixture line passes with zero violations"
+  ((PASS++)) || true
+else
+  echo "  ❌ FAIL: G10-clean-all: expected 'G10 PASS' (zero violations), got:"
+  echo "${G10_CLEAN_OUTPUT}"
+  ((FAIL++)) || true
+fi
+
+# Both directions matter (Reed's own scope Q2/Q4): a guard that matches
+# everything is as useless as one that matches nothing, and the clean
+# fixtures are the direction nobody tests. Spot-check each of the three
+# named exemption mechanisms individually, plus the quote-stripping
+# refinement, so a future change that breaks exactly ONE of them (e.g.
+# drops the mask_secret( check) still fails loudly even though the
+# aggregate "G10 PASS" above would also already catch it.
+assert_g10_not_flagged "G10-clean-is_empty: !api_key.is_empty() boolean reduction is exempt" '!api_key.is_empty()'
+assert_g10_not_flagged "G10-clean-mask_secret: mask_secret(&api_key) is exempt" 'mask_secret(&api_key)'
+assert_g10_not_flagged "G10-clean-redact: redact_secret_value(&body, Some(&api_key)) is exempt" 'redact_secret_value(&body, Some(&api_key))'
+assert_g10_not_flagged "G10-clean-descriptive-text: 'token(s)' inside a format string with no real token argument is never flagged" 'Loaded {} token(s) from disk'
 
 # ---------------------------------------------------------------------------
 # Summary

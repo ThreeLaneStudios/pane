@@ -14,6 +14,15 @@ name: CI — Forbid Hardcoded Constants (G1–G6)
 #   G8 — Forbid unguarded security-delete-generic-password / rm -rf of a real
 #        ~/Pane path in scripts/ or tests/, unless textually guarded by a
 #        PANE_TEST_ROOT check above it in the same file (#3057 follow-up)
+#   G10 — Forbid secret-derived values (api_key/token/internal_api_key/
+#        client_secret/password/bearer/decoded) reaching eprintln!/println!/
+#        dbg! in src-tauri/src/ or src-gateway/src/ (#616). NOT G9 — G9 is
+#        the shipped-binary test-hook scanner (check-no-test-hooks-in-binary.sh),
+#        a different artifact entirely. Report-only at land; a follow-up PR
+#        flips to fail once every hit on main is fixed or CI-ALLOW'd.
+#        Runs in this SAME job, with NO `paths:` trigger filter added
+#        anywhere in this workflow — per #637's lesson that path-gating a
+#        guard is how it misses the change it exists to catch.
 #
 # Mode flags (change from 'report' to 'fail' in downstream PRs per guard):
 #   G1_MODE: report → fail in #1321 (streaming params fix)
@@ -51,6 +60,7 @@ env:
   G6_MODE: fail    # landed at fail — #1336 removes the only existing violations; no report-only window needed
   G7_MODE: fail    # landed at fail — #2215 removes the only existing violation; catches DOM listener for Tauri-emitted events
   G8_MODE: fail    # landed at fail — #3050 PR 7 fixes the only existing violation (smoke-launch.sh) in the same PR
+  G10_MODE: report # #616 — report-only at land (this PR); a follow-up PR flips to fail once every hit on main is fixed or CI-ALLOW'd
 
 permissions:
   contents: read
@@ -166,6 +176,15 @@ jobs:
         env:
           REPO_ROOT: ${{ github.workspace }}
           G8_MODE: ${{ env.G8_MODE }}
+
+      # ──────────────────────────────────────────────────────────────────────
+      - name: "G10: Forbid secret-derived values reaching eprintln!/println!/dbg! (#616)"
+        run: |
+          echo "G10_MODE=${G10_MODE}"
+          REPO_ROOT="${GITHUB_WORKSPACE}" bash scripts/ci-guards/run-guards.sh g10
+        env:
+          REPO_ROOT: ${{ github.workspace }}
+          G10_MODE: ${{ env.G10_MODE }}
 
       # ──────────────────────────────────────────────────────────────────────
       # Generate structured violation report artifact.
