@@ -172,13 +172,17 @@ try:
         calls.append(a)
         raise AssertionError("evaluate must not call a subprocess")
 
-    mod.subprocess.run = no_subprocess
+    real_run = subprocess.run
+    mod.subprocess.run = no_subprocess  # the same module object as ours: restored below
     runs = [run_obj(5, "a"), run_obj(4, "b"), run_obj(3, "c", "failure"), run_obj(2, "d"), run_obj(1, "e")]
     jobs = {5: jobs_for_kind("clean"), 4: jobs_for_kind("clean"), 3: jobs_for_kind("red"), 2: jobs_for_kind("clean"),
             1: jobs_for_kind("nojr")}
     prs = {"a": [{"number": 1, "draft": False}], "b": [{"number": 2, "draft": False}], "c": [{"number": 3, "draft": False}],
            "d": [{"number": 4, "draft": False}], "e": [{"number": 5, "draft": False}]}
-    res = mod.evaluate(iter(runs), lambda rid: jobs[rid], lambda o, b: prs[b], 2)
+    try:
+        res = mod.evaluate(iter(runs), lambda rid: jobs[rid], lambda o, b: prs[b], 2)
+    finally:
+        mod.subprocess.run = real_run
     check("evaluate: classifies supplied runs and calls no subprocess",
           not calls and res["current"] == 2 and res["longest"] == 2 and res["last_break"]["run"]["id"] == 3
           and res["window"] is not None and [r["id"] for r in res["window"]["clean"]] == [5, 4], res)
