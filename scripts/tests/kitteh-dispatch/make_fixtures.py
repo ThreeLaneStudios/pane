@@ -36,7 +36,7 @@ def pr(author_id=MATT, login="matthewcarano", draft=False, sha=HEAD, fork=False)
 
 
 def scen(files=SRC, **kw):
-    extra = {k: kw.pop(k) for k in ("fail", "max_per_page") if k in kw}
+    extra = {k: kw.pop(k) for k in ("fail", "max_per_page", "fail_from_page") if k in kw}
     sc = {"repo": REPO, "number": NUM, "pr": pr(**kw), "files": files}
     sc.update(extra)
     return json.loads(json.dumps(sc))
@@ -92,8 +92,10 @@ case("skip-draft-wins-over-bump", scen(draft=True, files=bump_files()), 0, "SKIP
 # --- fail closed ------------------------------------------------------------
 case("error-pr-api-fails", scen(fail=["pr"]), 2, "ERROR", "no")
 case("error-files-api-fails", scen(fail=["files"]), 2, "ERROR", "no")
+# Page one is served, page two fails: a gate that keeps what it has read
+# would dispatch on a partial file list, so this must be an error.
 case("error-files-fail-page-two",
-     scen(files=many, max_per_page=2, fail=["files"]), 2, "ERROR", "no")
+     scen(files=many, max_per_page=2, fail_from_page={"files": 2}), 2, "ERROR", "no")
 for field in ("draft", "user", "head"):
     sc = scen()
     del sc["pr"][field]
