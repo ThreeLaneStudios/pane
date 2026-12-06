@@ -246,7 +246,9 @@ def check(doc, text):
         err("the smoke job must not set continue-on-error")
     for prefix, sid in NON_DECIDING.items():
         hits = [s for s in steps if str(s.get("name", "")).startswith(prefix)]
-        if len(hits) == 1:
+        if len(hits) != 1:
+            err(f"docs preview step must match exactly one step, matched {len(hits)}: {prefix}")
+        else:
             if hits[0].get("continue-on-error") is not True:
                 err(f"docs preview step must set continue-on-error: true: {hits[0].get('name')}")
             if hits[0].get("id") != sid:
@@ -361,6 +363,9 @@ def mutants(doc, text):
 
     for prefix in NON_DECIDING:
         yield m(f"docs step loses continue-on-error: {prefix}", lambda d, p=prefix: step_named(d, p).pop("continue-on-error", None))
+    yield m("docs step removed", lambda d: smoke_steps(d).remove(step_named(d, "Build paneapp-ai")))
+    yield m("docs step renamed", lambda d: step_named(d, "Serve the built paneapp-ai site").update({"name": "Serve the site"}))
+    yield m("docs step duplicated", lambda d: smoke_steps(d).append(copy.deepcopy(step_named(d, "Install paneapp-ai dependencies"))))
     yield m("docs step loses its id", lambda d: step_named(d, "Build paneapp-ai").pop("id"))
     for prefix in ("Run every journey", "Gate on every journey", "Stop paneapp-ai preview server",
                    "Upload Pane process log", "Self-test the journey gate", "Run smoke e2e test"):
