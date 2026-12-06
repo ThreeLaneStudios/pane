@@ -1,0 +1,51 @@
+name: CI - Kitteh Gate (not yet required)
+
+# ThreeLaneStudios/pane-tester-panel#36, PR 2. Shadow mode: this check runs
+# and reports, but is not a required check until the cutover PR.
+#
+# pull_request_target runs THIS file from main, so a PR cannot edit the gate
+# that judges it. It checks out the base branch only and never runs PR code.
+# It holds read permissions and no secret.
+#
+# Decision logic: scripts/kitteh-gate/gate.py (tests: scripts/tests/kitteh-gate/).
+# Ids and names: scripts/ci-guards/kitteh-gate-config.sh (only place they live).
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  statuses: read
+
+# One run per PR. A newer event supersedes the older one, whose answer would
+# be stale anyway.
+concurrency:
+  group: kitteh-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  kitteh-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # No ref given: for pull_request_target this is the base branch.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Self-test the gate before it decides
+        run: bash scripts/tests/kitteh-gate/run-tests.sh
+
+      - name: Decide
+        run: |
+          set -euo pipefail
+          source scripts/ci-guards/kitteh-gate-config.sh
+          python3 -I scripts/kitteh-gate/gate.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}

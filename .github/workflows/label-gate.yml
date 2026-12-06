@@ -16,6 +16,7 @@ jobs:
           # Matt-only labels — add to this list as needed
           MATT_ONLY_LABELS=(
             "reed-reviewed"
+            "kitteh-reviewed"
             "skill-sync-checked"
           )
 

@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Fake `gh` for the kitteh-gate tests. Serves one scenario file (FAKE_SCENARIO).
+
+Only `gh api [-H ...] <endpoint>` is supported. Endpoints served:
+  repos/R/pulls/N               the PR
+  repos/R/pulls/N/files         changed files (paged)
+  repos/R/commits/SHA/statuses  statuses of that exact SHA (paged)
+  repos/R/issues/N/events       issue events (paged)
+Paging follows GitHub: `per_page` (default 30) capped by the scenario's
+`max_per_page`, `page` starting at 1. Anything else exits 1 so a gate that
+asks for an unexpected endpoint is noticed.
+"""
+import json
+import os
+import sys
+from urllib.parse import parse_qs, urlsplit
+
+args = sys.argv[1:]
+if not args or args[0] != "api":
+    print("fake gh: only 'api' is supported", file=sys.stderr)
+    sys.exit(1)
+rest = args[1:]
+endpoint = None
+i = 0
+while i < len(rest):
+    if rest[i] in ("-H", "--header", "-q", "--jq", "-X", "--method"):
+        i += 2
+        continue
+    endpoint = rest[i]
+    i += 1
+if endpoint is None:
+    print("fake gh: no endpoint", file=sys.stderr)
+    sys.exit(1)
+
+with open(os.environ["FAKE_SCENARIO"]) as f:
+    sc = json.load(f)
+
+parts = urlsplit(endpoint)
+path = parts.path.strip("/")
+q = parse_qs(parts.query)
+repo = sc["repo"]
+num = sc["number"]
+
+
+def fail_if(kind):
+    if kind in sc.get("fail", []):
+        print(f"fake gh: HTTP 500 for {kind}", file=sys.stderr)
+        sys.exit(1)
+
+
+def paged(items):
+    per = int(q.get("per_page", ["30"])[0])
+    per = min(per, sc.get("max_per_page", 100))
+    page = int(q.get("page", ["1"])[0])
+    start = (page - 1) * per
+    print(json.dumps(items[start:start + per]))
+    sys.exit(0)
+
+
+base = f"repos/{repo}"
+if path == f"{base}/pulls/{num}":
+    fail_if("pr")
+    print(json.dumps(sc["pr"]))
+elif path == f"{base}/pulls/{num}/files":
+    fail_if("files")
+    paged(sc["files"])
+elif path.startswith(f"{base}/commits/") and path.endswith("/statuses"):
+    fail_if("statuses")
+    sha = path[len(f"{base}/commits/"):-len("/statuses")]
+    paged(sc["statuses"].get(sha, []))
+elif path == f"{base}/issues/{num}/events":
+    fail_if("events")
+    paged(sc["events"])
+else:
+    print(f"fake gh: unexpected endpoint {path}", file=sys.stderr)
+    sys.exit(1)
