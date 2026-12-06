@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Fake `gh` for the journeys-readiness tests. Serves one scenario file (FAKE_SCENARIO).
+
+Only `gh api [-X METHOD] [--input FILE] <endpoint>` is supported. Endpoints served
+(R is the scenario's repo; anything else exits 1 so a script that asks for an
+unexpected endpoint is noticed):
+  GET  repos/R/actions/workflows/e2e-linux.yml/runs?event=pull_request&status=completed&per_page=N&page=P
+                                      scenario "runs" (newest first), paged at min(per_page, 100)
+  GET  repos/R/actions/runs/ID/attempts/1/jobs   that run's "jobs" (the FIRST attempt)
+  GET  repos/R/actions/runs/ID/jobs               that run's "jobs_latest" if set, else "jobs"
+                                      (what a rerun's latest attempt would show)
+  GET  repos/R/pulls?state=all&head=OWNER:BRANCH  scenario "prs"["OWNER:BRANCH"] (else [])
+  GET  repos/R/issues?state=all&per_page=N&page=P scenario "issues" (paged)
+  POST repos/R/issues --input FILE    recorded, answers {"number": 999, ...}
+Scenario keys for failures:
+  fail            list of kinds that answer HTTP 500: "runs", "pulls", "issues", "post"
+  fail_jobs_for   list of run ids whose jobs call answers HTTP 500
+Every call is appended to the file named by FAKE_LOG as "METHOD endpoint"; a POST body
+is written to FAKE_LOG + ".post.json".
+"""
+import json
+import os
+import sys
+from urllib.parse import parse_qs, unquote, urlsplit
+
+args = sys.argv[1:]
+if not args or args[0] != "api":
+    print("fake gh: only 'api' is supported", file=sys.stderr)
+    sys.exit(1)
+rest = args[1:]
+endpoint = None
+method = "GET"
+input_file = None
+i = 0
+while i < len(rest):
+    if rest[i] in ("-X", "--method"):
+        method = rest[i + 1]
+        i += 2
+    elif rest[i] == "--input":
+        input_file = rest[i + 1]
+        i += 2
+    elif rest[i] in ("-H", "--header", "-q", "--jq"):
+        i += 2
+    else:
+        endpoint = rest[i]
+        i += 1
+if endpoint is None:
+    print("fake gh: no endpoint", file=sys.stderr)
+    sys.exit(1)
+
+with open(os.environ["FAKE_SCENARIO"]) as f:
+    sc = json.load(f)
+log = os.environ.get("FAKE_LOG")
+if log:
+    with open(log, "a") as lf:
+        lf.write(f"{method} {endpoint}\n")
+
+parts = urlsplit(endpoint)
+path = parts.path.strip("/")
+q = {k: v[0] for k, v in parse_qs(parts.query).items()}
+base = f"repos/{sc['repo']}"
+
+
+def fail(kind):
+    print(f"fake gh: HTTP 500 for {kind}", file=sys.stderr)
+    sys.exit(1)
+
+
+def paged(items):
+    per = min(int(q.get("per_page", "30")), 100)
+    page = int(q.get("page", "1"))
+    print(json.dumps(items[(page - 1) * per: page * per]))
+    sys.exit(0)
+
+
+def run_by_id(rid):
+    for r in sc["runs"]:
+        if str(r["id"]) == rid:
+            return r
+    print(f"fake gh: no run {rid}", file=sys.stderr)
+    sys.exit(1)
+
+
+if method == "GET" and path == f"{base}/actions/workflows/e2e-linux.yml/runs":
+    if "runs" in sc.get("fail", []):
+        fail("runs")
+    if q.get("event") != "pull_request" or q.get("status") != "completed":
+        print("fake gh: runs must be asked for event=pull_request and status=completed", file=sys.stderr)
+        sys.exit(1)
+    per = min(int(q.get("per_page", "30")), 100)
+    page = int(q.get("page", "1"))
+    chunk = [{k: v for k, v in r.items() if k not in ("jobs", "jobs_latest")}
+             for r in sc["runs"][(page - 1) * per: page * per]]
+    print(json.dumps({"total_count": len(sc["runs"]), "workflow_runs": chunk}))
+elif method == "GET" and path.startswith(f"{base}/actions/runs/") and path.endswith("/jobs"):
+    mid = path[len(f"{base}/actions/runs/"):-len("/jobs")]
+    if mid.endswith("/attempts/1"):
+        rid, jobs_key = mid[:-len("/attempts/1")], "jobs"
+    elif "/attempts/" in mid:
+        print(f"fake gh: only attempt 1 is served, got {mid}", file=sys.stderr)
+        sys.exit(1)
+    else:
+        rid, jobs_key = mid, "jobs_latest"
+    r = run_by_id(rid)
+    if int(rid) in sc.get("fail_jobs_for", []):
+        fail("jobs")
+    print(json.dumps({"total_count": 0, "jobs": r.get(jobs_key, r["jobs"])}))
+elif method == "GET" and path == f"{base}/pulls":
+    if "pulls" in sc.get("fail", []):
+        fail("pulls")
+    head = unquote(q.get("head", ""))
+    if q.get("state") != "all":
+        print("fake gh: pulls must be asked for state=all", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(sc.get("prs", {}).get(head, [])))
+elif method == "GET" and path == f"{base}/issues":
+    if "issues" in sc.get("fail", []):
+        fail("issues")
+    if q.get("state") != "all":
+        print("fake gh: issues must be asked for state=all", file=sys.stderr)
+        sys.exit(1)
+    paged(sc.get("issues", []))
+elif method == "POST" and path == f"{base}/issues":
+    if "post" in sc.get("fail", []):
+        fail("post")
+    with open(input_file) as f:
+        body = json.load(f)
+    if log:
+        with open(log + ".post.json", "w") as pf:
+            json.dump(body, pf)
+    print(json.dumps({"number": 999, "html_url": f"https://github.com/{sc['repo']}/issues/999"}))
+else:
+    print(f"fake gh: unexpected {method} {path}", file=sys.stderr)
+    sys.exit(1)
