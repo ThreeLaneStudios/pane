@@ -15,6 +15,40 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+
+# Mutant mode: bash scripts/tests/journeys-gate/run-tests.sh --mutants
+# Breaks one rule at a time in a copy of the gate or the runner and requires
+# this suite to fail for every one.
+if [ "${1:-}" = "--mutants" ]; then
+  MWORK="$(mktemp -d)"
+  trap 'rm -rf "$MWORK"' EXIT
+  killed=0; survived=0
+  mutate() { # <name> <GATE|RUNNER> <sed-expression>
+    local name="$1" kind="$2" expr="$3" src copy="$MWORK/$1.sh"
+    if [ "$kind" = "GATE" ]; then src="$REPO_ROOT/scripts/ci/journeys-gate.sh"; else src="$REPO_ROOT/scripts/ci/run-journeys-isolated.sh"; fi
+    sed -E "$expr" "$src" > "$copy"
+    if cmp -s "$src" "$copy"; then echo "  MUTANT NOT APPLIED: $name"; survived=$((survived + 1)); return; fi
+    if env "${kind}_UNDER_TEST=$copy" bash "$0" >/dev/null 2>&1; then
+      echo "  SURVIVED: $name"; survived=$((survived + 1))
+    else
+      echo "  killed:   $name"; killed=$((killed + 1))
+    fi
+  }
+  mutate "strict-ignores-flaked"          GATE   's/if \[ "\$flaked" -ne 0 \] \&\& \[ "\$STRICT" = "1" \]; then/if false; then/'
+  mutate "strict-ignores-missing-record"  GATE   's/if \[ "\$unverified" -ne 0 \] \&\& \[ "\$STRICT" = "1" \]; then/if false; then/'
+  mutate "missing-record-read-as-passed"  GATE   's/elif \[ "\$first_try_recorded" -ne 1 \]; then/elif false; then/'
+  mutate "failed-journey-not-fatal"       GATE   's/^if \[ "\$failed" -ne 0 \]; then$/if false; then/'
+  mutate "zero-journeys-passes"           GATE   's/if \[ "\$total" -eq 0 \]; then/if false; then/'
+  mutate "verdict-drops-the-step"         GATE   "s/broke at step '\\$\{step\}'/broke/"
+  mutate "flaked-not-labelled"            GATE   's/if \[ -n "\$first_fail_attempt" \]; then/if false; then/'
+  mutate "runner-never-saves-a-pass"      RUNNER 's/^( *)journeys_save_attempt_evidence "\$name" "\$attempt" passed$/\1:/'
+  mutate "runner-never-saves-a-failure"   RUNNER 's/^( *)journeys_save_attempt_evidence "\$name" "\$attempt" failed$/\1:/'
+  mutate "runner-seed-failure-unnamed"    RUNNER 's/failed seed$/failed/'
+  mutate "runner-keeps-stale-failure-json" RUNNER 's/^( *)rm -f "e2e\/journeys-output\/\$\{name\}\/failure\.json"$/\1:/'
+  echo "journeys-gate mutants: $killed killed, $survived survived"
+  [ "$survived" -eq 0 ]
+  exit $?
+fi
 GATE="${GATE_UNDER_TEST:-$REPO_ROOT/scripts/ci/journeys-gate.sh}"
 EVIDENCE="${EVIDENCE_UNDER_TEST:-$REPO_ROOT/scripts/ci/journeys-evidence.sh}"
 RUNNER="${RUNNER_UNDER_TEST:-$REPO_ROOT/scripts/ci/run-journeys-isolated.sh}"

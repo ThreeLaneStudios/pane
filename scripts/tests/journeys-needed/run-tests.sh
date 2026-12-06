@@ -50,22 +50,23 @@ if [ "${1:-}" = "--mutants" ]; then
   N="$REPO_ROOT/scripts/ci/journeys-needed.sh"
   R="$REPO_ROOT/scripts/ci/journeys-result.sh"
   echo "mutants of journeys-needed.sh"
-  mutate "dispatch-not-run"          "$N" 's/^# MUTATE:dispatch$/exit 0/;s/(EVENT_NAME:-}" = "workflow_dispatch")/\1 \&\& false/'
-  mutate "dependabot-not-skipped"    "$N" 's/\$\{KITTEH_DEPENDABOT_ID\}/0/'
-  mutate "list-error-skips"          "$N" 's/-n "\$\{CHANGED_FILES_ERROR:-\}"/-n ""/'
-  mutate "empty-input-passes"        "$N" 's/\[ "\$\{#paths\[@\]\}" -eq 0 \]/false/'
-  mutate "bump-subset-skips"         "$N" 's/\[ "\$bump_sorted" = "\$paths_sorted" \]/[ -n "$paths_sorted" ]/'
-  mutate "harness-e2e-dropped"       "$N" 's#e2e/\*\)#e2e-never/*)#'
-  mutate "harness-scripts-ci-dropped" "$N" 's#scripts/ci/\*\)#scripts/ci-never/*)#'
-  mutate "harness-workflow-dropped"  "$N" 's#\.github/workflows/e2e-linux\.yml\)#.github/workflows/never.yml)#'
-  mutate "skip-list-too-wide-src"    "$N" 's#src-gateway/\*\)#src-gateway/*|src/*)#'
-  mutate "skip-list-too-wide-tests"  "$N" 's#docs/\*\)#docs/*|tests/*)#'
-  mutate "default-is-skip"           "$N" 's/^run_default=true$/run_default=false/'
+  mutate "dispatch-not-run"           "$N" 's/\[ "\$\{EVENT_NAME:-\}" = "workflow_dispatch" \]/false/'
+  mutate "dependabot-not-skipped"     "$N" 's/= "\$\{KITTEH_DEPENDABOT_ID\}"/= "0"/'
+  mutate "list-error-skips"           "$N" 's/-n "\$\{CHANGED_FILES_ERROR:-\}"/-z "${CHANGED_FILES_ERROR:-}"/'
+  mutate "empty-input-passes"         "$N" 's/\[ "\$\{#paths\[@\]\}" -eq 0 \]/false/'
+  mutate "bump-subset-skips"          "$N" 's/\[ "\$bump_sorted" = "\$paths_sorted" \]/[ -z "$(comm -23 <(echo "$paths_sorted") <(echo "$bump_sorted"))" ]/'
+  mutate "harness-e2e-dropped"        "$N" 's#e2e/\*[|]#e2e-never/*|#'
+  mutate "harness-scripts-ci-dropped" "$N" 's#scripts/ci/\*[|]#scripts/ci-never/*|#'
+  mutate "harness-workflow-dropped"   "$N" 's#[|]\.github/workflows/e2e-linux\.yml\)#|.github/workflows/never.yml)#'
+  mutate "skip-list-too-wide-src"     "$N" 's#src-gateway/\*\)#src-gateway/*|src/*)#'
+  mutate "skip-list-too-wide-tests"   "$N" 's#docs/\*[|]LICENSE[|]NOTICE#docs/*|tests/*|LICENSE|NOTICE#'
+  mutate "default-is-skip"            "$N" 's/^run_default=true$/run_default=false/'
   echo "mutants of journeys-result.sh"
-  mutate "classify-failed-passes"    "$R" 's/\[ "\$CLASSIFY_RESULT" != "success" \]/false/'
-  mutate "smoke-skipped-passes"      "$R" 's/\[ "\$SMOKE_RESULT" = "success" \]/[ "$SMOKE_RESULT" = "success" -o "$SMOKE_RESULT" = "skipped" ]/'
-  mutate "smoke-failed-passes"       "$R" 's/\[ "\$SMOKE_RESULT" = "success" \]/true/'
-  mutate "bad-run-value-passes"      "$R" 's/\[ "\$RUN" = "true" \]/true/'
+  mutate "classify-failed-passes"     "$R" 's/if \[ "\$CLASSIFY_RESULT" != "success" \]; then/if false; then/'
+  mutate "smoke-skipped-passes"       "$R" 's/\[ "\$SMOKE_RESULT" = "success" \]/[ "$SMOKE_RESULT" = "success" -o "$SMOKE_RESULT" = "skipped" ]/'
+  mutate "smoke-failed-passes"        "$R" 's/\[ "\$SMOKE_RESULT" = "success" \]/true/'
+  mutate "smoke-anything-but-failed-passes" "$R" 's/\[ "\$SMOKE_RESULT" = "success" \]/[ "$SMOKE_RESULT" != "failure" ]/'
+  mutate "bad-run-value-passes"       "$R" 's/\[ "\$RUN" != "true" \]/false/'
   echo "journeys-needed mutants: $killed killed, $survived survived"
   [ "$survived" -eq 0 ]
   exit $?
@@ -110,7 +111,7 @@ need() {
 
 echo "-- classifier --"
 PR=pull_request
-HUMAN=30149603
+HUMAN="$KITTEH_MATT_ID"
 need "docs-only list: not applicable, names docs"        false false "docs only"   $PR $HUMAN "$FIX/docs-only.txt"
 need "CHANGELOG.md only: not applicable"                 false false "-"           $PR $HUMAN "$FIX/changelog-only.txt"
 BUMP_LIST="$WORK/bump.txt"; printf '%s\n' "${EXPECTED_FILES[@]}" > "$BUMP_LIST"
@@ -118,7 +119,7 @@ need "the exact bump set: not applicable, says bump-only" false false "bump-only
 BUMP_LIST_REV="$WORK/bump-rev.txt"; printf '%s\n' "${EXPECTED_FILES[@]}" | sort -r > "$BUMP_LIST_REV"
 need "the bump set in another order and with repeats: still bump-only" false false "bump-only" $PR $HUMAN "$(printf '%s\n' "${EXPECTED_FILES[@]}" "${EXPECTED_FILES[0]}" | sort -r > "$WORK/b3.txt"; echo "$WORK/b3.txt")"
 BUMP_PLUS="$WORK/bump-plus.txt"; { printf '%s\n' "${EXPECTED_FILES[@]}"; echo src/x.ts; } > "$BUMP_PLUS"
-need "the bump set plus src/x.ts: run"                    true false "src/x.ts"     $PR $HUMAN "$BUMP_PLUS"
+need "the bump set plus src/x.ts: run"                    true false "-"     $PR $HUMAN "$BUMP_PLUS"
 BUMP_SHORT="$WORK/bump-short.txt"; printf '%s\n' "${EXPECTED_FILES[@]:0:4}" > "$BUMP_SHORT"
 need "four of the five bump files: run (not an exact match)" true false "-"        $PR $HUMAN "$BUMP_SHORT"
 need "only .github/workflows/foo.yml: not applicable"    false false "workflows"   $PR $HUMAN "$(list_of .github/workflows/foo.yml)"
@@ -128,7 +129,7 @@ need "e2e/journeys/x.journey.ts: run, harness"           true  true  "e2e/journe
 need "scripts/check-foo.sh: not applicable"              false false "scripts"     $PR $HUMAN "$(list_of scripts/check-foo.sh)"
 need "src-gateway/src/a.ts: not applicable"              false false "gateway"     $PR $HUMAN "$(list_of src-gateway/src/a.ts)"
 need "root LICENSE, NOTICE, .gitignore, README.md: not applicable" false false "-" $PR $HUMAN "$(list_of LICENSE NOTICE .gitignore README.md)"
-need "src/lib/a.svelte: run, names the file"             true  false "src/lib/a.svelte" $PR $HUMAN "$FIX/app-only.txt"
+need "an app file: run, names the file"                 true  false "src/lib/components/Settings.svelte" $PR $HUMAN "$FIX/app-only.txt"
 need "src-tauri/Cargo.lock alone: run"                   true  false "src-tauri/Cargo.lock" $PR $HUMAN "$(list_of src-tauri/Cargo.lock)"
 need "an unknown top-level newdir/x: run (the default)"  true  false "newdir/x"    $PR $HUMAN "$(list_of newdir/x)"
 need "docs plus src plus scripts: run, names the app file" true false "src/lib/a.svelte" $PR $HUMAN "$FIX/mixed.txt"

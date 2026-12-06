@@ -80,3 +80,6 @@ test-results/
 # playwright-report/index.html; removed and ignored here so it can't
 # recur (f4bcbee already did the equivalent cleanup for test-results/).
 playwright-report/
+
+# #637: failed-attempt evidence kept by scripts/ci/journeys-evidence.sh. A run artifact, never source.
+e2e/journeys-attempts/

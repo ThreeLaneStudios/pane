@@ -171,25 +171,37 @@ def check(doc, text):
     if not all(f"secrets.{n}" in has for n in DOCS_SECRETS):
         err("smoke env HAS_DOCS_APP must be computed from both docs secrets")
     guard = "env.HAS_DOCS_APP == 'true'"
-    names = [str(s.get("name", "")) for s in smoke.get("steps") or []]
-    for s in smoke.get("steps") or []:
+    # Exactly these steps need the docs credentials or the checkout they make.
+    must_guard = (
+        "Mint paneapp-ai installation token", "Checkout paneapp-ai (release)", "Install paneapp-ai dependencies",
+        "Drop the generated docs page", "Build paneapp-ai", "Install Playwright Chromium",
+        "Serve the built paneapp-ai site", "Screenshot the real rendered", "Stop paneapp-ai preview server",
+        "Log paneapp-ai working-tree state",
+    )
+    steps = smoke.get("steps") or []
+    for prefix in must_guard:
+        hits = [s for s in steps if str(s.get("name", "")).startswith(prefix)]
+        if len(hits) != 1:
+            err(f"expected exactly one smoke step named {prefix!r}")
+        elif guard not in cond_of(hits[0]):
+            err(f"step needs the guard {guard}: {hits[0].get('name')}")
+    for s in steps:
+        name = str(s.get("name", ""))
         blob = yaml.safe_dump(s)
-        needs_site = ("paneapp-ai" in str(s.get("name", "")).lower() and "Upload" not in str(s.get("name", ""))) \
-            or "paneapp-ai-site" in blob or "paneapp-ai-token" in blob
-        if "Drop the generated docs page" in str(s.get("name", "")):
-            needs_site = True
-        if needs_site and guard not in cond_of(s):
-            err(f"step needs the guard {guard}: {s.get('name')}")
-        if guard in cond_of(s) and not needs_site and "paneapp-ai" not in blob and "Playwright Chromium" not in str(s.get("name")):
-            err(f"step is guarded but does not need the docs checkout: {s.get('name')}")
-        if "secrets." in blob and "create-github-app-token" not in str(s.get("uses", "")):
-            err(f"a secret is used outside the mint step: {s.get('name')}")
-    if not any("docs preview not run: no docs secrets" in str(s.get("run", "")) for s in smoke.get("steps") or []):
+        listed = any(name.startswith(p) for p in must_guard)
+        if guard in cond_of(s) and not listed:
+            err(f"step is guarded but is not one of the docs preview steps: {name}")
+        if ("paneapp-ai-site" in blob or "paneapp-ai-token" in blob) and not listed and "Upload" not in name:
+            err(f"step uses the docs checkout but is not guarded: {name}")
+        if re.search(r"\$\{\{\s*secrets\.", blob) and "create-github-app-token" not in str(s.get("uses", "")):
+            err(f"a secret is used outside the mint step: {name}")
+    if not any("docs preview not run: no docs secrets" in str(s.get("run", "")) and "HAS_DOCS_APP != 'true'" in cond_of(s)
+               for s in steps):
         err("a step must report 'docs preview not run: no docs secrets' when the secrets are absent")
     for n in DOCS_SECRETS:
         if text.count(f"secrets.{n}") > 2:
             err(f"secret {n} appears more than twice (env guard and mint step)")
-    if re.search(r"echo[^\n]*secrets\.", text):
+    if re.search(r"echo[^\n]*\$\{\{\s*secrets\.", text):
         err("a secret is echoed")
 
     # Actions: nothing new, and pinned stays pinned
