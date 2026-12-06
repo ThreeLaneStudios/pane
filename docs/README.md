@@ -16,3 +16,4 @@ Platform for organizing and managing digital assets, with active development bui
 elsewhere in the codebase (CHANGELOG, ADRs, inline comments) predate that removal and are
 kept verbatim as provenance — they are not meant to resolve to a live file. Real audits now
 live in PR and issue comments.
+<!-- #637 throwaway proof: docs-only line. -->
