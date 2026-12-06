@@ -30,6 +30,24 @@ EXISTING_USES = {
     "actions/upload-artifact@v4",
 }
 DOCS_SECRETS = ("DOCS_APP_CLIENT_ID", "DOCS_APP_PRIVATE_KEY")
+# #637 PR 3, decision 2a. The paneapp-ai docs preview depends on another repository (its
+# `release` branch, its credentials, its links), so on a pull request these steps must not
+# decide journeys-result: each one is `continue-on-error: true` with this id, and the report
+# step below turns a failure into a visible warning. "Stop paneapp-ai preview server" is not
+# listed: it ends in `|| true`, cannot fail, and stays as it was. No other smoke step may set
+# continue-on-error.
+NON_DECIDING = {
+    "Mint paneapp-ai installation token": "paneapp-ai-token",
+    "Checkout paneapp-ai (release)": "docs-checkout",
+    "Install paneapp-ai dependencies": "docs-install",
+    "Drop the generated docs page": "docs-drop-page",
+    "Build paneapp-ai": "docs-build",
+    "Install Playwright Chromium": "docs-playwright",
+    "Serve the built paneapp-ai site": "docs-serve",
+    "Screenshot the real rendered": "docs-screenshot",
+    "Log paneapp-ai working-tree state": "docs-tree-log",
+}
+REPORT_PREFIX = "Report a docs preview failure"
 
 
 def trigger_of(doc):
@@ -204,15 +222,58 @@ def check(doc, text):
     for s in steps:
         name = str(s.get("name", ""))
         blob = yaml.safe_dump(s)
-        listed = any(name.startswith(p) for p in must_guard)
+        listed = any(name.startswith(p) for p in must_guard + (REPORT_PREFIX,))
         if guard in cond_of(s) and not listed:
             err(f"step is guarded but is not one of the docs preview steps: {name}")
         if ("paneapp-ai-site" in blob or "paneapp-ai-token" in blob) and not listed and "Upload" not in name:
             err(f"step uses the docs checkout but is not guarded: {name}")
+        # Decision 2a: a step that needs the paneapp-ai credentials or checkout needs BOTH the
+        # guard and the non-deciding setting. The report step only reads outcomes.
+        needs_docs = ("paneapp-ai-site" in blob or "paneapp-ai-token" in blob
+                      or any(f"secrets.{n}" in blob for n in DOCS_SECRETS))
+        if needs_docs and not name.startswith(REPORT_PREFIX) and "Upload" not in name:
+            if guard not in cond_of(s):
+                err(f"step needs the paneapp-ai credentials but lacks the guard: {name}")
+            if s.get("continue-on-error") is not True:
+                err(f"step needs the paneapp-ai credentials but is not non-deciding (continue-on-error: true): {name}")
+        if s.get("continue-on-error") not in (None, False) and not any(name.startswith(p) for p in NON_DECIDING):
+            err(f"only the docs preview steps may set continue-on-error: {name}")
         if any(f"secrets.{n}" in blob for n in DOCS_SECRETS) and guard not in cond_of(s):
             err(f"a step references a docs secret but lacks the guard: {name}")
         if re.search(r"\$\{\{\s*secrets\.", blob) and "create-github-app-token" not in str(s.get("uses", "")):
             err(f"a secret is used outside the mint step: {name}")
+    if smoke.get("continue-on-error") not in (None, False):
+        err("the smoke job must not set continue-on-error")
+    for prefix, sid in NON_DECIDING.items():
+        hits = [s for s in steps if str(s.get("name", "")).startswith(prefix)]
+        if len(hits) == 1:
+            if hits[0].get("continue-on-error") is not True:
+                err(f"docs preview step must set continue-on-error: true: {hits[0].get('name')}")
+            if hits[0].get("id") != sid:
+                err(f"docs preview step must have id {sid}: {hits[0].get('name')}")
+    reports = [(i, s) for i, s in enumerate(steps) if str(s.get("name", "")).startswith(REPORT_PREFIX)]
+    gate_at = next((i for i, s in enumerate(steps) if s.get("id") == "gate"), None)
+    if len(reports) != 1:
+        err("smoke must have exactly one docs preview report step")
+    else:
+        at, rep = reports[0]
+        rblob2 = yaml.safe_dump(rep.get("env") or {})
+        if cond_of(rep) != "always() && env.HAS_DOCS_APP == 'true'":
+            err(f"the docs preview report step 'if' must be exactly: always() && env.HAS_DOCS_APP == 'true' (got {cond_of(rep)!r})")
+        if rep.get("continue-on-error") not in (None, False):
+            err("the docs preview report step must not set continue-on-error")
+        if gate_at is None or at > gate_at:
+            err("the docs preview report step must come before the gate step")
+        for sid in NON_DECIDING.values():
+            if f"steps.{sid}.outcome" not in rblob2:
+                err(f"the docs preview report step must read steps.{sid}.outcome")
+        run = str(rep.get("run", ""))
+        if "::warning title=Docs preview failed::" not in run:
+            err("the docs preview report step must emit a ::warning title=Docs preview failed:: annotation")
+        if "GITHUB_STEP_SUMMARY" not in run or "does not affect journeys-result" not in run:
+            err("the docs preview report step must write a step summary line saying it does not affect journeys-result")
+        if "${{" in run or "secrets." in yaml.safe_dump(rep):
+            err("the docs preview report step must hold no expression in its run block and no secret")
     if not any("docs preview not run: no docs secrets" in str(s.get("run", "")) and "HAS_DOCS_APP != 'true'" in cond_of(s)
                for s in steps):
         err("a step must report 'docs preview not run: no docs secrets' when the secrets are absent")
@@ -290,6 +351,45 @@ def mutants(doc, text):
     yield m("classify decide step sets pipefail after the pipe", pipefail_after_pipe)
     yield m("a docs preview step loses its guard", lambda d: [s.pop("if") for s in jobs(d)["smoke"]["steps"] if str(s.get("name", "")).startswith("Build paneapp-ai")])
     yield m("keyring job always runs", lambda d: jobs(d)["keyring-unlock-forced-lock"].pop("if"))
+
+    # decision 2a: the docs preview steps are non-deciding, and nothing else is
+    def smoke_steps(d):
+        return jobs(d)["smoke"]["steps"]
+
+    def step_named(d, prefix):
+        return [s for s in smoke_steps(d) if str(s.get("name", "")).startswith(prefix)][0]
+
+    for prefix in NON_DECIDING:
+        yield m(f"docs step loses continue-on-error: {prefix}", lambda d, p=prefix: step_named(d, p).pop("continue-on-error", None))
+    yield m("docs step loses its id", lambda d: step_named(d, "Build paneapp-ai").pop("id"))
+    for prefix in ("Run every journey", "Gate on every journey", "Stop paneapp-ai preview server",
+                   "Upload Pane process log", "Self-test the journey gate", "Run smoke e2e test"):
+        yield m(f"another smoke step gains continue-on-error: {prefix}",
+                lambda d, p=prefix: step_named(d, p).update({"continue-on-error": True}))
+    yield m("the smoke job gains continue-on-error", lambda d: jobs(d)["smoke"].update({"continue-on-error": True}))
+    yield m("a new docs step uses the token and is guarded but not non-deciding", lambda d: smoke_steps(d).append(
+        {"name": "Extra docs step", "if": "env.HAS_DOCS_APP == 'true'", "run": "echo ${{ steps.paneapp-ai-token.outputs.token }}"}))
+    yield m("a new docs step is non-deciding but not guarded", lambda d: smoke_steps(d).append(
+        {"name": "Build paneapp-ai again", "continue-on-error": True, "working-directory": "paneapp-ai-site", "run": "npm run build"}))
+    yield m("docs report step missing", lambda d: jobs(d)["smoke"].update(
+        {"steps": [s for s in smoke_steps(d) if not str(s.get("name", "")).startswith(REPORT_PREFIX)]}))
+    yield m("docs report step no longer reads the build outcome",
+            lambda d: step_named(d, REPORT_PREFIX)["env"].pop([k for k, v in step_named(d, REPORT_PREFIX)["env"].items() if "docs-build" in str(v)][0]))
+    yield m("docs report step loses its warning", lambda d: step_named(d, REPORT_PREFIX).update(
+        {"run": str(step_named(d, REPORT_PREFIX)["run"]).replace("::warning title=Docs preview failed::", "")}))
+    yield m("docs report step loses its summary line", lambda d: step_named(d, REPORT_PREFIX).update(
+        {"run": str(step_named(d, REPORT_PREFIX)["run"]).replace("does not affect journeys-result", "")}))
+    yield m("docs report step is not guarded", lambda d: step_named(d, REPORT_PREFIX).update({"if": "always()"}))
+    yield m("docs report step skipped on failure", lambda d: step_named(d, REPORT_PREFIX).update({"if": "env.HAS_DOCS_APP == 'true'"}))
+    yield m("docs report step sets continue-on-error", lambda d: step_named(d, REPORT_PREFIX).update({"continue-on-error": True}))
+
+    def report_after_gate(d):
+        steps = smoke_steps(d)
+        rep = [s for s in steps if str(s.get("name", "")).startswith(REPORT_PREFIX)][0]
+        steps.remove(rep)
+        steps.append(rep)
+
+    yield m("docs report step after the gate", report_after_gate)
 
 
 def main():
