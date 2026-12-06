@@ -47,7 +47,18 @@ pub struct ChatResponse {
 }
 
 /// AI Provider enum (used instead of trait objects to avoid State + async issues)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written below, NOT derived (#616): every credential field
+/// (`api_key` on Anthropic/OpenRouter/Venice, `token` on OpenClaw) must print
+/// as `"redacted"` — Matt's word, used literally — never its real value. A
+/// derive cannot do this; it has no concept of which field is a secret. Every
+/// non-secret field (`endpoint`, `base_url`, `runtime_ref`,
+/// `include_system_prompt`) and the variant name stay readable — a `Debug`
+/// that prints nothing is a different bug. `Clone`/`Serialize`/`Deserialize`
+/// are unaffected by this and remain derived. See
+/// `src-tauri/src/tests/test_ai_provider_debug_redaction.rs` for the
+/// regression test (captured failing against the derive before this fix).
+#[derive(Clone, Serialize, Deserialize)]
 pub enum AiProvider {
     Anthropic { api_key: String },
     OpenRouter { api_key: String },
@@ -72,6 +83,49 @@ pub enum AiProvider {
     /// `build_provider_for_runtime_type_from_snapshot`.
     Venice { api_key: String, include_system_prompt: bool },
     None,
+}
+
+/// Hand-written (#616) — see the enum's own doc comment above for why this
+/// cannot be a derive. Every branch mirrors the field layout above exactly;
+/// the credential field(s) in each print the literal word `redacted` in
+/// place of the real value (quoted, same `"..."` shape every other string
+/// field here already prints in, so a reader scanning the output sees one
+/// consistent field style, not a line that stands out as "different").
+impl std::fmt::Debug for AiProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AiProvider::Anthropic { api_key: _ } => f
+                .debug_struct("Anthropic")
+                .field("api_key", &"redacted")
+                .finish(),
+            AiProvider::OpenRouter { api_key: _ } => f
+                .debug_struct("OpenRouter")
+                .field("api_key", &"redacted")
+                .finish(),
+            AiProvider::Ollama { endpoint } => {
+                f.debug_struct("Ollama").field("endpoint", endpoint).finish()
+            }
+            AiProvider::OpenClaw {
+                base_url,
+                token: _,
+                runtime_ref,
+            } => f
+                .debug_struct("OpenClaw")
+                .field("base_url", base_url)
+                .field("token", &"redacted")
+                .field("runtime_ref", runtime_ref)
+                .finish(),
+            AiProvider::Venice {
+                api_key: _,
+                include_system_prompt,
+            } => f
+                .debug_struct("Venice")
+                .field("api_key", &"redacted")
+                .field("include_system_prompt", include_system_prompt)
+                .finish(),
+            AiProvider::None => f.write_str("None"),
+        }
+    }
 }
 
 /// Model information returned by fetch_available_models
