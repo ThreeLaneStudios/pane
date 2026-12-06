@@ -9,6 +9,7 @@
 # Run: bash scripts/tests/journeys-gate/run-tests.sh
 # Optional overrides, used to show the tests fail against a stub or a mutant:
 #   GATE_UNDER_TEST=/path/to/gate.sh  EVIDENCE_UNDER_TEST=/path/to/evidence.sh
+#   RUNNER_UNDER_TEST=/path/to/run-journeys-isolated.sh
 # =============================================================================
 set -uo pipefail
 
@@ -16,6 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 GATE="${GATE_UNDER_TEST:-$REPO_ROOT/scripts/ci/journeys-gate.sh}"
 EVIDENCE="${EVIDENCE_UNDER_TEST:-$REPO_ROOT/scripts/ci/journeys-evidence.sh}"
+RUNNER="${RUNNER_UNDER_TEST:-$REPO_ROOT/scripts/ci/run-journeys-isolated.sh}"
 FIX="$SCRIPT_DIR/fixtures"
 
 WORK="$(mktemp -d)"
@@ -40,6 +42,7 @@ new_tree() {
   : > "$T/journeys/alpha.journey.ts"
   : > "$T/journeys/beta.journey.ts"
   : > "$T/summary.md"
+  : > "$T/gh-output.txt"
 }
 # pass_journey <name>: leave the files a passing attempt leaves behind.
 pass_journey() {
@@ -66,7 +69,7 @@ run_gate() {
   GATE_OUT="$(
     JOURNEYS_DIR="$T/journeys" JOURNEYS_OUTPUT_DIR="$T/output" \
     JOURNEYS_ATTEMPTS_DIR="$T/attempts" JOURNEYS_STRICT="$1" \
-    GITHUB_STEP_SUMMARY="$T/summary.md" bash "$GATE" 2>&1
+    GITHUB_STEP_SUMMARY="$T/summary.md" GITHUB_OUTPUT="$T/gh-output.txt" bash "$GATE" 2>&1
   )"
   GATE_RC=$?
 }
@@ -135,6 +138,140 @@ fi
 new_tree g7; rm -f "$T/journeys"/*.journey.ts
 run_gate 0
 expect "zero journey files: exit 1, says no journeys found" 1 "no journey files found" "all 0 journeys passed"
+
+
+# --- gate, strict mode (#637 PR 2): fail closed when a record is missing ------------------
+# Without an attempt record the gate cannot tell a first-try pass from a pass
+# on a retry, so strict mode must not call it a pass.
+new_tree s1; pass_journey alpha; pass_journey beta
+run_gate 1
+expect "strict, passed journeys with NO attempt records: exit 1" 1 "no attempt record" "all 2 journeys passed"
+run_gate 0
+expect "non-strict, no attempt records: unchanged, exit 0" 0 "-" "no attempt record"
+
+new_tree s2; pass_journey alpha; pass_journey beta
+save alpha 2 passed; save beta 1 passed
+run_gate 1
+expect "strict, retried journey whose attempt 1 record is missing: exit 1, names alpha" 1 "alpha: no attempt record" "-"
+
+new_tree s3; pass_journey alpha; pass_journey beta
+save alpha 1 passed; save beta 1 passed
+echo 'not json' > "$T/attempts/beta/attempt1.json"
+run_gate 1
+expect "strict, an unreadable attempt record: exit 1, names beta" 1 "beta: no attempt record" "-"
+
+new_tree s4; pass_journey alpha; pass_journey beta
+save alpha 1 passed; save beta 1 passed
+run_gate 1
+expect "strict, every journey has a first-try record: exit 0" 0 "All 2 journeys passed on the first try" "-"
+if grep -qx 'verdict=All 2 journeys passed on the first try.' "$T/gh-output.txt"; then
+  ok "verdict output: all passed on the first try"
+else
+  bad "verdict output: all passed on the first try"
+fi
+
+new_tree s5; fail_live alpha; save alpha 1 failed; save alpha 2 failed
+pass_journey beta; save beta 1 passed
+run_gate 1
+if grep -qx "verdict=FAILED: alpha broke at step 'open-image-generation' on both attempts." "$T/gh-output.txt"; then
+  ok "verdict output: FAILED names the journey, the step, and both attempts"
+else
+  bad "verdict output: FAILED names the journey, the step, and both attempts"; cat "$T/gh-output.txt"
+fi
+[ "$(wc -l < "$T/gh-output.txt")" -eq 1 ] && ok "verdict output is one line" || bad "verdict output is one line"
+
+new_tree s6; fail_live alpha; save alpha 1 failed; rm -rf "$T/output/alpha"
+pass_journey alpha; save alpha 2 passed; pass_journey beta; save beta 1 passed
+run_gate 1
+if grep -qx "verdict=FLAKED: alpha failed step 'open-image-generation' on attempt 1 and passed on attempt 2. A retry is not a fix." "$T/gh-output.txt" && [ "$GATE_RC" -eq 1 ]; then
+  ok "strict FLAKED: red, and the verdict says the retry is not a fix"
+else
+  bad "strict FLAKED: red, and the verdict says the retry is not a fix"; cat "$T/gh-output.txt"
+fi
+
+# --- runner: its calls to journeys_save_attempt_evidence, run for real (#637 PR 2) -----------
+# Runs the real runner in a sandbox with stand-ins for the app, Playwright, and
+# cargo, then reads what it left on disk. Three journeys over five attempts:
+#   alpha  attempt 1 fails at 'open-image-generation', attempt 2 passes
+#   beta   passes on attempt 1
+#   gamma  attempt 1 fails at 'first-step', attempt 2 fails in the seed step
+SB="$WORK/runner-sandbox"
+rm -rf "$SB"; mkdir -p "$SB/e2e/journeys" "$SB/scripts/ci" "$SB/src-tauri" "$SB/bin" "$SB/plan"
+for n in zzr-alpha zzr-beta zzr-gamma; do : > "$SB/e2e/journeys/$n.journey.ts"; done
+echo '{}' > "$SB/e2e/journeys/seed-requirements.json"
+: > "$SB/e2e/journeys/validate-seed-requirements.ts"
+cp "$RUNNER" "$SB/scripts/ci/run-journeys-isolated.sh"
+cp "$EVIDENCE" "$SB/scripts/ci/journeys-evidence.sh"
+# One line per attempt, in the order the runner makes them.
+cat > "$SB/plan/queue" <<'PLAN'
+fail:open-image-generation
+pass
+pass
+fail:first-step
+seed-fail
+PLAN
+# cargo stand-in: the seed step. Takes the next planned line for this attempt.
+cat > "$SB/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+q="$SANDBOX/plan/queue"
+line="$(head -n 1 "$q")"; tail -n +2 "$q" > "$q.next"; mv "$q.next" "$q"
+echo "$line" > "$SANDBOX/plan/current"
+[ "$line" != "seed-fail" ]
+STUB
+# npx stand-in: the Playwright run. Writes what the real journey would write.
+cat > "$SB/bin/npx" <<'STUB'
+#!/usr/bin/env bash
+file="${@: -1}"; name="$(basename "$file" .journey.ts)"
+line="$(cat "$SANDBOX/plan/current")"
+out="e2e/journeys-output/$name"; mkdir -p "$out"
+case "$line" in
+  pass) echo '{}' > "$out/manifest.json" ;;
+  fail:*) step="${line#fail:}"
+          printf '{"step":"%s"}\n' "$step" > "$out/failure.json"
+          printf 'png' > "$out/FAILED-$step.png"
+          rm -f "$out/manifest.json" ;;
+esac
+exit 0
+STUB
+# app stand-in: creates the socket the runner waits for, then idles.
+cat > "$SB/bin/pane" <<'STUB'
+#!/usr/bin/env bash
+: > "$SOCKET_PATH"
+exec sleep 300
+STUB
+chmod +x "$SB/bin/cargo" "$SB/bin/npx" "$SB/bin/pane"
+if [ -e /tmp/pane.pid ]; then
+  bad "runner: /tmp/pane.pid exists; refusing to run the runner test over a real app's pid file"
+else
+  RUN_OUT="$(cd "$SB" && SANDBOX="$SB" PATH="$SB/bin:$PATH" PANE_BIN="$SB/bin/pane" SOCKET_PATH="$SB/pane.sock" \
+    PANE_TEST_MODE=1 PANE_TEST_ROOT="$SB/test-root" PANE_TEST_DB="$SB/test-root/test.db" \
+    bash scripts/ci/run-journeys-isolated.sh 2>&1)"
+  RUN_RC=$?
+  rm -f /tmp/pane.pid /tmp/pane-test-zzr-*-attempt*.log
+  A="$SB/e2e/journeys-attempts"
+  rec() { # <journey> <attempt> <field>
+    node -e "try{const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));process.stdout.write(String(j[process.argv[2]]))}catch(e){}" "$A/$1/attempt$2.json" "$3"
+  }
+  [ "$RUN_RC" -eq 1 ] && ok "runner: exits 1 because one journey failed every attempt" || { bad "runner: exits 1 because one journey failed every attempt (exit $RUN_RC)"; echo "$RUN_OUT" | tail -20; }
+  [ "$(rec zzr-alpha 1 outcome)/$(rec zzr-alpha 1 step)" = "failed/open-image-generation" ] \
+    && ok "runner: alpha attempt 1 recorded as failed at its step" || bad "runner: alpha attempt 1 recorded as failed at its step"
+  [ -f "$A/zzr-alpha/attempt1/FAILED-open-image-generation.png" ] && [ -f "$A/zzr-alpha/attempt1/failure.json" ] \
+    && ok "runner: alpha attempt 1 screenshot and failure.json kept" || bad "runner: alpha attempt 1 screenshot and failure.json kept"
+  [ "$(rec zzr-alpha 2 outcome)" = "passed" ] && ok "runner: alpha attempt 2 recorded as passed" || bad "runner: alpha attempt 2 recorded as passed"
+  [ ! -e "$SB/e2e/journeys-output/zzr-alpha/failure.json" ] && ok "runner: alpha's live failure.json was cleared for the passing attempt" || bad "runner: alpha's live failure.json was cleared for the passing attempt"
+  [ "$(rec zzr-beta 1 outcome)" = "passed" ] && [ ! -e "$A/zzr-beta/attempt2.json" ] \
+    && ok "runner: beta recorded one passing attempt and no second" || bad "runner: beta recorded one passing attempt and no second"
+  [ "$(rec zzr-gamma 1 step)" = "first-step" ] && [ "$(rec zzr-gamma 2 step)" = "seed" ] && [ "$(rec zzr-gamma 2 outcome)" = "failed" ] \
+    && ok "runner: gamma attempt 2 (seed failure) recorded its own step, not attempt 1's" || bad "runner: gamma attempt 2 (seed failure) recorded its own step, not attempt 1's"
+  [ ! -e "$A/zzr-gamma/attempt2/failure.json" ] && ok "runner: the seed-failure attempt copied no stale failure.json" || bad "runner: the seed-failure attempt copied no stale failure.json"
+  # The same tree through the real gate, strict: alpha is FLAKED, gamma FAILED.
+  GATE_RUN="$(cd "$SB" && JOURNEYS_STRICT=1 bash "$GATE" 2>&1)"; GATE_RUN_RC=$?
+  if [ "$GATE_RUN_RC" -eq 1 ] && grep -qF "zzr-alpha: FLAKED" <<<"$GATE_RUN" && grep -qF "zzr-gamma: no manifest.json" <<<"$GATE_RUN"; then
+    ok "runner output through the gate: alpha FLAKED, gamma FAILED, beta passed"
+  else
+    bad "runner output through the gate: alpha FLAKED, gamma FAILED, beta passed"; echo "$GATE_RUN" | sed 's/^/    /'
+  fi
+fi
 
 # --- gate: the script is not a no-op --------------------------------------------------------
 if [ ! -s "$GATE" ] || ! grep -q "FLAKED" "$GATE"; then

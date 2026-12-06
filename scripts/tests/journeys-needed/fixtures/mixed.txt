@@ -1,0 +1,3 @@
+docs/spec/testing.md
+src/lib/a.svelte
+scripts/check-foo.sh
