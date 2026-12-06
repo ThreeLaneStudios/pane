@@ -3,7 +3,7 @@
 # core-paths.sh -- sensitive ("core") paths, one list for Kitteh
 # =============================================================================
 # Part of ThreeLaneStudios/pane-tester-panel#36. This is the only copy of the
-# sensitive-path list (it began as the list in the retired reed-gate.yml, plus
+# sensitive-path list (it began as the list in the retired Reed gate workflow, plus
 # CLAUDE.md and .claude/). The gate test pins the 35 entries, so changing the
 # list means changing scripts/tests/kitteh-gate/run-tests.sh in the same PR.
 #

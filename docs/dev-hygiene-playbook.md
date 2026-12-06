@@ -314,7 +314,7 @@ Every change passes through these gates in order. Skipping a gate = high risk of
 | Frontend tests | **Mechanical (CI)** | `ci.yml` - required status check | PR blocked, can't merge |
 | E2E tests (Playwright Tier 1) | **Discipline** | Quinn runs before DMG, Brit asks before delivery | Process failure - missed bugs reach Matt |
 | UX-flow exercise (Gate 4b) | **Discipline** | Brit exercises user flows in dev build for UI PRs before requesting label | Process failure - wiring bugs reach Matt (incident: cascade-UX PRs #885/#889 passed Reed 3x, broke in production each time) |
-| Reed code review | **Mechanical (CI)** | `reed-gate.yml` - requires `reed-reviewed` label (matt-only, #627) | PR blocked; label can only be applied by Matt after reading Reed's PR comments |
+| Kitteh code review | **Mechanical (CI)** | `kitteh-gate.yml` - requires Kitteh's approval on the latest commit and the `kitteh-reviewed` label added after it (matt-only, #627) | PR blocked; label can only be applied by Matt after reading Kitteh's PR comment |
 | No-symptom-fixes | **Discipline** | Removed from pre-build script (#3243, PR D2), was `ROOT_CAUSE_CONFIRMED=1`, honor-system even when present | No mechanical prompt; pure honor-system |
 | Build approval | **Discipline** | Removed from pre-build script (#3243, PR D2), was `BUILD_APPROVED_BY=matt`, honor-system even when present. The tag push is now the approval point. | No mechanical prompt; pure honor-system |
 | Matt verification | **Discipline** | Issue close rule - closes on merge via `Fixes #X`; Matt/Brit reopens on a failed live test | Process failure - a failed fix stays closed unreported |
@@ -587,8 +587,8 @@ What's machine-enforced (survives compaction) vs. discipline (requires agent mem
 | Tests must pass before merge | **Machine** | CI required status checks |
 | Spec must be updated with code | **Machine** | CI workflow (`spec-first.yml`) - `spec-skip` blocked on core behavioral paths; must update `docs/spec/` |
 | Changelog updated with source changes | **Machine** | CI workflow (`spec-first.yml`) - path-based restrictions on `src/`, `src-tauri/src/` |
-| Reed reviews core system changes | **Machine** | CI workflow (`reed-gate.yml`) - 13 core paths (incl. `.github/workflows/`) require `reed-reviewed` label (matt-only). No skip mechanism. |
-| `reed-reviewed` label is matt-only | **Machine** | CI workflow (`label-gate.yml`) - auto-removes label if applied by non-Matt |
+| Kitteh audits every PR except bump-only and Dependabot | **Machine** | CI workflow (`kitteh-gate.yml`) - requires Kitteh's approval on the latest commit and the `kitteh-reviewed` label (matt-only) added after it. No skip mechanism. |
+| `kitteh-reviewed` label is matt-only | **Machine** | CI workflow (`label-gate.yml`) - auto-removes label if applied by non-Matt |
 | Identity separation (no shared credentials) | **Structural + Machine** | Separate GitHub accounts; no cross-auth; label gate enforces |
 | PR links an issue | **Structural** | PR template with required fields |
 | ADR checkbox on PRs | **Structural** | PR template |
@@ -618,7 +618,7 @@ What's machine-enforced (survives compaction) vs. discipline (requires agent mem
 
 Every action on the repo is traceable to a specific identity:
 
-| Actor | GitHub account | Role | Can apply `reed-reviewed`? |
+| Actor | GitHub account | Role | Can apply `kitteh-reviewed`? |
 |-------|---------------|------|---------------------------|
 | Matt | `matthewcarano` | Owner, approver, final gate | ✅ Yes (only Matt) |
 | Brit | `britfreed` | Coordinator, issue management, docs | ❌ No |

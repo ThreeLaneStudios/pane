@@ -6,8 +6,8 @@ would fail review is catchable in five minutes with this list.
 
 A recipe fails review if the answer to any item below is yes (or, for items
 marked otherwise, if the check does not come back clean). Review happens
-before merge; the record of a passed review is the `reed-reviewed` label,
-applied by a maintainer.
+before merge; the record of a passed review is the `kitteh-reviewed` label,
+applied by a maintainer after Kitteh, the audit agent, approves.
 
 ## The checklist
 

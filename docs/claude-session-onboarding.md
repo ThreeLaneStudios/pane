@@ -112,7 +112,7 @@ Matt routes between them. Do not try to do Brit's job. You don't have her repo a
 - Tests green (mechanical, CI required)
 - Spec updated or path-based skip justified (mechanical, CI required)
 - CHANGELOG entry (mechanical, CI required)
-- Reed review of core paths (mechanical — `reed-reviewed` label, Matt-only after CI #627)
+- Kitteh audit of every PR except bump-only and Dependabot (mechanical — `kitteh-gate`: Kitteh's approval on the latest commit, then the `kitteh-reviewed` label, Matt-only after CI #627)
 - Matt verification (discipline — only Matt closes issues)
 
 **Red lines (never do these, even if asked):**
@@ -142,7 +142,7 @@ Matt routes between them. Do not try to do Brit's job. You don't have her repo a
 
 **Identity separation (2026-04-22):**
 - Every actor has their own GitHub account. No cross-authentication. Ever.
-- `reed-reviewed` label is Matt-only, CI-enforced (#627).
+- `kitteh-reviewed` label is Matt-only, CI-enforced (#627).
 
 **Launch-blocking (decided 2026-04-23):**
 - §5.14 transcript archive migration + deep-search wiring — both launch-blocking. They're coupled; one without the other is incoherent.

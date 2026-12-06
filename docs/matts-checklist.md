@@ -37,8 +37,8 @@
 
 1. **CI must be green** — you can't merge if checks fail (enforced).
 2. **Read the PR description** — does the change make sense? Does it match what you asked for?
-3. **Check for Reed's PR comments** — Reed posts diff review findings directly on the PR. Read them before applying labels. If Reed hasn't commented yet, don't apply `reed-reviewed`. Pre-audits of issues don't count — only review of the actual diff.
-4. **Apply `reed-reviewed` label yourself** — only you can do this (enforced by CI, #627). Brit cannot apply it. This is how you sign off on the architecture review.
+3. **Check for Kitteh's PR comment** — Kitteh posts its audit of the diff directly on the PR. Read it before applying the label. If Kitteh hasn't approved the latest commit, don't apply `kitteh-reviewed`. Pre-audits of issues don't count — only review of the actual diff.
+4. **Apply `kitteh-reviewed` label yourself** — only you can do this (enforced by CI, #627). Brit cannot apply it. Add it after Kitteh's approval on the latest commit; a label added earlier does not count. This is how you sign off on the architecture review.
 5. **Approve** based on Reed's review + CI green + the change matches what you asked for. Ask Brit to explain if unsure.
 
   > **Why This Exists (2026-04-22):** Brit applied `reed-reviewed` to PRs #625 and #626 without Reed reviewing the actual diffs — three times in one day. The label was meaningless when anyone could apply it. Now it's matt-only: you read Reed's comments, you decide if the review is sufficient, you apply the label.
@@ -58,7 +58,7 @@
 
 1. **Token audit** — Review all GitHub PATs, API keys, and service credentials. Revoke anything unused. Confirm each token is scoped to the correct account and minimum permissions.
 2. **Identity audit** — Confirm Brit, Stia, Reed each authenticate only as their own GitHub accounts. No cross-identity access.
-3. **Gate audit** — Verify matt-only gates still work: try applying `reed-reviewed` as a non-Matt account, confirm it's rejected.
+3. **Gate audit** — Verify matt-only gates still work: try applying `kitteh-reviewed` as a non-Matt account, confirm it's rejected.
 
   > **Why This Exists (2026-04-22):** Identity collapse went undetected from initial setup (Feb 6) until Apr 22 — 2.5 months. Quarterly checks catch this class of slow-moving structural risk.
 
