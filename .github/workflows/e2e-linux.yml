@@ -20,15 +20,12 @@ name: E2E — Linux Smoke (plumbing proof)
 # Deliberately a NEW file, not an edit to e2e.yml -- e2e.yml stays
 # self-hosted/macOS/workflow_dispatch-only per its own RCE note.
 #
-# docs/spec/testing.md §25.13 says journeys do not run on ordinary pull
-# requests. The pull_request trigger below is scoped to this workflow
-# file's own path AND the e2e/ directory (journeys, helpers, test setup)
-# -- so this PR (and PR 480 round 2, a helper-only change) can prove
-# itself green (or honestly red) before merge without a manual
-# workflow_dispatch, and so can any future PR that touches a journey, a
-# shared helper, or the test config. Ordinary PRs that touch neither this
-# file nor e2e/** still don't trigger this workflow at all -- it is not a
-# general PR trigger and does not violate §25.13's rule.
+# #637 PR 2: this workflow now always starts on a pull request (no `paths:`
+# filter), and a `classify` job (scripts/ci/journeys-needed.sh) decides from
+# the changed files whether the journeys need to run. App changes run them;
+# docs-only, bump-only, and Dependabot pull requests do not. The last job,
+# `journeys-result`, always runs and always reports, so the one check name
+# never sits pending. See docs/spec/testing.md §25.13 for the rule.
 #
 # #470 PR 4: this same job now also runs the first journey
 # (e2e/journeys/create-an-agent.journey.ts) against the same already-
@@ -46,16 +43,86 @@ name: E2E — Linux Smoke (plumbing proof)
 on:
   workflow_dispatch:
   pull_request:
-    paths:
-      - '.github/workflows/e2e-linux.yml'
-      - 'e2e/**'
 
 permissions:
   contents: read
 
+# One run per pull request. A newer push cancels the older, slower run on the
+# same pull request. Hand-started runs are keyed on the run id, so they never
+# cancel each other.
+concurrency:
+  group: e2e-linux-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  smoke:
+  # #637 PR 2: decides whether the journeys need to run. Runs first, on every
+  # trigger. The self-test runs before the decision, so a broken classifier
+  # turns this job (and so journeys-result) red instead of silently skipping.
+  classify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      harness: ${{ steps.decide.outputs.harness }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: PyYAML is available (the workflow shape test parses YAML)
+        run: python3 -c "import yaml" || bash scripts/ci/apt-install.sh python3-yaml
+
+      - name: Self-test the classifier, the result gate, and this workflow's shape
+        run: bash scripts/tests/journeys-needed/run-tests.sh
+
+      # The changed list comes from git, against the pull request's own base
+      # commit (so a pull request stacked on another branch is judged on its
+      # own changes). --no-renames lists both the old and the new path of a
+      # rename, so moving a file out of src/ still counts as a src/ change. If
+      # the list cannot be read, the classifier is told, and it says "run the
+      # journeys". It never turns a failure to read into a skip.
+      - name: Decide whether the journeys need to run
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # `run:` without `shell:` is `bash -e {0}`, which has no pipefail, so
+        # the pipe into tee would report tee's status and hide a classifier
+        # that exits 1. pipefail is set in the script (not `shell: bash`) so
+        # the guarantee is visible next to the pipe and the shape test can
+        # check it there.
+        run: |
+          set -euo pipefail
+          CHANGED_FILES_ERROR=""
+          : > "$RUNNER_TEMP/changed-files.txt"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$BASE_SHA" || true
+            fi
+            if ! git diff --name-only --no-renames "${BASE_SHA}...${HEAD_SHA}" > "$RUNNER_TEMP/changed-files.txt"; then
+              CHANGED_FILES_ERROR="git diff failed"
+              : > "$RUNNER_TEMP/changed-files.txt"
+            fi
+          fi
+          export CHANGED_FILES_ERROR
+          bash scripts/ci/journeys-needed.sh < "$RUNNER_TEMP/changed-files.txt" | tee -a "$GITHUB_OUTPUT"
+
+  smoke:
+    needs: [classify]
+    # Runs only when the classifier says so, by its explicit positive answer.
+    if: needs.classify.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      verdict: ${{ steps.gate.outputs.verdict }}
+    env:
+      # True only when both docs credentials exist. Forks and Dependabot runs
+      # have none, so the paneapp-ai docs preview steps below are skipped there
+      # and the journeys still run and still decide the result. Only whether a
+      # secret is empty is computed here; a secret's value is never printed.
+      HAS_DOCS_APP: ${{ secrets.DOCS_APP_CLIENT_ID != '' && secrets.DOCS_APP_PRIVATE_KEY != '' }}
     # #598: raised from 20 to 30 -- the branch's slowest completed `smoke`
     # run so far is 9m31s (run 47176208701), more than double of which is
     # still under the old 20min budget on paper, but a slow apt mirror (the
@@ -746,6 +813,7 @@ jobs:
       # `permission-pull-requests` requested -- this job never opens a
       # PR against paneapp-ai (that's a later PR per the brief).
       - name: Mint paneapp-ai installation token (scoped, read-only, ephemeral)
+        if: env.HAS_DOCS_APP == 'true'
         id: paneapp-ai-token
         uses: actions/create-github-app-token@v3
         with:
@@ -755,6 +823,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout paneapp-ai (release) -- private repo, App-token auth, read-only, ephemeral
+        if: env.HAS_DOCS_APP == 'true'
         uses: actions/checkout@v4
         with:
           repository: ThreeLaneStudios/paneapp-ai
@@ -764,6 +833,7 @@ jobs:
           persist-credentials: false
 
       - name: Install paneapp-ai dependencies
+        if: env.HAS_DOCS_APP == 'true'
         working-directory: paneapp-ai-site
         run: npm ci
 
@@ -776,6 +846,7 @@ jobs:
       # the new 6 (entirely different naming schemes), so a plain copy
       # here is safe and doesn't silently clobber anything.
       - name: Drop the generated docs page + images into the paneapp-ai checkout
+        if: env.HAS_DOCS_APP == 'true'
         run: |
           cp e2e/docs-template-output/creating-an-agent/+page.svelte \
             paneapp-ai-site/src/routes/docs/creating-an-agent/+page.svelte
@@ -789,6 +860,7 @@ jobs:
       # step, not skipped. A broken link anywhere on the site (not just
       # this new page) fails this step and therefore this job.
       - name: Build paneapp-ai (npm run build -- includes short-link validation)
+        if: env.HAS_DOCS_APP == 'true'
         working-directory: paneapp-ai-site
         run: npm run build
 
@@ -799,6 +871,7 @@ jobs:
       # this step. Scoped to chromium only (not the full browser matrix)
       # since this step only ever screenshots one page in one browser.
       - name: Install Playwright Chromium (screenshot tool for the real-site build only)
+        if: env.HAS_DOCS_APP == 'true'
         run: npx playwright install --with-deps chromium
 
       # vite preview serves the actual `npm run build` output (adapter-
@@ -807,6 +880,7 @@ jobs:
       # this same file's existing "Start mock Ollama"/"Start Pane"
       # steps above rather than a fixed sleep.
       - name: Serve the built paneapp-ai site
+        if: env.HAS_DOCS_APP == 'true'
         working-directory: paneapp-ai-site
         run: |
           npm run preview -- --port 4321 --host 127.0.0.1 > /tmp/paneapp-ai-preview.log 2>&1 &
@@ -831,6 +905,7 @@ jobs:
       # journey's screenshots (this isn't journey code, but the same
       # "wait for a real signal, not a clock" preference applies).
       - name: Screenshot the real rendered /docs/creating-an-agent page
+        if: env.HAS_DOCS_APP == 'true'
         run: |
           mkdir -p e2e/docs-template-output/creating-an-agent/site-screenshot
           npx playwright screenshot \
@@ -841,7 +916,7 @@ jobs:
             e2e/docs-template-output/creating-an-agent/site-screenshot/creating-an-agent-rendered.png
 
       - name: Stop paneapp-ai preview server
-        if: always()
+        if: always() && env.HAS_DOCS_APP == 'true'
         run: kill "$(cat /tmp/paneapp-ai-preview.pid)" 2>/dev/null || true
 
       # Belt-and-suspenders, matching the task's own explicit requirement:
@@ -853,7 +928,7 @@ jobs:
       # the actual guarantee is structural: no step anywhere in this file
       # runs `git commit`/`git push`/`gh pr create` against paneapp-ai-site).
       - name: Log paneapp-ai working-tree state (never committed/pushed)
-        if: always()
+        if: always() && env.HAS_DOCS_APP == 'true'
         working-directory: paneapp-ai-site
         run: git status --porcelain || true
 
@@ -1027,15 +1102,47 @@ jobs:
       # failure) rather than this step itself being skipped by the
       # default `if: success()`.
       - name: Gate on every journey's own result (§25.13 rule 13/20 -- the real per-journey signal, read and finally acted on)
+        id: gate
         if: always()
-        # #637 PR 1: the decision itself now lives in scripts/ci/journeys-gate.sh
-        # (self-tested above). It still fails the job when a journey has no
-        # manifest.json, and now also labels a journey that passed only on a
-        # retry as FLAKED. JOURNEYS_STRICT=0 keeps FLAKED from failing the job
-        # in this PR; a later PR turns it on.
+        # #637 PR 2: strict mode is on. A journey that failed any attempt turns
+        # the job red even when a later attempt passed (FLAKED), and so does a
+        # passed journey with no first-try attempt record (UNVERIFIED, fail
+        # closed). The retry stays only so the summary can tell "broke" from
+        # "flaked". The gate also writes its one-line verdict to
+        # $GITHUB_OUTPUT, which the journeys-result job reports.
         env:
-          JOURNEYS_STRICT: "0"
+          JOURNEYS_STRICT: "1"
         run: bash scripts/ci/journeys-gate.sh
+
+      # Said plainly when the docs credentials are absent (forks, Dependabot).
+      # The journeys above still ran and still decide the result.
+      - name: Report that the docs preview did not run
+        if: always() && env.HAS_DOCS_APP != 'true'
+        run: |
+          echo "docs preview not run: no docs secrets"
+          printf '### Docs preview\n\ndocs preview not run: no docs secrets. The journeys ran and decide the result.\n' >> "$GITHUB_STEP_SUMMARY"
+
+  # #637 PR 2: the one check that always reports. It runs after classify and
+  # smoke whatever happened to them (if: always()), so it can never be left
+  # pending, and it fails closed: see scripts/ci/journeys-result.sh. Nothing in
+  # this PR makes it a required check.
+  journeys-result:
+    name: journeys-result
+    needs: [classify, smoke]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report the journeys result
+        env:
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          RUN: ${{ needs.classify.outputs.run }}
+          REASON: ${{ needs.classify.outputs.reason }}
+          SMOKE_RESULT: ${{ needs.smoke.result }}
+          SMOKE_VERDICT: ${{ needs.smoke.outputs.verdict }}
+        run: bash scripts/ci/journeys-result.sh
 
   # #598 rework: PERMANENT CI proof that the fresh-keyring-per-attempt
   # mechanism works, replacing `keyring-unlock-proof` (Matt's ruling 4)
@@ -1070,6 +1177,11 @@ jobs:
   # Independent of the `smoke` job above: no frontend build, no Xvfb, no
   # Pane launch -- only the Rust seed step and a real Secret Service.
   keyring-unlock-forced-lock:
+    # #637 PR 2: same cost as before. It ran only when e2e/** or this file
+    # changed; now it runs when the classifier says the harness changed (e2e/,
+    # scripts/ci/, this file) and on a hand-started run.
+    needs: [classify]
+    if: needs.classify.outputs.harness == 'true'
     runs-on: ubuntu-latest
     # #598: raised from 15 to 35 -- the branch's slowest COMPLETED run of
     # this job is 14m21s (run 47176208701, conclusion "failure" from the

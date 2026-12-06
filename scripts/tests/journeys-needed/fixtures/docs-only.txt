@@ -1,0 +1,2 @@
+docs/spec/testing.md
+docs/guide/intro.md
