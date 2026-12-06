@@ -218,11 +218,10 @@ def label_rule(api, cfg, repo, number, names_now, t_k):
 
 def decide(api, cfg, repo, number):
     """Return (passed, [messages]). Raises GateError when it cannot decide."""
-    _, sha, _ = read_pr(api, repo, number)
+    pr, sha, _ = read_pr(api, repo, number)
     names = changed_names(api, repo, number)
     if is_bump_only(names, cfg["bump_files"]):
         return True, ["PASS: bump-only PR (changed files equal the bump allowlist exactly)"]
-    pr, _, _ = read_pr(api, repo, number)
     if need_int(pr, ["user", "id"], "PR author id") == cfg["dependabot_id"]:
         return True, ["PASS: PR author is the Dependabot bot (matched by id); it keeps its own audit"]
 

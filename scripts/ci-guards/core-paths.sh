@@ -2,9 +2,10 @@
 # =============================================================================
 # core-paths.sh -- sensitive ("core") paths, one list for Kitteh
 # =============================================================================
-# Part of ThreeLaneStudios/pane-tester-panel#36 (PR 2). This is the list
-# from reed-gate.yml (CORE_PATHS) plus CLAUDE.md and .claude/ (Matt's ruling 4).
-# reed-gate.yml keeps its own copy until the cutover PR removes it.
+# Part of ThreeLaneStudios/pane-tester-panel#36. This is the only copy of the
+# sensitive-path list (it began as the list in the retired reed-gate.yml, plus
+# CLAUDE.md and .claude/). The gate test pins the 35 entries, so changing the
+# list means changing scripts/tests/kitteh-gate/run-tests.sh in the same PR.
 #
 # kitteh-gate does NOT use this list to decide (every PR except bump-only
 # needs the gate). Kitteh's audit reads it to choose the strict model
