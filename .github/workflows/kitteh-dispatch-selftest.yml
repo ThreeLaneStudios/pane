@@ -1,0 +1,34 @@
+name: CI - Kitteh Dispatch Self-Test
+
+# ThreeLaneStudios/pane-tester-panel#36, PR 4. Runs the kitteh-dispatch tests
+# on the PR's own code, so a change to the dispatcher, its workflow or its
+# tests proves itself here. (kitteh-dispatch.yml runs from main, so it cannot
+# do this.) Also re-runs the kitteh-gate tests, because decide.py shares code
+# with gate.py.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  kitteh-dispatch-selftest:
+    name: kitteh-dispatch tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The static workflow test parses YAML.
+      - name: PyYAML is available
+        run: python3 -c "import yaml" || sudo apt-get install -y python3-yaml
+
+      - name: Run the kitteh-dispatch tests
+        run: bash scripts/tests/kitteh-dispatch/run-tests.sh
+
+      - name: Run the kitteh-gate tests
+        run: bash scripts/tests/kitteh-gate/run-tests.sh

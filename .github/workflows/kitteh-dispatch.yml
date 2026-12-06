@@ -1,0 +1,88 @@
+name: CI - Kitteh Dispatch
+
+# ThreeLaneStudios/pane-tester-panel#36, PR 4. Starts the Kitteh audit (the
+# private kitteh.yml workflow in ThreeLaneStudios/pane-tester-panel) when a PR
+# is opened, reopened, pushed to, or marked ready, for the two authors on the
+# automatic list only. Drafts, bump-only PRs and everyone else are skipped.
+#
+# pull_request_target runs THIS file from main, so a PR cannot edit it. It
+# checks out the base branch only and never runs PR code. The decision step
+# holds only the workflow's own read-only token. Only after it prints the
+# explicit signal dispatch=true does a later step mint a dispatch-only app
+# token (Actions: write on pane-tester-panel, nothing else) from the secrets
+# of the `kitteh-dispatch` Environment (main only) and make one REST call.
+# No PR-controlled string (title, branch name, body, label) is ever placed in
+# a shell: the PR number goes through env and is checked to be digits.
+#
+# Needs: this file added to the repo's Actions policy for pull_request_target
+# (GitHub blocks it in public repos otherwise; it fails at startup, no log).
+#
+# Decision logic: scripts/kitteh-dispatch/decide.py (tests:
+# scripts/tests/kitteh-dispatch/). Ids: scripts/ci-guards/kitteh-gate-config.sh.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# One run per PR. A push supersedes the older run.
+concurrency:
+  group: kitteh-dispatch-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  kitteh-dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: kitteh-dispatch
+    steps:
+      # No ref given: for pull_request_target this is the base branch.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Decide
+        id: decide
+        run: |
+          set -euo pipefail
+          source scripts/ci-guards/kitteh-gate-config.sh
+          python3 -I scripts/kitteh-dispatch/decide.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+
+      # Runs only on the explicit positive signal, never merely because the
+      # decide step did not fail.
+      - name: Mint a dispatch-only token
+        id: app-token
+        if: steps.decide.outputs.dispatch == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.KITTEH_DISPATCH_APP_ID }}
+          private-key: ${{ secrets.KITTEH_DISPATCH_PRIVATE_KEY }}
+          owner: ThreeLaneStudios
+          repositories: pane-tester-panel
+          permission-actions: write
+
+      - name: Start the Kitteh audit
+        if: steps.decide.outputs.dispatch == 'true'
+        run: |
+          set -euo pipefail
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "PR_NUMBER is not digits only; not dispatching" >&2
+            exit 1
+          fi
+          echo "dispatching for $PR_NUMBER"
+          gh api -X POST \
+            repos/ThreeLaneStudios/pane-tester-panel/actions/workflows/kitteh.yml/dispatches \
+            -f ref=main \
+            -f "inputs[pr]=$PR_NUMBER" \
+            -f inputs[post]=true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}

@@ -20,6 +20,12 @@
 export KITTEH_BOT_ID=365321989
 # The only person whose kitteh-reviewed label counts (matthewcarano).
 export KITTEH_MATT_ID=30149603
+# britfreed. With Matt, one of the two authors whose PRs Kitteh starts on
+# automatically (kitteh-dispatch.yml, pane-tester-panel#36 PR 4).
+export KITTEH_BRIT_ID=277487856
+# Authors (numeric ids, space separated) whose PRs start a Kitteh run
+# automatically. Everyone else, Dependabot and forks included, is a manual run.
+export KITTEH_AUTO_AUTHOR_IDS="${KITTEH_MATT_ID} ${KITTEH_BRIT_ID}"
 # dependabot[bot]. Its PRs are exempt (matched by id, never by login).
 export KITTEH_DEPENDABOT_ID=49699333
 # The status context Kitteh posts, and the exact label name Matt applies.
