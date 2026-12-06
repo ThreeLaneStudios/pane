@@ -5,7 +5,9 @@
  * Harness: source-level assertions, matching the established pattern for
  * this file (see `Settings.categoryRefresh.test.ts`'s doc comment —
  * `Settings.svelte` requires the full Tauri window context and is 5000+
- * lines; no test in this directory renders it via `render()`).
+ * lines; no test in this directory renders it via `render()`, except
+ * `Settings.rosterBeforeNetwork.test.ts` (#635), which stubs the stores
+ * that need a real `window`).
  */
 
 import { describe, it, expect } from 'vitest';

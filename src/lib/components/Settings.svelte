@@ -416,6 +416,12 @@
   // 1 extends §39.2's own "per-feature provider, no key field" shape to
   // those two sections instead of each re-fetching its own copy).
   let settingsConnections = $state<RuntimeConnectionInfo[]>([]);
+  // #635: false until the roster read above has settled (either way). The
+  // image generation Provider row shows neither the dropdown nor its
+  // "Connect OpenRouter or Venice" message while this is false -- an empty
+  // `settingsConnections` means "not loaded yet" until then, not "nothing
+  // connected".
+  let settingsConnectionsLoaded = $state(false);
   // Compile-time known universe (§39.1: OpenRouter + Venice, PR 2 adds the
   // latter); mirrors the backend's `IMAGE_CAPABLE_PROVIDER_TYPES`.
   const IMAGE_CAPABLE_PROVIDER_TYPES = ['openrouter', 'venice'];
@@ -903,6 +909,22 @@
   
   // === AI FUNCTIONS ===
   async function loadAiConfig() {
+    // #635: the connected-providers roster is a local read
+    // (`ai_list_runtime_connections`), so it is loaded FIRST, in its own
+    // try, before anything below that goes to the network (the provider's
+    // model list, the Ollama probe, the Smart Features and Semantic Search
+    // model lists -- each can take up to its 30 s connect timeout). It used
+    // to be loaded last, so one slow call left every per-feature provider
+    // picker empty, and a connected user was told to "Connect OpenRouter or
+    // Venice".
+    try {
+      settingsConnections = await listRuntimeConnections();
+    } catch (e) {
+      console.warn('Failed to load provider connections:', e);
+    } finally {
+      settingsConnectionsLoaded = true;
+    }
+
     try {
       const config = await api.aiLoadConfig();
       provider = config.provider || 'none';
@@ -1152,8 +1174,9 @@
       // Load Image generation settings (§39.2, #3161 PR 1). Both keys are
       // null until the user picks (no default chosen on their behalf) —
       // reading absence as '' here is display-only, never written back as
-      // a choice. The connections roster drives the provider dropdown's
-      // filter; the model list is fetched lazily below, only when a
+      // a choice. The connections roster (loaded at the top of this
+      // function, #635) drives the provider dropdown's filter; the model
+      // list is fetched lazily below, only when a
       // provider was already picked (mirrors `handleSsProviderChange` ->
       // `loadEmbeddingModels()` — no fetch on mount for the model list).
       try {
@@ -1161,8 +1184,6 @@
         if (igProviderResult) igProvider = igProviderResult;
         const igModelResult = await invoke('get_ai_setting', { key: 'image_model' }) as string | null;
         if (igModelResult) igModel = igModelResult;
-
-        settingsConnections = await listRuntimeConnections();
 
         if (igProvider) {
           await loadImageModels();
@@ -3337,7 +3358,10 @@
                 <div class="form-row-sublabel">Only connected providers that offer image models are listed. Connect OpenRouter or Venice to generate images.</div>
               </div>
               <div class="form-row-right" style="flex:1;max-width:300px">
-                {#if igProviderOptions.length === 0}
+                {#if !settingsConnectionsLoaded}
+                  <!-- #635: roster not read yet; say nothing rather than
+                       wrongly claim no provider is connected. -->
+                {:else if igProviderOptions.length === 0}
                   <div style="flex:1;font-size:13px;color:rgba(255,255,255,0.3);padding:8px 12px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.05);border-radius:6px">
                     Connect OpenRouter or Venice to generate images.
                   </div>
