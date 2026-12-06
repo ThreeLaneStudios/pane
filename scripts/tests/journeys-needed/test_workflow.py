@@ -12,7 +12,9 @@ structure; text matching is limited to single run blocks and the list of
 `uses:` references.
 """
 import copy
+import os
 import re
+import subprocess
 import sys
 
 import yaml
@@ -48,6 +50,13 @@ NON_DECIDING = {
     "Log paneapp-ai working-tree state": "docs-tree-log",
 }
 REPORT_PREFIX = "Report a docs preview failure"
+# #637 PR 4. Anything an author of a pull request controls. None of it may sit inside a `run:` block in any
+# job; values reach a script through `env:`, and the comment is built only from the gate's own verdict.
+PR_CONTROLLED = re.compile(
+    r"\$\{\{[^}]*(github\.event\.(pull_request|head_commit|commits|pusher|issue|comment|review|workflow_run)"
+    r"|github\.head_ref|github\.ref_name|github\.event\.ref)"
+)
+RESULT_PERMISSIONS = {"contents": "read", "pull-requests": "write"}
 
 
 def trigger_of(doc):
@@ -101,9 +110,24 @@ def check(doc, text):
             err(f"job {need} is missing")
     if errs and any("is missing" in e for e in errs):
         return errs
+    # #637 PR 4: only journeys-result may widen its token, to post the one comment. Everything else
+    # keeps the top-level contents: read. A job-level block replaces the top-level one, so
+    # journeys-result repeats contents: read for its checkout.
     for jid, job in jobs.items():
-        if "permissions" in job:
-            err(f"job {jid} must not set its own permissions")
+        perms = job.get("permissions")
+        if jid == "journeys-result":
+            if perms != RESULT_PERMISSIONS:
+                err(f"journeys-result permissions must be exactly {RESULT_PERMISSIONS} (got {perms!r})")
+        elif perms is not None:
+            err(f"job {jid} must not set its own permissions (only journeys-result has pull-requests: write)")
+        if jid != "journeys-result" and isinstance(perms, dict) and perms.get("pull-requests") == "write":
+            err(f"only journeys-result may have pull-requests: write, not {jid}")
+    if isinstance(doc.get("permissions"), dict) and doc["permissions"].get("pull-requests"):
+        err("the top-level permissions must not grant pull-requests")
+    for jid, job in jobs.items():
+        for s in job.get("steps") or []:
+            if PR_CONTROLLED.search(str(s.get("run", ""))):
+                err(f"a run block in job {jid} holds a pull-request-controlled expression: {s.get('name')}")
 
     classify, smoke, result, keyring = (jobs[k] for k in ("classify", "smoke", "journeys-result", "keyring-unlock-forced-lock"))
 
@@ -164,13 +188,71 @@ def check(doc, text):
         err("journeys-result must not set continue-on-error")
     rsteps = result.get("steps") or []
     rblob = yaml.safe_dump(rsteps)
-    if "scripts/ci/journeys-result.sh" not in rblob:
-        err("journeys-result must run scripts/ci/journeys-result.sh")
+    # #637 PR 4: decide first and record its outcome (it cannot fail the job itself), then the
+    # comment step (cannot fail the job), then a last step that re-asserts the decision.
+    decide_s = [s for s in rsteps if "scripts/ci/journeys-result.sh" in str(s.get("run", ""))]
+    comment_s = [s for s in rsteps if "scripts/ci/journeys-comment.sh" in str(s.get("run", ""))]
+    if len(decide_s) != 1 or len(comment_s) != 1:
+        err("journeys-result must run journeys-result.sh once and journeys-comment.sh once")
+    else:
+        d, c = decide_s[0], comment_s[0]
+        di, ci = rsteps.index(d), rsteps.index(c)
+        fi = len(rsteps) - 1
+        final = rsteps[fi]
+        if d.get("id") != "decide":
+            err("the journeys-result decision step must have id: decide")
+        if d.get("continue-on-error") is not True:
+            err("the decision step must set continue-on-error: true so it records its outcome and the final step decides the job")
+        if "if" in d and cond_of(d) != "always()":
+            err("the decision step may only use 'if: always()'")
+        if c.get("id") != "comment":
+            err("the comment step must have id: comment")
+        if c.get("continue-on-error") is not True:
+            err("the comment step must set continue-on-error: true so it cannot fail the job")
+        if cond_of(c) != "always()":
+            err(f"the comment step 'if' must be exactly always() (got {cond_of(c)!r})")
+        if not di < ci < fi:
+            err("order must be: decision step, then comment step, then the final assert step")
+        if final is c or final is d or "journeys-comment.sh" in str(final.get("run", "")):
+            err("the last step must be the assert step, not the decision or comment step")
+        else:
+            if cond_of(final) != "always()":
+                err(f"the final assert step 'if' must be exactly always() (got {cond_of(final)!r})")
+            if final.get("continue-on-error") not in (None, False):
+                err("the final assert step must not set continue-on-error")
+            if "steps.decide.outcome" not in str((final.get("env") or {}).get("DECISION_OUTCOME", "")):
+                err("the final assert step must read DECISION_OUTCOME from steps.decide.outcome")
+            frun = str(final.get("run", ""))
+            # Behaviour, not text: only a success outcome may leave the job green.
+            for outcome, want_zero in (("success", True), ("failure", False), ("skipped", False), ("cancelled", False), ("", False)):
+                try:
+                    rc = subprocess.run(["bash", "-e", "-c", frun], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "DECISION_OUTCOME": outcome},
+                                        capture_output=True, text=True, timeout=20).returncode
+                except Exception as e:  # noqa: BLE001
+                    err(f"the final assert step could not be run: {e}")
+                    break
+                if (rc == 0) != want_zero:
+                    err(f"the final assert step must {'pass' if want_zero else 'fail'} when the decision outcome is {outcome!r} (exit {rc})")
+        if "steps.decide.outcome" not in str((c.get("env") or {}).get("DECISION_OUTCOME", "")):
+            err("the comment step must read DECISION_OUTCOME from steps.decide.outcome")
+        if str((c.get("env") or {}).get("GH_TOKEN", "")).replace(" ", "") != "${{github.token}}":
+            err("the comment step must use GH_TOKEN: ${{ github.token }} and nothing else")
+        for k, expr in (("RUN", "needs.classify.outputs.run"), ("SMOKE_RESULT", "needs.smoke.result"),
+                        ("SMOKE_VERDICT", "needs.smoke.outputs.verdict")):
+            if expr not in str((c.get("env") or {}).get(k, "")):
+                err(f"the comment step must read {k} from {expr}")
+    if "secrets." in rblob:
+        err("journeys-result must use no secret (the comment uses github.token)")
     for s in rsteps:
-        if s.get("continue-on-error") not in (None, False):
-            err("no journeys-result step may set continue-on-error")
-        if "if" in s and cond_of(s) not in ("always()",):
-            err("a journeys-result step may only use 'if: always()'")
+        uses = str(s.get("uses", ""))
+        if uses and not uses.startswith("actions/checkout@"):
+            err(f"journeys-result may only use actions/checkout, not {uses}")
+        if not uses and s not in decide_s + comment_s and s is not (rsteps[-1] if rsteps else None):
+            err(f"journeys-result has a step that is not checkout, decision, comment, or the final assert: {s.get('name')}")
+        if s.get("continue-on-error") not in (None, False) and s not in decide_s + comment_s:
+            err("only the decision and comment steps of journeys-result may set continue-on-error")
+        if "pull_request.title" in yaml.safe_dump(s) or "head_ref" in yaml.safe_dump(s):
+            err(f"journeys-result must not read the pull request title or branch name: {s.get('name')}")
     renv = {}
     for s in rsteps:
         renv.update(s.get("env") or {})
@@ -336,7 +418,12 @@ def mutants(doc, text):
     yield m("docs guard computed from one secret", lambda d: jobs(d)["smoke"]["env"].update({"HAS_DOCS_APP": "${{ secrets.DOCS_APP_CLIENT_ID != '' }}"}))
     yield m("retry count set in the workflow", lambda d: None, text + "\n# JOURNEY_MAX_ATTEMPTS: 5\n")
     yield m("expression in a classify run block", lambda d: jobs(d)["classify"]["steps"].append({"run": "echo ${{ github.event.pull_request.title }}"}))
-    yield m("job level permissions widened", lambda d: jobs(d)["journeys-result"].update({"permissions": {"pull-requests": "write"}}))
+    yield m("smoke gains pull-requests: write", lambda d: jobs(d)["smoke"].update({"permissions": {"contents": "read", "pull-requests": "write"}}))
+    yield m("classify gains pull-requests: write", lambda d: jobs(d)["classify"].update({"permissions": {"contents": "read", "pull-requests": "write"}}))
+    yield m("top-level permissions gain pull-requests", lambda d: d["permissions"].update({"pull-requests": "write"}))
+    yield m("journeys-result loses pull-requests: write", lambda d: jobs(d)["journeys-result"].update({"permissions": {"contents": "read"}}))
+    yield m("journeys-result loses contents: read", lambda d: jobs(d)["journeys-result"].update({"permissions": {"pull-requests": "write"}}))
+    yield m("journeys-result gains a third permission", lambda d: jobs(d)["journeys-result"]["permissions"].update({"issues": "write"}))
     yield m("concurrency not per pull request", lambda d: d.update({"concurrency": {"group": "e2e", "cancel-in-progress": True}}))
     def drop_pipefail(d):
         for s in jobs(d)["classify"]["steps"]:
@@ -395,6 +482,35 @@ def mutants(doc, text):
         steps.append(rep)
 
     yield m("docs report step after the gate", report_after_gate)
+
+    # #637 PR 4: the comment can never decide journeys-result
+    def rsteps(d):
+        return jobs(d)["journeys-result"]["steps"]
+
+    def rstep(d, needle):
+        return [s for s in rsteps(d) if needle in str(s.get("run", ""))][0]
+
+    yield m("comment step may fail the job", lambda d: rstep(d, "journeys-comment.sh").pop("continue-on-error"))
+    yield m("comment step skipped when the decision fails", lambda d: rstep(d, "journeys-comment.sh").pop("if"))
+    yield m("comment step only on success", lambda d: rstep(d, "journeys-comment.sh").update({"if": "success()"}))
+    yield m("decision step can fail the job itself", lambda d: rstep(d, "journeys-result.sh").pop("continue-on-error"))
+    yield m("decision step loses its id", lambda d: rstep(d, "journeys-result.sh").pop("id"))
+    yield m("final assert step removed", lambda d: rsteps(d).pop())
+    yield m("final assert step is not last", lambda d: rsteps(d).append({"name": "Extra", "run": "echo hi"}))
+    yield m("comment step moved after the final assert", lambda d: (lambda c: (rsteps(d).remove(c), rsteps(d).append(c)))(rstep(d, "journeys-comment.sh")))
+    yield m("comment step moved before the decision", lambda d: (lambda c: (rsteps(d).remove(c), rsteps(d).insert(1, c)))(rstep(d, "journeys-comment.sh")))
+    yield m("final assert always passes", lambda d: rsteps(d)[-1].update({"run": "true"}))
+    yield m("final assert passes on skipped", lambda d: rsteps(d)[-1].update({"run": 'if [ "$DECISION_OUTCOME" = failure ]; then exit 1; fi'}))
+    yield m("final assert reads the wrong outcome", lambda d: rsteps(d)[-1]["env"].update({"DECISION_OUTCOME": "${{ steps.comment.outcome }}"}))
+    yield m("final assert skipped on failure", lambda d: rsteps(d)[-1].pop("if"))
+    yield m("final assert is non-deciding", lambda d: rsteps(d)[-1].update({"continue-on-error": True}))
+    yield m("comment step uses a different token", lambda d: rstep(d, "journeys-comment.sh")["env"].update({"GH_TOKEN": "${{ secrets.SOME_PAT }}"}))
+    yield m("comment step reads the pull request title in run", lambda d: rstep(d, "journeys-comment.sh").update({"run": 'bash scripts/ci/journeys-comment.sh "${{ github.event.pull_request.title }}"'}))
+    yield m("comment step reads the branch name in run", lambda d: rstep(d, "journeys-comment.sh").update({"run": 'echo ${{ github.head_ref }}'}))
+    yield m("a smoke run block reads the pull request title", lambda d: jobs(d)["smoke"]["steps"].append({"name": "x", "run": "echo ${{ github.event.pull_request.title }}"}))
+    yield m("a keyring run block reads the pull request body", lambda d: jobs(d)["keyring-unlock-forced-lock"]["steps"].append({"name": "x", "run": "echo ${{ github.event.pull_request.body }}"}))
+    yield m("journeys-result gains a third-party action", lambda d: rsteps(d).insert(1, {"uses": "someone/else@v1"}))
+    yield m("pull_request_target as the trigger key", lambda d: (lambda on: on.update({"pull_request_target": {}}))(d["on"] if "on" in d else d[True]))
 
 
 def main():
