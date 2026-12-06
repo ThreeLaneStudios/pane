@@ -71,7 +71,7 @@ jobs:
           fetch-depth: 0
 
       - name: PyYAML is available (the workflow shape test parses YAML)
-        run: python3 -c "import yaml" || sudo apt-get install -y python3-yaml
+        run: python3 -c "import yaml" || bash scripts/ci/apt-install.sh python3-yaml
 
       - name: Self-test the classifier, the result gate, and this workflow's shape
         run: bash scripts/tests/journeys-needed/run-tests.sh
@@ -89,7 +89,13 @@ jobs:
           PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # `run:` without `shell:` is `bash -e {0}`, which has no pipefail, so
+        # the pipe into tee would report tee's status and hide a classifier
+        # that exits 1. pipefail is set in the script (not `shell: bash`) so
+        # the guarantee is visible next to the pipe and the shape test can
+        # check it there.
         run: |
+          set -euo pipefail
           CHANGED_FILES_ERROR=""
           : > "$RUNNER_TEMP/changed-files.txt"
           if [ "$EVENT_NAME" = "pull_request" ]; then

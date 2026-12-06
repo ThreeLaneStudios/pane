@@ -300,7 +300,8 @@ else
   [ ! -e "$A/zzr-gamma/attempt2/failure.json" ] && ok "runner: the seed-failure attempt copied no stale failure.json" || bad "runner: the seed-failure attempt copied no stale failure.json"
   # The same tree through the real gate, strict: alpha is FLAKED, gamma FAILED.
   GATE_RUN="$(cd "$SB" && JOURNEYS_STRICT=1 bash "$GATE" 2>&1)"; GATE_RUN_RC=$?
-  if [ "$GATE_RUN_RC" -eq 1 ] && grep -qF "zzr-alpha: FLAKED" <<<"$GATE_RUN" && grep -qF "zzr-gamma: no manifest.json" <<<"$GATE_RUN"; then
+  if [ "$GATE_RUN_RC" -eq 1 ] && grep -qF "zzr-alpha: FLAKED" <<<"$GATE_RUN" && grep -qF "zzr-gamma: no manifest.json" <<<"$GATE_RUN" \
+     && grep -qF "zzr-beta: passed" <<<"$GATE_RUN"; then
     ok "runner output through the gate: alpha FLAKED, gamma FAILED, beta passed"
   else
     bad "runner output through the gate: alpha FLAKED, gamma FAILED, beta passed"; echo "$GATE_RUN" | sed 's/^/    /'
