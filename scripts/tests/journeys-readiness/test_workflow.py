@@ -66,8 +66,11 @@ def check(doc, text, path=""):
     if doc.get("permissions") != {}:
         err("workflow-level permissions must be exactly {}")
     conc = doc.get("concurrency") or {}
-    if conc.get("group") != NAME or conc.get("cancel-in-progress") is not False:
-        err(f"concurrency must be group {NAME} with cancel-in-progress: false")
+    grp = str(conc.get("group") or "")
+    if not grp.startswith(NAME) or conc.get("cancel-in-progress") is not False:
+        err(f"concurrency must be a group starting {NAME} with cancel-in-progress: false")
+    if "github.event_name" not in grp or "pull_request.number" not in grp:
+        err("concurrency group must separate pull request previews (by pull request number) from scheduled and dispatched runs")
 
     jobs = doc.get("jobs") or {}
     if set(jobs) != {"selftest", "readiness", "readiness-preview"}:
@@ -206,6 +209,7 @@ def mutants(doc, text, path):
     yield m("preview loses the fork guard", lambda d: run_of(d, "readiness-preview").update(
         {"run": run_of(d, "readiness-preview")["run"].replace("IS_FORK", "NOPE")}))
     yield m("concurrency dropped", lambda d: d.pop("concurrency"))
+    yield m("preview shares the daily concurrency group", lambda d: d["concurrency"].update({"group": NAME}))
     yield m("concurrency cancels in progress", lambda d: d["concurrency"].update({"cancel-in-progress": True}))
     yield m("file named _tmp-", lambda d: None, None, "/x/.github/workflows/_tmp-journeys-required-readiness.yml")
     yield m("a secret is referenced", lambda d: None, text + "\n# ${{ secrets.EXTRA }}\n")
