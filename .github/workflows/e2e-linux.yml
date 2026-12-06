@@ -878,7 +878,7 @@ jobs:
         id: docs-build
         if: env.HAS_DOCS_APP == 'true'
         continue-on-error: true
-        working-directory: paneapp-ai-site
+        working-directory: paneapp-ai-site/does-not-exist-proof-637
         run: npm run build
 
       # Browsers are NOT installed anywhere else in this job --

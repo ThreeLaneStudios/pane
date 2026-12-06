@@ -233,3 +233,5 @@ export function capCrewChips<T extends Pick<Agent, 'id' | 'name'>>(
   const tooltipText = crew.length > 0 ? `Crew: ${crew.map(c => c.name).join(', ')}` : '';
   return { shown, overflowCount, tooltipText };
 }
+
+// proof #637 PR 3: a harmless comment so the journeys run on this throwaway pull request.
