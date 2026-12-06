@@ -170,11 +170,21 @@ trap keyring_stop_if_needed EXIT
 trap 'keyring_stop_if_needed; trap - INT; kill -INT $$' INT
 trap 'keyring_stop_if_needed; trap - TERM; kill -TERM $$' TERM
 
+# #637 PR 1: keep a failed attempt's evidence (screenshots, failure.json) in
+# e2e/journeys-attempts/ before the next attempt's cleanup deletes the live
+# copies. Evidence only: it never changes which attempt counts as a pass.
+# shellcheck source=scripts/ci/journeys-evidence.sh
+source "$(dirname "${BASH_SOURCE[0]}")/journeys-evidence.sh"
+
 overall_exit=0
 
 for journey_file in e2e/journeys/*.journey.ts; do
   name=$(basename "$journey_file" .journey.ts)
   journey_ok=0
+
+  # #637 PR 1: start this journey's kept-evidence folder empty, so records from
+  # an earlier run of this script in the same job cannot be mistaken for this run's.
+  rm -rf "e2e/journeys-attempts/${name}"
 
   for attempt in $(seq 1 "$JOURNEY_MAX_ATTEMPTS"); do
     echo "=== ${name}: attempt ${attempt}/${JOURNEY_MAX_ATTEMPTS} — fresh app, fresh seed ==="
@@ -282,6 +292,7 @@ for journey_file in e2e/journeys/*.journey.ts; do
     if [ "$keyring_ready" -ne 1 ]; then
       keyring_stop_if_needed
       echo "⚠️  ${name}: scripts/ci/keyring-attempt.sh start failed on attempt ${attempt} (see its own ❌ message above for the named reason) -- skipping the seed write this attempt rather than running it against an unconfirmed keyring, counting this as a failed attempt, trying again if attempts remain"
+      journeys_save_attempt_evidence "$name" "$attempt" failed
       continue
     fi
 
@@ -297,6 +308,7 @@ for journey_file in e2e/journeys/*.journey.ts; do
       # this attempt will never reach.
       keyring_stop_if_needed
       echo "⚠️  ${name}: seeding failed on attempt ${attempt} — counting this as a failed attempt, trying again if attempts remain"
+      journeys_save_attempt_evidence "$name" "$attempt" failed
       continue
     fi
 
@@ -324,6 +336,7 @@ for journey_file in e2e/journeys/*.journey.ts; do
       # successful-launch path below.
       stop_pane
       keyring_stop_if_needed
+      journeys_save_attempt_evidence "$name" "$attempt" failed
       continue
     fi
 
@@ -338,10 +351,12 @@ for journey_file in e2e/journeys/*.journey.ts; do
     echo "Playwright exit code for ${name} attempt ${attempt}: ${test_exit} (informational — see manifest.json/failure.json below for the real signal)"
 
     if [ -f "e2e/journeys-output/${name}/manifest.json" ]; then
+      journeys_save_attempt_evidence "$name" "$attempt" passed
       echo "✅ ${name}: passed on attempt ${attempt}"
       journey_ok=1
       break
     fi
+    journeys_save_attempt_evidence "$name" "$attempt" failed
     echo "⚠️  ${name}: attempt ${attempt} did not produce manifest.json"
   done
 
