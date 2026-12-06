@@ -106,6 +106,22 @@ def check(doc, text):
         err("classify must pass the numeric author id (github.event.pull_request.user.id)")
     if "scripts/tests/journeys-needed/run-tests.sh" not in cblob:
         err("classify must run the classifier and result self-test before deciding")
+    # The decide step pipes the classifier into tee. Without pipefail the pipe
+    # reports tee's status, so a classifier that exits 1 would leave classify
+    # green. The step must enable pipefail (set -o pipefail, or set -eo
+    # pipefail and so on) on a line before the first line that has a pipe.
+    decide = [s for s in csteps if s.get("id") == "decide"]
+    if len(decide) != 1:
+        err("classify must have exactly one step with id: decide")
+    else:
+        lines = str(decide[0].get("run", "")).splitlines()
+        pipe_at = next((i for i, l in enumerate(lines) if re.search(r"\s\|\s", l) and not l.lstrip().startswith("#")), None)
+        pf_at = next((i for i, l in enumerate(lines)
+                      if re.match(r"^\s*set\s+(-\w+\s+)*-[A-Za-z]*o\s+pipefail\b", l)), None)
+        if pipe_at is None:
+            err("the classify decide step is expected to pipe the classifier into tee")
+        elif pf_at is None or pf_at > pipe_at:
+            err("the classify decide step must enable pipefail before the line that pipes the classifier")
     checkout = [s for s in csteps if str(s.get("uses", "")).startswith("actions/checkout@")]
     if len(checkout) != 1 or str((checkout[0].get("with") or {}).get("fetch-depth")) != "0":
         err("classify must check out with fetch-depth: 0")
@@ -193,6 +209,8 @@ def check(doc, text):
             err(f"step is guarded but is not one of the docs preview steps: {name}")
         if ("paneapp-ai-site" in blob or "paneapp-ai-token" in blob) and not listed and "Upload" not in name:
             err(f"step uses the docs checkout but is not guarded: {name}")
+        if any(f"secrets.{n}" in blob for n in DOCS_SECRETS) and guard not in cond_of(s):
+            err(f"a step references a docs secret but lacks the guard: {name}")
         if re.search(r"\$\{\{\s*secrets\.", blob) and "create-github-app-token" not in str(s.get("uses", "")):
             err(f"a secret is used outside the mint step: {name}")
     if not any("docs preview not run: no docs secrets" in str(s.get("run", "")) and "HAS_DOCS_APP != 'true'" in cond_of(s)
@@ -257,6 +275,20 @@ def mutants(doc, text):
     yield m("expression in a classify run block", lambda d: jobs(d)["classify"]["steps"].append({"run": "echo ${{ github.event.pull_request.title }}"}))
     yield m("job level permissions widened", lambda d: jobs(d)["journeys-result"].update({"permissions": {"pull-requests": "write"}}))
     yield m("concurrency not per pull request", lambda d: d.update({"concurrency": {"group": "e2e", "cancel-in-progress": True}}))
+    def drop_pipefail(d):
+        for s in jobs(d)["classify"]["steps"]:
+            if s.get("id") == "decide":
+                s["run"] = re.sub(r"(?m)^\s*set .*pipefail.*\n", "", s["run"])
+
+    def pipefail_after_pipe(d):
+        for s in jobs(d)["classify"]["steps"]:
+            if s.get("id") == "decide":
+                body = re.sub(r"(?m)^\s*set .*pipefail.*\n", "", s["run"])
+                s["run"] = body + "set -euo pipefail\n"
+
+    yield m("classify decide step loses pipefail", drop_pipefail)
+    yield m("classify decide step sets pipefail after the pipe", pipefail_after_pipe)
+    yield m("a docs preview step loses its guard", lambda d: [s.pop("if") for s in jobs(d)["smoke"]["steps"] if str(s.get("name", "")).startswith("Build paneapp-ai")])
     yield m("keyring job always runs", lambda d: jobs(d)["keyring-unlock-forced-lock"].pop("if"))
 
 
