@@ -31,7 +31,7 @@ export PYTHONDONTWRITEBYTECODE=1
 if [ "${1:-}" = "--mutants" ]; then
   MWORK="$(mktemp -d)"
   trap 'rm -rf "$MWORK"' EXIT
-  killed=0; survived=0; unrelated=0
+  killed=0; survived=0; unrelated=0; PREFLIGHT=0
   sandbox() { # <name> <src-script>: prints the sandboxed script path
     local d="$MWORK/$1"
     mkdir -p "$d/scripts/ci"
@@ -49,6 +49,13 @@ if [ "${1:-}" = "--mutants" ]; then
   # mutate <name> <expected-case regex> <sed -E expression>
   mutate() {
     local name="$1" want="$2" expr="$3" mpath out fails
+    if [ "$PREFLIGHT" = 1 ]; then
+      if ! grep -qE -- "$want" <<<"$case_names"; then
+        echo "STALE MUTANT: '$name' names an intended case /$want/ that matches no existing case name"
+        stale=$((stale + 1))
+      fi
+      return
+    fi
     mkdir -p "$MWORK/src"
     sed -E "$expr" "$S" > "$MWORK/src/journeys-readiness.py"
     if cmp -s "$S" "$MWORK/src/journeys-readiness.py"; then
@@ -68,6 +75,7 @@ if [ "${1:-}" = "--mutants" ]; then
       unrelated=$((unrelated + 1))
     fi
   }
+  all_mutants() {
   mutate "threshold-gt"             '^20 clean runs: opens'                 's/n >= threshold:  # M:threshold/n > threshold:  # M:threshold/'
   mutate "threshold-plus-one"       '^20 clean runs: opens'                 's/n >= threshold:  # M:threshold/n >= threshold + 1:  # M:threshold/'
   mutate "threshold-minus-one"      '^19 clean runs'                        's/n >= threshold:  # M:threshold/n >= threshold - 1:  # M:threshold/'
@@ -99,7 +107,18 @@ if [ "${1:-}" = "--mutants" ]; then
   mutate "refusal-removed"          'THRESHOLD=2 with DRY_RUN=0'            's/if not dry and threshold < MIN_REAL_THRESHOLD:  # M:refusal/if False:  # M:refusal/'
   mutate "dry-default-flipped"      'unset DRY_RUN'                         's/os.environ.get[(]"DRY_RUN", "1"[)]/os.environ.get("DRY_RUN", "0")/'
   mutate "marker-dropped"           'issue body: starts with the marker'    's/lines = \[MARKER, ""/lines = ["", ""/'
-  mutate "flaking-section-dropped"  'if the check later flakes'             's/If the check later starts flaking, remove/If the check misbehaves, remove/'
+  mutate "flaking-section-dropped"  'flake section says to remove'             's/If the check later starts flaking, remove/If the check misbehaves, remove/'
+  }
+  # Guard: every mutant must name an intended case that exists, checked before any mutant runs.
+  case_names="$(grep -E '^  (PASS|FAIL): ' <<<"$cout" | sed -E 's/^  (PASS|FAIL): //')"
+  PREFLIGHT=1; stale=0
+  all_mutants
+  if [ "$stale" -ne 0 ]; then
+    echo "INVALID MUTANT RUN: $stale mutant(s) name an intended case that does not exist; fix the pattern in run-tests.sh"
+    exit 2
+  fi
+  PREFLIGHT=0
+  all_mutants
   echo "journeys-readiness mutants: $killed killed by the intended case, $unrelated killed by an unrelated case, $survived survived"
   [ "$survived" -eq 0 ] && [ "$unrelated" -eq 0 ]
   exit $?
