@@ -540,6 +540,13 @@ jobs:
           kill "$(cat /tmp/pane.pid)" 2>/dev/null || true
           rm -f /tmp/pane.pid /tmp/tauri-playwright.sock
 
+      # #637 PR 1: the journey gate and the attempt-evidence function are
+      # tested before any journey runs, so a broken gate shows up as a red
+      # step here instead of a silently wrong verdict later (rule 35).
+      - name: Self-test the journey gate and attempt evidence (rule 35)
+        if: always()
+        run: bash scripts/tests/journeys-gate/run-tests.sh
+
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2): every journey under
       # e2e/journeys/*.journey.ts (the same glob journeys.yml's own
       # `publish`/`bump-journeys` jobs use), each one -- and each retry of
@@ -930,6 +937,18 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      # #637 PR 1: what each failed attempt left behind (screenshot and
+      # failure.json under <journey>/attempt<N>/, plus attempt<N>.json for
+      # every attempt), which the artifact above loses once a retry starts.
+      - name: Upload failed-attempt evidence (e2e/journeys-attempts/)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pane-journey-attempt-evidence
+          path: e2e/journeys-attempts/
+          retention-days: 30
+          if-no-files-found: ignore
+
       # #470 PR 1 (publish1): this artifact's CONTENTS changed, its NAME
       # didn't -- Matt's ruling replaces the old self-styled
       # preview.html with a screenshot of the real paneapp-ai build, but
@@ -1009,34 +1028,14 @@ jobs:
       # default `if: success()`.
       - name: Gate on every journey's own result (§25.13 rule 13/20 -- the real per-journey signal, read and finally acted on)
         if: always()
-        run: |
-          total=0
-          failed=0
-          failed_names=""
-          for journey_file in e2e/journeys/*.journey.ts; do
-            name=$(basename "$journey_file" .journey.ts)
-            total=$((total + 1))
-            manifest="e2e/journeys-output/${name}/manifest.json"
-            if [ -f "$manifest" ]; then
-              echo "✅ ${name}: passed"
-              continue
-            fi
-            failed=$((failed + 1))
-            failed_names="${failed_names} ${name}"
-            failure="e2e/journeys-output/${name}/failure.json"
-            if [ -f "$failure" ]; then
-              step=$(node -e "const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(String(j.step))" "$failure")
-              echo "❌ ${name}: step '${step}' failed (no manifest.json)"
-            else
-              echo "❌ ${name}: no manifest.json and no failure.json -- never started or crashed before its first step (see pane-test-${name}-attempt*.log)"
-            fi
-          done
-          echo "---- ${total} journeys, ${failed} failed ----"
-          if [ "$failed" -ne 0 ]; then
-            echo "❌ smoke job: ${failed}/${total} journey(s) failed (${failed_names# }) -- failing this job now. Every reporting/teardown/upload step above already ran (record-and-continue, unaffected by this) -- this is the only step whose job is turning a recorded failure into a red check. See the pane-journey-screenshots / pane-journey-process-logs artifacts uploaded above for the evidence."
-            exit 1
-          fi
-          echo "✅ smoke job: all ${total} journeys passed."
+        # #637 PR 1: the decision itself now lives in scripts/ci/journeys-gate.sh
+        # (self-tested above). It still fails the job when a journey has no
+        # manifest.json, and now also labels a journey that passed only on a
+        # retry as FLAKED. JOURNEYS_STRICT=0 keeps FLAKED from failing the job
+        # in this PR; a later PR turns it on.
+        env:
+          JOURNEYS_STRICT: "0"
+        run: bash scripts/ci/journeys-gate.sh
 
   # #598 rework: PERMANENT CI proof that the fresh-keyring-per-attempt
   # mechanism works, replacing `keyring-unlock-proof` (Matt's ruling 4)
