@@ -890,7 +890,7 @@ Anthropic has no image output and is not listed. **Ollama is not a provider here
 
 A new section on the AI tab, shaped like Semantic search but with **no key field**:
 
-- **Provider** — dropdown of connected providers that offer image models (empty state: "Connect OpenRouter or Venice to generate images").
+- **Provider** — dropdown of connected providers that offer image models (empty state: "Connect OpenRouter or Venice to generate images"). The connected-providers roster that fills it is a local read and is loaded before any network call the AI tab makes; until it has loaded, the row shows neither the dropdown nor the empty state (#635).
 - **Image model** — dropdown populated from the chosen provider's image-model list (§39.1), with the per-image price shown where the provider reports it; nothing shown where it doesn't.
 - **Test** — generates one small image from a fixed prompt into Home/Assets and shows it inline, same pattern as Web search's Test.
 
