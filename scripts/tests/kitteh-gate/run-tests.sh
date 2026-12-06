@@ -69,11 +69,51 @@ done <"$WORK/scenarios/manifest.txt"
 echo ""
 echo "core-paths.sh and config checks"
 CORE_FILE="$REPO_ROOT/scripts/ci-guards/core-paths.sh"
-if python3 -I - "$CORE_FILE" "$REPO_ROOT/.github/workflows/reed-gate.yml" <<'PYEOF'
+if python3 -I - "$CORE_FILE" <<'PYEOF'
 import re
 import sys
 
-core_file, reed_file = sys.argv[1], sys.argv[2]
+core_file = sys.argv[1]
+# The pinned list. core-paths.sh is the only copy of the sensitive path list
+# (Kitteh's plan reads it too), so a change to it must change this list in the
+# same PR; an accidental edit fails here.
+EXPECTED = [
+    "src-tauri/src/ai/",
+    "src-tauri/src/sync/",
+    "src-tauri/src/migrations.rs$",
+    "src-tauri/src/agents.rs$",
+    "src-tauri/src/database.rs$",
+    "src-tauri/src/notes.rs$",
+    "src-tauri/src/projects.rs$",
+    "src-tauri/src/system_files.rs$",
+    "src-tauri/src/sync_client.rs$",
+    "src-tauri/src/import.rs$",
+    "src-tauri/src/backup.rs$",
+    "src-tauri/src/watcher.rs$",
+    ".github/workflows/",
+    "src-gateway/",
+    "scripts/pre-build.sh$",
+    "scripts/build.sh$",
+    "scripts/smoke-launch.sh$",
+    "scripts/check-dependency-exceptions.sh$",
+    "docs/security/dependency-audit-exceptions.yml$",
+    "scripts/check-version-parity.sh$",
+    "scripts/check-spec-first.sh$",
+    "scripts/check-gateway-version-bump.sh$",
+    "scripts/build-crsqlite-universal.sh$",
+    "scripts/build-gateway-dmg.sh$",
+    "scripts/check-gateway-version-floor.sh$",
+    "scripts/check-no-native-confirm.sh$",
+    "scripts/check-release-source.sh$",
+    "scripts/ci-guards/run-guards.sh$",
+    "scripts/sign-dylibs.sh$",
+    "scripts/smoke-grep.sh$",
+    "scripts/spec-audit.sh$",
+    "scripts/verify-upgrade-fixture.sh$",
+    "recipes/",
+    "CLAUDE.md$",
+    ".claude/",
+]
 text = open(core_file).read()
 # The same regex scripts/kitteh-plan.py uses in pane-tester-panel.
 block = re.search(r"CORE_PATHS=\(\s*\n(.*?)\n\s*\)", text, re.S)
@@ -82,22 +122,13 @@ if not block:
 if "#" in block.group(1):
     sys.exit("core-paths.sh: the array must hold no comments")
 got = re.findall(r'"([^"]+)"', block.group(1))
-if not got:
-    sys.exit("core-paths.sh: the array is empty")
-if got[-2:] != ["CLAUDE.md$", ".claude/"]:
-    sys.exit("core-paths.sh: last two entries must be CLAUDE.md$ and .claude/")
-try:
-    reed = open(reed_file).read()
-except FileNotFoundError:
-    print("reed-gate.yml is gone; skipping the comparison")
-    sys.exit(0)
-rb = re.search(r"CORE_PATHS=\(\s*\n(.*?)\n\s*\)", reed, re.S)
-want = re.findall(r'"([^"]+)"', rb.group(1)) + ["CLAUDE.md$", ".claude/"]
-if got != want:
-    sys.exit(f"core-paths.sh differs from reed-gate.yml plus the two additions:\n got {got}\n want {want}")
-print(f"{len(got)} entries = reed-gate.yml list ({len(got) - 2}) + 2")
+if got != EXPECTED:
+    sys.exit(f"core-paths.sh differs from the pinned list:\n got  {got}\n want {EXPECTED}")
+if len(got) != 35:
+    sys.exit(f"core-paths.sh: expected 35 entries, found {len(got)}")
+print(f"{len(got)} entries equal the pinned list")
 PYEOF
-then ok "core-paths.sh equals reed-gate.yml list plus CLAUDE.md\$ and .claude/, no comments"; else bad "core-paths.sh"; fi
+then ok "core-paths.sh equals the pinned list of 35 entries, no comments"; else bad "core-paths.sh"; fi
 
 # The ids live only in kitteh-gate-config.sh.
 for id in "$KITTEH_BOT_ID" "$KITTEH_MATT_ID" "$KITTEH_DEPENDABOT_ID"; do

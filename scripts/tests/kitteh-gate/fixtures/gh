@@ -6,6 +6,13 @@ Only `gh api [-H ...] <endpoint>` is supported. Endpoints served:
   repos/R/pulls/N/files         changed files (paged)
   repos/R/commits/SHA/statuses  statuses of that exact SHA (paged)
   repos/R/issues/N/events       issue events (paged)
+Optional scenario keys:
+  fail_from_page   {"files": 2}: that list endpoint serves pages before 2 and
+                   fails (HTTP 500) from page 2 on.
+  pr_head_after_first_read   a 40 hex SHA: the first PR read serves the
+                   scenario's head, every later PR read serves this SHA
+                   instead (the head moved while the gate ran). Reads are
+                   counted in a file next to the scenario file.
 Paging follows GitHub: `per_page` (default 30) capped by the scenario's
 `max_per_page`, `page` starting at 1. Anything else exits 1 so a gate that
 asks for an unexpected endpoint is noticed.
@@ -48,7 +55,11 @@ def fail_if(kind):
         sys.exit(1)
 
 
-def paged(items):
+def paged(items, kind):
+    start_fail = sc.get("fail_from_page", {}).get(kind)
+    if start_fail is not None and int(q.get("page", ["1"])[0]) >= start_fail:
+        print(f"fake gh: HTTP 500 for {kind} page {q.get('page', ['1'])[0]}", file=sys.stderr)
+        sys.exit(1)
     per = int(q.get("per_page", ["30"])[0])
     per = min(per, sc.get("max_per_page", 100))
     page = int(q.get("page", ["1"])[0])
@@ -60,17 +71,27 @@ def paged(items):
 base = f"repos/{repo}"
 if path == f"{base}/pulls/{num}":
     fail_if("pr")
-    print(json.dumps(sc["pr"]))
+    pr = sc["pr"]
+    later = sc.get("pr_head_after_first_read")
+    if later:
+        counter = os.environ["FAKE_SCENARIO"] + ".pr-reads"
+        seen = int(open(counter).read()) if os.path.exists(counter) else 0
+        with open(counter, "w") as c:
+            c.write(str(seen + 1))
+        if seen >= 1:
+            pr = json.loads(json.dumps(pr))
+            pr["head"]["sha"] = later
+    print(json.dumps(pr))
 elif path == f"{base}/pulls/{num}/files":
     fail_if("files")
-    paged(sc["files"])
+    paged(sc["files"], "files")
 elif path.startswith(f"{base}/commits/") and path.endswith("/statuses"):
     fail_if("statuses")
     sha = path[len(f"{base}/commits/"):-len("/statuses")]
-    paged(sc["statuses"].get(sha, []))
+    paged(sc["statuses"].get(sha, []), "statuses")
 elif path == f"{base}/issues/{num}/events":
     fail_if("events")
-    paged(sc["events"])
+    paged(sc["events"], "events")
 else:
     print(f"fake gh: unexpected endpoint {path}", file=sys.stderr)
     sys.exit(1)

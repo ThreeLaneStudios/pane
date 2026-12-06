@@ -82,7 +82,7 @@ jobs:
             repos/ThreeLaneStudios/pane-tester-panel/actions/workflows/kitteh.yml/dispatches \
             -f ref=main \
             -f "inputs[pr]=$PR_NUMBER" \
-            -f inputs[post]=true
+            -f "inputs[post]=true"
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

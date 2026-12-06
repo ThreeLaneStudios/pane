@@ -160,6 +160,14 @@ case("paging_events_over_100_last_event_on_page_three",
      scen(OK, ev_many, L), 1, "LABEL:", "STATUS:")
 
 # --- fails closed ---
+# The head moves while the gate runs: the first PR read serves HEAD, later
+# reads serve another SHA. The gate must error, not decide on stale data.
+case("head_changed_mid_run", scen(OK, GOOD_EVENT, L, pr_head_after_first_read="c" * 40),
+     2, "head changed", "PASS")
+# A paged list that fails on page two is an error, not a partial answer.
+case("api_failure_files_page_two",
+     scen(OK, GOOD_EVENT, L, files=[{"filename": f"src/f{i}.ts", "status": "added"} for i in range(6)],
+          max_per_page=2, fail_from_page={"files": 2}), 2, "ERROR:")
 for kind in ("pr", "files", "statuses", "events"):
     case(f"api_failure_{kind}", scen(OK, GOOD_EVENT, L, fail=[kind]), 2, "ERROR:")
 bad = scen(OK, GOOD_EVENT, L)

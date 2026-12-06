@@ -1,7 +1,7 @@
-name: CI - Kitteh Gate (not yet required)
+name: CI - Kitteh Gate
 
-# ThreeLaneStudios/pane-tester-panel#36, PR 2. Shadow mode: this check runs
-# and reports, but is not a required check until the cutover PR.
+# ThreeLaneStudios/pane-tester-panel#36. This is the merge gate (it replaced
+# the Reed gate). The required check is keyed on the job id below, so keep it.
 #
 # pull_request_target runs THIS file from main, so a PR cannot edit the gate
 # that judges it. It checks out the base branch only and never runs PR code.
