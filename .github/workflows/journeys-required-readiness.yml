@@ -1,0 +1,122 @@
+name: journeys-required-readiness
+
+# #637 PR 3. Tells the maintainer when `journeys-result` can be made a required
+# check: after any 20 clean pull request runs of e2e-linux.yml in a row (every red
+# resets the count), it opens ONE issue with the exact clicks, and never a second.
+#
+# DELIBERATELY TEMPORARY. Once the maintainer has made the check required and closed
+# that issue, this workflow, scripts/ci/journeys-readiness.py, its tests under
+# scripts/tests/journeys-readiness/, and rule 37 of docs/spec/testing.md are removed in a
+# small follow-up. It is not named _tmp-* because that prefix is forbidden on main.
+#
+# Safety, by construction:
+#   - no privileged pull request trigger, no secret, only github.token;
+#   - `issues: write` is on the `readiness` job alone, which never runs on a pull request;
+#   - `readiness-preview` runs on pull requests, has no `issues` permission, and is a
+#     hard-coded dry run at threshold 2, so a pull request can never open an issue;
+#   - the script refuses a real open below threshold 20 and defaults to a dry run;
+#   - it makes nothing required. Only the maintainer does that.
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      threshold:
+        description: "Clean runs in a row that count as ready. Below 20 only a dry run is possible."
+        type: string
+        default: "20"
+      dry_run:
+        description: "Print the issue instead of opening it. Leave ticked unless you mean it."
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - .github/workflows/journeys-required-readiness.yml
+      - scripts/ci/journeys-readiness.py
+      - scripts/tests/journeys-readiness/**
+
+permissions: {}
+
+# Two runs can never both open an issue.
+concurrency:
+  group: journeys-required-readiness
+  cancel-in-progress: false
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Self-test the readiness script and this workflow's shape
+        run: bash scripts/tests/journeys-readiness/run-tests.sh
+
+  # The only job that can write an issue. Schedule and manual runs only.
+  readiness:
+    if: github.event_name != 'pull_request'
+    needs: [selftest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the journeys-result streak and open the issue if it is ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_THRESHOLD: ${{ inputs.threshold }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # The schedule is a real run at the real threshold. A manual run is a dry run
+          # unless the dry_run box was unticked.
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            THRESHOLD=20
+            DRY_RUN=0
+          else
+            THRESHOLD="$INPUT_THRESHOLD"
+            if [ "$INPUT_DRY_RUN" = "false" ]; then
+              DRY_RUN=0
+            else
+              DRY_RUN=1
+            fi
+          fi
+          export THRESHOLD DRY_RUN
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/journeys-readiness.py
+
+  # Pull requests only. No `issues` permission and a hard-coded dry run at threshold 2:
+  # it proves the script against the live API and prints what it would open.
+  readiness-preview:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dry run at threshold 2 (prints, never opens)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          THRESHOLD: "2"
+          DRY_RUN: "1"
+        run: |
+          set +e
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/journeys-readiness.py
+          rc=$?
+          # A pull request from a fork gets a read-only token that may not read everything.
+          if [ "$rc" -ne 0 ] && [ "$IS_FORK" = "true" ]; then
+            echo "::warning title=Readiness preview::the dry run could not finish on a fork pull request (read-only token); nothing was opened"
+            exit 0
+          fi
+          exit "$rc"

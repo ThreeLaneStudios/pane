@@ -129,7 +129,7 @@ def check(doc, text, path=""):
     rrun = "\n".join(str(s.get("run", "")) for s in readiness.get("steps") or [])
     if "scripts/ci/journeys-readiness.py" not in rrun:
         err("readiness must run scripts/ci/journeys-readiness.py")
-    m = re.search(r'if \[ "\$EVENT_NAME" = "schedule" \]; then\s*\n\s*THRESHOLD=20\s*\n\s*DRY_RUN=0\s*\n\s*else(.*?)\n\s*fi\n', rrun, re.S)
+    m = re.search(r'if \[ "\$EVENT_NAME" = "schedule" \]; then\s*\n\s*THRESHOLD=20\s*\n\s*DRY_RUN=0\s*\n\s*else(.*)$', rrun, re.S)
     if not m:
         err("readiness must set THRESHOLD=20 and DRY_RUN=0 on schedule, in one if/else on EVENT_NAME")
     else:
@@ -215,9 +215,9 @@ def mutants(doc, text, path):
     yield m("schedule threshold lowered", lambda d: run_of(d, "readiness").update(
         {"run": run_of(d, "readiness")["run"].replace("THRESHOLD=20", "THRESHOLD=5")}))
     yield m("schedule becomes a dry run", lambda d: run_of(d, "readiness").update(
-        {"run": run_of(d, "readiness")["run"].replace("DRY_RUN=0\n  else", "DRY_RUN=1\n  else", 1)}))
+        {"run": run_of(d, "readiness")["run"].replace("DRY_RUN=0\nelse", "DRY_RUN=1\nelse", 1)}))
     yield m("dispatch default becomes a real run", lambda d: run_of(d, "readiness").update(
-        {"run": run_of(d, "readiness")["run"].replace("DRY_RUN=1\n    fi", "DRY_RUN=0\n    fi")}))
+        {"run": run_of(d, "readiness")["run"].replace("DRY_RUN=1\n  fi", "DRY_RUN=0\n  fi")}))
     yield m("expression in a run block", lambda d: run_of(d, "readiness").update({"run": "echo ${{ inputs.threshold }}\n" + run_of(d, "readiness")["run"]}))
     yield m("a job without a timeout", lambda d: jobs(d)["selftest"].pop("timeout-minutes"))
     yield m("an extra job", lambda d: jobs(d).update({"extra": {"runs-on": "ubuntu-latest", "steps": []}}))
