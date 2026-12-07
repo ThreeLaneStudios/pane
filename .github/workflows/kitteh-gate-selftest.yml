@@ -32,3 +32,13 @@ jobs:
           source scripts/ci-guards/core-paths.sh
           test "${#CORE_PATHS[@]}" -gt 0
           printf '%s\n' "${CORE_PATHS[@]}" | { ! grep -q '#' ; }
+
+      # storage-paths.sh is read by Kitteh's audit (#690). Sourcing it here
+      # wires it in and proves it loads cleanly under set -eu.
+      - name: storage-paths.sh loads and passes its tests
+        run: |
+          set -euo pipefail
+          source scripts/ci-guards/storage-paths.sh
+          test "${#STORAGE_PATHS[@]}" -gt 0
+          printf '%s\n' "${STORAGE_PATHS[@]}" | { ! grep -q '#' ; }
+          bash scripts/tests/storage-paths/run-tests.sh
