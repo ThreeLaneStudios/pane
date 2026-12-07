@@ -1557,9 +1557,20 @@ fn connection_rename_impl(conn: &Connection, connection_id: &str, name: &str) ->
     if name_taken(conn, &name, Some(connection_id))? {
         return Err(format!("A connection named \"{}\" already exists.", name));
     }
+    // #719: the "tool list unreadable" reason names the connection. Carry
+    // it to the new name so the flag, which is derived from that text,
+    // does not silently turn false after a rename. Any other stored
+    // reason is left exactly as it is.
+    let old_name: String = conn
+        .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+        .map_err(|_| "Connection not found.".to_string())?;
+    let old_reason = mcp_transport::ConnectError::ToolListUnreadable.user_message(&old_name);
+    let new_reason = mcp_transport::ConnectError::ToolListUnreadable.user_message(&name);
     conn.execute(
-        "UPDATE connections SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
-        params![name, connection_id],
+        "UPDATE connections SET name = ?1,
+             last_error = CASE WHEN last_error = ?2 THEN ?3 ELSE last_error END,
+             updated_at = datetime('now') WHERE id = ?4",
+        params![name, old_reason, new_reason, connection_id],
     )
     .map_err(|e| format!("connection_rename: update failed: {}", e))?;
     Ok(())
