@@ -112,6 +112,8 @@ case("label removed then push builds nothing", 0, "false", "not on the pull requ
      base_env("synchronize", MATT), [ev("labeled", LABEL, MATT, T1), ev("unlabeled", LABEL, MATT, T2)], NONE)
 case("newest event is a removal even if the label list lags", 0, "false", "removal",
      base_env("synchronize", MATT), [ev("labeled", LABEL, MATT, T1), ev("unlabeled", LABEL, MATT, T2)], HAS)
+case("label gone from the PR even if history says added builds nothing", 0, "false", "not on the pull request",
+     base_env("synchronize", MATT), matt_added, NONE)
 case("label never added builds nothing", 0, "false", "never added",
      base_env("synchronize", MATT), [], HAS)
 case("push with no label builds nothing", 0, "false", "not on the pull request",
