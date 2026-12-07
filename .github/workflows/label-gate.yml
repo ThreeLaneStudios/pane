@@ -13,10 +13,14 @@ jobs:
     steps:
       - name: Check label permissions
         run: |
-          # Matt-only labels — add to this list as needed
+          # Matt-only labels — add to this list as needed. Pinned by
+          # scripts/tests/test-copy/test_label_gate.py (#690). The label
+          # Kitteh's app adds is advice and must never be listed here.
           MATT_ONLY_LABELS=(
             "kitteh-reviewed"
             "skill-sync-checked"
+            "build-test-copy"
+            "human-tested"
           )
 
           # #3106 H2 (Reed's security review): these three come from the

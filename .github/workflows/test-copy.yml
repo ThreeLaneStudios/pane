@@ -1,0 +1,297 @@
+name: CI - Test Copy
+
+# #690 (PR 1). Builds an unsigned, ad-hoc signed Apple Silicon copy of a pull
+# request's code for a human test, and saves it as a download for 7 days.
+#
+# Who decides: only the maintainer. The build runs when the build-test-copy
+# label is on the PR and the newest build-test-copy label event was added by
+# the maintainer (numeric id, read from the base copy of
+# scripts/ci-guards/kitteh-gate-config.sh). A push rebuilds under the same
+# rule: the pusher never decides. Fork PRs are not built. The decision is
+# scripts/ci/test-copy-authorize.sh (tests: scripts/tests/test-copy/).
+#
+# Security shape:
+# - Plain pull_request, not its _target variant: no privileged token ever
+#   meets PR code, and no Actions policy entry is needed. The cost: this file
+#   comes from the PR itself, so a same-repo writer could edit it. Accepted,
+#   since it holds no secret.
+# - GitHub-hosted runners only, never the Studio runner (it holds signing
+#   material). No secret, no Environment, no app token, no AI step.
+# - The macOS job that runs PR code holds contents: read only. Statuses are
+#   posted by small Linux jobs that run no PR code.
+# - Every action is pinned to a commit SHA. No expression appears inside a
+#   run: block; values reach scripts through env:.
+# - The `Test copy` status goes on the exact head SHA: pending at start,
+#   success or failure at the end.
+#
+# Concurrency: a push, or the build-test-copy label, share one group per PR,
+# so a new push cancels the build of the old commit. Any other event (another
+# label, such as the one Kitteh's app adds) gets its own group keyed on the
+# run id, so it can never cancel a build.
+
+on:
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+  issues: read
+  statuses: write
+
+concurrency:
+  group: test-copy-${{ github.event.pull_request.number }}-${{ (github.event.action == 'synchronize' || github.event.label.name == 'build-test-copy') && 'build' || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  authorize:
+    name: Test copy - authorize
+    if: github.event.action == 'synchronize' || github.event.label.name == 'build-test-copy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      sha: ${{ steps.ids.outputs.sha }}
+      artifact: ${{ steps.ids.outputs.artifact }}
+    steps:
+      - name: Check the PR number and head SHA
+        id: ids
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "PR number is not digits only"
+            exit 1
+          fi
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "head SHA is not 40 hex characters"
+            exit 1
+          fi
+          echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "artifact=pane-test-copy-pr${PR_NUMBER}-${HEAD_SHA:0:12}" >> "$GITHUB_OUTPUT"
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+      # The maintainer id comes from the base branch, not from the PR.
+      - name: Check out the base commit (trusted)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Check out the PR head (authorizer and its tests)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ steps.ids.outputs.sha }}
+          path: pr
+          persist-credentials: false
+
+      - name: PyYAML is available
+        run: python3 -c "import yaml" || sudo apt-get install -y python3-yaml
+
+      - name: Self-test the authorizer before it decides
+        run: bash pr/scripts/tests/test-copy/run-tests.sh
+
+      - name: Decide
+        id: decide
+        run: |
+          set -euo pipefail
+          echo "[TEST-COPY] Authorize: PR $PR_NUMBER, event $TC_ACTION"
+          source trusted/scripts/ci-guards/kitteh-gate-config.sh
+          TC_EVENTS_FILE="$(mktemp)"
+          TC_LABELS_FILE="$(mktemp)"
+          export TC_EVENTS_FILE TC_LABELS_FILE
+          gh api --paginate "repos/$REPO/issues/$PR_NUMBER/events" --jq '.[] | tojson' > "$TC_EVENTS_FILE"
+          gh api --paginate "repos/$REPO/issues/$PR_NUMBER/labels" --jq '.[] | tojson' > "$TC_LABELS_FILE"
+          rc=0
+          out="$(bash pr/scripts/ci/test-copy-authorize.sh)" || rc=$?
+          echo "$out"
+          {
+            echo "### Test copy"
+            echo ""
+            echo "$out" | sed -n 's/^reason=//p'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "[TEST-COPY] Authorize: cannot decide (exit $rc); no build"
+            exit "$rc"
+          fi
+          if echo "$out" | grep -qx 'build=true'; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "[TEST-COPY] Authorize: no build"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TC_ACTION: ${{ github.event.action }}
+          TC_LABEL: ${{ github.event.label.name }}
+          TC_SENDER_ID: ${{ github.event.sender.id }}
+          TC_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          TC_BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
+
+  pending:
+    name: Test copy - mark pending
+    needs: [authorize]
+    if: needs.authorize.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Post the pending Test copy status
+        run: |
+          set -euo pipefail
+          echo "[TEST-COPY] Status: pending on $SHA"
+          gh api -X POST "repos/$REPO/statuses/$SHA" \
+            -f state=pending \
+            -f context="Test copy" \
+            -f description="Building the test copy" \
+            -f target_url="$RUN_URL" > /dev/null
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ needs.authorize.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  build:
+    name: Test copy - build
+    needs: [authorize, pending]
+    if: needs.authorize.outputs.build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # The G9 scan scripts come from the base branch, not from the PR.
+      - name: Check out the base commit (trusted)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Check out the PR head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.authorize.outputs.sha }}
+          path: pr
+          persist-credentials: false
+
+      - name: Confirm Apple Silicon
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "[TEST-COPY] Runner: uname -m = $arch, $(sw_vers -productVersion)"
+          if [ "$arch" != "arm64" ]; then
+            echo "This runner is not Apple Silicon"
+            exit 1
+          fi
+          date -u +%s > "$RUNNER_TEMP/test-copy-start"
+
+      - name: Install Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          rustup default stable
+          rustc --version
+
+      - name: Install frontend dependencies
+        working-directory: pr
+        run: pnpm install --frozen-lockfile
+
+      # Single arch, no updater artifacts (they need the updater key), and an
+      # ad-hoc signature ("-"): Apple Silicon will not run unsigned code.
+      - name: Build the test copy
+        working-directory: pr
+        run: pnpm exec tauri build --target aarch64-apple-darwin --bundles app --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+
+      - name: Scan the test copy for test hooks (G9)
+        run: |
+          set -euo pipefail
+          APP="pr/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Pane.app"
+          if [ ! -d "$APP" ]; then
+            echo "Pane.app not found at $APP"
+            exit 1
+          fi
+          ./trusted/scripts/setup-scan-tools.sh
+          ./trusted/scripts/check-no-test-hooks-in-binary.sh "$APP"
+
+      - name: Verify the ad-hoc signature
+        run: |
+          set -euo pipefail
+          APP="pr/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Pane.app"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign --display --verbose=2 "$APP" 2>&1 | tee "$RUNNER_TEMP/codesign.txt"
+          if ! grep -q '^Signature=adhoc' "$RUNNER_TEMP/codesign.txt"; then
+            echo "The app is not ad-hoc signed"
+            exit 1
+          fi
+
+      # Packed as tar.gz so the app keeps its file modes; GitHub's artifact
+      # zip does not keep them.
+      - name: Pack the test copy
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/test-copy"
+          mkdir -p "$OUT"
+          tar -czf "$OUT/$ARTIFACT.tar.gz" -C pr/src-tauri/target/aarch64-apple-darwin/release/bundle/macos Pane.app
+          ls -l "$OUT"
+          start="$(cat "$RUNNER_TEMP/test-copy-start")"
+          echo "[TEST-COPY] Build: packed $ARTIFACT.tar.gz in $(( $(date -u +%s) - start ))s from runner check"
+        env:
+          ARTIFACT: ${{ needs.authorize.outputs.artifact }}
+
+      - name: Upload the test copy
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ needs.authorize.outputs.artifact }}
+          path: ${{ runner.temp }}/test-copy/
+          if-no-files-found: error
+          retention-days: 7
+
+  report:
+    name: Test copy - report
+    needs: [authorize, pending, build]
+    if: always() && needs.authorize.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Post the final Test copy status
+        run: |
+          set -euo pipefail
+          if [ "$BUILD_RESULT" = "success" ]; then
+            state=success
+            description="Test copy ready: $ARTIFACT"
+          else
+            state=failure
+            description="Test copy build $BUILD_RESULT"
+          fi
+          echo "[TEST-COPY] Status: $state on $SHA (build $BUILD_RESULT)"
+          gh api -X POST "repos/$REPO/statuses/$SHA" \
+            -f state="$state" \
+            -f context="Test copy" \
+            -f description="$description" \
+            -f target_url="$RUN_URL" > /dev/null
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ needs.authorize.outputs.sha }}
+          ARTIFACT: ${{ needs.authorize.outputs.artifact }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
