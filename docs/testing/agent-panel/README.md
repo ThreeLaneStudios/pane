@@ -22,7 +22,7 @@ product, and every prompt here picks up the details from it.
 
 | Role                                 | Prompt                                                                     | Signed in?    | Output file                  |
 | ------------------------------------ | -------------------------------------------------------------------------- | ------------- | ---------------------------- |
-| Coordinator (the lead session)       | [`coordinator.md`](coordinator.md)                                         | Yes           | `report.md`                  |
+| Coordinator (automated, see [the testing page](../README.md#coordinator)) | [`coordinator.md`](coordinator.md)         | Yes           | `report.md`                  |
 | Public bug hunter                    | [`agents/bug-hunter-public.md`](agents/bug-hunter-public.md)               | No            | `bugs-public.md`             |
 | Signed-in bug hunter, one per area   | [`agents/bug-hunter-signed-in.md`](agents/bug-hunter-signed-in.md)         | Yes           | `bugs-<area>.md`             |
 | Persona, one per core user type      | [`agents/persona.md`](agents/persona.md)                                   | Usually       | `persona-<name>.md`          |
