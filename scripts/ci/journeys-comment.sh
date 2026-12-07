@@ -183,7 +183,7 @@ main() {
         if [ -n "$verdict" ]; then
           bullets="- The gate reported: $(clean "$verdict" 400)"$'\n'
         else
-          bullets="- The check failed and left no per-journey verdict (for example the app did not build, or the runner stopped). The run log says why."$'\n'
+          bullets="- The check failed before any journey reported a result. The run log says why."$'\n'
         fi
       fi
       local headline intro
