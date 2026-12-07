@@ -1,4 +1,5 @@
 <script lang="ts">
+  // proof(#637): harmless comment so the diff is not empty
   import { getVersion } from '@tauri-apps/api/app';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
