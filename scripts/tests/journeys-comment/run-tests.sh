@@ -301,6 +301,31 @@ t "one POST" '[ "$(count "^POST ")" -eq 1 ]'
 t "says the check failed before any journey reported and links the run" 'has "The check failed before any journey reported a result. The run log says why." "$BODY" && has "$RUN_URL" "$BODY" && ! has "for example" "$BODY"'
 end
 
+begin "no journey result (no FAILED or FLAKED item): neutral headline, never claims a journey broke"
+go DECISION_OUTCOME=failure SMOKE_RESULT=failure SMOKE_VERDICT=""
+BODY="$(last_body)"
+t "headline says the check did not finish" 'has "## Journeys: the check did not finish" "$BODY"'
+t "does not say FAILED or that a journey broke" '! has "Journeys: FAILED" "$BODY" && ! has "A journey broke" "$BODY"'
+t "still says the check failed before any journey reported" 'has "The check failed before any journey reported a result." "$BODY"'
+go DECISION_OUTCOME=failure SMOKE_RESULT=failure SMOKE_VERDICT="UNVERIFIED: the journeys could not be confirmed."
+BODY="$(last_body)"
+t "an UNVERIFIED verdict is neutral too" 'has "## Journeys: the check did not finish" "$BODY" && ! has "A journey broke" "$BODY" && has "UNVERIFIED" "$BODY"'
+end
+
+begin "step name with an apostrophe: no failed or flaked journey is dropped"
+go SMOKE_VERDICT="FAILED: open-settings broke at step 'user's menu' on both attempts. $V_FAILED"
+BODY="$(last_body)"
+t "the journey with the apostrophe step is named" 'has "open-settings" "$BODY"'
+t "the other journey is still named, with its step" 'has "generate-an-image" "$BODY" && has "open-image-generation" "$BODY"'
+t "the headline still says FAILED" 'has "Journeys: FAILED" "$BODY"'
+go SMOKE_VERDICT="FLAKED: pick-theme failed step 'dark's toggle' on attempt 1 and passed on attempt 2. A retry is not a fix."
+BODY="$(last_body)"
+t "a flaked journey with an apostrophe step is the only item and is still named" 'has "pick-theme" "$BODY" && has "Journeys: FLAKED" "$BODY"'
+go SMOKE_VERDICT="FAILED: open-settings broke at step 'user's menu' on both attempts."
+BODY="$(last_body)"
+t "a failed journey with an apostrophe step is the only item and is still named" 'has "open-settings" "$BODY" && has "Journeys: FAILED" "$BODY" && ! has "Journeys: the check did not finish" "$BODY"'
+end
+
 begin "no pull request number: no gh call, a notice"
 go PR_NUMBER=""
 t "exits 0" '[ $RC -eq 0 ]'
