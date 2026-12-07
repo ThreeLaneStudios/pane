@@ -5,10 +5,11 @@ name: CI — Bump-Only Detector
 # comment reading "bump-only, no audit" — Brit's standing rule keys off
 # that comment's presence verbatim. Silence means the normal flow applies.
 #
-# New file, not a step added to kitteh-gate.yml: #460 explicitly puts
-# kitteh-gate.yml out of scope, and the two gates have different permission
-# needs (kitteh-gate.yml only ever reads; this one writes a PR comment), so
-# keeping them in separate files keeps kitteh-gate.yml's existing
+# New file, not a step added to the gate workflow (reed-gate.yml then, since
+# retired and replaced by kitteh-gate.yml): #460 explicitly put reed-gate.yml
+# out of scope, and the two gates have different permission needs (the gate
+# only ever reads; this one writes a PR comment), so keeping them in
+# separate files keeps the gate workflow's existing
 # contents: read workflow-level block untouched and gives this detector
 # its own isolated failure domain.
 
@@ -36,13 +37,14 @@ jobs:
         run: |
           set -e
 
-          # Same source kitteh-gate.yml uses for "changed files in this PR",
-          # so the two gates agree about what "changed" means.
+          # Originally the same source the retired reed-gate.yml used for "changed
+          # files in this PR". Today the gate lists changed files in
+          # scripts/kitteh-gate/gate.py (changed_names), from the GitHub API.
           CHANGED=$(git diff --name-only origin/main...HEAD)
 
-          # The exact five-file bump set. Set equality, not kitteh-gate.yml's
-          # `grep -E "^${path}"` prefix match — a prefix test here would
-          # also match e.g. package.json.bak.
+          # The exact five-file bump set. Set equality, not the retired
+          # reed-gate.yml's `grep -E "^${path}"` prefix match. A prefix test
+          # here would also match e.g. package.json.bak.
           #
           # #470 §25.13 PR 488 round 2, change 5: this array now comes from
           # one shared file (scripts/ci-guards/bump-allowlist.sh), sourced

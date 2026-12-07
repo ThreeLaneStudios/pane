@@ -47,12 +47,12 @@
 #     `# guard (scripts/ci-guards/check-release-build-scan-coverage.sh)`,
 #     disappears entirely in step (a) — a whole-line comment contributes
 #     nothing to check against.
-#   - kitteh-gate.yml's CORE_PATHS array entry,
+#   - scripts/ci-guards/core-paths.sh's CORE_PATHS array entry,
 #     `"scripts/ci-guards/run-guards.sh$"`, survives step (a) (no `#`
 #     anywhere on that line) but is rejected at the final check: the
 #     command's real first token is the double-quote character, not the
 #     literal, unquoted path — it's a grep pattern naming a path for an
-#     unrelated purpose (which PR paths require Reed's review label), never
+#     unrelated purpose (which PR paths get Kitteh's strict audit), never
 #     an executed command.
 #   - .github/workflows/no-temp-workflows-on-main.yml's
 #     `./scripts/ci-guards/check-no-temp-workflows-on-main.sh "..."` and
