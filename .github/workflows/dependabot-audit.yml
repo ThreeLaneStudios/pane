@@ -40,7 +40,7 @@ name: Dependabot Audit (AI)
 # This workflow never applies a label and never merges anything — no
 # label-adding call and no merge call (CLI or API) appear anywhere below
 # (see the PR's Verification section for the exact grep proving that).
-# Matt remains the button; reed-gate and CI remain the hard stops.
+# Matt remains the button; kitteh-gate and CI remain the hard stops.
 
 on:
   schedule:
@@ -112,7 +112,7 @@ jobs:
 
           1. Breaking changes named in the release notes.
           2. Paired bumps that must land together (e.g. actions/upload-artifact must move in lockstep with actions/download-artifact) — is this PR missing its pair?
-          3. Conflicts with standing rulings: no vitest 4, no SvelteKit 3 before launch; majors in src-gateway are Stia's work, not routine Dependabot territory, so a major version bump touching src-gateway is a FINDING, never a PASS, regardless of what the release notes say.
+          3. Conflicts with standing rulings: no vitest 4, no SvelteKit 3 before launch; majors in src-gateway are the maintainers' work, not routine Dependabot territory, so a major version bump touching src-gateway is a FINDING, never a PASS, regardless of what the release notes say.
           4. Whether the diff touches only a manifest and lockfile (e.g. Cargo.toml/Cargo.lock, package.json/package-lock.json, or a GitHub Actions workflow version pin) or touches anything else (source, config, docs, CI logic) — anything else is a FINDING.
 
           Respond with a verdict line first: either the single word PASS, or FINDING followed by a colon and your reasons (one short sentence per reason, referencing which of the four questions above triggered it). Do not add a preamble, signature, or any text before the verdict line.
