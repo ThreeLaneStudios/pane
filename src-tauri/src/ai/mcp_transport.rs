@@ -2675,4 +2675,564 @@ mod tests {
         conn.execute("UPDATE connections SET status = 'needs_reauth' WHERE id = 'c1'", []).unwrap();
         assert_eq!(resolve_callable_tool(&conn, "search_issues").unwrap(), None, "ruling 18: stays listed/editable, but never callable");
     }
+
+    // ── #719: a POST answered as a stream (`text/event-stream`) ─────────
+    //
+    // Every test above answers `initialize`, `tools/list`, and `tools/call`
+    // with `application/json`. A service such as Linear answers the same
+    // POSTs as a server-sent event stream, which Pane refused with
+    // "Unexpected content type: Some(\"text/event-stream\")". These drive the
+    // real entry points (`discover_with_rmcp_via`, `call_remote_tool_via`)
+    // against a mock that streams, and each asserts what Pane read (tool
+    // names, labels, call text, or the exact failure), not just `is_ok()`.
+
+    /// The JSON-RPC `id` of the request a mock is answering, so a streamed
+    /// reply can echo it exactly as a real service would.
+    fn request_id_of(request: &mockito::Request) -> serde_json::Value {
+        request
+            .body()
+            .ok()
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+            .and_then(|value| value.get("id").cloned())
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    fn request_cursor_of(request: &mockito::Request) -> Option<String> {
+        request
+            .body()
+            .ok()
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+            .and_then(|value| value.pointer("/params/cursor").and_then(|c| c.as_str()).map(|c| c.to_string()))
+    }
+
+    fn stream_init_result(id: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "serverInfo": {"name": "mock-stream-service", "version": "1.0"}
+            }
+        })
+    }
+
+    fn stream_tools_result(id: serde_json::Value, tools: Vec<serde_json::Value>, next_cursor: Option<&str>) -> serde_json::Value {
+        let mut result = serde_json::json!({ "tools": tools });
+        if let Some(cursor) = next_cursor {
+            result["nextCursor"] = serde_json::json!(cursor);
+        }
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+
+    /// One `message` event per JSON-RPC message, the shape a streaming MCP
+    /// service sends.
+    fn sse_events(messages: &[serde_json::Value]) -> Vec<u8> {
+        let mut body = String::new();
+        for message in messages {
+            body.push_str("event: message\ndata: ");
+            body.push_str(&message.to_string());
+            body.push_str("\n\n");
+        }
+        body.into_bytes()
+    }
+
+    async fn mock_streamed_initialize(server: &mut mockito::ServerGuard, session_id: Option<&str>) -> mockito::Mock {
+        let mut mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream");
+        if let Some(sid) = session_id {
+            mock = mock.with_header("mcp-session-id", sid);
+        }
+        mock.with_body_from_request(|request| sse_events(&[stream_init_result(request_id_of(request))]))
+            .create_async()
+            .await
+    }
+
+    async fn mock_json_initialize(server: &mut mockito::ServerGuard) -> mockito::Mock {
+        server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(|request| stream_init_result(request_id_of(request)).to_string().into_bytes())
+            .create_async()
+            .await
+    }
+
+    async fn mock_initialized_accepted(server: &mut mockito::ServerGuard) -> mockito::Mock {
+        server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_initialize_and_tools_list_answered_as_streams() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                sse_events(&[stream_tools_result(
+                    request_id_of(request),
+                    vec![
+                        mock_tool_json("list_issues", Some(true), None),
+                        mock_tool_json("delete_issue", None, Some(true)),
+                    ],
+                    None,
+                )])
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, Some("stream-test-key"))
+            .await
+            .expect("a service that answers initialize and tools/list as event streams must be readable");
+
+        assert_eq!(discovery.protocol_version, Some("2025-06-18".to_string()));
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["list_issues", "delete_issue"]);
+        assert_eq!(discovery.tools[0].hinted_label, Label::Reads);
+        assert_eq!(discovery.tools[1].hinted_label, Label::Deletes);
+    }
+
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_a_streamed_tools_list_after_a_json_initialize() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_json_initialize(&mut server).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                sse_events(&[stream_tools_result(
+                    request_id_of(request),
+                    vec![mock_tool_json("create_issue", None, None)],
+                    None,
+                )])
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("a JSON initialize followed by a streamed tools/list must be readable");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["create_issue"]);
+        assert_eq!(discovery.tools[0].hinted_label, Label::Acts);
+    }
+
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_a_json_tools_list_after_a_streamed_initialize() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(|request| {
+                stream_tools_result(request_id_of(request), vec![mock_tool_json("get_team", Some(true), None)], None)
+                    .to_string()
+                    .into_bytes()
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("a streamed initialize followed by a JSON tools/list must be readable");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["get_team"]);
+    }
+
+    /// A notification has no answer to wait for. A service that replies to
+    /// `notifications/initialized` with a 200 stream instead of 202 must not
+    /// break the handshake.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_accepts_a_200_stream_reply_to_notifications_initialized() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body(": accepted\n\n")
+            .create_async()
+            .await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                sse_events(&[stream_tools_result(request_id_of(request), vec![mock_tool_json("list_projects", Some(true), None)], None)])
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("a 200 stream reply to notifications/initialized must not fail the handshake");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["list_projects"]);
+    }
+
+    /// The session id a streamed `initialize` reply carries in its
+    /// `Mcp-Session-Id` header is sent back on every later request, with the
+    /// negotiated `mcp-protocol-version`. A mock that only answers when both
+    /// headers match proves they were echoed (an unmatched request gets
+    /// mockito's 501, which fails discovery).
+    #[tokio::test]
+    async fn discover_with_rmcp_via_echoes_the_session_id_from_a_streamed_initialize() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, Some("session-719")).await;
+        let initialized = server
+            .mock("POST", "/mcp")
+            .match_header("mcp-session-id", "session-719")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .expect(1)
+            .create_async()
+            .await;
+        let list = server
+            .mock("POST", "/mcp")
+            .match_header("mcp-session-id", "session-719")
+            .match_header("mcp-protocol-version", "2025-06-18")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                sse_events(&[stream_tools_result(request_id_of(request), vec![mock_tool_json("list_cycles", Some(true), None)], None)])
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("the session id from a streamed initialize must be echoed on later requests");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["list_cycles"]);
+        initialized.assert_async().await;
+        list.assert_async().await;
+    }
+
+    /// A comment line and an empty priming event (an event id with no data,
+    /// sent so a client could resume) arrive before the real answer. Both
+    /// are skipped, not mistaken for the answer.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_skips_a_comment_and_a_priming_event_before_the_answer() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let mut body = b": stream opened\n\nid: prime-0\ndata:\n\n".to_vec();
+                body.extend(sse_events(&[stream_init_result(request_id_of(request))]));
+                body
+            })
+            .create_async()
+            .await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let mut body = b": keep-alive\n\nid: prime-1\ndata:\n\n".to_vec();
+                body.extend(sse_events(&[stream_tools_result(
+                    request_id_of(request),
+                    vec![mock_tool_json("search_docs", Some(true), None)],
+                    None,
+                )]));
+                body
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("a comment and a priming event before the answer must be skipped");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["search_docs"]);
+    }
+
+    /// One event delivered in several chunks: split inside the field name,
+    /// inside the JSON, and between the two line endings that close it.
+    /// The `tools/list` id is 1, the id rmcp gives the first request after
+    /// `initialize` (id 0), as the existing JSON tests above rely on.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_an_event_split_across_chunks() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let whole = String::from_utf8(sse_events(&[stream_tools_result(
+            serde_json::json!(1),
+            vec![mock_tool_json("split_tool", Some(true), None)],
+            None,
+        )]))
+        .unwrap();
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_chunked_body(move |w| {
+                let bytes = whole.as_bytes();
+                let json_middle = bytes.len() / 2;
+                let before_last_newline = bytes.len() - 1;
+                w.write_all(&bytes[..3])?;
+                w.write_all(&bytes[3..json_middle])?;
+                w.write_all(&bytes[json_middle..before_last_newline])?;
+                w.write_all(&bytes[before_last_newline..])?;
+                Ok(())
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("an event split across chunks must be reassembled");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["split_tool"]);
+    }
+
+    /// `list_all_tools` follows `nextCursor`; both pages arrive as streams.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_follows_next_cursor_across_streamed_pages() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let id = request_id_of(request);
+                match request_cursor_of(request).as_deref() {
+                    None => sse_events(&[stream_tools_result(
+                        id,
+                        vec![mock_tool_json("page_one_a", Some(true), None), mock_tool_json("page_one_b", None, None)],
+                        Some("page-2"),
+                    )]),
+                    Some("page-2") => sse_events(&[stream_tools_result(
+                        id,
+                        vec![mock_tool_json("page_two_a", None, Some(true))],
+                        None,
+                    )]),
+                    Some(_) => b"event: message\ndata: not-json\n\n".to_vec(),
+                }
+            })
+            .expect(2)
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("both streamed pages of tools/list must be read");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["page_one_a", "page_one_b", "page_two_a"]);
+        list.assert_async().await;
+    }
+
+    /// One event bigger than Pane's 4 MiB per-event cap (Matt, #719) is
+    /// refused: discovery fails with a plain error instead of buffering the
+    /// whole event. Before #719 every stream failed earlier, with
+    /// "Unexpected content type", so this also checks the failure is the
+    /// cap's, not that one.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_refuses_a_streamed_event_larger_than_the_cap() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let mut tool = mock_tool_json("huge_tool", Some(true), None);
+                tool["description"] = serde_json::json!("x".repeat(4 * 1024 * 1024 + 1));
+                sse_events(&[stream_tools_result(request_id_of(request), vec![tool], None)])
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let result = discover_with_rmcp_via(url, client, None).await;
+
+        match result {
+            Err(ConnectError::Other(message)) => {
+                assert!(message.starts_with("Couldn't list tools"), "unexpected failure: {}", message);
+                assert!(
+                    !message.contains("Unexpected content type"),
+                    "the stream must be read and refused by the cap, not rejected by content type: {}",
+                    message
+                );
+                assert!(
+                    message.contains("closed before its final response"),
+                    "the oversized event must end the stream before an answer is read: {}",
+                    message
+                );
+            }
+            other => panic!("an event over the cap must be refused, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn call_remote_tool_via_reads_a_tools_call_answered_as_a_stream() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _call = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", "Bearer stream-call-key")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let mut body = b": working\n\n".to_vec();
+                body.extend(sse_events(&[serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id_of(request),
+                    "result": { "content": [{"type": "text", "text": "Created issue ENG-719"}], "isError": false }
+                })]));
+                body
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let outcome = call_remote_tool_via(
+            url,
+            client,
+            "create_issue",
+            serde_json::json!({"title": "Read streamed answers"}),
+            Some("stream-call-key"),
+        )
+        .await
+        .expect("a tools/call answered as an event stream must be readable");
+
+        assert_eq!(outcome.text, "Created issue ENG-719");
+        assert!(!outcome.is_error);
+    }
+
+    /// A stream that never sends its answer (only keep-alive comments) is
+    /// ended by the connection client's whole-request timeout, the same
+    /// bound `open_guarded_connection` sets for every call (`CONNECT_TIMEOUT`),
+    /// shortened here to 2 s. Built with the production client builder so
+    /// the bound under test is the real one.
+    #[tokio::test]
+    async fn call_remote_tool_via_ends_a_stream_that_never_answers_at_the_request_timeout() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _call = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_chunked_body(|w| {
+                // Keep the stream open with comments and never answer. A
+                // write fails once Pane hangs up, which ends this loop; the
+                // 60 s ceiling only keeps a broken run from hanging forever.
+                let started = std::time::Instant::now();
+                w.write_all(b": working\n\n")?;
+                while started.elapsed() < std::time::Duration::from_secs(60) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    w.write_all(b": still working\n\n")?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+
+        let url = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let host = url.host_str().unwrap().to_string();
+        let port = url.port_or_known_default().unwrap();
+        let addrs = crate::ai::net_guard::resolve_and_pin(&host, port).await.unwrap();
+        let client = crate::ai::net_guard::build_pinned_client(
+            &host,
+            &addrs,
+            "Pane/connections-test",
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let result = call_remote_tool_via(url.to_string(), client, "slow_tool", serde_json::json!({}), None).await;
+        let elapsed = started.elapsed();
+
+        match result {
+            Err(ConnectError::Other(message)) => {
+                assert!(message.starts_with("Tool call failed"), "unexpected failure: {}", message);
+                assert!(
+                    message.contains("closed before its final response"),
+                    "the never-ending stream must be cut off by the request timeout: {}",
+                    message
+                );
+            }
+            other => panic!("a stream that never answers must fail, got {:?}", other),
+        }
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1500),
+            "the stream must be read until the timeout, not refused at once (took {:?})",
+            elapsed
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "the request timeout must end the stream (took {:?})",
+            elapsed
+        );
+    }
 }
