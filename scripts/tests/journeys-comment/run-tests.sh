@@ -294,11 +294,11 @@ go DECISION_OUTCOME=failure SMOKE_RESULT=failure SMOKE_VERDICT=""
 t "the same inputs with smoke failed (not cancelled) do update the comment" '[ "$(count "^PATCH ")" -eq 1 ]'
 end
 
-begin "failure with no per-journey verdict: posts a plain generic report"
+begin "failure with no per-journey verdict (wording): posts a plain generic report"
 go DECISION_OUTCOME=failure SMOKE_RESULT=failure SMOKE_VERDICT=""
 BODY="$(last_body)"
 t "one POST" '[ "$(count "^POST ")" -eq 1 ]'
-t "says there is no per-journey verdict and links the run" 'has "no per-journey verdict" "$BODY" && has "$RUN_URL" "$BODY"'
+t "says the check failed before any journey reported and links the run" 'has "The check failed before any journey reported a result. The run log says why." "$BODY" && has "$RUN_URL" "$BODY" && ! has "for example" "$BODY"'
 end
 
 begin "no pull request number: no gh call, a notice"
