@@ -3653,7 +3653,9 @@
            ruling 5.10 + §41.8); build PR 2 adds the connections list above it
            (§41.8: "build PR 2 adds the connections list above it"). -->
       {#if activeTab === 'connections'}
-        <ConnectionsPanel />
+        <div class="section">
+          <ConnectionsPanel />
+        </div>
         <SecretsPanel />
       {/if}
 
