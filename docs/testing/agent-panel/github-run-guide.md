@@ -54,8 +54,8 @@ the same way you already fetch anything from `gh`:
 gh run download <run-id> --repo ThreeLaneStudios/pane-tester-panel
 ```
 
-Then follow [`coordinator.md`](coordinator.md#4-verify)'s own "Verify" and "Report" steps —
-nothing about reading a GitHub-run tester's output differs from reading any other tester's.
+Then read the reports as [the testing page](../README.md#coordinator) describes the coordinator
+doing it: nothing about reading a GitHub-run tester's output differs from reading any other tester's.
 
 ## What each size costs
 
