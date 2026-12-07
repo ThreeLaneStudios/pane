@@ -244,7 +244,7 @@ export function autoKeyNamePreview(connectionName: string, existingSecretNames: 
  *  could not be read. Shown instead of "Pane found N tools", with no
  *  counters. */
 export function signedInToolListUnreadableNotice(name: string): string {
-  return `${name} is signed in, but Pane couldn't read its tool list. Press Test to try again.`;
+  return `${name} is signed in, but Pane couldn't read its tool list. Press Review tools, then Test again.`;
 }
 
 /** #719: the Test banner title when the service was reached and only the

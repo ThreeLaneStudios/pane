@@ -73,7 +73,8 @@ describe('add flow, last screen', () => {
   it('says the tool list could not be read, and shows no counters, when sign-in worked but reading failed', async () => {
     const view = await signInThroughAddFlow(summary({ status: 'error', tool_list_unreadable: true, last_error: "Pane reached Linear but couldn't read its tool list." }));
     const dialog = view.getByTestId('add-connection-done-dialog');
-    expect(dialog.textContent).toContain("Linear is signed in, but Pane couldn't read its tool list. Press Test to try again.");
+    expect(dialog.textContent).toContain("Linear is signed in, but Pane couldn't read its tool list. Press Review tools, then Test again.");
+    expect(dialog.textContent).not.toContain('Press Test to try again');
     expect(dialog.textContent).not.toContain('Pane found');
     expect(dialog.textContent).not.toContain('Reads');
     expect(dialog.textContent).not.toContain('Acts');
