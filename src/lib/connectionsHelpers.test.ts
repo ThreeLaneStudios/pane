@@ -56,6 +56,7 @@ function conn(overrides: Partial<ConnectionSummary> = {}): ConnectionSummary {
     changed_tool_count: 0,
     oauth_signed_in_at: null,
     oauth_expires_at: null,
+    tool_list_unreadable: false,
     ...overrides,
   };
 }

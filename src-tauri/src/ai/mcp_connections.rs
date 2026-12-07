@@ -125,6 +125,10 @@ pub struct ConnectionSummary {
     /// dispatch-side proactive-refresh check — never a second, divergent
     /// keychain read.
     pub oauth_expires_at: Option<String>,
+    /// #719: true when the connection is in `error` because the service
+    /// answered but its tool list could not be read. The screens branch on
+    /// this, never on the text of `last_error`.
+    pub tool_list_unreadable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -513,6 +517,7 @@ fn connections_list_impl(
                 changed_tool_count: 0,
                 oauth_signed_in_at: row.get(13)?,
                 oauth_expires_at: None,
+                tool_list_unreadable: false,
             })
         })
         .map_err(|e| format!("connections_list: query failed: {}", e))?
@@ -1360,7 +1365,7 @@ where
 /// shows zero tools in that rare case, identical to the already-shipped
 /// empty state for a service that genuinely offers none, and the next
 /// refresh (connect-time, Test, or once per launch, §41.6) tries again.
-async fn discover_tools_after_sign_in(db: &DbState, connection_id: &str, resource: &str) -> Result<(), String> {
+async fn discover_tools_after_sign_in(db: &DbState, connection_id: &str, resource: &str) -> Result<bool, String> {
     discover_tools_after_sign_in_via(db, connection_id, resource, |addr: String, bearer: Option<String>| async move {
         mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await
     })
@@ -1377,7 +1382,7 @@ async fn discover_tools_after_sign_in_via<D, DFut>(
     connection_id: &str,
     resource: &str,
     discover: D,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     D: FnOnce(String, Option<String>) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
@@ -1393,7 +1398,7 @@ where
                 "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, leaving it connected with no tools yet: {:?}",
                 connection_id, e
             );
-            return Ok(());
+            return Ok(true);
         }
     };
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -1409,7 +1414,7 @@ where
         connection_id,
         discovery.protocol_version
     );
-    Ok(())
+    Ok(true)
 }
 
 /// Writes discovered tools: insert new ones at the hinted label
@@ -3447,6 +3452,60 @@ mod tests {
         assert_eq!(tool_count, 1, "the discovered tool must actually be written through the real Signed-branch call, not merely claimed");
     }
 
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_oauth_sign_in_start_via_signed_with_unreadable_tool_list_is_not_reported_connected() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+
+        let mut server = mockito::Server::new_async().await;
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mut meta = oauth_meta_cimd(); // cimd_supported — no registration mock needed
+        meta.endpoints.token_endpoint = format!("{}/token", server.url());
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            &runtime,
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state)]));
+                Ok(())
+            },
+            Some(reqwest::Client::new()),
+            |_addr: String, _bearer: Option<String>| async move { Err(mcp_transport::ConnectError::ToolListUnreadable) },
+        )
+        .await;
+
+        let connection = match result {
+            Ok(OAuthSignInOutcome::Signed { connection }) => connection,
+            other => panic!("expected Signed, got {:?}", other),
+        };
+
+        assert!(token_mock.matched_async().await, "the token exchange that produces Signed must actually have happened");
+        assert_eq!(connection.status, "error", "a sign-in whose tool list could not be read must not be reported as connected");
+        assert!(connection.tool_list_unreadable);
+        assert_eq!(connection.tool_count, 0);
+    }
+
     // ── connection_oauth_sign_in_cancel (design screen 5's Cancel) ──────────
 
     /// Red reason: `PendingOAuthSignIn` had no caller at all before this
@@ -4175,20 +4234,48 @@ mod tests {
         assert_eq!(tool_count, 2, "both discovered tools must be written, through the existing upsert_discovered_tools writer");
     }
 
-    /// Red reason: before this fix, a discovery failure right after a
-    /// completed sign-in had no handling at all (the call didn't
-    /// exist). Proves the specific choice this piece makes: a secondary
-    /// failure here must NOT undo the sign-in that already succeeded —
-    /// the connection is real, `connected`, and simply shows zero tools
-    /// until the next refresh, the same stance `connection_edit_address`
-    /// already takes for its own secondary effects.
+    /// #719: a discovery failure right after a completed sign-in must not
+    /// undo the sign-in, and must not be reported as `connected` with "0
+    /// tools" either. The connection stays (tokens kept) in `error`, with
+    /// the reached-but-unreadable reason stored, and the summary says so.
     #[tokio::test]
-    async fn discover_tools_after_sign_in_via_does_not_fail_when_discovery_itself_fails() {
+    async fn discover_tools_after_sign_in_via_marks_the_connection_unreadable_when_discovery_fails() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
-        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
         conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
         crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "fresh-access-token-xyz", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        let db = DbState::new(conn);
+
+        let result = discover_tools_after_sign_in_via(&db, "c1", "https://riverside.com/mcp", |_addr: String, _bearer: Option<String>| async {
+            Err(mcp_transport::ConnectError::ToolListUnreadable)
+        })
+        .await;
+
+        assert_eq!(result, Ok(false), "a post-sign-in discovery failure must not bubble up and undo the sign-in, and must report that discovery did not succeed");
+        let guard = db.0.lock().unwrap();
+        let (status, last_error): (String, Option<String>) =
+            guard.query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "error", "the connection must not be left looking connected");
+        assert_eq!(last_error, Some("Pane reached Riverside but couldn't read its tool list.".to_string()));
+        let tool_count: i64 = guard.query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tool_count, 0);
+        let kept = crate::secrets::value_for_connection(&guard, "c1").unwrap();
+        assert_eq!(kept.as_deref(), Some("fresh-access-token-xyz"), "the sign-in tokens must be kept so Test can recover it");
+        let summary = connections_list_impl(&guard, None, &HashSet::new()).unwrap().remove(0);
+        assert!(summary.tool_list_unreadable, "the summary must carry the reason as a flag, not only as text");
+    }
+
+    /// #719: any post-sign-in failure (not only an unreadable list) is
+    /// reported as "signed in, tool list unreadable": the sign-in itself
+    /// just worked, so the service was reached.
+    #[tokio::test]
+    async fn discover_tools_after_sign_in_via_treats_every_discovery_failure_as_unreadable() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "tok", None, crate::secrets::TokenExpiry::Unknown).unwrap();
         let db = DbState::new(conn);
 
         let result = discover_tools_after_sign_in_via(&db, "c1", "https://riverside.com/mcp", |_addr: String, _bearer: Option<String>| async {
@@ -4196,11 +4283,58 @@ mod tests {
         })
         .await;
 
-        assert!(result.is_ok(), "a post-sign-in discovery failure must never bubble up and undo an already-completed sign-in");
+        assert_eq!(result, Ok(false));
         let guard = db.0.lock().unwrap();
-        let status: String = guard.query_row("SELECT status FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
-        assert_eq!(status, "connected", "the connection itself must stay exactly as the completed sign-in left it");
-        let tool_count: i64 = guard.query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
-        assert_eq!(tool_count, 0, "no tools were discovered — zero rows, not a crash, not a stale/partial write");
+        let summary = connections_list_impl(&guard, None, &HashSet::new()).unwrap().remove(0);
+        assert_eq!(summary.status, "error");
+        assert!(summary.tool_list_unreadable);
+    }
+
+    /// #719: a real success, including a real zero-tool success, is not
+    /// the unreadable state.
+    #[tokio::test]
+    async fn discover_tools_after_sign_in_via_reports_success_for_zero_tools_without_the_unreadable_flag() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "tok", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        let db = DbState::new(conn);
+
+        let result = discover_tools_after_sign_in_via(&db, "c1", "https://riverside.com/mcp", |_addr: String, _bearer: Option<String>| async {
+            Ok(oauth_discovery_result("2026-07-28", &[]))
+        })
+        .await;
+
+        assert_eq!(result, Ok(true));
+        let guard = db.0.lock().unwrap();
+        let summary = connections_list_impl(&guard, None, &HashSet::new()).unwrap().remove(0);
+        assert!(!summary.tool_list_unreadable);
+    }
+
+    /// #719: an `error` connection whose reason is something else (the
+    /// service could not be reached) is NOT the unreadable state.
+    #[test]
+    fn connections_list_impl_does_not_flag_an_ordinary_error_as_unreadable() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "error");
+        conn.execute("UPDATE connections SET last_error = 'Pane couldn''t reach this address.' WHERE id = 'c1'", []).unwrap();
+        let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
+        assert!(!rows[0].tool_list_unreadable);
+    }
+
+    /// #719: the Test button's failure path stores the reached-but-
+    /// unreadable reason, and the summary built from it carries the flag.
+    #[test]
+    fn unreadable_reason_stored_by_test_reads_back_as_the_flag() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "error");
+        conn.execute(
+            "UPDATE connections SET last_error = ?1 WHERE id = 'c1'",
+            params![mcp_transport::ConnectError::ToolListUnreadable.user_message("Riverside")],
+        )
+        .unwrap();
+        let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
+        assert!(rows[0].tool_list_unreadable);
     }
 }
