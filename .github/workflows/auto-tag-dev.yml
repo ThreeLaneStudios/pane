@@ -1,0 +1,53 @@
+name: Auto-tag dev build (dry-run)
+
+# pane #713, PR 1. On every push to main, decide whether the push is a
+# version bump and report the dev tag it would make. This is the dry-run:
+# it holds no secret, no app, and no token, and it creates no tag. The tag
+# step comes in PR 2, after the tag-only app is set up.
+#
+# The push is judged whole: TIP (the pushed commit) against BASE (main before
+# the push), never TIP against its first parent. See the header of
+# scripts/auto-tag/decide.sh for the rules. The result is written to this
+# run's summary: "not a bump: <reason>", "no-op: <tag> already exists", or
+# "would tag vX.Y.Z-dev on <sha>".
+#
+# TIP and BASE reach the script only through env and are checked as 40 hex
+# before use; no event value is written into a run block.
+#
+# The tests (scripts/tests/auto-tag/run-tests.sh) run on pull requests from
+# ci-guards-wired.yml, because this workflow only runs after a merge.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Back-to-back merges are each judged on their own TIP and BASE; never cancel.
+concurrency:
+  group: auto-tag-dev
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    name: Is this push a version bump? (dry-run, makes no tag)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Full history, so BASE and every commit in BASE..TIP are present.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide (dry-run, creates no tag)
+        id: decide
+        env:
+          TIP: ${{ github.sha }}
+          BASE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$TIP" =~ ^[0-9a-f]{40}$ ]] || { echo "error: TIP is not a 40-character hex SHA" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || { echo "error: BASE is not a 40-character hex SHA" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          bash scripts/auto-tag/decide.sh "$GITHUB_WORKSPACE" "$TIP" "$BASE" origin

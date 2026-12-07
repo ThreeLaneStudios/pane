@@ -63,6 +63,12 @@ carve-out. Added by #3056 after #3048's bump PR had its correct
    There is exactly one `-dev` shape per base version; it does **not** need
    to match the app's internal `package.json`/`tauri.conf.json` version
    exactly, since dev builds can iterate faster than version bumps land.
+
+   Auto-tag, dry-run only (#713): `.github/workflows/auto-tag-dev.yml` runs
+   on every push to `main` and writes to its run summary whether the push
+   was a version bump and the tag it would make (`would tag vX.Y.Z-dev on
+   <sha>`), or why not (`not a bump: <reason>`). It creates no tag. This
+   manual tag step is unchanged and is still how a dev build starts.
 4. `release-publish.yml` builds and publishes a GitHub **prerelease**
    (`isPrerelease: true` — renders as "Pre-release", never "Latest").
 5. **Delivery is still Discord, not the GitHub Release link.** The repo is
