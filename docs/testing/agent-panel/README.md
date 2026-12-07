@@ -20,17 +20,17 @@ product, and every prompt here picks up the details from it.
 
 ## The roles
 
-| Role                                 | Prompt                                                                     | Signed in?    | Output file                  |
-| ------------------------------------ | -------------------------------------------------------------------------- | ------------- | ---------------------------- |
-| Coordinator (automated, see [the testing page](../README.md#coordinator)) | [`coordinator.md`](coordinator.md)         | Yes           | `report.md`                  |
-| Public bug hunter                    | [`agents/bug-hunter-public.md`](agents/bug-hunter-public.md)               | No            | `bugs-public.md`             |
-| Signed-in bug hunter, one per area   | [`agents/bug-hunter-signed-in.md`](agents/bug-hunter-signed-in.md)         | Yes           | `bugs-<area>.md`             |
-| Persona, one per core user type      | [`agents/persona.md`](agents/persona.md)                                   | Usually       | `persona-<name>.md`          |
-| New user onboarding                  | [`agents/onboarding.md`](agents/onboarding.md)                             | New account   | `onboarding.md`              |
-| Competitor research                  | [`agents/research-competitors.md`](agents/research-competitors.md)         | No (web only) | `research-competitors.md`    |
-| Alternatives research                | [`agents/research-alternatives.md`](agents/research-alternatives.md)       | No (web only) | `research-alternatives.md`   |
-| Grader against competitors           | [`agents/grader-competitors.md`](agents/grader-competitors.md)             | Yes           | `grades-vs-competitors.md`   |
-| Grader against the alternatives      | [`agents/grader-alternatives.md`](agents/grader-alternatives.md)           | Yes           | `grades-vs-alternatives.md`  |
+| Role                                                                      | Prompt                                                               | Signed in?    | Output file                 |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------------- | ------------- | --------------------------- |
+| Coordinator (automated, see [the testing page](../README.md#coordinator)) | [`coordinator.md`](coordinator.md)                                   | Yes           | `report.md`                 |
+| Public bug hunter                                                         | [`agents/bug-hunter-public.md`](agents/bug-hunter-public.md)         | No            | `bugs-public.md`            |
+| Signed-in bug hunter, one per area                                        | [`agents/bug-hunter-signed-in.md`](agents/bug-hunter-signed-in.md)   | Yes           | `bugs-<area>.md`            |
+| Persona, one per core user type                                           | [`agents/persona.md`](agents/persona.md)                             | Usually       | `persona-<name>.md`         |
+| New user onboarding                                                       | [`agents/onboarding.md`](agents/onboarding.md)                       | New account   | `onboarding.md`             |
+| Competitor research                                                       | [`agents/research-competitors.md`](agents/research-competitors.md)   | No (web only) | `research-competitors.md`   |
+| Alternatives research                                                     | [`agents/research-alternatives.md`](agents/research-alternatives.md) | No (web only) | `research-alternatives.md`  |
+| Grader against competitors                                                | [`agents/grader-competitors.md`](agents/grader-competitors.md)       | Yes           | `grades-vs-competitors.md`  |
+| Grader against the alternatives                                           | [`agents/grader-alternatives.md`](agents/grader-alternatives.md)     | Yes           | `grades-vs-alternatives.md` |
 
 Every tester reads [`shared-brief.md`](shared-brief.md) first. Every score uses
 [`rubric.md`](rubric.md). More persona ideas are in [`agents/personas.md`](agents/personas.md).

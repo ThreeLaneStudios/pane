@@ -170,7 +170,7 @@ The coordinator does no dev work. Len and Kitteh run on Sonnet 5.5, with Opus 5.
 | Coordinator, with re-checks | about $3.50 |
 | Full (eleven testers) | Not run yet |
 
-A month of three Standard runs and one Full run, each with the coordinator, comes to more than $100. The two test keys share a monthly cap, so the two test keys share a monthly spend cap, and it must stay above this total or runs fail mid-month. These totals are estimates, because a Full run has not happened yet.
+A month of three Standard runs and one Full run, each with the coordinator, comes to more than $100. The two test keys share one monthly spend cap, and it must stay above the month's total or runs fail mid-month. These totals are estimates, because a Full run has not happened yet.
 
 **Two dials on the run forms.**
 
