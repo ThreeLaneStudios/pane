@@ -3370,7 +3370,7 @@
                        spec touch -- docs/spec/runtime.md §39.2): the only
                        `data-testid` this PR adds. No other attribute, no
                        behavior change. -->
-                  <select class="select-input" data-testid="image-gen-provider-select-renamed" value={igProvider}
+                  <select class="select-input" data-testid="image-gen-provider-select" value={igProvider}
                     onchange={(e) => handleIgProviderChange((e.target as HTMLSelectElement).value)}>
                     <option value="">Select a provider...</option>
                     {#each igProviderOptions as opt}
