@@ -35,3 +35,9 @@ jobs:
 
       - name: Check every ci-guards script has a real workflow invocation
         run: bash scripts/ci-guards/check-all-guards-wired.sh
+
+      # pane #713. auto-tag-dev.yml runs only on a push to main, so its
+      # decision table, workflow shape test, and mutants run here, on the
+      # pull request's own code. Needs git and PyYAML (installed above).
+      - name: Run the dev auto-tag tests
+        run: bash scripts/tests/auto-tag/run-tests.sh
