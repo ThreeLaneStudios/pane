@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.93] - 2026-12-07
+
 - Fixed the Secrets section touching the Connections box in Settings. (#717)
 - Connections: Pane can now read services that answer as a stream, such as Linear, so their tools are listed and can be called. One streamed message larger than 4 MiB is refused. (#719)
 - Connections: when a service signs you in but Pane cannot read its tool list, Pane now says so, on the last screen of Add connection and in the Test banner, instead of saying it found 0 tools or could not reach the service. (#719)

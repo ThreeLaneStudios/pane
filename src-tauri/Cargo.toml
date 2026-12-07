@@ -1,6 +1,6 @@
 [package]
 name = "pane"
-version = "1.0.92"
+version = "1.0.93"
 description = "Your notes. Your machine. Your rules."
 authors = ["Three Lane Studios"]
 license = "Apache-2.0"
