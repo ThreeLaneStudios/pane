@@ -47,7 +47,7 @@
 #     `# guard (scripts/ci-guards/check-release-build-scan-coverage.sh)`,
 #     disappears entirely in step (a) — a whole-line comment contributes
 #     nothing to check against.
-#   - reed-gate.yml's CORE_PATHS array entry,
+#   - kitteh-gate.yml's CORE_PATHS array entry,
 #     `"scripts/ci-guards/run-guards.sh$"`, survives step (a) (no `#`
 #     anywhere on that line) but is rejected at the final check: the
 #     command's real first token is the double-quote character, not the

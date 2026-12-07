@@ -54,7 +54,7 @@ fi
 
 REPO_ROOT="${REPO_ROOT:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel)}"
 AUDIT_REF="docs/dev-hygiene-playbook.md#appendix-e-ci-guard-catalog-g1g5"
-AUDIT_DOC="~/Shared/ExampleApp/docs/audits/2026-05-31-hardcoded-models-audit.md §7"
+AUDIT_DOC="docs/dev-hygiene-playbook.md, Appendix E (CI guard catalog)"
 
 # Track overall exit code — stays 0 unless a guard in fail mode has violations
 OVERALL_EXIT=0

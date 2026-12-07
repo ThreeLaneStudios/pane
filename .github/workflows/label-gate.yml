@@ -61,7 +61,7 @@ jobs:
           
           $LABEL_NAME was applied by @$SENDER and has been automatically removed.
           
-          This label can only be applied by @matthewcarano after reading Reed's PR review comments.
+          This label can only be applied by @matthewcarano after Kitteh approves the latest commit.
           
           See: #627 (label gate mechanized 2026-04-24)
           EOF

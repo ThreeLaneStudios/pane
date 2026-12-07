@@ -5,10 +5,10 @@ name: CI — Bump-Only Detector
 # comment reading "bump-only, no audit" — Brit's standing rule keys off
 # that comment's presence verbatim. Silence means the normal flow applies.
 #
-# New file, not a step added to reed-gate.yml: #460 explicitly puts
-# reed-gate.yml out of scope, and the two gates have different permission
-# needs (reed-gate.yml only ever reads; this one writes a PR comment), so
-# keeping them in separate files keeps reed-gate.yml's existing
+# New file, not a step added to kitteh-gate.yml: #460 explicitly puts
+# kitteh-gate.yml out of scope, and the two gates have different permission
+# needs (kitteh-gate.yml only ever reads; this one writes a PR comment), so
+# keeping them in separate files keeps kitteh-gate.yml's existing
 # contents: read workflow-level block untouched and gives this detector
 # its own isolated failure domain.
 
@@ -36,11 +36,11 @@ jobs:
         run: |
           set -e
 
-          # Same source reed-gate.yml uses for "changed files in this PR",
+          # Same source kitteh-gate.yml uses for "changed files in this PR",
           # so the two gates agree about what "changed" means.
           CHANGED=$(git diff --name-only origin/main...HEAD)
 
-          # The exact five-file bump set. Set equality, not reed-gate.yml's
+          # The exact five-file bump set. Set equality, not kitteh-gate.yml's
           # `grep -E "^${path}"` prefix match — a prefix test here would
           # also match e.g. package.json.bak.
           #

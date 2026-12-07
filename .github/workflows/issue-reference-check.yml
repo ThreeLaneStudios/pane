@@ -19,7 +19,7 @@ jobs:
       # #3260 decision 1: a PR whose diff touches only recipes/ is exempt from
       # the issue-reference rule — path-scoped, not contributor-scoped. Any
       # PR that touches anything outside recipes/, from anyone, still needs
-      # one. Same changed-file-list call reed-gate.yml already makes.
+      # one. Same changed-file-list call kitteh-gate.yml already makes.
       - name: Check if diff is recipes-only
         id: recipes-only
         run: |
