@@ -291,3 +291,5 @@ Two more secrets live on the pane repo, in an Environment named `kitteh-dispatch
 **Actions policy on pane.** GitHub blocks workflows of the kind the gate uses in public repos unless a policy allows them. Pane's policy allows three files: `kitteh-gate.yml`, `label-gate.yml`, and `kitteh-dispatch.yml`. A new workflow of that kind fails at startup, with no log, until the maintainer adds it to the policy.
 
 **Labels on the pane repo.** `bug`, `P0`, `P1`, `P2`, `test-copy-suggested`, and one `area:` label per area: `onboarding`, `home-chat`, `projects-notes`, `sheets`, `agents-providers`, `jobs-notifications`, `memory-settings`, `agent-permissions`, and `driver`. The coordinator needs `bug`, `P0`, `P1`, and the `area:` labels, and stops if one is missing, so these should not be renamed or deleted. `P2` exists but is not used. `test-copy-suggested` is an advisory label added by Kitteh's audit. It gates nothing.
+
+This line is a throwaway proof for a Kitteh audit run and is never merged.
