@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Fake `gh` for scripts/tests/journeys-comment/run-tests.sh. Understands only
+# `gh api [--paginate] [-X METHOD] ENDPOINT [-q JQ] [-F body=@FILE]`. It keeps a
+# stateful comment list in $FAKE_DIR/list.json (a POST appends, a PATCH edits),
+# records every call in $FAKE_DIR/calls.log as "METHOD ENDPOINT" and the raw
+# arguments in raw.log, and saves each written body as body-N.txt.
+# Failure switches (environment): FAKE_LIST_FAIL=<http code> makes the list call
+# fail; FAKE_WRITE_FAIL=<http code> makes POST and PATCH fail.
+# The jq filter passed with -q is applied to list.json with the real jq, so the
+# script's own author and marker filter is exercised.
+set -u
+dir="${FAKE_DIR:?FAKE_DIR is required}"
+echo "$*" >> "$dir/raw.log"
+[ "${1:-}" = "api" ] || { echo "fake gh: only 'gh api' is supported" >&2; exit 2; }
+shift
+method=GET; endpoint=""; query=""; bodyfile=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --paginate) ;;
+    -X|--method) method="$2"; shift ;;
+    -q|--jq) query="$2"; shift ;;
+    -F|--field|-f|--raw-field)
+      case "$2" in body=@*) bodyfile="${2#body=@}" ;; *) echo "fake gh: unexpected field" >&2; exit 2 ;; esac
+      shift ;;
+    -*) echo "fake gh: unexpected flag $1" >&2; exit 2 ;;
+    *) endpoint="$1" ;;
+  esac
+  shift
+done
+echo "$method $endpoint" >> "$dir/calls.log"
+fail() { echo "gh: $1 (HTTP $2)" >&2; exit 1; }
+if [ "$method" = "GET" ]; then
+  [ -n "${FAKE_LIST_FAIL:-}" ] && fail "Server error" "$FAKE_LIST_FAIL"
+  if [ -n "$query" ]; then jq -r "$query" "$dir/list.json"; else cat "$dir/list.json"; fi
+  exit 0
+fi
+[ -n "${FAKE_WRITE_FAIL:-}" ] && fail "Resource not accessible by integration" "$FAKE_WRITE_FAIL"
+n=$(wc -l < "$dir/calls.log")
+cp "$bodyfile" "$dir/body-$n.txt" || { echo "fake gh: body file unreadable" >&2; exit 2; }
+body=$(cat "$bodyfile")
+tmp="$dir/list.tmp"
+case "$method" in
+  POST) jq --arg b "$body" --argjson id $((1000 + n)) '. + [{id:$id, user:{login:"github-actions[bot]"}, body:$b}]' "$dir/list.json" > "$tmp" ;;
+  PATCH) id="${endpoint##*/}"; jq --arg b "$body" --argjson id "$id" 'map(if .id == $id then .body = $b else . end)' "$dir/list.json" > "$tmp" ;;
+  *) echo "fake gh: unsupported method $method" >&2; exit 2 ;;
+esac
+mv "$tmp" "$dir/list.json"
+echo '{}'
