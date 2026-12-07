@@ -42,36 +42,39 @@ use std::time::Duration;
 // uses instead, implementing the small `StreamableHttpClient` trait
 // directly against Pane's existing, net-guard-pinned `reqwest::Client`.
 //
-// Scoped deliberately to the synchronous POST/DELETE request shape every
-// PR 2 use case needs (initialize, tools/list, tools/call all round-trip
-// as a single JSON response for an ordinary service): a POST that comes
-// back as `text/event-stream` (a server pushing a stream of messages for
-// one long-running call) is NOT handled — `get_stream` (the persistent
-// server-initiated channel) always reports "not supported," and a
-// streamed POST response is surfaced as an error rather than parsed. This
-// is a real, named scope boundary, not a silent gap: Pane's two agent
-// tools call a remote tool and wait for one answer, the same shape
-// `web_fetch` already assumes for an HTTP call, and every server this PR
-// was built against (GitHub's MCP endpoint, a generic reads/acts/deletes
-// service) answers that way. A future PR adding SSE support touches only
-// this type.
+// A POST may be answered three ways, and all three are read (#719):
+// `application/json` (one JSON-RPC message), `text/event-stream` (a
+// server-sent event stream that rmcp reads until the answer to that request
+// arrives), or 202/204 with no body. A streamed reply is handed to rmcp as
+// `StreamableHttpPostResponse::Sse`, read through `CappedSseBytes`, which
+// refuses any one event larger than `MAX_SSE_EVENT_BYTES` (rmcp's own capped
+// reader is crate-private). The client's whole-request timeout covers the
+// streamed body too, so a stream that never answers is ended by it. A
+// streamed reply to a notification is treated as accepted: there is no
+// answer to wait for.
+//
+// Still not used: the standalone GET stream (`get_stream` always reports
+// "not supported", and rmcp then skips it) and resuming a dropped stream
+// (which rmcp would do through that same GET). A streamed reply that stops
+// before its answer fails that one call.
 #[derive(Clone)]
 struct PaneMcpHttpClient(reqwest::Client);
 
-impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHttpClient {
-    type Error = reqwest::Error;
-
-    fn post_message(
+impl PaneMcpHttpClient {
+    /// The one POST every message goes through. `max_event_bytes` bounds a
+    /// single event of a streamed reply; the JSON path is unchanged.
+    fn post_with_event_cap(
         &self,
         uri: Arc<str>,
         message: rmcp::model::ClientJsonRpcMessage,
         session_id: Option<Arc<str>>,
         auth_header: Option<String>,
         custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+        max_event_bytes: usize,
     ) -> impl std::future::Future<
         Output = Result<
             rmcp::transport::streamable_http_client::StreamableHttpPostResponse,
-            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+            rmcp::transport::streamable_http_client::StreamableHttpError<reqwest::Error>,
         >,
     > + Send
     + '_ {
@@ -133,15 +136,82 @@ impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHt
                 ));
             }
 
-            if content_type.starts_with("text/event-stream") {
-                // Scope boundary — see this type's doc comment.
-                return Err(StreamableHttpError::UnexpectedContentType(Some(content_type)));
+            if is_event_stream_content_type(&content_type) {
+                if !matches!(message, rmcp::model::ClientJsonRpcMessage::Request(_)) {
+                    // A notification or a reply has no answer to wait for
+                    // (the MCP spec says 202). A service that streams
+                    // anyway is treated as having accepted it; the body is
+                    // dropped unread.
+                    eprintln!("[MCP-TRANSPORT] Streamed reply to a non-request message treated as accepted");
+                    return Ok(StreamableHttpPostResponse::Accepted);
+                }
+                eprintln!(
+                    "[MCP-TRANSPORT] Reading a streamed reply (text/event-stream), per-event cap {} bytes",
+                    max_event_bytes
+                );
+                // The client's whole-request timeout (`CONNECT_TIMEOUT` in
+                // production) also covers this body, so a stream that never
+                // sends its answer is ended by that bound.
+                // `without_url` keeps the request address out of any error
+                // text that is logged or shown.
+                use futures_util::{StreamExt, TryStreamExt};
+                let bytes = Box::pin(response.bytes_stream().map_err(reqwest::Error::without_url));
+                let stream = sse_stream::SseStream::from_bytes_stream(CappedSseBytes::new(bytes, max_event_bytes)).boxed();
+                return Ok(StreamableHttpPostResponse::Sse(stream, session_id_out));
             }
 
             let body = response.text().await.map_err(StreamableHttpError::Client)?;
             let parsed: rmcp::model::ServerJsonRpcMessage = serde_json::from_str(&body)?;
             Ok(StreamableHttpPostResponse::Json(parsed, session_id_out))
         }
+    }
+}
+
+impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHttpClient {
+    type Error = reqwest::Error;
+
+    fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            rmcp::transport::streamable_http_client::StreamableHttpPostResponse,
+            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+        >,
+    > + Send
+    + '_ {
+        self.post_with_event_cap(uri, message, session_id, auth_header, custom_headers, MAX_SSE_EVENT_BYTES)
+    }
+
+    /// rmcp's transport calls this one, with its own configured event limit.
+    /// Pane applies whichever is smaller, so its 4 MiB cap always holds.
+    fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> impl std::future::Future<
+        Output = Result<
+            rmcp::transport::streamable_http_client::StreamableHttpPostResponse,
+            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+        >,
+    > + Send
+    + '_ {
+        self.post_with_event_cap(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            max_sse_event_size.min(MAX_SSE_EVENT_BYTES),
+        )
     }
 
     fn delete_session(
@@ -191,9 +261,151 @@ impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHt
         >,
     > + Send
     + '_ {
-        // Scope boundary — see this type's doc comment: Pane's two agent
-        // tools never open a persistent server-initiated stream in PR 2.
+        // Not used (see this type's doc comment): Pane never opens the
+        // standalone server-initiated stream, and so never resumes one.
         async move { Err(rmcp::transport::streamable_http_client::StreamableHttpError::ServerDoesNotSupportSse) }
+    }
+}
+
+/// Pane's cap on one event of a streamed reply (Matt, #719): 4 MiB. Counts
+/// the bytes of an event's lines, not their line endings, and starts again
+/// at each blank line that ends an event.
+const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Whether a `Content-Type` value names a server-sent event stream, matched
+/// without regard to case or parameters (`text/event-stream; charset=utf-8`).
+fn is_event_stream_content_type(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .map(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
+        .unwrap_or(false)
+}
+
+/// The error a streamed reply ends with when one event is over the cap.
+#[derive(Debug)]
+enum CappedSseError<E> {
+    Source(E),
+    EventTooLarge { max_bytes: usize },
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for CappedSseError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CappedSseError::Source(e) => write!(f, "{}", e),
+            CappedSseError::EventTooLarge { max_bytes } => write!(
+                f,
+                "An event in the service's streamed reply was larger than {} bytes, so Pane stopped reading it",
+                max_bytes
+            ),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for CappedSseError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CappedSseError::Source(e) => Some(e),
+            CappedSseError::EventTooLarge { .. } => None,
+        }
+    }
+}
+
+/// Counts the bytes of the event being received, across chunks. Line
+/// endings are `\n`, `\r`, or `\r\n`; an empty line ends the event.
+#[derive(Debug)]
+struct SseEventSize {
+    max_bytes: usize,
+    event_bytes: usize,
+    line_bytes: usize,
+    previous_was_cr: bool,
+}
+
+impl SseEventSize {
+    fn new(max_bytes: usize) -> Self {
+        Self { max_bytes, event_bytes: 0, line_bytes: 0, previous_was_cr: false }
+    }
+
+    /// `false` once the event being received is over the cap.
+    fn observe(&mut self, chunk: &[u8]) -> bool {
+        for &byte in chunk {
+            if self.previous_was_cr {
+                self.previous_was_cr = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' | b'\n' => {
+                    if self.line_bytes == 0 {
+                        self.event_bytes = 0;
+                    }
+                    self.line_bytes = 0;
+                    self.previous_was_cr = byte == b'\r';
+                }
+                _ => {
+                    self.line_bytes = self.line_bytes.saturating_add(1);
+                    self.event_bytes = self.event_bytes.saturating_add(1);
+                    if self.event_bytes > self.max_bytes {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// A streamed reply's bytes, passed through unchanged until one event is
+/// over the cap; then one `EventTooLarge` error and the end of the stream.
+/// A read error from the body (including the request timeout) is passed on
+/// the same way.
+struct CappedSseBytes<S> {
+    inner: S,
+    size: SseEventSize,
+    finished: bool,
+}
+
+impl<S> CappedSseBytes<S> {
+    fn new(inner: S, max_bytes: usize) -> Self {
+        Self { inner, size: SseEventSize::new(max_bytes), finished: false }
+    }
+}
+
+impl<S, D, E> futures_util::Stream for CappedSseBytes<S>
+where
+    S: futures_util::Stream<Item = Result<D, E>> + Unpin,
+    D: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    type Item = Result<D, CappedSseError<E>>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use futures_util::StreamExt;
+        if self.finished {
+            return std::task::Poll::Ready(None);
+        }
+        match futures_util::ready!(self.inner.poll_next_unpin(cx)) {
+            Some(Ok(chunk)) => {
+                if self.size.observe(chunk.as_ref()) {
+                    std::task::Poll::Ready(Some(Ok(chunk)))
+                } else {
+                    self.finished = true;
+                    let error = CappedSseError::EventTooLarge { max_bytes: self.size.max_bytes };
+                    eprintln!("[MCP-TRANSPORT] Streamed reply refused: {}", error);
+                    std::task::Poll::Ready(Some(Err(error)))
+                }
+            }
+            Some(Err(e)) => {
+                self.finished = true;
+                eprintln!("[MCP-TRANSPORT] Streamed reply ended with an error: {}", e);
+                std::task::Poll::Ready(Some(Err(CappedSseError::Source(e))))
+            }
+            None => std::task::Poll::Ready(None),
+        }
     }
 }
 
@@ -2674,5 +2886,669 @@ mod tests {
         let conn = setup_resolve_db();
         conn.execute("UPDATE connections SET status = 'needs_reauth' WHERE id = 'c1'", []).unwrap();
         assert_eq!(resolve_callable_tool(&conn, "search_issues").unwrap(), None, "ruling 18: stays listed/editable, but never callable");
+    }
+
+    // ── #719: a POST answered as a stream (`text/event-stream`) ─────────
+    //
+    // Every test above answers `initialize`, `tools/list`, and `tools/call`
+    // with `application/json`. A service such as Linear answers the same
+    // POSTs as a server-sent event stream, which Pane refused with
+    // "Unexpected content type: Some(\"text/event-stream\")". These drive the
+    // real entry points (`discover_with_rmcp_via`, `call_remote_tool_via`)
+    // against a mock that streams, and each asserts what Pane read (tool
+    // names, labels, call text, or the exact failure), not just `is_ok()`.
+
+    /// The JSON-RPC `id` of the request a mock is answering, so a streamed
+    /// reply can echo it exactly as a real service would.
+    fn request_id_of(request: &mockito::Request) -> serde_json::Value {
+        request
+            .body()
+            .ok()
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+            .and_then(|value| value.get("id").cloned())
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    fn request_cursor_of(request: &mockito::Request) -> Option<String> {
+        request
+            .body()
+            .ok()
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+            .and_then(|value| value.pointer("/params/cursor").and_then(|c| c.as_str()).map(|c| c.to_string()))
+    }
+
+    fn stream_init_result(id: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "serverInfo": {"name": "mock-stream-service", "version": "1.0"}
+            }
+        })
+    }
+
+    fn stream_tools_result(id: serde_json::Value, tools: Vec<serde_json::Value>, next_cursor: Option<&str>) -> serde_json::Value {
+        let mut result = serde_json::json!({ "tools": tools });
+        if let Some(cursor) = next_cursor {
+            result["nextCursor"] = serde_json::json!(cursor);
+        }
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+
+    /// One `message` event per JSON-RPC message, the shape a streaming MCP
+    /// service sends.
+    fn sse_events(messages: &[serde_json::Value]) -> Vec<u8> {
+        let mut body = String::new();
+        for message in messages {
+            body.push_str("event: message\ndata: ");
+            body.push_str(&message.to_string());
+            body.push_str("\n\n");
+        }
+        body.into_bytes()
+    }
+
+    async fn mock_streamed_initialize(server: &mut mockito::ServerGuard, session_id: Option<&str>) -> mockito::Mock {
+        let mut mock = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream");
+        if let Some(sid) = session_id {
+            mock = mock.with_header("mcp-session-id", sid);
+        }
+        mock.with_body_from_request(|request| sse_events(&[stream_init_result(request_id_of(request))]))
+            .create_async()
+            .await
+    }
+
+    async fn mock_json_initialize(server: &mut mockito::ServerGuard) -> mockito::Mock {
+        server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(|request| stream_init_result(request_id_of(request)).to_string().into_bytes())
+            .create_async()
+            .await
+    }
+
+    async fn mock_initialized_accepted(server: &mut mockito::ServerGuard) -> mockito::Mock {
+        server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_initialize_and_tools_list_answered_as_streams() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                sse_events(&[stream_tools_result(
+                    request_id_of(request),
+                    vec![
+                        mock_tool_json("list_issues", Some(true), None),
+                        mock_tool_json("delete_issue", None, Some(true)),
+                    ],
+                    None,
+                )])
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, Some("stream-test-key"))
+            .await
+            .expect("a service that answers initialize and tools/list as event streams must be readable");
+
+        assert_eq!(discovery.protocol_version, Some("2025-06-18".to_string()));
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["list_issues", "delete_issue"]);
+        assert_eq!(discovery.tools[0].hinted_label, Label::Reads);
+        assert_eq!(discovery.tools[1].hinted_label, Label::Deletes);
+    }
+
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_a_streamed_tools_list_after_a_json_initialize() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_json_initialize(&mut server).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                sse_events(&[stream_tools_result(
+                    request_id_of(request),
+                    vec![mock_tool_json("create_issue", None, None)],
+                    None,
+                )])
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("a JSON initialize followed by a streamed tools/list must be readable");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["create_issue"]);
+        assert_eq!(discovery.tools[0].hinted_label, Label::Acts);
+    }
+
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_a_json_tools_list_after_a_streamed_initialize() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(|request| {
+                stream_tools_result(request_id_of(request), vec![mock_tool_json("get_team", Some(true), None)], None)
+                    .to_string()
+                    .into_bytes()
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("a streamed initialize followed by a JSON tools/list must be readable");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["get_team"]);
+    }
+
+    /// A notification has no answer to wait for. A service that replies to
+    /// `notifications/initialized` with a 200 stream instead of 202 must not
+    /// break the handshake.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_accepts_a_200_stream_reply_to_notifications_initialized() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body(": accepted\n\n")
+            .create_async()
+            .await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                sse_events(&[stream_tools_result(request_id_of(request), vec![mock_tool_json("list_projects", Some(true), None)], None)])
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("a 200 stream reply to notifications/initialized must not fail the handshake");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["list_projects"]);
+    }
+
+    /// The session id a streamed `initialize` reply carries in its
+    /// `Mcp-Session-Id` header is sent back on every later request, with the
+    /// negotiated `mcp-protocol-version`. A mock that only answers when both
+    /// headers match proves they were echoed (an unmatched request gets
+    /// mockito's 501, which fails discovery).
+    #[tokio::test]
+    async fn discover_with_rmcp_via_echoes_the_session_id_from_a_streamed_initialize() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, Some("session-719")).await;
+        let initialized = server
+            .mock("POST", "/mcp")
+            .match_header("mcp-session-id", "session-719")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"method":"notifications/initialized"}"#.to_string(),
+            ))
+            .with_status(202)
+            .expect(1)
+            .create_async()
+            .await;
+        let list = server
+            .mock("POST", "/mcp")
+            .match_header("mcp-session-id", "session-719")
+            .match_header("mcp-protocol-version", "2025-06-18")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                sse_events(&[stream_tools_result(request_id_of(request), vec![mock_tool_json("list_cycles", Some(true), None)], None)])
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("the session id from a streamed initialize must be echoed on later requests");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["list_cycles"]);
+        initialized.assert_async().await;
+        list.assert_async().await;
+    }
+
+    /// A comment line and an empty priming event (an event id with no data,
+    /// sent so a client could resume) arrive before the real answer. Both
+    /// are skipped, not mistaken for the answer.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_skips_a_comment_and_a_priming_event_before_the_answer() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let mut body = b": stream opened\n\nid: prime-0\ndata:\n\n".to_vec();
+                body.extend(sse_events(&[stream_init_result(request_id_of(request))]));
+                body
+            })
+            .create_async()
+            .await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let mut body = b": keep-alive\n\nid: prime-1\ndata:\n\n".to_vec();
+                body.extend(sse_events(&[stream_tools_result(
+                    request_id_of(request),
+                    vec![mock_tool_json("search_docs", Some(true), None)],
+                    None,
+                )]));
+                body
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("a comment and a priming event before the answer must be skipped");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["search_docs"]);
+    }
+
+    /// One event delivered in several chunks: split inside the field name,
+    /// inside the JSON, and between the two line endings that close it.
+    /// The `tools/list` id is 1, the id rmcp gives the first request after
+    /// `initialize` (id 0), as the existing JSON tests above rely on.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_an_event_split_across_chunks() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let whole = String::from_utf8(sse_events(&[stream_tools_result(
+            serde_json::json!(1),
+            vec![mock_tool_json("split_tool", Some(true), None)],
+            None,
+        )]))
+        .unwrap();
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_chunked_body(move |w| {
+                let bytes = whole.as_bytes();
+                let json_middle = bytes.len() / 2;
+                let before_last_newline = bytes.len() - 1;
+                w.write_all(&bytes[..3])?;
+                w.write_all(&bytes[3..json_middle])?;
+                w.write_all(&bytes[json_middle..before_last_newline])?;
+                w.write_all(&bytes[before_last_newline..])?;
+                Ok(())
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("an event split across chunks must be reassembled");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["split_tool"]);
+    }
+
+    /// `list_all_tools` follows `nextCursor`; both pages arrive as streams.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_follows_next_cursor_across_streamed_pages() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let id = request_id_of(request);
+                match request_cursor_of(request).as_deref() {
+                    None => sse_events(&[stream_tools_result(
+                        id,
+                        vec![mock_tool_json("page_one_a", Some(true), None), mock_tool_json("page_one_b", None, None)],
+                        Some("page-2"),
+                    )]),
+                    Some("page-2") => sse_events(&[stream_tools_result(
+                        id,
+                        vec![mock_tool_json("page_two_a", None, Some(true))],
+                        None,
+                    )]),
+                    Some(_) => b"event: message\ndata: not-json\n\n".to_vec(),
+                }
+            })
+            .expect(2)
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("both streamed pages of tools/list must be read");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["page_one_a", "page_one_b", "page_two_a"]);
+        list.assert_async().await;
+    }
+
+    /// A `tools/list` answer streamed as one event whose line bytes total
+    /// exactly `event_bytes` ("event: message" plus "data: " plus the JSON),
+    /// padded through the tool's description.
+    fn tools_list_event_of_exact_size(id: serde_json::Value, event_bytes: usize) -> Vec<u8> {
+        let mut tool = mock_tool_json("sized_tool", Some(true), None);
+        tool["description"] = serde_json::json!("");
+        let unpadded = stream_tools_result(id.clone(), vec![tool.clone()], None).to_string().len();
+        let fixed = "event: message".len() + "data: ".len() + unpadded;
+        tool["description"] = serde_json::json!("x".repeat(event_bytes - fixed));
+        sse_events(&[stream_tools_result(id, vec![tool], None)])
+    }
+
+    /// Pane's per-event cap is 4 MiB (Matt, #719). An event of exactly that
+    /// size is read.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_a_streamed_event_exactly_at_the_cap() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| tools_list_event_of_exact_size(request_id_of(request), 4 * 1024 * 1024))
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("an event of exactly 4 MiB is within the cap");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["sized_tool"]);
+    }
+
+    /// One byte over the cap and the event is refused: Pane stops reading,
+    /// logs "[MCP-TRANSPORT] Streamed reply refused: An event in the
+    /// service's streamed reply was larger than 4194304 bytes ...", and
+    /// rmcp fails the request with "Transport closed" because its stream
+    /// ended before the answer. Before #719 every stream failed earlier,
+    /// with "Unexpected content type", so the exact message also shows the
+    /// stream was read up to the cap.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_refuses_a_streamed_event_larger_than_the_cap() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| tools_list_event_of_exact_size(request_id_of(request), 4 * 1024 * 1024 + 1))
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let result = discover_with_rmcp_via(url, client, None).await;
+
+        assert_eq!(
+            result.map(|d| d.tools.len()),
+            Err(ConnectError::Other("Couldn't list tools: Transport closed".to_string())),
+            "an event one byte over the cap must end the stream before an answer is read"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_remote_tool_via_reads_a_tools_call_answered_as_a_stream() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _call = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", "Bearer stream-call-key")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let mut body = b": working\n\n".to_vec();
+                body.extend(sse_events(&[serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id_of(request),
+                    "result": { "content": [{"type": "text", "text": "Created issue ENG-719"}], "isError": false }
+                })]));
+                body
+            })
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let outcome = call_remote_tool_via(
+            url,
+            client,
+            "create_issue",
+            serde_json::json!({"title": "Read streamed answers"}),
+            Some("stream-call-key"),
+        )
+        .await
+        .expect("a tools/call answered as an event stream must be readable");
+
+        assert_eq!(outcome.text, "Created issue ENG-719");
+        assert!(!outcome.is_error);
+    }
+
+    /// A stream that never sends its answer (only keep-alive comments) is
+    /// ended by the connection client's whole-request timeout (rmcp then
+    /// fails the call with "Transport closed"), the same
+    /// bound `open_guarded_connection` sets for every call (`CONNECT_TIMEOUT`),
+    /// shortened here to 2 s. Built with the production client builder so
+    /// the bound under test is the real one.
+    #[tokio::test]
+    async fn call_remote_tool_via_ends_a_stream_that_never_answers_at_the_request_timeout() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _call = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_chunked_body(|w| {
+                // Keep the stream open with comments and never answer. A
+                // write fails once Pane hangs up, which ends this loop; the
+                // 60 s ceiling only keeps a broken run from hanging forever.
+                let started = std::time::Instant::now();
+                w.write_all(b": working\n\n")?;
+                while started.elapsed() < std::time::Duration::from_secs(60) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    w.write_all(b": still working\n\n")?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+
+        let url = url::Url::parse(&format!("{}/mcp", server.url())).unwrap();
+        let host = url.host_str().unwrap().to_string();
+        let port = url.port_or_known_default().unwrap();
+        let addrs = crate::ai::net_guard::resolve_and_pin(&host, port).await.unwrap();
+        let client = crate::ai::net_guard::build_pinned_client(
+            &host,
+            &addrs,
+            "Pane/connections-test",
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let result = call_remote_tool_via(url.to_string(), client, "slow_tool", serde_json::json!({}), None).await;
+        let elapsed = started.elapsed();
+
+        match result {
+            Err(ConnectError::Other(message)) => {
+                assert_eq!(
+                    message, "Tool call failed: Transport closed",
+                    "the never-ending stream must be cut off by the request timeout"
+                );
+            }
+            other => panic!("a stream that never answers must fail, got {:?}", other),
+        }
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1500),
+            "the stream must be read until the timeout, not refused at once (took {:?})",
+            elapsed
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "the request timeout must end the stream (took {:?})",
+            elapsed
+        );
+    }
+
+    // ── #719: the per-event cap and the content-type match ──────────────
+
+    #[test]
+    fn event_stream_content_type_ignores_case_and_parameters() {
+        assert!(is_event_stream_content_type("text/event-stream"));
+        assert!(is_event_stream_content_type("Text/Event-Stream; charset=utf-8"));
+        assert!(is_event_stream_content_type(" text/event-stream ;charset=utf-8"));
+        assert!(!is_event_stream_content_type("application/json"));
+        assert!(!is_event_stream_content_type("text/event-streams"));
+        assert!(!is_event_stream_content_type(""));
+    }
+
+    #[test]
+    fn sse_event_size_allows_an_event_exactly_at_the_cap_and_refuses_one_byte_more() {
+        let mut at_cap = SseEventSize::new(10);
+        assert!(at_cap.observe(b"data: 1234\n\n"), "10 bytes of line content is at the cap");
+
+        let mut over_cap = SseEventSize::new(10);
+        assert!(!over_cap.observe(b"data: 12345\n\n"), "11 bytes is over the cap");
+    }
+
+    #[test]
+    fn sse_event_size_counts_one_event_across_chunks_and_lines() {
+        let mut size = SseEventSize::new(10);
+        assert!(size.observe(b"data: 1"));
+        assert!(size.observe(b"2\r\nda"));
+        assert!(!size.observe(b"ta: 3"), "two lines of one event, split across three chunks, add up to 13 bytes");
+    }
+
+    #[test]
+    fn sse_event_size_starts_again_after_the_blank_line_that_ends_an_event() {
+        let mut size = SseEventSize::new(10);
+        assert!(size.observe(b"data: 1234\r\n\r\n"));
+        assert!(size.observe(b"data: 5678\r\r"));
+        assert!(size.observe(b"data: 9012\n"));
+        assert!(size.observe(b"\n"));
+        assert!(!size.observe(b"data: 12345"));
+    }
+
+    #[tokio::test]
+    async fn capped_sse_bytes_ends_with_a_plain_error_once_an_event_is_over_the_cap() {
+        use futures_util::StreamExt;
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![
+            Ok(b"data: ok\n\n".to_vec()),
+            Ok(b"data: far too long\n\n".to_vec()),
+            Ok(b"data: never read\n\n".to_vec()),
+        ];
+        let items: Vec<_> = CappedSseBytes::new(futures_util::stream::iter(chunks), 8).collect().await;
+
+        assert_eq!(items.len(), 2, "the stream ends right after the error: {:?}", items);
+        assert_eq!(items[0].as_ref().unwrap(), &b"data: ok\n\n".to_vec());
+        let error = items[1].as_ref().unwrap_err();
+        assert!(matches!(error, CappedSseError::EventTooLarge { max_bytes: 8 }));
+        assert_eq!(
+            error.to_string(),
+            "An event in the service's streamed reply was larger than 8 bytes, so Pane stopped reading it"
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_sse_bytes_passes_on_a_read_error_and_then_ends() {
+        use futures_util::StreamExt;
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![
+            Ok(b"data: ok\n\n".to_vec()),
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "operation timed out")),
+            Ok(b"data: never read\n\n".to_vec()),
+        ];
+        let items: Vec<_> = CappedSseBytes::new(futures_util::stream::iter(chunks), 1024).collect().await;
+
+        assert_eq!(items.len(), 2);
+        let error = items[1].as_ref().unwrap_err();
+        assert!(matches!(error, CappedSseError::Source(_)));
+        assert_eq!(error.to_string(), "operation timed out");
+    }
+
+    #[test]
+    fn max_sse_event_bytes_is_four_mebibytes() {
+        assert_eq!(MAX_SSE_EVENT_BYTES, 4 * 1024 * 1024);
     }
 }

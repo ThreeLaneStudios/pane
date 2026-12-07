@@ -9,6 +9,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 ## [Unreleased]
 
 - Fixed the Secrets section touching the Connections box in Settings. (#717)
+- Connections: Pane can now read services that answer as a stream, such as Linear, so their tools are listed and can be called. One streamed message larger than 4 MiB is refused. (#719)
 
 ## [1.0.92] - 2026-12-07
 
