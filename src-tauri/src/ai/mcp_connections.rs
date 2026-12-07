@@ -1549,8 +1549,12 @@ fn upsert_discovered_tools(
 #[tauri::command]
 pub fn connection_rename(connection_id: String, name: String, db: State<DbState>) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    let name = normalize_name(&name)?;
-    if name_taken(&conn, &name, Some(&connection_id))? {
+    connection_rename_impl(&conn, &connection_id, &name)
+}
+
+fn connection_rename_impl(conn: &Connection, connection_id: &str, name: &str) -> Result<(), String> {
+    let name = normalize_name(name)?;
+    if name_taken(conn, &name, Some(connection_id))? {
         return Err(format!("A connection named \"{}\" already exists.", name));
     }
     conn.execute(
@@ -4353,5 +4357,40 @@ mod tests {
         .unwrap();
         let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
         assert!(rows[0].tool_list_unreadable);
+    }
+
+    /// #719: the "unreadable" reason names the connection, so a rename must
+    /// carry it along, or the flag goes false and the banner falls back to
+    /// the wrong "couldn't reach" text.
+    #[test]
+    fn connection_rename_impl_keeps_the_unreadable_flag_after_a_rename() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "error");
+        conn.execute(
+            "UPDATE connections SET last_error = ?1 WHERE id = 'c1'",
+            params![mcp_transport::ConnectError::ToolListUnreadable.user_message("Riverside")],
+        )
+        .unwrap();
+
+        connection_rename_impl(&conn, "c1", "Riverside Studio").unwrap();
+
+        let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
+        assert_eq!(rows[0].name, "Riverside Studio");
+        assert!(rows[0].tool_list_unreadable, "the flag must survive a rename");
+        assert_eq!(rows[0].last_error.as_deref(), Some("Pane reached Riverside Studio but couldn't read its tool list."));
+    }
+
+    /// #719: a rename must leave any other stored reason alone.
+    #[test]
+    fn connection_rename_impl_leaves_an_unrelated_last_error_untouched() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "error");
+        conn.execute("UPDATE connections SET last_error = 'Pane couldn''t reach this address.' WHERE id = 'c1'", []).unwrap();
+
+        connection_rename_impl(&conn, "c1", "Riverside Studio").unwrap();
+
+        let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
+        assert_eq!(rows[0].last_error.as_deref(), Some("Pane couldn't reach this address."));
+        assert!(!rows[0].tool_list_unreadable);
     }
 }
