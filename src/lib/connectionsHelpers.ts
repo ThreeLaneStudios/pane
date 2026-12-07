@@ -252,7 +252,3 @@ export function signedInToolListUnreadableNotice(name: string): string {
 export function toolListUnreadableBannerTitle(name: string): string {
   return `Pane reached ${name} but couldn't read its tool list.`;
 }
-
-/** #727: the empty tool box on a connection's page when the tool list
- *  could not be read and no tools are stored. */
-export const TOOL_LIST_UNREADABLE_EMPTY_BOX = 'No tools to show yet. Press Test again above to read the list.';

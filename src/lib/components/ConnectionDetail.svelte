@@ -55,7 +55,7 @@
     connectionReauthOauth,
   } from '$lib/api';
   import type { ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
-  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, toolListUnreadableBannerTitle, TOOL_LIST_UNREADABLE_EMPTY_BOX, type QuickFilter } from '$lib/connectionsHelpers';
+  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, toolListUnreadableBannerTitle, type QuickFilter } from '$lib/connectionsHelpers';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
@@ -468,7 +468,7 @@
       </div>
 
       {#if detail.tools.length === 0}
-        <div class="empty-box">{detail.summary.tool_list_unreadable ? TOOL_LIST_UNREADABLE_EMPTY_BOX : "This service didn't list any tools. Press Test to check again."}</div>
+        <div class="empty-box">This service didn't list any tools. Press Test to check again.</div>
       {:else if counts}
         <div class="filter-row">
           <label for="tool-filter-input" class="sr-only">Filter tools</label>
