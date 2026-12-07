@@ -329,6 +329,21 @@ fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// The one definition of "a provisional (never-completed) oauth sign-in
+/// row", shared by `sweep_orphaned_oauth_sign_ins` and
+/// `clear_abandoned_oauth_sign_in_by_name` so the two cannot drift apart.
+/// Applies to alias `c` on `connections`.
+///
+/// #727: `c.last_error IS NULL`. No sign-in-flow code ever writes
+/// `last_error` on a provisional row (the insert sets none, every failure
+/// path deletes the row, the screen 7 retry window writes nothing, and
+/// only promotion writes `last_error = NULL`). Every later failure on a
+/// signed-in connection (a rejected Test, a failed refresh, a failed
+/// reauth) does write it. So a row with `last_error` set has signed in
+/// before, and must never be swept even if its tool list was never read.
+const PROVISIONAL_OAUTH_ROW_PREDICATE: &str = "c.auth_type = 'oauth' AND c.status = 'needs_reauth' AND c.last_error IS NULL
+     AND NOT EXISTS (SELECT 1 FROM connection_tools ct WHERE ct.connection_id = c.id)";
+
 /// Ruling 2 (#553, Matt, 2026-12-03): a brand-new oauth sign-in's
 /// provisional row (`connection_oauth_sign_in_start_via`) is, by its own
 /// construction, deleted on every outcome except `Signed` (promoted to a
@@ -364,13 +379,13 @@ fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
 /// `needs_reauth` would be misread as an orphan by this same predicate —
 /// flagged in this piece's own handoff as a known, pre-release-only edge
 /// case, not fixed here: fixing it needs either a schema column or a
-/// one-time backfill, both out of this piece's "wiring only" scope.)
+/// one-time backfill, both out of this piece's "wiring only" scope.
+/// #727 closed that edge: such a row has `last_error` set, which
+/// `PROVISIONAL_OAUTH_ROW_PREDICATE` now excludes.)
 fn sweep_orphaned_oauth_sign_ins(conn: &Connection, in_progress: &HashSet<String>) -> Result<(), String> {
     let candidates: Vec<String> = conn
         .prepare(
-            "SELECT c.id FROM connections c
-             WHERE c.auth_type = 'oauth' AND c.status = 'needs_reauth'
-               AND NOT EXISTS (SELECT 1 FROM connection_tools ct WHERE ct.connection_id = c.id)",
+            &format!("SELECT c.id FROM connections c WHERE {}", PROVISIONAL_OAUTH_ROW_PREDICATE),
         )
         .map_err(|e| format!("sweep_orphaned_oauth_sign_ins: prepare failed: {}", e))?
         .query_map([], |r| r.get::<_, String>(0))
@@ -462,9 +477,7 @@ fn clear_abandoned_oauth_sign_in_by_name(conn: &Connection, name: &str, pending:
     }
     let candidates: Vec<String> = conn
         .prepare(
-            "SELECT c.id FROM connections c
-             WHERE LOWER(c.name) = LOWER(?1) AND c.auth_type = 'oauth' AND c.status = 'needs_reauth'
-               AND NOT EXISTS (SELECT 1 FROM connection_tools ct WHERE ct.connection_id = c.id)",
+            &format!("SELECT c.id FROM connections c WHERE LOWER(c.name) = LOWER(?1) AND {}", PROVISIONAL_OAUTH_ROW_PREDICATE),
         )
         .map_err(|e| format!("clear_abandoned_oauth_sign_in_by_name: prepare failed: {}", e))?
         .query_map(params![name], |r| r.get::<_, String>(0))

@@ -244,7 +244,7 @@ export function autoKeyNamePreview(connectionName: string, existingSecretNames: 
  *  could not be read. Shown instead of "Pane found N tools", with no
  *  counters. */
 export function signedInToolListUnreadableNotice(name: string): string {
-  return `${name} is signed in, but Pane couldn't read its tool list. Press Test to try again.`;
+  return `${name} is signed in, but Pane couldn't read its tool list. Press Review tools, then Test again.`;
 }
 
 /** #719: the Test banner title when the service was reached and only the
@@ -252,3 +252,7 @@ export function signedInToolListUnreadableNotice(name: string): string {
 export function toolListUnreadableBannerTitle(name: string): string {
   return `Pane reached ${name} but couldn't read its tool list.`;
 }
+
+/** #727: the empty tool box on a connection's page when the tool list
+ *  could not be read and no tools are stored. */
+export const TOOL_LIST_UNREADABLE_EMPTY_BOX = 'No tools to show yet. Press Test again above to read the list.';
