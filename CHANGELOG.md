@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Fixed the Secrets section touching the Connections box in Settings. (#717)
+
 ## [1.0.92] - 2026-12-07
 
 - Settings → AI: the image generation Provider list no longer says "Connect OpenRouter or Venice" while a connected provider is still loading on a slow or offline network. Your connected providers now load first, before anything that needs the network. (#635)
