@@ -527,6 +527,8 @@ fn connections_list_impl(
         .into_iter()
         .filter(|r| !in_progress.contains(&r.id)) // Ruling 2: hidden while a live sign-in is in progress
         .map(|mut r| {
+            r.tool_list_unreadable = r.status == "error"
+                && r.last_error.as_deref() == Some(mcp_transport::ConnectError::ToolListUnreadable.user_message(&r.name).as_str());
             if let Some(counts) = changed_counts {
                 r.changed_tool_count = *counts.get(&r.id).unwrap_or(&0) as i64;
             }
@@ -1067,13 +1069,15 @@ where
             // call site above passes the SAME closure `discover_tools_
             // after_sign_in` wraps internally, so this is byte-for-byte
             // identical to calling that thin wrapper.
-            discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
+            let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            conn.execute(
-                "UPDATE connections SET status = 'connected', updated_at = datetime('now') WHERE id = ?1",
-                params![connection_id],
-            )
-            .map_err(|e| format!("connection_oauth_sign_in_start: update failed: {}", e))?;
+            if discovered {
+                conn.execute(
+                    "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
+                    params![connection_id],
+                )
+                .map_err(|e| format!("connection_oauth_sign_in_start: update failed: {}", e))?;
+            }
             let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
             Ok(OAuthSignInOutcome::Signed { connection: summary })
         }
@@ -1325,13 +1329,15 @@ where
     // Ruling 3: screen 8 shows the tool count here too — the pasted-
     // client-id route is the OTHER way a sign-in completes, same
     // requirement, same shared function, never a second discovery path.
-    discover_tools_after_sign_in(db, connection_id, &url).await?;
+    let discovered = discover_tools_after_sign_in(db, connection_id, &url).await?;
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    conn.execute(
-        "UPDATE connections SET status = 'connected', updated_at = datetime('now') WHERE id = ?1",
-        params![connection_id],
-    )
-    .map_err(|e| format!("connection_oauth_sign_in_submit_pasted_client_id: update failed: {}", e))?;
+    if discovered {
+        conn.execute(
+            "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
+            params![connection_id],
+        )
+        .map_err(|e| format!("connection_oauth_sign_in_submit_pasted_client_id: update failed: {}", e))?;
+    }
     let summary = connection_detail_impl(&conn, connection_id, &HashSet::new())?.summary;
     Ok(OAuthSubmitOutcome::Signed { connection: summary })
 }
@@ -1358,13 +1364,13 @@ where
 /// (§41.4: no token crosses back out of that module's orchestrators).
 ///
 /// A discovery failure here does NOT undo the sign-in: the user DID
-/// complete it, the connection is real and already `connected` by the
-/// time this runs — logged and swallowed, the same stance
-/// `connection_edit_address`'s own secondary effects take, never a
-/// second rollback bolted onto a success already committed. Screen 8
-/// shows zero tools in that rare case, identical to the already-shipped
-/// empty state for a service that genuinely offers none, and the next
-/// refresh (connect-time, Test, or once per launch, §41.6) tries again.
+/// complete it, so the tokens are kept, never a second rollback bolted
+/// onto a success already committed. But the connection is not reported
+/// as `connected` with zero tools either (#719): it is set to `error`
+/// with the "reached, but couldn't read its tool list" reason, the
+/// function returns `Ok(false)`, and the callers leave that status
+/// alone. Screen 3 then says so, and Test (or the next refresh, §41.6)
+/// recovers it. A real zero-tool success is `Ok(true)` and unchanged.
 async fn discover_tools_after_sign_in(db: &DbState, connection_id: &str, resource: &str) -> Result<bool, String> {
     discover_tools_after_sign_in_via(db, connection_id, resource, |addr: String, bearer: Option<String>| async move {
         mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await
@@ -1394,11 +1400,22 @@ where
     let discovery = match discover(resource.to_string(), bearer_key.clone()).await {
         Ok(d) => d,
         Err(e) => {
+            // The sign-in just worked, so the service was reached whatever
+            // the discovery error was. Say that, and say it is not connected.
             eprintln!(
-                "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, leaving it connected with no tools yet: {:?}",
+                "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, marking it error with tokens kept: {:?}",
                 connection_id, e
             );
-            return Ok(true);
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            let name: String = conn
+                .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+                .map_err(|e| format!("discover_tools_after_sign_in: name lookup failed: {}", e))?;
+            conn.execute(
+                "UPDATE connections SET status = 'error', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
+                params![mcp_transport::ConnectError::ToolListUnreadable.user_message(&name), connection_id],
+            )
+            .map_err(|e| format!("discover_tools_after_sign_in: error status update failed: {}", e))?;
+            return Ok(false);
         }
     };
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;

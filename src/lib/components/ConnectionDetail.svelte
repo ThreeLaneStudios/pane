@@ -55,7 +55,7 @@
     connectionReauthOauth,
   } from '$lib/api';
   import type { ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
-  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, type QuickFilter } from '$lib/connectionsHelpers';
+  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, toolListUnreadableBannerTitle, type QuickFilter } from '$lib/connectionsHelpers';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
@@ -442,8 +442,14 @@
       {:else}
         <div class="status-banner red" data-testid="error-banner">
           <div class="min0">
-            <div class="banner-title red-text">Pane couldn't reach {detail.summary.name}</div>
-            <div class="banner-desc red-sub">The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
+            {#if detail.summary.tool_list_unreadable}
+              <!-- #719: the service answered; only the tool list failed. -->
+              <div class="banner-title red-text">{toolListUnreadableBannerTitle(detail.summary.name)}</div>
+              <div class="banner-desc red-sub">Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
+            {:else}
+              <div class="banner-title red-text">Pane couldn't reach {detail.summary.name}</div>
+              <div class="banner-desc red-sub">The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
+            {/if}
           </div>
           <button class="primary-btn" onclick={runTest} disabled={testing} data-testid="test-again-btn">{testing ? 'Testing…' : 'Test again'}</button>
         </div>

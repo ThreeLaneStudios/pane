@@ -926,7 +926,13 @@ pub(crate) async fn discover_with_rmcp_via(
     let tools = running
         .list_all_tools()
         .await
-        .map_err(|e| ConnectError::Other(format!("Couldn't list tools: {}", e)))?;
+        .map_err(|_| {
+            // The handshake already succeeded, so the service was reached.
+            // The raw rmcp text is not carried: it can echo service-supplied
+            // text, and the screens only need the reason, not the detail.
+            eprintln!("[MCP] discover_with_rmcp_via: tool list could not be read after a successful handshake");
+            ConnectError::ToolListUnreadable
+        })?;
 
     let _ = running.cancel().await;
 
