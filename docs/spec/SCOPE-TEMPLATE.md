@@ -1,6 +1,6 @@
 # Scoping Audit Template
 
-Checklist for Reed scoping audits on UI-facing defects.
+Checklist for Kitteh scoping audits on UI-facing defects.
 
 ## Required Sections
 

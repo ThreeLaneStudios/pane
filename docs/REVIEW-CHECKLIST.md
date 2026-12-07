@@ -2,7 +2,7 @@
 
 **READ THIS BEFORE EVERY CODE REVIEW.** This is mandatory, not optional.
 
-This is Gate 4 in the [Dev Hygiene Playbook](dev-hygiene-playbook.md) §5 verification pipeline. Reed reads this before every post-build review.
+This is Gate 4 in the [Dev Hygiene Playbook](dev-hygiene-playbook.md) §5 verification pipeline. Kitteh reads this before every audit of a pull request.
 
 This checklist exists because reviews that only check "is the new code correct in isolation" miss bugs that come from how the rest of the system interacts with it. The v0.26.0/v0.26.1 model header bug was caused by reviewing the plumbing but not the data flowing through it.
 
@@ -113,7 +113,7 @@ If #3 is "no" → **FAIL the review.** A fix that only helps new installs when e
 
 **How:** Read `git diff --name-only` against the PR description. Every file should trace back to the stated issue. Flag anything that doesn't belong.
 
-> **Why This Exists (2026-04-22):** PR #625 was titled "daily log guard (#617)" but also shipped ChatSidebar.svelte changes from #618 (extraction ID capture). Reed reviewed and passed it without catching the out-of-scope frontend changes. The contamination came from a cherry-pick that carried unrelated work — scope verification would have caught it.
+> **Why This Exists (2026-04-22):** PR #625 was titled "daily log guard (#617)" but also shipped ChatSidebar.svelte changes from #618 (extraction ID capture). The audit passed it without catching the out-of-scope frontend changes. The contamination came from a cherry-pick that carried unrelated work — scope verification would have caught it.
 
 ### 8a. The standing no-lock-changes rule — and its one, narrow carve-out
 

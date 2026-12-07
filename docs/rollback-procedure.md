@@ -39,14 +39,14 @@ Do NOT reopen Pane until rollback is complete.
 
 Pane keeps automated backups at `~/Pane/.pane/backups/`.
 
-First, **preserve the broken DB for forensics** — Reed needs this for root cause analysis:
+First, **preserve the broken DB for forensics**: the root cause analysis needs this:
 
 ```bash
 # Preserve the broken DB before overwriting
 cp ~/Pane/.pane/pane.db ~/Pane/.pane/pane.db.broken-$(date +%Y-%m-%d)
 ```
 
-Then identify the right backup. Check `~/Shared/ExampleApp/builds/` modification dates or Brit's Discord announcement timestamps to identify when the broken version went live. Pick a backup from **before that time with margin.**
+Then identify the right backup. Check the release date of the broken version to identify when it went live. Pick a backup from **before that time with margin.**
 
 ```bash
 # List available backups (newest first)
@@ -63,8 +63,7 @@ cp ~/Pane/.pane/backups/pane-backup-YYYY-MM-DD.db ~/Pane/.pane/pane.db
 ## Step 3: Install the Previous DMG
 
 ```bash
-# List available builds (newest first)
-ls -lt ~/Shared/ExampleApp/builds/*.dmg
+# Download the previous release's DMG from the GitHub releases page
 ```
 
 Install the DMG from BEFORE the broken build. If unsure which version was last good, check the Git log:
@@ -119,8 +118,8 @@ After rollback is stable:
 
 **No new builds ship until the root cause is identified and fixed.** This is not optional.
 
-1. Reed reviews the diff between the broken version and the last good version
-2. Reed examines the preserved broken DB for clues
+1. Kitteh reviews the diff between the broken version and the last good version
+2. Kitteh examines the preserved broken DB for clues
 3. Identify the exact change that caused the failure
 4. Write a test that reproduces the failure
 5. Fix passes the test
@@ -153,9 +152,10 @@ git push origin main --force
 
 ## Roles During Rollback
 
-- **Matt** — confirms severity, authorizes rollback, verifies data integrity (Step 4)
-- **Brit** — executes Steps 1-3, files bug in Step 6, spawns Reed in Step 7
-- **Reed** — investigates diff, examines broken DB, identifies root cause
+- **Matt**: confirms severity, authorizes rollback, executes Steps 1-3, verifies data integrity (Step 4)
+- **Coordinator (chat session)**: files the bug in Step 6 and briefs Kitteh for Step 7
+- **Kitteh**: investigates diff, examines broken DB, identifies root cause
+- **Len**: builds the fix as one pull request
 
 ---
 
