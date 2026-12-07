@@ -52,7 +52,7 @@ carve-out. Added by #3056 after #3048's bump PR had its correct
 ## Test builds (tester DMGs)
 
 1. Land your fix/feature on `main` through the normal PR gates (spec-first,
-   Reed Gate where applicable, CHANGELOG, tests).
+   `kitteh-gate`, CHANGELOG, tests).
 2. Before tagging, comment build/test status on every issue referenced
    (`#NNN`) in the commits since the last tag.
 3. Tag the `main` commit you want testers running:

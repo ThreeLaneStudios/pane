@@ -22,7 +22,7 @@ Tests serve two purposes in Pane:
 1. **Correctness** — Does the code do what it should?
 2. **Architectural integrity** — Does the code obey the constraints we've decided on?
 
-Purpose #2 is unusual but critical. AI agents (Stia, etc.) lose context across compaction. Decisions made in one session get undone in the next because the agent doesn't remember why. Mechanical enforcement — tests that fail when invariants are violated — is the only reliable solution. Comments get ignored. Specs get skimmed. Tests fail loudly.
+Purpose #2 is unusual but critical. AI agents lose context across compaction. Decisions made in one session get undone in the next because the agent doesn't remember why. Mechanical enforcement — tests that fail when invariants are violated — is the only reliable solution. Comments get ignored. Specs get skimmed. Tests fail loudly.
 
 ### 25.2 Test Layers
 
@@ -139,19 +139,16 @@ New architectural decisions that create hard constraints should be added here. T
 4. **Tests must pass before any build ships.** No exceptions. No "we'll fix the tests later."
 5. **Legacy code paths get `// legacy-ok` markers** with a comment explaining why they're exempt. These markers are the only way to exclude code from invariant checks.
 
-### 25.7 Reed Architecture Audit
-> **Status:** BUILT (process, not automated)
-> **Template:** `docs/reed-architecture-audit.md`
-> **Audits saved to:** `docs/audits/`
+### 25.7 Kitteh Scope and Audit
+> **Status:** BUILT (process, not automated in CI)
+> **Process:** `CLAUDE.md`
 
-Before any build touching core systems (agent architecture, memory pipeline, sync, onboarding), spawn Reed (researcher agent) to review:
+Kitteh scopes work that touches core systems (agent architecture, memory pipeline, sync, onboarding) before it is built, and audits the pull request after. The audit checks:
 1. Relevant spec sections
 2. INVARIANTS.md
-3. The proposed change
+3. The change itself
 
-Reed outputs PASS / FAIL / WARN with specific spec references. This catches semantic violations that grep patterns can't — e.g., a change that technically doesn't mention "Pane System" but creates equivalent behavior through a different path.
-
-Not automated in CI (requires AI inference). Run manually as part of the build review process.
+The audit reports a verdict with specific spec references. This catches semantic violations that grep patterns can't, such as a change that technically doesn't mention "Pane System" but creates equivalent behavior through a different path. The required check is `kitteh-gate`; see `CLAUDE.md`.
 
 ### 25.8 Database Migration Tests
 > **Status:** NOT BUILT — Required before v1.0 release

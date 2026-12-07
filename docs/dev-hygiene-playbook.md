@@ -2,6 +2,8 @@
 
 *Line citations predate the #3097 module split.*
 
+> **Process note (2026-12):** The agent roles, gate names, and shared paths in the process sections below (Brit, Stia, Reed, Quinn, Reed Gate, `reed-reviewed`, `~/Shared`) predate the current process and are kept as written for history. The current process is in [`CLAUDE.md`](../CLAUDE.md): a chat session coordinates, Kitteh scopes and audits, Len builds, Matt labels `kitteh-reviewed` and merges, and the required check is `kitteh-gate`. Where this page and `CLAUDE.md` differ, `CLAUDE.md` wins.
+
 *Baseline dev discipline for a solo non-dev builder working with AI agents.*
 *Last updated: 2026-04-30*
 

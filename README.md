@@ -125,11 +125,7 @@ Tests: `pnpm test` for the frontend, `cargo test` inside `src-tauri/` for the ba
 
 ## How it's built
 
-Pane is built by Matt Carano, who doesn't write code, and three agents who do. Matt decides what gets built, reads every scope and audit, labels every PR and merges every one. The agents run on OpenClaw:
-
-- **Brit** coordinates. She is the only agent with a GitHub account; the issues, PRs, and comments under her name are hers.
-- **Reed** scopes and audits. Before anything is built he reads the code at a pinned SHA and writes the scope; after it's built he audits the open PR by running it and reporting what actually happened, not what the PR body says. His verdict is binary.
-- **Stia** builds. He may deviate from a scope when the scope is wrong, and has to say so.
+Pane is built by Matt Carano, who doesn't write code, and Claude agents who do. Matt decides what gets built, labels every PR, and merges every one. A Claude chat session coordinates. Kitteh scopes the work before it is built and audits the pull request after. Len builds exactly the scope. The required check is `kitteh-gate`. The full process is in [`CLAUDE.md`](CLAUDE.md).
 
 The rules that make this work are written down and enforced:
 
