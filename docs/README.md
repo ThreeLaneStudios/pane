@@ -9,7 +9,7 @@
 - Builds: builds/
 
 ## Notes
-Platform for organizing and managing digital assets, with active development builds.
+Platform for organizing and managing digital assets, with active builds in progress.
 
 ## Audits
 `docs/audits/` was retired in the 4.7 history rewrite. Historical path citations to it
