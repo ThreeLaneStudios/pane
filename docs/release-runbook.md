@@ -53,30 +53,41 @@ carve-out. Added by #3056 after #3048's bump PR had its correct
 
 1. Land your fix/feature on `main` through the normal PR gates (spec-first,
    `kitteh-gate`, CHANGELOG, tests).
-2. Before tagging, comment build/test status on every issue referenced
-   (`#NNN`) in the commits since the last tag.
-3. Tag the `main` commit you want testers running:
+2. Before the version bump pull request merges (merging it tags the build),
+   comment build/test status on every issue referenced (`#NNN`) in the
+   commits since the last tag.
+3. Merge the version bump pull request (see "Version bump" above). Merging it
+   tags `vX.Y.Z-dev` by itself (#713): `.github/workflows/auto-tag-dev.yml`
+   runs on every push to `main`, and when the push is exactly the bump files
+   with a new, matching version, it creates the annotated tag `vX.Y.Z-dev` on
+   the merge commit with the "Pane Tagger" app (Environment `release-tag`).
+   The run summary says `tagged vX.Y.Z-dev on <sha>`, or why not
+   (`not a bump: <reason>`, or `no-op: vX.Y.Z-dev already exists`). An
+   existing tag is never moved.
+
+   Fallback, if the run is red or no tag appears: tag the `main` commit by
+   hand, as before:
    ```
    git tag vX.Y.Z-dev
    git push origin vX.Y.Z-dev
    ```
-   There is exactly one `-dev` shape per base version; it does **not** need
-   to match the app's internal `package.json`/`tauri.conf.json` version
-   exactly, since dev builds can iterate faster than version bumps land.
+   There is exactly one `-dev` shape per base version; a hand-made dev tag
+   does **not** need to match the app's internal
+   `package.json`/`tauri.conf.json` version exactly, since dev builds can
+   iterate faster than version bumps land.
 
-   Auto-tag, dry-run only (#713): `.github/workflows/auto-tag-dev.yml` runs
-   on every push to `main` and writes to its run summary whether the push
-   was a version bump and the tag it would make (`would tag vX.Y.Z-dev on
-   <sha>`), or why not (`not a bump: <reason>`). It creates no tag. This
-   manual tag step is unchanged and is still how a dev build starts.
+   If the tag appears but no build starts, check that the tag was made by
+   the app (the tag's tagger is the app's bot account) and not by the
+   workflow's own token, which never starts other workflows.
 4. `release-publish.yml` builds and publishes a GitHub **prerelease**
    (`isPrerelease: true` — renders as "Pre-release", never "Latest").
-5. **Delivery is still Discord, not the GitHub Release link.** The repo is
-   private — external testers can't open GitHub Release URLs. Post the DMG
+5. **Delivery is still Discord, not the GitHub Release link.** Post the DMG
    directly in the testers channel with the provenance line: version,
    commit SHA, one-line what-to-test. The GitHub dev prerelease is the
    canonical archive record (provenance, checksums, build history), not the
    distribution channel.
+
+Public release tags (`vX.Y.Z`) stay manual; see below.
 
 ## Public releases
 

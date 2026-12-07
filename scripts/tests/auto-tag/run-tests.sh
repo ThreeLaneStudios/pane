@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
-# auto-tag tests (pane #713, PR 1: the dry-run)
+# auto-tag tests (pane #713: the decision, PR 1, and the tag step, PR 2)
 # =============================================================================
-# Three parts:
+# Five parts:
 #   1. The decision table. scripts/auto-tag/decide.sh is run against throwaway
 #      git repos built in a temp dir, each judged TIP against BASE (scope
 #      Amendment 1), with a throwaway bare repo as the remote for the
@@ -15,6 +15,16 @@
 #      switched off. Each run must fail.
 #   3. test_workflow.py parses .github/workflows/auto-tag-dev.yml, and is
 #      itself shown to fail on mutated copies of the workflow.
+#   4. The tag table. scripts/auto-tag/create-tag.sh is run against a fake
+#      GitHub API on 127.0.0.1 (fake_api.py), with `curl` wrapped by a shim
+#      that records its arguments. Each row names the exit code, text that
+#      stdout AND the step summary must contain, and the exact calls the API
+#      saw (method, path, auth, body). The token must never appear in the
+#      output, the summary, or curl's arguments.
+#   5. Proof the tag table can fail: an always-yes stub, and one mutant of
+#      create-tag.sh per rule. Each run must fail. A static check that
+#      create-tag.sh has no call that could move or delete a tag is shown to
+#      fail on a copy that has one.
 #
 # The fixture repos carry the checkout's own bump-allowlist.sh,
 # check-version-parity.sh, and lib/cargo-lock-version.sh, so the table runs
@@ -23,6 +33,8 @@
 # Run: bash scripts/tests/auto-tag/run-tests.sh
 # Internal: DECIDE_UNDER_TEST=/path/to/decide.sh bash run-tests.sh --table-only
 #           runs part 1 only, against another script.
+#           CREATE_TAG_UNDER_TEST=/path/to/create-tag.sh bash run-tests.sh
+#           --tag-table-only runs part 4 only, against another script.
 # =============================================================================
 set -uo pipefail
 
@@ -31,10 +43,17 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 REAL_DECIDE="$REPO_ROOT/scripts/auto-tag/decide.sh"
 DECIDE="${DECIDE_UNDER_TEST:-$REAL_DECIDE}"
 WORKFLOW="$REPO_ROOT/.github/workflows/auto-tag-dev.yml"
+REAL_CREATE_TAG="$REPO_ROOT/scripts/auto-tag/create-tag.sh"
+CREATE_TAG="${CREATE_TAG_UNDER_TEST:-$REAL_CREATE_TAG}"
 MODE="${1:-all}"
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+API_PID=""
+cleanup() {
+  if [ -n "$API_PID" ]; then kill "$API_PID" 2>/dev/null; wait "$API_PID" 2>/dev/null; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 PASS=0
 FAIL=0
@@ -298,6 +317,223 @@ expect_table_fails() { # LABEL SCRIPT
   fi
 }
 
+# ---------------------------------------------------------------------------
+# Part 4: the tag table (create-tag.sh against a fake API)
+# ---------------------------------------------------------------------------
+# A fixture value, not a secret: it only ever reaches the fake API.
+FAKE_TOKEN="ghs_fixtureTokenNotReal0123456789abcdef"
+TAG_SHA="0123456789abcdef0123456789abcdef01234567"
+TAG_OBJECT="89abcdef0123456789abcdef0123456789abcdef"
+FAKE_REPO="ThreeLaneStudios/pane"
+
+# Starts fake_api.py once, and puts a curl shim first on PATH that records
+# every argument and then runs the real curl.
+start_api() {
+  local real_curl i
+  real_curl="$(command -v curl)" || { bad "curl is not installed"; return 1; }
+  mkdir -p "$WORK/shim"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >>"%s"\nexec "%s" "$@"\n' "$WORK/curl-argv.txt" "$real_curl" >"$WORK/shim/curl"
+  chmod +x "$WORK/shim/curl"
+  printf '{"repo": "%s", "token": "%s"}\n' "$FAKE_REPO" "$FAKE_TOKEN" >"$WORK/api-scenario.json"
+  python3 -I "$SCRIPT_DIR/fake_api.py" "$WORK/api-port" "$WORK/api-scenario.json" "$WORK/api-log.jsonl" &
+  API_PID=$!
+  # Readiness, not a fixed wait: the stub writes the port file once it listens.
+  for i in $(seq 1 100); do
+    [ -s "$WORK/api-port" ] && break
+    kill -0 "$API_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  [ -s "$WORK/api-port" ] || { bad "the fake API did not start"; return 1; }
+  API_URL_OK="http://127.0.0.1:$(cat "$WORK/api-port")"
+}
+
+# One line per call the fake API saw: METHOD PATH auth=<ok|bad> BODY, with the
+# body as compact JSON with sorted keys.
+api_calls() {
+  python3 -I -c '
+import json, sys
+path, token = sys.argv[1], sys.argv[2]
+try:
+    lines = open(path).read().splitlines()
+except FileNotFoundError:
+    lines = []
+for line in lines:
+    r = json.loads(line)
+    auth = "ok" if r["auth"] == "Bearer " + token else "bad"
+    print(r["method"], r["path"], "auth=" + auth, json.dumps(r["body"], sort_keys=True, separators=(",", ":")))
+' "$WORK/api-log.jsonl" "$FAKE_TOKEN"
+}
+
+# tag_case NAME WANT_EXIT NEEDLE WANT_CALLS SCENARIO_EXTRA [VAR=VALUE ...]
+#   WANT_CALLS: the exact api_calls output, lines joined by '|', or '' for none.
+#   SCENARIO_EXTRA: JSON members added to the scenario (tags, refs, tag_object).
+#   VAR=VALUE: overrides of API_URL, REPO, TAG, SHA, GH_TOKEN for this row.
+tag_case() {
+  local name="$1" want_exit="$2" needle="$3" want_calls="$4" extra="$5"
+  shift 5
+  local out="$WORK/tag-out.txt" sum="$WORK/tag-sum.txt" got verdict=ok calls
+  : >"$sum"; : >"$WORK/api-log.jsonl"; : >"$WORK/curl-argv.txt"
+  printf '{"repo": "%s", "token": "%s", "tag_object": "%s"%s}\n' \
+    "$FAKE_REPO" "$FAKE_TOKEN" "$TAG_OBJECT" "${extra:+, $extra}" >"$WORK/api-scenario.json"
+  env PATH="$WORK/shim:$PATH" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
+    GITHUB_STEP_SUMMARY="$sum" API_URL="$API_URL_OK" REPO="$FAKE_REPO" TAG="v1.0.93-dev" \
+    SHA="$TAG_SHA" GH_TOKEN="$FAKE_TOKEN" "$@" bash "$CREATE_TAG" >"$out" 2>&1
+  got=$?
+  calls="$(api_calls | paste -sd '|' -)"
+  [ "$got" -eq "$want_exit" ] || verdict="exit $got, wanted $want_exit"
+  if [ "$verdict" = ok ] && ! grep -qF -- "$needle" "$out"; then verdict="output lacks '$needle'"; fi
+  if [ "$verdict" = ok ] && ! grep -qF -- "$needle" "$sum"; then verdict="step summary lacks '$needle'"; fi
+  if [ "$verdict" = ok ] && [ "$calls" != "$want_calls" ]; then verdict="API calls were '$calls', wanted '$want_calls'"; fi
+  if [ "$verdict" = ok ] && grep -qF -- "$FAKE_TOKEN" "$out" "$sum"; then verdict="the token appears in the output or summary"; fi
+  if [ "$verdict" = ok ] && grep -qF -- "$FAKE_TOKEN" "$WORK/curl-argv.txt"; then verdict="the token appears in curl's arguments"; fi
+  if [ "$verdict" = ok ]; then ok "$name"; else bad "$name ($verdict)"; sed 's/^/       | /' "$out" | head -6; fi
+}
+
+run_tag_table() {
+  local P="/repos/$FAKE_REPO/git"
+  local TAG_BODY="{\"message\":\"v1.0.93-dev\\n\",\"object\":\"$TAG_SHA\",\"tag\":\"v1.0.93-dev\",\"type\":\"commit\"}"
+  local REF_BODY="{\"ref\":\"refs/tags/v1.0.93-dev\",\"sha\":\"$TAG_OBJECT\"}"
+  local TAG_CALL="POST $P/tags auth=ok $TAG_BODY" REF_CALL="POST $P/refs auth=ok $REF_BODY"
+  local AUTO='"tags": {"status": 201, "auto": true}'
+
+  tag_case "creates the tag object, then the ref" 0 "tagged v1.0.93-dev on $TAG_SHA" "$TAG_CALL|$REF_CALL" \
+    "$AUTO, \"refs\": {\"status\": 201, \"auto\": true}"
+  tag_case "ref exists (422): clean no-op, nothing moved" 0 "no-op: v1.0.93-dev already exists" "$TAG_CALL|$REF_CALL" \
+    "$AUTO, \"refs\": {\"status\": 422, \"body\": {\"message\": \"Reference already exists\"}}"
+  tag_case "422 on the ref for another reason: error" 1 "HTTP 422" "$TAG_CALL|$REF_CALL" \
+    "$AUTO, \"refs\": {\"status\": 422, \"body\": {\"message\": \"Object does not exist\"}}"
+  tag_case "ref creation fails (500): error" 1 "HTTP 500" "$TAG_CALL|$REF_CALL" \
+    "$AUTO, \"refs\": {\"status\": 500, \"body\": {\"message\": \"Server Error\"}}"
+  tag_case "tag object fails (403): error, no ref call" 1 "HTTP 403" "$TAG_CALL" \
+    '"tags": {"status": 403, "body": {"message": "Resource not accessible by integration"}}'
+  tag_case "tag object fails (500): error, no ref call" 1 "HTTP 500" "$TAG_CALL" \
+    '"tags": {"status": 500, "body": {"message": "Server Error"}}'
+  tag_case "tag object answer has no sha: error, no ref call" 1 "no 40-character" "$TAG_CALL" \
+    '"tags": {"status": 201, "body": {"tag": "v1.0.93-dev"}}'
+  tag_case "tag object points at another commit: error, no ref call" 1 "does not point at" "$TAG_CALL" \
+    "\"tags\": {\"status\": 201, \"body\": {\"sha\": \"$TAG_OBJECT\", \"tag\": \"v1.0.93-dev\", \"object\": {\"sha\": \"$TAG_OBJECT\", \"type\": \"commit\"}}}"
+  tag_case "wrong token is refused by the API (401): error" 1 "HTTP 401" "POST $P/tags auth=bad $TAG_BODY" \
+    "$AUTO" GH_TOKEN="ghs_someOtherToken"
+  tag_case "API unreachable: error" 1 "could not reach the GitHub API" "" \
+    "$AUTO" API_URL="http://127.0.0.1:1"
+
+  # Refused before any call. Each value would otherwise reach the fake API.
+  local bad_tag bad_sha
+  for bad_tag in "v1.0.93" "1.0.93-dev" "v1.0-dev" "v1.0.93-dev;x" "v1.0.93-rc-dev" ""; do
+    tag_case "tag '$bad_tag' refused before any call" 1 "TAG is not vX.Y.Z-dev" "" "$AUTO" TAG="$bad_tag"
+  done
+  for bad_sha in "${TAG_SHA:0:12}" "${TAG_SHA^^}" "main" "${TAG_SHA}0" ""; do
+    tag_case "SHA '$bad_sha' refused before any call" 1 "SHA is not a 40-character" "" "$AUTO" SHA="$bad_sha"
+  done
+  tag_case "empty token refused before any call" 1 "GH_TOKEN is empty" "" "$AUTO" GH_TOKEN=""
+  tag_case "token with a quote refused before any call" 1 "GH_TOKEN has characters" "" "$AUTO" GH_TOKEN='ghs_a"b'
+  tag_case "repo 'pane' refused before any call" 1 "REPO is not owner/name" "" "$AUTO" REPO="pane"
+  tag_case "repo with '..' refused before any call" 1 "REPO is not owner/name" "" "$AUTO" REPO="$FAKE_REPO/../.."
+  tag_case "plain http to another host refused before any call" 1 "API_URL is not" "" "$AUTO" \
+    API_URL="${API_URL_OK/127.0.0.1/localhost}"
+  tag_case "file URL refused before any call" 1 "API_URL is not" "" "$AUTO" API_URL="file:///etc"
+  tag_case "API_URL with a trailing slash refused before any call" 1 "API_URL is not" "" "$AUTO" API_URL="$API_URL_OK/"
+}
+
+# replace_once SRC OLD NEW DEST: DEST is SRC with the one occurrence of OLD
+# replaced. Fails if OLD is not in SRC exactly once, so a mutant cannot go
+# stale silently when create-tag.sh changes.
+replace_once() {
+  python3 -I -c '
+import sys
+src, old, new, dest = sys.argv[1:5]
+text = open(src).read()
+if text.count(old) != 1:
+    sys.exit(f"needs exactly one {old!r} in {src}, found {text.count(old)}")
+open(dest, "w").write(text.replace(old, new))
+' "$@"
+}
+
+expect_tag_table_fails() { # LABEL SCRIPT
+  local out rc
+  out="$(CREATE_TAG_UNDER_TEST="$2" bash "$SCRIPT_DIR/run-tests.sh" --tag-table-only 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    ok "tag table rejects $1 (exit $rc, $(grep -c '  FAIL: ' <<<"$out") rows failed)"
+  else
+    bad "tag table accepts $1"
+  fi
+}
+
+# Lines of create-tag.sh that are not comments must not hold a method other
+# than POST, or anything that forces, updates, or deletes a ref.
+no_moving_calls() { # SCRIPT
+  local hits
+  hits="$(grep -vE '^[[:space:]]*#' "$1" | grep -nE '\b(PATCH|DELETE|PUT)\b|force|--request|-X [^P]|-X P[^O]|update-ref|git push|git tag' || true)"
+  [ -z "$hits" ] || { echo "$hits"; return 1; }
+}
+
+# Each mutant: NAME|OLD|NEW (OLD is replaced once in create-tag.sh).
+TAG_MUTANTS=(
+  "check_api_url switched off|check_api_url() {|check_api_url() { return 0"
+  "check_repo switched off|check_repo() {|check_repo() { return 0"
+  "check_tag switched off|check_tag() {|check_tag() { return 0"
+  "check_sha switched off|check_sha() {|check_sha() { return 0"
+  "check_token switched off|check_token() {|check_token() { return 0"
+  "tag object status ignored|[ \"\$STATUS\" = 201 ] || fail|true || fail"
+  "tag object sha not checked|[[ \"\$TAG_OBJECT\" =~ \$SHA_RE ]] || fail|true || fail"
+  "tag object target not checked|[ \"\$POINTS_AT\" = \"\$SHA\" ] || fail|true || fail"
+  "ref status ignored|if [ \"\$STATUS\" = 201 ]; then|if true; then"
+  "any 422 on the ref is a no-op|[ \"\$MESSAGE\" = \"Reference already exists\" ]|true"
+  "422 on the ref is an error|if [ \"\$STATUS\" = 422 ]|if false"
+  "lightweight tag: ref points at the commit|\"\$TAG\" \"\$TAG_OBJECT\" >|\"\$TAG\" \"\$SHA\" >"
+  "tag message is not the tag name|\"\$TAG\" \"\$TAG\" \"\$SHA\"|\"\$TAG\" \"release\" \"\$SHA\""
+  "token passed in curl arguments|--config - |-H \"Authorization: Bearer \$GH_TOKEN\" "
+  "token printed|set -euo pipefail|set -euo pipefail; echo \"token: \$GH_TOKEN\""
+)
+
+run_tag_proofs() {
+  cat >"$WORK/create-yes.sh" <<'STUB'
+#!/usr/bin/env bash
+# Always says it tagged, and calls nothing.
+line="tagged $TAG on $SHA"
+echo "$line"; echo "$line" >>"$GITHUB_STEP_SUMMARY"
+STUB
+  expect_tag_table_fails "an always-yes stub" "$WORK/create-yes.sh"
+  if [ ! -f "$CREATE_TAG" ]; then
+    bad "create-tag.sh not found at $CREATE_TAG, so no mutants can be made"
+    return
+  fi
+  local m name old new i=0
+  for m in "${TAG_MUTANTS[@]}"; do
+    i=$((i + 1))
+    IFS='|' read -r name old new <<<"$m"
+    if replace_once "$CREATE_TAG" "$old" "$new" "$WORK/create-mutant-$i.sh" 2>"$WORK/replace-err.txt"; then
+      expect_tag_table_fails "create-tag.sh with: $name" "$WORK/create-mutant-$i.sh"
+    else
+      bad "mutant '$name' could not be made: $(cat "$WORK/replace-err.txt")"
+    fi
+  done
+
+  if no_moving_calls "$CREATE_TAG" >"$WORK/moving.txt"; then
+    ok "create-tag.sh has no call that could move or delete a tag"
+  else
+    bad "create-tag.sh has a call that could move or delete a tag"; sed 's/^/       | /' "$WORK/moving.txt"
+  fi
+  local variant
+  for variant in '-X PATCH' '-X DELETE' '--request PATCH' '"force": true'; do
+    { cat "$CREATE_TAG"; printf 'curl %s "$API_URL"\n' "$variant"; } >"$WORK/create-moving.sh"
+    if no_moving_calls "$WORK/create-moving.sh" >/dev/null; then
+      bad "the no-moving-calls check accepts a copy with: $variant"
+    else
+      ok "the no-moving-calls check rejects a copy with: $variant"
+    fi
+  done
+}
+
+if [ "$MODE" = "--tag-table-only" ]; then
+  start_api || exit 1
+  run_tag_table
+  echo "Result: $PASS passed, $FAIL failed"
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
+
 if [ "$MODE" = "--table-only" ]; then
   run_table
   echo "Result: $PASS passed, $FAIL failed"
@@ -345,6 +581,16 @@ if python3 -I -c 'import yaml' 2>/dev/null; then
 else
   bad "PyYAML is not installed (needed to parse the workflow)"
 fi
+
+echo ""
+echo "Part 4: tag table against $CREATE_TAG"
+if start_api; then
+  run_tag_table
+fi
+
+echo ""
+echo "Part 5: the tag table can fail"
+run_tag_proofs
 
 echo ""
 echo "Result: $PASS passed, $FAIL failed"

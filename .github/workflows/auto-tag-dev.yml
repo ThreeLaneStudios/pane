@@ -1,18 +1,29 @@
-name: Auto-tag dev build (dry-run)
+name: Auto-tag dev build
 
-# pane #713, PR 1. On every push to main, decide whether the push is a
-# version bump and report the dev tag it would make. This is the dry-run:
-# it holds no secret, no app, and no token, and it creates no tag. The tag
-# step comes in PR 2, after the tag-only app is set up.
+# pane #713. On every push to main, decide whether the push is a version bump
+# and, if it is, create the annotated tag vX.Y.Z-dev on the pushed commit.
+# The tag is made with a token from the "Pane Tagger" GitHub App, so the tag
+# push is attributed to the app and starts release-publish.yml (a tag made
+# with the workflow's own token would not start other workflows).
 #
-# The push is judged whole: TIP (the pushed commit) against BASE (main before
-# the push), never TIP against its first parent. See the header of
-# scripts/auto-tag/decide.sh for the rules. The result is written to this
-# run's summary: "not a bump: <reason>", "no-op: <tag> already exists", or
-# "would tag vX.Y.Z-dev on <sha>".
+# Two jobs:
+#   decide  holds no secret, no token, and no Environment. It judges the push
+#           whole: TIP (the pushed commit) against BASE (main before the
+#           push), never TIP against its first parent. See the header of
+#           scripts/auto-tag/decide.sh for the rules. Its summary says
+#           "not a bump: <reason>", "no-op: <tag> already exists", or
+#           "would tag vX.Y.Z-dev on <sha>".
+#   tag     runs only when decide wrote tag=true. It is the only job with the
+#           Environment release-tag (main only), so a push that is not a bump
+#           never touches the app's secrets. The secrets appear only in the
+#           mint step; the minted token (Contents write, this repository
+#           only) appears only in the tag step, which checks the version and
+#           commit again and runs scripts/auto-tag/create-tag.sh. Its summary
+#           says "tagged vX.Y.Z-dev on <sha>" or "no-op: ... it was not moved".
 #
-# TIP and BASE reach the script only through env and are checked as 40 hex
-# before use; no event value is written into a run block.
+# No event value is written into a run block: TIP, BASE, VERSION, and the
+# token reach the shell only through env, and are checked before use. An
+# existing tag is never moved or removed. Public vX.Y.Z tags stay manual.
 #
 # The tests (scripts/tests/auto-tag/run-tests.sh) run on pull requests from
 # ci-guards-wired.yml, because this workflow only runs after a merge.
@@ -31,9 +42,13 @@ concurrency:
 
 jobs:
   decide:
-    name: Is this push a version bump? (dry-run, makes no tag)
+    name: Is this push a version bump?
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.decide.outputs.tag }}
+      version: ${{ steps.decide.outputs.version }}
+      tip: ${{ steps.decide.outputs.tip }}
     steps:
       # Full history, so BASE and every commit in BASE..TIP are present.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -41,7 +56,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Decide (dry-run, creates no tag)
+      - name: Decide (creates no tag)
         id: decide
         env:
           TIP: ${{ github.sha }}
@@ -51,3 +66,41 @@ jobs:
           [[ "$TIP" =~ ^[0-9a-f]{40}$ ]] || { echo "error: TIP is not a 40-character hex SHA" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
           [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || { echo "error: BASE is not a 40-character hex SHA" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
           bash scripts/auto-tag/decide.sh "$GITHUB_WORKSPACE" "$TIP" "$BASE" origin
+
+  tag:
+    name: Create the dev tag
+    needs: decide
+    # Only on the explicit positive signal, never merely because decide passed.
+    if: needs.decide.outputs.tag == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release-tag
+    steps:
+      # The pushed commit (TIP), for create-tag.sh. No credentials kept.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Contents write on this repository only. The token is revoked when
+      # the job ends.
+      - name: Mint a tag-only token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PANE_TAGGER_APP_ID }}
+          private-key: ${{ secrets.PANE_TAGGER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Create the dev tag
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ needs.decide.outputs.version }}
+          TIP: ${{ needs.decide.outputs.tip }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "error: the decided version is not X.Y.Z" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [[ "$TIP" =~ ^[0-9a-f]{40}$ ]] || { echo "error: the decided commit is not a 40-character hex SHA" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [ "$TIP" = "$GITHUB_SHA" ] || { echo "error: the decided commit is not this run's commit" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          API_URL="$GITHUB_API_URL" REPO="$GITHUB_REPOSITORY" TAG="v${VERSION}-dev" SHA="$TIP" bash scripts/auto-tag/create-tag.sh

@@ -10,7 +10,7 @@ name: CI — All ci-guards Scripts Are Wired
 # yet. See that script's own header comment for exactly how a real
 # invocation is distinguished from a bare textual/comment mention.
 #
-# Runs on every pull request, in well under a second — no build, just a
+# Runs on every pull request, with no build. The guard check is a
 # YAML parse and a regex pass over every workflow's run: text.
 
 on:
