@@ -42,36 +42,39 @@ use std::time::Duration;
 // uses instead, implementing the small `StreamableHttpClient` trait
 // directly against Pane's existing, net-guard-pinned `reqwest::Client`.
 //
-// Scoped deliberately to the synchronous POST/DELETE request shape every
-// PR 2 use case needs (initialize, tools/list, tools/call all round-trip
-// as a single JSON response for an ordinary service): a POST that comes
-// back as `text/event-stream` (a server pushing a stream of messages for
-// one long-running call) is NOT handled — `get_stream` (the persistent
-// server-initiated channel) always reports "not supported," and a
-// streamed POST response is surfaced as an error rather than parsed. This
-// is a real, named scope boundary, not a silent gap: Pane's two agent
-// tools call a remote tool and wait for one answer, the same shape
-// `web_fetch` already assumes for an HTTP call, and every server this PR
-// was built against (GitHub's MCP endpoint, a generic reads/acts/deletes
-// service) answers that way. A future PR adding SSE support touches only
-// this type.
+// A POST may be answered three ways, and all three are read (#719):
+// `application/json` (one JSON-RPC message), `text/event-stream` (a
+// server-sent event stream that rmcp reads until the answer to that request
+// arrives), or 202/204 with no body. A streamed reply is handed to rmcp as
+// `StreamableHttpPostResponse::Sse`, read through `CappedSseBytes`, which
+// refuses any one event larger than `MAX_SSE_EVENT_BYTES` (rmcp's own capped
+// reader is crate-private). The client's whole-request timeout covers the
+// streamed body too, so a stream that never answers is ended by it. A
+// streamed reply to a notification is treated as accepted: there is no
+// answer to wait for.
+//
+// Still not used: the standalone GET stream (`get_stream` always reports
+// "not supported", and rmcp then skips it) and resuming a dropped stream
+// (which rmcp would do through that same GET). A streamed reply that stops
+// before its answer fails that one call.
 #[derive(Clone)]
 struct PaneMcpHttpClient(reqwest::Client);
 
-impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHttpClient {
-    type Error = reqwest::Error;
-
-    fn post_message(
+impl PaneMcpHttpClient {
+    /// The one POST every message goes through. `max_event_bytes` bounds a
+    /// single event of a streamed reply; the JSON path is unchanged.
+    fn post_with_event_cap(
         &self,
         uri: Arc<str>,
         message: rmcp::model::ClientJsonRpcMessage,
         session_id: Option<Arc<str>>,
         auth_header: Option<String>,
         custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+        max_event_bytes: usize,
     ) -> impl std::future::Future<
         Output = Result<
             rmcp::transport::streamable_http_client::StreamableHttpPostResponse,
-            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+            rmcp::transport::streamable_http_client::StreamableHttpError<reqwest::Error>,
         >,
     > + Send
     + '_ {
@@ -133,15 +136,82 @@ impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHt
                 ));
             }
 
-            if content_type.starts_with("text/event-stream") {
-                // Scope boundary — see this type's doc comment.
-                return Err(StreamableHttpError::UnexpectedContentType(Some(content_type)));
+            if is_event_stream_content_type(&content_type) {
+                if !matches!(message, rmcp::model::ClientJsonRpcMessage::Request(_)) {
+                    // A notification or a reply has no answer to wait for
+                    // (the MCP spec says 202). A service that streams
+                    // anyway is treated as having accepted it; the body is
+                    // dropped unread.
+                    eprintln!("[MCP-TRANSPORT] Streamed reply to a non-request message treated as accepted");
+                    return Ok(StreamableHttpPostResponse::Accepted);
+                }
+                eprintln!(
+                    "[MCP-TRANSPORT] Reading a streamed reply (text/event-stream), per-event cap {} bytes",
+                    max_event_bytes
+                );
+                // The client's whole-request timeout (`CONNECT_TIMEOUT` in
+                // production) also covers this body, so a stream that never
+                // sends its answer is ended by that bound.
+                // `without_url` keeps the request address out of any error
+                // text that is logged or shown.
+                use futures_util::{StreamExt, TryStreamExt};
+                let bytes = Box::pin(response.bytes_stream().map_err(reqwest::Error::without_url));
+                let stream = sse_stream::SseStream::from_bytes_stream(CappedSseBytes::new(bytes, max_event_bytes)).boxed();
+                return Ok(StreamableHttpPostResponse::Sse(stream, session_id_out));
             }
 
             let body = response.text().await.map_err(StreamableHttpError::Client)?;
             let parsed: rmcp::model::ServerJsonRpcMessage = serde_json::from_str(&body)?;
             Ok(StreamableHttpPostResponse::Json(parsed, session_id_out))
         }
+    }
+}
+
+impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHttpClient {
+    type Error = reqwest::Error;
+
+    fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            rmcp::transport::streamable_http_client::StreamableHttpPostResponse,
+            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+        >,
+    > + Send
+    + '_ {
+        self.post_with_event_cap(uri, message, session_id, auth_header, custom_headers, MAX_SSE_EVENT_BYTES)
+    }
+
+    /// rmcp's transport calls this one, with its own configured event limit.
+    /// Pane applies whichever is smaller, so its 4 MiB cap always holds.
+    fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> impl std::future::Future<
+        Output = Result<
+            rmcp::transport::streamable_http_client::StreamableHttpPostResponse,
+            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+        >,
+    > + Send
+    + '_ {
+        self.post_with_event_cap(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            max_sse_event_size.min(MAX_SSE_EVENT_BYTES),
+        )
     }
 
     fn delete_session(
@@ -191,9 +261,151 @@ impl rmcp::transport::streamable_http_client::StreamableHttpClient for PaneMcpHt
         >,
     > + Send
     + '_ {
-        // Scope boundary — see this type's doc comment: Pane's two agent
-        // tools never open a persistent server-initiated stream in PR 2.
+        // Not used (see this type's doc comment): Pane never opens the
+        // standalone server-initiated stream, and so never resumes one.
         async move { Err(rmcp::transport::streamable_http_client::StreamableHttpError::ServerDoesNotSupportSse) }
+    }
+}
+
+/// Pane's cap on one event of a streamed reply (Matt, #719): 4 MiB. Counts
+/// the bytes of an event's lines, not their line endings, and starts again
+/// at each blank line that ends an event.
+const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Whether a `Content-Type` value names a server-sent event stream, matched
+/// without regard to case or parameters (`text/event-stream; charset=utf-8`).
+fn is_event_stream_content_type(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .map(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
+        .unwrap_or(false)
+}
+
+/// The error a streamed reply ends with when one event is over the cap.
+#[derive(Debug)]
+enum CappedSseError<E> {
+    Source(E),
+    EventTooLarge { max_bytes: usize },
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for CappedSseError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CappedSseError::Source(e) => write!(f, "{}", e),
+            CappedSseError::EventTooLarge { max_bytes } => write!(
+                f,
+                "An event in the service's streamed reply was larger than {} bytes, so Pane stopped reading it",
+                max_bytes
+            ),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for CappedSseError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CappedSseError::Source(e) => Some(e),
+            CappedSseError::EventTooLarge { .. } => None,
+        }
+    }
+}
+
+/// Counts the bytes of the event being received, across chunks. Line
+/// endings are `\n`, `\r`, or `\r\n`; an empty line ends the event.
+#[derive(Debug)]
+struct SseEventSize {
+    max_bytes: usize,
+    event_bytes: usize,
+    line_bytes: usize,
+    previous_was_cr: bool,
+}
+
+impl SseEventSize {
+    fn new(max_bytes: usize) -> Self {
+        Self { max_bytes, event_bytes: 0, line_bytes: 0, previous_was_cr: false }
+    }
+
+    /// `false` once the event being received is over the cap.
+    fn observe(&mut self, chunk: &[u8]) -> bool {
+        for &byte in chunk {
+            if self.previous_was_cr {
+                self.previous_was_cr = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' | b'\n' => {
+                    if self.line_bytes == 0 {
+                        self.event_bytes = 0;
+                    }
+                    self.line_bytes = 0;
+                    self.previous_was_cr = byte == b'\r';
+                }
+                _ => {
+                    self.line_bytes = self.line_bytes.saturating_add(1);
+                    self.event_bytes = self.event_bytes.saturating_add(1);
+                    if self.event_bytes > self.max_bytes {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// A streamed reply's bytes, passed through unchanged until one event is
+/// over the cap; then one `EventTooLarge` error and the end of the stream.
+/// A read error from the body (including the request timeout) is passed on
+/// the same way.
+struct CappedSseBytes<S> {
+    inner: S,
+    size: SseEventSize,
+    finished: bool,
+}
+
+impl<S> CappedSseBytes<S> {
+    fn new(inner: S, max_bytes: usize) -> Self {
+        Self { inner, size: SseEventSize::new(max_bytes), finished: false }
+    }
+}
+
+impl<S, D, E> futures_util::Stream for CappedSseBytes<S>
+where
+    S: futures_util::Stream<Item = Result<D, E>> + Unpin,
+    D: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    type Item = Result<D, CappedSseError<E>>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use futures_util::StreamExt;
+        if self.finished {
+            return std::task::Poll::Ready(None);
+        }
+        match futures_util::ready!(self.inner.poll_next_unpin(cx)) {
+            Some(Ok(chunk)) => {
+                if self.size.observe(chunk.as_ref()) {
+                    std::task::Poll::Ready(Some(Ok(chunk)))
+                } else {
+                    self.finished = true;
+                    let error = CappedSseError::EventTooLarge { max_bytes: self.size.max_bytes };
+                    eprintln!("[MCP-TRANSPORT] Streamed reply refused: {}", error);
+                    std::task::Poll::Ready(Some(Err(error)))
+                }
+            }
+            Some(Err(e)) => {
+                self.finished = true;
+                eprintln!("[MCP-TRANSPORT] Streamed reply ended with an error: {}", e);
+                std::task::Poll::Ready(Some(Err(CappedSseError::Source(e))))
+            }
+            None => std::task::Poll::Ready(None),
+        }
     }
 }
 
@@ -3082,11 +3294,51 @@ mod tests {
         list.assert_async().await;
     }
 
-    /// One event bigger than Pane's 4 MiB per-event cap (Matt, #719) is
-    /// refused: discovery fails with a plain error instead of buffering the
-    /// whole event. Before #719 every stream failed earlier, with
-    /// "Unexpected content type", so this also checks the failure is the
-    /// cap's, not that one.
+    /// A `tools/list` answer streamed as one event whose line bytes total
+    /// exactly `event_bytes` ("event: message" plus "data: " plus the JSON),
+    /// padded through the tool's description.
+    fn tools_list_event_of_exact_size(id: serde_json::Value, event_bytes: usize) -> Vec<u8> {
+        let mut tool = mock_tool_json("sized_tool", Some(true), None);
+        tool["description"] = serde_json::json!("");
+        let unpadded = stream_tools_result(id.clone(), vec![tool.clone()], None).to_string().len();
+        let fixed = "event: message".len() + "data: ".len() + unpadded;
+        tool["description"] = serde_json::json!("x".repeat(event_bytes - fixed));
+        sse_events(&[stream_tools_result(id, vec![tool], None)])
+    }
+
+    /// Pane's per-event cap is 4 MiB (Matt, #719). An event of exactly that
+    /// size is read.
+    #[tokio::test]
+    async fn discover_with_rmcp_via_reads_a_streamed_event_exactly_at_the_cap() {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_streamed_initialize(&mut server, None).await;
+        let _initialized = mock_initialized_accepted(&mut server).await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| tools_list_event_of_exact_size(request_id_of(request), 4 * 1024 * 1024))
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let discovery = discover_with_rmcp_via(url, client, None)
+            .await
+            .expect("an event of exactly 4 MiB is within the cap");
+
+        let names: Vec<&str> = discovery.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(names, vec!["sized_tool"]);
+    }
+
+    /// One byte over the cap and the event is refused: Pane stops reading,
+    /// logs "[MCP-TRANSPORT] Streamed reply refused: An event in the
+    /// service's streamed reply was larger than 4194304 bytes ...", and
+    /// rmcp fails the request with "Transport closed" because its stream
+    /// ended before the answer. Before #719 every stream failed earlier,
+    /// with "Unexpected content type", so the exact message also shows the
+    /// stream was read up to the cap.
     #[tokio::test]
     async fn discover_with_rmcp_via_refuses_a_streamed_event_larger_than_the_cap() {
         let mut server = mockito::Server::new_async().await;
@@ -3097,11 +3349,7 @@ mod tests {
             .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
             .with_status(200)
             .with_header("content-type", "text/event-stream")
-            .with_body_from_request(|request| {
-                let mut tool = mock_tool_json("huge_tool", Some(true), None);
-                tool["description"] = serde_json::json!("x".repeat(4 * 1024 * 1024 + 1));
-                sse_events(&[stream_tools_result(request_id_of(request), vec![tool], None)])
-            })
+            .with_body_from_request(|request| tools_list_event_of_exact_size(request_id_of(request), 4 * 1024 * 1024 + 1))
             .create_async()
             .await;
 
@@ -3109,22 +3357,11 @@ mod tests {
         let url = format!("{}/mcp", server.url());
         let result = discover_with_rmcp_via(url, client, None).await;
 
-        match result {
-            Err(ConnectError::Other(message)) => {
-                assert!(message.starts_with("Couldn't list tools"), "unexpected failure: {}", message);
-                assert!(
-                    !message.contains("Unexpected content type"),
-                    "the stream must be read and refused by the cap, not rejected by content type: {}",
-                    message
-                );
-                assert!(
-                    message.contains("closed before its final response"),
-                    "the oversized event must end the stream before an answer is read: {}",
-                    message
-                );
-            }
-            other => panic!("an event over the cap must be refused, got {:?}", other),
-        }
+        assert_eq!(
+            result.map(|d| d.tools.len()),
+            Err(ConnectError::Other("Couldn't list tools: Transport closed".to_string())),
+            "an event one byte over the cap must end the stream before an answer is read"
+        );
     }
 
     #[tokio::test]
@@ -3167,7 +3404,8 @@ mod tests {
     }
 
     /// A stream that never sends its answer (only keep-alive comments) is
-    /// ended by the connection client's whole-request timeout, the same
+    /// ended by the connection client's whole-request timeout (rmcp then
+    /// fails the call with "Transport closed"), the same
     /// bound `open_guarded_connection` sets for every call (`CONNECT_TIMEOUT`),
     /// shortened here to 2 s. Built with the production client builder so
     /// the bound under test is the real one.
@@ -3215,11 +3453,9 @@ mod tests {
 
         match result {
             Err(ConnectError::Other(message)) => {
-                assert!(message.starts_with("Tool call failed"), "unexpected failure: {}", message);
-                assert!(
-                    message.contains("closed before its final response"),
-                    "the never-ending stream must be cut off by the request timeout: {}",
-                    message
+                assert_eq!(
+                    message, "Tool call failed: Transport closed",
+                    "the never-ending stream must be cut off by the request timeout"
                 );
             }
             other => panic!("a stream that never answers must fail, got {:?}", other),
@@ -3234,5 +3470,85 @@ mod tests {
             "the request timeout must end the stream (took {:?})",
             elapsed
         );
+    }
+
+    // ── #719: the per-event cap and the content-type match ──────────────
+
+    #[test]
+    fn event_stream_content_type_ignores_case_and_parameters() {
+        assert!(is_event_stream_content_type("text/event-stream"));
+        assert!(is_event_stream_content_type("Text/Event-Stream; charset=utf-8"));
+        assert!(is_event_stream_content_type(" text/event-stream ;charset=utf-8"));
+        assert!(!is_event_stream_content_type("application/json"));
+        assert!(!is_event_stream_content_type("text/event-streams"));
+        assert!(!is_event_stream_content_type(""));
+    }
+
+    #[test]
+    fn sse_event_size_allows_an_event_exactly_at_the_cap_and_refuses_one_byte_more() {
+        let mut at_cap = SseEventSize::new(10);
+        assert!(at_cap.observe(b"data: 1234\n\n"), "10 bytes of line content is at the cap");
+
+        let mut over_cap = SseEventSize::new(10);
+        assert!(!over_cap.observe(b"data: 12345\n\n"), "11 bytes is over the cap");
+    }
+
+    #[test]
+    fn sse_event_size_counts_one_event_across_chunks_and_lines() {
+        let mut size = SseEventSize::new(10);
+        assert!(size.observe(b"data: 1"));
+        assert!(size.observe(b"2\r\nda"));
+        assert!(!size.observe(b"ta: 3"), "two lines of one event, split across three chunks, add up to 13 bytes");
+    }
+
+    #[test]
+    fn sse_event_size_starts_again_after_the_blank_line_that_ends_an_event() {
+        let mut size = SseEventSize::new(10);
+        assert!(size.observe(b"data: 1234\r\n\r\n"));
+        assert!(size.observe(b"data: 5678\r\r"));
+        assert!(size.observe(b"data: 9012\n"));
+        assert!(size.observe(b"\n"));
+        assert!(!size.observe(b"data: 12345"));
+    }
+
+    #[tokio::test]
+    async fn capped_sse_bytes_ends_with_a_plain_error_once_an_event_is_over_the_cap() {
+        use futures_util::StreamExt;
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![
+            Ok(b"data: ok\n\n".to_vec()),
+            Ok(b"data: far too long\n\n".to_vec()),
+            Ok(b"data: never read\n\n".to_vec()),
+        ];
+        let items: Vec<_> = CappedSseBytes::new(futures_util::stream::iter(chunks), 8).collect().await;
+
+        assert_eq!(items.len(), 2, "the stream ends right after the error: {:?}", items);
+        assert_eq!(items[0].as_ref().unwrap(), &b"data: ok\n\n".to_vec());
+        let error = items[1].as_ref().unwrap_err();
+        assert!(matches!(error, CappedSseError::EventTooLarge { max_bytes: 8 }));
+        assert_eq!(
+            error.to_string(),
+            "An event in the service's streamed reply was larger than 8 bytes, so Pane stopped reading it"
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_sse_bytes_passes_on_a_read_error_and_then_ends() {
+        use futures_util::StreamExt;
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![
+            Ok(b"data: ok\n\n".to_vec()),
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "operation timed out")),
+            Ok(b"data: never read\n\n".to_vec()),
+        ];
+        let items: Vec<_> = CappedSseBytes::new(futures_util::stream::iter(chunks), 1024).collect().await;
+
+        assert_eq!(items.len(), 2);
+        let error = items[1].as_ref().unwrap_err();
+        assert!(matches!(error, CappedSseError::Source(_)));
+        assert_eq!(error.to_string(), "operation timed out");
+    }
+
+    #[test]
+    fn max_sse_event_bytes_is_four_mebibytes() {
+        assert_eq!(MAX_SSE_EVENT_BYTES, 4 * 1024 * 1024);
     }
 }
