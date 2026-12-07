@@ -4182,6 +4182,54 @@ mod tests {
         assert_eq!(count, 1, "a connection that has EVER discovered tools has completed a sign-in at least once — never an orphan, no matter its current status");
     }
 
+    /// #727: a signed-in oauth connection whose tool list could not be read
+    /// and whose Test then got rejected (`needs_reauth` plus `last_error`,
+    /// zero tools) is NOT an abandoned sign-in. The sweep must keep the
+    /// row and its secret.
+    #[test]
+    fn sweep_keeps_a_signed_in_oauth_row_that_went_needs_reauth_with_zero_tools() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute(
+            "UPDATE connections SET auth_type = 'oauth', last_error = 'Riverside stopped accepting your sign-in.' WHERE id = 'c1'",
+            [],
+        )
+        .unwrap();
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "c1", "https://riverside.com", "real-tokens").unwrap();
+
+        sweep_orphaned_oauth_sign_ins(&conn, &HashSet::new()).unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "a row with last_error set has been signed in; the sweep must not delete it");
+        let secrets: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(secrets, 1, "its saved sign-in must survive too");
+    }
+
+    /// #727: the by-name clear shares the sweep's predicate, so the same
+    /// kind of row survives a new attempt under the same name.
+    #[test]
+    fn clear_abandoned_by_name_keeps_the_same_kind_of_row() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute(
+            "UPDATE connections SET auth_type = 'oauth', last_error = 'Riverside stopped accepting your sign-in.' WHERE id = 'c1'",
+            [],
+        )
+        .unwrap();
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "c1", "https://riverside.com", "real-tokens").unwrap();
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+
+        let cleared = clear_abandoned_oauth_sign_in_by_name(&conn, "Riverside", &pending).unwrap();
+
+        assert!(cleared.is_empty(), "a signed-in row must not be cleared by name");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        let secrets: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
+        assert_eq!(secrets, 1);
+    }
+
     /// Ruling 2's "removed on cancel" / "removed on failure" halves,
     /// asserted through the actual surface the ruling names
     /// (`connections_list_impl`), not only the DB-row-count proxy the
