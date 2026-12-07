@@ -396,7 +396,7 @@
             <div>Last used: {secret.last_used_at ? lastUsedLabel(secret.last_used_at) : 'never'}</div>
           </div>
           <div class="secret-actions">
-            <button class="action-btn" onclick={() => openRename(secret)} data-testid="rename-secret-btn">Rename</button>
+            <button class="action-btn" onclick={() => openRename(secret)} data-testid="rename-secret-btn">Rename secret</button>
             {#if secret.kind !== 'oauth'}
               <!-- Piece 7 (#553, signin-design.html screen 1): a sign-in
                    secret's own row shows Rename/Delete only, no Replace
