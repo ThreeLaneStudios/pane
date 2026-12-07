@@ -36,7 +36,7 @@
     connectionOauthSignInSubmitPastedClientId,
   } from '$lib/api';
   import type { SecretSummary, ConnectionSummary, ProbeOutcome, OAuthSignInOutcome, OAuthSubmitOutcome } from '$lib/types';
-  import { normalizeConnectionName, autoKeyNamePreview } from '$lib/connectionsHelpers';
+  import { normalizeConnectionName, autoKeyNamePreview, signedInToolListUnreadableNotice } from '$lib/connectionsHelpers';
 
   interface Props {
     existingNames: string[];
@@ -559,19 +559,25 @@
   <div role="dialog" aria-label="Add connection, connected" class="dialog" tabindex="-1" data-testid="add-connection-done-dialog">
     <div>
       <div class="step-label">Step 3 of 3</div>
-      <div class="dialog-title">{created.name} is connected</div>
+      <div class="dialog-title">{created.tool_list_unreadable ? `${created.name} is signed in` : `${created.name} is connected`}</div>
     </div>
-    <!-- Design screen 8 (oauth) vs screen 13 (api_key) differ in this
-         ONE line only — branched on `created.auth_type`, never a second
-         copy of the stats row/section-desc below, which are identical
-         text in both design images. -->
-    <div class="success-notice">{created.auth_type === 'oauth' ? `You're signed in. Pane found ${createdToolStats.total} ${createdToolStats.total === 1 ? 'tool' : 'tools'}.` : `The key worked. Pane found ${createdToolStats.total} ${createdToolStats.total === 1 ? 'tool' : 'tools'}.`}</div>
-    <div class="stats-row">
-      <div class="stat-card"><div class="stat-num">{createdToolStats.reads}</div><div class="stat-label">Reads</div></div>
-      <div class="stat-card"><div class="stat-num amber-text">{createdToolStats.acts}</div><div class="stat-label">Acts</div></div>
-      <div class="stat-card"><div class="stat-num red-text">{createdToolStats.deletes}</div><div class="stat-label">Deletes</div></div>
-    </div>
-    <div class="section-desc">All {createdToolStats.total} are on. Any agent in any session can use them. You can turn tools off or change their labels at any time.</div>
+    {#if created.tool_list_unreadable}
+      <!-- #719: sign-in worked but the tool list could not be read. Not
+           "found 0 tools", and no counters, which would read as zero. -->
+      <div class="error-notice" role="status" data-testid="add-connection-tool-list-unreadable">{signedInToolListUnreadableNotice(created.name)}</div>
+    {:else}
+      <!-- Design screen 8 (oauth) vs screen 13 (api_key) differ in this
+           ONE line only — branched on `created.auth_type`, never a second
+           copy of the stats row/section-desc below, which are identical
+           text in both design images. -->
+      <div class="success-notice">{created.auth_type === 'oauth' ? `You're signed in. Pane found ${createdToolStats.total} ${createdToolStats.total === 1 ? 'tool' : 'tools'}.` : `The key worked. Pane found ${createdToolStats.total} ${createdToolStats.total === 1 ? 'tool' : 'tools'}.`}</div>
+      <div class="stats-row">
+        <div class="stat-card"><div class="stat-num">{createdToolStats.reads}</div><div class="stat-label">Reads</div></div>
+        <div class="stat-card"><div class="stat-num amber-text">{createdToolStats.acts}</div><div class="stat-label">Acts</div></div>
+        <div class="stat-card"><div class="stat-num red-text">{createdToolStats.deletes}</div><div class="stat-label">Deletes</div></div>
+      </div>
+      <div class="section-desc">All {createdToolStats.total} are on. Any agent in any session can use them. You can turn tools off or change their labels at any time.</div>
+    {/if}
     <div class="dialog-actions">
       <button class="dialog-btn cancel-btn" onclick={() => onDone(created!, { reviewTools: true })} data-testid="add-connection-review-tools-btn">Review tools</button>
       <button class="dialog-btn save-btn" onclick={() => onDone(created!, { reviewTools: false })} data-testid="add-connection-done-btn">Done</button>

@@ -239,3 +239,16 @@ export function autoKeyNamePreview(connectionName: string, existingSecretNames: 
   }
   return `${base} ${n}`;
 }
+
+/** #719: the add flow's last screen when sign-in worked but the tool list
+ *  could not be read. Shown instead of "Pane found N tools", with no
+ *  counters. */
+export function signedInToolListUnreadableNotice(name: string): string {
+  return `${name} is signed in, but Pane couldn't read its tool list. Press Test to try again.`;
+}
+
+/** #719: the Test banner title when the service was reached and only the
+ *  tool list could not be read. */
+export function toolListUnreadableBannerTitle(name: string): string {
+  return `Pane reached ${name} but couldn't read its tool list.`;
+}

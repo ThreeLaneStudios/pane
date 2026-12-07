@@ -761,6 +761,9 @@ pub enum ConnectError {
     KeyRejected,
     NotMcp,
     Moved { location: Option<String> },
+    /// The service answered the handshake (it was reached and accepted the
+    /// sign-in or key) but its tool list could not be read (#719).
+    ToolListUnreadable,
     Other(String),
 }
 
@@ -789,6 +792,7 @@ impl ConnectError {
             ConnectError::Moved { .. } => {
                 "This address has moved. Update it and try again.".to_string()
             }
+            ConnectError::ToolListUnreadable => format!("Pane reached {} but couldn't read its tool list.", name),
             ConnectError::Other(msg) => msg.clone(),
         }
     }
@@ -922,7 +926,13 @@ pub(crate) async fn discover_with_rmcp_via(
     let tools = running
         .list_all_tools()
         .await
-        .map_err(|e| ConnectError::Other(format!("Couldn't list tools: {}", e)))?;
+        .map_err(|_| {
+            // The handshake already succeeded, so the service was reached.
+            // The raw rmcp text is not carried: it can echo service-supplied
+            // text, and the screens only need the reason, not the detail.
+            eprintln!("[MCP] discover_with_rmcp_via: tool list could not be read after a successful handshake");
+            ConnectError::ToolListUnreadable
+        })?;
 
     let _ = running.cancel().await;
 
@@ -2153,6 +2163,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discover_with_rmcp_via_reports_an_unreadable_tool_list_when_the_handshake_worked() {
+        let mut server = mockito::Server::new_async().await;
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock-service", "version": "1.0"}}
+        });
+        let _init = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let _list = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(500)
+            .with_body("boom")
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = format!("{}/mcp", server.url());
+        let result = discover_with_rmcp_via(url, client, None).await;
+
+        assert_eq!(
+            result.map(|d| d.tools.len()),
+            Err(ConnectError::ToolListUnreadable),
+            "a service that completed the handshake but failed tools/list must be reported as reached-but-unreadable, not as free text or unreachable"
+        );
+    }
+
+    #[test]
+    fn tool_list_unreadable_user_message_names_the_connection() {
+        assert_eq!(
+            ConnectError::ToolListUnreadable.user_message("Linear"),
+            "Pane reached Linear but couldn't read its tool list."
+        );
+    }
+
+    #[tokio::test]
     async fn discover_with_rmcp_via_classifies_401_as_key_rejected() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
@@ -3359,7 +3417,7 @@ mod tests {
 
         assert_eq!(
             result.map(|d| d.tools.len()),
-            Err(ConnectError::Other("Couldn't list tools: Transport closed".to_string())),
+            Err(ConnectError::ToolListUnreadable),
             "an event one byte over the cap must end the stream before an answer is read"
         );
     }
