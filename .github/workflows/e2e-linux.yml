@@ -73,8 +73,10 @@ jobs:
       - name: PyYAML is available (the workflow shape test parses YAML)
         run: python3 -c "import yaml" || bash scripts/ci/apt-install.sh python3-yaml
 
-      - name: Self-test the classifier, the result gate, and this workflow's shape
-        run: bash scripts/tests/journeys-needed/run-tests.sh
+      - name: Self-test the classifier, the result gate, the comment script, and this workflow's shape
+        run: |
+          bash scripts/tests/journeys-needed/run-tests.sh
+          bash scripts/tests/journeys-comment/run-tests.sh
 
       # The changed list comes from git, against the pull request's own base
       # commit (so a pull request stacked on another branch is judged on its
@@ -1189,16 +1191,35 @@ jobs:
   # smoke whatever happened to them (if: always()), so it can never be left
   # pending, and it fails closed: see scripts/ci/journeys-result.sh. Nothing in
   # this PR makes it a required check.
+  #
+  # #637 PR 4: a plain-English comment on the pull request. This is the only job
+  # that may write to a pull request: job-level permissions REPLACE the top-level
+  # block, so contents: read is repeated for the checkout. The token is
+  # github.token; the trigger stays pull_request (never the privileged target trigger), so
+  # on a fork or Dependabot pull request the token is read-only and the comment
+  # step ends in a notice. The comment can never decide this check:
+  #   1. decide runs first with continue-on-error, so a red decision is recorded
+  #      in steps.decide.outcome instead of stopping the job;
+  #   2. comment runs next, continue-on-error, and its script always exits 0;
+  #   3. the last step fails the job unless the decision's outcome was success.
+  # So the job passes or fails exactly as it would with no comment step. The
+  # comment text comes only from the gate's verdict; no pull request title,
+  # branch, or body is read anywhere in this job.
   journeys-result:
     name: journeys-result
     needs: [classify, smoke]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
 
       - name: Report the journeys result
+        id: decide
+        continue-on-error: true
         env:
           CLASSIFY_RESULT: ${{ needs.classify.result }}
           RUN: ${{ needs.classify.outputs.run }}
@@ -1206,6 +1227,33 @@ jobs:
           SMOKE_RESULT: ${{ needs.smoke.result }}
           SMOKE_VERDICT: ${{ needs.smoke.outputs.verdict }}
         run: bash scripts/ci/journeys-result.sh
+
+      - name: Say it in one pull request comment (never decides the check)
+        id: comment
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DECISION_OUTCOME: ${{ steps.decide.outcome }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          RUN: ${{ needs.classify.outputs.run }}
+          SMOKE_RESULT: ${{ needs.smoke.result }}
+          SMOKE_VERDICT: ${{ needs.smoke.outputs.verdict }}
+        run: bash scripts/ci/journeys-comment.sh
+
+      - name: Assert the journeys decision (the job's real result)
+        if: always()
+        env:
+          DECISION_OUTCOME: ${{ steps.decide.outcome }}
+        run: |
+          if [ "$DECISION_OUTCOME" != "success" ]; then
+            echo "::error title=journeys-result::The journeys-result decision did not succeed (outcome: ${DECISION_OUTCOME:-none}). See the 'Report the journeys result' step above."
+            exit 1
+          fi
+          echo "The journeys-result decision succeeded."
 
   # #598 rework: PERMANENT CI proof that the fresh-keyring-per-attempt
   # mechanism works, replacing `keyring-unlock-proof` (Matt's ruling 4)
