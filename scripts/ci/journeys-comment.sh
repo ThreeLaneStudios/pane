@@ -179,6 +179,26 @@ main() {
         rest="${rest#*"${BASH_REMATCH[0]}"}"
         bullets="${bullets}- \`${name}\` failed at step \`${step:-name not recorded}\` on attempt ${a1} and passed on attempt ${a2}. A retry is not a fix."$'\n'
       done
+      # A step name the patterns above cannot read (for example one holding an
+      # apostrophe) must not drop its journey: name it without the step.
+      local re_name_failed="FAILED: ([A-Za-z0-9_.-]+) broke at step"
+      local re_name_flaked="FLAKED: ([A-Za-z0-9_.-]+) failed step"
+      rest="$verdict"
+      while [[ "$rest" =~ $re_name_failed ]]; do
+        name="${BASH_REMATCH[1]}"
+        rest="${rest#*"${BASH_REMATCH[0]}"}"
+        if [[ "$bullets" != *"- \`${name}\` "* ]]; then  # M:fallback
+          bullets="${bullets}- \`${name}\` broke, but its step name could not be read."$'\n'
+        fi
+      done
+      rest="$verdict"
+      while [[ "$rest" =~ $re_name_flaked ]]; do
+        name="${BASH_REMATCH[1]}"
+        rest="${rest#*"${BASH_REMATCH[0]}"}"
+        if [[ "$bullets" != *"- \`${name}\` "* ]]; then  # M:fallback
+          bullets="${bullets}- \`${name}\` failed an attempt and passed on a retry, but its step name could not be read. A retry is not a fix."$'\n'
+        fi
+      done
       if [ -z "$bullets" ]; then
         if [ -n "$verdict" ]; then
           bullets="- The gate reported: $(clean "$verdict" 400)"$'\n'
@@ -187,7 +207,10 @@ main() {
         fi
       fi
       local headline intro
-      if [ "$state" = "flaked" ]; then
+      if [ "$has_failed" -eq 0 ] && [ "$has_flaked" -eq 0 ]; then  # M:neutral
+        headline="Journeys: the check did not finish"
+        intro="The journeys check did not pass, and no journey reported a result, so no journey is known to be broken."
+      elif [ "$state" = "flaked" ]; then
         headline="Journeys: FLAKED"
         intro="A journey failed an attempt and passed only on a retry. A retry is not a fix, so the check is red."
       else

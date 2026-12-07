@@ -99,6 +99,8 @@ if [ "${1:-}" = "--mutants" ]; then
   mutate "no-pr-number-calls-gh"     '^no pull request number'                            's/if ! \[\[ "\$PR_NUMBER" =~ \^\[0-9\]\+\$ \]\]; then/if false; then/'
   mutate "paginate-dropped"          '^list call paginates'                               's/gh api --paginate /gh api /'
   mutate "failed-wins-over-flaked"   '^FAILED and FLAKED together'                        's/state=failed  # M:mixed/state=flaked  # M:mixed/'
+  mutate "no-result-claims-broke"    '^no journey result'                                 's/^( *)if \[ "\$has_failed" -eq 0 \] && \[ "\$has_flaked" -eq 0 \]; then  # M:neutral/\1if false; then  # M:neutral/'
+  mutate "apostrophe-journey-dropped" '^step name with an apostrophe'                     's/^( *)if \[\[ "\$bullets" != .*# M:fallback$/\1if false; then  # M:fallback/'
   mutate "oddity-not-reported"       '^two marker comments'                               's/::warning title=Journeys comment::/::debug title=Journeys comment::/'
   }
   PREFLIGHT=1
