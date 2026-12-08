@@ -215,6 +215,13 @@ exactly that failure mode.
   never be observed in practice; included so the default state is honest
   rather than silently guessing).
 
+**Error boundary (#756).** `+layout.svelte` wraps the whole app in a Svelte
+`<svelte:boundary>`. If any screen throws while drawing, the boundary shows
+`AppErrorScreen.svelte` ("Something went wrong", "Pane could not draw this
+screen.", one Reload button, and the error's message in small type, never a
+stack) instead of a blank window. The fallback uses no stores, async work,
+or lookups, so it cannot throw itself.
+
 ## 8. What Matt must look for on install (cannot be automated)
 
 Reproduced verbatim from Reed's scope audit
