@@ -2,6 +2,7 @@
 // Architecture per pane-architecture-spec.md
 
 mod agents;
+pub mod linux_graphics;
 mod ai;
 mod archive;
 mod attachments;
