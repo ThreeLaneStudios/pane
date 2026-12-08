@@ -9,7 +9,46 @@ use tauri::Emitter;
 pub struct OllamaProbeResult {
     pub reachable: bool,
     pub models: Vec<String>,
-    pub error_class: Option<String>, // "unreachable" | "no_models" | "tags_failed" | None (success)
+    /// "unreachable" | "no_models" | "tags_failed" | "not_ollama" | None (success)
+    pub error_class: Option<String>,
+    /// Only meaningful with `error_class == "not_ollama"`: the server answered
+    /// `GET /v1/models` with an OpenAI-style list (llama.cpp, LM Studio).
+    pub looks_openai_compatible: bool,
+}
+
+impl OllamaProbeResult {
+    fn failed(reachable: bool, class: &str) -> Self {
+        Self {
+            reachable,
+            models: vec![],
+            error_class: Some(class.to_string()),
+            looks_openai_compatible: false,
+        }
+    }
+}
+
+/// Response-body caps for the probe. A server that sends more is treated as
+/// not answering in the expected shape; the request timeout still bounds time.
+const PROBE_VERSION_BODY_CAP: usize = 64 * 1024;
+const PROBE_TAGS_BODY_CAP: usize = 4 * 1024 * 1024;
+const PROBE_V1_MODELS_BODY_CAP: usize = 1024 * 1024;
+
+/// Read a response body in chunks, giving up (None) if it exceeds `cap` bytes
+/// or the read fails. Never logs the body.
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Option<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > cap {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Some(buf),
+            Err(_) => return None,
+        }
+    }
 }
 
 pub struct OllamaProvider {
@@ -23,7 +62,9 @@ impl OllamaProvider {
         }
     }
     
-    /// Two-call presence probe: /api/version (reachability) then /api/tags (models)
+    /// Presence probe: /api/version (reachability), /api/tags (models), and,
+    /// when the server does not answer like Ollama, /v1/models (is it an
+    /// OpenAI-style server such as llama.cpp?). Response bodies are never logged.
     pub async fn probe_two_step(&self) -> OllamaProbeResult {
         eprintln!("[OLLAMA-PROBE] probe_two_step called with endpoint: {}", self.endpoint);
 
@@ -35,11 +76,7 @@ impl OllamaProvider {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[OLLAMA-PROBE] Failed to build HTTP client: {}", e);
-                return OllamaProbeResult {
-                    reachable: false,
-                    models: vec![],
-                    error_class: Some("unreachable".to_string()),
-                };
+                return OllamaProbeResult::failed(false, "unreachable");
             }
         };
 
@@ -48,25 +85,29 @@ impl OllamaProvider {
             .send()
             .await;
 
+        // True only when /api/version answered 200 with a JSON `version` string.
+        let mut is_ollama_version = false;
         match version_res {
             Err(e) => {
                 eprintln!("[OLLAMA-PROBE] /api/version failed: {}", e);
-                return OllamaProbeResult {
-                    reachable: false,
-                    models: vec![],
-                    error_class: Some("unreachable".to_string()),
-                };
+                return OllamaProbeResult::failed(false, "unreachable");
             }
             Ok(r) if r.status().is_server_error() => {
                 eprintln!("[OLLAMA-PROBE] /api/version returned 5xx: {}", r.status());
-                return OllamaProbeResult {
-                    reachable: false,
-                    models: vec![],
-                    error_class: Some("unreachable".to_string()),
-                };
+                return OllamaProbeResult::failed(false, "unreachable");
             }
-            Ok(_) => {
-                eprintln!("[OLLAMA-PROBE] /api/version OK — proceeding to /api/tags");
+            Ok(r) => {
+                if r.status().is_success() {
+                    if let Some(bytes) = read_body_capped(r, PROBE_VERSION_BODY_CAP).await {
+                        is_ollama_version = serde_json::from_slice::<Value>(&bytes)
+                            .map(|v| v["version"].is_string())
+                            .unwrap_or(false);
+                    }
+                }
+                eprintln!(
+                    "[OLLAMA-PROBE] /api/version answered (ollama-shaped: {}) - proceeding to /api/tags",
+                    is_ollama_version
+                );
             }
         }
 
@@ -78,66 +119,66 @@ impl OllamaProvider {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[OLLAMA-PROBE] Failed to build tags HTTP client: {}", e);
-                return OllamaProbeResult {
-                    reachable: true,
-                    models: vec![],
-                    error_class: Some("tags_failed".to_string()),
-                };
+                return OllamaProbeResult::failed(true, "tags_failed");
             }
         };
 
-        let tags_res = tags_client
+        let tags_response = match tags_client
             .get(format!("{}/api/tags", self.endpoint))
             .send()
-            .await;
-
-        let tags_response = match tags_res {
+            .await
+        {
             Err(e) => {
                 eprintln!("[OLLAMA-PROBE] /api/tags request failed: {}", e);
-                return OllamaProbeResult {
-                    reachable: true,
-                    models: vec![],
-                    error_class: Some("tags_failed".to_string()),
-                };
+                return OllamaProbeResult::failed(true, "tags_failed");
             }
             Ok(r) => r,
         };
 
-        if !tags_response.status().is_success() {
-            eprintln!("[OLLAMA-PROBE] /api/tags returned non-200: {}", tags_response.status());
-            return OllamaProbeResult {
-                reachable: true,
-                models: vec![],
-                error_class: Some("tags_failed".to_string()),
-            };
+        let status = tags_response.status();
+        if !status.is_success() {
+            eprintln!("[OLLAMA-PROBE] /api/tags returned non-200: {}", status);
+            // A real Ollama (version answered) or a server error stays tags_failed.
+            if is_ollama_version || status.is_server_error() {
+                return OllamaProbeResult::failed(true, "tags_failed");
+            }
+            return self.classify_not_ollama().await;
         }
 
-        let body: serde_json::Value = match tags_response.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("[OLLAMA-PROBE] Failed to parse /api/tags response: {}", e);
-                return OllamaProbeResult {
-                    reachable: true,
-                    models: vec![],
-                    error_class: Some("tags_failed".to_string()),
-                };
+        let body: Option<Value> = match read_body_capped(tags_response, PROBE_TAGS_BODY_CAP).await {
+            Some(bytes) => serde_json::from_slice(&bytes).ok(),
+            None => None,
+        };
+        let body = match body {
+            Some(v) => v,
+            None => {
+                eprintln!("[OLLAMA-PROBE] /api/tags body unreadable or not JSON");
+                if is_ollama_version {
+                    return OllamaProbeResult::failed(true, "tags_failed");
+                }
+                return self.classify_not_ollama().await;
             }
         };
 
-        let models: Vec<String> = body["models"]
-            .as_array()
-            .unwrap_or(&vec![])
+        let models_arr = match body["models"].as_array() {
+            Some(a) => a,
+            None => {
+                eprintln!("[OLLAMA-PROBE] /api/tags JSON has no models array");
+                if is_ollama_version {
+                    return OllamaProbeResult::failed(true, "no_models");
+                }
+                return self.classify_not_ollama().await;
+            }
+        };
+
+        let models: Vec<String> = models_arr
             .iter()
             .filter_map(|m| m["name"].as_str().map(|s| s.to_string()))
             .collect();
 
         if models.is_empty() {
             eprintln!("[OLLAMA-PROBE] /api/tags returned empty models list");
-            return OllamaProbeResult {
-                reachable: true,
-                models: vec![],
-                error_class: Some("no_models".to_string()),
-            };
+            return OllamaProbeResult::failed(true, "no_models");
         }
 
         eprintln!("[OLLAMA-PROBE] probe_two_step succeeded: {} model(s)", models.len());
@@ -145,6 +186,39 @@ impl OllamaProvider {
             reachable: true,
             models,
             error_class: None,
+            looks_openai_compatible: false,
+        }
+    }
+
+    /// The server answered but not like Ollama. One extra request, GET
+    /// /v1/models (5s timeout, body capped), decides whether it looks like an
+    /// OpenAI-style server. Any failure there means "not OpenAI-style".
+    async fn classify_not_ollama(&self) -> OllamaProbeResult {
+        let looks_openai = async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .ok()?;
+            let resp = client
+                .get(format!("{}/v1/models", self.endpoint))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = read_body_capped(resp, PROBE_V1_MODELS_BODY_CAP).await?;
+            let v: Value = serde_json::from_slice(&bytes).ok()?;
+            Some(v["data"].is_array())
+        }
+        .await
+        .unwrap_or(false);
+        eprintln!("[OLLAMA-PROBE] not_ollama (openai-style: {})", looks_openai);
+        OllamaProbeResult {
+            reachable: true,
+            models: vec![],
+            error_class: Some("not_ollama".to_string()),
+            looks_openai_compatible: looks_openai,
         }
     }
 
@@ -753,6 +827,7 @@ mod tests {
             reachable: true,
             models: vec![],
             error_class: Some("tags_failed".to_string()),
+            looks_openai_compatible: false,
         };
         let j = serde_json::to_value(&r).unwrap();
         assert_eq!(j["looks_openai_compatible"], false);
@@ -765,6 +840,7 @@ mod tests {
             reachable: true,
             models: vec!["llama3.2".to_string(), "mistral".to_string()],
             error_class: None,
+            looks_openai_compatible: false,
         };
         let json = serde_json::to_value(&success).unwrap();
         assert_eq!(json["reachable"], true);
@@ -775,6 +851,7 @@ mod tests {
             reachable: false,
             models: vec![],
             error_class: Some("unreachable".to_string()),
+            looks_openai_compatible: false,
         };
         let json2 = serde_json::to_value(&unreachable).unwrap();
         assert_eq!(json2["reachable"], false);
