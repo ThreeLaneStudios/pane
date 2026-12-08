@@ -210,8 +210,20 @@ pub async fn ai_configure_and_save<R: tauri::Runtime>(
     // reader consults going forward (see runtime_resolution::derive_active_provider_label,
     // sync_client::has_active_openclaw_agent). Writing `provider` here would resurrect
     // the zombie key on every configure/pair call and undo the retirement.
+    //
+    // #740 PR 3a: declared before the DB block so it drops after the lock guard.
+    // Armed just before the first connection write: from then on every exit,
+    // including a `?` return after a later step fails, sends
+    // `pane-connections-changed` once, because the connection may already have
+    // changed. Nothing is sent for `none`, for a save of only
+    // `simple_tier_model`, or for a call that failed above (validation, the
+    // OpenClaw connectivity check) or on the lock below.
+    let mut announce = crate::connection_event::AnnounceOnExit::new(&app, &provider);
     {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
+        if provider != "none" && (api_key.is_some() || endpoint.is_some()) {
+            announce.arm();
+        }
 
         if let Some(ref key) = api_key {
             // ADR-0044: route credential writes to keychain (Decision 1)
@@ -395,14 +407,6 @@ pub async fn ai_configure_and_save<R: tauri::Runtime>(
         if let Some(ref stm) = simple_tier_model {
             crate::database::set_ai_setting(&conn, "simple_tier_model", stm)?;
         }
-    }
-
-    // #740 PR 3a: every write above succeeded (each failure returned early) and
-    // the DB lock is released. Only a call that saved a credential or an
-    // endpoint for one of the five runtimes changed a connection; `none`, or a
-    // save of only `simple_tier_model`, did not.
-    if provider != "none" && (api_key.is_some() || endpoint.is_some()) {
-        crate::connection_event::emit_connections_changed(&app, &provider);
     }
 
     eprintln!(
@@ -889,26 +893,49 @@ pub fn ai_disconnect_runtime<R: tauri::Runtime>(
     runtime_type: String,
     db: State<'_, DbState>,
 ) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    ai_disconnect_runtime_impl(&runtime_type, &conn)?;
-    drop(conn);
-    // #740 PR 3a: after a successful disconnect only (an unknown runtime or a
-    // failed step returned above). `runtime_type` is one of the five the impl
-    // accepts.
-    crate::connection_event::emit_connections_changed(&app, &runtime_type);
-    Ok(())
+    let mut changed = false;
+    let result = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        ai_disconnect_runtime_tracked(&runtime_type, &conn, &mut changed)
+    };
+    // #740 PR 3a: the lock is released. `changed` is true once a disconnect
+    // step has landed (key deleted, or the OpenClaw transaction committed), so
+    // a later failure is still announced; an unknown runtime, a failed first
+    // step, or a rolled-back transaction leaves it false. Every Ok sets it.
+    if changed {
+        crate::connection_event::emit_connections_changed(&app, &runtime_type);
+    }
+    result
 }
 
 
+/// Test entry point (the command uses `ai_disconnect_runtime_tracked`, #740
+/// PR 3a): same signature and behaviour as before, used by the disconnect tests
+/// here and in `sync_client.rs`.
+#[cfg(test)]
 pub(crate) fn ai_disconnect_runtime_impl(
     runtime_type: &str,
     conn: &rusqlite::Connection,
+) -> Result<(), String> {
+    let mut changed = false;
+    ai_disconnect_runtime_tracked(runtime_type, conn, &mut changed)
+}
+
+
+/// `ai_disconnect_runtime_impl`, plus `changed`, set to true as soon as a
+/// disconnect step has durably landed (#740 PR 3a), so the command can announce
+/// the change even when a later step fails. Same steps, order, and errors.
+fn ai_disconnect_runtime_tracked(
+    runtime_type: &str,
+    conn: &rusqlite::Connection,
+    changed: &mut bool,
 ) -> Result<(), String> {
     match runtime_type {
         "anthropic" => {
             crate::keychain::delete_password(
                 crate::ai::credential_migration::KEYCHAIN_ACCOUNT_ANTHROPIC_KEY,
             )?;
+            *changed = true;
             let _ = conn.execute("DELETE FROM ai_settings WHERE key = 'api_key'", []);
             // #2641 D14: clear the "configured this install" marker so a disconnected
             // card goes back to grey, not green-from-a-now-stale timestamp.
@@ -919,6 +946,7 @@ pub(crate) fn ai_disconnect_runtime_impl(
             crate::keychain::delete_password(
                 crate::ai::credential_migration::KEYCHAIN_ACCOUNT_OPENROUTER_KEY,
             )?;
+            *changed = true;
             let _ = conn.execute("DELETE FROM ai_settings WHERE key = 'api_key'", []);
             let _ = conn.execute("DELETE FROM ai_settings WHERE key = 'openrouter_configured_at'", []);
             Ok(())
@@ -926,6 +954,7 @@ pub(crate) fn ai_disconnect_runtime_impl(
         "ollama" => {
             // B3 Req 2: clear the explicit-connection signal. Kills the silent-no-op
             // disconnect bug — before this fix there was nothing here to clear.
+            *changed = true;
             let _ = conn.execute("DELETE FROM ai_settings WHERE key = 'ollama_endpoint'", []);
             let _ = conn.execute("DELETE FROM ai_settings WHERE key = 'ollama_configured_at'", []);
             Ok(())
@@ -1042,6 +1071,7 @@ pub(crate) fn ai_disconnect_runtime_impl(
                 Ok(()) => {
                     conn.execute("COMMIT", [])
                         .map_err(|e| format!("[AI_DISCONNECT_RUNTIME] Failed to commit transaction: {}", e))?;
+                    *changed = true;
                     // #2793 Bug 2: keychain delete only after a successful commit — see
                     // comment above `BEGIN` for the full rationale.
                     eprintln!("[AI_DISCONNECT_RUNTIME] openclaw: deleting gateway token from keychain");
@@ -1068,6 +1098,7 @@ pub(crate) fn ai_disconnect_runtime_impl(
             // to Bug 2 today — `delete_venice_key` is idempotent and this arm's DB work is
             // now safely atomic regardless of keychain outcome).
             crate::ai::credential_migration::delete_venice_key()?;
+            *changed = true;
             let _ = conn.execute("DELETE FROM ai_settings WHERE key = 'venice_configured_at'", []);
 
             conn.execute("BEGIN", [])
@@ -5692,8 +5723,9 @@ mod validate_venice_key_stored_key_fallback_tests {
 
 
 /// #740 PR 3a: the provider-connection commands send `pane-connections-changed`
-/// exactly once, with `{ "runtime_type": <runtime> }` and nothing else, after
-/// the change has succeeded, and never on a failed or no-op call. Each test
+/// exactly once, with `{ "runtime_type": <runtime> }` and nothing else, once a
+/// connection write has landed (also when a later step then fails), and never
+/// for a call that failed before any write or wrote nothing. Each test
 /// drives the real `#[tauri::command]` function against a `mock_app()` handle,
 /// a fresh-migrated DB, and `MockKeychain`.
 #[cfg(test)]

@@ -4,8 +4,10 @@
 //! `docs/spec/ai-integration.md` §28.6 is the authority. The commands that
 //! change what `ai_list_runtime_connections` reports (a credential saved or
 //! removed, an Ollama or OpenClaw endpoint saved, a runtime disconnected, or
-//! OpenClaw agents reactivated by a re-pair) send this event after the change
-//! has succeeded, so a chat surface can re-derive its read-only lock.
+//! OpenClaw agents reactivated by a re-pair) send this event once a change has
+//! landed, including when a later step of the same call then fails, so a chat
+//! surface can re-derive its read-only lock. A call that fails before any write,
+//! or writes nothing, sends nothing.
 //!
 //! Deliberately NOT `pane-data-changed` (`refresh_event.rs`): that event's
 //! listener in `syncStore.ts` queues a sync push on every emit, and
@@ -31,8 +33,9 @@ pub struct ConnectionsChangedPayload<'a> {
 
 /// Send `pane-connections-changed` for `runtime_type`.
 ///
-/// Call it only after the change has succeeded and is stored (the command's
-/// write path returned `Ok`), never on a failed or no-op call. Generic over
+/// Call it only once a connection write has landed (directly, or through
+/// `AnnounceOnExit`), never for a call that failed before any write or wrote
+/// nothing, and after the DB lock is released. Generic over
 /// `R: Runtime`, like `refresh_event::emit_data_changed`, so the commands that
 /// call it stay testable against `tauri::test::mock_app()`.
 ///
@@ -48,6 +51,40 @@ pub fn emit_connections_changed<R: Runtime>(app: &tauri::AppHandle<R>, runtime_t
             "[CONNECTION_EVENT] Failed to emit {} for runtime_type={}: {}",
             EVENT_CONNECTIONS_CHANGED, runtime_type, e
         );
+    }
+}
+
+/// Sends `pane-connections-changed` once, when it is dropped, if it was armed.
+///
+/// For a command with several writes: create it before taking the DB lock
+/// (so it drops after the lock guard), and call `arm` just before the first
+/// connection write. From then on every exit, including an early `?` return
+/// after a later step fails, sends the event exactly once, because the
+/// connection may already have changed. A call that returns before `arm`
+/// (validation, a failed connectivity check, a poisoned lock) sends nothing.
+pub struct AnnounceOnExit<'a, R: Runtime> {
+    app: &'a tauri::AppHandle<R>,
+    runtime_type: String,
+    armed: bool,
+}
+
+impl<'a, R: Runtime> AnnounceOnExit<'a, R> {
+    /// A disarmed guard for `runtime_type`.
+    pub fn new(app: &'a tauri::AppHandle<R>, runtime_type: &str) -> Self {
+        Self { app, runtime_type: runtime_type.to_string(), armed: false }
+    }
+
+    /// Send the event when this guard drops. Calling it again changes nothing.
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl<R: Runtime> Drop for AnnounceOnExit<'_, R> {
+    fn drop(&mut self) {
+        if self.armed {
+            emit_connections_changed(self.app, &self.runtime_type);
+        }
     }
 }
 
@@ -588,13 +625,15 @@ mod source_scan {
                 Some(Rule::Emits) => {
                     let (rel, name) = key.rsplit_once("::").expect("key has ::");
                     let f = files.iter().find(|f| f.rel == rel).expect("writer file exists");
+                    let within = |calls: Vec<usize>, s: usize, e: usize| calls.iter().any(|at| s <= *at && *at <= e);
                     let emits = f.fns.iter().filter(|(n, _, _)| n == name).any(|(_, s, e)| {
-                        f.calls("emit_connections_changed").iter().any(|at| s <= at && at <= e)
+                        within(f.calls("emit_connections_changed"), *s, *e)
+                            || (within(find_word(&f.code, "AnnounceOnExit"), *s, *e) && within(f.calls("arm"), *s, *e))
                     });
                     if !emits {
                         violations.push(format!(
                             "{} changes a provider connection ({}) and is listed as an emit site, \
-                             but does not call emit_connections_changed",
+                             but does not call emit_connections_changed or arm an AnnounceOnExit",
                             key,
                             whats.join(", ")
                         ));
@@ -637,8 +676,8 @@ mod tests {
         ("ai/ingest.rs::reimport_oc_agents", Rule::Emits,
          "OpenClaw re-pair reactivates the old agents (runs after ai_configure_and_save saved the token)"),
         // Helpers that write on behalf of their callers. Each caller is scanned.
-        ("ai/connections.rs::ai_disconnect_runtime_impl", Rule::Delegates,
-         "the disconnect logic; kept sync and AppHandle-free for its tests"),
+        ("ai/connections.rs::ai_disconnect_runtime_tracked", Rule::Delegates,
+         "the disconnect logic; reports whether a change landed, so the command can emit on a later failure"),
         ("sync_client.rs::sync_re_import", Rule::Delegates,
          "re-pair import; sets is_active = 1 on the OpenClaw agents it updates"),
         ("ai/credential_migration.rs::write_provider_key", Rule::Delegates,
@@ -839,5 +878,53 @@ mod tests {
         let v = evaluate(&[f], &[]);
         assert_eq!(v.len(), 1, "{:?}", v);
         assert!(v[0].starts_with("x.rs::b "), "{:?}", v);
+    }
+
+    #[test]
+    fn test_scan_accepts_an_armed_announce_guard_and_rejects_an_unarmed_one() {
+        let policy: &[(&str, Rule, &str)] = &[("x.rs::save_it", Rule::Emits, "fixture")];
+        let armed = "pub fn save_it() -> Result<(), String> {\n\
+                         let mut announce = AnnounceOnExit::new(&app, \"venice\");\n\
+                         announce.arm();\n\
+                         write_venice_key(&c, k)?;\n\
+                         Ok(())\n\
+                     }\n";
+        assert!(evaluate(&fixture("x.rs", armed), policy).is_empty());
+        let unarmed = armed.replace("announce.arm();", "");
+        let v = evaluate(&fixture("x.rs", &unarmed), policy);
+        assert_eq!(v.len(), 1, "{:?}", v);
+    }
+
+    #[test]
+    fn test_announce_on_exit_sends_once_only_when_armed() {
+        let app = tauri::test::mock_app();
+        let (fired, data_changed) = capture_events(app.handle());
+        {
+            let _unarmed = AnnounceOnExit::new(app.handle(), "venice");
+        }
+        assert!(fired.lock().unwrap().is_empty(), "a guard that was never armed sends nothing");
+        {
+            let mut guard = AnnounceOnExit::new(app.handle(), "venice");
+            guard.arm();
+            guard.arm();
+            assert!(fired.lock().unwrap().is_empty(), "nothing is sent before the guard drops");
+        }
+        let events = fired.lock().unwrap();
+        assert_eq!(*events, vec![serde_json::json!({ "runtime_type": "venice" })]);
+        assert_eq!(*data_changed.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_announce_on_exit_sends_on_an_early_error_return() {
+        fn fails_after_arming<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
+            let mut guard = AnnounceOnExit::new(app, "ollama");
+            guard.arm();
+            Err::<(), String>("later step failed".to_string())?;
+            Ok(())
+        }
+        let app = tauri::test::mock_app();
+        let (fired, _) = capture_events(app.handle());
+        assert!(fails_after_arming(app.handle()).is_err());
+        assert_eq!(*fired.lock().unwrap(), vec![serde_json::json!({ "runtime_type": "ollama" })]);
     }
 }

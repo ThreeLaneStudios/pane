@@ -5852,12 +5852,22 @@ pub async fn reimport_oc_agents<R: tauri::Runtime>(
         );
         Ok(names)
     })
-    .await
-    .map_err(|e| format!("[REIMPORT] spawn_blocking panicked: {:?}", e))??;
+    .await;
 
-    // #740 PR 3a: `sync_re_import` has committed, and the DB lock was released
-    // when the closure returned. An empty gateway imports nothing, so nothing
-    // changed and nothing is sent.
+    // #740 PR 3a: `sync_re_import` writes agents only inside one transaction
+    // and returns Ok right after its COMMIT, so an Err means nothing changed
+    // and nothing is sent. A panic, though, could have come after the COMMIT:
+    // announce it rather than risk a changed connection going unannounced.
+    let names = match names {
+        Ok(result) => result?,
+        Err(e) => {
+            crate::connection_event::emit_connections_changed(&app, "openclaw");
+            return Err(format!("[REIMPORT] spawn_blocking panicked: {:?}", e));
+        }
+    };
+
+    // The DB lock was released when the closure returned. An empty gateway
+    // imports nothing, so nothing changed and nothing is sent.
     if !names.is_empty() {
         crate::connection_event::emit_connections_changed(&app, "openclaw");
     }

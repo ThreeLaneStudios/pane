@@ -4854,15 +4854,15 @@ You can manage the user's workspace with these tools:
 
 No key, token, masked value, endpoint URL, error text, or any other user content is ever added.
 
-**Senders.** Each sends once, only after the change has succeeded and is stored (the key-store write or delete returned, the DB transaction committed, the DB lock released). A call that fails sends nothing. A call that changes nothing sends nothing.
+**Senders.** Each call sends at most one event. The rule: once a command has started writing a connection, every exit after that point sends the event, including an error return from a later step, because the connection may already have changed (for example, the Venice key is stored and then reactivating the Venice agents fails). A call that fails before any write (validation, the OpenClaw connectivity check, a poisoned DB lock) sends nothing, and so does a call that writes no connection (a no-op). The event is sent after the DB lock is released.
 
-| Command | Sends when | `runtime_type` |
-|---|---|---|
-| `ai_configure_and_save` | it returned `Ok` and saved a key, token, or endpoint (`api_key` or `endpoint` given). Not for `none`, and not for a save of only `simple_tier_model`. | the `provider` argument |
-| `ai_disconnect_runtime` | the disconnect returned `Ok` (OpenClaw and Venice also deactivated their agents) | the `runtime_type` argument |
-| `save_venice_key` | the key is stored | `venice` |
-| `remove_venice_key` | the key is deleted | `venice` |
-| `reimport_oc_agents` | the re-pair import committed and imported at least one agent (it reactivates the old OpenClaw agents) | `openclaw` |
+| Command | Starts counting as changed | Sends | `runtime_type` |
+|---|---|---|---|
+| `ai_configure_and_save` | just before its first write, when it was given a key, token, or endpoint (`api_key` or `endpoint`) for a provider other than `none` | once on return, Ok or Err, after that point. A failing first key-store write also sends: from the caller, a helper that failed to store the key cannot be told apart from one that stored it and then failed its cleanup. Nothing for `none` or a save of only `simple_tier_model`. | the `provider` argument |
+| `ai_disconnect_runtime` | when a step has landed: the Anthropic, OpenRouter, or Venice key is deleted, the Ollama settings are cleared, or the OpenClaw transaction commits | once, Ok or Err, after that point. A rolled-back OpenClaw transaction or a failed first key delete sends nothing. Every Ok sends, even when nothing was stored before. | the `runtime_type` argument |
+| `save_venice_key` | its single key-store write | on Ok only (an Err means the key was not stored) | `venice` |
+| `remove_venice_key` | its single key-store delete | on Ok only, even when no key was stored before | `venice` |
+| `reimport_oc_agents` | `sync_re_import`'s COMMIT, which is its last step before Ok | on Ok when at least one agent was imported (the re-pair reactivates the old OpenClaw agents). Nothing on Err (the import rolled back) or for an empty gateway. If the import thread panics, it sends, since the panic could have come after the COMMIT. | `openclaw` |
 
 An OpenClaw re-pair therefore sends twice: once when `ai_configure_and_save` saves the token, and again when `reimport_oc_agents` reactivates the agents. A listener that checks after the first event still sees the agents inactive; the second event is the one that clears an `agent` lock.
 
