@@ -684,6 +684,39 @@ impl CredentialDbSnapshot {
     }
 }
 
+/// Outcome of a keychain-backed credential read (#740). Keeps a key-store
+/// failure (`ReadError`: the OS key store returned an error) distinct from a
+/// genuine "no key saved" (`Absent`), so a caller can report "status unknown"
+/// instead of "not configured". `Debug` is written by hand so the key itself
+/// never reaches a log line or an assertion message.
+#[derive(Clone, PartialEq, Eq)]
+pub enum CredentialRead {
+    Found(String),
+    Absent,
+    ReadError,
+}
+
+impl std::fmt::Debug for CredentialRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CredentialRead::Found(_) => f.write_str("Found(<redacted>)"),
+            CredentialRead::Absent => f.write_str("Absent"),
+            CredentialRead::ReadError => f.write_str("ReadError"),
+        }
+    }
+}
+
+impl CredentialRead {
+    /// Collapse to the legacy `Option` shape: `Found` is `Some`, both `Absent`
+    /// and `ReadError` are `None` (the existing `read_*_from_snapshot` contract).
+    pub fn into_option(self) -> Option<String> {
+        match self {
+            CredentialRead::Found(v) => Some(v),
+            CredentialRead::Absent | CredentialRead::ReadError => None,
+        }
+    }
+}
+
 // ─── Public: Migration-Aware Credential Reads (Decision 5) ────────────────
 
 /// Read a per-provider API key (B3, #2565: Anthropic / OpenRouter each have
@@ -714,8 +747,20 @@ pub fn read_provider_key_from_snapshot(
     snapshot: &CredentialDbSnapshot,
     runtime_type: &str,
 ) -> Option<String> {
+    read_provider_key_outcome_from_snapshot(snapshot, runtime_type).into_option()
+}
+
+/// #740: same read order and logging as `read_provider_key_from_snapshot`, but
+/// keeps a key-store read failure distinct from "no key saved". `ReadError` is
+/// returned only when the keychain read errored AND no other source supplied a
+/// key (post-migration: always; pre-migration: when there is no plaintext
+/// fallback value). A runtime type with no keychain slot is `Absent`.
+pub fn read_provider_key_outcome_from_snapshot(
+    snapshot: &CredentialDbSnapshot,
+    runtime_type: &str,
+) -> CredentialRead {
     let Some(account) = provider_keychain_account(runtime_type) else {
-        return None;
+        return CredentialRead::Absent;
     };
 
     // C5 (#2584): explicit Result match — Err from the keychain must never be
@@ -740,8 +785,8 @@ pub fn read_provider_key_from_snapshot(
         }
     };
 
-    if from_keychain.is_some() {
-        return from_keychain;
+    if let Some(key) = from_keychain {
+        return CredentialRead::Found(key);
     }
 
     if snapshot.migration_complete {
@@ -753,19 +798,31 @@ pub fn read_provider_key_from_snapshot(
                 runtime_type
             );
         }
-        return None;
+        return absent_or_read_error(had_error);
     }
 
     // Pre-migration fallback: read from plaintext ai_settings. Provider-agnostic
     // on purpose — see doc comment above.
-    let plaintext = snapshot.plaintext_api_key.clone();
-    if plaintext.is_some() {
-        eprintln!(
-            "[CREDENTIAL-MIGRATION] read_provider_key({}): using plaintext fallback (pre-migration)",
-            runtime_type
-        );
+    match snapshot.plaintext_api_key.clone() {
+        Some(plaintext) => {
+            eprintln!(
+                "[CREDENTIAL-MIGRATION] read_provider_key({}): using plaintext fallback (pre-migration)",
+                runtime_type
+            );
+            CredentialRead::Found(plaintext)
+        }
+        None => absent_or_read_error(had_error),
     }
-    plaintext
+}
+
+/// #740: the no-key result of an outcome read. `had_error` is true when the
+/// keychain read itself errored, so the key's presence is unknown.
+fn absent_or_read_error(had_error: bool) -> CredentialRead {
+    if had_error {
+        CredentialRead::ReadError
+    } else {
+        CredentialRead::Absent
+    }
 }
 
 /// Read the OC gateway bearer token.
@@ -781,6 +838,13 @@ pub fn read_gateway_token(conn: &Connection) -> Option<String> {
 /// Keychain-only counterpart to `read_gateway_token` (D26, #2673 PR-A) — see
 /// `read_provider_key_from_snapshot` doc comment for the rationale.
 pub fn read_gateway_token_from_snapshot(snapshot: &CredentialDbSnapshot) -> Option<String> {
+    read_gateway_token_outcome_from_snapshot(snapshot).into_option()
+}
+
+/// #740: same read order and logging as `read_gateway_token_from_snapshot`, but
+/// keeps a key-store read failure (`ReadError`) distinct from "no token saved"
+/// (`Absent`). See `read_provider_key_outcome_from_snapshot`.
+pub fn read_gateway_token_outcome_from_snapshot(snapshot: &CredentialDbSnapshot) -> CredentialRead {
     // C5 (#2584): explicit Result match — see read_provider_key doc comment.
     let mut had_error = false;
     let from_keychain = match crate::keychain::get_password(KEYCHAIN_ACCOUNT_GATEWAY_TOKEN) {
@@ -795,8 +859,8 @@ pub fn read_gateway_token_from_snapshot(snapshot: &CredentialDbSnapshot) -> Opti
         }
     };
 
-    if from_keychain.is_some() {
-        return from_keychain;
+    if let Some(token) = from_keychain {
+        return CredentialRead::Found(token);
     }
 
     if snapshot.migration_complete {
@@ -805,16 +869,18 @@ pub fn read_gateway_token_from_snapshot(snapshot: &CredentialDbSnapshot) -> Opti
                 "[CREDENTIAL-MIGRATION] read_gateway_token: keychain miss post-migration — not configured"
             );
         }
-        return None;
+        return absent_or_read_error(had_error);
     }
 
-    let plaintext = snapshot.plaintext_api_key.clone();
-    if plaintext.is_some() {
-        eprintln!(
-            "[CREDENTIAL-MIGRATION] read_gateway_token: using plaintext fallback (pre-migration)"
-        );
+    match snapshot.plaintext_api_key.clone() {
+        Some(plaintext) => {
+            eprintln!(
+                "[CREDENTIAL-MIGRATION] read_gateway_token: using plaintext fallback (pre-migration)"
+            );
+            CredentialRead::Found(plaintext)
+        }
+        None => absent_or_read_error(had_error),
     }
-    plaintext
 }
 
 /// Read the Smart Features (internal) provider key.
@@ -990,15 +1056,22 @@ pub fn read_venice_key(_conn: &Connection) -> Option<String> {
 /// ADR-0065 D4: Keychain-only Venice key read from snapshot (D26, #2673 PA pattern).
 /// Used by `build_runtime_connection_info` to mask the credential for the Settings card.
 /// No migration-flag branch — Venice is post-migration-only (no legacy plaintext slot).
-pub fn read_venice_key_from_snapshot(_snapshot: &CredentialDbSnapshot) -> Option<String> {
+pub fn read_venice_key_from_snapshot(snapshot: &CredentialDbSnapshot) -> Option<String> {
+    read_venice_key_outcome_from_snapshot(snapshot).into_option()
+}
+
+/// #740: same read and logging as `read_venice_key_from_snapshot`, but keeps a
+/// key-store read failure (`ReadError`) distinct from "no key saved" (`Absent`).
+pub fn read_venice_key_outcome_from_snapshot(_snapshot: &CredentialDbSnapshot) -> CredentialRead {
     match crate::keychain::get_password(KEYCHAIN_ACCOUNT_VENICE_KEY) {
-        Ok(v) => v,
+        Ok(Some(key)) => CredentialRead::Found(key),
+        Ok(None) => CredentialRead::Absent,
         Err(e) => {
             log_credential!(
                 "[CREDENTIAL-MIGRATION] read_venice_key_from_snapshot: keychain READ ERROR: {} — unavailable",
                 e
             );
-            None
+            CredentialRead::ReadError
         }
     }
 }
@@ -2024,5 +2097,154 @@ mod feature_key_consolidation_tests {
             !flag_is_set(&conn),
             "the flag must NOT be set when a sub-migration fails — must retry next launch"
         );
+    }
+}
+
+// ─── #740: CredentialRead outcome tests (read error vs. "no key saved") ─────
+#[cfg(test)]
+mod credential_read_outcome_740_tests {
+    use super::*;
+    use crate::keychain::test_support::KeychainGuard;
+    use crate::keychain::{KeychainFailureMode, MockKeychain};
+    use rusqlite::Connection;
+    use serial_test::serial;
+
+    fn setup_db(migration_complete: bool) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE ai_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        if migration_complete {
+            conn.execute(
+                "INSERT INTO ai_settings (key, value) VALUES (?1, ?2)",
+                rusqlite::params![MIGRATION_FLAG_KEY, MIGRATION_FLAG_COMPLETE],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn erroring_on(account: &str) -> MockKeychain {
+        let mock = MockKeychain::new();
+        mock.fail_get_for(account, KeychainFailureMode::Error("simulated key store failure".to_string()));
+        mock
+    }
+
+    /// A key-store read error on a provider slot is `ReadError`, never `Absent`.
+    #[test]
+    #[serial(keychain_override)]
+    fn provider_key_read_error_is_read_error_not_absent() {
+        let _kc = KeychainGuard::set_with(Box::new(erroring_on(KEYCHAIN_ACCOUNT_OPENROUTER_KEY)));
+        let conn = setup_db(true);
+        let snapshot = CredentialDbSnapshot::capture(&conn);
+        assert_eq!(
+            read_provider_key_outcome_from_snapshot(&snapshot, "openrouter"),
+            CredentialRead::ReadError
+        );
+        // The legacy Option wrapper keeps its behaviour: a read error is still None.
+        assert_eq!(read_provider_key_from_snapshot(&snapshot, "openrouter"), None);
+    }
+
+    /// Pre-migration with no plaintext fallback available: a read error is still `ReadError`.
+    #[test]
+    #[serial(keychain_override)]
+    fn provider_key_read_error_pre_migration_without_plaintext_is_read_error() {
+        let _kc = KeychainGuard::set_with(Box::new(erroring_on(KEYCHAIN_ACCOUNT_ANTHROPIC_KEY)));
+        let conn = setup_db(false);
+        let snapshot = CredentialDbSnapshot::capture(&conn);
+        assert_eq!(
+            read_provider_key_outcome_from_snapshot(&snapshot, "anthropic"),
+            CredentialRead::ReadError
+        );
+    }
+
+    /// Pre-migration with a plaintext value: the existing fallback still wins over a read error.
+    #[test]
+    #[serial(keychain_override)]
+    fn provider_key_read_error_pre_migration_with_plaintext_still_falls_back() {
+        let _kc = KeychainGuard::set_with(Box::new(erroring_on(KEYCHAIN_ACCOUNT_ANTHROPIC_KEY)));
+        let conn = setup_db(false);
+        conn.execute(
+            "INSERT INTO ai_settings (key, value) VALUES ('api_key', 'plain-fallback-value')",
+            [],
+        )
+        .unwrap();
+        let snapshot = CredentialDbSnapshot::capture(&conn);
+        assert_eq!(
+            read_provider_key_outcome_from_snapshot(&snapshot, "anthropic"),
+            CredentialRead::Found("plain-fallback-value".to_string())
+        );
+    }
+
+    /// No key saved (and a `SilentMiss`, which is an `Ok(None)`) is `Absent`, never `ReadError`.
+    #[test]
+    #[serial(keychain_override)]
+    fn provider_key_absent_and_silent_miss_are_absent() {
+        let mock = MockKeychain::new();
+        mock.fail_get_for(KEYCHAIN_ACCOUNT_OPENROUTER_KEY, KeychainFailureMode::SilentMiss);
+        let _kc = KeychainGuard::set_with(Box::new(mock));
+        let conn = setup_db(true);
+        let snapshot = CredentialDbSnapshot::capture(&conn);
+        assert_eq!(read_provider_key_outcome_from_snapshot(&snapshot, "openrouter"), CredentialRead::Absent);
+        assert_eq!(read_provider_key_outcome_from_snapshot(&snapshot, "anthropic"), CredentialRead::Absent);
+        // A runtime type with no keychain slot is Absent, not ReadError.
+        assert_eq!(read_provider_key_outcome_from_snapshot(&snapshot, "ollama"), CredentialRead::Absent);
+    }
+
+    /// A saved, readable key is `Found`.
+    #[test]
+    #[serial(keychain_override)]
+    fn provider_key_present_is_found() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db(true);
+        write_provider_key(&conn, "openrouter", "sk-or-found-740").unwrap();
+        let snapshot = CredentialDbSnapshot::capture(&conn);
+        assert_eq!(
+            read_provider_key_outcome_from_snapshot(&snapshot, "openrouter"),
+            CredentialRead::Found("sk-or-found-740".to_string())
+        );
+    }
+
+    /// Gateway token: read error is `ReadError`; nothing saved is `Absent`.
+    #[test]
+    #[serial(keychain_override)]
+    fn gateway_token_read_error_vs_absent() {
+        let conn = setup_db(true);
+        {
+            let _kc = KeychainGuard::set_with(Box::new(erroring_on(KEYCHAIN_ACCOUNT_GATEWAY_TOKEN)));
+            let snapshot = CredentialDbSnapshot::capture(&conn);
+            assert_eq!(read_gateway_token_outcome_from_snapshot(&snapshot), CredentialRead::ReadError);
+            assert_eq!(read_gateway_token_from_snapshot(&snapshot), None);
+        }
+        let _kc = KeychainGuard::set();
+        let snapshot = CredentialDbSnapshot::capture(&conn);
+        assert_eq!(read_gateway_token_outcome_from_snapshot(&snapshot), CredentialRead::Absent);
+    }
+
+    /// Venice key: read error is `ReadError`; nothing saved is `Absent`.
+    #[test]
+    #[serial(keychain_override)]
+    fn venice_key_read_error_vs_absent() {
+        let conn = setup_db(true);
+        {
+            let _kc = KeychainGuard::set_with(Box::new(erroring_on(KEYCHAIN_ACCOUNT_VENICE_KEY)));
+            let snapshot = CredentialDbSnapshot::capture(&conn);
+            assert_eq!(read_venice_key_outcome_from_snapshot(&snapshot), CredentialRead::ReadError);
+            assert_eq!(read_venice_key_from_snapshot(&snapshot), None);
+        }
+        let _kc = KeychainGuard::set();
+        let snapshot = CredentialDbSnapshot::capture(&conn);
+        assert_eq!(read_venice_key_outcome_from_snapshot(&snapshot), CredentialRead::Absent);
+    }
+
+    /// `CredentialRead`'s `Debug` output must never carry the key itself, so an
+    /// assertion message or a `{:?}` log line cannot leak it.
+    #[test]
+    fn credential_read_debug_never_contains_the_key() {
+        let rendered = format!("{:?}", CredentialRead::Found("sk-must-not-appear-740".to_string()));
+        assert!(
+            !rendered.contains("sk-must-not-appear-740"),
+            "Debug output must redact the key"
+        );
+        assert!(rendered.contains("Found"), "Debug output must still name the variant");
     }
 }
