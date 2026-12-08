@@ -16,6 +16,8 @@
 
 **Matt's ruling (authoritative):** one event for every data change across notes, sheets, folders, and projects. It carries the entity ID, the entity type, and a reason (`created`, `edited`, `moved`, `deleted`). It replaces `pane-data-changed`, `pane-note-created`, `pane-note-changed`, and `pane-project-changed`. Two senders — backend and app — emit the identical payload shape. Echo suppression is by per-save origin tag, precise enough that a note still refreshes when changed by someone/something else. `pane-task-meta-changed` folds in. Every screen listens and updates only what changed; the board patches/inserts/removes one card, never reloads. `NoteList.svelte` and `pane-refresh-notes` are deleted once confirmed dead. The `mutating_tools` allowlist is deleted — the tool loop's single emit collects touched IDs itself.
 
+Provider connection changes are deliberately not on this event: they use their own event, `pane-connections-changed` (`ai-integration.md` §28.6, #740), because a `pane-data-changed` emit queues a sync push in `syncStore.ts` and a connection is none of this event's five entity types.
+
 This section specifies that event's payload, its two senders, every listener's post-migration behavior, the migration/deletion of the six events and two dead-code items it replaces, and the four-stage build-out. **No code changes in this PR** — every behavior below is specified ahead of implementation, per §34.9.
 
 ---

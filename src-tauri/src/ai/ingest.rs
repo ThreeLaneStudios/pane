@@ -5818,7 +5818,8 @@ pub async fn check_oc_agent_collisions(
 /// Uses `tokio::task::spawn_blocking` (same pattern as `sync_initial_import`).
 /// Uses `gateway_client::build_gateway_client_blocking_with_cert` for pinned TLS.
 #[tauri::command]
-pub async fn reimport_oc_agents(
+pub async fn reimport_oc_agents<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     url: String,
     token: String,
     db: tauri::State<'_, DbState>,
@@ -5829,7 +5830,7 @@ pub async fn reimport_oc_agents(
     // Lock is acquired inside the closure — never held across an await point.
     let db_arc = db.0.clone();
 
-    tokio::task::spawn_blocking(move || {
+    let names = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
         // Pre-read cert PEM before taking the lock to avoid re-entrant deadlock (#1350).
         let cert_pem = {
             let conn = db_arc.lock().map_err(|e| e.to_string())?;
@@ -5851,8 +5852,26 @@ pub async fn reimport_oc_agents(
         );
         Ok(names)
     })
-    .await
-    .map_err(|e| format!("[REIMPORT] spawn_blocking panicked: {:?}", e))?
+    .await;
+
+    // #740 PR 3a: `sync_re_import` writes agents only inside one transaction
+    // and returns Ok right after its COMMIT, so an Err means nothing changed
+    // and nothing is sent. A panic, though, could have come after the COMMIT:
+    // announce it rather than risk a changed connection going unannounced.
+    let names = match names {
+        Ok(result) => result?,
+        Err(e) => {
+            crate::connection_event::emit_connections_changed(&app, "openclaw");
+            return Err(format!("[REIMPORT] spawn_blocking panicked: {:?}", e));
+        }
+    };
+
+    // The DB lock was released when the closure returned. An empty gateway
+    // imports nothing, so nothing changed and nothing is sent.
+    if !names.is_empty() {
+        crate::connection_event::emit_connections_changed(&app, "openclaw");
+    }
+    Ok(names)
 }
 
 
@@ -8059,6 +8078,7 @@ mod d17_sync_initial_import_model_in_insert_tests {
 
         let db_state = app.state::<DbState>();
         let result = ai_configure_and_save(
+            app.handle().clone(),
             "openclaw".to_string(),
             Some("test-token".to_string()),
             None,
@@ -8310,3 +8330,131 @@ mod f5_sync_initial_import_role_self_heal_tests {
     }
 }
 
+
+
+/// #740 PR 3a: `reimport_oc_agents` (the OpenClaw re-pair step that
+/// reactivates the old agents) sends `pane-connections-changed` once, with
+/// `{ "runtime_type": "openclaw" }`, after the import has committed. It sends
+/// nothing when the gateway has no agents (nothing changed) or the import fails.
+#[cfg(test)]
+mod reimport_connections_changed_event_tests {
+    use super::*;
+    use crate::connection_event::EVENT_CONNECTIONS_CHANGED;
+    use crate::database::DbState;
+    use serial_test::serial;
+    use std::sync::{Arc, Mutex};
+    use tauri::{Listener, Manager};
+
+    fn setup() -> tauri::App<tauri::test::MockRuntime> {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app
+    }
+
+    fn capture(app: &tauri::App<tauri::test::MockRuntime>) -> Arc<Mutex<Vec<serde_json::Value>>> {
+        let fired: Arc<Mutex<Vec<serde_json::Value>>> = Default::default();
+        let fired2 = fired.clone();
+        app.handle().listen(EVENT_CONNECTIONS_CHANGED, move |event| {
+            let payload: serde_json::Value =
+                serde_json::from_str(event.payload()).expect("payload must be valid JSON");
+            fired2.lock().unwrap().push(payload);
+        });
+        fired
+    }
+
+    async fn gateway(status: usize, body: &str) -> (mockito::ServerGuard, mockito::Mock) {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/v1/sync/initial")
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .create_async()
+            .await;
+        (server, mock)
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn test_reimport_oc_agents_emits_once_after_agents_are_active() {
+        let root = tempfile::tempdir().expect("test root tempdir");
+        let _root_guard = crate::backup::test_support::TestRootGuard::set(root.path());
+        let app = setup();
+        let fired = capture(&app);
+        // Read the DB from inside the listener: the reactivated agents must
+        // already be committed when the event fires.
+        let active_at_emit: Arc<Mutex<Vec<i64>>> = Default::default();
+        let active2 = active_at_emit.clone();
+        let handle = app.handle().clone();
+        app.handle().listen(EVENT_CONNECTIONS_CHANGED, move |_| {
+            let db = handle.state::<DbState>();
+            let conn = db.0.lock().expect("db lock");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ai_agents WHERE runtime_ref = 'main' AND is_active = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count");
+            active2.lock().unwrap().push(n);
+        });
+
+        let (server, _m) = gateway(200, r#"{"agents":[{"oc_id":"main","name":"Stia","files":[]}]}"#).await;
+        let names = reimport_oc_agents(
+            app.handle().clone(),
+            server.url(),
+            "test-token".to_string(),
+            app.state::<DbState>(),
+        )
+        .await
+        .expect("reimport must succeed");
+        assert_eq!(names.len(), 1, "one agent imported: {:?}", names);
+
+        let events = fired.lock().unwrap();
+        assert_eq!(events.len(), 1, "expected exactly one event, got {:?}", *events);
+        assert_eq!(events[0], serde_json::json!({ "runtime_type": "openclaw" }));
+        assert_eq!(*active_at_emit.lock().unwrap(), vec![1], "the agent must be active when the event fires");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn test_reimport_oc_agents_with_no_agents_does_not_emit() {
+        let root = tempfile::tempdir().expect("test root tempdir");
+        let _root_guard = crate::backup::test_support::TestRootGuard::set(root.path());
+        let app = setup();
+        let fired = capture(&app);
+        let (server, _m) = gateway(200, r#"{"agents":[]}"#).await;
+        let names = reimport_oc_agents(
+            app.handle().clone(),
+            server.url(),
+            "test-token".to_string(),
+            app.state::<DbState>(),
+        )
+        .await
+        .expect("an empty gateway is not an error");
+        assert!(names.is_empty());
+        assert!(fired.lock().unwrap().is_empty(), "nothing changed, so no event: {:?}", *fired.lock().unwrap());
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn test_reimport_oc_agents_failure_does_not_emit() {
+        let root = tempfile::tempdir().expect("test root tempdir");
+        let _root_guard = crate::backup::test_support::TestRootGuard::set(root.path());
+        let app = setup();
+        let fired = capture(&app);
+        // `oc_handshake_timeout` fails fast (no retry back-off).
+        let (server, _m) = gateway(502, r#"{"error":"oc_handshake_timeout"}"#).await;
+        let result = reimport_oc_agents(
+            app.handle().clone(),
+            server.url(),
+            "test-token".to_string(),
+            app.state::<DbState>(),
+        )
+        .await;
+        assert!(result.is_err(), "a gateway failure must surface as Err");
+        assert!(fired.lock().unwrap().is_empty(), "a failed import sends no event: {:?}", *fired.lock().unwrap());
+    }
+}

@@ -4838,6 +4838,38 @@ You can manage the user's workspace with these tools:
 - Log all actions to the audit trail
 ```
 
+
+---
+
+### 28.6 Connection-change event `pane-connections-changed` (#740)
+> **Status:** BUILT for the backend senders (#740 PR 3a). No listener yet; the chat sessions subscribe in #740 PR 3b.
+
+**What it is.** One app-internal Tauri event that says a provider connection really changed, so a screen that shows connection-derived state (the session read-only lock, §30.1.3 in `sessions.md`) can re-check `ai_list_runtime_connections` instead of reading it once. Sent from Rust only (`src-tauri/src/connection_event.rs`, `emit_connections_changed`). There is no DOM twin: the Rust commands are the only writers, so every caller, including a future raw `invoke`, is covered.
+
+**Payload.** Exactly one key:
+
+```json
+{ "runtime_type": "anthropic | openrouter | ollama | openclaw | venice" }
+```
+
+No key, token, masked value, endpoint URL, error text, or any other user content is ever added.
+
+**Senders.** Each call sends at most one event. The rule: once a command has started writing a connection, every exit after that point sends the event, including an error return from a later step, because the connection may already have changed (for example, the Venice key is stored and then reactivating the Venice agents fails). A call that fails before any write (validation, the OpenClaw connectivity check, a poisoned DB lock) sends nothing, and so does a call that writes no connection (a no-op). The event is sent after the DB lock is released.
+
+| Command | Starts counting as changed | Sends | `runtime_type` |
+|---|---|---|---|
+| `ai_configure_and_save` | just before its first write, when it was given a key, token, or endpoint (`api_key` or `endpoint`) for a provider other than `none` | once on return, Ok or Err, after that point. A failing first key-store write also sends: from the caller, a helper that failed to store the key cannot be told apart from one that stored it and then failed its cleanup. Nothing for `none` or a save of only `simple_tier_model`. | the `provider` argument |
+| `ai_disconnect_runtime` | when a step has landed: the Anthropic, OpenRouter, or Venice key is deleted, the Ollama settings are cleared, or the OpenClaw transaction commits | once, Ok or Err, after that point. A rolled-back OpenClaw transaction or a failed first key delete sends nothing. Every Ok sends, even when nothing was stored before. | the `runtime_type` argument |
+| `save_venice_key` | its single key-store write | on Ok only (an Err means the key was not stored) | `venice` |
+| `remove_venice_key` | its single key-store delete | on Ok only, even when no key was stored before | `venice` |
+| `reimport_oc_agents` | `sync_re_import`'s COMMIT, which is its last step before Ok | on Ok when at least one agent was imported (the re-pair reactivates the old OpenClaw agents). Nothing on Err (the import rolled back) or for an empty gateway. If the import thread panics, it sends, since the panic could have come after the COMMIT. | `openclaw` |
+
+An OpenClaw re-pair therefore sends twice: once when `ai_configure_and_save` saves the token, and again when `reimport_oc_agents` reactivates the agents. A listener that checks after the first event still sees the agents inactive; the second event is the one that clears an `agent` lock.
+
+**Not an emit site, by decision.** `set_ai_setting` (generic settings command) can write the OpenClaw gateway token (its `api_key` branch) and the `endpoint` and `ollama_endpoint` keys that `connected` reads, but no app caller passes those keys; connections are saved through `ai_configure_and_save`. `update_agent` and `reactivate_agent` change an agent's `is_active` by a person's choice, which is the `agent` lock, not a connection change. Schema migrations run at launch, before any window listens. The test `connection_event::tests::test_every_connection_writer_emits_or_is_listed` scans `src-tauri/src` and fails when a function that changes a connection neither sends this event nor is on its policy list with a reason.
+
+**Why not `pane-data-changed`.** `syncStore.ts` turns every `pane-data-changed` into a queued sync push, and §34.1 of `data-refresh.md` closes that event's `entity_type` and `reason` lists. A connection is not a note, sheet, folder, project, or category.
+
 ---
 
 ## 29. Context Assembly - `build_context_prompt`
