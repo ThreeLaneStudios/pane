@@ -464,7 +464,7 @@
 
       <div class="section-header">
         <div class="section-eyebrow">Tools</div>
-        <div class="section-desc">What agents may do here. Reads only look. Acts create or change things. Deletes remove things. Labels start from what the service says, and you can change any of them.</div>
+        <div class="section-desc">What agents may do here. Reads only look. Acts create or change things. Deletes remove or overwrite things, and some services mark every change this way. Labels start from what the service says, and you can change any of them.</div>
       </div>
 
       {#if detail.tools.length === 0}

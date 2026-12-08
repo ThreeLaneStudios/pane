@@ -1536,35 +1536,143 @@ pub fn connection_tools_search_impl(
     connection_slug_filter: Option<&str>,
     query: &str,
 ) -> Result<SearchOutcome, String> {
-    let like_query = format!("%{}%", query.replace('%', "").replace('_', ""));
-    let sql = "SELECT c.slug, c.name, ct.pane_name, ct.label, ct.description, ct.input_schema
+    // Parameterised only; the matching itself is done in Rust over the rows
+    // this query already narrowed, so the agent's text never reaches SQL.
+    let sql = "SELECT c.slug, c.name, ct.pane_name, ct.label, ct.description, ct.input_schema, ct.enabled
          FROM connection_tools ct
          JOIN connections c ON c.id = ct.connection_id
-         WHERE ct.enabled = 1 AND c.enabled = 1 AND c.status = 'connected'
-           AND (?2 IS NULL OR c.slug = ?2)
-           AND (ct.pane_name LIKE ?1 OR ct.description LIKE ?1)
-         ORDER BY
-           CASE ct.label WHEN 'reads' THEN 0 WHEN 'acts' THEN 1 ELSE 2 END,
-           ct.pane_name
-         LIMIT 10";
+         WHERE c.enabled = 1 AND c.status = 'connected'
+           AND (?1 IS NULL OR c.slug = ?1)";
     let mut stmt = conn.prepare(sql).map_err(|e| format!("connection_tools_search: prepare failed: {}", e))?;
     let rows = stmt
-        .query_map(rusqlite::params![like_query, connection_slug_filter], |row| {
+        .query_map(rusqlite::params![connection_slug_filter], |row| {
             let schema_text: String = row.get(5)?;
-            Ok(ToolSearchHit {
-                connection_slug: row.get(0)?,
-                connection_name: row.get(1)?,
-                pane_name: row.get(2)?,
-                label: row.get(3)?,
-                description: row.get(4)?,
-                input_schema: serde_json::from_str(&schema_text).unwrap_or(serde_json::json!({})),
-            })
+            let enabled: i64 = row.get(6)?;
+            Ok((
+                enabled == 1,
+                ToolSearchHit {
+                    connection_slug: row.get(0)?,
+                    connection_name: row.get(1)?,
+                    pane_name: row.get(2)?,
+                    label: row.get(3)?,
+                    description: row.get(4)?,
+                    input_schema: serde_json::from_str(&schema_text).unwrap_or(serde_json::json!({})),
+                },
+            ))
         })
         .map_err(|e| format!("connection_tools_search: query failed: {}", e))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("connection_tools_search: collect failed: {}", e))?;
-    let total_matches = rows.len();
-    Ok(SearchOutcome { matches: rows, total_matches, note: None })
+
+    let words = search_words(query);
+    let normalized_query = words.join(" ");
+
+    // Rank key, best first: exact name, name holds the whole query, then
+    // word score (name x3, description x1), then name. Never the label.
+    let mut ranked: Vec<(bool, bool, usize, ToolSearchHit)> = Vec::new();
+    let mut switched_off: Vec<String> = Vec::new();
+    for (enabled, hit) in rows {
+        let name_n = search_words(&hit.pane_name).join(" ");
+        let desc_n = search_words(&hit.description).join(" ");
+        let mut score = 0usize;
+        for w in &words {
+            if name_n.contains(w.as_str()) {
+                score += 3;
+            }
+            if desc_n.contains(w.as_str()) {
+                score += 1;
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+        if !enabled {
+            switched_off.push(hit.pane_name.clone());
+            continue;
+        }
+        let exact = name_n == normalized_query;
+        let whole = name_n.contains(normalized_query.as_str());
+        ranked.push((exact, whole, score, hit));
+    }
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.pane_name.cmp(&b.3.pane_name))
+    });
+    let total_matches = ranked.len();
+    let matches: Vec<ToolSearchHit> = ranked.into_iter().take(SEARCH_RESULT_CAP).map(|r| r.3).collect();
+
+    let note = if total_matches > matches.len() {
+        Some(format!(
+            "Showing {} of {} matches. Name the connection or use more specific words to see the rest.",
+            matches.len(),
+            total_matches
+        ))
+    } else if matches.is_empty() {
+        Some(empty_search_note(conn, connection_slug_filter, query, &mut switched_off)?)
+    } else {
+        None
+    };
+    Ok(SearchOutcome { matches, total_matches, note })
+}
+
+const SEARCH_RESULT_CAP: usize = 10;
+
+/// Lowercase, split on anything that is not a letter or digit (so `_`, `-`,
+/// and spaces all separate), drop words under 2 characters and repeats.
+fn search_words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+        if w.chars().count() >= 2 && !out.iter().any(|x| x == w) {
+            out.push(w.to_string());
+        }
+    }
+    out
+}
+
+/// The sentence for a search that returned nothing: unknown slug, matching
+/// tools that are switched off, or nothing at all.
+fn empty_search_note(
+    conn: &rusqlite::Connection,
+    slug: Option<&str>,
+    query: &str,
+    switched_off: &mut Vec<String>,
+) -> Result<String, String> {
+    if let Some(slug) = slug {
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM connections WHERE slug = ?1 AND enabled = 1 AND status = 'connected'",
+                [slug],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("connection_tools_search: slug lookup failed: {}", e))?;
+        if found == 0 {
+            let mut stmt = conn
+                .prepare("SELECT slug FROM connections WHERE enabled = 1 AND status = 'connected' ORDER BY slug")
+                .map_err(|e| format!("connection_tools_search: prepare failed: {}", e))?;
+            let slugs = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("connection_tools_search: query failed: {}", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("connection_tools_search: collect failed: {}", e))?;
+            return Ok(format!(
+                "No connection has the slug \"{}\". Connected: {}. If a connection is not listed, tell the user to fix it in Settings, Connections.",
+                slug,
+                slugs.join(", ")
+            ));
+        }
+    }
+    if !switched_off.is_empty() {
+        switched_off.sort();
+        let shown: Vec<&str> = switched_off.iter().take(5).map(|s| s.as_str()).collect();
+        return Ok(format!(
+            "No tools matched on the tools that are switched on. {} matching tools are switched off in Settings, Connections: {}. Tell the user to switch one on if you need it.",
+            switched_off.len(),
+            shown.join(", ")
+        ));
+    }
+    Ok(format!("No tools matched \"{}\". Try the tool's exact name or different words.", query))
 }
 
 /// What `connection_tools_search` hands back: the hits (at most 10), how
@@ -1580,8 +1688,29 @@ pub struct SearchOutcome {
 
 /// The sentence `connection_tool_call` gives the agent when a tool cannot
 /// be called, saying why (#734).
-pub fn call_refusal_message(_conn: &rusqlite::Connection, pane_name: &str) -> Result<String, String> {
-    Ok(format!("\"{}\" isn't available right now.", pane_name))
+pub fn call_refusal_message(conn: &rusqlite::Connection, pane_name: &str) -> Result<String, String> {
+    let row: Option<(String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT c.name, ct.enabled, c.enabled, c.status
+             FROM connection_tools ct JOIN connections c ON c.id = ct.connection_id
+             WHERE ct.pane_name = ?1",
+            [pane_name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| format!("call_refusal_message: query failed: {}", e))?;
+    Ok(match row {
+        Some((name, tool_enabled, conn_enabled, status)) => {
+            if conn_enabled != 1 || status != "connected" {
+                format!("{} is not connected right now. Tell the user to fix it in Settings, Connections.", name)
+            } else if tool_enabled != 1 {
+                format!("\"{}\" is switched off in Settings, Connections. Tell the user to switch it on.", pane_name)
+            } else {
+                format!("\"{}\" isn't available right now.", pane_name)
+            }
+        }
+        None => format!("\"{}\" isn't available right now.", pane_name),
+    })
 }
 
 // ─── Dispatch-time resolve (connection_tool_call) ─────────────────────────

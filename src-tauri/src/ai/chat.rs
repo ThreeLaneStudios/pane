@@ -10348,12 +10348,29 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 )
                             };
                             let (prefix, provider_result) = match hits {
-                                Ok(hits) if hits.matches.is_empty() => ("❌", "No matching tools found.".to_string()),
-                                Ok(hits) => (
-                                    "✅",
-                                    serde_json::to_string(&hits)
-                                        .unwrap_or_else(|_| "No matching tools found.".to_string()),
+                                Ok(outcome) if outcome.matches.is_empty() => (
+                                    "❌",
+                                    outcome.note.clone().unwrap_or_else(|| {
+                                        format!(
+                                            "No tools matched \"{}\". Try the tool's exact name or different words.",
+                                            query
+                                        )
+                                    }),
                                 ),
+                                Ok(outcome) => {
+                                    // Names only: never arguments, results, tokens, or URLs.
+                                    eprintln!(
+                                        "[CONNECTION-SEARCH] returned {} of {} matches: {}",
+                                        outcome.matches.len(),
+                                        outcome.total_matches,
+                                        outcome.matches.iter().map(|h| h.pane_name.as_str()).collect::<Vec<_>>().join(", ")
+                                    );
+                                    (
+                                        "✅",
+                                        serde_json::to_string(&outcome)
+                                            .unwrap_or_else(|_| "No matching tools found.".to_string()),
+                                    )
+                                }
                                 Err(e) => ("❌", format!("Search failed: {}", e)),
                             };
                             tool_results_log.push(format!("{} connection_tools_search(\"{}\")", prefix, query));
@@ -10378,9 +10395,14 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             let callable = match resolved {
                                 Ok(Some(callable)) => callable,
                                 Ok(None) => {
+                                    // Separate query: why it cannot be called (#734).
+                                    let message = {
+                                        let conn_guard = db_clone.0.lock().unwrap();
+                                        crate::ai::mcp_transport::call_refusal_message(&conn_guard, &pane_name)
+                                    }
+                                    .unwrap_or_else(|_| format!("\"{}\" isn't available right now.", pane_name));
                                     tool_results_log.push(format!("❌ connection_tool_call({})", pane_name));
-                                    tool_results_for_provider
-                                        .push(format!("\"{}\" isn't available right now.", pane_name));
+                                    tool_results_for_provider.push(message);
                                     continue;
                                 }
                                 Err(e) => {

@@ -1363,7 +1363,7 @@ pub(crate) fn session_has_crew(conn: &rusqlite::Connection, session_id: &str) ->
 fn connection_tools_search_tool_def() -> ToolDef {
     ToolDef {
         name: "connection_tools_search".to_string(),
-        description: "Search the tools available on your connected services (Settings → Connections). Returns up to 10 matches with each tool's name, its reads/acts/deletes label, description, and parameters. Use before connection_tool_call to find the exact tool name.".to_string(),
+        description: "Search the tools available on your connected services (Settings → Connections). Returns up to 10 matches with each tool's name, its reads/acts/deletes label, description, and parameters, and says when there are more. Names and words both work; `save_issue` and `save issue` are the same. A tool labelled acts or deletes can still be called. Use before connection_tool_call to find the exact tool name.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
