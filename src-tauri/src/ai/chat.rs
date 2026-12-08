@@ -2658,6 +2658,46 @@ pub(crate) fn check_proactive_tool_policy(tool_policy: ToolPolicy, requested_nam
     }
 }
 
+/// §41.7 "Background jobs", build PR 4a (#553): the dispatch-time job gate
+/// for `connection_tool_call`. Pure, called from `run_agent_loop`'s
+/// `connection_tool_call` branch after the same-service taint gate and
+/// before the secret is read or any network call is made.
+///
+/// A background job is `ToolPolicy::proactive` (`TurnOrigin::Job`), the
+/// same definition `check_proactive_tool_policy` above uses. It does not
+/// depend on `ownJobId` being present. On a user-present turn this always
+/// returns `Ok` (Matt's ruling: chat is unchanged).
+///
+/// In a job: `reads` is allowed; `acts` is allowed only when the
+/// connection's `jobs_may_act` is on; `deletes` is always refused. A label
+/// that is not one of the three is refused (fail closed). `label` and
+/// `jobs_may_act` are the values `resolve_callable_tool` read at call time.
+///
+/// On refusal returns `(reason, message)`: `reason` is for the log line,
+/// `message` is the exact §41.7 string the agent receives.
+pub(crate) fn check_connection_job_gate(
+    tool_policy: ToolPolicy,
+    label: &str,
+    jobs_may_act: bool,
+    connection_name: &str,
+    pane_name: &str,
+) -> Result<(), (&'static str, String)> {
+    if !tool_policy.proactive {
+        return Ok(());
+    }
+    let acts_refusal =
+        || format!("Needs your OK: background jobs are not allowed to act on {} yet.", connection_name);
+    match crate::ai::mcp_transport::Label::from_db_str(label) {
+        Some(crate::ai::mcp_transport::Label::Reads) => Ok(()),
+        Some(crate::ai::mcp_transport::Label::Acts) if jobs_may_act => Ok(()),
+        Some(crate::ai::mcp_transport::Label::Acts) => Err(("jobs_may_act_off", acts_refusal())),
+        Some(crate::ai::mcp_transport::Label::Deletes) => {
+            Err(("deletes_in_job", format!("Needs your OK: {} deletes on {}.", pane_name, connection_name)))
+        }
+        None => Err(("unknown_label", acts_refusal())),
+    }
+}
+
 
 /// §4.6.4 — per-turn cap check. Pure/testable: given the web-tool call count
 /// AFTER incrementing for this attempt, returns `Ok(())` when the call may
@@ -8200,6 +8240,43 @@ mod connection_job_gate_tests_553_4a {
         );
     }
 
+    // ── check_connection_job_gate (pure) ─────────────────────────────────
+
+    #[test]
+    fn job_gate_pure_job_turn_table() {
+        let job = ToolPolicy::from_turn_origin(TurnOrigin::Job);
+        assert_eq!(check_connection_job_gate(job, "reads", false, "Linear", JG_PANE_NAME), Ok(()));
+        assert_eq!(check_connection_job_gate(job, "acts", true, "Linear", JG_PANE_NAME), Ok(()));
+        assert_eq!(
+            check_connection_job_gate(job, "acts", false, "Linear", JG_PANE_NAME),
+            Err(("jobs_may_act_off", ACTS_REFUSAL.to_string()))
+        );
+        for switch in [false, true] {
+            assert_eq!(
+                check_connection_job_gate(job, "deletes", switch, "Linear", JG_PANE_NAME),
+                Err(("deletes_in_job", DELETES_REFUSAL.to_string())),
+                "deletes are refused in a job whatever the switch"
+            );
+        }
+        for odd in ["", "Reads", "ACTS", "read", "bogus"] {
+            assert!(
+                check_connection_job_gate(job, odd, true, "Linear", JG_PANE_NAME).is_err(),
+                "unknown label {:?} must be refused in a job",
+                odd
+            );
+        }
+    }
+
+    #[test]
+    fn job_gate_pure_interactive_turn_is_never_gated() {
+        let user = ToolPolicy::from_turn_origin(TurnOrigin::User);
+        for label in ["reads", "acts", "deletes", "bogus"] {
+            for switch in [false, true] {
+                assert_eq!(check_connection_job_gate(user, label, switch, "Linear", JG_PANE_NAME), Ok(()));
+            }
+        }
+    }
+
     /// An allowed job call's usage row carries the job id too.
     #[tokio::test]
     async fn allowed_job_call_usage_row_carries_the_job_id() {
@@ -10871,7 +10948,16 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 remote_name,
                                 label,
                                 auth_type,
+                                jobs_may_act,
                             } = callable;
+                            // §41.2 usage log: every row this branch writes
+                            // carries the job's own id on a job turn (`None`
+                            // on an interactive turn, which has no `ownJobId`).
+                            let usage_job_id = context_clone
+                                .as_ref()
+                                .and_then(|c| c.get("ownJobId"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
 
                             // §41.7 — the NEW same-service gate, run AFTER the
                             // existing `check_external_content_taint` call above
@@ -10896,9 +10982,46 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         &pane_name,
                                         Some(&dispatch_agent_id_for_writeback),
                                         Some(&own_turn_session_id),
-                                        None,
+                                        usage_job_id.as_deref(),
                                         "refused",
                                     );
+                                }
+                                tool_results_log.push(format!("❌ {}", refusal));
+                                tool_results_for_provider.push(refusal);
+                                continue;
+                            }
+
+                            // §41.7 "Background jobs", build PR 4a: the job
+                            // gate. After the taint gate, BEFORE the secret
+                            // is read and before any network call. Keyed on
+                            // `tool_policy.proactive` (the turn's origin),
+                            // never on `ownJobId`. `label` and `jobs_may_act`
+                            // come from the dispatch-time query above, so a
+                            // relabel made after search is what counts.
+                            if let Err((reason, refusal)) = check_connection_job_gate(
+                                tool_policy,
+                                &label,
+                                jobs_may_act,
+                                &connection_name,
+                                &pane_name,
+                            ) {
+                                eprintln!(
+                                    "[JOB-GATE] refused connection={} tool={} reason={}",
+                                    connection_slug, pane_name, reason
+                                );
+                                {
+                                    let conn_guard = db_clone.0.lock().unwrap();
+                                    if let Err(e) = crate::ai::mcp_connections::record_usage(
+                                        &conn_guard,
+                                        &connection_id,
+                                        &pane_name,
+                                        Some(&dispatch_agent_id_for_writeback),
+                                        Some(&own_turn_session_id),
+                                        usage_job_id.as_deref(),
+                                        "refused",
+                                    ) {
+                                        eprintln!("[JOB-GATE] usage log write failed: {}", e);
+                                    }
                                 }
                                 tool_results_log.push(format!("❌ {}", refusal));
                                 tool_results_for_provider.push(refusal);
@@ -10969,7 +11092,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                     &pane_name,
                                     Some(&dispatch_agent_id_for_writeback),
                                     Some(&own_turn_session_id),
-                                    None,
+                                    usage_job_id.as_deref(),
                                     usage_outcome,
                                 );
                             }

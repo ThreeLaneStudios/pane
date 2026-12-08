@@ -1739,6 +1739,12 @@ pub struct CallableTool {
     /// so there is exactly one read of `connections.auth_type` per call,
     /// same shape as every other field here.
     pub auth_type: String,
+    /// §41.7, build PR 4a (#553): `connections.jobs_may_act`, read in the
+    /// SAME query as `label` above, so the background-job gate sees the
+    /// switch and the label as they stood at call time, together. True
+    /// only when the stored value is exactly 1; anything else (0, NULL,
+    /// any other number) reads as off, so the gate fails closed.
+    pub jobs_may_act: bool,
 }
 
 /// §2.4 of Reed's PR 2 scope audit — the dispatch-time re-check, a
@@ -1751,7 +1757,7 @@ pub struct CallableTool {
 /// of view ("not available right now"), not three different error paths.
 pub fn resolve_callable_tool(conn: &rusqlite::Connection, pane_name: &str) -> Result<Option<CallableTool>, String> {
     conn.query_row(
-        "SELECT c.id, c.slug, c.name, c.url, ct.remote_name, ct.label, c.auth_type
+        "SELECT c.id, c.slug, c.name, c.url, ct.remote_name, ct.label, c.auth_type, c.jobs_may_act
          FROM connection_tools ct JOIN connections c ON c.id = ct.connection_id
          WHERE ct.pane_name = ?1 AND ct.enabled = 1 AND c.enabled = 1 AND c.status = 'connected'",
         [pane_name],
@@ -1764,6 +1770,7 @@ pub fn resolve_callable_tool(conn: &rusqlite::Connection, pane_name: &str) -> Re
                 remote_name: r.get(4)?,
                 label: r.get(5)?,
                 auth_type: r.get(6)?,
+                jobs_may_act: r.get::<_, Option<i64>>(7)? == Some(1),
             })
         },
     )
@@ -3035,7 +3042,8 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE connections (
                 id TEXT PRIMARY KEY, name TEXT, slug TEXT, url TEXT,
-                enabled INTEGER NOT NULL, status TEXT NOT NULL, auth_type TEXT NOT NULL
+                enabled INTEGER NOT NULL, status TEXT NOT NULL, auth_type TEXT NOT NULL,
+                jobs_may_act INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE connection_tools (
                 connection_id TEXT NOT NULL, pane_name TEXT NOT NULL, remote_name TEXT NOT NULL,
@@ -3044,7 +3052,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO connections VALUES ('c1','GitHub','github','https://api.github.com/mcp', 1, 'connected', 'api_key')",
+            "INSERT INTO connections VALUES ('c1','GitHub','github','https://api.github.com/mcp', 1, 'connected', 'api_key', 0)",
             [],
         )
         .unwrap();
@@ -3064,6 +3072,26 @@ mod tests {
         assert_eq!(found.remote_name, "search_issues");
         assert_eq!(found.label, "reads");
         assert_eq!(found.auth_type, "api_key", "finding 1(b): the dispatch-time caller needs this to know a missing bearer key is a refusal condition, not an expected no-auth service");
+    }
+
+    /// §41.7, build PR 4a (#553): the switch and the label are read at
+    /// call time, in the one dispatch query. A relabel or a switch change
+    /// made after the tool was found is what the gate sees.
+    #[test]
+    fn resolve_callable_tool_reads_current_label_and_jobs_may_act() {
+        let conn = setup_resolve_db();
+        let before = resolve_callable_tool(&conn, "search_issues").unwrap().unwrap();
+        assert!(!before.jobs_may_act, "the switch defaults to off");
+
+        conn.execute("UPDATE connection_tools SET label = 'deletes' WHERE pane_name = 'search_issues'", []).unwrap();
+        conn.execute("UPDATE connections SET jobs_may_act = 1 WHERE id = 'c1'", []).unwrap();
+        let after = resolve_callable_tool(&conn, "search_issues").unwrap().unwrap();
+        assert_eq!(after.label, "deletes", "the label is the one stored at call time");
+        assert!(after.jobs_may_act, "the switch is the one stored at call time");
+
+        conn.execute("UPDATE connections SET jobs_may_act = 2 WHERE id = 'c1'", []).unwrap();
+        let odd = resolve_callable_tool(&conn, "search_issues").unwrap().unwrap();
+        assert!(!odd.jobs_may_act, "any value other than 1 reads as off");
     }
 
     #[test]
