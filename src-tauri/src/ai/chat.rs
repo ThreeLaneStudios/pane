@@ -7902,6 +7902,11 @@ mod connection_job_gate_tests_553_4a {
                     rusqlite::params![service_url, service_origin, setup.jobs_may_act],
                 )
                 .expect("seed connection");
+            } else {
+                // An orphaned tool row: allowed with enforcement off, the
+                // state ruling 5.3 describes. This harness's migrated DB has
+                // it on, so turn it off to seed the orphan.
+                conn.execute_batch("PRAGMA foreign_keys = OFF;").expect("foreign keys off for the orphan seed");
             }
             conn.execute(
                 "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled)
