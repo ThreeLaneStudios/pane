@@ -57,6 +57,8 @@ FAIL=0
 ok()  { echo "  PASS: $1"; PASS=$((PASS + 1)); }
 bad() { echo "  FAIL: $1"; FAIL=$((FAIL + 1)); }
 has()  { grep -qF -- "$2" <<<"$1"; }
+# running and not a zombie (a killed child of an exited shell may wait for a reaper)
+alive() { local st; st="$(sed -n 's/^.*) \([A-Za-z]\) .*$/\1/p' "/proc/$1/stat" 2>/dev/null)"; [ -n "$st" ] && [ "$st" != "Z" ]; }
 
 echo "keyring-attempt self-test"
 echo "  keyring-attempt: $KA"
@@ -251,6 +253,7 @@ fi
 
 # --- 7b. check: how-it-died sections in the evidence file --------------------
 EV7="$WORK/ev7/keyring-evidence.txt"
+echo "$DEAD" > "$WORK/dead.pid"
 : > "$FAKE_JOURNAL_LOG"
 run_ka "$WORK/dead.pid" true ok check "$EV7"
 if [ -f "$EV7" ] && grep -qF -- "--- core_pattern" "$EV7" && grep -qF -- "--- ulimit -c" "$EV7" \
@@ -271,6 +274,7 @@ fi
 # --- 7c. check: the monitor's profile is copied next to the evidence (last 5000 lines) ---
 seq 1 6000 | sed 's/^/profile-line-/' > "$WORK/profile-big.txt"
 EV8="$WORK/ev8/keyring-evidence.txt"
+echo "$DEAD" > "$WORK/dead.pid"
 KEYRING_DBUS_PROFILE="$WORK/profile-big.txt" run_ka "$WORK/dead.pid" true ok check "$EV8"
 if [ -f "$WORK/ev8/dbus-profile.txt" ] && [ "$(wc -l < "$WORK/ev8/dbus-profile.txt")" -eq 5000 ] \
    && [ "$(tail -n 1 "$WORK/ev8/dbus-profile.txt")" = "profile-line-6000" ] && [ "$(head -n 1 "$WORK/ev8/dbus-profile.txt")" = "profile-line-1001" ]; then
@@ -280,6 +284,7 @@ else
   ls "$WORK/ev8" 2>&1 | sed 's/^/    /'
 fi
 EV9="$WORK/ev9/keyring-evidence.txt"
+echo "$DEAD" > "$WORK/dead.pid"
 KEYRING_DBUS_PROFILE="$WORK/no-such-profile.txt" run_ka "$WORK/dead.pid" true ok check "$EV9"
 if [ "$RC" -ne 0 ] && [ -s "$EV9" ] && [ ! -e "$WORK/ev9/dbus-profile.txt" ]; then
   ok "check: with no profile file the evidence is still written, nothing is invented"
@@ -310,9 +315,9 @@ if grep -qF "ReadAlias" "$KEYRING_DBUS_PROFILE" 2>/dev/null; then
 else
   bad "start: the monitor writes to KEYRING_DBUS_PROFILE"
 fi
-run_ka "$WORK/start.pid" true ok stop
 mon_pid="$(cat "$WORK/monitor.pid" 2>/dev/null)"
-if [ "$RC" -eq 0 ] && [ -n "$mon_pid" ] && ! kill -0 "$mon_pid" 2>/dev/null; then
+run_ka "$WORK/start.pid" true ok stop
+if [ "$RC" -eq 0 ] && [ -n "$mon_pid" ] && ! alive "$mon_pid"; then
   ok "stop: ends the monitor too"
 else
   bad "stop: ends the monitor too (exit $RC, monitor pid '${mon_pid}')"

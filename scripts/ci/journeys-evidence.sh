@@ -68,6 +68,12 @@ journeys_save_attempt_evidence() {
       cp -f "${live}"/FAILED-*.png "$keep"/ 2>/dev/null || true
       cp -f "${live}/failure.json" "$keep"/ 2>/dev/null || true
     fi
+    # #740: keyring-attempt.sh check writes keyring-evidence.txt (and the bus
+    # profile) straight into the attempt folder, so that folder holds evidence
+    # even when the journey left no screenshot or failure.json.
+    if [ -f "${keep}/keyring-evidence.txt" ]; then
+      had_files=1
+    fi
     if [ -n "$early_step" ]; then
       echo "journeys-evidence: ${name} attempt ${attempt} failed (labelled ${early_step}; the journey's own step: ${step:-none recorded}), evidence kept: $([ "$had_files" -eq 1 ] && echo "${keep}" || echo "none on disk")"
       step="$early_step"
