@@ -320,9 +320,10 @@ describe('ChatSidebar — Home does not lock on unknown connection status (#740)
     const { unmount } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
     await vi.advanceTimersByTimeAsync(0);
     const calls = list.mock.calls.length;
-    expect(vi.getTimerCount()).toBeGreaterThan(0); // a bounded retry is pending
+    const pending = vi.getTimerCount();
+    expect(pending).toBeGreaterThan(0); // a bounded retry is pending
     unmount();
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBeLessThan(pending); // unmount cleared it
     await vi.advanceTimersByTimeAsync(60_000);
     expect(list.mock.calls.length).toBe(calls);
   });

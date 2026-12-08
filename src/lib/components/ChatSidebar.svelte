@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { chatSidebarOpen, activeChatThreadId, activeSessionOrigin, activeProject, activeNote, activeNotebook, projects, jobSessionBackTarget } from '$lib/stores/app';
   import { goToJobSessionBackTarget, shouldShowJobSessionBackButton } from '$lib/services/jobSessionBack';
   import { get } from 'svelte/store';
@@ -25,7 +25,7 @@
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
   import ChatPanel from './ChatPanel.svelte';
   import { sessionStore } from '$lib/stores/sessionStore';
-  import { checkSessionReadOnly, resolveBoundAgent } from '$lib/services/sessionReadOnlyCheck';
+  import { createLockRecheck, resolveBoundAgent } from '$lib/services/sessionReadOnlyCheck';
   import { jobAwareEmptyStateHint } from '$lib/scheduledPanel';
   import type { Agent } from '$lib/types';
   import { isVisibleLoadedMessage } from '$lib/services/messageVisibility';
@@ -257,9 +257,19 @@
   // (below) re-trigger the exact same resolution once the agent actually
   // exists, without duplicating the logic or touching the effect's own
   // thread-change trigger.
+  const homeLockRecheck = createLockRecheck({
+    apply: state => {
+      homeReadOnlyState = state;
+    },
+    getThreadId: () => $activeChatThreadId,
+  });
+  onDestroy(() => homeLockRecheck.cancel());
+
   async function resolveHomeBoundAgent(): Promise<void> {
     const threadId = $activeChatThreadId;
     const onHome = isHomeSurface;
+    // #740: a new resolution supersedes any pending re-check or in-flight result.
+    homeLockRecheck.cancel();
     if (!onHome || !threadId) {
       homeReadOnlyState = null;
       homeBoundAgentName = null;
@@ -286,9 +296,9 @@
       // session doesn't match the thread id we keyed off (race between NAV
       // setting $activeChatThreadId and the session promote landing).
       if ($activeChatThreadId !== threadId || session.id !== threadId) return;
-      checkSessionReadOnly(session).then(state => {
-        homeReadOnlyState = state;
-      });
+      // #740: bounded re-check on "unknown"; stale results are dropped by the
+      // helper's counter token plus thread check. Does not re-run this function.
+      homeLockRecheck.run(session);
       try {
         const allAgents = await api.getAgents();
         const boundAgent = resolveBoundAgent(session, allAgents);
