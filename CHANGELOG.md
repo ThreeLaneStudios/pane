@@ -10,6 +10,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 - Connections: agents now find connection tools by exact name or by words, see when a search had more matches than shown, and are told when a matching tool is switched off or its connection is not connected. The Deletes label help now says it can mean overwrite. (#734)
 - internal: provider connection status now reports when Pane could not read a saved key (a key store error, timeout, or crash) separately from no key being saved. Nothing uses it yet, so nothing changes on screen. (#740)
+- Home: a chat no longer locks as "disconnected" when Pane could not read your saved key for a moment, for example right after start. Pane keeps the composer usable and checks again a few times. A provider that is really disconnected still locks the chat. (#740)
 - Connections: background jobs can no longer change or delete anything on a connected service without your OK. In a scheduled or other background job, tools labelled Reads still work; tools labelled Acts or Deletes are refused, and the job's report says it needs your OK. Chat is unchanged. (#553)
 
 ## [1.0.93] - 2026-12-07
