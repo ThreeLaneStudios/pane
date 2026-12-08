@@ -1224,3 +1224,49 @@ describe('L — already-connected API provider shows existing connection state',
     expect(container.textContent).not.toContain('Already connected');
   });
 });
+
+// ---------------------------------------------------------------------------
+// #756 — "This is not Ollama" in Add Provider
+// ---------------------------------------------------------------------------
+
+describe('#756 — Add Provider, ollama not_ollama probe result', () => {
+  const EP = 'http://localhost:11434'; // the default shown when the field is blank
+  const OPENAI_BODY = `${EP} answered as an OpenAI-style server, like llama.cpp or LM Studio. For local models, Pane needs Ollama for now.`;
+  const OTHER_BODY = `${EP} answered, but not as Ollama. Check the address and port.`;
+
+  it('Test shows the one-line body', async () => {
+    invokeMock.mockResolvedValue({ models: [], error_class: 'not_ollama', looks_openai_compatible: false });
+    const { container } = render(NewProviderModal, { props: { onClose: vi.fn() } });
+    await goToStep2(container, 'Ollama');
+    await fireEvent.click(screen.getByText('Test'));
+    await tick();
+    await tick();
+    expect(container.textContent).toContain(OTHER_BODY);
+    expect(container.textContent).not.toContain("couldn't list models");
+  });
+
+  it('Add connection refuses with "Not saved. " + body and never writes', async () => {
+    invokeMock.mockResolvedValue({ models: [], error_class: 'not_ollama', looks_openai_compatible: true });
+    const onConnectionSaved = vi.fn();
+    const { container } = render(NewProviderModal, { props: { onClose: vi.fn(), onConnectionSaved } });
+    await goToStep2(container, 'Ollama');
+    await fireEvent.click(screen.getByText('Add connection'));
+    await tick();
+    await tick();
+    expect(container.textContent).toContain('Not saved. ' + OPENAI_BODY);
+    expect(invokeMock).not.toHaveBeenCalledWith('ai_configure_and_save', expect.anything());
+    expect(onConnectionSaved).not.toHaveBeenCalled();
+  });
+
+  it('Add connection still saves an unreachable address', async () => {
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'ollama_probe_two_step' ? { models: [], error_class: 'unreachable', looks_openai_compatible: false } : undefined
+    );
+    const { container } = render(NewProviderModal, { props: { onClose: vi.fn() } });
+    await goToStep2(container, 'Ollama');
+    await fireEvent.click(screen.getByText('Add connection'));
+    await tick();
+    await tick();
+    expect(invokeMock).toHaveBeenCalledWith('ai_configure_and_save', expect.objectContaining({ provider: 'ollama' }));
+  });
+});

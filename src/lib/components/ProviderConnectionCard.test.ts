@@ -1380,3 +1380,65 @@ describe('N — three-state cardStatus matrix (#2641)', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// #756 — "This is not Ollama": Test shows the body, Save refuses
+// ---------------------------------------------------------------------------
+
+describe('#756 — ollama card, not_ollama probe result', () => {
+  const EP = 'http://localhost:8080';
+  const OPENAI_BODY = `${EP} answered as an OpenAI-style server, like llama.cpp or LM Studio. For local models, Pane needs Ollama for now.`;
+  const OTHER_BODY = `${EP} answered, but not as Ollama. Check the address and port.`;
+
+  async function renderOllama(onChange = vi.fn()) {
+    const r = render(ProviderConnectionCard, {
+      props: { info: makeInfo({ runtime_type: 'ollama', endpoint: EP, masked_credential: null }), onChange },
+    });
+    await openCard(r.container);
+    return r;
+  }
+
+  it('Test shows the one-line OpenAI-style body', async () => {
+    invokeMock.mockResolvedValue({ models: [], error_class: 'not_ollama', looks_openai_compatible: true });
+    const { container } = await renderOllama();
+    await fireEvent.click(screen.getByText('Test connection'));
+    await tick();
+    await tick();
+    expect(container.querySelector('.pcc-test-err')?.textContent).toContain(OPENAI_BODY);
+    expect(container.textContent).not.toContain("couldn't list models");
+  });
+
+  it('Test shows the other body when the server is not OpenAI-style', async () => {
+    invokeMock.mockResolvedValue({ models: [], error_class: 'not_ollama', looks_openai_compatible: false });
+    const { container } = await renderOllama();
+    await fireEvent.click(screen.getByText('Test connection'));
+    await tick();
+    await tick();
+    expect(container.querySelector('.pcc-test-err')?.textContent).toContain(OTHER_BODY);
+  });
+
+  it('Save refuses a not_ollama address: "Not saved. " + body, and never writes', async () => {
+    invokeMock.mockResolvedValue({ models: [], error_class: 'not_ollama', looks_openai_compatible: true });
+    const onChange = vi.fn();
+    const { container } = await renderOllama(onChange);
+    await fireEvent.click(screen.getByText('Save'));
+    await tick();
+    await tick();
+    expect(container.querySelector('.pcc-error')?.textContent).toContain('Not saved. ' + OPENAI_BODY);
+    expect(invokeMock).not.toHaveBeenCalledWith('ai_configure_and_save', expect.anything());
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('Save still saves an unreachable address (Ollama may be switched off)', async () => {
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'ollama_probe_two_step' ? { models: [], error_class: 'unreachable', looks_openai_compatible: false } : undefined
+    );
+    const onChange = vi.fn();
+    await renderOllama(onChange);
+    await fireEvent.click(screen.getByText('Save'));
+    await tick();
+    await tick();
+    expect(invokeMock).toHaveBeenCalledWith('ai_configure_and_save', expect.objectContaining({ provider: 'ollama', endpoint: EP }));
+    expect(onChange).toHaveBeenCalled();
+  });
+});

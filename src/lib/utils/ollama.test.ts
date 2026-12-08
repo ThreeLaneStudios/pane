@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { normalizeOllamaEndpoint } from './ollama';
+import {
+  normalizeOllamaEndpoint,
+  NOT_OLLAMA_HEADLINE,
+  notOllamaBody,
+  notOllamaNotSavedMessage,
+} from './ollama';
 
 describe('normalizeOllamaEndpoint', () => {
   it('returns empty string unchanged', () => {
@@ -56,5 +61,36 @@ describe('normalizeOllamaEndpoint', () => {
 
   it('trims leading/trailing whitespace before processing', () => {
     expect(normalizeOllamaEndpoint('  localhost:11434  ')).toBe('http://localhost:11434');
+  });
+});
+
+describe('not-Ollama wording (#756)', () => {
+  it('headline is the shortest wording Matt ruled', () => {
+    expect(NOT_OLLAMA_HEADLINE).toBe('This is not Ollama');
+  });
+
+  it('OpenAI-style body names the endpoint, llama.cpp, LM Studio, and Ollama', () => {
+    expect(notOllamaBody('http://localhost:8080', true)).toBe(
+      'http://localhost:8080 answered as an OpenAI-style server, like llama.cpp or LM Studio. For local models, Pane needs Ollama for now.'
+    );
+  });
+
+  it('other body asks to check address and port', () => {
+    expect(notOllamaBody('http://localhost:8080', false)).toBe(
+      'http://localhost:8080 answered, but not as Ollama. Check the address and port.'
+    );
+  });
+
+  it('not-saved message is "Not saved. " plus the same body', () => {
+    expect(notOllamaNotSavedMessage('http://h:1', true)).toBe('Not saved. ' + notOllamaBody('http://h:1', true));
+    expect(notOllamaNotSavedMessage('http://h:1', false)).toBe('Not saved. ' + notOllamaBody('http://h:1', false));
+  });
+
+  it('has no em dashes and no GGUF import claim', () => {
+    for (const flag of [true, false]) {
+      const all = NOT_OLLAMA_HEADLINE + notOllamaBody('x', flag) + notOllamaNotSavedMessage('x', flag);
+      expect(all).not.toContain('\u2014');
+      expect(all.toLowerCase()).not.toContain('gguf');
+    }
   });
 });
