@@ -103,6 +103,16 @@ PID_FILE="${KEYRING_ATTEMPT_PID_FILE:-/tmp/keyring-attempt-daemon.pid}"
 # caller (run-journeys-isolated.sh) names one per journey attempt; the
 # smoke job uploads /tmp/keyring-daemon*.log with the per-journey logs.
 DAEMON_LOG="${KEYRING_DAEMON_LOG:-/tmp/keyring-daemon.log}"
+# #740 PR 1: a body-free record of every message the session bus carries
+# while this attempt's daemon is up, so the next crash names who talked to
+# the keyring just before it. `dbus-monitor --profile` prints only type,
+# timestamp, serial, sender, destination, path, interface, and member: never
+# a payload, so no secret can reach the file. Per attempt, like DAEMON_LOG;
+# the runner names one per journey attempt and the workflows upload
+# /tmp/dbus-profile-*.txt.
+DBUS_PROFILE="${KEYRING_DBUS_PROFILE:-/tmp/dbus-profile.txt}"
+MONITOR_PID_FILE="${KEYRING_DBUS_MONITOR_PID_FILE:-/tmp/keyring-attempt-monitor.pid}"
+MONITOR_BIN="${KEYRING_DBUS_MONITOR_BIN:-dbus-monitor}"
 
 daemon_count() {
   # `|| true` is load-bearing, not decoration -- diagnosed against a real
@@ -184,6 +194,37 @@ wait_for_secrets_owner() {
   return 1
 }
 
+# =============================================================================
+# start_monitor -- #740 PR 1: start the body-free bus monitor BEFORE the daemon
+# is spawned, so its first messages are on record. The monitor's command line
+# is exactly `dbus-monitor --session --profile`: it must never contain the text
+# `gnome-keyring-daemon`, because `start` counts daemons with
+# `pgrep -f gnome-keyring-daemon` (the output goes to the file by redirection,
+# not through a wrapper whose arguments would show the path). A monitor that
+# cannot start only warns: it must never change the attempt's result.
+# =============================================================================
+start_monitor() {
+  rm -f "$MONITOR_PID_FILE"
+  if ! command -v "$MONITOR_BIN" >/dev/null 2>&1; then
+    echo "⚠️  keyring-attempt.sh start: ${MONITOR_BIN} is not installed here -- no message profile will be recorded for this attempt (the attempt itself is unaffected)" >&2
+    return 0
+  fi
+  # Its own errors (a bus it cannot join) land in the profile file, where
+  # they are read with the rest; they never reach this attempt's result.
+  "$MONITOR_BIN" --session --profile > "$DBUS_PROFILE" 2>&1 &
+  echo "$!" > "$MONITOR_PID_FILE"
+}
+
+stop_monitor() {
+  [ -f "$MONITOR_PID_FILE" ] || return 0
+  local mpid
+  mpid="$(tr -d '[:space:]' < "$MONITOR_PID_FILE")"
+  rm -f "$MONITOR_PID_FILE"
+  case "$mpid" in ''|*[!0-9]*) return 0 ;; esac
+  kill "$mpid" 2>/dev/null || true
+  wait "$mpid" 2>/dev/null || true
+}
+
 start() {
   # Refuse to spawn a second daemon on top of one that's still there --
   # "nothing shared" depends on this being true BEFORE every spawn, not
@@ -205,10 +246,11 @@ start() {
   # documented non-interactive case. The login password ('foobar') is
   # arbitrary and never reused anywhere -- only that the collection ends
   # up unlocked matters.
-  # #740: flags unchanged; only stderr now goes to $DAEMON_LOG instead of
-  # being discarded with stdout (stdout carries only the daemon's
-  # environment lines, unchanged). Appended, never truncated, so two
+  # #740: flags unchanged; only stderr now goes to $DAEMON_LOG (it used to
+  # be inherited by the step's log; stdout, which carries only the daemon's
+  # environment lines, still goes to /dev/null). Appended, never truncated, so two
   # cycles that share a default path both stay readable.
+  start_monitor
   gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar' >/dev/null 2>>"$DAEMON_LOG"
 
   after_count="$(daemon_count)"
@@ -349,10 +391,35 @@ write_evidence() {
     section "kernel log, last 60 lines (OOM kills, segfaults)" bash -o pipefail -c "{ sudo -n dmesg 2>/dev/null || dmesg; } | tail -n 60"
     section "daemon's own output (stderr, ${DAEMON_LOG}, last 60 lines)" tail -n 60 "$DAEMON_LOG"
     section "daemon's journal lines (it logs to syslog after it forks)" bash -o pipefail -c "sudo -n journalctl --no-pager -o short-precise -n 60 -t gnome-keyring-daemon -t gnome-keyring-d -t gcr-ssh-agent 2>/dev/null || journalctl --no-pager -o short-precise -n 60 -t gnome-keyring-daemon -t gnome-keyring-d -t gcr-ssh-agent"
+    section "core_pattern (where a crash dump would go)" cat /proc/sys/kernel/core_pattern
+    section "ulimit -c (core file size limit of this shell)" bash -c "ulimit -c"
+    section "core dumps (coredumpctl list, last 20)" bash -o pipefail -c "if command -v coredumpctl >/dev/null 2>&1; then coredumpctl list --no-pager | tail -n 20; else echo 'coredumpctl is not installed here'; fi"
+    case "$pid" in
+      ''|*[!0-9]*) echo ""; echo "--- journal for PID ${pid} ---"; echo "(no numeric daemon PID recorded)" ;;
+      *)
+        section "journal for PID ${pid}" bash -o pipefail -c "{ sudo -n journalctl --no-pager -o short-precise _PID=${pid} 2>/dev/null || journalctl --no-pager -o short-precise _PID=${pid}; } | tail -n 100"
+        last_ts="$(timeout 10 bash -c "{ sudo -n journalctl --no-pager -o short-unix -n 1 _PID=${pid} 2>/dev/null || journalctl --no-pager -o short-unix -n 1 _PID=${pid}; } | tail -n 1 | cut -d' ' -f1 | cut -d. -f1" 2>/dev/null || true)"
+        echo ""
+        echo "--- journal, the 5 seconds before the daemon's last line ---"
+        case "$last_ts" in
+          ''|*[!0-9]*) echo "(the daemon's PID ${pid} has no journal line, so there is no last line to count back from)" ;;
+          *)
+            echo "(window: @$((last_ts - 5)) to @$((last_ts + 1)), epoch seconds; every process's lines in it)"
+            timeout 10 bash -o pipefail -c "{ sudo -n journalctl --no-pager -o short-precise --since @$((last_ts - 5)) --until @$((last_ts + 1)) 2>/dev/null || journalctl --no-pager -o short-precise --since @$((last_ts - 5)) --until @$((last_ts + 1)); } | tail -n 200" 2>&1 || echo "(exit $? -- not available or not readable here)"
+            ;;
+        esac
+        ;;
+    esac
     section "systemd user units (keyring, gcr, secrets)" bash -o pipefail -c "systemctl --user list-units --all --no-pager | grep -i -E 'keyring|gcr|secrets'"
     section "session bus names (secrets)" bash -o pipefail -c "busctl --user list --no-pager | grep -i secrets"
     section "memory" free -m
   } > "$file" 2>&1
+  # #740 PR 1: the body-free message profile, next to the evidence (last 5000
+  # lines). A missing profile is not an error: the monitor only warns.
+  if [ -s "$DBUS_PROFILE" ]; then
+    tail -n 5000 "$DBUS_PROFILE" > "${dir}/dbus-profile.txt" 2>/dev/null \
+      || echo "⚠️  keyring-attempt.sh check: could not copy ${DBUS_PROFILE} to ${dir}/dbus-profile.txt" >&2
+  fi
   echo "keyring-attempt.sh check: evidence written to ${file}" >&2
 }
 
@@ -419,6 +486,9 @@ check() {
 }
 
 stop() {
+  # #740 PR 1: the monitor goes down with the attempt, whether or not the
+  # daemon's PID file is still there.
+  stop_monitor
   if [ ! -f "$PID_FILE" ]; then
     echo "keyring-attempt.sh stop: no ${PID_FILE} -- nothing this script started to stop."
     return 0

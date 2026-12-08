@@ -782,6 +782,30 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
+      # #740 PR 1: what each attempt left behind when the key store died
+      # (keyring-evidence.txt and dbus-profile.txt under
+      # e2e/journeys-attempts/<journey>/attempt<N>/, plus attempt<N>.json),
+      # and the per-attempt daemon logs and body-free bus profiles in /tmp.
+      - name: Upload failed-attempt evidence (e2e/journeys-attempts/)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pane-journey-attempt-evidence
+          path: e2e/journeys-attempts/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Upload keyring daemon logs and bus profiles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pane-journey-keyring-logs
+          path: |
+            /tmp/keyring-daemon*.log
+            /tmp/dbus-profile-*.txt
+          retention-days: 14
+          if-no-files-found: ignore
+
   # #470 §25.13 bump-time journeys run. Mirrors bump-only-detector.yml's
   # own five-file exact-match allowlist (same five files, same
   # set-equality test, copied not shared) rather than calling into that
@@ -1253,6 +1277,28 @@ jobs:
           path: /tmp/bump-failure-screenshots/
           retention-days: 30
           if-no-files-found: warn
+
+      # #740 PR 1: same evidence as the `publish` job's uploads, so a key
+      # store that dies during a bump-time run leaves its evidence too.
+      - name: Upload failed-attempt evidence (e2e/journeys-attempts/)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bump-journey-attempt-evidence
+          path: e2e/journeys-attempts/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Upload keyring daemon logs and bus profiles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bump-journey-keyring-logs
+          path: |
+            /tmp/keyring-daemon*.log
+            /tmp/dbus-profile-*.txt
+          retention-days: 14
+          if-no-files-found: ignore
 
   # #470 §25.13 PR 488 round 2, change 1 -- "empty is not zero": the
   # Discord POST for the bump-time result used to be the last step of

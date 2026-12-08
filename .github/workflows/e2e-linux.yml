@@ -461,6 +461,41 @@ jobs:
           fi
           echo "✅ direction 3 proven: check passes on a live daemon, fails with the banner and evidence after kill -9, and stop says already gone."
 
+          # #740 PR 1: the body-free message profile, proven on the real bus
+          # and a real daemon. `start` launches `dbus-monitor --session
+          # --profile`; one ReadAlias call (it carries the argument
+          # string "default", so a monitor that printed bodies would show a
+          # `string "` line) must appear in the profile as a ReadAlias line,
+          # and the profile must hold no payload line. This also proves the
+          # monitor binary and its --profile flag exist on this image. The
+          # wait is a bounded poll on one named fact (the line reaching the
+          # file), not a sleep: the monitor sees the call a moment after the
+          # reply returns.
+          echo "=== direction 4: the message profile holds a ReadAlias line and no payload ==="
+          prof="${RUNNER_TEMP}/keyring-self-test/dbus-profile.txt"
+          rm -f "$prof"
+          KEYRING_DBUS_PROFILE="$prof" bash scripts/ci/keyring-attempt.sh start
+          dbus-send --session --print-reply --reply-timeout=5000 \
+            --dest=org.freedesktop.secrets /org/freedesktop/secrets \
+            org.freedesktop.Secret.Service.ReadAlias string:default > /dev/null
+          seen=0
+          for _ in $(seq 1 50); do
+            if grep -q 'ReadAlias' "$prof" 2>/dev/null; then seen=1; break; fi
+            sleep 0.1
+          done
+          KEYRING_DBUS_PROFILE="$prof" bash scripts/ci/keyring-attempt.sh stop
+          echo "--- dbus profile written by the monitor (no payload expected) ---"
+          sed 's/^/    /' "$prof" 2>/dev/null || true
+          if [ "$seen" -ne 1 ]; then
+            echo "❌ the dbus profile has no ReadAlias line -- either dbus-monitor or its --profile flag is missing on this image, or the monitor never saw the call."
+            exit 1
+          fi
+          if grep -E -q 'string "|variant|byte |int32 |uint32 |array \[|dict entry' "$prof"; then
+            echo "❌ the dbus profile holds a payload line -- the monitor is not body-free."
+            exit 1
+          fi
+          echo "✅ direction 4 proven: the profile has a ReadAlias line and no payload line."
+
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
       # starts clean"): Xvfb is started ONCE, here, and stays up for the
       # whole job -- it's the virtual DISPLAY, test infrastructure, not
@@ -1033,7 +1068,8 @@ jobs:
       # (/tmp/keyring-daemon-<journey>-attempt<N>.log, written by
       # scripts/ci/keyring-attempt.sh start), and the self-test's own
       # /tmp/keyring-daemon.log, so a daemon that died mid-attempt leaves
-      # its own output next to the app's.
+      # its own output next to the app's. #740 PR 1: and each attempt's
+      # body-free bus profile (/tmp/dbus-profile-<journey>-attempt<N>.txt).
       - name: Upload per-journey Pane process logs (pane-test-<journey>-attempt<N>.log)
         if: always()
         uses: actions/upload-artifact@v4
@@ -1042,6 +1078,7 @@ jobs:
           path: |
             /tmp/pane-test-*-attempt*.log
             /tmp/keyring-daemon*.log
+            /tmp/dbus-profile-*.txt
           retention-days: 14
           if-no-files-found: warn
 

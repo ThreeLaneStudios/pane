@@ -139,7 +139,8 @@ keyring_pending_stop=0
 
 keyring_stop_if_needed() {
   if [ "$keyring_pending_stop" -eq 1 ]; then
-    bash scripts/ci/keyring-attempt.sh stop
+    KEYRING_DAEMON_LOG="${keyring_daemon_log:-}" KEYRING_DBUS_PROFILE="${keyring_dbus_profile:-}" \
+      bash scripts/ci/keyring-attempt.sh stop
     keyring_pending_stop=0
   fi
 }
@@ -287,10 +288,16 @@ for journey_file in e2e/journeys/*.journey.ts; do
     # rest of this attempt's evidence, pane-journey-attempt-evidence).
     keyring_used=0
     keyring_evidence="e2e/journeys-attempts/${name}/attempt${attempt}/keyring-evidence.txt"
+    # #740: this attempt's own daemon log and body-free message profile.
+    # Every keyring-attempt.sh call for the attempt (start, both checks, and
+    # stop) gets the SAME two paths; before, only `start` did, so the evidence
+    # read the default log, which was empty.
+    keyring_daemon_log="/tmp/keyring-daemon-${name}-attempt${attempt}.log"
+    keyring_dbus_profile="/tmp/dbus-profile-${name}-attempt${attempt}.txt"
     if [ -n "$seed_requirements" ]; then
       keyring_used=1
       keyring_pending_stop=1
-      if ! KEYRING_DAEMON_LOG="/tmp/keyring-daemon-${name}-attempt${attempt}.log" bash scripts/ci/keyring-attempt.sh start; then
+      if ! KEYRING_DAEMON_LOG="$keyring_daemon_log" KEYRING_DBUS_PROFILE="$keyring_dbus_profile" bash scripts/ci/keyring-attempt.sh start; then
         keyring_ready=0
       fi
     fi
@@ -358,7 +365,7 @@ for journey_file in e2e/journeys/*.journey.ts; do
     # could prove anything, so Playwright is not run: the attempt is
     # recorded failed with step `keyring-lost` and still counts against
     # $JOURNEY_MAX_ATTEMPTS. No retry, no wait, no extra attempt.
-    if [ "$keyring_used" -eq 1 ] && ! bash scripts/ci/keyring-attempt.sh check "$keyring_evidence"; then
+    if [ "$keyring_used" -eq 1 ] && ! KEYRING_DAEMON_LOG="$keyring_daemon_log" KEYRING_DBUS_PROFILE="$keyring_dbus_profile" bash scripts/ci/keyring-attempt.sh check "$keyring_evidence"; then
       echo "⚠️  ${name}: the test machine's key store was gone before the journey started (attempt ${attempt}) -- Playwright not run, attempt recorded failed as keyring-lost (an infrastructure fault, see the banner above and ${keyring_evidence}), trying again if attempts remain"
       stop_pane
       keyring_stop_if_needed
@@ -371,7 +378,7 @@ for journey_file in e2e/journeys/*.journey.ts; do
     # #740: and again right after the journey, before anything is torn
     # down. Only labels the attempt; it never changes pass or fail.
     keyring_after_ok=1
-    if [ "$keyring_used" -eq 1 ] && ! bash scripts/ci/keyring-attempt.sh check "$keyring_evidence"; then
+    if [ "$keyring_used" -eq 1 ] && ! KEYRING_DAEMON_LOG="$keyring_daemon_log" KEYRING_DBUS_PROFILE="$keyring_dbus_profile" bash scripts/ci/keyring-attempt.sh check "$keyring_evidence"; then
       keyring_after_ok=0
     fi
     # #598 teardown fix: the app has just been asked to close (`stop_pane`)
