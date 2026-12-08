@@ -5822,45 +5822,172 @@ mod connections_changed_event_tests {
         assert_eq!(*seen_at_emit.lock().unwrap(), vec![true], "the key must be stored before the event fires");
     }
 
-    /// Failed calls send nothing: a rejected request, and a key-store write
-    /// that fails.
+    /// Make every later `UPDATE ai_agents` fail, to simulate a step that fails
+    /// after a connection write has already landed.
+    fn fail_agent_updates(app: &tauri::App<tauri::test::MockRuntime>) {
+        let db = app.state::<DbState>();
+        let conn = db.0.lock().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER test_fail_agent_update BEFORE UPDATE ON ai_agents \
+             BEGIN SELECT RAISE(ABORT, 'simulated later-step failure'); END;",
+        )
+        .expect("create failing trigger");
+    }
+
+    /// Make one `ai_settings` key fail to write.
+    fn fail_setting_write(app: &tauri::App<tauri::test::MockRuntime>, key: &str) {
+        let db = app.state::<DbState>();
+        let conn = db.0.lock().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER test_fail_setting_write BEFORE INSERT ON ai_settings WHEN NEW.key = '{key}' \
+             BEGIN SELECT RAISE(ABORT, 'simulated later-step failure'); END;"
+        ))
+        .expect("create failing trigger");
+    }
+
+    fn seed_agent(app: &tauri::App<tauri::test::MockRuntime>, id: &str, runtime_type: &str, is_active: i32) {
+        let db = app.state::<DbState>();
+        let conn = db.0.lock().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path, runtime_type, created_at, updated_at) \
+             VALUES (?1, ?1, ?1, 'sub', 0, ?2, ?1, ?3, ?4, ?4)",
+            rusqlite::params![id, is_active, runtime_type, now],
+        )
+        .expect("seed agent");
+    }
+
+    fn stored(account: &str) -> bool {
+        crate::keychain::get_password(account).ok().flatten().is_some()
+    }
+
+    /// A call that fails before Pane starts writing sends nothing: a missing
+    /// key, an unknown provider, and an OpenClaw gateway that cannot be reached
+    /// (the connectivity check runs before any write).
     #[tokio::test]
     #[serial(pane_test_root, keychain_override)]
-    async fn test_ai_configure_and_save_failure_does_not_emit() {
+    async fn test_ai_configure_and_save_failure_before_any_write_does_not_emit() {
+        let _kc = KeychainGuard::set();
+        let (app, _fs_dir) = setup();
+        let (fired, _) = capture(&app);
+
+        let missing_key = ai_configure_and_save(
+            app.handle().clone(), "anthropic".to_string(), None, None, None, None, app.state::<DbState>(),
+        )
+        .await;
+        assert!(missing_key.is_err(), "a missing key must be rejected");
+        assert_no_event(&fired, "missing key");
+
+        let unknown = ai_configure_and_save(
+            app.handle().clone(), "not-a-provider".to_string(), Some("k".to_string()), None, None, None,
+            app.state::<DbState>(),
+        )
+        .await;
+        assert!(unknown.is_err(), "an unknown provider must be rejected");
+        assert_no_event(&fired, "unknown provider");
+
+        let mut server = mockito::Server::new_async().await;
+        let _m = server.mock("GET", "/v1/agents").with_status(500).create_async().await;
+        let unreachable = ai_configure_and_save(
+            app.handle().clone(), "openclaw".to_string(), Some("oc-test-token".to_string()), None,
+            Some(server.url()), None, app.state::<DbState>(),
+        )
+        .await;
+        assert!(unreachable.is_err(), "a failing gateway check must surface as Err");
+        assert_no_event(&fired, "gateway check failed before any write");
+        assert!(
+            !stored(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_GATEWAY_TOKEN),
+            "sanity: nothing was written"
+        );
+    }
+
+    /// Once Pane has started writing a connection, any later failure still
+    /// sends the event, exactly once, because the connection may already have
+    /// changed. Cases: the Venice key is stored and then the agent reactivation
+    /// fails; the Ollama endpoint is saved and then its configured-at marker
+    /// fails; the Anthropic key is stored and then the helper's plaintext
+    /// cleanup fails.
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_ai_configure_and_save_later_step_failure_still_emits_once() {
+        let _kc = KeychainGuard::set();
+
+        // Venice: key stored, then the reactivation UPDATE fails.
+        let (app, _fs_dir) = setup();
+        seed_agent(&app, "venice-agent-id", "venice", 0);
+        fail_agent_updates(&app);
+        let (fired, data_changed) = capture(&app);
+        let result = ai_configure_and_save(
+            app.handle().clone(), "venice".to_string(), Some("venice-test-0000000000".to_string()), None, None,
+            None, app.state::<DbState>(),
+        )
+        .await;
+        assert!(result.is_err(), "the reactivation failure must still surface as Err: {:?}", result);
+        assert!(stored(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_VENICE_KEY), "sanity: the key was stored");
+        assert_one_event(&fired, &data_changed, "venice");
+
+        // Ollama: endpoint saved, then ollama_configured_at fails.
+        let (app, _fs_dir) = setup();
+        fail_setting_write(&app, "ollama_configured_at");
+        let (fired, data_changed) = capture(&app);
+        let result = ai_configure_and_save(
+            app.handle().clone(), "ollama".to_string(), None, None, Some("http://localhost:11434".to_string()),
+            None, app.state::<DbState>(),
+        )
+        .await;
+        assert!(result.is_err(), "{:?}", result);
+        assert_eq!(
+            crate::database::get_ai_setting(&app.state::<DbState>().0.lock().unwrap(), "ollama_endpoint").as_deref(),
+            Some("http://localhost:11434"),
+            "sanity: the endpoint was saved"
+        );
+        assert_one_event(&fired, &data_changed, "ollama");
+
+        // Anthropic: key stored, then write_provider_key's plaintext cleanup fails.
+        let (app, _fs_dir) = setup();
+        {
+            let db = app.state::<DbState>();
+            let conn = db.0.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER test_fail_setting_delete BEFORE DELETE ON ai_settings \
+                 BEGIN SELECT RAISE(ABORT, 'simulated later-step failure'); END;",
+            )
+            .expect("create failing trigger");
+            crate::database::set_ai_setting(&conn, "api_key", "legacy-plaintext").expect("seed legacy row");
+        }
+        let (fired, data_changed) = capture(&app);
+        let result = ai_configure_and_save(
+            app.handle().clone(), "anthropic".to_string(), Some("sk-ant-test-0000000000".to_string()), None, None,
+            None, app.state::<DbState>(),
+        )
+        .await;
+        assert!(result.is_err(), "{:?}", result);
+        assert!(stored(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_ANTHROPIC_KEY), "sanity: the key was stored");
+        assert_one_event(&fired, &data_changed, "anthropic");
+    }
+
+    /// The first write itself failing still sends the event: from the caller,
+    /// a failed key-store helper cannot be told apart from one that stored the
+    /// key and then failed its cleanup, so Pane announces rather than risk a
+    /// changed connection going unannounced.
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_ai_configure_and_save_failed_first_write_emits_once() {
         let mock = MockKeychain::new();
         mock.fail_store_for(
             crate::ai::credential_migration::KEYCHAIN_ACCOUNT_ANTHROPIC_KEY,
             KeychainFailureMode::Error("simulated key store failure".to_string()),
         );
         let _kc = KeychainGuard::set_with(Box::new(mock));
-
         let (app, _fs_dir) = setup();
-        let (fired, _) = capture(&app);
-        let missing_key = ai_configure_and_save(
-            app.handle().clone(),
-            "anthropic".to_string(),
-            None,
-            None,
-            None,
-            None,
-            app.state::<DbState>(),
-        )
-        .await;
-        assert!(missing_key.is_err(), "a missing key must be rejected");
-        assert_no_event(&fired, "missing key");
-
+        let (fired, data_changed) = capture(&app);
         let store_failed = ai_configure_and_save(
-            app.handle().clone(),
-            "anthropic".to_string(),
-            Some("sk-ant-test-0000000000".to_string()),
-            None,
-            None,
-            None,
-            app.state::<DbState>(),
+            app.handle().clone(), "anthropic".to_string(), Some("sk-ant-test-0000000000".to_string()), None, None,
+            None, app.state::<DbState>(),
         )
         .await;
         assert!(store_failed.is_err(), "a key-store failure must surface as Err");
-        assert_no_event(&fired, "key-store write failed");
+        assert_one_event(&fired, &data_changed, "anthropic");
     }
 
     /// A call that writes no credential or endpoint changes no connection,
@@ -5938,6 +6065,43 @@ mod connections_changed_event_tests {
         let result = ai_disconnect_runtime(app.handle().clone(), "not-a-runtime".to_string(), app.state::<DbState>());
         assert!(result.is_err(), "an unknown runtime must be rejected");
         assert_no_event(&fired, "unknown runtime");
+    }
+
+    /// Venice disconnect deletes the key first; if the agent transaction then
+    /// fails, the key is already gone, so the event is still sent, once.
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn test_ai_disconnect_runtime_later_step_failure_still_emits_once() {
+        let _kc = KeychainGuard::set();
+        crate::keychain::store_password(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_VENICE_KEY, "venice-x")
+            .expect("seed key");
+        let (app, _fs_dir) = setup();
+        seed_agent(&app, "venice-agent-id", "venice", 1);
+        fail_agent_updates(&app);
+        let (fired, data_changed) = capture(&app);
+        let result = ai_disconnect_runtime(app.handle().clone(), "venice".to_string(), app.state::<DbState>());
+        assert!(result.is_err(), "the transaction failure must still surface as Err: {:?}", result);
+        assert!(!stored(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_VENICE_KEY), "sanity: the key was deleted");
+        assert_one_event(&fired, &data_changed, "venice");
+    }
+
+    /// OpenClaw disconnect does its DB work in one transaction before touching
+    /// the key store. If the transaction rolls back, nothing changed, so
+    /// nothing is sent.
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn test_ai_disconnect_runtime_rolled_back_failure_does_not_emit() {
+        let _kc = KeychainGuard::set();
+        crate::keychain::store_password(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_GATEWAY_TOKEN, "oc-x")
+            .expect("seed token");
+        let (app, _fs_dir) = setup();
+        seed_agent(&app, "oc-agent-id", "openclaw", 1);
+        fail_agent_updates(&app);
+        let (fired, _) = capture(&app);
+        let result = ai_disconnect_runtime(app.handle().clone(), "openclaw".to_string(), app.state::<DbState>());
+        assert!(result.is_err(), "the transaction failure must surface as Err: {:?}", result);
+        assert!(stored(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_GATEWAY_TOKEN), "sanity: the token is untouched");
+        assert_no_event(&fired, "rolled-back openclaw disconnect");
     }
 
     #[test]
