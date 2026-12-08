@@ -10348,7 +10348,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 )
                             };
                             let (prefix, provider_result) = match hits {
-                                Ok(hits) if hits.is_empty() => ("❌", "No matching tools found.".to_string()),
+                                Ok(hits) if hits.matches.is_empty() => ("❌", "No matching tools found.".to_string()),
                                 Ok(hits) => (
                                     "✅",
                                     serde_json::to_string(&hits)
