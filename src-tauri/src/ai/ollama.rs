@@ -578,6 +578,186 @@ mod tests {
         assert_eq!(result.error_class, Some("unreachable".to_string()));
     }
 
+    // ---- #756 piece B: "this is not Ollama" probe results ----
+    // Stubs use mockito. Assertions go through serde so the tests compile
+    // against the old struct and fail on behaviour, not on a missing field.
+
+    async fn probe_json(server: &mockito::ServerGuard) -> serde_json::Value {
+        let provider = OllamaProvider::new(Some(server.url()));
+        serde_json::to_value(provider.probe_two_step().await).unwrap()
+    }
+
+    /// llama.cpp shape: Ollama routes 404, `/v1/models` answers OpenAI-style.
+    #[tokio::test]
+    async fn test_probe_not_ollama_openai_style() {
+        let mut server = mockito::Server::new_async().await;
+        let _v = server.mock("GET", "/api/version").with_status(404).create_async().await;
+        let _t = server.mock("GET", "/api/tags").with_status(404).create_async().await;
+        let _m = server
+            .mock("GET", "/v1/models")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"object":"list","data":[{"id":"model.gguf","object":"model"}]}"#)
+            .create_async()
+            .await;
+        let j = probe_json(&server).await;
+        assert_eq!(j["error_class"], "not_ollama");
+        assert_eq!(j["looks_openai_compatible"], true);
+        assert_eq!(j["reachable"], true);
+        assert_eq!(j["models"].as_array().unwrap().len(), 0);
+    }
+
+    /// A plain web server: `/api/tags` answers HTML.
+    #[tokio::test]
+    async fn test_probe_not_ollama_html_tags() {
+        let mut server = mockito::Server::new_async().await;
+        let _v = server.mock("GET", "/api/version").with_status(404).create_async().await;
+        let _t = server
+            .mock("GET", "/api/tags")
+            .with_status(200)
+            .with_header("content-type", "text/html")
+            .with_body("<html><body>Welcome</body></html>")
+            .create_async()
+            .await;
+        let _m = server.mock("GET", "/v1/models").with_status(404).create_async().await;
+        let j = probe_json(&server).await;
+        assert_eq!(j["error_class"], "not_ollama");
+        assert_eq!(j["looks_openai_compatible"], false);
+    }
+
+    /// `/api/tags` answers JSON that is not Ollama's, and `/v1/models`
+    /// answers JSON with no `data` array.
+    #[tokio::test]
+    async fn test_probe_not_ollama_other_json() {
+        let mut server = mockito::Server::new_async().await;
+        let _v = server.mock("GET", "/api/version").with_status(404).create_async().await;
+        let _t = server
+            .mock("GET", "/api/tags")
+            .with_status(200)
+            .with_body(r#"{"hello":"world"}"#)
+            .create_async()
+            .await;
+        let _m = server
+            .mock("GET", "/v1/models")
+            .with_status(200)
+            .with_body(r#"{"status":"ok"}"#)
+            .create_async()
+            .await;
+        let j = probe_json(&server).await;
+        assert_eq!(j["error_class"], "not_ollama");
+        assert_eq!(j["looks_openai_compatible"], false);
+    }
+
+    /// Hostile bodies never panic: invalid UTF-8, and an oversized `/v1/models`
+    /// body (the read is capped, so it is not seen as OpenAI-style).
+    #[tokio::test]
+    async fn test_probe_not_ollama_hostile_bodies() {
+        let mut server = mockito::Server::new_async().await;
+        let _v = server.mock("GET", "/api/version").with_status(404).create_async().await;
+        let _t = server
+            .mock("GET", "/api/tags")
+            .with_status(200)
+            .with_body(vec![0xff, 0xfe, 0x00, 0x80])
+            .create_async()
+            .await;
+        let mut big = String::from(r#"{"data":["#);
+        big.push_str(&"1,".repeat(3_000_000));
+        big.push_str("1]}");
+        let _m = server
+            .mock("GET", "/v1/models")
+            .with_status(200)
+            .with_body(big)
+            .create_async()
+            .await;
+        let j = probe_json(&server).await;
+        assert_eq!(j["error_class"], "not_ollama");
+        assert_eq!(j["looks_openai_compatible"], false);
+    }
+
+    /// Guard (passes today): real Ollama shape still succeeds.
+    #[tokio::test]
+    async fn test_probe_real_ollama_still_succeeds() {
+        let mut server = mockito::Server::new_async().await;
+        let _v = server
+            .mock("GET", "/api/version")
+            .with_status(200)
+            .with_body(r#"{"version":"0.5.1"}"#)
+            .create_async()
+            .await;
+        let _t = server
+            .mock("GET", "/api/tags")
+            .with_status(200)
+            .with_body(r#"{"models":[{"name":"llama3.2"}]}"#)
+            .create_async()
+            .await;
+        let j = probe_json(&server).await;
+        assert_eq!(j["error_class"], serde_json::Value::Null);
+        assert_eq!(j["models"][0], "llama3.2");
+    }
+
+    /// Guard (passes today): the e2e mock Ollama answers only `/api/tags`
+    /// (version 404) and must still count as Ollama.
+    #[tokio::test]
+    async fn test_probe_tags_only_ollama_still_succeeds() {
+        let mut server = mockito::Server::new_async().await;
+        let _v = server.mock("GET", "/api/version").with_status(404).create_async().await;
+        let _t = server
+            .mock("GET", "/api/tags")
+            .with_status(200)
+            .with_body(r#"{"models":[{"name":"mock-model"}]}"#)
+            .create_async()
+            .await;
+        let j = probe_json(&server).await;
+        assert_eq!(j["error_class"], serde_json::Value::Null);
+    }
+
+    /// Guard (passes today): a real Ollama (version answers) whose tags fails stays tags_failed.
+    #[tokio::test]
+    async fn test_probe_real_ollama_tags_failure_stays_tags_failed() {
+        let mut server = mockito::Server::new_async().await;
+        let _v = server
+            .mock("GET", "/api/version")
+            .with_status(200)
+            .with_body(r#"{"version":"0.5.1"}"#)
+            .create_async()
+            .await;
+        let _t = server.mock("GET", "/api/tags").with_status(404).create_async().await;
+        let j = probe_json(&server).await;
+        assert_eq!(j["error_class"], "tags_failed");
+    }
+
+    /// Guard (passes today): an empty model list on a real Ollama stays no_models.
+    #[tokio::test]
+    async fn test_probe_real_ollama_empty_models_stays_no_models() {
+        let mut server = mockito::Server::new_async().await;
+        let _v = server
+            .mock("GET", "/api/version")
+            .with_status(200)
+            .with_body(r#"{"version":"0.5.1"}"#)
+            .create_async()
+            .await;
+        let _t = server
+            .mock("GET", "/api/tags")
+            .with_status(200)
+            .with_body(r#"{"models":[]}"#)
+            .create_async()
+            .await;
+        let j = probe_json(&server).await;
+        assert_eq!(j["error_class"], "no_models");
+    }
+
+    /// Serialization carries the new flag.
+    #[test]
+    fn test_probe_result_serializes_openai_flag() {
+        let r = OllamaProbeResult {
+            reachable: true,
+            models: vec![],
+            error_class: Some("tags_failed".to_string()),
+        };
+        let j = serde_json::to_value(&r).unwrap();
+        assert_eq!(j["looks_openai_compatible"], false);
+    }
+
     /// Test: OllamaProbeResult serializes to expected JSON shape
     #[test]
     fn test_probe_result_serialization() {
