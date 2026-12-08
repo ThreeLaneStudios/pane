@@ -652,14 +652,26 @@ fn agents_for_runtime(
 fn build_runtime_connection_info(rt: &str, db_phase: &RuntimeConnectionsDbPhase) -> RuntimeConnectionInfo {
     let agents = agents_for_runtime(&db_phase.rows, rt);
 
-    let (connected, error) = match crate::ai::runtime_resolution::build_provider_for_runtime_type_from_snapshot(
-        &db_phase.settings,
-        rt,
-        None, // generic per-runtime-type connectivity check — not resolving for a specific agent
-    ) {
+    // #740: the same single credential read decides both `connected` and whether a
+    // failed build was caused by a key-store read failure (status unknown) rather than
+    // by no key being saved.
+    let (build, credential_read_failed) =
+        crate::ai::runtime_resolution::build_provider_for_runtime_type_from_snapshot_with_status(
+            &db_phase.settings,
+            rt,
+            None, // generic per-runtime-type connectivity check — not resolving for a specific agent
+        );
+    let (connected, error) = match build {
         Ok(_) => (true, None),
         Err(e) => (false, Some(e)),
     };
+    let status_unknown = !connected && credential_read_failed;
+    if status_unknown {
+        eprintln!(
+            "[AI_LIST_RUNTIME_CONNECTIONS] key store read failed for '{}': status unknown, not 'not configured' (#740)",
+            rt
+        );
+    }
 
     let masked_credential = match rt {
         // B3 (#2565): each card reads its OWN provider's keychain slot now —
@@ -691,7 +703,7 @@ fn build_runtime_connection_info(rt: &str, db_phase: &RuntimeConnectionsDbPhase)
         endpoint,
         error,
         configured_this_install,
-        status_unknown: false,
+        status_unknown,
         agents,
     }
 }
@@ -701,6 +713,7 @@ fn build_runtime_connection_info(rt: &str, db_phase: &RuntimeConnectionsDbPhase)
 /// #2673 PR-A) — reports `connected: false` with a descriptive `error`, same shape the
 /// UI already renders for an ordinary "not configured" card, so a stalled keychain read
 /// degrades one card instead of failing the whole `ai_list_runtime_connections` call.
+/// #740: also reports `status_unknown: true`, since the read never completed.
 fn runtime_connection_info_unavailable(
     rt: &str,
     db_phase: &RuntimeConnectionsDbPhase,
@@ -713,7 +726,8 @@ fn runtime_connection_info_unavailable(
         endpoint: None,
         error: Some(error),
         configured_this_install: db_phase.configured_markers.get(rt).copied().unwrap_or(false),
-        status_unknown: false,
+        // #740: a timed-out or panicked read never learned whether a key exists.
+        status_unknown: true,
         agents: agents_for_runtime(&db_phase.rows, rt),
     }
 }

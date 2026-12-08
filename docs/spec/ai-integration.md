@@ -4667,6 +4667,19 @@ internally) and `connected_runtime_providers` (phase 1 lives in each of its two 
 `fetch_available_models` and `populate_model_registry_from_provider`, which capture a snapshot
 under a brief lock and then call the keychain-only phase without holding it).
 
+**Unknown status (#740).** `RuntimeConnectionInfo` carries `status_unknown: bool` beside
+`connected`. It is `true` only when the runtime's key-store read failed: the OS key store
+returned an error (and no plaintext fallback supplied a key), the read timed out, or it
+panicked. A key that is simply not saved is `connected: false, status_unknown: false`; a
+saved, readable key is `connected: true, status_unknown: false`. `connected` keeps exactly the
+meaning above in every case, so a failed read is still `connected: false`, with the same
+`error` text as before. Ollama has no key-store read and is never unknown. The credential read
+itself (`credential_migration::*_outcome_from_snapshot`) returns `Found`, `Absent`, or
+`ReadError`; the existing `Option`-returning readers keep their behaviour by collapsing both
+`Absent` and `ReadError` to `None`. A log line may name the runtime and that the read failed,
+never a key or any part of one. A frontend reader that treats `status_unknown: true` as
+"disconnected" is wrong: the app does not know.
+
 ---
 
 ### 28.5 Provider Card Definitions

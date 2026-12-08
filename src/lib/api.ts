@@ -2645,6 +2645,11 @@ export interface RuntimeConnectionInfo {
    *  is a presence check that can be true from a stale keychain leftover (#2631) even
    *  though the user never configured this provider this install. */
   configured_this_install: boolean;
+  /** #740: true only when the key-store read for this runtime failed (read error,
+   *  timeout, or panic), so Pane cannot tell whether credentials exist. False for a
+   *  genuine "no key saved". `connected` is still false in that case. Optional so
+   *  existing fixtures without the field stay valid. */
+  status_unknown?: boolean;
   agents: RuntimeRosterAgent[];
 }
 

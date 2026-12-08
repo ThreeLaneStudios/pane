@@ -131,21 +131,67 @@ pub(crate) fn build_provider_for_runtime_type_from_snapshot(
     // same parameter. Only read by the "openclaw" arm below.
     runtime_ref: Option<&str>,
 ) -> Result<AiProvider, String> {
+    build_provider_for_runtime_type_from_snapshot_with_status(snapshot, runtime_type, runtime_ref).0
+}
+
+/// #740: `build_provider_for_runtime_type_from_snapshot`, plus whether the build
+/// failed because a key-store read failed (the OS key store returned an error)
+/// rather than because no credential is saved. The `Result` is identical to the
+/// plain builder's, error text included; the `bool` is true only alongside an
+/// `Err` caused by `CredentialRead::ReadError`. Used by `ai_list_runtime_connections`
+/// to report `status_unknown` from the same single read that decides `connected`.
+pub(crate) fn build_provider_for_runtime_type_from_snapshot_with_status(
+    snapshot: &RuntimeSettingsSnapshot,
+    runtime_type: &str,
+    runtime_ref: Option<&str>,
+) -> (Result<AiProvider, String>, bool) {
+    match build_provider_with_read_status(snapshot, runtime_type, runtime_ref) {
+        Ok(provider) => (Ok(provider), false),
+        Err((error, credential_read_failed)) => (Err(error), credential_read_failed),
+    }
+}
+
+/// #740: a missing credential and a failed read keep the same error text; only
+/// the `bool` (true = the key-store read failed) differs.
+fn require_credential(
+    read: crate::ai::credential_migration::CredentialRead,
+    missing: &str,
+) -> Result<String, (String, bool)> {
+    use crate::ai::credential_migration::CredentialRead;
+    match read {
+        CredentialRead::Found(value) => Ok(value),
+        CredentialRead::Absent => Err((missing.to_string(), false)),
+        CredentialRead::ReadError => Err((missing.to_string(), true)),
+    }
+}
+
+/// #740: the per-runtime-type build behind
+/// `build_provider_for_runtime_type_from_snapshot_with_status`. The error carries
+/// the user-facing text plus whether a key-store read failure caused it.
+fn build_provider_with_read_status(
+    snapshot: &RuntimeSettingsSnapshot,
+    runtime_type: &str,
+    runtime_ref: Option<&str>,
+) -> Result<AiProvider, (String, bool)> {
     match runtime_type {
         "anthropic" => {
-            let api_key = crate::ai::credential_migration::read_provider_key_from_snapshot(
-                &snapshot.credentials,
-                "anthropic",
-            )
-            .ok_or("No Anthropic API key configured. Set it up in Settings → AI.")?;
+            let api_key = require_credential(
+                crate::ai::credential_migration::read_provider_key_outcome_from_snapshot(
+                    &snapshot.credentials,
+                    "anthropic",
+                ),
+                "No Anthropic API key configured. Set it up in Settings → AI.",
+            )?;
             Ok(AiProvider::Anthropic { api_key })
         }
         "openrouter" => {
-            let api_key = crate::ai::credential_migration::read_provider_key_from_snapshot(
-                &snapshot.credentials,
-                "openrouter",
-            )
-            .ok_or("No OpenRouter API key configured. Set it up in Settings → AI.")?;
+            let api_key = require_credential(
+                crate::ai::credential_migration::read_provider_key_outcome_from_snapshot(
+                    &snapshot.credentials,
+                    "openrouter",
+                ),
+                "No OpenRouter API key configured. Set it up in Settings → AI.",
+            )?;
             Ok(AiProvider::OpenRouter { api_key })
         }
         "ollama" => {
@@ -157,14 +203,16 @@ pub(crate) fn build_provider_for_runtime_type_from_snapshot(
             // the D8 key-split + grandfather backfill for pre-existing ollama agents.
             match snapshot.ollama_endpoint.clone() {
                 Some(endpoint) => Ok(AiProvider::Ollama { endpoint }),
-                None => Err("No Ollama connection configured".to_string()),
+                None => Err(("No Ollama connection configured".to_string(), false)),
             }
         }
         "openclaw" => {
-            let token = crate::ai::credential_migration::read_gateway_token_from_snapshot(
-                &snapshot.credentials,
-            )
-            .ok_or("No OpenClaw gateway token configured. Pair with your gateway in Settings → AI.")?;
+            let token = require_credential(
+                crate::ai::credential_migration::read_gateway_token_outcome_from_snapshot(
+                    &snapshot.credentials,
+                ),
+                "No OpenClaw gateway token configured. Pair with your gateway in Settings → AI.",
+            )?;
             // #2564 B1 fix / #2568 closure: was `.unwrap_or_else(|| "http://127.0.0.1:18789")`.
             // v79's D8 dissolution (ADR-0063) deleted `ai_settings.endpoint` along with
             // `provider` with no per-agent home for it — any install that migrated through
@@ -174,9 +222,10 @@ pub(crate) fn build_provider_for_runtime_type_from_snapshot(
             // the consolidator/sync client silently at 127.0.0.1 instead of the real
             // gateway. Missing endpoint is now a hard error, exactly like a missing token
             // above — one change closes both failure modes (#2568).
-            let raw_endpoint = snapshot.openclaw_endpoint.clone().ok_or(
-                "No gateway endpoint configured. Re-pair required in Settings → AI.",
-            )?;
+            let raw_endpoint = snapshot.openclaw_endpoint.clone().ok_or((
+                "No gateway endpoint configured. Re-pair required in Settings → AI.".to_string(),
+                false,
+            ))?;
             Ok(AiProvider::OpenClaw {
                 base_url: normalize_api_endpoint(&raw_endpoint),
                 token,
@@ -187,33 +236,29 @@ pub(crate) fn build_provider_for_runtime_type_from_snapshot(
         }
         "venice" => {
             // ADR-0065 D4: Venice key is keychain-only (account `ai_venice_key`).
-            // `read_venice_key_from_snapshot` returns None on keychain miss — no
+            // `read_venice_key_outcome_from_snapshot` is `Absent` on keychain miss — no
             // plaintext fallback, matching read_brave_key's posture.
-            let api_key = crate::ai::credential_migration::read_venice_key_from_snapshot(
-                &snapshot.credentials,
-            )
-            .ok_or("No Venice API key configured. Set it up in Settings → AI.")?;
+            let api_key = require_credential(
+                crate::ai::credential_migration::read_venice_key_outcome_from_snapshot(
+                    &snapshot.credentials,
+                ),
+                "No Venice API key configured. Set it up in Settings → AI.",
+            )?;
             Ok(AiProvider::Venice {
                 api_key,
                 // ADR-0065 D3: `include_system_prompt` defaults to false (off).
                 include_system_prompt: snapshot.venice_system_prompt_enabled,
             })
         }
-        other => Err(format!(
-            "Agent has an unrecognized runtime_type '{}'. This is a data integrity issue — \
-             contact support or reconfigure the agent.",
-            other
+        other => Err((
+            format!(
+                "Agent has an unrecognized runtime_type '{}'. This is a data integrity issue — \
+                 contact support or reconfigure the agent.",
+                other
+            ),
+            false,
         )),
     }
-}
-
-/// #740 RED STUB: replaced by the real status-reporting build in the fix commit.
-pub(crate) fn build_provider_for_runtime_type_from_snapshot_with_status(
-    snapshot: &RuntimeSettingsSnapshot,
-    runtime_type: &str,
-    runtime_ref: Option<&str>,
-) -> (Result<AiProvider, String>, bool) {
-    (build_provider_for_runtime_type_from_snapshot(snapshot, runtime_type, runtime_ref), false)
 }
 
 /// Resolve the full runtime config for a specific agent id.
