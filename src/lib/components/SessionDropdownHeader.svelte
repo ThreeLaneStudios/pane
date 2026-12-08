@@ -46,7 +46,8 @@
   import { getAgents, listRuntimeConnections } from '$lib/api';
   import type { RuntimeConnectionInfo } from '$lib/api';
   import { filterConnectedAgents, agentProviderLabel, parseCrewAgentIds, capCrewChips, agentInitials } from '$lib/utils/agentDisplay';
-  import { resolveBoundAgent, computeBindingUnavailableReason } from '$lib/services/sessionReadOnlyCheck';
+  import { resolveBoundAgent, computeBindingUnavailableReason, agentRuntimeType } from '$lib/services/sessionReadOnlyCheck';
+  import { subscribeConnectionChanges, createLatestOnly } from '$lib/services/connectionChangeSignal';
   import { isJobSessionOrigin } from '$lib/services/jobSessionBack';
   import { activeSessionOrigin } from '$lib/stores/app';
   import type { Agent, Session } from '$lib/types';
@@ -241,9 +242,15 @@
   // first message of a freshly-opened session (#2604).
   let agentsLoaded = $state(false);
 
+  // #740 PR 3b: only the newest load is applied, so a slow older answer (for
+  // example from before a reconnect) cannot overwrite a newer one.
+  const agentContextLoads = createLatestOnly();
+
   async function loadAgentContext() {
+    const token = agentContextLoads.next();
     try {
       const [agents, connections] = await Promise.all([getAgents(), listRuntimeConnections()]);
+      if (!agentContextLoads.isCurrent(token)) return;
       allAgents = agents;
       runtimeConnections = connections;
     } catch (e) {
@@ -400,8 +407,17 @@
     loadAgentContext();
     const handleAgentSwitched = () => { loadAgentContext(); };
     window.addEventListener('pane-agent-switched', handleAgentSwitched);
+    // #740 PR 3b: a connection change for the bound agent's own runtime
+    // re-fetches agents and connections; the lock is derived from them, so a
+    // real lock clears (or appears) without switching session.
+    const unsubscribeConnections = subscribeConnectionChanges(runtimeType => {
+      const bound = agentRuntimeType(boundAgent);
+      if (bound !== null && runtimeType === bound) loadAgentContext();
+    });
 
     return () => {
+      unsubscribeConnections();
+      agentContextLoads.invalidate();
       window.removeEventListener('click', handleOutsideClick, true);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('pane-agent-switched', handleAgentSwitched);

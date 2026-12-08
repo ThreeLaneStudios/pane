@@ -45,6 +45,16 @@ export function resolveBoundAgent(session: Session | null, allAgents: Agent[]): 
  *   - Bound agent active but its own runtime is genuinely disconnected → 'provider'.
  *   - Unpinned legacy agent (no runtime_type/runtime_ref) → not read-only yet (D4.3).
  */
+/**
+ * The runtime a bound agent talks through: 'openclaw' for a paired OC agent
+ * (`runtime_ref` set), else its `runtime_type`. Null for an unpinned legacy
+ * agent. Used to match a connection-changed event to a session (#740).
+ */
+export function agentRuntimeType(agent: Agent | null): string | null {
+  if (!agent) return null;
+  return agent.runtime_ref != null ? 'openclaw' : (agent.runtime_type ?? null);
+}
+
 export function computeBindingUnavailableReason(
   boundAgent: Agent | null,
   runtimeConnections: RuntimeConnectionInfo[]
