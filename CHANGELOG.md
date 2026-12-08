@@ -9,6 +9,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 ## [Unreleased]
 
 - Ollama: if the address you enter belongs to a different kind of server, such as llama.cpp or LM Studio, Pane now says "This is not Ollama" in onboarding, Settings, and Add Provider, instead of "Found Ollama but couldn't list models". Settings Save and Add Provider no longer save an address that answers but is not Ollama. An address that is switched off still saves. (#756)
+- Pane now shows a plain "Something went wrong" screen with a Reload button when a screen fails to draw, instead of a blank white window. (#756)
 - Chat: if your chat showed "disconnected" and you then reconnect that provider in Settings, the chat now unlocks on its own, as the notice already said. This covers Home and project chats, including an OpenClaw re-pair. A chat also locks if its provider is disconnected. (#740)
 - internal: Pane now announces inside the app when a provider connection changes (connect, disconnect, key replaced, or OpenClaw re-pair). Nothing listens yet, so nothing looks different. (#740)
 - Connections: agents now find connection tools by exact name or by words, see when a search had more matches than shown, and are told when a matching tool is switched off or its connection is not connected. The Deletes label help now says it can mean overwrite. (#734)
