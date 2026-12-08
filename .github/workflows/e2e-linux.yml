@@ -422,6 +422,45 @@ jobs:
           fi
           echo "✅ self-test cleaned up after itself -- 0 gnome-keyring-daemon processes remain. Both directions proven before any real attempt runs."
 
+          # #740 Piece 1 (rule 39): `check` must PASS on a real, healthy
+          # daemon and FAIL, with the INFRASTRUCTURE FAULT banner and an
+          # evidence file, once that same daemon is killed with kill -9;
+          # then `stop` must say "already gone", never "reaped".
+          echo "=== direction 3: check passes on a live daemon, fails after kill -9, and stop says already gone ==="
+          ev_dir="${RUNNER_TEMP}/keyring-self-test"
+          rm -rf "$ev_dir"
+          bash scripts/ci/keyring-attempt.sh start
+          if ! bash scripts/ci/keyring-attempt.sh check "${ev_dir}/keyring-evidence.txt"; then
+            echo "❌ keyring-attempt.sh check FAILED on a live, freshly started daemon -- a check that cannot pass is not a check."
+            bash scripts/ci/keyring-attempt.sh stop || true
+            exit 1
+          fi
+          echo "✅ check passed on the live daemon."
+          daemon_pid="$(cat /tmp/keyring-attempt-daemon.pid)"
+          kill -9 "$daemon_pid"
+          echo "killed gnome-keyring-daemon PID ${daemon_pid} with kill -9"
+          check_rc=0
+          check_out="$(bash scripts/ci/keyring-attempt.sh check "${ev_dir}/keyring-evidence.txt" 2>&1)" || check_rc=$?
+          printf '%s\n' "$check_out"
+          if [ "$check_rc" -eq 0 ] || ! grep -qF "INFRASTRUCTURE FAULT, not an app or journey failure: the test machine's Secret Service (gnome-keyring-daemon PID ${daemon_pid}) is gone: " <<<"$check_out"; then
+            echo "❌ keyring-attempt.sh check did not fail with the INFRASTRUCTURE FAULT banner after the daemon was killed (exit ${check_rc}) -- a check that cannot fail is not a check."
+            bash scripts/ci/keyring-attempt.sh stop || true
+            exit 1
+          fi
+          if [ ! -s "${ev_dir}/keyring-evidence.txt" ]; then
+            echo "❌ keyring-attempt.sh check failed but wrote no ${ev_dir}/keyring-evidence.txt"
+            exit 1
+          fi
+          echo "--- keyring-evidence.txt written by the failing check (command output only, no secrets) ---"
+          sed 's/^/    /' "${ev_dir}/keyring-evidence.txt"
+          stop_out="$(bash scripts/ci/keyring-attempt.sh stop 2>&1)"
+          printf '%s\n' "$stop_out"
+          if ! grep -qF "stop: daemon PID ${daemon_pid} was already gone before stop (it died during the attempt)" <<<"$stop_out" || grep -qF "reaped" <<<"$stop_out"; then
+            echo "❌ keyring-attempt.sh stop did not say 'already gone' (or said 'reaped') for a daemon killed before stop ran."
+            exit 1
+          fi
+          echo "✅ direction 3 proven: check passes on a live daemon, fails with the banner and evidence after kill -9, and stop says already gone."
+
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2 -- "every journey
       # starts clean"): Xvfb is started ONCE, here, and stays up for the
       # whole job -- it's the virtual DISPLAY, test infrastructure, not
@@ -615,6 +654,14 @@ jobs:
       - name: Self-test the journey gate and attempt evidence (rule 35)
         if: always()
         run: bash scripts/tests/journeys-gate/run-tests.sh
+
+      # #740 Piece 1 (rule 39): keyring-attempt.sh check and stop, and the
+      # runner's keyring-lost label, proven with stand-ins (no daemon, no
+      # bus) before any journey runs. The real-daemon half (start, check,
+      # kill -9, check fails) is direction 3 of the keyring self-test above.
+      - name: Self-test keyring fault detection (check, stop, keyring-lost label; rule 39)
+        if: always()
+        run: bash scripts/tests/keyring-attempt/run-tests.sh
 
       # #470 Coverage PR 1 fix pass 1 (Matt's item 2): every journey under
       # e2e/journeys/*.journey.ts (the same glob journeys.yml's own
@@ -982,12 +1029,19 @@ jobs:
       # -- a journey that fails before its own Pane process ever starts
       # (e.g. the seed step failing) legitimately produces zero matching
       # files for that journey, which must not fail this step.
+      # #740: also each attempt's gnome-keyring-daemon stderr
+      # (/tmp/keyring-daemon-<journey>-attempt<N>.log, written by
+      # scripts/ci/keyring-attempt.sh start), and the self-test's own
+      # /tmp/keyring-daemon.log, so a daemon that died mid-attempt leaves
+      # its own output next to the app's.
       - name: Upload per-journey Pane process logs (pane-test-<journey>-attempt<N>.log)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pane-journey-process-logs
-          path: /tmp/pane-test-*-attempt*.log
+          path: |
+            /tmp/pane-test-*-attempt*.log
+            /tmp/keyring-daemon*.log
           retention-days: 14
           if-no-files-found: warn
 
@@ -1042,6 +1096,8 @@ jobs:
       # #637 PR 1: what each failed attempt left behind (screenshot and
       # failure.json under <journey>/attempt<N>/, plus attempt<N>.json for
       # every attempt), which the artifact above loses once a retry starts.
+      # #740: also <journey>/attempt<N>/keyring-evidence.txt, written by
+      # keyring-attempt.sh check when the key store is found gone.
       - name: Upload failed-attempt evidence (e2e/journeys-attempts/)
         if: always()
         uses: actions/upload-artifact@v4

@@ -42,7 +42,18 @@
 #                                               # Service bus name (#608),
 #                                               # then preflight-checks it
 #                                               # before returning
+#   bash scripts/ci/keyring-attempt.sh check [evidence-file]
+#                                               # #740: is THIS attempt's
+#                                               # daemon still alive, still
+#                                               # owning the bus name, and
+#                                               # still answering? On a
+#                                               # failure, prints the
+#                                               # INFRASTRUCTURE FAULT
+#                                               # banner and writes the
+#                                               # evidence file
 #   bash scripts/ci/keyring-attempt.sh stop    # kill it, confirm reaped
+#                                               # (or say it was already
+#                                               # gone, #740)
 #   bash scripts/ci/keyring-attempt.sh self-test-wait
 #                                               # #608: proves the bounded
 #                                               # ownership wait above can
@@ -87,6 +98,11 @@ SERVICE_PATH="/org/freedesktop/secrets"
 SERVICE_IFACE="org.freedesktop.Secret.Service"
 COLLECTION_PATH="/org/freedesktop/secrets/aliases/default"
 PID_FILE="${KEYRING_ATTEMPT_PID_FILE:-/tmp/keyring-attempt-daemon.pid}"
+# #740: the daemon's own stderr, kept instead of thrown away, so the next
+# time it dies mid-attempt there is something of its own to read. The
+# caller (run-journeys-isolated.sh) names one per journey attempt; the
+# smoke job uploads /tmp/keyring-daemon*.log with the per-journey logs.
+DAEMON_LOG="${KEYRING_DAEMON_LOG:-/tmp/keyring-daemon.log}"
 
 daemon_count() {
   # `|| true` is load-bearing, not decoration -- diagnosed against a real
@@ -189,7 +205,11 @@ start() {
   # documented non-interactive case. The login password ('foobar') is
   # arbitrary and never reused anywhere -- only that the collection ends
   # up unlocked matters.
-  gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar' >/dev/null
+  # #740: flags unchanged; only stderr now goes to $DAEMON_LOG instead of
+  # being discarded with stdout (stdout carries only the daemon's
+  # environment lines, unchanged). Appended, never truncated, so two
+  # cycles that share a default path both stay readable.
+  gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar' >/dev/null 2>>"$DAEMON_LOG"
 
   after_count="$(daemon_count)"
   if [ "$after_count" -ne 1 ]; then
@@ -261,6 +281,143 @@ start() {
   echo "✅ keyring-attempt.sh start: fresh gnome-keyring-daemon (PID ${started_pid}) owns ${SERVICE_DEST} and ${COLLECTION_PATH} is unlocked -- pre-flight passed."
 }
 
+# =============================================================================
+# #740: is the recorded daemon still a running process? A zombie (state Z,
+# exited but not yet reaped by its parent) is NOT running: it can answer
+# nothing. Reads /proc directly, not `kill -0`, which succeeds on a zombie.
+# =============================================================================
+pid_running() {
+  local pid="$1" state
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ -r "/proc/${pid}/stat" ] || return 1
+  # Field 3 of /proc/<pid>/stat, read after the last ')' so a command name
+  # with spaces or brackets cannot shift it.
+  state="$(sed -n 's/^.*) \([A-Za-z]\) .*$/\1/p' "/proc/${pid}/stat" 2>/dev/null || true)"
+  [ -n "$state" ] && [ "$state" != "Z" ] && [ "$state" != "X" ]
+}
+
+# =============================================================================
+# write_evidence -- #740: what the test machine looked like at the moment
+# `check` failed, so the next occurrence can name why the daemon died
+# (nothing in CI recorded it before). Command output only: process list,
+# kernel log tail (OOM kills, segfaults), the daemon's own stderr and its
+# journal lines, systemd user units and bus names that could compete for
+# org.freedesktop.secrets, memory, and timing. It never reads a keyring
+# item, an environment, or a file a secret could be in, and never prints
+# the unlock password. Every command is bounded by `timeout` and its
+# failure is written into the file, never fatal: evidence must not change
+# the attempt's result.
+# =============================================================================
+write_evidence() {
+  local file="$1" pid="$2" reasons="$3" dir
+  dir="$(dirname "$file")"
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    echo "⚠️  keyring-attempt.sh check: cannot create ${dir} for the evidence file" >&2
+    return 0
+  fi
+  section() { # <title> <command...>
+    local title="$1"; shift
+    echo ""
+    echo "--- ${title} ---"
+    echo "\$ $*"
+    timeout 10 "$@" 2>&1 || echo "(exit $? -- no matching lines, or not available or not readable here)"
+  }
+  {
+    echo "keyring-evidence (#740): written by scripts/ci/keyring-attempt.sh check because the Secret Service failed: ${reasons}"
+    echo "Command output only. No keyring item, environment, or secret is read or written here."
+    echo ""
+    echo "--- timing ---"
+    echo "check ran at (UTC):             $(date -u '+%Y-%m-%dT%H:%M:%S.%3NZ')"
+    if [ -f "$PID_FILE" ]; then
+      echo "daemon spawned (PID file mtime): $(date -u -r "$PID_FILE" '+%Y-%m-%dT%H:%M:%S.%3NZ' 2>/dev/null || echo unknown)"
+    else
+      echo "daemon spawned (PID file mtime): unknown (no ${PID_FILE})"
+    fi
+    if [ -f "$DAEMON_LOG" ]; then
+      echo "daemon log last written:        $(date -u -r "$DAEMON_LOG" '+%Y-%m-%dT%H:%M:%S.%3NZ' 2>/dev/null || echo unknown)"
+    fi
+    echo "system uptime (s):              $(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo unknown)"
+    echo ""
+    echo "--- recorded daemon PID ${pid} ---"
+    if [ -r "/proc/${pid}/stat" ]; then
+      echo "/proc/${pid} exists. stat (field 3 is the state, field 22 the start time in clock ticks since boot):"
+      cat "/proc/${pid}/stat" 2>&1 || true
+    else
+      echo "/proc/${pid} does not exist: the process has exited and been reaped."
+    fi
+    section "processes (gnome-keyring, gcr, dbus)" bash -o pipefail -c "ps -eo pid,ppid,etimes,stat,cmd | grep -i -E 'gnome-keyring|gcr|dbus' | grep -v grep"
+    section "kernel log, last 60 lines (OOM kills, segfaults)" bash -o pipefail -c "{ sudo -n dmesg 2>/dev/null || dmesg; } | tail -n 60"
+    section "daemon's own output (stderr, ${DAEMON_LOG}, last 60 lines)" tail -n 60 "$DAEMON_LOG"
+    section "daemon's journal lines (it logs to syslog after it forks)" bash -o pipefail -c "sudo -n journalctl --no-pager -o short-precise -n 60 -t gnome-keyring-daemon -t gnome-keyring-d -t gcr-ssh-agent 2>/dev/null || journalctl --no-pager -o short-precise -n 60 -t gnome-keyring-daemon -t gnome-keyring-d -t gcr-ssh-agent"
+    section "systemd user units (keyring, gcr, secrets)" bash -o pipefail -c "systemctl --user list-units --all --no-pager | grep -i -E 'keyring|gcr|secrets'"
+    section "session bus names (secrets)" bash -o pipefail -c "busctl --user list --no-pager | grep -i secrets"
+    section "memory" free -m
+  } > "$file" 2>&1
+  echo "keyring-attempt.sh check: evidence written to ${file}" >&2
+}
+
+# =============================================================================
+# check -- #740: is THIS attempt's Secret Service still there? In CI the
+# per-attempt daemon was seen to die a few seconds into a journey and stay
+# gone, and nothing noticed: the journey failed as if the app or the
+# journey were broken. Three stages, each named when it fails:
+#   (a) the recorded daemon PID is a running process;
+#   (b) org.freedesktop.secrets has an owner on the session bus
+#       (NameHasOwner, the same question start's #608 wait asks);
+#   (c) one harmless round trip answers: ReadAlias("default"), which
+#       returns a collection's object path and touches no secret.
+# (c) is skipped when (b) failed: with no owner, a method call could
+# D-Bus-activate a NEW daemon, the #598 pathology. Exit 0 only when all
+# three hold. Otherwise print the one INFRASTRUCTURE FAULT banner line,
+# write the evidence file, and exit 1. Never retries, never waits beyond
+# the one bounded RPC timeout.
+# =============================================================================
+check() {
+  local evidence="${1:-/tmp/keyring-attempt-evidence.txt}" pid="unknown" reasons=() reply joined
+  if [ -f "$PID_FILE" ]; then
+    pid="$(tr -d '[:space:]' < "$PID_FILE")"
+    [ -n "$pid" ] || pid="unknown"
+  fi
+
+  if [ "$pid" = "unknown" ]; then
+    reasons+=("no recorded daemon PID (${PID_FILE} is missing or empty)")
+  elif ! pid_running "$pid"; then
+    reasons+=("the daemon process is not running")
+  fi
+
+  local owned=0
+  if dbus-send --session --print-reply --reply-timeout=5000 \
+       --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+       org.freedesktop.DBus.NameHasOwner \
+       "string:${SERVICE_DEST}" 2>/dev/null | grep -q 'boolean true'; then
+    owned=1
+  else
+    reasons+=("${SERVICE_DEST} has no owner on the session bus")
+  fi
+
+  if [ "$owned" -eq 1 ]; then
+    if reply="$(dbus-send --session --print-reply --reply-timeout=5000 \
+         --dest="$SERVICE_DEST" "$SERVICE_PATH" \
+         "${SERVICE_IFACE}.ReadAlias" "string:default" 2>&1)" \
+       && grep -q 'object path' <<<"$reply"; then
+      :
+    else
+      reasons+=("the ReadAlias(\"default\") round trip got no answer ($(head -n 1 <<<"$reply" | cut -c1-200))")
+    fi
+  fi
+
+  if [ "${#reasons[@]}" -eq 0 ]; then
+    echo "✅ keyring-attempt.sh check: gnome-keyring-daemon (PID ${pid}) is running, owns ${SERVICE_DEST}, and answers ReadAlias."
+    return 0
+  fi
+
+  joined="$(printf '%s; ' "${reasons[@]}")"
+  joined="${joined%; }"
+  echo "INFRASTRUCTURE FAULT, not an app or journey failure: the test machine's Secret Service (gnome-keyring-daemon PID ${pid}) is gone: ${joined}." >&2
+  write_evidence "$evidence" "$pid" "$joined"
+  return 1
+}
+
 stop() {
   if [ ! -f "$PID_FILE" ]; then
     echo "keyring-attempt.sh stop: no ${PID_FILE} -- nothing this script started to stop."
@@ -268,6 +425,12 @@ stop() {
   fi
   pid="$(cat "$PID_FILE")"
   rm -f "$PID_FILE"
+  # #740: say so when there was nothing left to kill. Before this, a daemon
+  # that had died mid-attempt was reported "reaped", which hid the death.
+  already_gone=0
+  if ! pid_running "$pid"; then
+    already_gone=1
+  fi
   kill "$pid" 2>/dev/null || true
 
   # Confirm reaped before the next attempt is allowed to start -- a
@@ -278,7 +441,11 @@ stop() {
   for _ in $(seq 1 20); do
     count="$(daemon_count)"
     if [ "$count" -eq 0 ]; then
-      echo "✅ keyring-attempt.sh stop: gnome-keyring-daemon (PID ${pid}) reaped -- 0 remaining."
+      if [ "$already_gone" -eq 1 ]; then
+        echo "⚠️  keyring-attempt.sh stop: daemon PID ${pid} was already gone before stop (it died during the attempt) -- 0 remaining."
+      else
+        echo "✅ keyring-attempt.sh stop: gnome-keyring-daemon (PID ${pid}) reaped -- 0 remaining."
+      fi
       return 0
     fi
     sleep 0.1
@@ -332,10 +499,13 @@ self_test_wait() {
 
 case "${1:-}" in
   start) start ;;
+  # `|| exit 1`: a failed check is a reported result (banner + evidence),
+  # not a crash, so it must not trip the ERR trap's "died at line" message.
+  check) check "${2:-}" || exit 1 ;;
   stop) stop ;;
   self-test-wait) self_test_wait ;;
   *)
-    echo "usage: keyring-attempt.sh {start|stop|self-test-wait}" >&2
+    echo "usage: keyring-attempt.sh {start|check [evidence-file]|stop|self-test-wait}" >&2
     exit 1
     ;;
 esac

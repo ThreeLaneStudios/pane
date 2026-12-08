@@ -281,9 +281,16 @@ for journey_file in e2e/journeys/*.journey.ts; do
     # that refused BEFORE spawning has no PID_FILE and `stop` is a
     # documented no-op in that case either way.
     keyring_ready=1
+    # #740: whether this attempt has its own keyring, so the `check` calls
+    # below run exactly for the attempts `start` ran for, and the path its
+    # evidence goes to if the key store is found gone (uploaded with the
+    # rest of this attempt's evidence, pane-journey-attempt-evidence).
+    keyring_used=0
+    keyring_evidence="e2e/journeys-attempts/${name}/attempt${attempt}/keyring-evidence.txt"
     if [ -n "$seed_requirements" ]; then
+      keyring_used=1
       keyring_pending_stop=1
-      if ! bash scripts/ci/keyring-attempt.sh start; then
+      if ! KEYRING_DAEMON_LOG="/tmp/keyring-daemon-${name}-attempt${attempt}.log" bash scripts/ci/keyring-attempt.sh start; then
         keyring_ready=0
       fi
     fi
@@ -344,8 +351,29 @@ for journey_file in e2e/journeys/*.journey.ts; do
       continue
     fi
 
+    # #740 (§25.13 rule 39): the key store must still be there before the
+    # journey's first step. In CI the per-attempt daemon was seen to die a
+    # few seconds in and stay gone, and the journey then failed as if the
+    # app were broken. A store already gone here means no journey step
+    # could prove anything, so Playwright is not run: the attempt is
+    # recorded failed with step `keyring-lost` and still counts against
+    # $JOURNEY_MAX_ATTEMPTS. No retry, no wait, no extra attempt.
+    if [ "$keyring_used" -eq 1 ] && ! bash scripts/ci/keyring-attempt.sh check "$keyring_evidence"; then
+      echo "⚠️  ${name}: the test machine's key store was gone before the journey started (attempt ${attempt}) -- Playwright not run, attempt recorded failed as keyring-lost (an infrastructure fault, see the banner above and ${keyring_evidence}), trying again if attempts remain"
+      stop_pane
+      keyring_stop_if_needed
+      journeys_save_attempt_evidence "$name" "$attempt" failed keyring-lost after-run
+      continue
+    fi
+
     npx playwright test --config=e2e/playwright.config.ts --project=journeys "$journey_file"
     test_exit=$?
+    # #740: and again right after the journey, before anything is torn
+    # down. Only labels the attempt; it never changes pass or fail.
+    keyring_after_ok=1
+    if [ "$keyring_used" -eq 1 ] && ! bash scripts/ci/keyring-attempt.sh check "$keyring_evidence"; then
+      keyring_after_ok=0
+    fi
     # #598 teardown fix: the app has just been asked to close (`stop_pane`)
     # -- only NOW does this attempt's keyring come down, whether the
     # journey above passed or failed. Keyring start -> seed -> app launch
@@ -355,10 +383,20 @@ for journey_file in e2e/journeys/*.journey.ts; do
     echo "Playwright exit code for ${name} attempt ${attempt}: ${test_exit} (informational — see manifest.json/failure.json below for the real signal)"
 
     if [ -f "e2e/journeys-output/${name}/manifest.json" ]; then
+      if [ "$keyring_after_ok" -ne 1 ]; then
+        echo "⚠️  ${name}: the key store was gone after attempt ${attempt} finished, but the journey passed -- the pass stands; warning only (see ${keyring_evidence})"
+      fi
       journeys_save_attempt_evidence "$name" "$attempt" passed
       echo "✅ ${name}: passed on attempt ${attempt}"
       journey_ok=1
       break
+    fi
+    if [ "$keyring_after_ok" -ne 1 ]; then
+      # #740: failed AND the key store is gone: label it, keep the journey's
+      # own screenshot and failure.json, still a failed attempt.
+      journeys_save_attempt_evidence "$name" "$attempt" failed keyring-lost after-run
+      echo "⚠️  ${name}: attempt ${attempt} did not produce manifest.json, and the test machine's key store was gone after it -- recorded failed as keyring-lost (an infrastructure fault, see the banner above and ${keyring_evidence}); still a failed attempt"
+      continue
     fi
     journeys_save_attempt_evidence "$name" "$attempt" failed
     echo "⚠️  ${name}: attempt ${attempt} did not produce manifest.json"
