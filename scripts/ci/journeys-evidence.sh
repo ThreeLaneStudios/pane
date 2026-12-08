@@ -3,7 +3,7 @@
 # journeys-evidence.sh (#637 PR 1)
 # =============================================================================
 # Source this file, then call:
-#   journeys_save_attempt_evidence <journey> <attempt> <passed|failed> [early-exit-step]
+#   journeys_save_attempt_evidence <journey> <attempt> <passed|failed> [early-exit-step] [after-run]
 #
 # What it does, in plain words: after a journey attempt finishes, it writes a
 # small record of how that attempt went, and (for a failed attempt) copies the
@@ -23,11 +23,19 @@
 # screenshot, so the record uses the given step and copies nothing from the live
 # folder (anything there is from an earlier attempt).
 #
+# #740: with a fifth argument `after-run`, the given step labels an attempt in
+# which the app DID run (today only `keyring-lost`: the test machine's key
+# store was found gone). The record uses the given step, and this attempt's
+# own failure.json and screenshots are still kept, as for any failed attempt
+# (the runner clears both live files at the start of every attempt, so what is
+# there is this attempt's). The journey's own failing step stays in the kept
+# failure.json and is printed.
+#
 # It never fails the run: a problem saving evidence prints a warning and
 # returns 0, because losing the evidence must not change a journey's result.
 
 journeys_save_attempt_evidence() {
-  local name="${1:?journey name}" attempt="${2:?attempt number}" outcome="${3:?passed|failed}" early_step="${4:-}"
+  local name="${1:?journey name}" attempt="${2:?attempt number}" outcome="${3:?passed|failed}" early_step="${4:-}" after_run="${5:-}"
   local out_root="${JOURNEYS_OUTPUT_DIR:-e2e/journeys-output}"
   local att_root="${JOURNEYS_ATTEMPTS_DIR:-e2e/journeys-attempts}"
   local live="${out_root}/${name}"
@@ -41,7 +49,12 @@ journeys_save_attempt_evidence() {
 
   mkdir -p "${att_root}/${name}" || { echo "⚠️  journeys-evidence: cannot create ${att_root}/${name}"; return 0; }
 
-  if [ "$outcome" = "failed" ] && [ -n "$early_step" ]; then
+  case "$after_run" in
+    ''|after-run) ;;
+    *) echo "⚠️  journeys-evidence: unknown fifth argument '${after_run}' for ${name} attempt ${attempt}, treated as an early exit"; after_run="" ;;
+  esac
+
+  if [ "$outcome" = "failed" ] && [ -n "$early_step" ] && [ -z "$after_run" ]; then
     step="$early_step"
     echo "journeys-evidence: ${name} attempt ${attempt} failed before the app ran (step: ${step}), no live evidence to keep"
   elif [ "$outcome" = "failed" ]; then
@@ -55,7 +68,12 @@ journeys_save_attempt_evidence() {
       cp -f "${live}"/FAILED-*.png "$keep"/ 2>/dev/null || true
       cp -f "${live}/failure.json" "$keep"/ 2>/dev/null || true
     fi
-    echo "journeys-evidence: ${name} attempt ${attempt} failed (step: ${step:-none recorded}), evidence kept: $([ "$had_files" -eq 1 ] && echo "${keep}" || echo "none on disk")"
+    if [ -n "$early_step" ]; then
+      echo "journeys-evidence: ${name} attempt ${attempt} failed (labelled ${early_step}; the journey's own step: ${step:-none recorded}), evidence kept: $([ "$had_files" -eq 1 ] && echo "${keep}" || echo "none on disk")"
+      step="$early_step"
+    else
+      echo "journeys-evidence: ${name} attempt ${attempt} failed (step: ${step:-none recorded}), evidence kept: $([ "$had_files" -eq 1 ] && echo "${keep}" || echo "none on disk")"
+    fi
   fi
 
   node -e "
