@@ -37,11 +37,13 @@
  */
 
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
+import { cleanup } from '@testing-library/svelte/svelte5';
 import { render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import ChatSidebar from './ChatSidebar.svelte';
 import * as sessionStoreMod from '$lib/stores/sessionStore';
 import * as appStoreMod from '$lib/stores/app';
 import * as apiMod from '$lib/api';
+import { get } from 'svelte/store';
 
 // ─── Global polyfills (mirrors ChatPanel.test.ts / SessionDropdownHeader.test.ts) ──
 
@@ -230,5 +232,98 @@ describe('ChatSidebar — Home lock banner (D22, #2649 family)', () => {
     // SessionDropdownHeader's binding line / "New Session" button never mount on Home.
     expect(screen.queryByText('New Session')).toBeNull();
     expect(screen.queryByText('AI CHAT')).toBeNull();
+  });
+});
+
+// #740 PR 2: "Pane could not tell" must not render as "disconnected".
+describe('ChatSidebar — Home does not lock on unknown connection status (#740)', () => {
+  const activeAgent = (over: Partial<any> = {}) =>
+    deactivatedAgent({ id: 'agent-lumen', name: 'Lumen', is_active: true, runtime_ref: null, runtime_type: 'openrouter', ...over });
+  const conn = (over: Partial<any> = {}) => ({
+    runtime_type: 'openrouter', connected: false, masked_credential: null, endpoint: null,
+    error: 'No OpenRouter API key configured', configured_this_install: false, agents: [], ...over,
+  });
+  const setup = (rows: any[][]) => {
+    (apiMod.getAgents as any).mockResolvedValue([activeAgent()]);
+    (sessionStoreMod.sessionStore.getActiveSession as any).mockResolvedValue(mkHomeSession({ agent_id: 'agent-lumen' }));
+    const list = apiMod.listRuntimeConnections as any;
+    list.mockReset();
+    rows.forEach(r => list.mockResolvedValueOnce(r));
+    list.mockResolvedValue(rows[rows.length - 1]);
+    return list;
+  };
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    (apiMod.getAgents as any).mockResolvedValue([deactivatedAgent()]);
+  });
+
+  it('unknown: composer stays usable and no lock text; then connected keeps it enabled', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    const list = setup([[conn({ status_unknown: true })], [conn({ connected: true, error: null })]]);
+    appStoreMod.activeProject.set(null);
+    appStoreMod.activeChatThreadId.set('sess-home-1');
+    render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(list).toHaveBeenCalled());
+    expect(document.querySelector('textarea.message-input')).toBeTruthy();
+    expect(screen.queryByText(/Composer disabled/)).toBeNull();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('textarea.message-input')).toBeTruthy();
+    expect(screen.queryByText(/Composer disabled/)).toBeNull();
+  });
+
+  it('unknown, unknown, definite disconnect: locks only after the definite answer and stops retrying', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    const list = setup([[conn({ status_unknown: true })], [conn({ status_unknown: true })], [conn({ status_unknown: false })]]);
+    appStoreMod.activeProject.set(null);
+    appStoreMod.activeChatThreadId.set('sess-home-1');
+    render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(screen.queryByText(/Composer disabled/)).toBeNull();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(screen.getByText(/Composer disabled/)).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(list).toHaveBeenCalledTimes(3);
+  });
+
+  it('stale result: session A resolving after the thread switched to B does not lock B', async () => {
+    let resolveA!: (v: any) => void;
+    const list = apiMod.listRuntimeConnections as any;
+    list.mockReset();
+    list.mockImplementationOnce(() => new Promise(r => (resolveA = r)));
+    list.mockResolvedValue([conn({ connected: true, error: null })]);
+    (apiMod.getAgents as any).mockResolvedValue([activeAgent(), activeAgent({ id: 'agent-b', name: 'Bee' })]);
+    (sessionStoreMod.sessionStore.getActiveSession as any).mockImplementation(async () =>
+      mkHomeSession({ id: get(appStoreMod.activeChatThreadId), agent_id: get(appStoreMod.activeChatThreadId) === 'sess-a' ? 'agent-lumen' : 'agent-b' })
+    );
+    appStoreMod.activeProject.set(null);
+    appStoreMod.activeChatThreadId.set('sess-a');
+    render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
+    await vi.waitFor(() => expect(resolveA).toBeTruthy());
+    appStoreMod.activeChatThreadId.set('sess-b');
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    resolveA([conn({ status_unknown: false })]); // A: definite disconnect
+    await new Promise(r => setTimeout(r, 0));
+    await new Promise(r => setTimeout(r, 0));
+    expect(screen.queryByText(/Composer disabled/)).toBeNull();
+    expect(document.querySelector('textarea.message-input')).toBeTruthy();
+  });
+
+  it('unmount: no timer and no pending result fires after unmount', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    const list = setup([[conn({ status_unknown: true })]]);
+    appStoreMod.activeProject.set(null);
+    appStoreMod.activeChatThreadId.set('sess-home-1');
+    const { unmount } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
+    await vi.advanceTimersByTimeAsync(0);
+    const calls = list.mock.calls.length;
+    expect(vi.getTimerCount()).toBeGreaterThan(0); // a bounded retry is pending
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(list.mock.calls.length).toBe(calls);
   });
 });
