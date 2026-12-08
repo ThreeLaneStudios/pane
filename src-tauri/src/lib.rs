@@ -7,6 +7,9 @@ mod archive;
 mod attachments;
 mod backup;
 mod conflict_resolution;
+// #740 PR 3a: `pane-connections-changed`, the app-internal event the
+// provider-connection commands send after a connection really changes.
+mod connection_event;
 mod context_pins;
 mod dashboard;
 mod database;

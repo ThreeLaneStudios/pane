@@ -150,7 +150,8 @@ pub(crate) async fn fetch_oc_agent_model(
 /// (`ai_settings` + keychain) — still exercised by Settings.svelte and the
 /// OC-mode connectivity validation via `fetch_oc_agent_model`.
 #[tauri::command]
-pub async fn ai_configure_and_save(
+pub async fn ai_configure_and_save<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     provider: String,
     api_key: Option<String>,
     model: Option<String>,
@@ -875,7 +876,11 @@ fn ai_list_runtime_connections_impl(
 /// fixes a pre-existing gap where that inline flow cleared the DB-side settings but never
 /// called `delete_password` on the gateway-token keychain entry.
 #[tauri::command]
-pub fn ai_disconnect_runtime(runtime_type: String, db: State<'_, DbState>) -> Result<(), String> {
+pub fn ai_disconnect_runtime<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    runtime_type: String,
+    db: State<'_, DbState>,
+) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     ai_disconnect_runtime_impl(&runtime_type, &conn)
 }
@@ -1274,7 +1279,11 @@ pub async fn validate_venice_key(api_key: Option<String>, db: State<'_, DbState>
 
 /// ADR-0065 D4: Save Venice API key to keychain.
 #[tauri::command]
-pub fn save_venice_key(key: String, db: State<'_, DbState>) -> Result<(), String> {
+pub fn save_venice_key<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    key: String,
+    db: State<'_, DbState>,
+) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     crate::ai::credential_migration::write_venice_key(&conn, &key)
 }
@@ -1291,7 +1300,7 @@ pub fn venice_key_status(db: State<'_, DbState>) -> Result<Option<String>, Strin
 
 /// ADR-0065 D4: Remove Venice API key from keychain on disconnect.
 #[tauri::command]
-pub fn remove_venice_key() -> Result<(), String> {
+pub fn remove_venice_key<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
     crate::ai::credential_migration::delete_venice_key()
 }
 
@@ -5410,6 +5419,7 @@ mod f3_venice_save_promote_global_demote_tests {
 
         let db_state = app.state::<DbState>();
         let result = ai_configure_and_save(
+            app.handle().clone(),
             "venice".to_string(),
             Some("a-real-venice-key-1234".to_string()),
             None,
@@ -5484,6 +5494,7 @@ mod f3_venice_save_promote_global_demote_tests {
 
         let db_state = app.state::<DbState>();
         let result = ai_configure_and_save(
+            app.handle().clone(),
             "venice".to_string(),
             Some("a-real-venice-key-1234".to_string()),
             None,
@@ -5657,3 +5668,299 @@ mod validate_venice_key_stored_key_fallback_tests {
     }
 }
 
+
+
+/// #740 PR 3a: the provider-connection commands send `pane-connections-changed`
+/// exactly once, with `{ "runtime_type": <runtime> }` and nothing else, after
+/// the change has succeeded, and never on a failed or no-op call. Each test
+/// drives the real `#[tauri::command]` function against a `mock_app()` handle,
+/// a fresh-migrated DB, and `MockKeychain`.
+#[cfg(test)]
+mod connections_changed_event_tests {
+    use super::*;
+    use crate::connection_event::EVENT_CONNECTIONS_CHANGED;
+    use crate::database::DbState;
+    use crate::keychain::test_support::KeychainGuard;
+    use crate::keychain::{KeychainFailureMode, MockKeychain};
+    use serial_test::serial;
+    use std::sync::{Arc, Mutex};
+    use tauri::{Listener, Manager};
+    use tempfile::TempDir;
+
+    fn setup() -> (tauri::App<tauri::test::MockRuntime>, TempDir) {
+        let fs_dir = TempDir::new().expect("failed to create scratch fs dir");
+        std::env::set_var("PANE_TEST_ROOT", fs_dir.path());
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        (app, fs_dir)
+    }
+
+    /// Every `pane-connections-changed` payload, plus a count of
+    /// `pane-data-changed` events (which must stay zero).
+    fn capture(app: &tauri::App<tauri::test::MockRuntime>) -> (Arc<Mutex<Vec<serde_json::Value>>>, Arc<Mutex<usize>>) {
+        let fired: Arc<Mutex<Vec<serde_json::Value>>> = Default::default();
+        let fired2 = fired.clone();
+        app.handle().listen(EVENT_CONNECTIONS_CHANGED, move |event| {
+            let payload: serde_json::Value =
+                serde_json::from_str(event.payload()).expect("payload must be valid JSON");
+            fired2.lock().unwrap().push(payload);
+        });
+        let data_changed: Arc<Mutex<usize>> = Default::default();
+        let data_changed2 = data_changed.clone();
+        app.handle().listen(crate::refresh_event::EVENT_DATA_CHANGED, move |_| {
+            *data_changed2.lock().unwrap() += 1;
+        });
+        (fired, data_changed)
+    }
+
+    fn assert_one_event(fired: &Arc<Mutex<Vec<serde_json::Value>>>, data_changed: &Arc<Mutex<usize>>, rt: &str) {
+        let events = fired.lock().unwrap();
+        assert_eq!(events.len(), 1, "{}: expected exactly one {} event, got {:?}", rt, EVENT_CONNECTIONS_CHANGED, *events);
+        // Exact equality pins the whole payload: one key, `runtime_type`, so no
+        // key, token, endpoint, or error text can ride along.
+        assert_eq!(events[0], serde_json::json!({ "runtime_type": rt }), "{}: payload shape", rt);
+        assert_eq!(*data_changed.lock().unwrap(), 0, "{}: must not send pane-data-changed", rt);
+    }
+
+    fn assert_no_event(fired: &Arc<Mutex<Vec<serde_json::Value>>>, what: &str) {
+        let events = fired.lock().unwrap();
+        assert!(events.is_empty(), "{}: expected no {} event, got {:?}", what, EVENT_CONNECTIONS_CHANGED, *events);
+    }
+
+    /// Scope test 1: connect, for each of the five runtimes.
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_ai_configure_and_save_emits_once_per_runtime() {
+        let _kc = KeychainGuard::set();
+
+        let mut server = mockito::Server::new_async().await;
+        let _m_agents = server
+            .mock("GET", "/v1/agents")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"agents":[{"oc_agent_id":"main","model":"provider/model-x"}]}"#)
+            .create_async()
+            .await;
+
+        let cases: Vec<(&str, Option<String>, Option<String>)> = vec![
+            ("anthropic", Some("sk-ant-test-0000000000".to_string()), None),
+            ("openrouter", Some("sk-or-test-0000000000".to_string()), None),
+            ("venice", Some("venice-test-0000000000".to_string()), None),
+            ("ollama", None, Some("http://localhost:11434".to_string())),
+            ("openclaw", Some("oc-test-token".to_string()), Some(server.url())),
+        ];
+        for (rt, key, endpoint) in cases {
+            let (app, _fs_dir) = setup();
+            let (fired, data_changed) = capture(&app);
+            let result = ai_configure_and_save(
+                app.handle().clone(),
+                rt.to_string(),
+                key,
+                None,
+                endpoint,
+                None,
+                app.state::<DbState>(),
+            )
+            .await;
+            assert!(result.is_ok(), "{}: ai_configure_and_save must succeed: {:?}", rt, result);
+            assert_one_event(&fired, &data_changed, rt);
+        }
+    }
+
+    /// The event goes out only once the key is stored: a listener that reads
+    /// the key store at emit time finds the new key there.
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_ai_configure_and_save_emits_after_the_key_is_stored() {
+        let _kc = KeychainGuard::set();
+        let (app, _fs_dir) = setup();
+        let seen_at_emit: Arc<Mutex<Vec<bool>>> = Default::default();
+        let seen2 = seen_at_emit.clone();
+        app.handle().listen(EVENT_CONNECTIONS_CHANGED, move |_| {
+            let stored = crate::keychain::get_password(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_ANTHROPIC_KEY)
+                .ok()
+                .flatten()
+                .is_some();
+            seen2.lock().unwrap().push(stored);
+        });
+
+        ai_configure_and_save(
+            app.handle().clone(),
+            "anthropic".to_string(),
+            Some("sk-ant-test-0000000000".to_string()),
+            None,
+            None,
+            None,
+            app.state::<DbState>(),
+        )
+        .await
+        .expect("save must succeed");
+
+        assert_eq!(*seen_at_emit.lock().unwrap(), vec![true], "the key must be stored before the event fires");
+    }
+
+    /// Failed calls send nothing: a rejected request, and a key-store write
+    /// that fails.
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_ai_configure_and_save_failure_does_not_emit() {
+        let mock = MockKeychain::new();
+        mock.fail_store_for(
+            crate::ai::credential_migration::KEYCHAIN_ACCOUNT_ANTHROPIC_KEY,
+            KeychainFailureMode::Error("simulated key store failure".to_string()),
+        );
+        let _kc = KeychainGuard::set_with(Box::new(mock));
+
+        let (app, _fs_dir) = setup();
+        let (fired, _) = capture(&app);
+        let missing_key = ai_configure_and_save(
+            app.handle().clone(),
+            "anthropic".to_string(),
+            None,
+            None,
+            None,
+            None,
+            app.state::<DbState>(),
+        )
+        .await;
+        assert!(missing_key.is_err(), "a missing key must be rejected");
+        assert_no_event(&fired, "missing key");
+
+        let store_failed = ai_configure_and_save(
+            app.handle().clone(),
+            "anthropic".to_string(),
+            Some("sk-ant-test-0000000000".to_string()),
+            None,
+            None,
+            None,
+            app.state::<DbState>(),
+        )
+        .await;
+        assert!(store_failed.is_err(), "a key-store failure must surface as Err");
+        assert_no_event(&fired, "key-store write failed");
+    }
+
+    /// A call that writes no credential or endpoint changes no connection,
+    /// so it sends nothing: `none`, and a save of only `simple_tier_model`.
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_ai_configure_and_save_noop_does_not_emit() {
+        let _kc = KeychainGuard::set();
+        let (app, _fs_dir) = setup();
+        let (fired, _) = capture(&app);
+
+        let none = ai_configure_and_save(
+            app.handle().clone(),
+            "none".to_string(),
+            None,
+            None,
+            None,
+            None,
+            app.state::<DbState>(),
+        )
+        .await;
+        assert!(none.is_ok(), "{:?}", none);
+        assert_no_event(&fired, "provider none");
+
+        let tier_only = ai_configure_and_save(
+            app.handle().clone(),
+            "ollama".to_string(),
+            None,
+            None,
+            None,
+            Some("some-model".to_string()),
+            app.state::<DbState>(),
+        )
+        .await;
+        assert!(tier_only.is_ok(), "{:?}", tier_only);
+        assert_no_event(&fired, "simple_tier_model only");
+    }
+
+    /// Scope test 3: disconnect, for each of the five runtimes. The key is
+    /// gone from the key store by the time the event fires.
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn test_ai_disconnect_runtime_emits_once_per_runtime() {
+        let _kc = KeychainGuard::set();
+        for rt in ["anthropic", "openrouter", "ollama", "openclaw", "venice"] {
+            let (app, _fs_dir) = setup();
+            crate::keychain::store_password(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_ANTHROPIC_KEY, "sk-ant-x")
+                .expect("seed key");
+            let (fired, data_changed) = capture(&app);
+            let anthropic_key_at_emit: Arc<Mutex<Vec<bool>>> = Default::default();
+            let seen2 = anthropic_key_at_emit.clone();
+            app.handle().listen(EVENT_CONNECTIONS_CHANGED, move |_| {
+                let stored = crate::keychain::get_password(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_ANTHROPIC_KEY)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                seen2.lock().unwrap().push(stored);
+            });
+
+            let result = ai_disconnect_runtime(app.handle().clone(), rt.to_string(), app.state::<DbState>());
+            assert!(result.is_ok(), "{}: disconnect must succeed: {:?}", rt, result);
+            assert_one_event(&fired, &data_changed, rt);
+            if rt == "anthropic" {
+                assert_eq!(*anthropic_key_at_emit.lock().unwrap(), vec![false], "the key must be deleted before the event fires");
+            }
+        }
+    }
+
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn test_ai_disconnect_runtime_failure_does_not_emit() {
+        let _kc = KeychainGuard::set();
+        let (app, _fs_dir) = setup();
+        let (fired, _) = capture(&app);
+        let result = ai_disconnect_runtime(app.handle().clone(), "not-a-runtime".to_string(), app.state::<DbState>());
+        assert!(result.is_err(), "an unknown runtime must be rejected");
+        assert_no_event(&fired, "unknown runtime");
+    }
+
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn test_save_venice_key_emits_once() {
+        let _kc = KeychainGuard::set();
+        let (app, _fs_dir) = setup();
+        let (fired, data_changed) = capture(&app);
+        save_venice_key(app.handle().clone(), "venice-test-0000000000".to_string(), app.state::<DbState>())
+            .expect("save must succeed");
+        assert_one_event(&fired, &data_changed, "venice");
+    }
+
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn test_save_venice_key_failure_does_not_emit() {
+        let failing = MockKeychain::new();
+        failing.fail_store_for(
+            crate::ai::credential_migration::KEYCHAIN_ACCOUNT_VENICE_KEY,
+            KeychainFailureMode::Error("simulated key store failure".to_string()),
+        );
+        let _kc = KeychainGuard::set_with(Box::new(failing));
+        let (app, _fs_dir) = setup();
+        let (fired, _) = capture(&app);
+        let result = save_venice_key(app.handle().clone(), "venice-test-0000000000".to_string(), app.state::<DbState>());
+        assert!(result.is_err(), "a key-store failure must surface as Err");
+        assert_no_event(&fired, "venice key-store write failed");
+    }
+
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn test_remove_venice_key_emits_once() {
+        let _kc = KeychainGuard::set();
+        crate::keychain::store_password(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_VENICE_KEY, "venice-x")
+            .expect("seed key");
+        let (app, _fs_dir) = setup();
+        let (fired, data_changed) = capture(&app);
+        remove_venice_key(app.handle().clone()).expect("remove must succeed");
+        assert_one_event(&fired, &data_changed, "venice");
+        assert!(
+            crate::keychain::get_password(crate::ai::credential_migration::KEYCHAIN_ACCOUNT_VENICE_KEY)
+                .unwrap()
+                .is_none(),
+            "the key must be gone"
+        );
+    }
+}

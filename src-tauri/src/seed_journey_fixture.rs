@@ -826,6 +826,7 @@ mod tests {
         // journeys' prerequisites would ever see.
         if seed_requirements.iter().any(|c| c == "openrouter-connected") {
         match ai_configure_and_save(
+            app.handle().clone(),
             "openrouter".to_string(),
             // Placeholder-looking, never sent anywhere -- see (a) above.
             Some("sk-or-test-fixture-0000000000000000".to_string()),
@@ -1076,6 +1077,7 @@ mod tests {
                  identical to this fixture's pre-#585-PR-A behavior; Some(..) means a caller set it)."
             );
             match ai_configure_and_save(
+                app.handle().clone(),
                 "anthropic".to_string(),
                 // Never sent anywhere (see (a) above) and never printed
                 // below, whichever source `anthropic_connected_key` chose.
