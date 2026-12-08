@@ -13,8 +13,18 @@
 #   scripts/ci/run-journeys-isolated.sh   labels an attempt `keyring-lost` when
 #       check fails before Playwright (Playwright is not run) or after a failed
 #       journey, lets a passed journey's pass stand, and adds no attempt.
-# The real-daemon proof (start, check passes, kill -9, check fails) needs the
-# CI image and runs in the `smoke` job's keyring self-test step instead.
+#   scripts/ci/keyring-attempt.sh start   (#740 PR 1) starts a body-free
+#       `dbus-monitor --session --profile` BEFORE it spawns the daemon, never
+#       with `gnome-keyring-daemon` in the monitor's own command line, and a
+#       missing monitor only warns; `check` keeps the last 5000 profile lines
+#       next to the evidence file and adds how-it-died sections to it.
+#   The runner passes the per-attempt KEYRING_DAEMON_LOG and
+#       KEYRING_DBUS_PROFILE to start, check, and stop; the `keyring-lost`
+#       message names the evidence that is on disk; and the workflows upload
+#       the attempt folder, the daemon logs, and the profiles.
+# The real-daemon proof (start, check passes, kill -9, check fails, and the
+# profile holds a ReadAlias line and no payload) needs the CI image and runs
+# in the `smoke` job's keyring self-test step instead.
 #
 # A stand-in `dbus-send` and `pgrep` on PATH replace the bus and the process
 # count, so this runs the same on a laptop and on a runner.
@@ -62,6 +72,16 @@ cat > "$BIN/dbus-send" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE_DBUS_LOG"
 case "$*" in
+  *GetConnectionUnixProcessID*)
+    echo "   uint32 ${FAKE_DAEMON_PID:-0}"
+    exit 0 ;;
+  *Secret.Service.Unlock*)
+    echo "method return time=0 sender=:1.8 -> destination=:1.9 serial=5 reply_serial=2"
+    echo "   array ["
+    echo "      object path \"/org/freedesktop/secrets/aliases/default\""
+    echo "   ]"
+    echo "   object path \"/\""
+    exit 0 ;;
   *NameHasOwner*)
     echo "method return time=0 sender=org.freedesktop.DBus -> destination=:1.9 serial=3 reply_serial=2"
     echo "   boolean ${FAKE_OWNER:-false}"
@@ -78,12 +98,49 @@ esac
 echo "stand-in dbus-send: unexpected call: $*" >&2
 exit 1
 STUB
-# pgrep: no gnome-keyring-daemon anywhere (the real "found nothing" exit 1).
+# pgrep: no gnome-keyring-daemon anywhere (the real "found nothing" exit 1),
+# until the stand-in daemon below has been spawned and while its PID is alive.
 cat > "$BIN/pgrep" <<'STUB'
 #!/usr/bin/env bash
+if [ -n "${FAKE_SPAWNED_FLAG:-}" ] && [ -e "$FAKE_SPAWNED_FLAG" ] && kill -0 "${FAKE_DAEMON_PID:-0}" 2>/dev/null; then
+  echo "$FAKE_DAEMON_PID"
+  exit 0
+fi
 exit 1
 STUB
-chmod +x "$BIN/dbus-send" "$BIN/pgrep"
+# gnome-keyring-daemon: records that it was spawned, in order.
+cat > "$BIN/gnome-keyring-daemon" <<'STUB'
+#!/usr/bin/env bash
+cat > /dev/null
+echo "gnome-keyring-daemon $*" >> "$FAKE_ORDER_LOG"
+: > "$FAKE_SPAWNED_FLAG"
+exit 0
+STUB
+# dbus-monitor: records its own command line in order, prints one line, stays up.
+cat > "$BIN/dbus-monitor" <<'STUB'
+#!/usr/bin/env bash
+echo "dbus-monitor $*" >> "$FAKE_ORDER_LOG"
+echo "mc	1	1	:1.1	org.freedesktop.secrets	/	i	ReadAlias"
+exec sleep 300
+STUB
+# sudo -n <cmd>: runs <cmd> from PATH so the journalctl stand-in is the one used.
+cat > "$BIN/sudo" <<'STUB'
+#!/usr/bin/env bash
+[ "${1:-}" = "-n" ] && shift
+exec "$@"
+STUB
+# journalctl: logs its arguments; answers the one-line timestamp query.
+cat > "$BIN/journalctl" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_JOURNAL_LOG"
+case "$*" in
+  *short-unix*) echo "1796746836.810672 host gnome-keyring-d[1]: stand-in last daemon line" ;;
+  *) echo "stand-in journal line" ;;
+esac
+exit 0
+STUB
+chmod +x "$BIN/dbus-send" "$BIN/pgrep" "$BIN/gnome-keyring-daemon" "$BIN/dbus-monitor" "$BIN/sudo" "$BIN/journalctl"
+export FAKE_ORDER_LOG="$WORK/order.log" FAKE_JOURNAL_LOG="$WORK/journal-calls.log"
 export FAKE_DBUS_LOG="$WORK/dbus-calls.log"
 
 dead_pid() { sleep 0 & local p=$!; wait "$p" 2>/dev/null; echo "$p"; }
@@ -101,7 +158,9 @@ run_ka() {
 DEAD="$(dead_pid)"
 echo "$DEAD" > "$WORK/dead.pid"
 EV1="$WORK/ev1/keyring-evidence.txt"
+export KEYRING_TEST_UNLOCK_ENV='foobar'
 run_ka "$WORK/dead.pid" true ok check "$EV1"
+unset KEYRING_TEST_UNLOCK_ENV
 if [ "$RC" -ne 0 ] && has "$OUT" "${BANNER} ${DEAD}) is gone: " && has "$OUT" "is not running"; then
   ok "check: a dead daemon PID fails with the INFRASTRUCTURE FAULT banner naming the PID and 'is not running'"
 else
@@ -114,10 +173,19 @@ else
   bad "check: writes the evidence file (header, PID, process list, kernel log, daemon output sections)"
   [ -f "$EV1" ] && sed 's/^/    /' "$EV1" | head -20
 fi
-if [ -f "$EV1" ] && grep -q 'foobar' "$EV1"; then
-  bad "check: the evidence file never holds the keyring's unlock password"
+# The unlock password literal is an INPUT here: it sits in the environment the
+# check runs in, so a check that dumped its environment would leak it. The test
+# fails when the file is missing, and a probe proves the grep can see a leak.
+UNLOCK_LITERAL='foobar'
+if [ -f "$EV1" ] && ! grep -qF -- "$UNLOCK_LITERAL" "$EV1"; then
+  ok "check: the evidence file exists and never holds the keyring's unlock password"
 else
-  ok "check: the evidence file never holds the keyring's unlock password"
+  bad "check: the evidence file exists and never holds the keyring's unlock password"
+fi
+if { cat "$EV1" 2>/dev/null; echo "leak: ${UNLOCK_LITERAL}"; } | grep -qF -- "$UNLOCK_LITERAL"; then
+  ok "check: the password test can fail (a file with the literal in it is caught)"
+else
+  bad "check: the password test can fail (a file with the literal in it is caught)"
 fi
 
 # --- 2. stop: a daemon that died before stop is "already gone", not "reaped" --
@@ -181,6 +249,92 @@ else
   bad "stop: a live PID is killed and reported 'reaped', not 'already gone' (exit $RC)"; sed 's/^/    /' <<<"$OUT"
 fi
 
+# --- 7b. check: how-it-died sections in the evidence file --------------------
+EV7="$WORK/ev7/keyring-evidence.txt"
+: > "$FAKE_JOURNAL_LOG"
+run_ka "$WORK/dead.pid" true ok check "$EV7"
+if [ -f "$EV7" ] && grep -qF -- "--- core_pattern" "$EV7" && grep -qF -- "--- ulimit -c" "$EV7" \
+   && grep -qF -- "--- core dumps" "$EV7" && grep -qF -- "--- journal for PID ${DEAD}" "$EV7" \
+   && grep -qF -- "--- journal, the 5 seconds before the daemon's last line" "$EV7"; then
+  ok "check: the evidence file has core_pattern, ulimit -c, core dumps, the PID's journal, and the 5 seconds before its last line"
+else
+  bad "check: the evidence file has core_pattern, ulimit -c, core dumps, the PID's journal, and the 5 seconds before its last line"
+  [ -f "$EV7" ] && grep -- '^---' "$EV7" | sed 's/^/    /'
+fi
+if grep -qF -- "_PID=${DEAD}" "$FAKE_JOURNAL_LOG" && grep -qF -- "--since @1796746831" "$FAKE_JOURNAL_LOG" && grep -qF -- "--until @1796746837" "$FAKE_JOURNAL_LOG"; then
+  ok "check: asks the journal for the daemon's PID, then for the window 5 seconds before to 1 second after its last line"
+else
+  bad "check: asks the journal for the daemon's PID, then for the window 5 seconds before to 1 second after its last line"
+  sed 's/^/    /' "$FAKE_JOURNAL_LOG"
+fi
+
+# --- 7c. check: the monitor's profile is copied next to the evidence (last 5000 lines) ---
+seq 1 6000 | sed 's/^/profile-line-/' > "$WORK/profile-big.txt"
+EV8="$WORK/ev8/keyring-evidence.txt"
+KEYRING_DBUS_PROFILE="$WORK/profile-big.txt" run_ka "$WORK/dead.pid" true ok check "$EV8"
+if [ -f "$WORK/ev8/dbus-profile.txt" ] && [ "$(wc -l < "$WORK/ev8/dbus-profile.txt")" -eq 5000 ] \
+   && [ "$(tail -n 1 "$WORK/ev8/dbus-profile.txt")" = "profile-line-6000" ] && [ "$(head -n 1 "$WORK/ev8/dbus-profile.txt")" = "profile-line-1001" ]; then
+  ok "check: a failure copies the last 5000 lines of the profile to dbus-profile.txt next to the evidence"
+else
+  bad "check: a failure copies the last 5000 lines of the profile to dbus-profile.txt next to the evidence"
+  ls "$WORK/ev8" 2>&1 | sed 's/^/    /'
+fi
+EV9="$WORK/ev9/keyring-evidence.txt"
+KEYRING_DBUS_PROFILE="$WORK/no-such-profile.txt" run_ka "$WORK/dead.pid" true ok check "$EV9"
+if [ "$RC" -ne 0 ] && [ -s "$EV9" ] && [ ! -e "$WORK/ev9/dbus-profile.txt" ]; then
+  ok "check: with no profile file the evidence is still written, nothing is invented"
+else
+  bad "check: with no profile file the evidence is still written, nothing is invented (exit $RC)"
+fi
+
+# --- 7d. start: the monitor comes first, is body-free, and never looks like a daemon ---
+sleep 300 & LIVE_PID=$!
+rm -f "$FAKE_ORDER_LOG" "$WORK/spawned" "$WORK/start.pid" "$WORK/monitor.pid"
+export FAKE_SPAWNED_FLAG="$WORK/spawned" FAKE_DAEMON_PID="$LIVE_PID" KEYRING_DBUS_MONITOR_PID_FILE="$WORK/monitor.pid" \
+  KEYRING_DBUS_PROFILE="$WORK/start-profile.txt" KEYRING_DAEMON_LOG="$WORK/start-daemon.log"
+run_ka "$WORK/start.pid" true ok start
+first="$(sed -n 1p "$FAKE_ORDER_LOG" 2>/dev/null)"; second="$(sed -n 2p "$FAKE_ORDER_LOG" 2>/dev/null)"
+if [ "$RC" -eq 0 ] && [ "$first" = "dbus-monitor --session --profile" ] && [[ "$second" == gnome-keyring-daemon* ]]; then
+  ok "start: launches 'dbus-monitor --session --profile' (no message bodies) BEFORE it spawns the daemon"
+else
+  bad "start: launches 'dbus-monitor --session --profile' (no message bodies) BEFORE it spawns the daemon (exit $RC)"
+  sed 's/^/    /' "$FAKE_ORDER_LOG" 2>/dev/null; sed 's/^/    /' <<<"$OUT" | tail -5
+fi
+if [ -n "$first" ] && ! has "$first" "gnome-keyring-daemon"; then
+  ok "start: the monitor's command line never contains 'gnome-keyring-daemon' (start counts daemons by that string)"
+else
+  bad "start: the monitor's command line never contains 'gnome-keyring-daemon' (start counts daemons by that string)"
+fi
+if grep -qF "ReadAlias" "$KEYRING_DBUS_PROFILE" 2>/dev/null; then
+  ok "start: the monitor writes to KEYRING_DBUS_PROFILE"
+else
+  bad "start: the monitor writes to KEYRING_DBUS_PROFILE"
+fi
+run_ka "$WORK/start.pid" true ok stop
+mon_pid="$(cat "$WORK/monitor.pid" 2>/dev/null)"
+if [ "$RC" -eq 0 ] && [ -n "$mon_pid" ] && ! kill -0 "$mon_pid" 2>/dev/null; then
+  ok "stop: ends the monitor too"
+else
+  bad "stop: ends the monitor too (exit $RC, monitor pid '${mon_pid}')"
+  [ -n "$mon_pid" ] && kill "$mon_pid" 2>/dev/null
+fi
+kill "$LIVE_PID" 2>/dev/null; LIVE_PID=""
+
+# --- 7e. start: a monitor that cannot start only warns ------------------------
+sleep 300 & LIVE_PID=$!
+rm -f "$FAKE_ORDER_LOG" "$WORK/spawned" "$WORK/start.pid" "$WORK/monitor.pid"
+export FAKE_DAEMON_PID="$LIVE_PID"
+KEYRING_DBUS_MONITOR_BIN="no-such-dbus-monitor-binary" run_ka "$WORK/start.pid" true ok start
+if [ "$RC" -eq 0 ] && has "$OUT" "⚠️" && has "$OUT" "dbus-monitor" && has "$OUT" "pre-flight passed" \
+   && grep -qF "gnome-keyring-daemon" "$FAKE_ORDER_LOG" 2>/dev/null; then
+  ok "start: a missing monitor binary only warns; the daemon still starts and the pre-flight still passes"
+else
+  bad "start: a missing monitor binary only warns; the daemon still starts and the pre-flight still passes (exit $RC)"; sed 's/^/    /' <<<"$OUT" | tail -5
+fi
+run_ka "$WORK/start.pid" true ok stop
+kill "$LIVE_PID" 2>/dev/null; LIVE_PID=""
+unset FAKE_SPAWNED_FLAG FAKE_DAEMON_PID KEYRING_DBUS_MONITOR_PID_FILE KEYRING_DBUS_PROFILE KEYRING_DAEMON_LOG
+
 # --- 8. runner: keyring-lost label, no Playwright on a dead store, no extra attempt ---
 # The real runner in a sandbox, with stand-ins for the app, Playwright, cargo,
 # and keyring-attempt.sh. The keyring stand-in's `check` answers from a queue:
@@ -202,6 +356,7 @@ printf '%s\n' fail:step-a2 pass fail:step-c1 pass > "$SB/plan/playwright"
 cat > "$SB/scripts/ci/keyring-attempt.sh" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$SANDBOX/plan/keyring-calls"
+echo "${1:-} log=${KEYRING_DAEMON_LOG:-} profile=${KEYRING_DBUS_PROFILE:-}" >> "$SANDBOX/plan/keyring-env"
 case "${1:-}" in
   start|stop) exit 0 ;;
   check)
@@ -282,6 +437,49 @@ else
     bad "runner: check runs before and after Playwright with the attempt's evidence path, and stop runs once per attempt"
     sed 's/^/    /' "$SB/plan/keyring-calls" 2>/dev/null
   fi
+
+  # #740 PR 1: the per-attempt log and profile paths reach start, check, and stop
+  # (the two `check` calls used to run with the default log, so the evidence
+  # read an empty file).
+  for verb in start check stop; do
+    if grep -qxF "${verb} log=/tmp/keyring-daemon-zzk-a-attempt1.log profile=/tmp/dbus-profile-zzk-a-attempt1.txt" "$SB/plan/keyring-env" 2>/dev/null \
+       && grep -qxF "${verb} log=/tmp/keyring-daemon-zzk-a-attempt2.log profile=/tmp/dbus-profile-zzk-a-attempt2.txt" "$SB/plan/keyring-env" 2>/dev/null; then
+      ok "runner: '${verb}' gets this attempt's own KEYRING_DAEMON_LOG and KEYRING_DBUS_PROFILE"
+    else
+      bad "runner: '${verb}' gets this attempt's own KEYRING_DAEMON_LOG and KEYRING_DBUS_PROFILE"
+      grep "^${verb} " "$SB/plan/keyring-env" 2>/dev/null | sed 's/^/    /'
+    fi
+  done
+  # Follow-up 3: the message names the evidence file that IS on disk.
+  lost_line="$(grep 'zzk-a attempt 1 failed' <<<"$RUN_OUT")"
+  if has "$lost_line" "evidence kept: e2e/journeys-attempts/zzk-a/attempt1" && ! has "$lost_line" "none on disk"; then
+    ok "runner: a keyring-lost attempt whose only evidence is keyring-evidence.txt does not say 'none on disk'"
+  else
+    bad "runner: a keyring-lost attempt whose only evidence is keyring-evidence.txt does not say 'none on disk'"; sed 's/^/    /' <<<"$lost_line"
+  fi
+fi
+
+# --- 9. workflows keep the evidence (follow-up 4 and the profile) -----------------
+JY="$REPO_ROOT/.github/workflows/journeys.yml"
+E2E="$REPO_ROOT/.github/workflows/e2e-linux.yml"
+job_block() { awk -v j="  $1:" '$0 == j {on=1; print; next} on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {exit} on {print}' "$2"; }
+for job in publish bump-journeys; do
+  blk="$(job_block "$job" "$JY")"
+  if has "$blk" "e2e/journeys-attempts/" && has "$blk" "/tmp/keyring-daemon*.log" && has "$blk" "/tmp/dbus-profile-*.txt"; then
+    ok "journeys.yml: job '${job}' uploads e2e/journeys-attempts/, the daemon logs, and the dbus profiles"
+  else
+    bad "journeys.yml: job '${job}' uploads e2e/journeys-attempts/, the daemon logs, and the dbus profiles"
+  fi
+done
+if grep -qF "/tmp/dbus-profile-*.txt" "$E2E"; then
+  ok "e2e-linux.yml: the smoke job uploads the dbus profiles"
+else
+  bad "e2e-linux.yml: the smoke job uploads the dbus profiles"
+fi
+if grep -qF "direction 4" "$E2E" && grep -qF 'string "' "$E2E" && grep -qF "variant" "$E2E"; then
+  ok "e2e-linux.yml: the smoke keyring self-test proves the profile on a real daemon (ReadAlias line, no payload)"
+else
+  bad "e2e-linux.yml: the smoke keyring self-test proves the profile on a real daemon (ReadAlias line, no payload)"
 fi
 
 echo ""
