@@ -397,6 +397,14 @@ pub async fn ai_configure_and_save<R: tauri::Runtime>(
         }
     }
 
+    // #740 PR 3a: every write above succeeded (each failure returned early) and
+    // the DB lock is released. Only a call that saved a credential or an
+    // endpoint for one of the five runtimes changed a connection; `none`, or a
+    // save of only `simple_tier_model`, did not.
+    if provider != "none" && (api_key.is_some() || endpoint.is_some()) {
+        crate::connection_event::emit_connections_changed(&app, &provider);
+    }
+
     eprintln!(
         "[ai] Configured AND saved: {} / {}",
         provider,
@@ -882,7 +890,13 @@ pub fn ai_disconnect_runtime<R: tauri::Runtime>(
     db: State<'_, DbState>,
 ) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    ai_disconnect_runtime_impl(&runtime_type, &conn)
+    ai_disconnect_runtime_impl(&runtime_type, &conn)?;
+    drop(conn);
+    // #740 PR 3a: after a successful disconnect only (an unknown runtime or a
+    // failed step returned above). `runtime_type` is one of the five the impl
+    // accepts.
+    crate::connection_event::emit_connections_changed(&app, &runtime_type);
+    Ok(())
 }
 
 
@@ -1285,7 +1299,11 @@ pub fn save_venice_key<R: tauri::Runtime>(
     db: State<'_, DbState>,
 ) -> Result<(), String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    crate::ai::credential_migration::write_venice_key(&conn, &key)
+    crate::ai::credential_migration::write_venice_key(&conn, &key)?;
+    drop(conn);
+    // #740 PR 3a: after the key is stored.
+    crate::connection_event::emit_connections_changed(&app, "venice");
+    Ok(())
 }
 
 
@@ -1301,7 +1319,10 @@ pub fn venice_key_status(db: State<'_, DbState>) -> Result<Option<String>, Strin
 /// ADR-0065 D4: Remove Venice API key from keychain on disconnect.
 #[tauri::command]
 pub fn remove_venice_key<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
-    crate::ai::credential_migration::delete_venice_key()
+    crate::ai::credential_migration::delete_venice_key()?;
+    // #740 PR 3a: after the key is deleted.
+    crate::connection_event::emit_connections_changed(&app, "venice");
+    Ok(())
 }
 
 

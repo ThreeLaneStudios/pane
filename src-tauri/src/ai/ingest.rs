@@ -5830,7 +5830,7 @@ pub async fn reimport_oc_agents<R: tauri::Runtime>(
     // Lock is acquired inside the closure — never held across an await point.
     let db_arc = db.0.clone();
 
-    tokio::task::spawn_blocking(move || {
+    let names = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
         // Pre-read cert PEM before taking the lock to avoid re-entrant deadlock (#1350).
         let cert_pem = {
             let conn = db_arc.lock().map_err(|e| e.to_string())?;
@@ -5853,7 +5853,15 @@ pub async fn reimport_oc_agents<R: tauri::Runtime>(
         Ok(names)
     })
     .await
-    .map_err(|e| format!("[REIMPORT] spawn_blocking panicked: {:?}", e))?
+    .map_err(|e| format!("[REIMPORT] spawn_blocking panicked: {:?}", e))??;
+
+    // #740 PR 3a: `sync_re_import` has committed, and the DB lock was released
+    // when the closure returned. An empty gateway imports nothing, so nothing
+    // changed and nothing is sent.
+    if !names.is_empty() {
+        crate::connection_event::emit_connections_changed(&app, "openclaw");
+    }
+    Ok(names)
 }
 
 

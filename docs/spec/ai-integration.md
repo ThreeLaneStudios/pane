@@ -4838,6 +4838,38 @@ You can manage the user's workspace with these tools:
 - Log all actions to the audit trail
 ```
 
+
+---
+
+### 28.6 Connection-change event `pane-connections-changed` (#740)
+> **Status:** BUILT for the backend senders (#740 PR 3a). No listener yet; the chat sessions subscribe in #740 PR 3b.
+
+**What it is.** One app-internal Tauri event that says a provider connection really changed, so a screen that shows connection-derived state (the session read-only lock, §30.1.3 in `sessions.md`) can re-check `ai_list_runtime_connections` instead of reading it once. Sent from Rust only (`src-tauri/src/connection_event.rs`, `emit_connections_changed`). There is no DOM twin: the Rust commands are the only writers, so every caller, including a future raw `invoke`, is covered.
+
+**Payload.** Exactly one key:
+
+```json
+{ "runtime_type": "anthropic | openrouter | ollama | openclaw | venice" }
+```
+
+No key, token, masked value, endpoint URL, error text, or any other user content is ever added.
+
+**Senders.** Each sends once, only after the change has succeeded and is stored (the key-store write or delete returned, the DB transaction committed, the DB lock released). A call that fails sends nothing. A call that changes nothing sends nothing.
+
+| Command | Sends when | `runtime_type` |
+|---|---|---|
+| `ai_configure_and_save` | it returned `Ok` and saved a key, token, or endpoint (`api_key` or `endpoint` given). Not for `none`, and not for a save of only `simple_tier_model`. | the `provider` argument |
+| `ai_disconnect_runtime` | the disconnect returned `Ok` (OpenClaw and Venice also deactivated their agents) | the `runtime_type` argument |
+| `save_venice_key` | the key is stored | `venice` |
+| `remove_venice_key` | the key is deleted | `venice` |
+| `reimport_oc_agents` | the re-pair import committed and imported at least one agent (it reactivates the old OpenClaw agents) | `openclaw` |
+
+An OpenClaw re-pair therefore sends twice: once when `ai_configure_and_save` saves the token, and again when `reimport_oc_agents` reactivates the agents. A listener that checks after the first event still sees the agents inactive; the second event is the one that clears an `agent` lock.
+
+**Not an emit site, by decision.** `set_ai_setting` (generic settings command) can write the OpenClaw gateway token (its `api_key` branch) and the `endpoint` and `ollama_endpoint` keys that `connected` reads, but no app caller passes those keys; connections are saved through `ai_configure_and_save`. `update_agent` and `reactivate_agent` change an agent's `is_active` by a person's choice, which is the `agent` lock, not a connection change. Schema migrations run at launch, before any window listens. The test `connection_event::tests::test_every_connection_writer_emits_or_is_listed` scans `src-tauri/src` and fails when a function that changes a connection neither sends this event nor is on its policy list with a reason.
+
+**Why not `pane-data-changed`.** `syncStore.ts` turns every `pane-data-changed` into a queued sync push, and §34.1 of `data-refresh.md` closes that event's `entity_type` and `reason` lists. A connection is not a note, sheet, folder, project, or category.
+
 ---
 
 ## 29. Context Assembly - `build_context_prompt`

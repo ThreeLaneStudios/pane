@@ -31,10 +31,24 @@ pub struct ConnectionsChangedPayload<'a> {
 
 /// Send `pane-connections-changed` for `runtime_type`.
 ///
-/// #740 red-first stub: does nothing yet, so the tests below fail on
-/// "got 0 events". The real emit lands in the next commit.
+/// Call it only after the change has succeeded and is stored (the command's
+/// write path returned `Ok`), never on a failed or no-op call. Generic over
+/// `R: Runtime`, like `refresh_event::emit_data_changed`, so the commands that
+/// call it stay testable against `tauri::test::mock_app()`.
+///
+/// An emit failure is logged and otherwise ignored: the connection change
+/// itself already succeeded, and the command must still report that.
 pub fn emit_connections_changed<R: Runtime>(app: &tauri::AppHandle<R>, runtime_type: &str) {
-    let _ = (app, runtime_type);
+    eprintln!(
+        "[CONNECTION_EVENT] Emitting {}: runtime_type={}",
+        EVENT_CONNECTIONS_CHANGED, runtime_type
+    );
+    if let Err(e) = app.emit(EVENT_CONNECTIONS_CHANGED, ConnectionsChangedPayload { runtime_type }) {
+        eprintln!(
+            "[CONNECTION_EVENT] Failed to emit {} for runtime_type={}: {}",
+            EVENT_CONNECTIONS_CHANGED, runtime_type, e
+        );
+    }
 }
 
 /// Source scanner behind `test_every_connection_writer_emits_or_is_listed`.
