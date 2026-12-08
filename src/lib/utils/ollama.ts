@@ -36,3 +36,21 @@ export function normalizeOllamaEndpoint(raw: string): string {
   url = url.replace(/\/$/, '');
   return url;
 }
+
+/**
+ * Wording for a server that answers but is not Ollama (#756). One place, so
+ * every screen says the same thing.
+ */
+export const NOT_OLLAMA_HEADLINE = 'This is not Ollama';
+
+/** One-line body. `looksOpenAi` is the probe's `looks_openai_compatible`. */
+export function notOllamaBody(endpoint: string, looksOpenAi: boolean): string {
+  return looksOpenAi
+    ? `${endpoint} answered as an OpenAI-style server, like llama.cpp or LM Studio. For local models, Pane needs Ollama for now.`
+    : `${endpoint} answered, but not as Ollama. Check the address and port.`;
+}
+
+/** Shown when Save or Add Provider refuses an address the probe says is not Ollama. */
+export function notOllamaNotSavedMessage(endpoint: string, looksOpenAi: boolean): string {
+  return `Not saved. ${notOllamaBody(endpoint, looksOpenAi)}`;
+}

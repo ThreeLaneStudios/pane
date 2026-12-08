@@ -462,6 +462,7 @@ Local probe path. No auth surface, no key-entry screen.
 | 200, `models: []` | "No models installed" empty state (sub-task #36): Pane-hosted help with the `ollama pull <name>` command and a link to ollama.com/library |
 | Connection refused (Ollama not running, or not installed) | Custom-endpoint screen (Step 3) plus "[Help with Ollama →]" link to install help (sub-task #37) |
 | `/api/version` 200, `/api/tags` non-200 or unparseable (`tags_failed`) | Custom-endpoint screen (Step 3), copy: "Found Ollama but couldn't list models — check endpoint or retry" |
+| Something answers, but not like Ollama (`not_ollama`, #756): `/api/version` is not an Ollama answer and `/api/tags` is a 4xx, is not JSON, or has no `models` array | Custom-endpoint screen (Step 3) in its not-Ollama state. Headline "This is not Ollama". Body, when `GET /v1/models` answered an OpenAI-style list (`looks_openai_compatible`): "{endpoint} answered as an OpenAI-style server, like llama.cpp or LM Studio. For local models, Pane needs Ollama for now." Otherwise: "{endpoint} answered, but not as Ollama. Check the address and port." Buttons: Try again, Choose another provider, Back. Nothing is saved. |
 
 The IPv6-vs-IPv4 dual-stack pattern observed in Reed's capture (IPv6 refused, IPv4 connected) is normal and not a probe failure — the probe only fails if both fail.
 
@@ -477,6 +478,8 @@ Endpoint URL
 
 [Try again]   [Custom endpoint]   [Help with Ollama]   [Back]
 ```
+
+In the `not_ollama` state the headline above replaces the "Couldn't find Ollama" line and the body shows under it. The wording lives once, in `src/lib/utils/ollama.ts`, and Settings and Add Provider use the same strings.
 
 URL field auto-prepends `http://` and `:11434` if missing (sub-task #34). On Continue, probe the custom endpoint; on success, route to Step 2.
 

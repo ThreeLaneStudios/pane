@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Ollama: if the address you enter belongs to a different kind of server, such as llama.cpp or LM Studio, Pane now says "This is not Ollama" in onboarding, Settings, and Add Provider, instead of "Found Ollama but couldn't list models". Settings Save and Add Provider no longer save an address that answers but is not Ollama. An address that is switched off still saves. (#756)
 - Linux: Pane now turns off WebKitGTK's DMABUF renderer by default, which fixes a white window at launch on some graphics setups. If you set `WEBKIT_DISABLE_DMABUF_RENDERER` yourself, Pane leaves your value alone. (#756)
 - Pane now shows a plain "Something went wrong" screen with a Reload button when a screen fails to draw, instead of a blank white window. (#756)
 - Chat: if your chat showed "disconnected" and you then reconnect that provider in Settings, the chat now unlocks on its own, as the notice already said. This covers Home and project chats, including an OpenClaw re-pair. A chat also locks if its provider is disconnected. (#740)
