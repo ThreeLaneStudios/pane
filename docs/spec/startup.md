@@ -243,7 +243,7 @@ must look for on install") — the one thing no agent here can verify:
 
 ## 8a. Linux graphics default (#756)
 
-On Linux, `main()` sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` as its first statement, before Tauri or WebKit initialise, unless the user already set that variable to any value (including `0` or an empty string). WebKitGTK's DMABUF renderer can paint a white window on some graphics stacks. This is the fix Tauri documents at https://v2.tauri.app/develop/debug/linux-graphics. The decision is made by a pure helper that takes an env-getter, so it is unit tested. `WEBKIT_DISABLE_COMPOSITING_MODE` is not set (higher CPU cost, reserved for a later safe mode). macOS and Windows are unchanged. CI runs under Xvfb with software rendering, so only a real Ubuntu desktop can show the white window is gone.
+On Linux, `main()` sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` as its first statement, before Tauri or WebKit initialise, unless the user already set that variable to any value (including `0` or an empty string). WebKitGTK's DMABUF renderer can paint a white window on some graphics stacks. This is the fix Tauri documents at https://v2.tauri.app/develop/debug/linux-graphics. The decision is made by a pure helper (`src-tauri/src/linux_graphics.rs`) that takes an env-getter, so it is unit tested. `WEBKIT_DISABLE_COMPOSITING_MODE` is not set (higher CPU cost, reserved for a later safe mode). macOS and Windows are unchanged. CI runs under Xvfb with software rendering, so only a real Ubuntu desktop can show the white window is gone.
 
 ## 9. Cross-references
 
