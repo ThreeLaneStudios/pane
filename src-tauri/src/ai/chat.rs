@@ -7767,6 +7767,457 @@ mod proactive_turn_tests_3050_pr4 {
     }
 }
 
+/// §41.7, build PR 4a (#553): the background-job gate on
+/// `connection_tool_call`, driven through the REAL `run_agent_loop`. A
+/// "background job" is `TurnOrigin::Job` (`ToolPolicy::proactive`), the
+/// same definition `check_proactive_tool_policy` already uses.
+///
+/// The connected service is a plain TCP listener that counts every
+/// connection it accepts and closes it at once. A refused call must leave
+/// that count at zero (decided before any network call). An allowed call
+/// must reach it (count above zero), which proves the gate let it through;
+/// the TLS handshake then fails, so the call itself ends as an error.
+#[cfg(test)]
+mod connection_job_gate_tests_553_4a {
+    use super::*;
+    use tauri::Listener;
+
+    const JG_PANE_NAME: &str = "linear__save_issue";
+    const JG_SESSION: &str = "test-session-job-gate";
+    const JG_JOB_ID: &str = "job-jg-1";
+    const ACTS_REFUSAL: &str = "Needs your OK: background jobs are not allowed to act on Linear yet.";
+    const DELETES_REFUSAL: &str = "Needs your OK: linear__save_issue deletes on Linear.";
+
+    fn jg_test_message(text: &str) -> ChatMessage {
+        ChatMessage {
+            role: "user".to_string(),
+            content: text.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: None,
+        }
+    }
+
+    fn jg_tool_call_body() -> String {
+        format!(
+            r#"{{"model":"test-model","message":{{"role":"assistant","content":"","tool_calls":[{{"function":{{"name":"connection_tool_call","arguments":{{"tool":"{}","arguments":{{"title":"Pane consent test"}}}}}}}}]}},"done":true}}
+"#,
+            JG_PANE_NAME
+        )
+    }
+
+    fn jg_plain_text_body() -> &'static str {
+        "{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}\n"
+    }
+
+    /// The mock connected service: counts accepted TCP connections.
+    fn jg_counting_service() -> (String, String, Arc<AtomicU64>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock service");
+        let port = listener.local_addr().expect("mock service addr").port();
+        let count = Arc::new(AtomicU64::new(0));
+        let count_for_thread = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                count_for_thread.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let origin = format!("https://127.0.0.1:{}", port);
+        (format!("{}/mcp", origin), origin, count)
+    }
+
+    struct JgSetup<'a> {
+        label: &'a str,
+        jobs_may_act: i64,
+        seed_connection_row: bool,
+        turn_origin: TurnOrigin,
+        context: Option<serde_json::Value>,
+        openclaw: bool,
+    }
+
+    struct JgOutcome {
+        tool_results: Vec<String>,
+        service_connections: u64,
+        usage: Vec<(String, Option<String>, Option<String>, Option<String>)>,
+    }
+
+    fn jg_job_context() -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "sessionId": JG_SESSION, "dispatchAgentId": "test-agent", "ownJobId": JG_JOB_ID }))
+    }
+
+    async fn jg_run(setup: JgSetup<'_>) -> JgOutcome {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        let db = DbState::new(conn);
+
+        let (service_url, service_origin, service_connections) = jg_counting_service();
+        {
+            let conn = db.0.lock().unwrap();
+            if setup.seed_connection_row {
+                conn.execute(
+                    "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act)
+                     VALUES ('conn-jg', 'Linear', 'linear', 'mcp_http', ?1, ?2, 'none', 1, 'connected', ?3)",
+                    rusqlite::params![service_url, service_origin, setup.jobs_may_act],
+                )
+                .expect("seed connection");
+            }
+            conn.execute(
+                "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled)
+                 VALUES ('conn-jg', 'save_issue', ?1, 'Create or update an issue', '{}', ?2, 'service', 1)",
+                rusqlite::params![JG_PANE_NAME, setup.label],
+            )
+            .expect("seed tool");
+        }
+
+        let call_count = Arc::new(AtomicU64::new(0));
+        let call_count_for_mock = call_count.clone();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| {
+                let n = call_count_for_mock.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    w.write_all(jg_tool_call_body().as_bytes())
+                } else {
+                    w.write_all(jg_plain_text_body().as_bytes())
+                }
+            })
+            .expect(2)
+            .create_async()
+            .await;
+
+        let app = tauri::test::mock_app();
+        app.manage(crate::ai::mcp_oauth::OAuthRefreshState::default());
+        let endpoint = server.url();
+
+        let done_payloads: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let done_payloads_for_listener = done_payloads.clone();
+        app.listen("ai-stream-chunk", move |event| {
+            let payload: serde_json::Value =
+                serde_json::from_str(event.payload()).expect("ai-stream-chunk payload must be valid JSON");
+            if payload.get("done").and_then(|v| v.as_bool()) == Some(true) {
+                done_payloads_for_listener.lock().unwrap().push(payload);
+            }
+        });
+
+        let inputs = AgentLoopInputs {
+            app_handle: app.handle().clone(),
+            sid: "test-job-gate".to_string(),
+            db_clone: DbState(db.0.clone()),
+            context_clone: setup.context,
+            provider_for_streaming: AiProvider::Ollama { endpoint: endpoint.clone() },
+            has_override: false,
+            primary_provider: AiProvider::Ollama { endpoint },
+            model: "test-model".to_string(),
+            api_key: String::new(),
+            openclaw_base_url: None,
+            thread_id: "test-job-gate-thread".to_string(),
+            is_compaction: false,
+            dispatch_runtime_ref: None,
+            dispatch_runtime_type: if setup.openclaw { "openclaw" } else { "ollama" }.to_string(),
+            dispatch_agent_id_for_writeback: "test-agent".to_string(),
+            dispatch_agent_id_for_done: "test-agent".to_string(),
+            dispatch_agent_name_for_done: Some("Test Agent".to_string()),
+            offered_tool_names: ["connection_tool_call".to_string()].into_iter().collect(),
+            max_tool_iterations: 20,
+            idle_timeout_seconds: 300,
+            full_messages: vec![jg_test_message("create the Linear issue")],
+            tools: vec![],
+            own_turn_session_id: JG_SESSION.to_string(),
+            own_turn_is_openclaw: setup.openclaw,
+            turn_origin: setup.turn_origin,
+            continue_policy: Some(ContinuePolicy { ceiling_remaining: 200 }),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        run_agent_loop(inputs).await;
+        mock.assert_async().await;
+
+        let tool_results = done_payloads
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|p| p.get("tool_results").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|v| v.as_str().unwrap_or_default().to_string())
+            .collect();
+
+        let usage = {
+            let conn = db.0.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT outcome, job_id, session_id, agent_id FROM connection_usage_log ORDER BY id")
+                .unwrap();
+            let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+
+        JgOutcome { tool_results, service_connections: service_connections.load(Ordering::SeqCst), usage }
+    }
+
+    fn assert_refused_before_network(out: &JgOutcome, expected: &str) {
+        assert_eq!(
+            out.tool_results,
+            vec![format!("❌ {}", expected)],
+            "the job's call must be refused with the exact §41.7 string"
+        );
+        assert_eq!(
+            out.service_connections, 0,
+            "a refused job call must be decided before any network call: the mock service saw a connection"
+        );
+    }
+
+    fn assert_allowed_reached_network(out: &JgOutcome) {
+        assert!(
+            out.service_connections > 0,
+            "an allowed call must reach the service; it was stopped before the network. Results: {:?}",
+            out.tool_results
+        );
+        assert!(
+            !out.tool_results.iter().any(|r| r.contains("Needs your OK")),
+            "an allowed call must not be refused by the job gate, got: {:?}",
+            out.tool_results
+        );
+    }
+
+    #[tokio::test]
+    async fn job_turn_reads_tool_is_allowed() {
+        let out = jg_run(JgSetup {
+            label: "reads",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_allowed_reached_network(&out);
+    }
+
+    #[tokio::test]
+    async fn job_turn_acts_tool_with_switch_off_is_refused_before_network() {
+        let out = jg_run(JgSetup {
+            label: "acts",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_refused_before_network(&out, ACTS_REFUSAL);
+    }
+
+    #[tokio::test]
+    async fn job_turn_acts_tool_with_switch_on_is_allowed() {
+        let out = jg_run(JgSetup {
+            label: "acts",
+            jobs_may_act: 1,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_allowed_reached_network(&out);
+    }
+
+    #[tokio::test]
+    async fn job_turn_deletes_tool_with_switch_on_is_refused_before_network() {
+        let out = jg_run(JgSetup {
+            label: "deletes",
+            jobs_may_act: 1,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_refused_before_network(&out, DELETES_REFUSAL);
+    }
+
+    #[tokio::test]
+    async fn job_turn_deletes_tool_with_switch_off_is_refused_before_network() {
+        let out = jg_run(JgSetup {
+            label: "deletes",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_refused_before_network(&out, DELETES_REFUSAL);
+    }
+
+    /// Fail closed: a label that is not one of the three is refused, even
+    /// with the switch on.
+    #[tokio::test]
+    async fn job_turn_unknown_label_is_refused_before_network() {
+        let out = jg_run(JgSetup {
+            label: "bogus",
+            jobs_may_act: 1,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_refused_before_network(&out, ACTS_REFUSAL);
+    }
+
+    /// Fail closed: the tool row exists but its connection row does not
+    /// (foreign keys are off, ruling 5.3). The call is refused and nothing
+    /// reaches the network.
+    #[tokio::test]
+    async fn job_turn_with_missing_connection_row_is_refused_before_network() {
+        let out = jg_run(JgSetup {
+            label: "acts",
+            jobs_may_act: 1,
+            seed_connection_row: false,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_eq!(out.service_connections, 0, "a call with no connection row must never reach the network");
+        assert_eq!(out.tool_results.len(), 1, "one tool result, got: {:?}", out.tool_results);
+        assert!(out.tool_results[0].starts_with("❌"), "the call must be refused, got: {:?}", out.tool_results);
+    }
+
+    /// The gate keys on the turn's origin, never on `ownJobId`: a job turn
+    /// whose context carries no job id is still refused.
+    #[tokio::test]
+    async fn job_turn_without_own_job_id_is_still_refused() {
+        let out = jg_run(JgSetup {
+            label: "acts",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: None,
+            openclaw: false,
+        })
+        .await;
+        assert_refused_before_network(&out, ACTS_REFUSAL);
+    }
+
+    /// Chat (a user-present turn) is unchanged: no job gate (Matt's ruling).
+    #[tokio::test]
+    async fn interactive_turn_deletes_tool_is_still_allowed() {
+        let out = jg_run(JgSetup {
+            label: "deletes",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::User,
+            context: None,
+            openclaw: false,
+        })
+        .await;
+        assert_allowed_reached_network(&out);
+    }
+
+    #[tokio::test]
+    async fn interactive_turn_acts_tool_with_switch_off_is_still_allowed() {
+        let out = jg_run(JgSetup {
+            label: "acts",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::User,
+            context: None,
+            openclaw: false,
+        })
+        .await;
+        assert_allowed_reached_network(&out);
+    }
+
+    /// §41.11 OpenClaw: the job cases pass on an OpenClaw-tagged dispatch.
+    #[tokio::test]
+    async fn openclaw_job_turn_acts_off_and_deletes_are_refused_reads_allowed() {
+        let acts = jg_run(JgSetup {
+            label: "acts",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: true,
+        })
+        .await;
+        assert_refused_before_network(&acts, ACTS_REFUSAL);
+
+        let deletes = jg_run(JgSetup {
+            label: "deletes",
+            jobs_may_act: 1,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: true,
+        })
+        .await;
+        assert_refused_before_network(&deletes, DELETES_REFUSAL);
+
+        let reads = jg_run(JgSetup {
+            label: "reads",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: true,
+        })
+        .await;
+        assert_allowed_reached_network(&reads);
+    }
+
+    /// §41.2 usage log: a refused job call is recorded as `refused` with
+    /// the job's own id, session, and agent.
+    #[tokio::test]
+    async fn refused_job_call_is_logged_as_refused_with_the_job_id() {
+        let out = jg_run(JgSetup {
+            label: "acts",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_eq!(
+            out.usage,
+            vec![(
+                "refused".to_string(),
+                Some(JG_JOB_ID.to_string()),
+                Some(JG_SESSION.to_string()),
+                Some("test-agent".to_string())
+            )],
+            "one usage row: refused, with the job id"
+        );
+    }
+
+    /// An allowed job call's usage row carries the job id too.
+    #[tokio::test]
+    async fn allowed_job_call_usage_row_carries_the_job_id() {
+        let out = jg_run(JgSetup {
+            label: "reads",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_eq!(out.usage.len(), 1, "one usage row, got: {:?}", out.usage);
+        assert_eq!(out.usage[0].1.as_deref(), Some(JG_JOB_ID), "the usage row must carry the job id");
+        assert_ne!(out.usage[0].0, "refused", "a reads call in a job is not refused");
+    }
+}
+
 /// §39.4 / #3161 PR 2: `max_images_per_turn`. Real `run_agent_loop` harness,
 /// same pattern `proactive_turn_tests_3050_pr4` above already established
 /// (mocked Ollama-shaped `/api/chat`, `EventCapture` via a real
