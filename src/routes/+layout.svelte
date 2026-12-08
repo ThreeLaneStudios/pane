@@ -6,6 +6,8 @@
   // visible change; migrating launch: shows "Updating Pane… don't quit"
   // with real progress until the background migration finishes).
   import UpdatingScreen from '$lib/components/UpdatingScreen.svelte';
+  // #756 A1: fallback shown when a screen throws while drawing.
+  import AppErrorScreen from '$lib/components/AppErrorScreen.svelte';
   import { onMount } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   
@@ -39,10 +41,16 @@
   </div>
 {/if}
 
-<UpdateBar />
-<UpdatingScreen>
-  {@render children()}
-</UpdatingScreen>
+<!-- #756 A1: without a boundary, a throw while drawing blanks the whole window. -->
+<svelte:boundary onerror={(e) => console.error('[UI] Screen failed to draw:', e)}>
+  <UpdateBar />
+  <UpdatingScreen>
+    {@render children()}
+  </UpdatingScreen>
+  {#snippet failed(error)}
+    <AppErrorScreen {error} />
+  {/snippet}
+</svelte:boundary>
 
 <style>
   .sync-failure-banner {
