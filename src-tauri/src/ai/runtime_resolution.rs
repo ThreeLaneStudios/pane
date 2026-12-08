@@ -207,6 +207,15 @@ pub(crate) fn build_provider_for_runtime_type_from_snapshot(
     }
 }
 
+/// #740 RED STUB: replaced by the real status-reporting build in the fix commit.
+pub(crate) fn build_provider_for_runtime_type_from_snapshot_with_status(
+    snapshot: &RuntimeSettingsSnapshot,
+    runtime_type: &str,
+    runtime_ref: Option<&str>,
+) -> (Result<AiProvider, String>, bool) {
+    (build_provider_for_runtime_type_from_snapshot(snapshot, runtime_type, runtime_ref), false)
+}
+
 /// Resolve the full runtime config for a specific agent id.
 ///
 /// Shared plumbing for both session-based and default-agent resolution
@@ -1028,6 +1037,75 @@ mod tests {
             let err = build_provider_for_runtime_type(&conn, "ollama", None)
                 .expect_err("an active ollama agent existing does not imply connected — only ollama_endpoint does");
             assert_eq!(err, "No Ollama connection configured");
+        }
+    }
+
+    // ── #740: a key-store read failure is reported, not collapsed into "no key" ──
+    mod credential_read_status_740_tests {
+        use super::*;
+        use crate::ai::credential_migration::{
+            KEYCHAIN_ACCOUNT_ANTHROPIC_KEY, KEYCHAIN_ACCOUNT_GATEWAY_TOKEN,
+            KEYCHAIN_ACCOUNT_OPENROUTER_KEY, KEYCHAIN_ACCOUNT_VENICE_KEY,
+        };
+        use crate::keychain::test_support::KeychainGuard;
+        use crate::keychain::{KeychainFailureMode, MockKeychain};
+        use serial_test::serial;
+
+        /// Every keychain-backed runtime type and its account. Ollama has no keychain slot.
+        const KEYCHAIN_BACKED: [(&str, &str); 4] = [
+            ("anthropic", KEYCHAIN_ACCOUNT_ANTHROPIC_KEY),
+            ("openrouter", KEYCHAIN_ACCOUNT_OPENROUTER_KEY),
+            ("openclaw", KEYCHAIN_ACCOUNT_GATEWAY_TOKEN),
+            ("venice", KEYCHAIN_ACCOUNT_VENICE_KEY),
+        ];
+
+        /// A read error reports `credential_read_failed = true`, keeps `Err`, and keeps
+        /// the exact error text the plain builder returns (no wording change).
+        #[test]
+        #[serial(keychain_override)]
+        fn read_error_sets_credential_read_failed_for_every_keychain_runtime() {
+            for (rt, account) in KEYCHAIN_BACKED {
+                let mock = MockKeychain::new();
+                mock.fail_get_for(account, KeychainFailureMode::Error("simulated key store failure".to_string()));
+                let _kc = KeychainGuard::set_with(Box::new(mock));
+                let conn = make_test_conn();
+                crate::database::set_ai_setting(&conn, "endpoint", "http://100.64.1.2:18789").unwrap();
+                let snapshot = RuntimeSettingsSnapshot::capture(&conn);
+
+                let (result, failed) = build_provider_for_runtime_type_from_snapshot_with_status(&snapshot, rt, None);
+                let plain = build_provider_for_runtime_type_from_snapshot(&snapshot, rt, None);
+                assert!(result.is_err(), "{}: a failed read must not build a provider", rt);
+                assert!(failed, "{}: a key-store read error must set credential_read_failed", rt);
+                assert_eq!(result.err(), plain.err(), "{}: error text must match the plain builder", rt);
+            }
+        }
+
+        /// No key saved reports `credential_read_failed = false` for every runtime type.
+        #[test]
+        #[serial(keychain_override)]
+        fn absent_key_does_not_set_credential_read_failed() {
+            let _kc = KeychainGuard::set();
+            let conn = make_test_conn();
+            crate::database::set_ai_setting(&conn, "endpoint", "http://100.64.1.2:18789").unwrap();
+            let snapshot = RuntimeSettingsSnapshot::capture(&conn);
+            for rt in ["anthropic", "openrouter", "openclaw", "venice", "ollama"] {
+                let (result, failed) = build_provider_for_runtime_type_from_snapshot_with_status(&snapshot, rt, None);
+                assert!(result.is_err(), "{}: nothing configured must not build", rt);
+                assert!(!failed, "{}: a genuine absence must not set credential_read_failed", rt);
+            }
+        }
+
+        /// A present key builds and reports `credential_read_failed = false`.
+        #[test]
+        #[serial(keychain_override)]
+        fn present_key_builds_without_read_failure() {
+            let _kc = KeychainGuard::set();
+            let conn = make_test_conn();
+            crate::ai::credential_migration::write_provider_key(&conn, "openrouter", "sk-or-740-present").unwrap();
+            let snapshot = RuntimeSettingsSnapshot::capture(&conn);
+            let (result, failed) = build_provider_for_runtime_type_from_snapshot_with_status(&snapshot, "openrouter", None);
+            assert!(matches!(result, Ok(AiProvider::OpenRouter { .. })), "a readable key must build");
+            assert!(!failed);
         }
     }
 }

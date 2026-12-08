@@ -508,6 +508,11 @@ pub struct RuntimeConnectionInfo {
     /// this install. The frontend's three-state `cardStatus` derivation uses THIS field
     /// (not `connected`) to decide grey vs. green/red — see ProviderConnectionCard.svelte.
     pub configured_this_install: bool,
+    /// #740: true only when this runtime's key-store read failed (the OS key store
+    /// returned an error, the read timed out, or it panicked), so the app cannot tell
+    /// whether credentials exist. False for a genuine "no key saved". Does not change
+    /// `connected`, which stays false whenever no provider could be built.
+    pub status_unknown: bool,
     /// Read-only roster — every active agent whose `runtime_type` matches this card.
     pub agents: Vec<RuntimeRosterAgent>,
 }
@@ -686,6 +691,7 @@ fn build_runtime_connection_info(rt: &str, db_phase: &RuntimeConnectionsDbPhase)
         endpoint,
         error,
         configured_this_install,
+        status_unknown: false,
         agents,
     }
 }
@@ -707,6 +713,7 @@ fn runtime_connection_info_unavailable(
         endpoint: None,
         error: Some(error),
         configured_this_install: db_phase.configured_markers.get(rt).copied().unwrap_or(false),
+        status_unknown: false,
         agents: agents_for_runtime(&db_phase.rows, rt),
     }
 }
@@ -724,11 +731,27 @@ async fn resolve_runtime_connection_info_with_timeout(
     db_phase: RuntimeConnectionsDbPhase,
 ) -> RuntimeConnectionInfo {
     let fallback_db_phase = db_phase.clone();
-    match tokio::time::timeout(
-        KEYCHAIN_READ_TIMEOUT,
-        tokio::task::spawn_blocking(move || build_runtime_connection_info(rt, &db_phase)),
-    )
+    resolve_runtime_connection_info_bounded(rt, fallback_db_phase, KEYCHAIN_READ_TIMEOUT, move || {
+        build_runtime_connection_info(rt, &db_phase)
+    })
     .await
+}
+
+
+/// The body of `resolve_runtime_connection_info_with_timeout`, with the time budget and
+/// the blocking build step passed in (#740) so the panic and timeout fallbacks can be
+/// exercised directly by tests. Production always passes `KEYCHAIN_READ_TIMEOUT` and
+/// `build_runtime_connection_info`.
+async fn resolve_runtime_connection_info_bounded<F>(
+    rt: &'static str,
+    fallback_db_phase: RuntimeConnectionsDbPhase,
+    budget: Duration,
+    build: F,
+) -> RuntimeConnectionInfo
+where
+    F: FnOnce() -> RuntimeConnectionInfo + Send + 'static,
+{
+    match tokio::time::timeout(budget, tokio::task::spawn_blocking(build)).await
     {
         Ok(Ok(info)) => info,
         Ok(Err(join_err)) => {
@@ -746,7 +769,7 @@ async fn resolve_runtime_connection_info_with_timeout(
             eprintln!(
                 "[AI_LIST_RUNTIME_CONNECTIONS] keychain read timed out after {}s for '{}' (#2673 D26) — \
                  the OS keychain may be waiting on an authorization prompt, db.0 was NOT held during this read",
-                KEYCHAIN_READ_TIMEOUT.as_secs(),
+                budget.as_secs(),
                 rt
             );
             runtime_connection_info_unavailable(
@@ -755,7 +778,7 @@ async fn resolve_runtime_connection_info_with_timeout(
                 format!(
                     "Keychain read timed out after {}s — the OS keychain may be waiting on an \
                      authorization prompt. Try again, or check Keychain Access.",
-                    KEYCHAIN_READ_TIMEOUT.as_secs()
+                    budget.as_secs()
                 ),
             )
         }
@@ -2568,6 +2591,195 @@ mod d26_keychain_lock_decoupling_tests {
     }
 }
 
+
+/// #740 PR 1: `status_unknown` on `RuntimeConnectionInfo`. A key-store read that fails
+/// (read error, timeout, or panic) must say "unknown" instead of looking exactly like
+/// "no key saved". `connected` keeps its meaning in every case. Driven through the real
+/// async `#[tauri::command]` handler with `MockKeychain` failure injection.
+#[cfg(test)]
+mod status_unknown_740_tests {
+    use super::*;
+    use crate::ai::credential_migration::{
+        KEYCHAIN_ACCOUNT_ANTHROPIC_KEY, KEYCHAIN_ACCOUNT_GATEWAY_TOKEN,
+        KEYCHAIN_ACCOUNT_OPENROUTER_KEY, KEYCHAIN_ACCOUNT_VENICE_KEY,
+    };
+    use crate::database::DbState;
+    use crate::keychain::test_support::KeychainGuard;
+    use crate::keychain::{KeychainFailureMode, MockKeychain};
+    use serial_test::serial;
+    use tauri::Manager;
+
+    static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn setup() -> tauri::App<tauri::test::MockRuntime> {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app
+    }
+
+    fn card<'a>(out: &'a [RuntimeConnectionInfo], rt: &str) -> &'a RuntimeConnectionInfo {
+        out.iter().find(|c| c.runtime_type == rt).expect("card present")
+    }
+
+    /// (a) A key-store READ ERROR on OpenRouter: `connected:false` (unchanged) AND
+    /// `status_unknown:true`. The `error` text is unchanged too.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn read_error_reports_status_unknown_and_keeps_connected_false() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = MockKeychain::new();
+        mock.fail_get_for(
+            KEYCHAIN_ACCOUNT_OPENROUTER_KEY,
+            KeychainFailureMode::Error("simulated key store failure".to_string()),
+        );
+        let _kc = KeychainGuard::set_with(Box::new(mock));
+        let app = setup();
+
+        let out = ai_list_runtime_connections(app.state::<DbState>()).await.expect("command must succeed");
+        let openrouter = card(&out, "openrouter");
+        assert!(!openrouter.connected, "connected keeps its meaning: no provider built, so false");
+        assert!(openrouter.status_unknown, "a key-store read error must report status_unknown:true");
+        assert_eq!(
+            openrouter.error.as_deref(),
+            Some("No OpenRouter API key configured. Set it up in Settings → AI."),
+            "no wording change in this PR"
+        );
+    }
+
+    /// (a, every provider) The same holds for every keychain-backed runtime type, and a
+    /// failure on one card never marks another card unknown.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn read_error_reports_status_unknown_for_every_keychain_runtime() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        for (rt, account) in [
+            ("anthropic", KEYCHAIN_ACCOUNT_ANTHROPIC_KEY),
+            ("openrouter", KEYCHAIN_ACCOUNT_OPENROUTER_KEY),
+            ("openclaw", KEYCHAIN_ACCOUNT_GATEWAY_TOKEN),
+            ("venice", KEYCHAIN_ACCOUNT_VENICE_KEY),
+        ] {
+            let mock = MockKeychain::new();
+            mock.fail_get_for(account, KeychainFailureMode::Error("simulated key store failure".to_string()));
+            let _kc = KeychainGuard::set_with(Box::new(mock));
+            let app = setup();
+
+            let out = ai_list_runtime_connections(app.state::<DbState>()).await.expect("command must succeed");
+            for c in &out {
+                if c.runtime_type == rt {
+                    assert!(!c.connected, "{}: connected stays false on a failed read", rt);
+                    assert!(c.status_unknown, "{}: a key-store read error must report status_unknown:true", rt);
+                } else {
+                    assert!(
+                        !c.status_unknown,
+                        "{}: must not be unknown when only {}'s read failed",
+                        c.runtime_type, rt
+                    );
+                }
+            }
+        }
+    }
+
+    /// (b) No key saved, and a `SilentMiss` (`Ok(None)`): `connected:false`,
+    /// `status_unknown:false`, on every card.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn missing_key_reports_disconnected_not_unknown() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = MockKeychain::new();
+        mock.fail_get_for(KEYCHAIN_ACCOUNT_OPENROUTER_KEY, KeychainFailureMode::SilentMiss);
+        let _kc = KeychainGuard::set_with(Box::new(mock));
+        let app = setup();
+
+        let out = ai_list_runtime_connections(app.state::<DbState>()).await.expect("command must succeed");
+        assert_eq!(out.len(), 5);
+        for c in &out {
+            assert!(!c.connected, "{}: nothing saved, so not connected", c.runtime_type);
+            assert!(!c.status_unknown, "{}: a genuine absence must not be unknown", c.runtime_type);
+        }
+    }
+
+    /// (c) A present, readable key: `connected:true`, `status_unknown:false`.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn present_key_reports_connected_not_unknown() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _kc = KeychainGuard::set();
+        let app = setup();
+        {
+            let db_state = app.state::<DbState>();
+            let conn = db_state.0.lock().unwrap();
+            crate::ai::credential_migration::write_provider_key(&conn, "openrouter", "sk-or-740-present").unwrap();
+        }
+
+        let out = ai_list_runtime_connections(app.state::<DbState>()).await.expect("command must succeed");
+        let openrouter = card(&out, "openrouter");
+        assert!(openrouter.connected);
+        assert!(!openrouter.status_unknown);
+    }
+
+    /// (d) A read that hangs past `KEYCHAIN_READ_TIMEOUT`: `connected:false`,
+    /// `status_unknown:true`. Runs through the real handler, so it takes the real 5s budget.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn timed_out_read_reports_status_unknown() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = MockKeychain::new();
+        mock.fail_get_for(
+            KEYCHAIN_ACCOUNT_OPENROUTER_KEY,
+            KeychainFailureMode::Hang(Duration::from_secs(8)),
+        );
+        let _kc = KeychainGuard::set_with(Box::new(mock));
+        let app = setup();
+
+        let out = ai_list_runtime_connections(app.state::<DbState>()).await.expect("command must succeed");
+        let openrouter = card(&out, "openrouter");
+        assert!(
+            openrouter.error.as_deref().unwrap_or("").contains("timed out"),
+            "precondition: the timeout fallback fired, got {:?}",
+            openrouter.error
+        );
+        assert!(!openrouter.connected);
+        assert!(openrouter.status_unknown, "a timed-out read must report status_unknown:true");
+    }
+
+    /// (e) A read that panics: `connected:false`, `status_unknown:true`. `MockKeychain`
+    /// has no panic mode, so this drives the same production fallback the command uses
+    /// (`resolve_runtime_connection_info_bounded`, which `ai_list_runtime_connections`
+    /// reaches via `resolve_runtime_connection_info_with_timeout`) with a build step that
+    /// panics inside `spawn_blocking`.
+    #[tokio::test]
+    async fn panicked_read_reports_status_unknown() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        let db_phase = ai_list_runtime_connections_db_phase(&conn).expect("db phase");
+
+        let info = resolve_runtime_connection_info_bounded("openrouter", db_phase, KEYCHAIN_READ_TIMEOUT, || {
+            panic!("simulated key store panic (#740 test)")
+        })
+        .await;
+        assert!(
+            info.error.as_deref().unwrap_or("").contains("panicked"),
+            "precondition: the panic fallback fired, got {:?}",
+            info.error
+        );
+        assert!(!info.connected);
+        assert!(info.status_unknown, "a panicked read must report status_unknown:true");
+    }
+
+    /// The new field is serialized under the exact name the frontend type declares.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn status_unknown_is_serialized_as_snake_case_field() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _kc = KeychainGuard::set();
+        let app = setup();
+        let out = ai_list_runtime_connections(app.state::<DbState>()).await.expect("command must succeed");
+        let json = serde_json::to_value(card(&out, "openrouter")).unwrap();
+        assert_eq!(json.get("status_unknown"), Some(&serde_json::Value::Bool(false)));
+    }
+}
 
 /// C7 (#2598): `connected_runtime_providers` chicken-and-egg fix tests.
 ///
