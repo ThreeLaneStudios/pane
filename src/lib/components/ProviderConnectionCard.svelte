@@ -94,6 +94,7 @@
   import type { RuntimeConnectionInfo, SyncNowResult } from '$lib/api';
   import { disconnectRuntime, syncNow } from '$lib/api';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import { notOllamaBody, notOllamaNotSavedMessage } from '$lib/utils/ollama';
 
   /** Thin wrapper over the existing `ai_configure_and_save` command (unchanged in this
    *  stage — see src-tauri/src/ai/commands.rs). Per-card equivalent of what
@@ -367,7 +368,13 @@
         const result = (await invoke('ollama_probe_two_step', { endpoint: ollamaEndpointInput })) as {
           models: string[];
           error_class: string | null;
+          looks_openai_compatible?: boolean;
         };
+        if (result.error_class === 'not_ollama') {
+          testStatus = 'error';
+          testMessage = notOllamaBody(ollamaEndpointInput, !!result.looks_openai_compatible);
+          return;
+        }
         if (result.error_class) {
           throw new Error(
             result.error_class === 'unreachable'
@@ -422,6 +429,16 @@
         await configureAndSave(info.runtime_type as 'anthropic' | 'openrouter', apiKeyInput, null);
         apiKeyInput = '';
       } else if (isOllama) {
+        // #756: refuse an address the probe says is not Ollama. An unreachable
+        // address still saves (Ollama may be switched off).
+        const probe = (await invoke('ollama_probe_two_step', { endpoint: ollamaEndpointInput })) as
+          | { error_class?: string | null; looks_openai_compatible?: boolean }
+          | null
+          | undefined;
+        if (probe?.error_class === 'not_ollama') {
+          saveError = notOllamaNotSavedMessage(ollamaEndpointInput, !!probe.looks_openai_compatible);
+          return;
+        }
         await configureAndSave('ollama', null, ollamaEndpointInput);
       }
       saveSuccess = true;

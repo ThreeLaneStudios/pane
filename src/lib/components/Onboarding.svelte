@@ -12,7 +12,7 @@
   import SearchableModelSelect from './SearchableModelSelect.svelte';
   import * as api from '$lib/api';
   import { normalizeOcGatewayUrl, runOcPairingExchange, runOcImportPhase, parseGatewayError, type AgentCollision } from '$lib/services/ocPairingCeremony';
-  import { normalizeOllamaEndpoint } from '$lib/utils/ollama';
+  import { normalizeOllamaEndpoint, NOT_OLLAMA_HEADLINE, notOllamaBody } from '$lib/utils/ollama';
   import { openExternalUrl } from '$lib/utils/externalLink';
   import ConfirmDialog from './ConfirmDialog.svelte';
   
@@ -55,7 +55,8 @@
   let connectStatus = $state<'idle' | 'success' | 'error'>('idle');
   let connectError = $state('');
   // Ollama-specific screen state
-  let ollamaScreenReason = $state<'unreachable' | 'tags_failed' | ''>('');
+  let ollamaScreenReason = $state<'unreachable' | 'tags_failed' | 'not_ollama' | ''>('');
+  let ollamaLooksOpenAi = $state(false);
   
   // OpenClaw state
   let ocGatewayUrl = $state('');
@@ -331,6 +332,14 @@
       connectStatus = 'idle';
       connectError = '';
       screen = 'ollama-no-models';
+      return false;
+    } else if (result.error_class === 'not_ollama') {
+      // #756: a server answered but is not Ollama. Nothing is saved.
+      ollamaScreenReason = 'not_ollama';
+      ollamaLooksOpenAi = !!result.looks_openai_compatible;
+      connectStatus = 'idle';
+      connectError = '';
+      screen = 'ollama-custom-endpoint';
       return false;
     } else if (result.error_class === 'tags_failed') {
       ollamaScreenReason = 'tags_failed';
@@ -857,6 +866,8 @@
             sfConnectionError = `Couldn't find Ollama at ${sfEndpoint}. Make sure Ollama is running.`;
           } else if (result.error_class === 'no_models') {
             sfConnectionError = 'Ollama is running but no models are installed. Run `ollama pull <model>` in Terminal — for example `ollama pull llama3.2:3b` — then retry.';
+          } else if (result.error_class === 'not_ollama') {
+            sfConnectionError = `${NOT_OLLAMA_HEADLINE}. ${notOllamaBody(sfEndpoint, !!result.looks_openai_compatible)}`;
           } else if (result.error_class === 'tags_failed') {
             sfConnectionError = "Couldn't list models. Try again or check the Ollama logs.";
           } else {
@@ -1576,9 +1587,11 @@
 
   {:else if screen === 'ollama-custom-endpoint'}
     <div class="onboarding-center">
-      <h1>Connect to Ollama</h1>
+      <h1>{ollamaScreenReason === 'not_ollama' ? NOT_OLLAMA_HEADLINE : 'Connect to Ollama'}</h1>
       <p class="subtitle">
-        {#if ollamaScreenReason === 'tags_failed'}
+        {#if ollamaScreenReason === 'not_ollama'}
+          {notOllamaBody(connectEndpoint || 'localhost:11434', ollamaLooksOpenAi)}
+        {:else if ollamaScreenReason === 'tags_failed'}
           Found Ollama but couldn’t list models — check the endpoint or retry.
         {:else}
           Couldn’t find Ollama at <code style="font-family: monospace; background: #18181B; padding: 2px 5px; border-radius: 3px; border: 1px solid #27272A; font-size: 13px;">{connectEndpoint || 'localhost:11434'}</code>.
@@ -1621,8 +1634,16 @@
             }}
             disabled={connectTesting || !connectEndpoint.trim()}
           >
-            {connectTesting ? 'Probing…' : 'Try Again'}
+            {connectTesting ? 'Probing…' : ollamaScreenReason === 'not_ollama' ? 'Try again' : 'Try Again'}
           </button>
+          {#if ollamaScreenReason === 'not_ollama'}
+            <button
+              class="btn-ghost"
+              onclick={() => { connectStatus = 'idle'; connectError = ''; screen = 'connect'; }}
+            >
+              Choose another provider
+            </button>
+          {/if}
           <a
             href="https://ollama.com/download"
             target="_blank"

@@ -16,7 +16,7 @@
   import { projects, activeProject, activeFolder, activeNote, activeTaskId } from '$lib/stores/app';
   import { renderMarkdown } from '$lib/utils/markdown';
   import SearchableModelSelect from './SearchableModelSelect.svelte';
-  import { normalizeOllamaEndpoint } from '$lib/utils/ollama';
+  import { normalizeOllamaEndpoint, notOllamaBody } from '$lib/utils/ollama';
   import { parseStoredTimestamp } from '$lib/utils/time';
   import AgentCreateOverlay from './AgentCreateOverlay.svelte';
   import AgentPickerModal from './AgentPickerModal.svelte';
@@ -1293,6 +1293,10 @@
         internalConnectionStatus = 'error';
         internalConnectionMessage = "Ollama is running but no models are installed. Pull one (e.g. ollama pull llama3.2:3b), then retry.";
         internalOllamaErrorClass = 'no_models';
+      } else if (result.error_class === 'not_ollama') {
+        internalConnectionStatus = 'error';
+        internalConnectionMessage = notOllamaBody(endpoint, !!result.looks_openai_compatible);
+        internalOllamaErrorClass = 'not_ollama';
       } else if (result.error_class === 'tags_failed') {
         internalConnectionStatus = 'error';
         internalConnectionMessage = "Connected to Ollama but couldn't list models. Retry or check Ollama logs.";

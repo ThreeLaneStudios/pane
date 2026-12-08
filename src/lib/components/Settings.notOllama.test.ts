@@ -14,7 +14,7 @@ describe('#756 Settings probeInternalOllama', () => {
   it('handles not_ollama through the shared helper', () => {
     expect(SOURCE).toMatch(/import \{[^}]*notOllamaBody[^}]*\} from '\$lib\/utils\/ollama'/);
     expect(probeFn).toContain("'not_ollama'");
-    expect(probeFn).toMatch(/notOllamaBody\(endpoint, result\.looks_openai_compatible/);
+    expect(probeFn).toMatch(/notOllamaBody\(endpoint, !!result\.looks_openai_compatible/);
   });
 
   it('the not_ollama branch is an error and records the class', () => {

@@ -52,6 +52,7 @@
   import { normalizeOcGatewayUrl, runOcPairingExchange, runOcImportPhase, type AgentCollision } from '$lib/services/ocPairingCeremony';
   import ImportedAgentsModal from './ImportedAgentsModal.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import { notOllamaBody, notOllamaNotSavedMessage } from '$lib/utils/ollama';
 
   type ProviderOption = 'anthropic' | 'openrouter' | 'ollama' | 'openclaw' | 'venice';
   type ApiProviderOption = 'anthropic' | 'openrouter' | 'ollama' | 'venice';
@@ -290,10 +291,10 @@
   // §28.2 / #1630 fix: shared per-runtime validator dispatch, factored out of
   // `handleTest` so `handleAddConnection` can call the identical validation logic
   // before `ai_configure_and_save` instead of duplicating it. Throws on failure.
-  // Ollama has no key to validate here — its connectivity probe (`ollama_probe_two_step`)
-  // is left in `handleTest` only, matching ProviderConnectionCard's split (Ollama's
-  // "Save"/"Add" was never gated on Test in the original design either; only the
-  // key-provider gap is #1630's scope).
+  // Ollama has no key to validate here. Its probe (`ollama_probe_two_step`) runs in
+  // `handleTest`, and again in `handleAddConnection` for one purpose only (#756): Add
+  // refuses an address the probe says is `not_ollama`. An unreachable address still
+  // saves (Ollama may be switched off).
   async function runApiProviderValidator(): Promise<void> {
     if (selectedProvider === 'anthropic') {
       await invoke('validate_anthropic_key', { apiKey: apiKeyInput });
@@ -315,9 +316,14 @@
       } else if (selectedProvider === 'ollama') {
         const result = (await invoke('ollama_probe_two_step', {
           endpoint: baseUrlInput.trim() || undefined,
-        })) as { models: string[]; error_class: string | null };
+        })) as { models: string[]; error_class: string | null; looks_openai_compatible?: boolean };
+        const endpointForMsg = baseUrlInput.trim() || (API_PROVIDER_META.ollama.baseUrlDefault ?? 'http://localhost:11434');
+        if (result.error_class === 'not_ollama') {
+          testStatus = 'error';
+          testMessage = notOllamaBody(endpointForMsg, !!result.looks_openai_compatible);
+          return;
+        }
         if (result.error_class) {
-          const endpointForMsg = baseUrlInput.trim() || API_PROVIDER_META.ollama.baseUrlDefault;
           throw new Error(
             result.error_class === 'unreachable'
               ? `Couldn't reach Ollama at ${endpointForMsg}. Make sure it's running.`
@@ -352,6 +358,18 @@
           await runApiProviderValidator();
         } catch (e: any) {
           saveError = e?.toString?.() ?? String(e);
+          return;
+        }
+      }
+      if (selectedProvider === 'ollama') {
+        // #756: refuse an address the probe says is not Ollama. An unreachable
+        // address still saves (Ollama may be switched off).
+        const probe = (await invoke('ollama_probe_two_step', {
+          endpoint: baseUrlInput.trim() || undefined,
+        })) as { error_class?: string | null; looks_openai_compatible?: boolean } | null | undefined;
+        if (probe?.error_class === 'not_ollama') {
+          const ep = baseUrlInput.trim() || (API_PROVIDER_META.ollama.baseUrlDefault ?? 'http://localhost:11434');
+          saveError = notOllamaNotSavedMessage(ep, !!probe.looks_openai_compatible);
           return;
         }
       }
