@@ -70,6 +70,18 @@ vi.mock('$lib/api', () => ({
   ]),
 }));
 
+// #740 PR 3b: capture the 'pane-connections-changed' handler and the unlisten spy.
+const evt = vi.hoisted(() => ({
+  handlers: {} as Record<string, (e: { payload: any }) => void>,
+  unlisten: vi.fn(),
+}));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn((name: string, cb: (e: { payload: any }) => void) => {
+    evt.handlers[name] = cb;
+    return Promise.resolve(evt.unlisten);
+  }),
+}));
+
 // ─── Global mocks ────────────────────────────────────────────────────────────
 
 // ResizeObserver is not implemented in jsdom — polyfill with a no-op.
@@ -945,5 +957,99 @@ describe('#3166 C58 — SessionDropdownHeader persistent job-session cue', () =>
     expect(isJobSessionOrigin('schedule')).toBe(true);
     expect(isJobSessionOrigin('user')).toBe(false);
     expect(isJobSessionOrigin(null)).toBe(false);
+  });
+});
+
+// ─── #740 PR 3b: the project header re-checks its lock on a connection change ──
+
+describe('#740 PR 3b: SessionDropdownHeader re-checks when its own provider changes', () => {
+  const conn = (over: Partial<any> = {}) => ({
+    runtime_type: 'openrouter', connected: true, masked_credential: null, endpoint: null,
+    error: null, configured_this_install: true, agents: [], ...over,
+  });
+  const bound = () => mkAgent({ id: 'agent-b', name: 'Bee', runtime_type: 'openrouter' });
+  const boundSession = () => mkSession({ id: 'sess-b', is_active: true, title: 'Bound', agent_id: 'agent-b' } as any);
+
+  afterEach(() => {
+    evt.unlisten.mockClear();
+    (apiMod.getAgents as any).mockResolvedValue([mkAgent()]);
+  });
+
+  it('a matching event re-fetches agents and connections and clears the lock', async () => {
+    (apiMod.getAgents as any).mockResolvedValue([bound()]);
+    (apiMod.listRuntimeConnections as any).mockResolvedValue([conn({ connected: false, error: 'No key' })]);
+    setStoreSessions([boundSession()]);
+    const onReadOnlyChange = vi.fn();
+    render(SessionDropdownHeader, { ...DEFAULT_PROPS, onReadOnlyChange });
+    await waitFor(() => expect(onReadOnlyChange).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'provider' })));
+    (apiMod.listRuntimeConnections as any).mockResolvedValue([conn()]);
+    const calls = (apiMod.listRuntimeConnections as any).mock.calls.length;
+    await waitFor(() => expect(evt.handlers['pane-connections-changed']).toBeTruthy());
+    evt.handlers['pane-connections-changed']({ payload: { runtime_type: 'openrouter' } });
+    await waitFor(() => expect(onReadOnlyChange).toHaveBeenLastCalledWith(null));
+    expect((apiMod.listRuntimeConnections as any).mock.calls.length).toBe(calls + 1);
+  });
+
+  it('an unrelated provider event does nothing and does not re-fetch', async () => {
+    (apiMod.getAgents as any).mockResolvedValue([bound()]);
+    (apiMod.listRuntimeConnections as any).mockResolvedValue([conn({ connected: false, error: 'No key' })]);
+    setStoreSessions([boundSession()]);
+    const onReadOnlyChange = vi.fn();
+    render(SessionDropdownHeader, { ...DEFAULT_PROPS, onReadOnlyChange });
+    await waitFor(() => expect(onReadOnlyChange).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'provider' })));
+    const calls = (apiMod.listRuntimeConnections as any).mock.calls.length;
+    await waitFor(() => expect(evt.handlers['pane-connections-changed']).toBeTruthy());
+    (apiMod.listRuntimeConnections as any).mockResolvedValue([conn()]);
+    evt.handlers['pane-connections-changed']({ payload: { runtime_type: 'ollama' } });
+    await new Promise(r => setTimeout(r, 0));
+    expect((apiMod.listRuntimeConnections as any).mock.calls.length).toBe(calls);
+    expect(onReadOnlyChange).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'provider' }));
+  });
+
+  it('a connected session becomes locked when its provider is disconnected', async () => {
+    (apiMod.getAgents as any).mockResolvedValue([bound()]);
+    (apiMod.listRuntimeConnections as any).mockResolvedValue([conn()]);
+    setStoreSessions([boundSession()]);
+    const onReadOnlyChange = vi.fn();
+    render(SessionDropdownHeader, { ...DEFAULT_PROPS, onReadOnlyChange });
+    await waitFor(() => expect(onReadOnlyChange).toHaveBeenCalledWith(null));
+    (apiMod.listRuntimeConnections as any).mockResolvedValue([conn({ connected: false, error: 'No key' })]);
+    await waitFor(() => expect(evt.handlers['pane-connections-changed']).toBeTruthy());
+    evt.handlers['pane-connections-changed']({ payload: { runtime_type: 'openrouter' } });
+    await waitFor(() => expect(onReadOnlyChange).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'provider' })));
+  });
+
+  it('an older loadAgentContext result landing after a newer one is dropped', async () => {
+    (apiMod.getAgents as any).mockResolvedValue([bound()]);
+    let resolveOld!: (v: any) => void;
+    const list = apiMod.listRuntimeConnections as any;
+    list.mockReset();
+    list.mockImplementationOnce(() => new Promise(r => (resolveOld = r)));
+    list.mockResolvedValue([conn()]);
+    setStoreSessions([boundSession()]);
+    const onReadOnlyChange = vi.fn();
+    render(SessionDropdownHeader, { ...DEFAULT_PROPS, onReadOnlyChange });
+    await waitFor(() => expect(resolveOld).toBeTruthy());
+    await waitFor(() => expect(evt.handlers['pane-connections-changed']).toBeTruthy());
+    evt.handlers['pane-connections-changed']({ payload: { runtime_type: 'openrouter' } });
+    await waitFor(() => expect(onReadOnlyChange).toHaveBeenLastCalledWith(null));
+    resolveOld([conn({ connected: false, error: 'No key' })]); // older, slower answer
+    await new Promise(r => setTimeout(r, 0));
+    await new Promise(r => setTimeout(r, 0));
+    expect(onReadOnlyChange).toHaveBeenLastCalledWith(null);
+  });
+
+  it('unmount unlistens once; unmount before listen resolves still unlistens', async () => {
+    setStoreSessions([boundSession()]);
+    const a = render(SessionDropdownHeader, { ...DEFAULT_PROPS });
+    await new Promise(r => setTimeout(r, 0));
+    a.unmount();
+    await new Promise(r => setTimeout(r, 0));
+    expect(evt.unlisten).toHaveBeenCalledTimes(1);
+    evt.unlisten.mockClear();
+    const b = render(SessionDropdownHeader, { ...DEFAULT_PROPS });
+    b.unmount(); // same tick, before the listen promise resolves
+    await new Promise(r => setTimeout(r, 0));
+    expect(evt.unlisten).toHaveBeenCalledTimes(1);
   });
 });
