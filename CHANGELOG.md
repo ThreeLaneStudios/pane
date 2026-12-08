@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Linux: Pane now turns off WebKitGTK's DMABUF renderer by default, which fixes a white window at launch on some graphics setups. If you set `WEBKIT_DISABLE_DMABUF_RENDERER` yourself, Pane leaves your value alone. (#756)
 - Pane now shows a plain "Something went wrong" screen with a Reload button when a screen fails to draw, instead of a blank white window. (#756)
 - Chat: if your chat showed "disconnected" and you then reconnect that provider in Settings, the chat now unlocks on its own, as the notice already said. This covers Home and project chats, including an OpenClaw re-pair. A chat also locks if its provider is disconnected. (#740)
 - internal: Pane now announces inside the app when a provider connection changes (connect, disconnect, key replaced, or OpenClaw re-pair). Nothing listens yet, so nothing looks different. (#740)
