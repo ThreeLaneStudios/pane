@@ -1535,35 +1535,182 @@ pub fn connection_tools_search_impl(
     conn: &rusqlite::Connection,
     connection_slug_filter: Option<&str>,
     query: &str,
-) -> Result<Vec<ToolSearchHit>, String> {
-    let like_query = format!("%{}%", query.replace('%', "").replace('_', ""));
-    let sql = "SELECT c.slug, c.name, ct.pane_name, ct.label, ct.description, ct.input_schema
+) -> Result<SearchOutcome, String> {
+    // Parameterised only; the matching itself is done in Rust over the rows
+    // this query already narrowed, so the agent's text never reaches SQL.
+    let sql = "SELECT c.slug, c.name, ct.pane_name, ct.label, ct.description, ct.input_schema, ct.enabled
          FROM connection_tools ct
          JOIN connections c ON c.id = ct.connection_id
-         WHERE ct.enabled = 1 AND c.enabled = 1 AND c.status = 'connected'
-           AND (?2 IS NULL OR c.slug = ?2)
-           AND (ct.pane_name LIKE ?1 OR ct.description LIKE ?1)
-         ORDER BY
-           CASE ct.label WHEN 'reads' THEN 0 WHEN 'acts' THEN 1 ELSE 2 END,
-           ct.pane_name
-         LIMIT 10";
+         WHERE c.enabled = 1 AND c.status = 'connected'
+           AND (?1 IS NULL OR c.slug = ?1)";
     let mut stmt = conn.prepare(sql).map_err(|e| format!("connection_tools_search: prepare failed: {}", e))?;
     let rows = stmt
-        .query_map(rusqlite::params![like_query, connection_slug_filter], |row| {
+        .query_map(rusqlite::params![connection_slug_filter], |row| {
             let schema_text: String = row.get(5)?;
-            Ok(ToolSearchHit {
-                connection_slug: row.get(0)?,
-                connection_name: row.get(1)?,
-                pane_name: row.get(2)?,
-                label: row.get(3)?,
-                description: row.get(4)?,
-                input_schema: serde_json::from_str(&schema_text).unwrap_or(serde_json::json!({})),
-            })
+            let enabled: i64 = row.get(6)?;
+            Ok((
+                enabled == 1,
+                ToolSearchHit {
+                    connection_slug: row.get(0)?,
+                    connection_name: row.get(1)?,
+                    pane_name: row.get(2)?,
+                    label: row.get(3)?,
+                    description: row.get(4)?,
+                    input_schema: serde_json::from_str(&schema_text).unwrap_or(serde_json::json!({})),
+                },
+            ))
         })
         .map_err(|e| format!("connection_tools_search: query failed: {}", e))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("connection_tools_search: collect failed: {}", e))?;
-    Ok(rows)
+
+    let words = search_words(query);
+    let normalized_query = words.join(" ");
+
+    // Rank key, best first: exact name, name holds the whole query, then
+    // word score (name x3, description x1), then name. Never the label.
+    let mut ranked: Vec<(bool, bool, usize, ToolSearchHit)> = Vec::new();
+    let mut switched_off: Vec<String> = Vec::new();
+    for (enabled, hit) in rows {
+        let name_n = search_words(&hit.pane_name).join(" ");
+        let desc_n = search_words(&hit.description).join(" ");
+        let mut score = 0usize;
+        for w in &words {
+            if name_n.contains(w.as_str()) {
+                score += 3;
+            }
+            if desc_n.contains(w.as_str()) {
+                score += 1;
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+        if !enabled {
+            switched_off.push(hit.pane_name.clone());
+            continue;
+        }
+        let exact = name_n == normalized_query;
+        let whole = name_n.contains(normalized_query.as_str());
+        ranked.push((exact, whole, score, hit));
+    }
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.pane_name.cmp(&b.3.pane_name))
+    });
+    let total_matches = ranked.len();
+    let matches: Vec<ToolSearchHit> = ranked.into_iter().take(SEARCH_RESULT_CAP).map(|r| r.3).collect();
+
+    let note = if total_matches > matches.len() {
+        Some(format!(
+            "Showing {} of {} matches. Name the connection or use more specific words to see the rest.",
+            matches.len(),
+            total_matches
+        ))
+    } else if matches.is_empty() {
+        Some(empty_search_note(conn, connection_slug_filter, query, &mut switched_off)?)
+    } else {
+        None
+    };
+    Ok(SearchOutcome { matches, total_matches, note })
+}
+
+const SEARCH_RESULT_CAP: usize = 10;
+
+/// Lowercase, split on anything that is not a letter or digit (so `_`, `-`,
+/// and spaces all separate), drop words under 2 characters and repeats.
+fn search_words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+        if w.chars().count() >= 2 && !out.iter().any(|x| x == w) {
+            out.push(w.to_string());
+        }
+    }
+    out
+}
+
+/// The sentence for a search that returned nothing: unknown slug, matching
+/// tools that are switched off, or nothing at all.
+fn empty_search_note(
+    conn: &rusqlite::Connection,
+    slug: Option<&str>,
+    query: &str,
+    switched_off: &mut Vec<String>,
+) -> Result<String, String> {
+    if let Some(slug) = slug {
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM connections WHERE slug = ?1 AND enabled = 1 AND status = 'connected'",
+                [slug],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("connection_tools_search: slug lookup failed: {}", e))?;
+        if found == 0 {
+            let mut stmt = conn
+                .prepare("SELECT slug FROM connections WHERE enabled = 1 AND status = 'connected' ORDER BY slug")
+                .map_err(|e| format!("connection_tools_search: prepare failed: {}", e))?;
+            let slugs = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("connection_tools_search: query failed: {}", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("connection_tools_search: collect failed: {}", e))?;
+            return Ok(format!(
+                "No connection has the slug \"{}\". Connected: {}. If a connection is not listed, tell the user to fix it in Settings, Connections.",
+                slug,
+                slugs.join(", ")
+            ));
+        }
+    }
+    if !switched_off.is_empty() {
+        switched_off.sort();
+        let shown: Vec<&str> = switched_off.iter().take(5).map(|s| s.as_str()).collect();
+        return Ok(format!(
+            "No tools matched on the tools that are switched on. {} matching tools are switched off in Settings, Connections: {}. Tell the user to switch one on if you need it.",
+            switched_off.len(),
+            shown.join(", ")
+        ));
+    }
+    Ok(format!("No tools matched \"{}\". Try the tool's exact name or different words.", query))
+}
+
+/// What `connection_tools_search` hands back: the hits (at most 10), how
+/// many tools matched in all, and a plain sentence for the agent when the
+/// list was cut off or came up empty (#734).
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct SearchOutcome {
+    pub matches: Vec<ToolSearchHit>,
+    pub total_matches: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The sentence `connection_tool_call` gives the agent when a tool cannot
+/// be called, saying why (#734).
+pub fn call_refusal_message(conn: &rusqlite::Connection, pane_name: &str) -> Result<String, String> {
+    let row: Option<(String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT c.name, ct.enabled, c.enabled, c.status
+             FROM connection_tools ct JOIN connections c ON c.id = ct.connection_id
+             WHERE ct.pane_name = ?1",
+            [pane_name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| format!("call_refusal_message: query failed: {}", e))?;
+    Ok(match row {
+        Some((name, tool_enabled, conn_enabled, status)) => {
+            if conn_enabled != 1 || status != "connected" {
+                format!("{} is not connected right now. Tell the user to fix it in Settings, Connections.", name)
+            } else if tool_enabled != 1 {
+                format!("\"{}\" is switched off in Settings, Connections. Tell the user to switch it on.", pane_name)
+            } else {
+                format!("\"{}\" isn't available right now.", pane_name)
+            }
+        }
+        None => format!("\"{}\" isn't available right now.", pane_name),
+    })
 }
 
 // ─── Dispatch-time resolve (connection_tool_call) ─────────────────────────
@@ -3608,5 +3755,218 @@ mod tests {
     #[test]
     fn max_sse_event_bytes_is_four_mebibytes() {
         assert_eq!(MAX_SSE_EVENT_BYTES, 4 * 1024 * 1024);
+    }
+
+    // ── #734: connection_tools_search finds tools by name and by words ──
+
+    fn setup_search_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE connections (
+                id TEXT PRIMARY KEY, name TEXT, slug TEXT, url TEXT,
+                enabled INTEGER NOT NULL, status TEXT NOT NULL, auth_type TEXT NOT NULL
+            );
+            CREATE TABLE connection_tools (
+                connection_id TEXT NOT NULL, pane_name TEXT NOT NULL, remote_name TEXT NOT NULL,
+                label TEXT NOT NULL, enabled INTEGER NOT NULL,
+                description TEXT NOT NULL DEFAULT '', input_schema TEXT NOT NULL DEFAULT '{}'
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connections VALUES ('c1','Linear','linear','https://mcp.linear.app/mcp', 1, 'connected', 'oauth')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn add_tool(conn: &rusqlite::Connection, name: &str, label: &str, description: &str, enabled: i64) {
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, pane_name, remote_name, label, enabled, description)
+             VALUES ('c1', ?1, ?1, ?2, ?3, ?4)",
+            rusqlite::params![name, label, enabled, description],
+        )
+        .unwrap();
+    }
+
+    fn names(outcome: &SearchOutcome) -> Vec<String> {
+        outcome.matches.iter().map(|h| h.pane_name.clone()).collect()
+    }
+
+    /// Shaped like Linear's 76 tools: 39 reads, 9 acts, 28 deletes, with
+    /// `save_issue` labelled deletes, as in the live run behind #734.
+    fn setup_linear_like_db() -> rusqlite::Connection {
+        let conn = setup_search_db();
+        let issue_desc = "Linear issue helper";
+        for n in ["get_issue", "list_issues", "list_issue_statuses", "get_issue_status", "list_issue_labels", "search_issues", "list_my_issues"] {
+            add_tool(&conn, n, "reads", issue_desc, 1);
+        }
+        for n in ["create_issue_label", "create_issue_relation", "link_issue"] {
+            add_tool(&conn, n, "acts", issue_desc, 1);
+        }
+        add_tool(&conn, "save_issue", "deletes", "Create or update a Linear issue", 1);
+        for n in ["save_issue_label", "delete_issue", "archive_issue"] {
+            add_tool(&conn, n, "deletes", issue_desc, 1);
+        }
+        for i in 0..32 {
+            add_tool(&conn, &format!("get_thing_{:02}", i), "reads", "Linear tool", 1);
+        }
+        for i in 0..6 {
+            add_tool(&conn, &format!("poke_thing_{:02}", i), "acts", "Linear tool", 1);
+        }
+        for i in 0..24 {
+            add_tool(&conn, &format!("wipe_thing_{:02}", i), "deletes", "Linear tool", 1);
+        }
+        conn
+    }
+
+    #[test]
+    fn linear_like_fixture_has_76_tools_in_the_stated_split() {
+        let conn = setup_linear_like_db();
+        let count = |label: &str| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM connection_tools WHERE label = ?1", [label], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((count("reads"), count("acts"), count("deletes")), (39, 9, 28));
+    }
+
+    #[test]
+    fn search_exact_name_finds_tool_with_underscore() {
+        let conn = setup_linear_like_db();
+        let out = connection_tools_search_impl(&conn, None, "save_issue").unwrap();
+        assert_eq!(out.matches.first().map(|h| h.pane_name.as_str()), Some("save_issue"));
+    }
+
+    #[test]
+    fn search_words_find_tool() {
+        let conn = setup_linear_like_db();
+        let out = connection_tools_search_impl(&conn, None, "create or update an issue").unwrap();
+        let found = names(&out);
+        assert!(found.iter().position(|n| n == "save_issue").map_or(false, |i| i < 5), "got {:?}", found);
+        let out = connection_tools_search_impl(&conn, None, "save issue").unwrap();
+        assert_eq!(out.matches.first().map(|h| h.pane_name.as_str()), Some("save_issue"));
+        let out = connection_tools_search_impl(&conn, None, "create issue").unwrap();
+        assert!(names(&out).contains(&"save_issue".to_string()), "got {:?}", names(&out));
+    }
+
+    #[test]
+    fn search_issue_and_issues_over_linear_like_fixture() {
+        let conn = setup_linear_like_db();
+        // "issue": 14 tools carry it in the name, so the cap bites; the ten
+        // kept are the first ten by name (every one scores the same), not
+        // the reads first.
+        let out = connection_tools_search_impl(&conn, None, "issue").unwrap();
+        assert_eq!(out.total_matches, 14);
+        assert_eq!(out.matches.len(), 10);
+        assert_eq!(
+            out.note.as_deref(),
+            Some("Showing 10 of 14 matches. Name the connection or use more specific words to see the rest.")
+        );
+        let mut expected: Vec<String> = [
+            "get_issue", "list_issues", "list_issue_statuses", "get_issue_status", "list_issue_labels", "search_issues",
+            "list_my_issues", "create_issue_label", "create_issue_relation", "link_issue", "save_issue", "save_issue_label",
+            "delete_issue", "archive_issue",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        expected.sort();
+        expected.truncate(10);
+        assert_eq!(names(&out), expected);
+        // "issues": exactly the three tools whose name has it.
+        let out = connection_tools_search_impl(&conn, None, "issues").unwrap();
+        let mut got = names(&out);
+        got.sort();
+        assert_eq!(got, vec!["list_issues", "list_my_issues", "search_issues"]);
+        assert_eq!(out.total_matches, 3);
+        assert_eq!(out.note, None);
+    }
+
+    #[test]
+    fn search_ranking_ignores_label() {
+        let conn = setup_search_db();
+        for i in 0..11 {
+            add_tool(&conn, &format!("get_issue_{:02}", i), "reads", "Read an issue", 1);
+        }
+        add_tool(&conn, "save_issue", "deletes", "Write an issue", 1);
+        let as_deletes = connection_tools_search_impl(&conn, None, "save issue").unwrap();
+        assert_eq!(as_deletes.matches.first().map(|h| h.pane_name.as_str()), Some("save_issue"));
+        conn.execute("UPDATE connection_tools SET label = 'acts' WHERE pane_name = 'save_issue'", []).unwrap();
+        let as_acts = connection_tools_search_impl(&conn, None, "save issue").unwrap();
+        assert_eq!(names(&as_deletes), names(&as_acts));
+    }
+
+    #[test]
+    fn search_reports_total_when_capped() {
+        let conn = setup_search_db();
+        for i in 0..12 {
+            add_tool(&conn, &format!("get_issue_{:02}", i), "reads", "Read an issue", 1);
+        }
+        let out = connection_tools_search_impl(&conn, None, "issue").unwrap();
+        assert_eq!(out.matches.len(), 10);
+        assert_eq!(out.total_matches, 12);
+        assert_eq!(
+            out.note.as_deref(),
+            Some("Showing 10 of 12 matches. Name the connection or use more specific words to see the rest.")
+        );
+    }
+
+    #[test]
+    fn search_says_when_matching_tool_is_switched_off() {
+        let conn = setup_search_db();
+        add_tool(&conn, "save_issue", "deletes", "Create or update a Linear issue", 0);
+        let out = connection_tools_search_impl(&conn, None, "save_issue").unwrap();
+        assert!(out.matches.is_empty());
+        assert_eq!(
+            out.note.as_deref(),
+            Some("No tools matched on the tools that are switched on. 1 matching tools are switched off in Settings, Connections: save_issue. Tell the user to switch one on if you need it.")
+        );
+    }
+
+    #[test]
+    fn search_says_when_nothing_matched_at_all() {
+        let conn = setup_linear_like_db();
+        let out = connection_tools_search_impl(&conn, None, "zebra").unwrap();
+        assert!(out.matches.is_empty());
+        assert_eq!(out.note.as_deref(), Some("No tools matched \"zebra\". Try the tool's exact name or different words."));
+    }
+
+    #[test]
+    fn search_says_when_slug_names_no_connection() {
+        let conn = setup_linear_like_db();
+        let out = connection_tools_search_impl(&conn, Some("nope"), "issue").unwrap();
+        assert!(out.matches.is_empty());
+        assert_eq!(
+            out.note.as_deref(),
+            Some("No connection has the slug \"nope\". Connected: linear. If a connection is not listed, tell the user to fix it in Settings, Connections.")
+        );
+    }
+
+    #[test]
+    fn search_keeps_the_connection_and_enabled_filters() {
+        let conn = setup_linear_like_db();
+        conn.execute("UPDATE connections SET status = 'needs_reauth' WHERE id = 'c1'", []).unwrap();
+        let out = connection_tools_search_impl(&conn, None, "save_issue").unwrap();
+        assert!(out.matches.is_empty(), "a tool on a connection that is not connected is never offered");
+    }
+
+    #[test]
+    fn call_refusal_says_switched_off_or_not_connected() {
+        let conn = setup_search_db();
+        add_tool(&conn, "save_issue", "deletes", "x", 0);
+        add_tool(&conn, "list_issues", "reads", "x", 1);
+        assert_eq!(
+            call_refusal_message(&conn, "save_issue").unwrap(),
+            "\"save_issue\" is switched off in Settings, Connections. Tell the user to switch it on."
+        );
+        assert_eq!(
+            call_refusal_message(&conn, "nonexistent").unwrap(),
+            "\"nonexistent\" isn't available right now."
+        );
+        conn.execute("UPDATE connections SET status = 'needs_reauth' WHERE id = 'c1'", []).unwrap();
+        assert_eq!(
+            call_refusal_message(&conn, "list_issues").unwrap(),
+            "Linear is not connected right now. Tell the user to fix it in Settings, Connections."
+        );
     }
 }

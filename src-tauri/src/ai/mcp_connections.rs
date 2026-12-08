@@ -2428,7 +2428,7 @@ mod tests {
 
         // Half 2: what connection_tools_search returns.
         let hits = mcp_transport::connection_tools_search_impl(&conn, None, "tool").unwrap();
-        assert_eq!(hits.len(), 1, "the search query must still match the (redacted) stored tool");
+        assert_eq!(hits.matches.len(), 1, "the search query must still match the (redacted) stored tool");
         let serialized_hits = serde_json::to_string(&hits).unwrap();
         assert!(
             !serialized_hits.contains(sentinel),

@@ -121,3 +121,15 @@ describe('connection detail, Test banner', () => {
     expect(banner.textContent).toContain("The service didn't answer the last time Pane tried.");
   });
 });
+
+describe('connection detail, Tools help text', () => {
+  it('says Deletes can remove or overwrite things, and that some services mark every change this way', async () => {
+    const s = summary();
+    mocks.connectionDetail.mockResolvedValue(detailOf(s));
+    const view = render(ConnectionDetail, { props: { connectionId: s.id, onBack: vi.fn() } });
+    const help = await view.findByText(/What agents may do here/);
+    expect(help.textContent).toContain('remove or overwrite things');
+    expect(help.textContent).toContain('some services mark every change this way');
+    expect(help.textContent).not.toContain('Deletes remove things.');
+  });
+});
