@@ -25,7 +25,8 @@
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
   import ChatPanel from './ChatPanel.svelte';
   import { sessionStore } from '$lib/stores/sessionStore';
-  import { createLockRecheck, resolveBoundAgent } from '$lib/services/sessionReadOnlyCheck';
+  import { createLockRecheck, resolveBoundAgent, agentRuntimeType } from '$lib/services/sessionReadOnlyCheck';
+  import { subscribeConnectionChanges } from '$lib/services/connectionChangeSignal';
   import { jobAwareEmptyStateHint } from '$lib/scheduledPanel';
   import type { Agent } from '$lib/types';
   import { isVisibleLoadedMessage } from '$lib/services/messageVisibility';
@@ -263,13 +264,31 @@
     },
     getThreadId: () => $activeChatThreadId,
   });
-  onDestroy(() => homeLockRecheck.cancel());
+  // #740 PR 3b: the resolved Home session and the runtime its bound agent uses.
+  // Plain (non-reactive) fields: only the event handler reads them. They are
+  // set by resolveHomeBoundAgent and cleared when it starts a new resolution.
+  let homeSession: Session | null = null;
+  let homeBoundRuntime: string | null = null;
+  // A connection change for the bound agent's own runtime re-runs the same
+  // bounded chain as the retry (one counter token, one timer). It never calls
+  // resolveHomeBoundAgent, so the speaker label does not flash (#2604).
+  const unsubscribeConnections = subscribeConnectionChanges(runtimeType => {
+    if (!homeSession || homeSession.id !== $activeChatThreadId) return;
+    if (homeBoundRuntime === null || runtimeType !== homeBoundRuntime) return;
+    homeLockRecheck.run(homeSession);
+  });
+  onDestroy(() => {
+    unsubscribeConnections();
+    homeLockRecheck.cancel();
+  });
 
   async function resolveHomeBoundAgent(): Promise<void> {
     const threadId = $activeChatThreadId;
     const onHome = isHomeSurface;
     // #740: a new resolution supersedes any pending re-check or in-flight result.
     homeLockRecheck.cancel();
+    homeSession = null;
+    homeBoundRuntime = null;
     if (!onHome || !threadId) {
       homeReadOnlyState = null;
       homeBoundAgentName = null;
@@ -298,10 +317,12 @@
       if ($activeChatThreadId !== threadId || session.id !== threadId) return;
       // #740: bounded re-check on "unknown"; stale results are dropped by the
       // helper's counter token plus thread check. Does not re-run this function.
+      homeSession = session;
       homeLockRecheck.run(session);
       try {
         const allAgents = await api.getAgents();
         const boundAgent = resolveBoundAgent(session, allAgents);
+        if ($activeChatThreadId === threadId) homeBoundRuntime = agentRuntimeType(boundAgent);
         homeBoundAgentName = boundAgent?.name ?? null;
         homeAgentsLoaded = true;
         // #2604 probe: mirrors SessionDropdownHeader's probe for the Home

@@ -21,7 +21,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, within, cleanup } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
@@ -1021,25 +1021,30 @@ describe('#740 PR 3b: SessionDropdownHeader re-checks when its own provider chan
 
   it('an older loadAgentContext result landing after a newer one is dropped', async () => {
     (apiMod.getAgents as any).mockResolvedValue([bound()]);
-    let resolveOld!: (v: any) => void;
     const list = apiMod.listRuntimeConnections as any;
     list.mockReset();
-    list.mockImplementationOnce(() => new Promise(r => (resolveOld = r)));
-    list.mockResolvedValue([conn()]);
+    list.mockResolvedValue([conn({ connected: false, error: 'No key' })]);
     setStoreSessions([boundSession()]);
     const onReadOnlyChange = vi.fn();
     render(SessionDropdownHeader, { ...DEFAULT_PROPS, onReadOnlyChange });
-    await waitFor(() => expect(resolveOld).toBeTruthy());
+    await waitFor(() => expect(onReadOnlyChange).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'provider' })));
     await waitFor(() => expect(evt.handlers['pane-connections-changed']).toBeTruthy());
-    evt.handlers['pane-connections-changed']({ payload: { runtime_type: 'openrouter' } });
+    let resolveOld!: (v: any) => void;
+    list.mockImplementationOnce(() => new Promise(r => (resolveOld = r)));
+    evt.handlers['pane-connections-changed']({ payload: { runtime_type: 'openrouter' } }); // slow load
+    await waitFor(() => expect(resolveOld).toBeTruthy());
+    list.mockResolvedValue([conn()]);
+    evt.handlers['pane-connections-changed']({ payload: { runtime_type: 'openrouter' } }); // newer, connected
     await waitFor(() => expect(onReadOnlyChange).toHaveBeenLastCalledWith(null));
-    resolveOld([conn({ connected: false, error: 'No key' })]); // older, slower answer
+    resolveOld([conn({ connected: false, error: 'No key' })]); // older, slower answer lands late
     await new Promise(r => setTimeout(r, 0));
     await new Promise(r => setTimeout(r, 0));
     expect(onReadOnlyChange).toHaveBeenLastCalledWith(null);
   });
 
   it('unmount unlistens once; unmount before listen resolves still unlistens', async () => {
+    cleanup();
+    evt.unlisten.mockClear();
     setStoreSessions([boundSession()]);
     const a = render(SessionDropdownHeader, { ...DEFAULT_PROPS });
     await new Promise(r => setTimeout(r, 0));
