@@ -7,6 +7,7 @@
   import type { ChatMessage, Session } from '$lib/types';
   import SessionDropdownHeader from '$lib/components/SessionDropdownHeader.svelte';
   import ReadOnlySessionNotice from '$lib/components/ReadOnlySessionNotice.svelte';
+  import ConsentCard from '$lib/components/ConsentCard.svelte';
   import { formatModelName } from '$lib/utils/modelNames';
   import { FRESH_SESSION_HINT, FRESH_SESSION_HINT_HOME, sessionStore } from '$lib/stores/sessionStore';
   import { isSystemNoiseMessage } from '$lib/services/messageVisibility';
@@ -986,7 +987,17 @@
       </div>
     {:else}
       {#each visibleMessages as message (message.id)}
-        {#if message.continued}
+        {#if message.consent_request_id}
+          <!-- §41.9 (build PR 4c-2, #553): the consent card. Pane draws it
+               from the request row named by `consent_request_id`, never from
+               `message.content`, and only for a row that column marks. Agent
+               text can never reach this branch: it renders below, through
+               the markdown bubble, which cannot create a component or a
+               button. Inert until build PR 4c-3 writes card rows. -->
+          <div class="consent-card-row" data-message-id={message.id}>
+            <ConsentCard requestId={message.consent_request_id} />
+          </div>
+        {:else if message.continued}
           <!-- §36.2.1/§36.2.3 (#3050 PR 3): the progress divider. The row's
                own `content` IS the exact copy ("Continuing — N tool calls so
                far.", written by `insert_continuation_messages`) — no new UI

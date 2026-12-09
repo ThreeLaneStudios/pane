@@ -12629,6 +12629,13 @@ pub async fn ai_chat_stream(
         crate::agents::check_bound_agent_active(&conn, &session_id_str)?;
     }
 
+    // §41.9 (build PR 4c-2, #553): a consent card row is Pane's own UI and
+    // never reaches the model, even when the frontend sends it back as history.
+    let messages = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        drop_consent_card_rows(&conn, messages).map_err(|e| format!("ai_chat_stream: {}", e))?
+    };
+
     // Build everything we need before spawning
     // #2309: build_context_prompt now also returns whether this session is a Memory/Soul
     // workshop session (backend-derived from sentinel note scope), replacing the old
@@ -14019,7 +14026,7 @@ pub(crate) fn map_bookkeeping_columns(
     let synthetic = row.get::<_, i64>(offset)? != 0;
     let continued = row.get::<_, i64>(offset + 1)? != 0;
     let job_id: Option<String> = row.get(offset + 2)?;
-    let consent_request_id: Option<String> = None; // red-first stub: the column is not read yet
+    let consent_request_id: Option<String> = row.get(offset + 3)?;
     Ok((synthetic, continued, job_id, consent_request_id))
 }
 
@@ -14029,8 +14036,8 @@ pub(crate) fn map_bookkeeping_columns(
 /// the request row, so its row is not a prompt. The one rule both history
 /// readers that build a prompt use (`maybe_compact_thread` and
 /// `scheduler::fetch_session_history_for_job_turn`).
-pub(crate) fn is_model_context_row(synthetic: bool, continued: bool, _consent_request_id: Option<&str>) -> bool {
-    !synthetic && !continued // red-first stub: card rows are not skipped yet
+pub(crate) fn is_model_context_row(synthetic: bool, continued: bool, consent_request_id: Option<&str>) -> bool {
+    !synthetic && !continued && consent_request_id.is_none()
 }
 
 /// §41.9 (build PR 4c-2, #553): an interactive turn's history arrives from
@@ -14039,14 +14046,10 @@ pub(crate) fn is_model_context_row(synthetic: bool, continued: bool, _consent_re
 /// never sent to the model. Messages with no id (the new user message) are
 /// kept. A database error ends the turn with that error rather than send
 /// history it could not check.
-#[allow(dead_code)] // red-first stub: not called from ai_chat_stream yet
 pub(crate) fn drop_consent_card_rows(
     conn: &rusqlite::Connection,
     messages: Vec<ChatMessage>,
 ) -> Result<Vec<ChatMessage>, String> {
-    if conn.is_autocommit() {
-        return Ok(messages); // red-first stub: drops nothing yet
-    }
     let mut stmt = conn
         .prepare("SELECT consent_request_id IS NOT NULL FROM chat_messages_local WHERE id = ?1")
         .map_err(|e| format!("drop_consent_card_rows: prepare failed: {}", e))?;
@@ -14861,7 +14864,10 @@ pub fn load_chat_messages(
                             Some(s) => serde_json::Value::String(s),
                             None => serde_json::Value::Null,
                         });
-                        let _ = consent_request_id; // red-first stub
+                        obj.insert("consent_request_id".to_string(), match consent_request_id {
+                            Some(s) => serde_json::Value::String(s),
+                            None => serde_json::Value::Null,
+                        });
                     }
                     Ok(value)
                 },
@@ -14899,7 +14905,10 @@ pub fn load_chat_messages(
                         Some(s) => serde_json::Value::String(s),
                         None => serde_json::Value::Null,
                     });
-                    let _ = consent_request_id; // red-first stub
+                    obj.insert("consent_request_id".to_string(), match consent_request_id {
+                        Some(s) => serde_json::Value::String(s),
+                        None => serde_json::Value::Null,
+                    });
                 }
                 Ok(value)
             })

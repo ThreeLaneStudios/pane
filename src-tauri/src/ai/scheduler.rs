@@ -5167,8 +5167,42 @@ pub enum RunOnceMoreOutcome {
 /// because "Run now" alone refuses a finished job (Matt's ruling 4). A
 /// recurring or heartbeat job in any other state gets "Run now"'s own answer.
 /// A running job is left alone. Spawn and wake jobs are refused.
-pub(crate) fn run_job_once_more(_conn: &rusqlite::Connection, job_id: &str) -> Result<RunOnceMoreOutcome, String> {
-    Err(format!("run_job_once_more: not built yet (red-first stub) for {}", job_id))
+pub(crate) fn run_job_once_more(conn: &rusqlite::Connection, job_id: &str) -> Result<RunOnceMoreOutcome, String> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT kind, status FROM agent_jobs WHERE id = ?1",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("run_job_once_more: lookup failed for {}: {}", job_id, e))?;
+    let Some((kind, status)) = row else {
+        return Err(format!("Job not found: {}", job_id));
+    };
+    if !RUN_ONCE_MORE_KINDS.contains(&kind.as_str()) {
+        return Err(format!("run_job_once_more: a {} job cannot be run again from here", kind));
+    }
+    if status == "running" {
+        eprintln!("[run_job_once_more] job_id={} is still running, nothing changed", job_id);
+        return Ok(RunOnceMoreOutcome::StillRunning);
+    }
+    if status == "pending" || status == "paused" || kind != "once" {
+        run_job_now_on(conn, job_id)?;
+        return Ok(RunOnceMoreOutcome::Started);
+    }
+    let updated = conn
+        .execute(
+            "UPDATE agent_jobs SET status = 'pending', next_run_at = datetime('now'), \
+                    archived_at = NULL, updated_at = datetime('now') \
+             WHERE id = ?1 AND kind = 'once' AND status NOT IN ('running', 'pending', 'paused')",
+            params![job_id],
+        )
+        .map_err(|e| format!("run_job_once_more: re-arm failed for {}: {}", job_id, e))?;
+    if updated == 0 {
+        return Err(format!("run_job_once_more: job {} changed while it was being re-armed", job_id));
+    }
+    eprintln!("[run_job_once_more] job_id={} re-armed from '{}' and due now", job_id, status);
+    Ok(RunOnceMoreOutcome::Started)
 }
 
 /// §36.3.7 carry-over, #3050 PR 9 (Reed's 2026-10-29 PR 9 scope audit §6,

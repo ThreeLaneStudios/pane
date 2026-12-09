@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: The consent card for background jobs is built but not shown yet: the card in the job's own session, its Allow, Not now, and Run job again buttons, and its link to the connection's screen in Settings. Card rows are kept out of everything sent to a model. Nothing writes a card yet, so nothing changes for users. (#553)
 - Connections: when a background job is refused a delete on a connected service, the job's report now names the tool by its own name, such as "Needs your OK: delete_issue deletes on Linear.", without the connection prefix. (#553)
 - internal: The database and the request writer are now ready for a separate request for your OK for each run of a background job, with the name of the tool it tried, for the consent card that comes next. Nothing calls the writer yet, so nothing changes for users. Existing rows are kept. (#553)
 - Connections: each connection now has a "Background jobs may act here" switch, directly under "Agents can use this connection". It is off by default. When you turn it on, scheduled and other background jobs can make changes on that connection. Deleting always needs your OK, and a job still cannot delete. (#553)

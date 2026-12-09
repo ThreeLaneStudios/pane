@@ -1223,7 +1223,11 @@ pub(crate) const PROACTIVE_WITHHELD_TOOLS: [&str; 3] = ["delete_note", "move_not
 /// struct via `query_map`, the other builds a `serde_json::json!` object
 /// with a `LEFT JOIN` the other doesn't have); forcing both into one
 /// builder would be the wrong abstraction for a real structural difference.
-pub(crate) const CHAT_MESSAGE_BOOKKEEPING_COLUMNS: &str = "synthetic, continued, job_id";
+///
+/// §41.9 (build PR 4c-2, #553): `consent_request_id` is the fourth column,
+/// so every history read knows which rows are Pane-drawn consent cards
+/// (shown by the chat, never sent to a model).
+pub(crate) const CHAT_MESSAGE_BOOKKEEPING_COLUMNS: &str = "synthetic, continued, job_id, consent_request_id";
 
 /// §4.6.1 — `web_fetch` tool definition (Part 1).
 fn web_fetch_tool_def() -> ToolDef {

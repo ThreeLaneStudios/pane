@@ -73,7 +73,6 @@ pub fn validate_reason(reason: &str) -> Result<(), String> {
 /// Rust-side check for `connection_consent_requests.resolution` (§41.2).
 /// Allow, Not now, and (4c-3) supersede call it before they close a
 /// request, and the card checks a stored value with it before it draws it.
-#[allow(dead_code)] // red-first stub: the callers are stubs
 pub fn validate_resolution(resolution: &str) -> Result<(), String> {
     if VALID_RESOLUTIONS.contains(&resolution) {
         Ok(())
@@ -217,17 +216,77 @@ pub struct ConsentCard {
     pub tool_name: String,
 }
 
-#[allow(dead_code)] // red-first stub
 const STATE_PENDING: &str = "pending";
 
 /// Read one request as the card draws it.
 pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCard, String> {
-    let _ = (conn, RUN_ONCE_MORE_KINDS);
-    Err(format!("consent_card_for: not built yet (red-first stub) for {}", request_id))
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT r.id, r.reason, r.resolved_at, r.resolution, r.job_id, r.tool_name,
+                    j.title, j.kind, c.id, c.name
+             FROM connection_consent_requests r
+             LEFT JOIN agent_jobs j ON j.id = r.job_id
+             LEFT JOIN connections c ON c.id = r.connection_id
+             WHERE r.id = ?1",
+            params![request_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("consent_card_for: lookup failed: {}", e))?;
+    let Some((id, reason, resolved_at, resolution, job_id, tool_name, job_title, job_kind, connection_id, connection_name)) = row
+    else {
+        return Err(format!("consent request not found: {}", request_id));
+    };
+    validate_reason(&reason)?;
+    let state = match (resolved_at, resolution) {
+        (None, _) => STATE_PENDING.to_string(),
+        (Some(_), Some(res)) => {
+            validate_resolution(&res)?;
+            res
+        }
+        (Some(_), None) => return Err(format!("consent request {} is closed with no resolution", request_id)),
+    };
+    let can_run_again = job_kind.as_deref().is_some_and(|k| RUN_ONCE_MORE_KINDS.contains(&k));
+    Ok(ConsentCard {
+        request_id: id,
+        reason,
+        state,
+        job_id,
+        job_title: job_title.filter(|t| !t.trim().is_empty()),
+        job_kind,
+        can_run_again,
+        connection_id,
+        connection_name: connection_name.filter(|n| !n.trim().is_empty()),
+        tool_name: sanitize_tool_name(tool_name.as_deref().unwrap_or("")),
+    })
 }
 
 /// A request's connection, reason, and whether it is still pending.
-#[allow(dead_code)] // red-first stub
 fn request_basics(conn: &Connection, request_id: &str) -> Result<(String, String, bool), String> {
     conn.query_row(
         "SELECT connection_id, reason, resolved_at IS NULL FROM connection_consent_requests WHERE id = ?1",
@@ -255,24 +314,87 @@ pub struct AllowOutcome {
 /// change request for that connection is closed as `allowed`. A delete
 /// request can never be allowed: background jobs never delete.
 pub fn allow_consent_request(conn: &Connection, request_id: &str) -> Result<AllowOutcome, String> {
-    let _ = conn;
-    Err(format!("allow: not built yet (red-first stub) for {}", request_id))
+    validate_resolution(RESOLUTION_ALLOWED)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("allow: could not start a transaction: {}", e))?;
+    let (connection_id, reason, pending) = request_basics(&tx, request_id)?;
+    if !pending {
+        return Err("This request is already closed.".to_string());
+    }
+    if reason != REASON_JOBS_MAY_ACT_OFF {
+        return Err("A delete request cannot be allowed. Background jobs never delete.".to_string());
+    }
+    let connection_exists: bool = tx
+        .query_row("SELECT COUNT(*) FROM connections WHERE id = ?1", params![connection_id], |r| r.get::<_, i64>(0))
+        .map(|n| n > 0)
+        .map_err(|e| format!("allow: connection lookup failed: {}", e))?;
+    if !connection_exists {
+        return Err("The connection for this request was removed.".to_string());
+    }
+    crate::ai::mcp_connections::set_jobs_may_act(&tx, &connection_id, true)?;
+    let closed = tx
+        .execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+             WHERE connection_id = ?2 AND reason = ?3 AND resolved_at IS NULL",
+            params![RESOLUTION_ALLOWED, connection_id, REASON_JOBS_MAY_ACT_OFF],
+        )
+        .map_err(|e| format!("allow: closing requests failed: {}", e))?;
+    tx.commit().map_err(|e| format!("allow: commit failed: {}", e))?;
+    eprintln!(
+        "[CONSENT] Allowed: request={} connection={} switch on, {} pending change request(s) closed",
+        request_id, connection_id, closed
+    );
+    Ok(AllowOutcome { connection_id, closed })
 }
 
 /// Not now (§41.7, §41.9): closes this one change request as `dismissed`
 /// and nothing else. Returns the request's connection id. A delete request
 /// has no Not now; a closed request stays as it is.
 pub fn dismiss_consent_request(conn: &Connection, request_id: &str) -> Result<String, String> {
-    let _ = conn;
-    Err(format!("not now: not built yet (red-first stub) for {}", request_id))
+    validate_resolution(RESOLUTION_DISMISSED)?;
+    let (connection_id, reason, pending) = request_basics(conn, request_id)?;
+    if !pending {
+        return Err("This request is already closed.".to_string());
+    }
+    if reason != REASON_JOBS_MAY_ACT_OFF {
+        return Err("A delete request has no Not now.".to_string());
+    }
+    let closed = conn
+        .execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+             WHERE id = ?2 AND resolved_at IS NULL",
+            params![RESOLUTION_DISMISSED, request_id],
+        )
+        .map_err(|e| format!("not now: update failed: {}", e))?;
+    if closed != 1 {
+        return Err("This request is already closed.".to_string());
+    }
+    eprintln!("[CONSENT] Not now: request={} connection={}", request_id, connection_id);
+    Ok(connection_id)
 }
 
 /// Run job again (§41.7, §41.9): only for an `allowed` request, and only
 /// for a job that still exists and is a once, recurring, or heartbeat job.
 /// A running job is left alone (`StillRunning`).
 pub fn run_job_again_for_request(conn: &Connection, request_id: &str) -> Result<(String, RunOnceMoreOutcome), String> {
-    let _ = conn;
-    Err(format!("run job again: not built yet (red-first stub) for {}", request_id))
+    let row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT job_id, connection_id, resolution FROM connection_consent_requests WHERE id = ?1",
+            params![request_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| format!("run job again: lookup failed: {}", e))?;
+    let Some((job_id, connection_id, resolution)) = row else {
+        return Err(format!("consent request not found: {}", request_id));
+    };
+    if resolution.as_deref() != Some(RESOLUTION_ALLOWED) {
+        return Err("Run job again needs this request to be allowed first.".to_string());
+    }
+    let outcome = crate::ai::scheduler::run_job_once_more(conn, &job_id)?;
+    eprintln!("[CONSENT] Run job again: request={} job={} outcome={:?}", request_id, job_id, outcome);
+    Ok((connection_id, outcome))
 }
 
 fn emit_consent_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>, request_id: &str, connection_id: &str) {
