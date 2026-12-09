@@ -1283,6 +1283,9 @@
     width: var(--sidebar-rail-width, 40px);
     height: 100vh;
     flex-shrink: 0;
+    /* #771: same easing as `.sidebar` so a pinned menu and the pushed
+       page move together. */
+    transition: width 0.15s ease;
   }
 
   .sidebar {
