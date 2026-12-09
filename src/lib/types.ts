@@ -405,7 +405,33 @@ export interface ChatMessage {
   // above — `load_chat_messages`'s row-mapper converts the SQLite
   // `Option<String>` directly, `null`/absent for every ordinary message.
   job_id?: string | null;
+  // §41.9 (build PR 4c-2, #553): set only on a Pane-written consent card
+  // row. ChatPanel draws the card from the request row this names, never
+  // from `content`.
+  consent_request_id?: string | null;
 }
+
+/**
+ * §41.9 (build PR 4c-2, #553): what `consent_card_get` returns. Read by Pane
+ * from the request row and, live, from the job and the connection. A value
+ * is `null` (or the tool name empty) when there is nothing to show; the card
+ * supplies its own fixed words for those.
+ */
+export interface ConsentCardData {
+  request_id: string;
+  reason: 'jobs_may_act_off' | 'deletes_in_job';
+  state: 'pending' | 'allowed' | 'dismissed' | 'superseded';
+  job_id: string;
+  job_title: string | null;
+  job_kind: string | null;
+  can_run_again: boolean;
+  connection_id: string | null;
+  connection_name: string | null;
+  tool_name: string;
+}
+
+/** What "Run job again" did (§41.9). */
+export type RunJobAgainOutcome = 'started' | 'still_running';
 
 export interface ChatMemory {
   id: string;

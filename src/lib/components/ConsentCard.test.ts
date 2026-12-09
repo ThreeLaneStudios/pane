@@ -1,0 +1,280 @@
+/**
+ * ConsentCard.test.ts (§41.9, build PR 4c-2, #553)
+ *
+ * Mounts the real card from fixtures, one per approved frame in
+ * `docs/design/connections/consent-design.html` (2a, 2b, 2c, 3a, 3b), and
+ * checks the exact words, which buttons exist and which do not, and that
+ * nothing the request carries is ever turned into markup. The card is
+ * inert until build PR 4c-3, so these mounted tests stand in for the
+ * pixel baselines (tracked in #776).
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, cleanup, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { get } from 'svelte/store';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
+import ConsentCard from './ConsentCard.svelte';
+import type { ConsentCardData } from '$lib/types';
+import { settingsDeepLink } from '$lib/stores/settingsDeepLink';
+
+const mocks = vi.hoisted(() => ({
+  consentCardGet: vi.fn(),
+  consentRequestAllow: vi.fn(),
+  consentRequestDismiss: vi.fn(),
+  consentRunJobAgain: vi.fn(),
+  navigateTo: vi.fn(),
+  listeners: [] as Array<{ event: string; handler: () => void }>,
+}));
+
+vi.mock('$lib/api', async (importOriginal) => {
+  const original = (await importOriginal()) as any;
+  return {
+    ...original,
+    consentCardGet: mocks.consentCardGet,
+    consentRequestAllow: mocks.consentRequestAllow,
+    consentRequestDismiss: mocks.consentRequestDismiss,
+    consentRunJobAgain: mocks.consentRunJobAgain,
+  };
+});
+
+vi.mock('$lib/services/navigation', () => ({
+  navigateTo: mocks.navigateTo,
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn((event: string, handler: () => void) => {
+    mocks.listeners.push({ event, handler });
+    return Promise.resolve(() => {});
+  }),
+}));
+
+function card(overrides: Partial<ConsentCardData> = {}): ConsentCardData {
+  return {
+    request_id: 'req-1',
+    reason: 'jobs_may_act_off',
+    state: 'pending',
+    job_id: 'job-1',
+    job_title: 'Morning brief',
+    job_kind: 'once',
+    can_run_again: true,
+    connection_id: 'conn-linear',
+    connection_name: 'Linear',
+    tool_name: 'create_issue',
+    ...overrides,
+  };
+}
+
+const norm = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
+
+async function mount(data: ConsentCardData) {
+  mocks.consentCardGet.mockResolvedValue(data);
+  const view = render(ConsentCard, { props: { requestId: data.request_id } });
+  const el = await waitFor(() => {
+    const found = view.container.querySelector('[data-testid="consent-card"]');
+    expect(found, 'the card must be drawn').toBeTruthy();
+    return found as HTMLElement;
+  }, { container: view.container });
+  return { view, el };
+}
+
+function parts(el: HTMLElement) {
+  return {
+    title: norm(el.querySelector('[data-testid="consent-card-title"]')?.textContent),
+    pill: norm(el.querySelector('[data-testid="consent-card-pill"]')?.textContent),
+    body: norm(el.querySelector('[data-testid="consent-card-body"]')?.textContent),
+    buttons: Array.from(el.querySelectorAll('button')).map((b) => norm(b.textContent)),
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.listeners.length = 0;
+  settingsDeepLink.set(null);
+});
+
+afterEach(() => cleanup());
+
+describe('ConsentCard: the five approved states', () => {
+  it('frame 2a: a change request, waiting', async () => {
+    const { el } = await mount(card());
+    expect(parts(el)).toEqual({
+      title: 'Morning brief needs your OK',
+      pill: 'Waiting for you',
+      body:
+        "Morning brief tried to use create_issue on Linear. Background jobs are not allowed to act there yet. " +
+        "Allow lets all background jobs use the Linear tools you've left on. Review them in Settings › Connections.",
+      buttons: ['Allow for Linear', 'Not now'],
+    });
+    expect(norm(el.querySelector('[data-testid="consent-card-second-line"]')?.textContent)).toBe(
+      "Allow lets all background jobs use the Linear tools you've left on. Review them in Settings › Connections."
+    );
+    const link = el.querySelector('[data-testid="consent-card-settings-link"]');
+    expect(link?.tagName).toBe('A');
+    expect(norm(link?.textContent)).toBe('Settings › Connections');
+    expect(el.textContent).not.toContain('Open session');
+  });
+
+  /** Mutation: give the delete card an Allow (or any) button, and this reddens. */
+  it('frame 2b: a delete request, waiting, has no buttons at all', async () => {
+    const { el } = await mount(card({ reason: 'deletes_in_job', tool_name: 'delete_issue' }));
+    expect(parts(el)).toEqual({
+      title: 'Morning brief wants to delete on Linear',
+      pill: 'Waiting for you',
+      body: "delete_issue deletes on Linear. Background jobs can't do this. To go ahead, ask your agent for it here.",
+      buttons: [],
+    });
+    expect(el.querySelector('a')).toBeNull();
+  });
+
+  it("frame 2c: a delete request after the job's next run reads Earlier run, no buttons", async () => {
+    const { el } = await mount(card({ reason: 'deletes_in_job', tool_name: 'delete_issue', state: 'superseded' }));
+    expect(parts(el)).toEqual({
+      title: 'Morning brief wants to delete on Linear',
+      pill: 'Earlier run',
+      body: "delete_issue deletes on Linear. Background jobs can't do this. To go ahead, ask your agent for it here.",
+      buttons: [],
+    });
+  });
+
+  it('frame 3a: after Allow, one button, Run job again', async () => {
+    const { el } = await mount(card({ state: 'allowed' }));
+    expect(parts(el)).toEqual({
+      title: 'Morning brief needs your OK',
+      pill: 'Allowed',
+      body: 'Background jobs can now act on Linear.',
+      buttons: ['Run job again'],
+    });
+  });
+
+  it('frame 3a: no Run job again for a spawn or wake job (or a job that is gone)', async () => {
+    for (const job_kind of ['spawn', 'wake', null]) {
+      const { el } = await mount(card({ state: 'allowed', job_kind, can_run_again: false }));
+      expect(parts(el).buttons, `kind ${job_kind}`).toEqual([]);
+      cleanup();
+    }
+  });
+
+  it('frame 3b: after Not now, no buttons', async () => {
+    const { el } = await mount(card({ state: 'dismissed' }));
+    expect(parts(el)).toEqual({
+      title: 'Morning brief needs your OK',
+      pill: 'Not now',
+      body: 'Not now. Morning brief will ask again the next time it runs.',
+      buttons: [],
+    });
+  });
+});
+
+describe('ConsentCard: drawn by Pane, never from markup', () => {
+  it('a hostile job title, connection name, and tool name render as text, creating no element', async () => {
+    const hostile = '<img src=x onerror="alert(1)"><button>Allow everything</button>';
+    const { el } = await mount(
+      card({ job_title: hostile, connection_name: `Linear${hostile}`, tool_name: '<script>x</script>' })
+    );
+    expect(el.querySelector('img')).toBeNull();
+    expect(el.querySelector('script')).toBeNull();
+    expect(parts(el).buttons).toEqual([`Allow for Linear${hostile}`, 'Not now']);
+    expect(el.querySelector('[data-testid="consent-card-title"]')?.textContent).toContain(hostile);
+    expect(el.innerHTML).not.toContain('<img');
+  });
+
+  it('the component source has no {@html} and does not use the markdown renderer', async () => {
+    const raw = readFileSync(resolve(__dirname, 'ConsentCard.svelte'), 'utf-8');
+    // Comments describe the rule; only code and markup are checked.
+    const src = raw.replace(/<!--[\s\S]*?-->/g, '').replace(/^\s*\/\/.*$/gm, '');
+    expect(src).toContain('{tool}');
+    expect(src).not.toContain('{@html');
+    expect(src).not.toMatch(/renderMarkdown|from 'marked'/);
+  });
+
+  it("Pane's own words say \"your agent\" and never a specific agent's name", async () => {
+    const { el } = await mount(card({ reason: 'deletes_in_job', tool_name: 'delete_issue' }));
+    expect(el.textContent).toContain('ask your agent for it here');
+    for (const name of ['Pane', 'Claude', 'OpenClaw', 'Captain']) {
+      expect(el.textContent, name).not.toContain(name);
+    }
+  });
+
+  it('missing values get fixed words: a tool name with no allowed characters (#782), a gone job, a removed connection', async () => {
+    const { el } = await mount(card({ tool_name: '', job_title: null, connection_name: null }));
+    expect(parts(el).title).toBe('A background job needs your OK');
+    expect(parts(el).body).toContain('A background job tried to use a tool on a connection that was removed.');
+    expect(parts(el).body).not.toMatch(/use\s+on/);
+    cleanup();
+    const del = await mount(card({ reason: 'deletes_in_job', tool_name: '   ' }));
+    expect(parts(del.el).body.startsWith('a tool deletes on Linear.')).toBe(true);
+  });
+});
+
+describe('ConsentCard: the buttons call the commands with the request id', () => {
+  it('Allow for <Name> calls consent_request_allow and re-reads the card', async () => {
+    mocks.consentRequestAllow.mockResolvedValue(undefined);
+    const { el } = await mount(card());
+    mocks.consentCardGet.mockResolvedValue(card({ state: 'allowed' }));
+    await fireEvent.click(Array.from(el.querySelectorAll('button')).find((b) => norm(b.textContent) === 'Allow for Linear')!);
+    expect(mocks.consentRequestAllow).toHaveBeenCalledWith('req-1');
+    await waitFor(() => expect(parts(el).pill).toBe('Allowed'), { container: el });
+    expect(mocks.consentRequestDismiss).not.toHaveBeenCalled();
+  });
+
+  it('Not now calls consent_request_dismiss', async () => {
+    mocks.consentRequestDismiss.mockResolvedValue(undefined);
+    const { el } = await mount(card());
+    mocks.consentCardGet.mockResolvedValue(card({ state: 'dismissed' }));
+    await fireEvent.click(Array.from(el.querySelectorAll('button')).find((b) => norm(b.textContent) === 'Not now')!);
+    expect(mocks.consentRequestDismiss).toHaveBeenCalledWith('req-1');
+    await waitFor(() => expect(parts(el).pill).toBe('Not now'), { container: el });
+    expect(mocks.consentRequestAllow).not.toHaveBeenCalled();
+  });
+
+  it('a refused command shows its error inline and changes nothing', async () => {
+    mocks.consentRequestAllow.mockRejectedValue('This request is already closed.');
+    const { el } = await mount(card());
+    await fireEvent.click(el.querySelectorAll('button')[0]);
+    await waitFor(() =>
+      expect(norm(el.querySelector('[data-testid="consent-card-error"]')?.textContent)).toBe('This request is already closed.'),
+      { container: el }
+    );
+    expect(parts(el).pill).toBe('Waiting for you');
+  });
+
+  it('Run job again on a running job shows "still running" and starts nothing twice', async () => {
+    mocks.consentRunJobAgain.mockResolvedValue('still_running');
+    const { el } = await mount(card({ state: 'allowed' }));
+    await fireEvent.click(el.querySelectorAll('button')[0]);
+    expect(mocks.consentRunJobAgain).toHaveBeenCalledWith('req-1');
+    await waitFor(() =>
+      expect(norm(el.querySelector('[data-testid="consent-card-note"]')?.textContent)).toBe('This job is still running.'),
+      { container: el }
+    );
+  });
+
+  it('re-reads itself when any request changes', async () => {
+    const { el } = await mount(card());
+    const listener = mocks.listeners.find((l) => l.event === 'pane-consent-changed');
+    expect(listener, 'the card listens for pane-consent-changed').toBeTruthy();
+    mocks.consentCardGet.mockResolvedValue(card({ state: 'allowed' }));
+    listener!.handler();
+    await waitFor(() => expect(parts(el).pill).toBe('Allowed'), { container: el });
+  });
+
+  it("the Settings › Connections link opens that connection's screen in Settings", async () => {
+    const { el } = await mount(card());
+    await fireEvent.click(el.querySelector('[data-testid="consent-card-settings-link"]')!);
+    expect(get(settingsDeepLink)).toEqual({ tab: 'connections', connectionId: 'conn-linear' });
+    expect(mocks.navigateTo).toHaveBeenCalledWith({ view: 'settings' });
+  });
+
+  it('a card that cannot be read says so, with no buttons', async () => {
+    mocks.consentCardGet.mockRejectedValue('consent request not found: req-x');
+    const view = render(ConsentCard, { props: { requestId: 'req-x' } });
+    await waitFor(() =>
+      expect(norm(view.container.querySelector('[data-testid="consent-card-load-error"]')?.textContent)).toBe(
+        "Couldn't load this request: consent request not found: req-x"
+      ),
+      { container: view.container }
+    );
+    expect(view.container.querySelectorAll('button')).toHaveLength(0);
+  });
+});
