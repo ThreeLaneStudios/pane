@@ -328,6 +328,13 @@ This section did not exist before this PR — the wiki-link create-on-miss behav
 
 **Verification:** `toHaveScreenshot()`, not assertions — `tests/e2e/c65-sidebar-overlay-visual.spec.ts` (WebKit, mocked IPC), six committed baselines: narrow/medium/wide × rest/hover. **No width, position, or `elementFromPoint` assertion exists anywhere in this spec or this fix** — the prior spec's two assertion classes are exactly what passed three times while this was broken (see the correction above). Reed's audit is a visual read of the six images (labels legible, menu on top of everything), added to the Visual Smoke Check gate (`.github/workflows/visual-smoke-check.yml`) so a future PR that regresses the overlay fails the gate on pixel diff, not on a green assertion that can't see it.
 
+**Correction (#771): a menu pinned open with the toggle pushes the page over; a menu opened by hover still overlays.** Matt's ruling (2026-12-09, option B on Kitteh's scope for #771) replaces #502 ruling 2, "the menu is an overlay in every open state," **for the pinned case only**. Cause: Home puts the Jobs panel at the left edge of the page, so the 220px menu, drawn over the content, hid the panel's header, tabs, and job rows, and the pinned state is saved (`pane-sidebar-menu-open`), so every launch started that way.
+
+- **Pinned (`$sidebarMenuOpen` true):** `.app` gets the `menu-pinned` class (`src/routes/+page.svelte`), which sets `--sidebar-rail-width: 220px`. `.sidebar-rail-spacer` and `.chat-panel.home-view { left }` both read that variable, so the Jobs panel, the chat, and every other screen move right by the menu's width, with the spacer easing over the same 0.15s as the menu. `.sidebar.expanded` is 220px either way, so nothing is counted twice. This holds at every width, narrow included, and is not inside a media query.
+- **Hover (and the context-menu and panel-open states) with the menu unpinned:** unchanged. The variable stays 40px, `.sidebar` stays `position: absolute`, and the 220px menu paints over the content and goes away when the pointer leaves, exactly as the #3190 subsection above describes.
+- Unchanged: `hoverSuppressed`, keyboard focus handling, `$sidebarCollapsed`, and NotificationPanel's `left: 52/224` math (#424).
+- **Verification:** `src/routes/page.pinned-menu-pushes-content.test.ts` checks the wiring at source level, since jsdom has no layout and the #3190 ban on width, position, and `elementFromPoint` assertions still applies. No new screenshot baseline is added: the committed baselines are `-webkit-darwin.png` and cannot be produced on Linux. Matt's live check on Home with a job is the acceptance test.
+
 ---
 
 ## Composer Textarea Horizontal Overflow (`.message-input`)
