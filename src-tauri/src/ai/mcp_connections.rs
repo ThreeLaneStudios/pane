@@ -507,7 +507,8 @@ fn connections_list_impl(
             "SELECT c.id, c.name, c.slug, c.url, c.origin, c.auth_type, c.enabled, c.status,
                     c.last_error, c.created_at, c.last_used_at, s.name,
                     (SELECT COUNT(*) FROM connection_tools ct WHERE ct.connection_id = c.id),
-                    CASE WHEN c.auth_type = 'oauth' THEN s.updated_at ELSE NULL END
+                    CASE WHEN c.auth_type = 'oauth' THEN s.updated_at ELSE NULL END,
+                    c.jobs_may_act
              FROM connections c
              LEFT JOIN secrets s ON s.connection_id = c.id
              ORDER BY c.created_at DESC, c.id DESC",
@@ -534,7 +535,7 @@ fn connections_list_impl(
                 oauth_signed_in_at: row.get(13)?,
                 oauth_expires_at: None,
                 tool_list_unreadable: false,
-                jobs_may_act: false, // RED-STUB (4b): replaced by the column read in the fix commit
+                jobs_may_act: row.get::<_, i64>(14)? == 1,
             })
         })
         .map_err(|e| format!("connections_list: query failed: {}", e))?
@@ -1607,16 +1608,36 @@ pub fn connection_set_enabled(connection_id: String, enabled: bool, db: State<Db
     Ok(())
 }
 
-/// RED-STUB (4b): no-op so the 4b tests compile and fail on behaviour.
-pub fn set_jobs_may_act(_conn: &Connection, _connection_id: &str, _enabled: bool) -> Result<(), String> {
+/// §41.8, build PR 4b (#553): the one and only writer of
+/// `connections.jobs_may_act` (a source-derived test pins that). The
+/// "Background jobs may act here" switch is the user's; no tool-dispatch
+/// file calls this, and `connection_set_jobs_may_act` below is a Tauri
+/// command only the frontend invokes. An unknown connection id is an
+/// error, never a silent no-op.
+pub fn set_jobs_may_act(conn: &Connection, connection_id: &str, enabled: bool) -> Result<(), String> {
+    let changed = conn
+        .execute(
+            "UPDATE connections SET jobs_may_act = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![enabled as i64, connection_id],
+        )
+        .map_err(|e| format!("set_jobs_may_act: update failed: {}", e))?;
+    if changed == 0 {
+        return Err("set_jobs_may_act: connection not found".to_string());
+    }
     Ok(())
 }
 
-/// RED-STUB (4b).
+/// The "Background jobs may act here" switch (screen 3, frames 1a and 1b).
+/// Off by default. Frontend-invoked only; see `set_jobs_may_act`.
 #[tauri::command]
 pub fn connection_set_jobs_may_act(connection_id: String, enabled: bool, db: State<DbState>) -> Result<(), String> {
+    eprintln!("[CONNECTIONS] connection_set_jobs_may_act: id={}, enabled={}", connection_id, enabled);
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    set_jobs_may_act(&conn, &connection_id, enabled)
+    set_jobs_may_act(&conn, &connection_id, enabled).map_err(|e| {
+        let msg = format!("connection_set_jobs_may_act: {}", e);
+        eprintln!("[CONNECTIONS] {}", msg);
+        msg
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2211,11 +2232,125 @@ mod tests {
         }
     }
 
-    /// Production text only: everything before the file's first `#[cfg(test)]`,
-    /// with whitespace collapsed so a multi-line SQL string reads as one line.
+    /// Production code only: comments removed and every item marked
+    /// `#[cfg(test)]` (a `mod` or an `fn`, brace-balanced, skipping string,
+    /// raw string, and char literals) removed. Panics if braces do not
+    /// balance, so a scanner mistake fails loudly instead of hiding code.
+    fn production_code(src: &str) -> String {
+        let chars: Vec<char> = src.chars().collect();
+        let n = chars.len();
+        let mut out = String::new();
+        let mut i = 0;
+        // Skips one string, raw string, or char literal starting at `i`
+        // (if any) and returns the index after it.
+        fn skip_literal(chars: &[char], i: usize) -> Option<usize> {
+            let n = chars.len();
+            let c = chars[i];
+            if c == 'r' && i + 1 < n && (chars[i + 1] == '"' || chars[i + 1] == '#') {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while j < n && chars[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < n && chars[j] == '"' {
+                    j += 1;
+                    while j < n {
+                        if chars[j] == '"' && (0..hashes).all(|k| j + 1 + k < n && chars[j + 1 + k] == '#') {
+                            return Some(j + 1 + hashes);
+                        }
+                        j += 1;
+                    }
+                    return Some(n);
+                }
+                return None;
+            }
+            if c == '"' {
+                let mut j = i + 1;
+                while j < n {
+                    if chars[j] == '\\' {
+                        j += 2;
+                    } else if chars[j] == '"' {
+                        return Some(j + 1);
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some(n);
+            }
+            if c == '\'' {
+                if i + 1 < n && chars[i + 1] == '\\' {
+                    let mut j = i + 3; // past the backslash and the escaped char
+                    while j < n && chars[j] != '\'' {
+                        j += 1;
+                    }
+                    return Some((j + 1).min(n));
+                }
+                if i + 2 < n && chars[i + 2] == '\'' {
+                    return Some(i + 3);
+                }
+            }
+            None
+        }
+        while i < n {
+            if chars[i] == '/' && i + 1 < n && chars[i + 1] == '/' {
+                while i < n && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(j) = skip_literal(&chars, i) {
+                out.extend(&chars[i..j]);
+                i = j;
+                continue;
+            }
+            let marker: Vec<char> = "#[cfg(test)]".chars().collect();
+            if chars[i] == '#' && chars[i..].starts_with(&marker) {
+                // Skip to the item's opening brace (or its `;`), then past
+                // the matching close brace.
+                let mut j = i + marker.len();
+                while j < n && chars[j] != '{' && chars[j] != ';' {
+                    j += 1;
+                }
+                if j < n && chars[j] == '{' {
+                    let mut depth = 0usize;
+                    while j < n {
+                        if chars[j] == '/' && j + 1 < n && chars[j + 1] == '/' {
+                            while j < n && chars[j] != '\n' {
+                                j += 1;
+                            }
+                            continue;
+                        }
+                        if let Some(k) = skip_literal(&chars, j) {
+                            j = k;
+                            continue;
+                        }
+                        if chars[j] == '{' {
+                            depth += 1;
+                        } else if chars[j] == '}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    assert!(depth == 0, "production_code: unbalanced braces in a cfg(test) item");
+                } else {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        out
+    }
+
     fn production_text_collapsed(content: &str) -> String {
-        let prod = content.split("#[cfg(test)]").next().unwrap_or("");
-        prod.split_whitespace().collect::<Vec<_>>().join(" ")
+        production_code(content).split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     /// Spec 41.10, "only the user changes the switch": exactly one statement
@@ -2267,11 +2402,10 @@ mod tests {
             let path = src_dir.join("ai").join(name);
             let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {}", path.display(), e));
             checked += 1;
-            let prod = content.split("#[cfg(test)]").next().unwrap_or("");
+            let prod = production_code(&content);
             for line in prod.lines() {
-                let code = line.split("//").next().unwrap_or("");
                 for word in forbidden {
-                    if code.contains(word) {
+                    if line.contains(word) {
                         violations.push(format!("{}: {}", name, line.trim()));
                     }
                 }

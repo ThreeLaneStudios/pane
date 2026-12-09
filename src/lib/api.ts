@@ -510,6 +510,12 @@ export async function connectionSetEnabled(connectionId: string, enabled: boolea
   return invoke('connection_set_enabled', { connectionId, enabled });
 }
 
+/** Build PR 4b (#553): the "Background jobs may act here" switch. A frontend-only
+ *  command; no agent tool can reach it. */
+export async function connectionSetJobsMayAct(connectionId: string, enabled: boolean): Promise<void> {
+  return invoke('connection_set_jobs_may_act', { connectionId, enabled });
+}
+
 export async function connectionCheckAddressOrigin(
   connectionId: string,
   newAddress: string,

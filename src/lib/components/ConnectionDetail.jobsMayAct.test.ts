@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import ConnectionDetail from './ConnectionDetail.svelte';
 import type { ConnectionSummary, ConnectionDetail as ConnectionDetailType } from '$lib/types';
 
@@ -99,7 +99,7 @@ describe('ConnectionDetail, Background jobs may act here switch', () => {
     mocks.connectionDetail.mockResolvedValue(detailOf(summary({ jobs_may_act: true })));
     await fireEvent.click(view.getByTestId('connection-jobs-switch'));
     expect(mocks.connectionSetJobsMayAct).toHaveBeenCalledWith('c1', true);
-    await waitFor(() => expect(view.getByTestId('connection-jobs-switch').getAttribute('aria-checked')).toBe('true'));
+    await vi.waitFor(() => expect(view.getByTestId('connection-jobs-switch').getAttribute('aria-checked')).toBe('true'));
   });
 
   it('click on an on switch turns it off', async () => {
@@ -108,7 +108,7 @@ describe('ConnectionDetail, Background jobs may act here switch', () => {
     mocks.connectionDetail.mockResolvedValue(detailOf(summary({ jobs_may_act: false })));
     await fireEvent.click(view.getByTestId('connection-jobs-switch'));
     expect(mocks.connectionSetJobsMayAct).toHaveBeenCalledWith('c1', false);
-    await waitFor(() => expect(view.getByTestId('connection-jobs-switch').getAttribute('aria-checked')).toBe('false'));
+    await vi.waitFor(() => expect(view.getByTestId('connection-jobs-switch').getAttribute('aria-checked')).toBe('false'));
   });
 
   it('a failed call shows an inline error and leaves the switch off', async () => {

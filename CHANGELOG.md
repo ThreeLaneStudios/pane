@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Connections: each connection now has a "Background jobs may act here" switch, directly under "Agents can use this connection". It is off by default. When you turn it on, scheduled and other background jobs can make changes on that connection. Deleting always needs your OK, and a job still cannot delete. (#553)
 - Ollama: if the address you enter belongs to a different kind of server, such as llama.cpp or LM Studio, Pane now says "This is not Ollama" in onboarding, Settings, and Add Provider, instead of "Found Ollama but couldn't list models". Settings Save and Add Provider no longer save an address that answers but is not Ollama. An address that is switched off still saves. (#756)
 - Linux: Pane now turns off WebKitGTK's DMABUF renderer by default, which fixes a white window at launch on some graphics setups. If you set `WEBKIT_DISABLE_DMABUF_RENDERER` yourself, Pane leaves your value alone. (#756)
 - Pane now shows a plain "Something went wrong" screen with a Reload button when a screen fails to draw, instead of a blank white window. (#756)
