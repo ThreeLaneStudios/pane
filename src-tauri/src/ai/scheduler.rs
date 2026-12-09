@@ -4074,6 +4074,12 @@ pub(crate) struct ClaimedJob {
     /// wake turn on `origin_session_id` (default `true` at the schema
     /// level — `agent_jobs.wake_origin INTEGER NOT NULL DEFAULT 1`).
     pub wake_origin: bool,
+    /// §41.7, build PR 4c-1 (#553): this run's own id, minted fresh by
+    /// `claim_due_jobs` each time the job is claimed, so two runs of one
+    /// recurring job never share it. Carried to the job turn as
+    /// `"ownRunId"` (`build_job_context_clone`); a consent request is keyed
+    /// on it. "Run now" also goes through `claim_due_jobs`.
+    pub run_id: String,
 }
 
 /// Full row shape needed only transiently, inside `claim_due_jobs`'s lock, to
@@ -4220,6 +4226,10 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
             }
         }
 
+        // §41.7, build PR 4c-1 (#553): a fresh id for this run. Every run,
+        // "Run now" included, is claimed here, so no two runs share one.
+        let run_id = uuid::Uuid::new_v4().to_string();
+        eprintln!("[SCHEDULER] Claimed job={} kind={} run={}", row.id, row.kind, run_id);
         claimed.push(ClaimedJob {
             id: row.id,
             kind: row.kind,
@@ -4234,6 +4244,7 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
             root_job_id: row.root_job_id,
             chain_depth: row.chain_depth,
             wake_origin: row.wake_origin,
+            run_id,
         });
     }
 
@@ -7332,6 +7343,9 @@ fn build_job_context_clone(job: &ClaimedJob) -> serde_json::Value {
         "sessionId": job.session_id.clone(),
         "dispatchAgentId": job.agent_id.clone(),
         "ownJobId": job.id.clone(),
+        // §41.7, build PR 4c-1 (#553): this run's own id, the key of a
+        // consent request raised in this run.
+        "ownRunId": job.run_id.clone(),
         "parentJobId": job.parent_job_id.clone(),
         "jobProjectId": job.project_id.clone(),
     })
@@ -10755,7 +10769,7 @@ mod scheduler_v2_tests {
             session_id: chained_claimed.session_id, runtime_type: chained_claimed.runtime_type,
             origin_session_id: chained_claimed.origin_session_id, parent_job_id: chained_claimed.parent_job_id,
             root_job_id: chained_claimed.root_job_id, chain_depth: chained_claimed.chain_depth,
-            wake_origin: chained_claimed.wake_origin,
+            wake_origin: chained_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(),
         };
 
         let app = tauri::test::mock_app();
@@ -10784,7 +10798,7 @@ mod scheduler_v2_tests {
             session_id: standalone_claimed.session_id, runtime_type: standalone_claimed.runtime_type,
             origin_session_id: standalone_claimed.origin_session_id, parent_job_id: standalone_claimed.parent_job_id,
             root_job_id: standalone_claimed.root_job_id, chain_depth: standalone_claimed.chain_depth,
-            wake_origin: standalone_claimed.wake_origin,
+            wake_origin: standalone_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(),
         };
         drop(conn2);
         let prep2 = prepare_job_dispatch(&db, &app.handle(), &standalone_claimed).await.expect("prepare_job_dispatch must succeed");
@@ -10805,6 +10819,7 @@ mod scheduler_v2_tests {
             project_id: row.project_id, session_id: row.session_id, runtime_type: row.runtime_type,
             origin_session_id: row.origin_session_id, parent_job_id: row.parent_job_id,
             root_job_id: row.root_job_id, chain_depth: row.chain_depth, wake_origin: row.wake_origin,
+            run_id: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -10876,6 +10891,68 @@ mod scheduler_v2_tests {
             ctx["jobProjectId"], serde_json::json!("workspace"),
             "a Home job's context_clone must carry the literal, UNTRANSLATED 'workspace' sentinel \
              here — translation to None is the guard-side readers' job, not this one's"
+        );
+    }
+
+    // ─── §41.7, build PR 4c-1 (#553): the run id ─────────────────────────
+
+    /// A job turn's context carries its run's own id as `"ownRunId"`, next
+    /// to `"ownJobId"`, so a consent request can be keyed on the run.
+    #[test]
+    fn build_job_context_clone_carries_own_run_id() {
+        let conn = make_conn();
+        seed_agent(&conn, "crew-member", "anthropic", None);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "once", title: "run-id-job", brief: "do work", agent_id: "crew-member",
+                project_id: "workspace", cron: None, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+        let mut claimed = claimed_job_from_row(load_claimed_job_row(&conn, &job_id).unwrap());
+        claimed.run_id = "run-4c1-abc".to_string();
+
+        let ctx = build_job_context_clone(&claimed);
+        assert_eq!(ctx["ownRunId"], serde_json::json!("run-4c1-abc"), "the job context must carry the run's own id");
+        assert_eq!(ctx["ownJobId"], serde_json::json!(job_id), "ownJobId is unchanged");
+    }
+
+    /// Two claims of one recurring job are two runs with two different run
+    /// ids, minted at claim time, and neither is the job id. Mutation: reuse
+    /// the job id as the run id in `claim_due_jobs`, and this reddens.
+    #[test]
+    fn two_claims_of_one_recurring_job_get_different_run_ids() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-1", "anthropic", None);
+        let sid = seed_job_session(&conn, "agent-1", "schedule");
+        let one_minute_ago = format_stored_datetime(&(Utc::now() - chrono::Duration::minutes(1)));
+        seed_job_row(&conn, "job-recurring-4c1", "recurring", "agent-1", &sid, Some("0 * * * *"), &one_minute_ago, 0);
+
+        let first = claim_due_jobs(&conn, 10).unwrap();
+        assert_eq!(first.len(), 1, "the due recurring job is claimed once");
+
+        // The claim returned it to pending with a future next_run_at; make it
+        // due again, as the next hour's tick would.
+        conn.execute(
+            "UPDATE agent_jobs SET next_run_at = ?1 WHERE id = 'job-recurring-4c1'",
+            params![one_minute_ago],
+        )
+        .unwrap();
+        let second = claim_due_jobs(&conn, 10).unwrap();
+        assert_eq!(second.len(), 1, "the job is claimed again on its next run");
+
+        let (run_1, run_2) = (&first[0].run_id, &second[0].run_id);
+        assert!(!run_1.is_empty() && !run_2.is_empty(), "every claim carries a run id");
+        assert_ne!(run_1, run_2, "two runs of one recurring job must get two different run ids");
+        assert_ne!(run_1, "job-recurring-4c1", "the run id is not the job id");
+        assert_ne!(run_2, "job-recurring-4c1", "the run id is not the job id");
+        assert_eq!(
+            build_job_context_clone(&second[0])["ownRunId"],
+            serde_json::json!(run_2),
+            "the context of the second run carries the second run's id"
         );
     }
 
