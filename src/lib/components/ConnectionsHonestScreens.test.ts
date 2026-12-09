@@ -43,6 +43,7 @@ function summary(overrides: Partial<ConnectionSummary> = {}): ConnectionSummary 
     oauth_signed_in_at: '2026-12-07 10:00:00',
     oauth_expires_at: null,
     tool_list_unreadable: false,
+    jobs_may_act: false,
     ...overrides,
   };
 }

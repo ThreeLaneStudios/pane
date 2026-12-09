@@ -44,6 +44,7 @@
     connectionDetail,
     connectionTest,
     connectionSetEnabled,
+    connectionSetJobsMayAct,
     connectionRename,
     connectionCheckAddressOrigin,
     connectionEditAddress,
@@ -69,6 +70,8 @@
   let loadError = $state('');
   let testing = $state(false);
   let togglingEnabled = $state(false);
+  let togglingJobs = $state(false);
+  let jobsError = $state('');
   let markingReviewed = $state(false);
 
   // Tools filter (ruling 19) and "Showing N of M" pagination.
@@ -169,6 +172,24 @@
       console.error('[ConnectionDetail] connectionSetEnabled failed:', e);
     } finally {
       togglingEnabled = false;
+    }
+  }
+
+  // §41.8 (build PR 4b): "Background jobs may act here". Off by default; a
+  // failed call leaves the switch where it was and says so inline.
+  async function toggleJobsMayAct() {
+    if (!detail || togglingJobs) return;
+    togglingJobs = true;
+    jobsError = '';
+    const next = !detail.summary.jobs_may_act;
+    try {
+      await connectionSetJobsMayAct(connectionId, next);
+      await load();
+    } catch (e) {
+      console.error('[ConnectionDetail] connectionSetJobsMayAct failed:', e);
+      jobsError = `Couldn't change this setting. ${typeof e === 'string' ? e : (e as Error)?.message ?? ''}`.trim();
+    } finally {
+      togglingJobs = false;
     }
   }
 
@@ -418,6 +439,25 @@
         onclick={toggleEnabled}
         disabled={togglingEnabled}
         data-testid="connection-enabled-switch"
+      ><span class="knob"></span></button>
+    </div>
+
+    <div class="enabled-row">
+      <div class="min0">
+        <div class="enabled-title">Background jobs may act here</div>
+        <div class="enabled-desc">Off by default. When on, scheduled and other background jobs can make changes on {detail.summary.name}. Deleting always needs your OK.</div>
+        {#if jobsError}<div class="field-error" role="alert" data-testid="connection-jobs-error">{jobsError}</div>{/if}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={detail.summary.jobs_may_act}
+        aria-label="Background jobs may act here"
+        class="switch"
+        class:on={detail.summary.jobs_may_act}
+        onclick={toggleJobsMayAct}
+        disabled={togglingJobs}
+        data-testid="connection-jobs-switch"
       ><span class="knob"></span></button>
     </div>
 
@@ -771,6 +811,11 @@
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 12px;
     margin-bottom: 20px;
+  }
+
+  /* Frames 1a/1b: two stacked rows sit 12px apart. */
+  .enabled-row:has(+ .enabled-row) {
+    margin-bottom: 12px;
   }
 
   .enabled-title {

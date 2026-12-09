@@ -1381,6 +1381,7 @@ pub fn run() {
             ai::mcp_connections::connection_create,
             ai::mcp_connections::connection_rename,
             ai::mcp_connections::connection_set_enabled,
+            ai::mcp_connections::connection_set_jobs_may_act,
             ai::mcp_connections::connection_check_address_origin,
             ai::mcp_connections::connection_edit_address,
             ai::mcp_connections::connection_delete,

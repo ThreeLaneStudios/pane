@@ -129,6 +129,9 @@ pub struct ConnectionSummary {
     /// answered but its tool list could not be read. The screens branch on
     /// this, never on the text of `last_error`.
     pub tool_list_unreadable: bool,
+    /// §41.8, build PR 4b (#553): the "Background jobs may act here" switch.
+    /// Off by default; only `set_jobs_may_act` ever changes it.
+    pub jobs_may_act: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -504,7 +507,8 @@ fn connections_list_impl(
             "SELECT c.id, c.name, c.slug, c.url, c.origin, c.auth_type, c.enabled, c.status,
                     c.last_error, c.created_at, c.last_used_at, s.name,
                     (SELECT COUNT(*) FROM connection_tools ct WHERE ct.connection_id = c.id),
-                    CASE WHEN c.auth_type = 'oauth' THEN s.updated_at ELSE NULL END
+                    CASE WHEN c.auth_type = 'oauth' THEN s.updated_at ELSE NULL END,
+                    c.jobs_may_act
              FROM connections c
              LEFT JOIN secrets s ON s.connection_id = c.id
              ORDER BY c.created_at DESC, c.id DESC",
@@ -531,6 +535,7 @@ fn connections_list_impl(
                 oauth_signed_in_at: row.get(13)?,
                 oauth_expires_at: None,
                 tool_list_unreadable: false,
+                jobs_may_act: row.get::<_, i64>(14)? == 1,
             })
         })
         .map_err(|e| format!("connections_list: query failed: {}", e))?
@@ -1603,6 +1608,38 @@ pub fn connection_set_enabled(connection_id: String, enabled: bool, db: State<Db
     Ok(())
 }
 
+/// §41.8, build PR 4b (#553): the one and only writer of
+/// `connections.jobs_may_act` (a source-derived test pins that). The
+/// "Background jobs may act here" switch is the user's; no tool-dispatch
+/// file calls this, and `connection_set_jobs_may_act` below is a Tauri
+/// command only the frontend invokes. An unknown connection id is an
+/// error, never a silent no-op.
+pub fn set_jobs_may_act(conn: &Connection, connection_id: &str, enabled: bool) -> Result<(), String> {
+    let changed = conn
+        .execute(
+            "UPDATE connections SET jobs_may_act = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![enabled as i64, connection_id],
+        )
+        .map_err(|e| format!("set_jobs_may_act: update failed: {}", e))?;
+    if changed == 0 {
+        return Err("set_jobs_may_act: connection not found".to_string());
+    }
+    Ok(())
+}
+
+/// The "Background jobs may act here" switch (screen 3, frames 1a and 1b).
+/// Off by default. Frontend-invoked only; see `set_jobs_may_act`.
+#[tauri::command]
+pub fn connection_set_jobs_may_act(connection_id: String, enabled: bool, db: State<DbState>) -> Result<(), String> {
+    eprintln!("[CONNECTIONS] connection_set_jobs_may_act: id={}, enabled={}", connection_id, enabled);
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    set_jobs_may_act(&conn, &connection_id, enabled).map_err(|e| {
+        let msg = format!("connection_set_jobs_may_act: {}", e);
+        eprintln!("[CONNECTIONS] {}", msg);
+        msg
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EditAddressCheck {
     pub same_origin: bool,
@@ -2115,6 +2152,397 @@ mod tests {
             input_schema: serde_json::json!({}),
             hinted_label: hinted,
             content_hash: mcp_transport::content_hash_for("A tool", &serde_json::json!({})),
+        }
+    }
+
+    // ── §41.8, build PR 4b (#553): the "Background jobs may act here" switch ──
+
+    fn jobs_may_act_column(conn: &Connection, id: &str) -> i64 {
+        conn.query_row("SELECT jobs_may_act FROM connections WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+    }
+
+    /// Invokes the real command through a managed `tauri::State<DbState>`.
+    /// Mutation: make `set_jobs_may_act` a no-op, this reddens.
+    #[test]
+    fn connection_set_jobs_may_act_flips_the_column_and_updates_summary() {
+        use tauri::Manager;
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        insert_connection(&conn, "c2", "Notion", "https://mcp.notion.com", "connected");
+        let app = tauri::test::mock_app();
+        app.manage(crate::database::DbState::new(conn));
+
+        connection_set_jobs_may_act("c1".to_string(), true, app.state::<crate::database::DbState>()).unwrap();
+        {
+            let db = app.state::<crate::database::DbState>();
+            let conn = db.0.lock().unwrap();
+            assert_eq!(jobs_may_act_column(&conn, "c1"), 1);
+            assert_eq!(jobs_may_act_column(&conn, "c2"), 0, "another connection's switch must not move");
+            let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
+            assert!(rows.iter().find(|r| r.id == "c1").unwrap().jobs_may_act);
+            assert!(!rows.iter().find(|r| r.id == "c2").unwrap().jobs_may_act);
+        }
+        connection_set_jobs_may_act("c1".to_string(), false, app.state::<crate::database::DbState>()).unwrap();
+        let db = app.state::<crate::database::DbState>();
+        let conn = db.0.lock().unwrap();
+        assert_eq!(jobs_may_act_column(&conn, "c1"), 0);
+        assert!(!connections_list_impl(&conn, None, &HashSet::new()).unwrap().iter().find(|r| r.id == "c1").unwrap().jobs_may_act);
+    }
+
+    #[test]
+    fn connection_set_jobs_may_act_rejects_unknown_id() {
+        use tauri::Manager;
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        let app = tauri::test::mock_app();
+        app.manage(crate::database::DbState::new(conn));
+        let err = connection_set_jobs_may_act("nope".to_string(), true, app.state::<crate::database::DbState>())
+            .expect_err("an unknown connection id must be an error, not a silent no-op");
+        assert!(err.contains("connection_set_jobs_may_act"), "error carries context, got: {}", err);
+        let db = app.state::<crate::database::DbState>();
+        let conn = db.0.lock().unwrap();
+        assert_eq!(jobs_may_act_column(&conn, "c1"), 0);
+    }
+
+    /// Proves the schema default only: the row here is inserted with raw SQL
+    /// that omits `jobs_may_act`, so only the column's `DEFAULT` can set it.
+    /// Mutation: change the column default to 1, this reddens. The creation
+    /// paths are covered by the two tests below, not by this one.
+    #[test]
+    fn fresh_connection_has_jobs_may_act_off() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations");
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status)
+             VALUES ('c1', 'Linear', 'linear', 'mcp_http', 'https://mcp.linear.app', 'https://mcp.linear.app', 'none', 'connected')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(jobs_may_act_column(&conn, "c1"), 0, "the schema default is off");
+        let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
+        assert!(!rows[0].jobs_may_act);
+    }
+
+    /// The OAuth/sign-in creation path, run for real: the row is written by
+    /// `connection_oauth_sign_in_start_via` (discovery and browser injected,
+    /// exactly as the neighbouring sign-in tests do) and read back.
+    /// Mutation: make the INSERT in that function write `jobs_may_act = 1`,
+    /// this reddens.
+    #[tokio::test]
+    async fn oauth_sign_in_creation_path_leaves_jobs_may_act_off() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+        let meta = oauth_meta_pasted_only();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            &runtime,
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            |_auth_url: String| async { panic!("the browser must never open for this test") },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
+        )
+        .await
+        .unwrap();
+        let connection_id = match result {
+            OAuthSignInOutcome::RequiresPastedClientId { connection_id } => connection_id,
+            other => panic!("expected RequiresPastedClientId, got {:?}", other),
+        };
+        let conn = db.0.lock().unwrap();
+        assert_eq!(jobs_may_act_column(&conn, &connection_id), 0, "a connection made by sign-in starts with the switch off");
+    }
+
+    /// The pasted-key creation path (`connection_create`) cannot be run in a
+    /// unit test: it takes no injected discovery, it only accepts an https
+    /// address on a public host (`validate_address`), and it calls the real
+    /// `discover_with_rmcp` over the network before it writes anything (and
+    /// mockito has no TLS server). So this is the closest honest check: it
+    /// reads the production source, finds every `INSERT INTO connections`
+    /// statement under `src-tauri/src` (test code excluded), requires exactly
+    /// the two known creation paths, and requires each to write the literal 0
+    /// for `jobs_may_act`. It proves what those statements say, not that
+    /// `connection_create` ran. Mutation: change the 0 in either creation
+    /// INSERT (`connection_create` or the sign-in start) to 1, or add a third
+    /// creation INSERT, this reddens.
+    #[test]
+    fn every_production_connection_insert_writes_jobs_may_act_zero() {
+        let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
+        let mut files = Vec::new();
+        rs_files_under(&src_dir, &mut files);
+        let needle = "INSERT INTO connections (";
+        let mut found: Vec<(String, Option<String>)> = Vec::new();
+        for path in &files {
+            let Ok(content) = std::fs::read_to_string(path) else { continue };
+            // Migrations are not creation paths (they only build the schema).
+            if path.file_name().and_then(|n| n.to_str()) == Some("migrations.rs") {
+                continue;
+            }
+            let prod = production_text_collapsed(&content);
+            let mut rest = prod.as_str();
+            while let Some(i) = rest.find(needle) {
+                let after = &rest[i + needle.len()..];
+                let stmt_end = after.find('"').unwrap_or(after.len());
+                let stmt = &after[..stmt_end];
+                let cols_end = stmt.find(')').expect("INSERT column list must close");
+                let cols: Vec<&str> = stmt[..cols_end].split(',').map(|c| c.trim()).collect();
+                let vals_start = stmt.find("VALUES (").expect("INSERT must have VALUES (") + "VALUES (".len();
+                let vals_str = &stmt[vals_start..];
+                // Split on top-level commas only.
+                let mut vals: Vec<String> = Vec::new();
+                let (mut depth, mut cur) = (0i32, String::new());
+                for ch in vals_str.chars() {
+                    match ch {
+                        '(' => {
+                            depth += 1;
+                            cur.push(ch);
+                        }
+                        ')' if depth == 0 => break,
+                        ')' => {
+                            depth -= 1;
+                            cur.push(ch);
+                        }
+                        ',' if depth == 0 => {
+                            vals.push(cur.trim().to_string());
+                            cur.clear();
+                        }
+                        _ => cur.push(ch),
+                    }
+                }
+                vals.push(cur.trim().to_string());
+                assert_eq!(cols.len(), vals.len(), "column/value count mismatch in: {}", stmt);
+                let jma = cols.iter().position(|c| *c == "jobs_may_act").map(|ix| vals[ix].clone());
+                found.push((path.file_name().unwrap().to_string_lossy().to_string(), jma));
+                rest = &after[stmt_end..];
+            }
+        }
+        assert_eq!(
+            found,
+            vec![
+                ("mcp_connections.rs".to_string(), Some("0".to_string())),
+                ("mcp_connections.rs".to_string(), Some("0".to_string())),
+            ],
+            "exactly the two creation INSERTs (connection_create, sign-in start) exist, each writing jobs_may_act = 0"
+        );
+    }
+
+    fn rs_files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rs_files_under(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Production code only: comments removed and every item marked
+    /// `#[cfg(test)]` (a `mod` or an `fn`, brace-balanced, skipping string,
+    /// raw string, and char literals) removed. Panics if braces do not
+    /// balance, so a scanner mistake fails loudly instead of hiding code.
+    fn production_code(src: &str) -> String {
+        let chars: Vec<char> = src.chars().collect();
+        let n = chars.len();
+        let mut out = String::new();
+        let mut i = 0;
+        // Skips one string, raw string, or char literal starting at `i`
+        // (if any) and returns the index after it.
+        fn skip_literal(chars: &[char], i: usize) -> Option<usize> {
+            let n = chars.len();
+            let c = chars[i];
+            if c == 'r' && i + 1 < n && (chars[i + 1] == '"' || chars[i + 1] == '#') {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while j < n && chars[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < n && chars[j] == '"' {
+                    j += 1;
+                    while j < n {
+                        if chars[j] == '"' && (0..hashes).all(|k| j + 1 + k < n && chars[j + 1 + k] == '#') {
+                            return Some(j + 1 + hashes);
+                        }
+                        j += 1;
+                    }
+                    return Some(n);
+                }
+                return None;
+            }
+            if c == '"' {
+                let mut j = i + 1;
+                while j < n {
+                    if chars[j] == '\\' {
+                        j += 2;
+                    } else if chars[j] == '"' {
+                        return Some(j + 1);
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some(n);
+            }
+            if c == '\'' {
+                if i + 1 < n && chars[i + 1] == '\\' {
+                    let mut j = i + 3; // past the backslash and the escaped char
+                    while j < n && chars[j] != '\'' {
+                        j += 1;
+                    }
+                    return Some((j + 1).min(n));
+                }
+                if i + 2 < n && chars[i + 2] == '\'' {
+                    return Some(i + 3);
+                }
+            }
+            None
+        }
+        while i < n {
+            if chars[i] == '/' && i + 1 < n && chars[i + 1] == '/' {
+                while i < n && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(j) = skip_literal(&chars, i) {
+                out.extend(&chars[i..j]);
+                i = j;
+                continue;
+            }
+            let marker: Vec<char> = "#[cfg(test)]".chars().collect();
+            if chars[i] == '#' && chars[i..].starts_with(&marker) {
+                // Skip to the item's opening brace (or its `;`), then past
+                // the matching close brace.
+                let mut j = i + marker.len();
+                while j < n && chars[j] != '{' && chars[j] != ';' {
+                    j += 1;
+                }
+                if j < n && chars[j] == '{' {
+                    let mut depth = 0usize;
+                    while j < n {
+                        if chars[j] == '/' && j + 1 < n && chars[j + 1] == '/' {
+                            while j < n && chars[j] != '\n' {
+                                j += 1;
+                            }
+                            continue;
+                        }
+                        if let Some(k) = skip_literal(&chars, j) {
+                            j = k;
+                            continue;
+                        }
+                        if chars[j] == '{' {
+                            depth += 1;
+                        } else if chars[j] == '}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    assert!(depth == 0, "production_code: unbalanced braces in a cfg(test) item");
+                } else {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        out
+    }
+
+    fn production_text_collapsed(content: &str) -> String {
+        production_code(content).split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Spec 41.10, "only the user changes the switch": exactly one statement
+    /// in production code writes `jobs_may_act`, and it is inside
+    /// `set_jobs_may_act`. Mutation: add a second `UPDATE connections SET
+    /// jobs_may_act` anywhere in `src-tauri/src`, this reddens.
+    #[test]
+    fn only_one_statement_writes_jobs_may_act() {
+        let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
+        let mut files = Vec::new();
+        rs_files_under(&src_dir, &mut files);
+        let needle = ["UPDATE connections", " SET "].concat();
+        let mut writers: Vec<(String, String)> = Vec::new();
+        for path in &files {
+            let Ok(content) = std::fs::read_to_string(path) else { continue };
+            let prod = production_text_collapsed(&content);
+            let mut rest = prod.as_str();
+            while let Some(i) = rest.find(&needle) {
+                let after = &rest[i + needle.len()..];
+                let stmt_end = after.find('"').unwrap_or(after.len());
+                if after[..stmt_end].contains("jobs_may_act") {
+                    let before = &rest[..i];
+                    let enclosing_fn = before.rfind("fn ").map(|f| before[f + 3..].split('(').next().unwrap_or("").trim().to_string()).unwrap_or_default();
+                    writers.push((path.file_name().unwrap().to_string_lossy().to_string(), enclosing_fn));
+                }
+                rest = &after[stmt_end..];
+            }
+        }
+        assert_eq!(
+            writers,
+            vec![("mcp_connections.rs".to_string(), "set_jobs_may_act".to_string())],
+            "exactly one production statement may write jobs_may_act, inside set_jobs_may_act"
+        );
+    }
+
+    /// Spec 41.10: no tool-dispatch or tool-registry file names the switch's
+    /// writer or the commands that resolve a consent request. Mutation: add a
+    /// call to `set_jobs_may_act` in `tools.rs`, this reddens.
+    #[test]
+    fn no_tool_dispatch_file_or_tool_names_a_jobs_may_act_writer() {
+        let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
+        // `connection_set_jobs_may_act` contains `set_jobs_may_act`, so one
+        // needle covers both, and the other three are the 4c commands.
+        let forbidden = ["set_jobs_may_act", "consent_request_allow", "consent_request_dismiss", "consent_run_job_again"];
+        let dispatch_files = ["tools.rs", "chat.rs", "scheduler.rs", "mcp_transport.rs", "mcp_oauth.rs"];
+        let mut violations: Vec<String> = Vec::new();
+        let mut checked = 0;
+        for name in dispatch_files {
+            let path = src_dir.join("ai").join(name);
+            let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {}", path.display(), e));
+            checked += 1;
+            let prod = production_code(&content);
+            for line in prod.lines() {
+                for word in forbidden {
+                    if line.contains(word) {
+                        violations.push(format!("{}: {}", name, line.trim()));
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, dispatch_files.len());
+        assert!(violations.is_empty(), "tool dispatch must not name a switch writer: {:?}", violations);
+
+        // The tool registry offers none of them, for any runtime, either mode.
+        for runtime in ["ollama", "openclaw", "openai", "anthropic"] {
+            for proactive in [false, true] {
+                for has_crew in [false, true] {
+                    for chain_capped in [false, true] {
+                        let tools = crate::ai::tools::get_pane_tools_for_runtime(runtime, proactive, has_crew, chain_capped);
+                        for t in &tools {
+                            let dump = serde_json::to_string(t).unwrap_or_default();
+                            for word in forbidden {
+                                assert!(!dump.contains(word), "tool {} offered to {} names {}", dump, runtime, word);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

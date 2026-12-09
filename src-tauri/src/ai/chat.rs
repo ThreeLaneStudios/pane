@@ -7888,6 +7888,12 @@ mod connection_job_gate_tests_553_4a {
     }
 
     async fn jg_run(setup: JgSetup<'_>) -> JgOutcome {
+        jg_run_with(setup, |_| {}).await
+    }
+
+    /// `jg_run`, plus a hook that runs on the seeded database before the
+    /// loop starts (4b: turn the switch on through the real setter).
+    async fn jg_run_with(setup: JgSetup<'_>, before_run: impl FnOnce(&rusqlite::Connection)) -> JgOutcome {
         let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
         crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
         let db = DbState::new(conn);
@@ -7915,6 +7921,8 @@ mod connection_job_gate_tests_553_4a {
             )
             .expect("seed tool");
         }
+
+        before_run(&db.0.lock().unwrap());
 
         let call_count = Arc::new(AtomicU64::new(0));
         let call_count_for_mock = call_count.clone();
@@ -8071,6 +8079,30 @@ mod connection_job_gate_tests_553_4a {
             context: jg_job_context(),
             openclaw: false,
         })
+        .await;
+        assert_allowed_reached_network(&out);
+    }
+
+    /// 4b: the switch turned on through the real setter (the function behind
+    /// `connection_set_jobs_may_act`) lets an `acts` call through in a job.
+    /// The connection is seeded with the switch off, so the only thing that
+    /// can make the call reach the service is the setter's write.
+    /// Mutation: make the setter write 0, this reddens.
+    #[tokio::test]
+    async fn jg_switch_turned_on_through_the_command_allows_acts_in_a_job() {
+        let out = jg_run_with(
+            JgSetup {
+                label: "acts",
+                jobs_may_act: 0,
+                seed_connection_row: true,
+                turn_origin: TurnOrigin::Job,
+                context: jg_job_context(),
+                openclaw: false,
+            },
+            |conn| {
+                crate::ai::mcp_connections::set_jobs_may_act(conn, "conn-jg", true).expect("the setter must succeed");
+            },
+        )
         .await;
         assert_allowed_reached_network(&out);
     }
