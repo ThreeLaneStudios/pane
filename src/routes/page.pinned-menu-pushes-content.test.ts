@@ -6,7 +6,10 @@
  * every open state") for the pinned case only. Pinned pushes at every width,
  * narrow included.
  *
- * Source-level assertions (same house pattern as
+ * Source-level assertions for the consumers jsdom cannot resolve (it does not
+ * evaluate `var()` inside `width`/`left`). The mounted proof of the class, the
+ * variable, hover, and the not-in-a-media-query check is in
+ * `page.pinned-menu-render.test.ts`. House pattern as
  * `page.scheduled-panel-dock.test.ts`): jsdom has no CSS layout engine, and
  * #3190 bans width and position assertions, so this checks the wiring that
  * makes the push happen, not pixels.
@@ -40,16 +43,6 @@ describe('#771 — pinned menu pushes the content', () => {
     const body = ruleBody(pageSource, /\.app\.menu-pinned\s*\{([^}]*)\}/);
     expect(body).not.toBeNull();
     expect(body).toMatch(/--sidebar-rail-width:\s*220px/);
-  });
-
-  it('the pinned rule is not wrapped in a media query, so it pushes at narrow widths too', () => {
-    const idx = pageSource.indexOf('.app.menu-pinned');
-    expect(idx).toBeGreaterThan(-1);
-    const styleStart = pageSource.indexOf('<style>');
-    const before = pageSource.slice(styleStart, idx);
-    const opens = (before.match(/\{/g) || []).length;
-    const closes = (before.match(/\}/g) || []).length;
-    expect(opens).toBe(closes);
   });
 
   it('the rest-state rail width stays 40px on .app (hover and closed do not push)', () => {
