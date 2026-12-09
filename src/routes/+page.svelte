@@ -641,7 +641,7 @@
     } catch {}
   }} />
 {/if}
-<div class="app" data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
+<div class="app" class:menu-pinned={$sidebarMenuOpen} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
   <!-- Navigation sidebar -->
   <Sidebar />
   
@@ -783,6 +783,18 @@
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;
     -webkit-font-smoothing: antialiased;
     font-weight: 400;
+  }
+
+  /* #771 (Matt's ruling, option B): a menu pinned open with the toggle
+     moves the page over to make room instead of covering it. The rail
+     spacer and the Home chat panel's `left` both read this variable,
+     so widening it pushes the Jobs panel, the chat, and every other
+     screen by the menu's own width. Deliberately not inside a media
+     query: it pushes at narrow widths too. Hover-open never sets
+     `menu-pinned`, so it still overlays (#3190). `.sidebar.expanded` is
+     220px either way, so nothing is counted twice. */
+  .app.menu-pinned {
+    --sidebar-rail-width: 220px;
   }
 
   .main-content {
