@@ -1,5 +1,5 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
-import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary, ConnectionSummary, ConnectionDetail, EditAddressCheck, ProbeOutcome, KeySource, OAuthSignInOutcome, OAuthSubmitOutcome } from '$lib/types';
+import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary, ConnectionSummary, ConnectionDetail, EditAddressCheck, ProbeOutcome, KeySource, OAuthSignInOutcome, OAuthSubmitOutcome, ConsentCardData, RunJobAgainOutcome } from '$lib/types';
 // #2972 stage 3 (§34.1.2): the one shared app-sender helper every app-
 // initiated mutation below dispatches the data-changed event through,
 // instead of each call site hand-rolling its own bare
@@ -514,6 +514,28 @@ export async function connectionSetEnabled(connectionId: string, enabled: boolea
  *  command; no agent tool can reach it. */
 export async function connectionSetJobsMayAct(connectionId: string, enabled: boolean): Promise<void> {
   return invoke('connection_set_jobs_may_act', { connectionId, enabled });
+}
+
+/** Build PR 4c-2 (#553): the consent card's data (§41.9). A frontend-only
+ *  command, like the three below; no agent tool can reach any of them. */
+export async function consentCardGet(requestId: string): Promise<ConsentCardData> {
+  return invoke('consent_card_get', { requestId });
+}
+
+/** "Allow for <Name>": turns the connection's switch on and closes every
+ *  pending change request for it. Refused for a delete request. */
+export async function consentRequestAllow(requestId: string): Promise<void> {
+  return invoke('consent_request_allow', { requestId });
+}
+
+/** "Not now": closes this one change request. */
+export async function consentRequestDismiss(requestId: string): Promise<void> {
+  return invoke('consent_request_dismiss', { requestId });
+}
+
+/** "Run job again", after Allow. */
+export async function consentRunJobAgain(requestId: string): Promise<RunJobAgainOutcome> {
+  return invoke('consent_run_job_again', { requestId });
 }
 
 export async function connectionCheckAddressOrigin(

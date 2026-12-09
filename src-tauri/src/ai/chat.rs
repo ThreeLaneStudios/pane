@@ -14009,11 +14009,62 @@ fn job_id_fetch_capture_3050_pr4() -> &'static Mutex<Vec<(String, Option<String>
 /// and stays exactly as each site already had it; only the trailing three
 /// are unified here, replacing 3 hand-written `row.get(...)` calls per site
 /// with one call to this function.
-pub(crate) fn map_bookkeeping_columns(row: &rusqlite::Row, offset: usize) -> rusqlite::Result<(bool, bool, Option<String>)> {
+///
+/// §41.9 (build PR 4c-2, #553): a fourth column, `consent_request_id`,
+/// marks a Pane-drawn consent card row.
+pub(crate) fn map_bookkeeping_columns(
+    row: &rusqlite::Row,
+    offset: usize,
+) -> rusqlite::Result<(bool, bool, Option<String>, Option<String>)> {
     let synthetic = row.get::<_, i64>(offset)? != 0;
     let continued = row.get::<_, i64>(offset + 1)? != 0;
     let job_id: Option<String> = row.get(offset + 2)?;
-    Ok((synthetic, continued, job_id))
+    let consent_request_id: Option<String> = None; // red-first stub: the column is not read yet
+    Ok((synthetic, continued, job_id, consent_request_id))
+}
+
+/// Whether a stored chat row may be read into a model's context. Bookkeeping
+/// rows (`synthetic`, `continued`) never are, and neither is a consent card
+/// row (§41.9, build PR 4c-2, #553): the card is Pane's own UI, drawn from
+/// the request row, so its row is not a prompt. The one rule both history
+/// readers that build a prompt use (`maybe_compact_thread` and
+/// `scheduler::fetch_session_history_for_job_turn`).
+pub(crate) fn is_model_context_row(synthetic: bool, continued: bool, _consent_request_id: Option<&str>) -> bool {
+    !synthetic && !continued // red-first stub: card rows are not skipped yet
+}
+
+/// §41.9 (build PR 4c-2, #553): an interactive turn's history arrives from
+/// the frontend, which holds every loaded row, card rows included. This
+/// drops any message whose stored row is a consent card, so Pane's card is
+/// never sent to the model. Messages with no id (the new user message) are
+/// kept. A database error ends the turn with that error rather than send
+/// history it could not check.
+#[allow(dead_code)] // red-first stub: not called from ai_chat_stream yet
+pub(crate) fn drop_consent_card_rows(
+    conn: &rusqlite::Connection,
+    messages: Vec<ChatMessage>,
+) -> Result<Vec<ChatMessage>, String> {
+    if conn.is_autocommit() {
+        return Ok(messages); // red-first stub: drops nothing yet
+    }
+    let mut stmt = conn
+        .prepare("SELECT consent_request_id IS NOT NULL FROM chat_messages_local WHERE id = ?1")
+        .map_err(|e| format!("drop_consent_card_rows: prepare failed: {}", e))?;
+    let mut kept = Vec::with_capacity(messages.len());
+    for message in messages {
+        if let Some(id) = message.id.as_deref() {
+            let is_card: Option<bool> = stmt
+                .query_row(rusqlite::params![id], |r| r.get(0))
+                .optional()
+                .map_err(|e| format!("drop_consent_card_rows: lookup failed for {}: {}", id, e))?;
+            if is_card == Some(true) {
+                eprintln!("[CONSENT] Card row {} left out of the model's context", id);
+                continue;
+            }
+        }
+        kept.push(message);
+    }
+    Ok(kept)
 }
 
 // #3104 — structural guard: nothing previously prevented a 6th
@@ -14279,6 +14330,9 @@ async fn maybe_compact_thread(
         /// `synthetic`/`continued`, not just `load_chat_messages`'s.
         #[allow(dead_code)]
         job_id: Option<String>,
+        /// §41.9 (build PR 4c-2, #553): set on a consent card row, which
+        /// never enters the summary prompt.
+        consent_request_id: Option<String>,
     }
 
     // 1. Load all non-compacted messages for this thread (acquire and release lock)
@@ -14328,7 +14382,7 @@ async fn maybe_compact_thread(
             let rows_result: Result<Vec<MessageRow>, rusqlite::Error> = if let Some(cutoff) = cutoff_rowid {
                 let mut stmt = conn.prepare(&format!("SELECT id, role, content, created_at, rowid, {} FROM chat_messages_local WHERE thread_id = ?1 AND rowid > ?2 ORDER BY created_at ASC, rowid ASC", crate::ai::tools::CHAT_MESSAGE_BOOKKEEPING_COLUMNS))?;
                 let rows = stmt.query_map(rusqlite::params![thread_id, cutoff], |row| {
-                    let (synthetic, continued, job_id) = map_bookkeeping_columns(row, 5)?;
+                    let (synthetic, continued, job_id, consent_request_id) = map_bookkeeping_columns(row, 5)?;
                     Ok(MessageRow {
                         id: row.get(0)?,
                         role: row.get(1)?,
@@ -14338,13 +14392,14 @@ async fn maybe_compact_thread(
                         synthetic,
                         continued,
                         job_id,
+                        consent_request_id,
                     })
                 })?;
                 Ok(rows.filter_map(|r| r.ok()).collect())
             } else if let Some(ref cutoff) = legacy_cutoff_created_at {
                 let mut stmt = conn.prepare(&format!("SELECT id, role, content, created_at, rowid, {} FROM chat_messages_local WHERE thread_id = ?1 AND created_at > ?2 ORDER BY created_at ASC, rowid ASC", crate::ai::tools::CHAT_MESSAGE_BOOKKEEPING_COLUMNS))?;
                 let rows = stmt.query_map(rusqlite::params![thread_id, cutoff], |row| {
-                    let (synthetic, continued, job_id) = map_bookkeeping_columns(row, 5)?;
+                    let (synthetic, continued, job_id, consent_request_id) = map_bookkeeping_columns(row, 5)?;
                     Ok(MessageRow {
                         id: row.get(0)?,
                         role: row.get(1)?,
@@ -14354,13 +14409,14 @@ async fn maybe_compact_thread(
                         synthetic,
                         continued,
                         job_id,
+                        consent_request_id,
                     })
                 })?;
                 Ok(rows.filter_map(|r| r.ok()).collect())
             } else {
                 let mut stmt = conn.prepare(&format!("SELECT id, role, content, created_at, rowid, {} FROM chat_messages_local WHERE thread_id = ?1 ORDER BY created_at ASC, rowid ASC", crate::ai::tools::CHAT_MESSAGE_BOOKKEEPING_COLUMNS))?;
                 let rows = stmt.query_map(rusqlite::params![thread_id], |row| {
-                    let (synthetic, continued, job_id) = map_bookkeeping_columns(row, 5)?;
+                    let (synthetic, continued, job_id, consent_request_id) = map_bookkeeping_columns(row, 5)?;
                     Ok(MessageRow {
                         id: row.get(0)?,
                         role: row.get(1)?,
@@ -14370,6 +14426,7 @@ async fn maybe_compact_thread(
                         synthetic,
                         continued,
                         job_id,
+                        consent_request_id,
                     })
                 })?;
                 Ok(rows.filter_map(|r| r.ok()).collect())
@@ -14504,7 +14561,7 @@ async fn maybe_compact_thread(
     // instead of what the conversation was actually about.
     let conversation_text: String = to_compact
         .iter()
-        .filter(|m| !m.synthetic && !m.continued)
+        .filter(|m| is_model_context_row(m.synthetic, m.continued, m.consent_request_id.as_deref()))
         .map(|m| {
             format!(
                 "{}: {}",
@@ -14796,7 +14853,7 @@ pub fn load_chat_messages(
                     // frontend-facing fetch both features render from.
                     // #3104: via the shared `map_bookkeeping_columns`
                     // fragment, offset 12, rather than 3 inline `row.get`s.
-                    let (synthetic, continued, job_id) = map_bookkeeping_columns(row, 12)?;
+                    let (synthetic, continued, job_id, consent_request_id) = map_bookkeeping_columns(row, 12)?;
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("synthetic".to_string(), serde_json::Value::Bool(synthetic));
                         obj.insert("continued".to_string(), serde_json::Value::Bool(continued));
@@ -14804,6 +14861,7 @@ pub fn load_chat_messages(
                             Some(s) => serde_json::Value::String(s),
                             None => serde_json::Value::Null,
                         });
+                        let _ = consent_request_id; // red-first stub
                     }
                     Ok(value)
                 },
@@ -14833,7 +14891,7 @@ pub fn load_chat_messages(
                 });
                 // #3104: same shared fragment, same offset 12, as the
                 // `after.is_some()` branch above.
-                let (synthetic, continued, job_id) = map_bookkeeping_columns(row, 12)?;
+                let (synthetic, continued, job_id, consent_request_id) = map_bookkeeping_columns(row, 12)?;
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("synthetic".to_string(), serde_json::Value::Bool(synthetic));
                     obj.insert("continued".to_string(), serde_json::Value::Bool(continued));
@@ -14841,6 +14899,7 @@ pub fn load_chat_messages(
                         Some(s) => serde_json::Value::String(s),
                         None => serde_json::Value::Null,
                     });
+                    let _ = consent_request_id; // red-first stub
                 }
                 Ok(value)
             })
@@ -21473,3 +21532,220 @@ mod tests_3036_pr3_token_budget {
     }
 }
 
+
+// ── §41.9, build PR 4c-2 (#553): card rows never enter a model's context ──
+//
+// The card rows below are seeded with `synthetic = 0` on purpose: the
+// consent filter must hold on its own, whatever else the row carries, so
+// dropping it reddens these tests.
+#[cfg(test)]
+mod consent_card_model_context_tests_553_4c2 {
+    use super::*;
+    use crate::ai::runtime_resolution::resolve_runtime_config_for_agent_id;
+    use crate::keychain::test_support::KeychainGuard;
+    use serial_test::serial;
+    use std::sync::{Arc, Mutex};
+    use tauri::Manager;
+
+    const CARD_SENTINEL: &str = "CONSENT-CARD-SENTINEL-4C2";
+
+    fn make_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        conn
+    }
+
+    fn seed_session(conn: &rusqlite::Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, origin, created_at, last_active_at, is_active) \
+             VALUES (?1, 'workspace', 'schedule', datetime('now'), datetime('now'), 0)",
+            rusqlite::params![id],
+        )
+        .expect("seed session");
+    }
+
+    fn seed_message(conn: &rusqlite::Connection, thread_id: &str, id: &str, role: &str, content: &str, created_at: &str) {
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at) \
+             VALUES (?1, '', ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, thread_id, role, content, created_at],
+        )
+        .expect("seed message");
+    }
+
+    /// A consent request and its card row in `thread_id`. The card row's
+    /// text is the sentinel, so any reader that lets it through is caught.
+    fn seed_card_row(conn: &rusqlite::Connection, thread_id: &str, id: &str, created_at: &str) -> String {
+        conn.execute(
+            "INSERT OR IGNORE INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act) \
+             VALUES ('conn-ctx', 'Linear', 'linear', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            [],
+        )
+        .expect("seed connection");
+        let request_id = crate::ai::mcp_consent::insert_consent_request(
+            conn,
+            Some(&format!("run-{}", id)),
+            "job-ctx",
+            "conn-ctx",
+            Some(thread_id),
+            "linear__save_issue",
+            "save_issue",
+            crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+        )
+        .expect("write request")
+        .expect("a new request");
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, synthetic, consent_request_id) \
+             VALUES (?1, '', ?2, 'assistant', ?3, ?4, 0, ?5)",
+            rusqlite::params![id, thread_id, CARD_SENTINEL, created_at, request_id],
+        )
+        .expect("seed card row");
+        request_id
+    }
+
+    #[test]
+    fn bookkeeping_columns_carry_consent_request_id() {
+        let cols: Vec<&str> = crate::ai::tools::CHAT_MESSAGE_BOOKKEEPING_COLUMNS.split(',').map(str::trim).collect();
+        assert_eq!(cols, vec!["synthetic", "continued", "job_id", "consent_request_id"]);
+    }
+
+    /// The one rule both prompt-building readers share.
+    #[test]
+    fn is_model_context_row_skips_bookkeeping_and_card_rows() {
+        assert!(is_model_context_row(false, false, None));
+        assert!(!is_model_context_row(true, false, None));
+        assert!(!is_model_context_row(false, true, None));
+        assert!(!is_model_context_row(false, false, Some("req-1")), "a card row never enters a model's context");
+    }
+
+    /// The chat renders the card from `consent_request_id`, so the one
+    /// frontend-facing history read must carry it, in both branches.
+    #[test]
+    fn load_chat_messages_returns_consent_request_id() {
+        let conn = make_conn();
+        seed_session(&conn, "sess-card");
+        seed_message(&conn, "sess-card", "msg-plain", "user", "hello", "2026-01-01 00:00:00");
+        let request_id = seed_card_row(&conn, "sess-card", "msg-card", "2026-01-01 00:01:00");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        for after in [None, Some("2000-01-01 00:00:00".to_string())] {
+            let rows = load_chat_messages("sess-card".to_string(), None, after.clone(), None, app.state::<DbState>())
+                .expect("load_chat_messages");
+            let card = rows.iter().find(|m| m["id"] == "msg-card").expect("card row is loaded for the chat");
+            assert_eq!(card["consent_request_id"], serde_json::json!(request_id), "after={:?}", after);
+            let plain = rows.iter().find(|m| m["id"] == "msg-plain").expect("plain row");
+            assert_eq!(plain["consent_request_id"], serde_json::Value::Null, "after={:?}", after);
+        }
+    }
+
+    /// Job turn: the session history a job turn is built from leaves the
+    /// card row out. Mutation: drop the consent filter, and this reddens.
+    #[test]
+    fn model_context_excludes_consent_card_rows_in_a_job_turn() {
+        let conn = make_conn();
+        seed_session(&conn, "sess-job");
+        seed_message(&conn, "sess-job", "msg-1", "user", "make the summary", "2026-01-01 00:00:00");
+        seed_card_row(&conn, "sess-job", "msg-card", "2026-01-01 00:01:00");
+        seed_message(&conn, "sess-job", "msg-2", "assistant", "done", "2026-01-01 00:02:00");
+        let history = crate::ai::scheduler::fetch_session_history_for_job_turn(&conn, "sess-job").expect("history");
+        let ids: Vec<&str> = history.iter().filter_map(|m| m.id.as_deref()).collect();
+        assert_eq!(ids, vec!["msg-1", "msg-2"], "the card row is not part of the job turn's history");
+        assert!(history.iter().all(|m| !m.content.contains(CARD_SENTINEL)));
+    }
+
+    /// Interactive turn: history the frontend sends back is checked against
+    /// the stored rows, and a card row is dropped.
+    #[test]
+    fn model_context_excludes_consent_card_rows_sent_back_as_history() {
+        let conn = make_conn();
+        seed_session(&conn, "sess-chat");
+        seed_message(&conn, "sess-chat", "msg-1", "user", "hi", "2026-01-01 00:00:00");
+        seed_card_row(&conn, "sess-chat", "msg-card", "2026-01-01 00:01:00");
+        let msg = |id: Option<&str>, content: &str| ChatMessage {
+            role: "user".to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: id.map(str::to_string),
+        };
+        let sent = vec![msg(Some("msg-1"), "hi"), msg(Some("msg-card"), CARD_SENTINEL), msg(None, "new message")];
+        let kept = drop_consent_card_rows(&conn, sent).expect("filter");
+        let contents: Vec<&str> = kept.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["hi", "new message"]);
+    }
+
+    /// `ai_chat_stream` runs that filter on the history it is given, before
+    /// it builds anything from it. Mutation: remove the call, this reddens.
+    #[test]
+    fn ai_chat_stream_drops_card_rows_before_it_builds_the_prompt() {
+        let src = include_str!("chat.rs");
+        let start = src.find(&["pub async fn ", "ai_chat_stream("].concat()).expect("ai_chat_stream exists");
+        let body = &src[start..];
+        let filter_at = body.find(&["drop_consent_card_rows", "(&conn, messages)"].concat()).expect("ai_chat_stream must filter card rows");
+        let build_at = body.find("// Build everything we need before spawning").expect("anchor");
+        assert!(filter_at < build_at, "the filter runs before the prompt is built");
+    }
+
+    /// Interactive compaction: the summary prompt never contains a card
+    /// row. Mutation: drop the consent filter, this reddens.
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn model_context_excludes_consent_card_rows_in_compaction() {
+        let _kc = KeychainGuard::set();
+        let conn = make_conn();
+        let agent_id = "6D1C2B9E-4C2A-4F5B-8E1D-553A4C2B0001";
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, is_default, is_active, workspace_path, runtime_type, runtime_ref, model, created_at, updated_at)
+             VALUES (?1, ?1, ?1, 1, 1, ?1, 'openclaw', 'consent-ctx', 'openclaw-pending', ?2, ?2)",
+            rusqlite::params![agent_id, now],
+        )
+        .expect("seed agent");
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, agent_id, is_active) VALUES ('sess-compact', 'workspace', ?1, 1)",
+            rusqlite::params![agent_id],
+        )
+        .expect("seed session");
+        // 30 ordinary rows plus one card row among the oldest, so the card
+        // falls in the part that gets summarized (all but the last 20).
+        for i in 0..30 {
+            seed_message(
+                &conn,
+                "sess-compact",
+                &format!("msg-{}", i),
+                if i % 2 == 0 { "user" } else { "assistant" },
+                &format!("message number {}", i),
+                &format!("2026-01-01 00:{:02}:00", i),
+            );
+        }
+        seed_card_row(&conn, "sess-compact", "msg-card", "2026-01-01 00:02:30");
+
+        let mut server = mockito::Server::new_async().await;
+        let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let captured_clone = captured.clone();
+        let mock = server
+            .mock("POST", "/v1/chat/completions")
+            .match_request(move |request| {
+                *captured_clone.lock().unwrap() = Some(request.utf8_lossy_body().unwrap_or_default().into_owned());
+                true
+            })
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"choices":[{"message":{"role":"assistant","content":"This is a long enough compaction summary to clear the fifty character minimum length check on the first attempt."}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#)
+            .create_async()
+            .await;
+        crate::ai::credential_migration::write_gateway_token(&conn, "consent-ctx-gateway-token").expect("write gateway token");
+        crate::database::set_ai_setting(&conn, "endpoint", &server.url()).expect("set endpoint");
+        let cfg = resolve_runtime_config_for_agent_id(&conn, agent_id).expect("should resolve");
+
+        let db_state = DbState::new(conn);
+        let result = maybe_compact_thread(&db_state, "sess-compact", &cfg.provider, &cfg.model, 100_000, 100, 0.5).await;
+        assert!(result.is_some(), "compaction should have produced a summary");
+        mock.assert_async().await;
+        let body = captured.lock().unwrap().clone().expect("the summary request was captured");
+        assert!(body.contains("message number 0"), "the summarized part reached the prompt: {}", body);
+        assert!(!body.contains(CARD_SENTINEL), "a consent card row reached the summary prompt: {}", body);
+    }
+}
