@@ -34,6 +34,9 @@ pub mod mcp_transport;
 // `secrets.rs`'s `TOOL_DISPATCH_FILES`), same category as
 // `mcp_connections.rs`/`mcp_transport.rs` above.
 pub mod mcp_oauth;
+// Build PR 4c-1 (#553): the per-run consent request writer (§41.7, §41.9);
+// 4c-2 adds the card's commands here. Not a tool-dispatch file.
+pub mod mcp_consent;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

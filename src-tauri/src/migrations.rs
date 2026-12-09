@@ -5968,6 +5968,12 @@ fn migrate_v98(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// RED STUB (#553, 4c-1): replaced by the real rebuild in the next commit.
+#[allow(dead_code)]
+fn migrate_v99(_conn: &Connection) -> Result<(), String> {
+    Ok(())
+}
+
 /// Shared idempotency guard, originally for `migrate_v93`'s four new
 /// `chat_messages_local` columns, now also used by `migrate_v94`'s
 /// `chat_sessions.crew_agent_ids` (#3050 PR 5) — same "SQLite has no `ALTER
@@ -11337,3 +11343,140 @@ mod migrate_v91_rebuild_atomicity_tests {
     }
 }
 
+
+// ── §41.2/§41.7, build PR 4c-1 (#553): migrate_v99 ───────────────────────────
+// The v99 rebuild of `connection_consent_requests` is one transaction with
+// foreign-key enforcement off around it (SQLite's documented table-rebuild
+// procedure). These tests drive `migrate_v99` directly on a file-backed
+// database: a failure between DROP and RENAME must leave the v98 table and
+// its rows exactly as they were, both on the same connection and after a
+// simulated crash, and enforcement must be restored either way.
+#[cfg(test)]
+mod migrate_v99_tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use tempfile::TempDir;
+
+    fn make_v98_file_conn(path: &std::path::Path) -> Connection {
+        let conn = Connection::open(path).expect("open file-backed test db");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE connections (id TEXT PRIMARY KEY);
+             CREATE TABLE connection_consent_requests (
+                id                 TEXT PRIMARY KEY,
+                connection_id      TEXT REFERENCES connections(id),
+                job_id             TEXT NOT NULL,
+                session_id         TEXT,
+                origin_session_id  TEXT,
+                pane_name          TEXT,
+                reason             TEXT,
+                created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+                resolved_at        TEXT,
+                resolution         TEXT,
+                UNIQUE (job_id, connection_id, reason)
+             );
+             CREATE TABLE chat_messages_local (
+                id TEXT NOT NULL PRIMARY KEY,
+                consent_request_id TEXT REFERENCES connection_consent_requests(id)
+             );
+             INSERT INTO connections (id) VALUES ('conn-1');
+             INSERT INTO connection_consent_requests (id, connection_id, job_id, reason)
+                 VALUES ('req-1', 'conn-1', 'job-1', 'jobs_may_act_off');
+             INSERT INTO chat_messages_local (id, consent_request_id) VALUES ('msg-1', 'req-1');",
+        )
+        .expect("create v98 consent table with a referencing chat row");
+        conn
+    }
+
+    fn has_column(conn: &Connection, column: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('connection_consent_requests') WHERE name = ?1",
+            params![column],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn request_ids(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT id FROM connection_consent_requests ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn foreign_keys(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Denies the `ALTER TABLE connection_consent_requests_v99 RENAME TO
+    /// connection_consent_requests` step: the worst spot, after the old
+    /// table is dropped and before the new one takes its name.
+    fn deny_rebuild_rename(ctx: AuthContext<'_>) -> Authorization {
+        if let AuthAction::AlterTable { table_name, .. } = ctx.action {
+            if table_name == "connection_consent_requests_v99" {
+                return Authorization::Deny;
+            }
+        }
+        Authorization::Allow
+    }
+
+    #[test]
+    fn test_migrate_v99_rebuilds_with_fk_on_and_restores_it() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("v99-rebuild.db");
+        let conn = make_v98_file_conn(&db_path);
+        assert_eq!(foreign_keys(&conn), 1, "sanity: enforcement on, as the bundled SQLite defaults it");
+
+        migrate_v99(&conn).expect("migrate_v99 must succeed with a chat row referencing a request");
+
+        assert!(has_column(&conn, "run_id") && has_column(&conn, "tool_name"));
+        let run_id: String = conn
+            .query_row("SELECT run_id FROM connection_consent_requests WHERE id = 'req-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(run_id, "legacy-req-1");
+        assert_eq!(foreign_keys(&conn), 1, "enforcement must be restored after the rebuild");
+        let violations: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(violations, 0, "the chat row's reference must resolve to the rebuilt table");
+
+        // Idempotent: a second run on a v99 table changes nothing.
+        migrate_v99(&conn).expect("second run must be a no-op");
+        assert_eq!(request_ids(&conn), vec!["req-1".to_string()]);
+    }
+
+    #[test]
+    fn test_migrate_v99_rebuild_rolls_back_cleanly_on_mid_rebuild_failure() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("v99-rebuild-atomicity.db");
+        let conn = make_v98_file_conn(&db_path);
+
+        conn.authorizer(Some(deny_rebuild_rename));
+        let result = migrate_v99(&conn);
+        assert!(result.is_err(), "migrate_v99 must surface the denied RENAME as an error: {:?}", result);
+
+        // Same connection: rolled back, not left mid-transaction.
+        assert!(conn.is_autocommit(), "a failed rebuild must not leave a transaction open");
+        assert!(!has_column(&conn, "run_id"), "the v98 table must be back");
+        assert_eq!(request_ids(&conn), vec!["req-1".to_string()], "the v98 rows must be back");
+        assert_eq!(foreign_keys(&conn), 1, "enforcement must be restored after a failed rebuild");
+
+        // After a simulated crash: the same.
+        drop(conn);
+        let reopened = Connection::open(&db_path).expect("reopen");
+        let leftover: i64 = reopened
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'connection_consent_requests_v99'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(leftover, 0, "no half-built table may survive");
+        assert!(!has_column(&reopened, "run_id"));
+        assert_eq!(request_ids(&reopened), vec!["req-1".to_string()]);
+    }
+
+    #[test]
+    fn test_migrate_v99_creates_the_table_when_it_is_missing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE connections (id TEXT PRIMARY KEY);").unwrap();
+        migrate_v99(&conn).expect("migrate_v99 must create the v99 table if none exists");
+        assert!(has_column(&conn, "run_id") && has_column(&conn, "tool_name"));
+    }
+}

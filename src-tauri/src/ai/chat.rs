@@ -7823,10 +7823,13 @@ mod connection_job_gate_tests_553_4a {
     use tauri::Listener;
 
     const JG_PANE_NAME: &str = "linear__save_issue";
+    /// The tool's own name as the service calls it (`connection_tools.remote_name`).
+    const JG_TOOL_NAME: &str = "save_issue";
     const JG_SESSION: &str = "test-session-job-gate";
     const JG_JOB_ID: &str = "job-jg-1";
     const ACTS_REFUSAL: &str = "Needs your OK: background jobs are not allowed to act on Linear yet.";
-    const DELETES_REFUSAL: &str = "Needs your OK: linear__save_issue deletes on Linear.";
+    // 4c-1 (#553, Matt's ruling 6): the tool's own name, not the prefixed pane name.
+    const DELETES_REFUSAL: &str = "Needs your OK: save_issue deletes on Linear.";
 
     fn jg_test_message(text: &str) -> ChatMessage {
         ChatMessage {
@@ -8277,27 +8280,78 @@ mod connection_job_gate_tests_553_4a {
         );
     }
 
+    /// §41.7, Matt's ruling 6 on Kitteh's scope (#553): the delete refusal
+    /// names the tool by its own name, without the connection prefix
+    /// (`save_issue`, not `linear__save_issue`). Mutation: pass `pane_name`
+    /// to the gate again, this reddens.
+    #[tokio::test]
+    async fn delete_refusal_names_the_tool_by_its_own_name() {
+        let out = jg_run(JgSetup {
+            label: "deletes",
+            jobs_may_act: 0,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_job_context(),
+            openclaw: false,
+        })
+        .await;
+        assert_refused_before_network(&out, "Needs your OK: save_issue deletes on Linear.");
+        assert!(
+            !out.tool_results[0].contains(JG_PANE_NAME),
+            "the refusal must not carry the prefixed pane name: {:?}",
+            out.tool_results
+        );
+    }
+
+    /// The tool's own name is chosen by the service, so the refusal carries
+    /// it filtered to `A-Z a-z 0-9 _ -` and cut to 64 characters, the same
+    /// way the stored request does (§41.2).
+    #[tokio::test]
+    async fn delete_refusal_tool_name_is_filtered_and_capped() {
+        let hostile = format!("save<b>_issue\u{202E}\u{0007}{}", "z".repeat(500));
+        let out = jg_run_with(
+            JgSetup {
+                label: "deletes",
+                jobs_may_act: 0,
+                seed_connection_row: true,
+                turn_origin: TurnOrigin::Job,
+                context: jg_job_context(),
+                openclaw: false,
+            },
+            move |conn| {
+                conn.execute(
+                    "UPDATE connection_tools SET remote_name = ?1 WHERE pane_name = ?2",
+                    rusqlite::params![hostile, JG_PANE_NAME],
+                )
+                .expect("set a hostile remote name");
+            },
+        )
+        .await;
+        let expected = format!("Needs your OK: saveb_issue{} deletes on Linear.", "z".repeat(53));
+        assert_refused_before_network(&out, &expected);
+    }
+
     // ── check_connection_job_gate (pure) ─────────────────────────────────
 
     #[test]
     fn job_gate_pure_job_turn_table() {
         let job = ToolPolicy::from_turn_origin(TurnOrigin::Job);
-        assert_eq!(check_connection_job_gate(job, "reads", false, "Linear", JG_PANE_NAME), Ok(()));
-        assert_eq!(check_connection_job_gate(job, "acts", true, "Linear", JG_PANE_NAME), Ok(()));
+        assert_eq!(check_connection_job_gate(job, "reads", false, "Linear", JG_TOOL_NAME), Ok(()));
+        assert_eq!(check_connection_job_gate(job, "acts", true, "Linear", JG_TOOL_NAME), Ok(()));
         assert_eq!(
-            check_connection_job_gate(job, "acts", false, "Linear", JG_PANE_NAME),
+            check_connection_job_gate(job, "acts", false, "Linear", JG_TOOL_NAME),
             Err(("jobs_may_act_off", ACTS_REFUSAL.to_string()))
         );
         for switch in [false, true] {
             assert_eq!(
-                check_connection_job_gate(job, "deletes", switch, "Linear", JG_PANE_NAME),
+                check_connection_job_gate(job, "deletes", switch, "Linear", JG_TOOL_NAME),
                 Err(("deletes_in_job", DELETES_REFUSAL.to_string())),
                 "deletes are refused in a job whatever the switch"
             );
         }
         for odd in ["", "Reads", "ACTS", "read", "bogus"] {
             assert!(
-                check_connection_job_gate(job, odd, true, "Linear", JG_PANE_NAME).is_err(),
+                check_connection_job_gate(job, odd, true, "Linear", JG_TOOL_NAME).is_err(),
                 "unknown label {:?} must be refused in a job",
                 odd
             );
@@ -8309,7 +8363,7 @@ mod connection_job_gate_tests_553_4a {
         let user = ToolPolicy::from_turn_origin(TurnOrigin::User);
         for label in ["reads", "acts", "deletes", "bogus"] {
             for switch in [false, true] {
-                assert_eq!(check_connection_job_gate(user, label, switch, "Linear", JG_PANE_NAME), Ok(()));
+                assert_eq!(check_connection_job_gate(user, label, switch, "Linear", JG_TOOL_NAME), Ok(()));
             }
         }
     }

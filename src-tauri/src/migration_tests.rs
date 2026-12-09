@@ -531,9 +531,14 @@ mod tests {
         // `connection_tools`, `connection_consent_requests`,
         // `connection_usage_log` tables, plus
         // `chat_messages_local.consent_request_id`) is that new migration arm.
+        // §41.2/§41.7 (build PR 4c-1, #553): bumped 98 → 99. The new
+        // `Some(ref old_version) if old_version == "98"` arm (migrate_v99,
+        // `connection_consent_requests` rebuilt with `run_id`, `tool_name`,
+        // and `UNIQUE (run_id, connection_id, reason)`) is that new
+        // migration arm.
 
         const LOWEST_SUPPORTED_VERSION: u32 = 62;
-        const CURRENT_VERSION: u32 = 98;
+        const CURRENT_VERSION: u32 = 99;
         
         // Parse SCHEMA_VERSION from migrations.rs
         let schema_version: u32 = crate::migrations::SCHEMA_VERSION.parse().expect("SCHEMA_VERSION should parse as u32");
@@ -2739,5 +2744,284 @@ mod tests {
              version stamped at 97 here would mean the arm claimed the work was done \
              without the step having actually run (the #3112 shape, generalized to this PR's bump)"
         );
+    }
+
+    // ─── §41.2/§41.7 v99 (build PR 4c-1, #553): per-run consent requests ──
+    //
+    // v99 rebuilds `connection_consent_requests` with `run_id TEXT NOT NULL`,
+    // `tool_name TEXT`, and `UNIQUE (run_id, connection_id, reason)` in place
+    // of v98's `UNIQUE (job_id, connection_id, reason)`. Every old row is
+    // copied with `run_id = 'legacy-' || id` and `tool_name` NULL.
+
+    /// The v98 shape of the table, frozen here as history: the DDL
+    /// `migrate_v98` creates.
+    const CONSENT_REQUESTS_V98_DDL: &str = "CREATE TABLE connection_consent_requests (
+            id                 TEXT PRIMARY KEY,
+            connection_id      TEXT REFERENCES connections(id),
+            job_id             TEXT NOT NULL,
+            session_id         TEXT,
+            origin_session_id  TEXT,
+            pane_name          TEXT,
+            reason             TEXT,
+            created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+            resolved_at        TEXT,
+            resolution         TEXT,
+            UNIQUE (job_id, connection_id, reason)
+        );";
+
+    fn consent_table_sql(conn: &Connection) -> String {
+        conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'connection_consent_requests'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("connection_consent_requests must exist")
+    }
+
+    fn consent_table_columns(conn: &Connection) -> Vec<(String, String, i64, i64)> {
+        conn.prepare("SELECT name, type, \"notnull\", pk FROM pragma_table_info('connection_consent_requests') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// A real v98 database: the fresh schema with `connection_consent_requests`
+    /// put back to its v98 shape, stamped "98", with one connection, one
+    /// pending request, and one card chat row pointing at that request.
+    fn make_v98_consent_db() -> Connection {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        conn.execute_batch(&format!("DROP TABLE connection_consent_requests; {}", CONSENT_REQUESTS_V98_DDL))
+            .expect("put connection_consent_requests back to its v98 shape");
+        conn.execute("UPDATE ai_settings SET value = '98' WHERE key = 'schema_version'", [])
+            .expect("stamp v98");
+        assert!(!column_exists(&conn, "connection_consent_requests", "run_id"), "the v98 table has no run_id");
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act)
+             VALUES ('conn-v98', 'Linear', 'linear', 'mcp_http', 'https://mcp.linear.test/mcp', 'https://mcp.linear.test', 'none', 1, 'connected', 0)",
+            [],
+        )
+        .expect("seed connection");
+        conn.execute(
+            "INSERT INTO connection_consent_requests
+                 (id, connection_id, job_id, session_id, origin_session_id, pane_name, reason, created_at)
+             VALUES ('req-v98', 'conn-v98', 'job-v98', 'sess-job', 'sess-origin', 'linear__save_issue', 'jobs_may_act_off', '2026-12-01 10:00:00')",
+            [],
+        )
+        .expect("seed a v98 request row");
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, role, content, thread_id, consent_request_id)
+             VALUES ('msg-card-v98', 'assistant', '', 'sess-job', 'req-v98')",
+            [],
+        )
+        .expect("seed a card chat row pointing at the request");
+        conn
+    }
+
+    #[test]
+    fn test_fresh_install_v99_consent_requests_shape() {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("Fresh install should succeed");
+        assert_eq!(get_schema_version(&conn), Some(crate::migrations::SCHEMA_VERSION.to_string()));
+        assert!(column_exists(&conn, "connection_consent_requests", "run_id"), "fresh install must have run_id");
+        assert!(column_exists(&conn, "connection_consent_requests", "tool_name"), "fresh install must have tool_name");
+        let sql = consent_table_sql(&conn);
+        assert!(sql.contains("UNIQUE (run_id, connection_id, reason)"), "fresh install unique must be per run: {}", sql);
+        assert!(!sql.contains("UNIQUE (job_id, connection_id, reason)"), "the per-job unique must be gone: {}", sql);
+    }
+
+    /// The acceptance test for v99's copy: the v98 row survives as
+    /// `legacy-<id>` with every other column unchanged, `tool_name` stays
+    /// NULL, and the chat row still joins to it. Runs with foreign-key
+    /// enforcement on (the bundled SQLite's default), which is the state in
+    /// which dropping a referenced table fails unless the rebuild turns
+    /// enforcement off around it.
+    #[test]
+    fn test_v98_to_v99_consent_request_row_survives_as_legacy_run() {
+        let conn = make_v98_consent_db();
+        let fk_before: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+
+        crate::migrations::run_migrations(&conn).expect("v98→v99 migration should succeed");
+
+        assert_eq!(get_schema_version(&conn), Some(crate::migrations::SCHEMA_VERSION.to_string()));
+        assert!(column_exists(&conn, "connection_consent_requests", "run_id"), "v99 must add run_id");
+        assert!(column_exists(&conn, "connection_consent_requests", "tool_name"), "v99 must add tool_name");
+
+        type Row = (String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<String>, Option<String>);
+        let row: Row = conn
+            .query_row(
+                "SELECT id, job_id, run_id, connection_id, session_id, origin_session_id, pane_name, tool_name, created_at, reason, resolved_at
+                 FROM connection_consent_requests",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+            )
+            .expect("the v98 row must survive");
+        assert_eq!(row.0, "req-v98");
+        assert_eq!(row.1, "job-v98");
+        assert_eq!(row.2, "legacy-req-v98", "an old row's run_id is 'legacy-' plus its id");
+        assert_eq!(row.3.as_deref(), Some("conn-v98"));
+        assert_eq!(row.4.as_deref(), Some("sess-job"));
+        assert_eq!(row.5.as_deref(), Some("sess-origin"));
+        assert_eq!(row.6.as_deref(), Some("linear__save_issue"));
+        assert_eq!(row.7, None, "an old row's tool_name stays NULL");
+        assert_eq!(row.8, "2026-12-01 10:00:00", "created_at is copied, not reset");
+        assert_eq!(row.9.as_deref(), Some("jobs_may_act_off"));
+        assert_eq!(row.10, None, "a pending request stays pending");
+
+        let joined: String = conn
+            .query_row(
+                "SELECT r.id FROM chat_messages_local m JOIN connection_consent_requests r ON r.id = m.consent_request_id
+                 WHERE m.id = 'msg-card-v98'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("the card chat row must still join to its request");
+        assert_eq!(joined, "req-v98");
+
+        let fk_after: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk_after, fk_before, "the rebuild must leave foreign-key enforcement as it found it");
+
+        // Idempotent: a second run is a no-op and keeps the row.
+        crate::migrations::run_migrations(&conn).expect("second run at v99 should be idempotent");
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM connection_consent_requests", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    /// After v99, two rows for the same job and connection but different
+    /// runs insert, and a duplicate `(run_id, connection_id, reason)` is
+    /// rejected. Mutation: keep the old `UNIQUE (job_id, connection_id,
+    /// reason)` in the rebuilt table, and the two-runs insert reddens.
+    #[test]
+    fn test_v99_consent_requests_unique_is_per_run() {
+        let conn = make_v98_consent_db();
+        crate::migrations::run_migrations(&conn).expect("v98→v99 migration should succeed");
+
+        let insert = "INSERT INTO connection_consent_requests (id, connection_id, job_id, run_id, reason)
+                      VALUES (?1, 'conn-v98', 'job-2', ?2, 'jobs_may_act_off')";
+        conn.execute(insert, params!["req-run-1", "run-1"]).expect("the first run's request inserts");
+        conn.execute(insert, params!["req-run-2", "run-2"])
+            .expect("a second run of the same job, connection, and reason must insert (per-run unique)");
+        let duplicate = conn.execute(insert, params!["req-run-1-again", "run-1"]);
+        assert!(duplicate.is_err(), "a duplicate (run_id, connection_id, reason) must be rejected");
+
+        // The same job's legacy row and a new run's row coexist too.
+        conn.execute(insert.replace("job-2", "job-v98").as_str(), params!["req-v98-new-run", "run-3"])
+            .expect("a new run of the legacy row's job must insert beside it");
+    }
+
+    /// Fresh-install parity: the table's stored `CREATE` text is identical
+    /// on a fresh install and on a database migrated from v98, so the two
+    /// paths cannot drift.
+    #[test]
+    fn test_v99_consent_requests_fresh_install_parity() {
+        let fresh = setup_test_db();
+        crate::migrations::run_migrations(&fresh).expect("fresh install should succeed");
+
+        let migrated = make_v98_consent_db();
+        crate::migrations::run_migrations(&migrated).expect("v98→v99 migration should succeed");
+
+        let fresh_sql = consent_table_sql(&fresh);
+        assert!(fresh_sql.contains("run_id") && fresh_sql.contains("tool_name"), "fresh table must be the v99 shape: {}", fresh_sql);
+        assert_eq!(consent_table_sql(&migrated), fresh_sql, "sqlite_master SQL must match between fresh install and v98→v99");
+        assert_eq!(consent_table_columns(&migrated), consent_table_columns(&fresh), "column list must match");
+    }
+
+    /// The arm must run its step and only then stamp the version. Sabotage
+    /// the v98→v99 step (a `connection_consent_requests` with no `job_id`
+    /// column, so the copy fails) and assert the error surfaces, the stamp
+    /// stays "98", and the table is left as it was.
+    #[test]
+    fn test_migrate_v99_stamp_happens_after_step_not_before() {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("Initial migration should succeed");
+        conn.execute("UPDATE ai_settings SET value = '98' WHERE key = 'schema_version'", [])
+            .expect("Failed to set v98 stamp");
+        conn.execute_batch(
+            "DROP TABLE connection_consent_requests;
+             CREATE TABLE connection_consent_requests (id TEXT PRIMARY KEY, connection_id TEXT);
+             INSERT INTO connection_consent_requests (id, connection_id) VALUES ('kept', 'c');",
+        )
+        .expect("sabotage the consent table");
+
+        let result = crate::migrations::run_migrations(&conn);
+        assert!(result.is_err(), "run_migrations must surface migrate_v99's failure, not swallow it");
+        assert_eq!(
+            get_schema_version(&conn),
+            Some("98".to_string()),
+            "schema_version must NOT advance when migrate_v99's own step failed"
+        );
+        assert!(!column_exists(&conn, "connection_consent_requests", "run_id"), "the failed rebuild must be rolled back");
+        let kept: i64 = conn.query_row("SELECT COUNT(*) FROM connection_consent_requests WHERE id = 'kept'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the original rows must be untouched after a failed rebuild");
+        let leftover: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'connection_consent_requests_v99'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(leftover, 0, "no half-built table may be left behind");
+        let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1, "foreign-key enforcement must be restored after a failed rebuild");
+    }
+
+    /// The REAL `tests/fixtures/upgrade-from-v98.db` fixture (built by
+    /// `scripts/build-v98-fixture.sh`, verified by
+    /// `scripts/verify-upgrade-fixture.sh`), not an in-memory downgrade.
+    /// Same shape as `test_upgrade_from_v96_fixture_migrates_cleanly_to_v97`.
+    #[test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    fn test_upgrade_from_v98_fixture_migrates_cleanly_to_v99() {
+        use std::path::PathBuf;
+        use tempfile::TempDir;
+
+        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/upgrade-from-v98.db");
+        assert!(
+            fixture_path.exists(),
+            "upgrade-from-v98.db fixture not found at {:?}; see scripts/build-v98-fixture.sh",
+            fixture_path
+        );
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let scratch_path = temp_dir.path().join("scratch-upgrade-v98.db");
+        std::fs::copy(&fixture_path, &scratch_path).expect("copy fixture to scratch path");
+
+        unsafe {
+            std::env::set_var("PANE_TEST_MODE", "1");
+            std::env::set_var("PANE_TEST_DB", scratch_path.to_str().unwrap());
+            std::env::set_var("PANE_TEST_ROOT", temp_dir.path());
+        }
+
+        // The v98→v99 arm calls `create_migration_backup`, which touches
+        // the real macOS Keychain unless a MockKeychain is installed.
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+
+        let conn = rusqlite::Connection::open(&scratch_path).expect("open fixture db");
+
+        let version_before: String = conn
+            .query_row("SELECT value FROM ai_settings WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_before, "98", "fixture must be stamped at v98 before migration");
+        let notes_before: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+
+        let result = crate::migrations::run_migrations(&conn);
+        assert!(result.is_ok(), "v98→{} migration on the real fixture must succeed: {:?}", crate::migrations::SCHEMA_VERSION, result);
+
+        let version_after: String = conn
+            .query_row("SELECT value FROM ai_settings WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_after, crate::migrations::SCHEMA_VERSION, "fixture must land at the current SCHEMA_VERSION after migration");
+
+        assert!(column_exists(&conn, "connection_consent_requests", "run_id"), "run_id must exist after migrating the real v98 fixture");
+        assert!(column_exists(&conn, "connection_consent_requests", "tool_name"), "tool_name must exist after migrating the real v98 fixture");
+        assert!(
+            consent_table_sql(&conn).contains("UNIQUE (run_id, connection_id, reason)"),
+            "the per-run unique must be in place after migrating the real v98 fixture"
+        );
+        let notes_after: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes_after, notes_before, "pre-existing notes must survive the v98→v99 migration untouched");
+
+        unsafe {
+            std::env::remove_var("PANE_TEST_MODE");
+            std::env::remove_var("PANE_TEST_DB");
+        }
     }
 }
