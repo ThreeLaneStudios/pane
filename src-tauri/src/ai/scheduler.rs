@@ -4226,7 +4226,10 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
             }
         }
 
-        let run_id = row.id.clone();
+        // §41.7, build PR 4c-1 (#553): a fresh id for this run. Every run,
+        // "Run now" included, is claimed here, so no two runs share one.
+        let run_id = uuid::Uuid::new_v4().to_string();
+        eprintln!("[SCHEDULER] Claimed job={} kind={} run={}", row.id, row.kind, run_id);
         claimed.push(ClaimedJob {
             id: row.id,
             kind: row.kind,
@@ -7340,6 +7343,9 @@ fn build_job_context_clone(job: &ClaimedJob) -> serde_json::Value {
         "sessionId": job.session_id.clone(),
         "dispatchAgentId": job.agent_id.clone(),
         "ownJobId": job.id.clone(),
+        // §41.7, build PR 4c-1 (#553): this run's own id, the key of a
+        // consent request raised in this run.
+        "ownRunId": job.run_id.clone(),
         "parentJobId": job.parent_job_id.clone(),
         "jobProjectId": job.project_id.clone(),
     })

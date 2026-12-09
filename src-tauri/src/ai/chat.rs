@@ -2675,12 +2675,18 @@ pub(crate) fn check_proactive_tool_policy(tool_policy: ToolPolicy, requested_nam
 ///
 /// On refusal returns `(reason, message)`: `reason` is for the log line,
 /// `message` is the exact §41.7 string the agent receives.
+///
+/// `tool_name` is the tool's own name, without the connection prefix
+/// (`delete_issue`, not `linear__delete_issue`; Matt's ruling 6 on Kitteh's
+/// scope, #553, build PR 4c-1). The caller passes it already filtered and
+/// capped by `mcp_consent::sanitize_tool_name`, the same name a consent
+/// request stores, so the refusal and the card agree.
 pub(crate) fn check_connection_job_gate(
     tool_policy: ToolPolicy,
     label: &str,
     jobs_may_act: bool,
     connection_name: &str,
-    pane_name: &str,
+    tool_name: &str,
 ) -> Result<(), (&'static str, String)> {
     if !tool_policy.proactive {
         return Ok(());
@@ -2692,7 +2698,7 @@ pub(crate) fn check_connection_job_gate(
         Some(crate::ai::mcp_transport::Label::Acts) if jobs_may_act => Ok(()),
         Some(crate::ai::mcp_transport::Label::Acts) => Err(("jobs_may_act_off", acts_refusal())),
         Some(crate::ai::mcp_transport::Label::Deletes) => {
-            Err(("deletes_in_job", format!("Needs your OK: {} deletes on {}.", pane_name, connection_name)))
+            Err(("deletes_in_job", format!("Needs your OK: {} deletes on {}.", tool_name, connection_name)))
         }
         None => Err(("unknown_label", acts_refusal())),
     }
@@ -11094,7 +11100,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 &label,
                                 jobs_may_act,
                                 &connection_name,
-                                &pane_name,
+                                &crate::ai::mcp_consent::sanitize_tool_name(&remote_name),
                             ) {
                                 eprintln!(
                                     "[JOB-GATE] refused connection={} tool={} reason={}",

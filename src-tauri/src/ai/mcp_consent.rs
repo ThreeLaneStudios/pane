@@ -11,7 +11,6 @@
 //! Not a tool-dispatch file: no agent tool names anything here, and the
 //! switch writer (`set_jobs_may_act`) stays in `mcp_connections.rs`.
 
-#[allow(unused_imports)]
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// `reason` for an `acts` call refused because the connection's
@@ -47,34 +46,128 @@ pub const TOOL_NAME_MAX_CHARS: usize = 64;
 /// are dropped, not replaced. Used for the stored `tool_name` and for the
 /// tool name in the job gate's refusal text, so the two always agree.
 pub fn sanitize_tool_name(raw: &str) -> String {
-    // RED STUB (#553, 4c-1): replaced in the next commit.
-    raw.to_string()
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(TOOL_NAME_MAX_CHARS)
+        .collect()
 }
 
-/// RED STUB (#553, 4c-1): replaced in the next commit.
-pub fn validate_reason(_reason: &str) -> Result<(), String> {
-    Ok(())
+/// Rust-side check for `connection_consent_requests.reason` (§41.2).
+pub fn validate_reason(reason: &str) -> Result<(), String> {
+    if VALID_REASONS.contains(&reason) {
+        Ok(())
+    } else {
+        Err(format!("unknown consent request reason: {:?}", reason))
+    }
 }
 
-/// RED STUB (#553, 4c-1): replaced in the next commit.
-#[allow(dead_code)]
-pub fn validate_resolution(_resolution: &str) -> Result<(), String> {
-    Ok(())
+/// Rust-side check for `connection_consent_requests.resolution` (§41.2).
+/// 4c-2 and 4c-3 call it before they close a request.
+#[allow(dead_code)] // no production caller until 4c-2 (Allow, Not now) and 4c-3 (supersede); exercised by this file's tests
+pub fn validate_resolution(resolution: &str) -> Result<(), String> {
+    if VALID_RESOLUTIONS.contains(&resolution) {
+        Ok(())
+    } else {
+        Err(format!("unknown consent request resolution: {:?}", resolution))
+    }
 }
 
-/// RED STUB (#553, 4c-1): replaced in the next commit.
-#[allow(dead_code)]
+/// Write one consent request for a refused background-job call, keyed on
+/// `(run_id, connection_id, reason)` (§41.2, §41.7).
+///
+/// Returns `Ok(Some(id))` only when a row was newly written. Returns
+/// `Ok(None)` when nothing was written because this run already has a
+/// request for this connection and reason, or because the connection
+/// already has `MAX_PENDING_REQUESTS_PER_CONNECTION` pending requests. The
+/// caller (4c-3) writes the card and the bell only for `Some`.
+///
+/// `run_id` is the run's own id (`ownRunId` in the job context). When it
+/// is missing or empty, the job id is the key instead, so a run with no id
+/// can only mean fewer requests, never more (§41.7).
+///
+/// `tool_name` is the tool's own name as the service sent it
+/// (`CallableTool.remote_name`); it is filtered and capped here, before it
+/// is stored, by `sanitize_tool_name`.
+///
+/// The duplicate check and the cap are one statement, so no other write
+/// can land between the count and the insert. `ON CONFLICT ... DO NOTHING`
+/// names the one unique key it skips on; any other constraint failure is
+/// an error, not a silent skip.
+#[allow(dead_code)] // no production caller until 4c-3 wires it into the job gate's refusal branch; exercised by this file's tests
 #[allow(clippy::too_many_arguments)]
 pub fn insert_consent_request(
-    _conn: &Connection,
-    _run_id: Option<&str>,
-    _job_id: &str,
-    _connection_id: &str,
-    _session_id: Option<&str>,
-    _pane_name: &str,
-    _tool_name: &str,
-    _reason: &str,
+    conn: &Connection,
+    run_id: Option<&str>,
+    job_id: &str,
+    connection_id: &str,
+    session_id: Option<&str>,
+    pane_name: &str,
+    tool_name: &str,
+    reason: &str,
 ) -> Result<Option<String>, String> {
+    validate_reason(reason)?;
+    if job_id.trim().is_empty() {
+        return Err("insert_consent_request: job_id is empty".to_string());
+    }
+    if connection_id.trim().is_empty() {
+        return Err("insert_consent_request: connection_id is empty".to_string());
+    }
+    let run_key = match run_id {
+        Some(r) if !r.trim().is_empty() => r,
+        _ => job_id,
+    };
+    let stored_tool_name = sanitize_tool_name(tool_name);
+    let id = uuid::Uuid::new_v4().to_string();
+
+    let written = conn
+        .execute(
+            "INSERT INTO connection_consent_requests
+                 (id, connection_id, job_id, run_id, session_id, pane_name, tool_name, reason)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+             WHERE (SELECT COUNT(*) FROM connection_consent_requests
+                    WHERE connection_id = ?2 AND resolved_at IS NULL) < ?9
+             ON CONFLICT (run_id, connection_id, reason) DO NOTHING",
+            params![
+                id,
+                connection_id,
+                job_id,
+                run_key,
+                session_id,
+                pane_name,
+                stored_tool_name,
+                reason,
+                MAX_PENDING_REQUESTS_PER_CONNECTION
+            ],
+        )
+        .map_err(|e| format!("insert_consent_request: insert failed: {}", e))?;
+
+    if written == 1 {
+        eprintln!(
+            "[CONSENT] Request written: id={} connection={} job={} run={} reason={}",
+            id, connection_id, job_id, run_key, reason
+        );
+        return Ok(Some(id));
+    }
+
+    let already_raised: Option<String> = conn
+        .query_row(
+            "SELECT id FROM connection_consent_requests
+             WHERE run_id = ?1 AND connection_id = ?2 AND reason = ?3",
+            params![run_key, connection_id, reason],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("insert_consent_request: lookup failed: {}", e))?;
+    match already_raised {
+        Some(existing) => eprintln!(
+            "[CONSENT] Request not written: run={} already has request {} for connection={} reason={}",
+            run_key, existing, connection_id, reason
+        ),
+        None => eprintln!(
+            "[CONSENT] Request not written: connection={} already has {} pending requests (job={} run={} reason={})",
+            connection_id, MAX_PENDING_REQUESTS_PER_CONNECTION, job_id, run_key, reason
+        ),
+    }
     Ok(None)
 }
 
