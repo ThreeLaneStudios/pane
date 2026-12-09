@@ -383,7 +383,7 @@ These are the Rule 20 actions (delete / move / overwrite) that need the user's O
 
 `edit_note` and `append_to_note` stay offered: edits are versioned (`maybe_save_manual_version`), so they are recoverable; the standing rule names delete/move/overwrite, and an edit is not an overwrite. (§36.14 #5.)
 
-**Connected services (§41, specced 2026-11-30, not built).** A proactive turn may call a connection tool labelled `reads`. One labelled `acts` runs only when that connection's `jobs_may_act` switch is on; one labelled `deletes` never runs on a proactive turn. A refusal writes a consent request that Pane shows as a card and a bell notification, and the turn continues to its report. Full rules: `mcp-and-secrets.md` §41.7 and §41.9.
+**Connected services (§41; the gate is built, the card and bell are per §41.9).** A proactive turn may call a connection tool labelled `reads`. One labelled `acts` runs only when that connection's `jobs_may_act` switch is on; one labelled `deletes` never runs on a proactive turn. A refusal writes a consent request, once per run, that Pane shows as a card in the job's own session and a bell notification that opens that session, and the turn continues to its report. Full rules: `mcp-and-secrets.md` §41.7 and §41.9.
 
 ### §36.5.2 Web taint
 
@@ -447,6 +447,7 @@ The poll becomes a **per-OC-agent** background pull, run from the same 60 s tick
 | Type | Trigger | Title / body | `target_kind` / `target_id` | Channel | `idem_key` |
 |---|---|---|---|---|---|
 | `agent_message` | §36.8 report-back lands in a session that is not open; a recurring/heartbeat job's own-session write (§36.8.1) lands in a session that is not open; a `reminder` job's direct post (§36.3.2) lands in a session that is not open (**#3147, C40**); a recurring/heartbeat job's report-back ALSO lands in the ORIGIN when it has one (**#3147, C42d**, below — fires alongside, not instead of, the own-session row above); or §36.6 ingests into a session that is not open | "Message from {agent}" / first line of the message + " · {project}" | `session` / `session_id` | in-app + OS pop-up | `agent_message:{message_id}` — **except C42d's origin-bell case**, which suffixes `-origin` (`agent_message:{message_id}-origin`) so it never collides with the own-session row's bare key for the same firing |
+| `connection_consent` | A background job's connection call is refused and a new consent request is written (`mcp-and-secrets.md` §41.9; **v19, #553**). Change request: "{job} needs your OK" / "Allow background actions on {connection}". Delete request: "{job} wants to delete on {connection}" / "Open the session to approve it". Never names the tool, no Allow button. | `session` / the job's session id | in-app | `connection_consent:{request_id}` |
 | `job_failed` | **Amended (Ruling 1, Matt 2026-10-29) — see below, this replaces the originally-drafted "a job exits `failed`" wording, which only covered the terminal case.** | per-streak title (see Ruling 1) / `last_error` first line | `session` / origin or job session | in-app + OS | `job_failed:{job_id}:{streak_started_at}` (recurring/heartbeat) or `job_failed:{job_id}` (once/spawn, singleton) |
 
 **Ruling 1 (Matt, 2026-10-29) — `job_failed`'s actual trigger, amending the row above:**
