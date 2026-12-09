@@ -828,7 +828,7 @@ pub async fn connection_create(
         "INSERT INTO connections
             (id, name, slug, kind, url, origin, auth_type, api_key_header, api_key_scheme,
              enabled, status, jobs_may_act, protocol_version, created_at, updated_at, last_used_at)
-         VALUES (?1, ?2, ?3, 'mcp_http', ?4, ?5, ?6, ?7, ?8, 1, 'connected', 0, ?9,
+         VALUES (?1, ?2, ?3, 'mcp_http', ?4, ?5, ?6, ?7, ?8, 1, 'connected', 1, ?9,
                  datetime('now'), datetime('now'), NULL)",
         params![
             connection_id,
@@ -1029,7 +1029,7 @@ where
             "INSERT INTO connections
                 (id, name, slug, kind, url, origin, auth_type, enabled, status,
                  jobs_may_act, created_at, updated_at, last_used_at)
-             VALUES (?1, ?2, ?3, 'mcp_http', ?4, ?5, 'oauth', 1, 'needs_reauth', 0,
+             VALUES (?1, ?2, ?3, 'mcp_http', ?4, ?5, 'oauth', 1, 'needs_reauth', 1,
                      datetime('now'), datetime('now'), NULL)",
             params![connection_id, name, slug, resource, origin],
         )
@@ -2204,7 +2204,10 @@ mod tests {
         assert_eq!(jobs_may_act_column(&conn, "c1"), 0);
     }
 
-    /// Mutation: change the column default (or a creation INSERT) to 1, this reddens.
+    /// Proves the schema default only: the row here is inserted with raw SQL
+    /// that omits `jobs_may_act`, so only the column's `DEFAULT` can set it.
+    /// Mutation: change the column default to 1, this reddens. The creation
+    /// paths are covered by the two tests below, not by this one.
     #[test]
     fn fresh_connection_has_jobs_may_act_off() {
         let conn = Connection::open_in_memory().unwrap();
@@ -2218,6 +2221,117 @@ mod tests {
         assert_eq!(jobs_may_act_column(&conn, "c1"), 0, "the schema default is off");
         let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
         assert!(!rows[0].jobs_may_act);
+    }
+
+    /// The OAuth/sign-in creation path, run for real: the row is written by
+    /// `connection_oauth_sign_in_start_via` (discovery and browser injected,
+    /// exactly as the neighbouring sign-in tests do) and read back.
+    /// Mutation: make the INSERT in that function write `jobs_may_act = 1`,
+    /// this reddens.
+    #[tokio::test]
+    async fn oauth_sign_in_creation_path_leaves_jobs_may_act_off() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+        let meta = oauth_meta_pasted_only();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            &runtime,
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            |_auth_url: String| async { panic!("the browser must never open for this test") },
+            None,
+            |_addr: String, _bearer: Option<String>| async { panic!("must never discover tools in this test") },
+        )
+        .await
+        .unwrap();
+        let connection_id = match result {
+            OAuthSignInOutcome::RequiresPastedClientId { connection_id } => connection_id,
+            other => panic!("expected RequiresPastedClientId, got {:?}", other),
+        };
+        let conn = db.0.lock().unwrap();
+        assert_eq!(jobs_may_act_column(&conn, &connection_id), 0, "a connection made by sign-in starts with the switch off");
+    }
+
+    /// The pasted-key creation path (`connection_create`) cannot be run in a
+    /// unit test: it takes no injected discovery, it only accepts an https
+    /// address on a public host (`validate_address`), and it calls the real
+    /// `discover_with_rmcp` over the network before it writes anything (and
+    /// mockito has no TLS server). So this is the closest honest check: it
+    /// reads the production source, finds every `INSERT INTO connections`
+    /// statement under `src-tauri/src` (test code excluded), requires exactly
+    /// the two known creation paths, and requires each to write the literal 0
+    /// for `jobs_may_act`. It proves what those statements say, not that
+    /// `connection_create` ran. Mutation: change the 0 in either creation
+    /// INSERT (`connection_create` or the sign-in start) to 1, or add a third
+    /// creation INSERT, this reddens.
+    #[test]
+    fn every_production_connection_insert_writes_jobs_may_act_zero() {
+        let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
+        let mut files = Vec::new();
+        rs_files_under(&src_dir, &mut files);
+        let needle = "INSERT INTO connections (";
+        let mut found: Vec<(String, Option<String>)> = Vec::new();
+        for path in &files {
+            let Ok(content) = std::fs::read_to_string(path) else { continue };
+            // Migrations are not creation paths (they only build the schema).
+            if path.file_name().and_then(|n| n.to_str()) == Some("migrations.rs") {
+                continue;
+            }
+            let prod = production_text_collapsed(&content);
+            let mut rest = prod.as_str();
+            while let Some(i) = rest.find(needle) {
+                let after = &rest[i + needle.len()..];
+                let stmt_end = after.find('"').unwrap_or(after.len());
+                let stmt = &after[..stmt_end];
+                let cols_end = stmt.find(')').expect("INSERT column list must close");
+                let cols: Vec<&str> = stmt[..cols_end].split(',').map(|c| c.trim()).collect();
+                let vals_start = stmt.find("VALUES (").expect("INSERT must have VALUES (") + "VALUES (".len();
+                let vals_str = &stmt[vals_start..];
+                // Split on top-level commas only.
+                let mut vals: Vec<String> = Vec::new();
+                let (mut depth, mut cur) = (0i32, String::new());
+                for ch in vals_str.chars() {
+                    match ch {
+                        '(' => {
+                            depth += 1;
+                            cur.push(ch);
+                        }
+                        ')' if depth == 0 => break,
+                        ')' => {
+                            depth -= 1;
+                            cur.push(ch);
+                        }
+                        ',' if depth == 0 => {
+                            vals.push(cur.trim().to_string());
+                            cur.clear();
+                        }
+                        _ => cur.push(ch),
+                    }
+                }
+                vals.push(cur.trim().to_string());
+                assert_eq!(cols.len(), vals.len(), "column/value count mismatch in: {}", stmt);
+                let jma = cols.iter().position(|c| *c == "jobs_may_act").map(|ix| vals[ix].clone());
+                found.push((path.file_name().unwrap().to_string_lossy().to_string(), jma));
+                rest = &after[stmt_end..];
+            }
+        }
+        assert_eq!(
+            found,
+            vec![
+                ("mcp_connections.rs".to_string(), Some("0".to_string())),
+                ("mcp_connections.rs".to_string(), Some("0".to_string())),
+            ],
+            "exactly the two creation INSERTs (connection_create, sign-in start) exist, each writing jobs_may_act = 0"
+        );
     }
 
     fn rs_files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
