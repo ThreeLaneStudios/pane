@@ -3162,6 +3162,9 @@ mod stop_mid_stream_tests_3050_pr6 {
             .with_status(200)
             .with_header("content-type", "text/event-stream")
             .with_chunked_body(move |w| {
+                // #785: a slow runner delays chunk 1; the old 40ms timer
+                // then fired before chunk 1 arrived.
+                std::thread::sleep(std::time::Duration::from_millis(100));
                 // Chunk 1 — "Hello". Written first; the test's own
                 // concurrent task cannot flip `cancel` before this exists
                 // on the wire (the mock handler runs synchronously inside
