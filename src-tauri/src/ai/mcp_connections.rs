@@ -2852,6 +2852,28 @@ mod tests {
         assert_eq!(card_inserts, one("mcp_consent.rs", "write_consent_request_and_card"), "one INSERT writes a card row");
     }
 
+    /// Build PR 4d (#553): the consent bell has one caller. It is rung
+    /// from `raise_consent_request`, only for a request that was newly
+    /// written, and from nowhere else: not from tool dispatch, not from the
+    /// card's commands. The bell's text function is called only by the
+    /// emitter. Mutation: ring the bell from any other function, and this
+    /// reddens.
+    #[test]
+    fn the_consent_bell_has_one_caller_the_request_raiser() {
+        let files = production_files();
+        let one = |file: &str, func: &str| vec![(file.to_string(), func.to_string())];
+        assert_eq!(
+            callers_of(&files, "emit_connection_consent_notification"),
+            one("mcp_consent.rs", "raise_consent_request"),
+            "only the raiser rings the consent bell"
+        );
+        assert_eq!(
+            callers_of(&files, "connection_consent_text"),
+            one("notifications.rs", "emit_connection_consent_notification"),
+            "only the emitter builds the bell's words"
+        );
+    }
+
     /// Tool-dispatch files may name only the request writer's side of
     /// `mcp_consent` (the writer 4c-3 calls, the name filter the refusal
     /// text uses, and the reason values), never the card's commands or the
