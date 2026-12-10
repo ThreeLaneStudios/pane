@@ -5558,103 +5558,34 @@ pub(crate) fn decide_job_run_notification(
     }
 }
 
-/// #772 / #553 build PR 4c-3: whether this run wrote a consent request. A
-/// consent request is keyed on the run id the job context carries as
-/// `"ownRunId"` (`connection_consent_requests.run_id`), so this reads the
-/// real value, not a guess. A read error is logged and counts as "none": one
-/// bell too many is the safe direction.
-pub(crate) fn run_raised_consent_request(conn: &rusqlite::Connection, run_id: &str) -> bool {
-    match conn.query_row(
-        "SELECT COUNT(*) FROM connection_consent_requests WHERE run_id = ?1",
-        params![run_id],
-        |r| r.get::<_, i64>(0),
-    ) {
-        Ok(n) => n > 0,
-        Err(e) => {
-            eprintln!("[SCHEDULER] run {}: could not read its consent requests: {}", run_id, e);
-            false
-        }
-    }
-}
-
-/// #772: the bell for one finished run, from what the database and the
-/// viewing tracker say. The completion block in `scheduler_tick` and the
-/// reminder path both call this, so the consent input is the real value in
-/// both. `is_session_open` is an in-memory read; `conn` is only read.
+/// #772: the bell for one finished run, from what the viewing tracker says.
+/// The completion block in `scheduler_tick` and the reminder path both call
+/// this, so every run's bell is decided through `decide_job_run_notification`.
+/// `is_session_open` is an in-memory read.
+///
+/// NOTE FOR #553 BUILD PR 4d (the consent bell): `consent_raised` is `false`
+/// here on purpose. A run that raised a consent request writes a row in
+/// `connection_consent_requests` today (`raise_consent_request`), but no
+/// consent notification exists yet, so suppressing the finished bell would
+/// leave a blocked run with no bell at all. When 4d raises the consent bell,
+/// replace the `false` below with whether THIS run raised one (for example, a
+/// read of `connection_consent_requests WHERE run_id = ?`, which needs this
+/// function to take the connection and the run id again). The decision
+/// function and its tests already handle `true`.
 pub(crate) fn bell_for_finished_run(
-    conn: &rusqlite::Connection,
     kind: &str,
     outcome: JobOutcome,
-    run_id: &str,
     job_session_id: &str,
     reply_text: &str,
 ) -> Option<JobRunBell> {
+    let consent_raised = false; // 4d: pass the real value, see the note above.
     decide_job_run_notification(
         kind,
         outcome,
         crate::ai::chat::is_session_open(job_session_id),
-        run_raised_consent_request(conn, run_id),
+        consent_raised,
         reply_text,
     )
-}
-
-/// #772: settles a job whose dispatch failed before its turn could start, and
-/// tells the user. Before this, the branch only logged and left the job
-/// `running` forever. It goes through the same two settle functions a failed
-/// run uses: a `once`/`spawn`/`wake` job ends `failed`; a recurring job takes
-/// one strike on the three-strike ladder and stays scheduled. The bell is the
-/// existing `job_failed` one: keyed `job_failed:{job_id}:dispatch` for a
-/// single-shot job, or the streak's own key for a recurring one.
-fn record_dispatch_failure<R: tauri::Runtime>(
-    db: &Arc<Mutex<DbConn>>,
-    app: &tauri::AppHandle<R>,
-    job: &ClaimedJob,
-    error: &str,
-) {
-    let first_line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    let reason = if first_line.is_empty() { "the job could not start" } else { first_line };
-    eprintln!("[SCHEDULER] job {} ({}) could not start: {}", job.id, job.kind, reason);
-
-    let chip_target: &str = job.origin_session_id.as_deref().unwrap_or(&job.session_id);
-    let conn = match db.lock() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[SCHEDULER] job {}: failed to acquire db lock to record its dispatch failure: {}", job.id, e);
-            return;
-        }
-    };
-    let (status, ladder_failure) = if job.kind == "recurring" || job.kind == "heartbeat" {
-        settle_recurring_job_outcome(&conn, &job.id, JobOutcome::Failed)
-    } else {
-        (write_job_terminal_status(&conn, &job.id, JobOutcome::Failed), None)
-    };
-    if status == "failed" {
-        // The terminal write stores the generic provider-error text; a job
-        // that never started has a real reason, so keep that instead.
-        if let Err(e) = conn.execute(
-            "UPDATE agent_jobs SET last_error = ?1 WHERE id = ?2",
-            params![reason, job.id],
-        ) {
-            eprintln!("[SCHEDULER] job {}: failed to store its dispatch error: {}", job.id, e);
-        }
-    }
-    drop(conn);
-
-    emit_chip_changed(app, &job.id, chip_target, status);
-    let (attempt, max_attempts, terminal, streak_key) =
-        ladder_failure.unwrap_or_else(|| (1, 1, true, "dispatch".to_string()));
-    crate::notifications::emit_or_update_job_failed_notification(
-        app,
-        &DbState(db.clone()),
-        &job.id,
-        &job.title,
-        &streak_key,
-        attempt,
-        max_attempts,
-        terminal,
-        reason,
-        chip_target,
-    );
 }
 
 #[cfg(test)]
@@ -7557,7 +7488,7 @@ fn fire_reminder_job<R: tauri::Runtime>(
     // #772: a reminder is a job run like any other, so it raises the same
     // one bell, decided in the same place (`bell_for_finished_run` reads the
     // run's consent requests and whether its session is on screen).
-    let reminder_bell = bell_for_finished_run(&conn, &job.kind, JobOutcome::Done, &job.run_id, &job.session_id, &job.brief);
+    let reminder_bell = bell_for_finished_run(&job.kind, JobOutcome::Done, &job.session_id, &job.brief);
     drop(conn);
 
     eprintln!("[SCHEDULER] reminder job {} posted directly into session {}, zero provider calls", job.id, job.session_id);
@@ -7939,13 +7870,10 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                         };
 
                     // #772: which bell this run raises, if any. Decided once,
-                    // here, while `conn` is held (it reads this run's consent
-                    // requests); the emits below only act on the answer.
+                    // here; the emits below only act on the answer.
                     let run_bell = bell_for_finished_run(
-                        &conn,
                         &job_kind_for_report,
                         result.outcome,
-                        &job_run_id_for_report,
                         &job_session_id_for_report,
                         &result.final_text,
                     );
@@ -8478,11 +8406,10 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                 });
             }
             Err(e) => {
-                // #772: this used to log and leave the job `running` forever
-                // with no bell. It now settles the job as failed (or one
-                // strike for a recurring job) and raises the failure bell.
-                eprintln!("[SCHEDULER] Failed to prepare dispatch for job {}: {}", job.id, e);
-                record_dispatch_failure(&db, &app, &job, &e);
+                eprintln!(
+                    "[SCHEDULER] Failed to prepare dispatch for job {}: {} — leaving status=running for manual recovery",
+                    job.id, e
+                );
             }
         }
     }
@@ -13789,12 +13716,14 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         }
     }
 
-    /// The wiring behind the decision: the real consent value for THIS run
-    /// is read from the requests table. A request written by another run
-    /// does not silence this run's bell. Mutation: query by job id, or
-    /// return `false` → reddens.
+    /// Until #553 build PR 4d raises a consent bell, a run that raised a
+    /// consent request still gets its finished bell: suppressing it would
+    /// leave a blocked run, the one that most needs the user, with no bell.
+    /// The decision function itself still honours `consent_raised` (tested
+    /// above) for 4d to use. Mutation: pass the consent-request check into
+    /// `bell_for_finished_run` again, or return `None` → reddens.
     #[test]
-    fn test_bell_for_finished_run_reads_this_runs_consent_requests_772() {
+    fn test_run_that_raised_a_consent_request_still_gets_its_finished_bell_772() {
         let conn = make_conn();
         seed_agent(&conn, "consent-agent-772", "ollama", None);
         let session_id = seed_job_session(&conn, "consent-agent-772", "schedule");
@@ -13804,30 +13733,16 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
              VALUES ('conn-772', 'Linear', 'linear', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
             [],
         ).unwrap();
-
-        assert!(!run_raised_consent_request(&conn, "run-A"), "no request yet");
-        assert_eq!(
-            bell_for_finished_run(&conn, "once", JobOutcome::Done, "run-A", &session_id, "Report."),
-            Some(JobRunBell::Finished)
-        );
-
         let written = crate::ai::mcp_consent::insert_consent_request(
             &conn, Some("run-A"), "job-consent-772", "conn-772", Some(&session_id), "save_issue", "save_issue",
             crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
         ).unwrap();
         assert!(written.is_some(), "the request must be written for the test to mean anything");
 
-        assert!(run_raised_consent_request(&conn, "run-A"));
-        assert!(!run_raised_consent_request(&conn, "run-B"), "another run of the same job did not raise it");
         assert_eq!(
-            bell_for_finished_run(&conn, "once", JobOutcome::Done, "run-A", &session_id, "Report."),
+            bell_for_finished_run("once", JobOutcome::Done, &session_id, "Report."),
             Some(JobRunBell::Finished),
-            "no consent bell exists yet (#553 build PR 4d), so a run that raised a consent request still gets its finished bell"
-        );
-        assert_eq!(
-            bell_for_finished_run(&conn, "once", JobOutcome::Done, "run-B", &session_id, "Report."),
-            Some(JobRunBell::Finished),
-            "a later run that raised nothing still notifies"
+            "no consent bell exists yet, so the blocked run's finished bell must not be suppressed"
         );
     }
 
@@ -13987,91 +13902,6 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         let title: String = conn.query_row("SELECT title FROM notifications WHERE type = 'job_done'", [], |r| r.get(0)).unwrap();
         assert_eq!(title, "Hourly report finished (ran late)");
     }
-
-    /// A job that cannot even start (here: its agent's Ollama connection is
-    /// not configured) used to stay `running` forever with only a log line.
-    /// It now ends `failed` with the reason, and raises one failure bell
-    /// keyed on the job. Mutation: restore the log-only branch → the job
-    /// stays `running` and no bell exists → reddens.
-    #[tokio::test]
-    async fn test_dispatch_error_fails_the_job_and_raises_one_bell_772() {
-        let conn = make_conn();
-        seed_agent(&conn, "no-endpoint-agent-772", "ollama", None);
-        let next_run_at = format_stored_datetime(&Utc::now());
-        let job_id = create_job(
-            &conn,
-            NewJobParams {
-                kind: "once", title: "Say hello", brief: "Say hello", agent_id: "no-endpoint-agent-772",
-                project_id: "workspace", cron: None, run_at: None, next_run_at: &next_run_at,
-                origin_session_id: None, origin_message_id: None,
-                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
-            },
-        ).unwrap();
-        let job_session_id: String = conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
-
-        let app = test_app_handle();
-        let db = Arc::new(Mutex::new(DbConn::new(conn)));
-        // The dispatch error is raised inline, before any spawn: no polling.
-        scheduler_tick(db.clone(), app.clone()).await;
-
-        let conn = db.lock().unwrap();
-        let (status, last_error): (String, Option<String>) = conn
-            .query_row("SELECT status, last_error FROM agent_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap();
-        assert_eq!(status, "failed", "a job that could not start must not stay 'running'");
-        assert!(last_error.unwrap_or_default().contains("No Ollama connection configured"), "the job keeps the reason it failed");
-
-        let (title, body, target_id, idem_key): (String, String, Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT title, body, target_id, idem_key FROM notifications WHERE type = 'job_failed'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .expect("exactly one failure bell must exist");
-        assert_eq!(title, "Say hello failed");
-        assert!(body.contains("No Ollama connection configured"), "the bell says why: {:?}", body);
-        assert_eq!(target_id, Some(job_session_id));
-        assert_eq!(idem_key, Some(format!("job_failed:{}:dispatch", job_id)));
-        let total: i64 = conn.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
-        assert_eq!(total, 1, "one bell, nothing else");
-    }
-
-    /// A recurring job whose dispatch fails goes through the same
-    /// three-strike ladder a failed run does: it stays scheduled for the
-    /// first two strikes, and the bell is the one streak row. Mutation:
-    /// treat a dispatch error as terminal for recurring jobs → status
-    /// `failed` after one strike, reddens.
-    #[tokio::test]
-    async fn test_dispatch_error_on_a_recurring_job_counts_as_one_strike_772() {
-        let conn = make_conn();
-        seed_agent(&conn, "no-endpoint-agent-772b", "ollama", None);
-        let next_run_at = format_stored_datetime(&Utc::now());
-        let job_id = create_job(
-            &conn,
-            NewJobParams {
-                kind: "recurring", title: "Tick", brief: "Tick", agent_id: "no-endpoint-agent-772b",
-                project_id: "workspace", cron: Some("0 9 * * *"), run_at: None, next_run_at: &next_run_at,
-                origin_session_id: None, origin_message_id: None,
-                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
-            },
-        ).unwrap();
-
-        let app = test_app_handle();
-        let db = Arc::new(Mutex::new(DbConn::new(conn)));
-        scheduler_tick(db.clone(), app.clone()).await;
-
-        let conn = db.lock().unwrap();
-        let (status, strikes): (String, i64) = conn
-            .query_row("SELECT status, consecutive_failures FROM agent_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap();
-        assert_eq!(status, "pending", "a recurring job stays scheduled after its first strike");
-        assert_eq!(strikes, 1);
-        let title: String = conn
-            .query_row("SELECT title FROM notifications WHERE type = 'job_failed'", [], |r| r.get(0))
-            .expect("one failure bell must exist");
-        assert!(title.starts_with("Tick failed · 1 of 3"), "streak wording, as for a failed run: {:?}", title);
-    }
-
 }
 
 

@@ -198,16 +198,19 @@ fn process_notification<R: tauri::Runtime>(
 /// enforced only by a comment, not a type. Replacing both with
 /// `notification_key(firing_id, scope)` is a pure refactor: see
 /// `notification_key`'s own doc comment for the byte-identical guarantee.
-// #772: job runs no longer raise `agent_message` bells, so only `OcPickup` is
-// constructed outside tests; `OwnSession` and `Origin` stay as the key shapes
-// already stored in users' notification rows.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationScope {
     /// The firing's own session — today's bare `agent_message:{id}` key.
+    // #772: job runs now raise `job_done` (keyed on the run id), so nothing
+    // outside tests builds this key. It stays, with its tests, as the shape
+    // of the rows already stored in users' notification tables.
+    #[allow(dead_code)]
     OwnSession,
     /// A job's origin session (the chat session that scheduled the job) —
     /// today's `agent_message:{id}-origin` suffixed key.
+    // #772: the origin bell is dropped (one bell per run, on the job's own
+    // session). Same reason as `OwnSession` for keeping the variant.
+    #[allow(dead_code)]
     Origin,
     /// C45 (#3155): OC's own background pickup of a non-job session's
     /// activity (§36.6) — a genuinely different namespace from the
