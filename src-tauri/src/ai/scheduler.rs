@@ -5356,9 +5356,22 @@ pub(crate) fn write_job_terminal_status(
     job_id: &str,
     outcome: JobOutcome,
 ) -> &'static str {
+    write_job_terminal_status_with_reason(conn, job_id, outcome, None)
+}
+
+/// #772: `write_job_terminal_status`, with the reason to store in `last_error`
+/// for a `Failed` outcome. `None` stores `JOB_FAILED_ERROR_TEXT`. The reason is
+/// part of the one terminal UPDATE, so there is never a moment (or a failed
+/// second write) where the generic text stands in for a known reason.
+pub(crate) fn write_job_terminal_status_with_reason(
+    conn: &rusqlite::Connection,
+    job_id: &str,
+    outcome: JobOutcome,
+    failed_reason: Option<&str>,
+) -> &'static str {
     let (status, last_error): (&str, Option<&str>) = match outcome {
         JobOutcome::Done => ("done", None),
-        JobOutcome::Failed => ("failed", Some(JOB_FAILED_ERROR_TEXT)),
+        JobOutcome::Failed => ("failed", Some(failed_reason.unwrap_or(JOB_FAILED_ERROR_TEXT))),
         // §36.3.4 Matt's ruling (#3050 PR 8): a job-bound turn the user
         // stopped via the Stop button now writes `'stopped'` — a real
         // terminal state, no longer silently folded into `'done'` (Reed's
@@ -5432,6 +5445,18 @@ pub(crate) fn settle_recurring_job_outcome(
     job_id: &str,
     outcome: JobOutcome,
 ) -> (&'static str, Option<(i64, i64, bool, String)>) {
+    settle_recurring_job_outcome_with_reason(conn, job_id, outcome, None)
+}
+
+/// #772: `settle_recurring_job_outcome`, with the reason stored in
+/// `last_error` if this failure is the terminal strike. `None` stores
+/// `JOB_FAILED_ERROR_TEXT`.
+pub(crate) fn settle_recurring_job_outcome_with_reason(
+    conn: &rusqlite::Connection,
+    job_id: &str,
+    outcome: JobOutcome,
+    failed_reason: Option<&str>,
+) -> (&'static str, Option<(i64, i64, bool, String)>) {
     match outcome {
         JobOutcome::Stopped => (write_job_terminal_status(conn, job_id, outcome), None),
         JobOutcome::Done => {
@@ -5471,7 +5496,7 @@ pub(crate) fn settle_recurring_job_outcome(
             let write_result = if terminal {
                 conn.execute(
                     "UPDATE agent_jobs SET status = 'failed', consecutive_failures = ?1, finished_at = datetime('now'), updated_at = datetime('now'), last_error = ?2 WHERE id = ?3",
-                    params![new_count, JOB_FAILED_ERROR_TEXT, job_id],
+                    params![new_count, failed_reason.unwrap_or(JOB_FAILED_ERROR_TEXT), job_id],
                 )
             } else if prior_count == 0 {
                 // First failure of a new streak — set last_failed_at too.
@@ -5589,6 +5614,74 @@ pub(crate) fn bell_for_finished_run(
         consent_raised,
         reply_text,
     )
+}
+
+/// The plain sentence the bell carries for a job that could not start. The
+/// raw error names internal ids (job and agent ids), so it is kept on the job
+/// as `last_error` and not shown in the bell.
+const DISPATCH_FAILURE_BELL_BODY: &str = "Pane could not start this job, so it did not run.";
+
+/// #772: the reason kept on a job that could not start: the first non-empty
+/// line of the error, or a fallback when the error has no text.
+fn dispatch_failure_reason(error: &str) -> String {
+    error
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("the job could not start")
+        .to_string()
+}
+
+/// #772: settles a job whose dispatch failed before its turn could start, and
+/// tells the user. Before this, the branch only logged and left the job
+/// `running` forever. It goes through the same two settle functions a failed
+/// run uses: a `once`/`spawn`/`wake` job ends `failed`; a `recurring` or
+/// `heartbeat` job takes one strike on the three-strike ladder and stays
+/// scheduled. The bell is the existing `job_failed` one: keyed
+/// `job_failed:{job_id}:dispatch` for a single-shot job, or the streak's own
+/// key for a repeating one. Its text is `DISPATCH_FAILURE_BELL_BODY`; the real
+/// reason is kept in the job's `last_error` (terminal case) and the log.
+fn record_dispatch_failure<R: tauri::Runtime>(
+    db: &Arc<Mutex<DbConn>>,
+    app: &tauri::AppHandle<R>,
+    job: &ClaimedJob,
+    error: &str,
+) {
+    let reason = dispatch_failure_reason(error);
+    eprintln!("[SCHEDULER] job {} ({}) could not start: {}", job.id, job.kind, reason);
+
+    let chip_target: &str = job.origin_session_id.as_deref().unwrap_or(&job.session_id);
+    let conn = match db.lock() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[SCHEDULER] job {}: failed to acquire db lock to record its dispatch failure: {}", job.id, e);
+            return;
+        }
+    };
+    // A job that never started has a real reason; it goes into the one
+    // terminal write, not the generic provider-error text.
+    let (status, ladder_failure) = if job.kind == "recurring" || job.kind == "heartbeat" {
+        settle_recurring_job_outcome_with_reason(&conn, &job.id, JobOutcome::Failed, Some(&reason))
+    } else {
+        (write_job_terminal_status_with_reason(&conn, &job.id, JobOutcome::Failed, Some(&reason)), None)
+    };
+    drop(conn);
+
+    emit_chip_changed(app, &job.id, chip_target, status);
+    let (attempt, max_attempts, terminal, streak_key) =
+        ladder_failure.unwrap_or_else(|| (1, 1, true, "dispatch".to_string()));
+    crate::notifications::emit_or_update_job_failed_notification(
+        app,
+        &DbState(db.clone()),
+        &job.id,
+        &job.title,
+        &streak_key,
+        attempt,
+        max_attempts,
+        terminal,
+        DISPATCH_FAILURE_BELL_BODY,
+        chip_target,
+    );
 }
 
 #[cfg(test)]
@@ -8407,10 +8500,11 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                 });
             }
             Err(e) => {
-                eprintln!(
-                    "[SCHEDULER] Failed to prepare dispatch for job {}: {} — leaving status=running for manual recovery",
-                    job.id, e
-                );
+                // #772: this used to log and leave the job `running` forever
+                // with no bell. It now settles the job as failed (or one
+                // strike for a repeating job) and raises the failure bell.
+                // `record_dispatch_failure` logs the reason once.
+                record_dispatch_failure(&db, &app, &job, &e);
             }
         }
     }
@@ -13618,6 +13712,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     }
 
 
+
     // ─── #772: a notification for every job run ───
 
     /// Every kind that reports a result raises exactly one finished bell
@@ -13910,6 +14005,197 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         let title: String = conn.query_row("SELECT title FROM notifications WHERE type = 'job_done'", [], |r| r.get(0)).unwrap();
         assert_eq!(title, "Hourly report finished (ran late)");
     }
+
+    /// The bell's plain sentence, spelled out here so changing the production
+    /// string makes these tests fail. The raw error names internal ids, so it
+    /// stays in `last_error`, not in the bell.
+    const DISPATCH_FAILURE_BELL_BODY_772: &str = "Pane could not start this job, so it did not run.";
+
+    /// A job that cannot even start (here: its agent's Ollama connection is
+    /// not configured) used to stay `running` forever with only a log line.
+    /// It now ends `failed` with the reason, and raises one failure bell
+    /// keyed on the job whose body is a plain sentence, not the raw error
+    /// with its internal ids. Mutation: restore the log-only branch, so the
+    /// job stays `running` and no bell exists, which reddens this test.
+    #[tokio::test]
+    async fn test_dispatch_error_fails_the_job_and_raises_one_bell_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772", "ollama", None);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "once", title: "Say hello", brief: "Say hello", agent_id: "no-endpoint-agent-772",
+                project_id: "workspace", cron: None, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+        let job_session_id: String = conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        // The dispatch error is raised inline, before any spawn: no polling.
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let (status, last_error): (String, Option<String>) = conn
+            .query_row("SELECT status, last_error FROM agent_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "failed", "a job that could not start must not stay 'running'");
+        assert!(last_error.unwrap_or_default().contains("No Ollama connection configured"), "the job keeps the reason it failed");
+
+        let (title, body, target_id, idem_key): (String, String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT title, body, target_id, idem_key FROM notifications WHERE type = 'job_failed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("exactly one failure bell must exist");
+        assert_eq!(title, "Say hello failed");
+        assert_eq!(body, DISPATCH_FAILURE_BELL_BODY_772, "the bell is a plain sentence");
+        assert!(!body.contains(&job_id) && !body.contains("no-endpoint-agent-772"), "no internal id in the bell: {:?}", body);
+        assert_eq!(target_id, Some(job_session_id));
+        assert_eq!(idem_key, Some(format!("job_failed:{}:dispatch", job_id)));
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 1, "one bell, nothing else");
+    }
+
+    /// A recurring job whose dispatch fails goes through the same
+    /// three-strike ladder a failed run does: it stays scheduled for the
+    /// first two strikes, and the bell is the one streak row, worded plainly.
+    /// Mutation: treat a dispatch error as terminal for recurring jobs, so
+    /// the status is `failed` after one strike, which reddens this test.
+    #[tokio::test]
+    async fn test_dispatch_error_on_a_recurring_job_counts_as_one_strike_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772b", "ollama", None);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "recurring", title: "Tick", brief: "Tick", agent_id: "no-endpoint-agent-772b",
+                project_id: "workspace", cron: Some("0 9 * * *"), run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let (status, strikes): (String, i64) = conn
+            .query_row("SELECT status, consecutive_failures FROM agent_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "pending", "a recurring job stays scheduled after its first strike");
+        assert_eq!(strikes, 1);
+        let (title, body): (String, String) = conn
+            .query_row("SELECT title, body FROM notifications WHERE type = 'job_failed'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("one failure bell must exist");
+        assert_eq!(
+            title,
+            format!("Tick failed · 1 of 3 — {}", DISPATCH_FAILURE_BELL_BODY_772),
+            "streak wording, as for a failed run, with the plain sentence"
+        );
+        assert_eq!(body, DISPATCH_FAILURE_BELL_BODY_772);
+    }
+
+    /// Creates a log table and a trigger that records every value written to
+    /// `agent_jobs.last_error`, in order, so a test can see the whole write
+    /// sequence and not only the last value.
+    fn log_last_error_writes_772(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE last_error_log_772 (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT);
+             CREATE TRIGGER last_error_log_trg_772 AFTER UPDATE OF last_error ON agent_jobs
+             BEGIN INSERT INTO last_error_log_772 (value) VALUES (NEW.last_error); END;",
+        )
+        .unwrap();
+    }
+
+    fn last_error_writes_772(conn: &Connection) -> Vec<Option<String>> {
+        let mut stmt = conn.prepare("SELECT value FROM last_error_log_772 ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get::<_, Option<String>>(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    /// A one-time job that cannot start has its real reason written ONCE.
+    /// Before, the generic provider-error text was written first and a second
+    /// UPDATE then replaced it, so a failed second write left the misleading
+    /// text. Mutation: write the generic text first and overwrite it (the old
+    /// shape), so the write log holds two values, which reddens this test.
+    #[tokio::test]
+    async fn test_dispatch_error_writes_the_real_reason_once_for_a_one_time_job_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772c", "ollama", None);
+        log_last_error_writes_772(&conn);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "once", title: "Say hello", brief: "Say hello", agent_id: "no-endpoint-agent-772c",
+                project_id: "workspace", cron: None, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let status: String = conn.query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "failed");
+        let writes = last_error_writes_772(&conn);
+        assert_eq!(writes.len(), 1, "last_error is written once, got {:?}", writes);
+        let value = writes[0].clone().unwrap_or_default();
+        assert!(value.contains("No Ollama connection configured"), "the one write is the real reason: {:?}", value);
+        assert!(!value.contains("provider error"), "the generic text is never written: {:?}", value);
+    }
+
+    /// The same for the third strike of a recurring job, which ends `failed`
+    /// through the ladder's own terminal write. Mutation: as above.
+    #[tokio::test]
+    async fn test_dispatch_error_writes_the_real_reason_once_on_the_terminal_strike_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772d", "ollama", None);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "recurring", title: "Tick", brief: "Tick", agent_id: "no-endpoint-agent-772d",
+                project_id: "workspace", cron: Some("0 9 * * *"), run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+        conn.execute("UPDATE agent_jobs SET consecutive_failures = ?1 WHERE id = ?2", params![RUNTIME_MAX_CONSECUTIVE_FAILURES - 1, job_id]).unwrap();
+        log_last_error_writes_772(&conn);
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let status: String = conn.query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "failed", "the last strike ends the job");
+        let writes = last_error_writes_772(&conn);
+        assert_eq!(writes.len(), 1, "last_error is written once, got {:?}", writes);
+        let value = writes[0].clone().unwrap_or_default();
+        assert!(value.contains("No Ollama connection configured"), "the one write is the real reason: {:?}", value);
+    }
+
+    /// The reason kept on the job is the error's first non-empty line; an
+    /// error with no text still gets a fallback, never an empty `last_error`.
+    /// Mutation: return the raw error unchanged, so a multi-line error leaks
+    /// its second line and an empty error stays empty, which reddens this test.
+    #[test]
+    fn test_dispatch_failure_reason_takes_the_first_line_with_a_fallback_772() {
+        assert_eq!(dispatch_failure_reason("first line\nsecond line"), "first line");
+        assert_eq!(dispatch_failure_reason("\n  \n  indented reason \nmore"), "indented reason");
+        assert_eq!(dispatch_failure_reason(""), "the job could not start");
+        assert_eq!(dispatch_failure_reason("   \n \n"), "the job could not start");
+    }
+
 }
 
 
