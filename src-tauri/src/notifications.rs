@@ -89,6 +89,10 @@ struct SupabaseNotificationRow {
 /// of the six existing types) needs.
 pub const NOTIF_TYPE_AGENT_MESSAGE: &str = "agent_message";
 pub const NOTIF_TYPE_JOB_FAILED: &str = "job_failed";
+/// #772: one bell per finished job run, named after the job, never after an
+/// agent. Distinct from `agent_message` so the panel and the tests can tell
+/// a job run from a chat message.
+pub const NOTIF_TYPE_JOB_DONE: &str = "job_done";
 /// §41.5's Refresh bullet / ruling 8 (#553, build PR 3 piece 5): "the
 /// connection becomes `needs_reauth`, one bell notification is raised."
 pub const NOTIF_TYPE_CONNECTION_NEEDS_REAUTH: &str = "connection_needs_reauth";
@@ -312,6 +316,30 @@ pub fn emit_agent_message_notification<R: tauri::Runtime>(
         Some(expires_at.as_str()),
         true, // in-app + OS popup, per §36.7's table
     );
+}
+
+/// #772 (red stub): the `idem_key` of a finished run's bell.
+pub fn job_done_key(_run_id: &str) -> String {
+    String::new()
+}
+
+/// #772 (red stub): the title and body of a finished run's bell.
+pub fn job_done_text(_job_title: &str, _report_first_line: &str, _project_name: &str, _ran_late: bool) -> (String, String) {
+    (String::new(), String::new())
+}
+
+/// #772 (red stub): raises the finished-run bell.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_job_done_notification<R: tauri::Runtime>(
+    _app: &AppHandle<R>,
+    _db: &DbState,
+    _run_id: &str,
+    _job_title: &str,
+    _report: &str,
+    _project_name: &str,
+    _session_id: &str,
+    _ran_late: bool,
+) {
 }
 
 /// §36.7 Ruling 1 (Matt, 2026-10-29) — "one notification per failure
@@ -878,6 +906,117 @@ mod job_failed_streak_tests_3050_pr6 {
             .expect("notification row must exist");
 
         assert_eq!(body, "All done, no images this time. · Aurum");
+    }
+
+    // ─── #772: one bell per finished job run (`job_done`) ───
+
+    /// The words are Pane's own: the job's title and "finished", never an
+    /// agent's name. Mutation: add an agent name to the title → reddens.
+    #[test]
+    fn job_done_text_names_the_job_and_no_agent() {
+        let (title, body) = job_done_text("Say hello", "Hello there.\nSecond line.", "Home", false);
+        assert_eq!(title, "Say hello finished");
+        assert_eq!(body, "Hello there. · Home", "body is the first line of the report plus the project");
+    }
+
+    /// A run that was collapsed from missed windows says so in the title.
+    /// Mutation: ignore `ran_late` → reddens.
+    #[test]
+    fn job_done_text_marks_a_late_run() {
+        let (title, _) = job_done_text("Daily report", "Done.", "Home", true);
+        assert_eq!(title, "Daily report finished (ran late)");
+    }
+
+    /// An empty report still reads as a finished run, and an empty job title
+    /// still reads as a sentence. Mutation: drop either fallback → reddens.
+    #[test]
+    fn job_done_text_handles_empty_report_and_empty_title() {
+        let (title, body) = job_done_text("  ", "   ", "Aurum", false);
+        assert_eq!(title, "Job finished");
+        assert_eq!(body, "Finished with no output · Aurum");
+    }
+
+    /// The key is per run and cannot collide with an `agent_message` key.
+    /// Mutation: key on the job id instead of the run id → reddens (not
+    /// reachable from the string alone, so this pins the prefix and the
+    /// per-run shape).
+    #[test]
+    fn job_done_key_is_per_run_and_distinct_from_agent_message() {
+        assert_eq!(job_done_key("run-1"), "job_done:run-1");
+        assert_ne!(job_done_key("run-1"), job_done_key("run-2"));
+        assert_ne!(job_done_key("run-1"), notification_key("run-1", NotificationScope::OwnSession));
+    }
+
+    fn job_done_rows(db: &DbState) -> i64 {
+        db.0.lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// One run raises one `job_done` row on the job's own session, keyed on
+    /// the run, with the job's name in the title; replaying the same run
+    /// adds nothing; the next run adds exactly one more and the unread
+    /// count rises by exactly one each time. Mutation: remove the dedup
+    /// SELECT → the replay adds a row → reddens; key on the job → the
+    /// second run is skipped → reddens.
+    #[test]
+    fn emit_job_done_notification_is_one_row_per_run() {
+        let db = make_db();
+        let app = make_mock_app_with_notification_plugin();
+        let handle = app.handle();
+
+        emit_job_done_notification(handle, &db, "run-1", "Say hello", "Hello there.", "Home", "job-session-1", false);
+        assert_eq!(job_done_rows(&db), 1, "one run, one row");
+        let (title, target_kind, target_id, idem_key): (String, Option<String>, Option<String>, Option<String>) = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT title, target_kind, target_id, idem_key FROM notifications WHERE type = 'job_done'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Say hello finished");
+        assert_eq!(target_kind.as_deref(), Some("session"));
+        assert_eq!(target_id.as_deref(), Some("job-session-1"), "the click opens the job's own session");
+        assert_eq!(idem_key.as_deref(), Some("job_done:run-1"));
+        assert_eq!(get_unread_count_internal(&db.0.lock().unwrap()).unwrap(), 1);
+
+        emit_job_done_notification(handle, &db, "run-1", "Say hello", "Hello there.", "Home", "job-session-1", false);
+        assert_eq!(job_done_rows(&db), 1, "the same run raised twice must not add a row");
+
+        emit_job_done_notification(handle, &db, "run-2", "Say hello", "Hello again.", "Home", "job-session-1", false);
+        assert_eq!(job_done_rows(&db), 2, "the next run of the same job is a new bell");
+        assert_eq!(get_unread_count_internal(&db.0.lock().unwrap()).unwrap(), 2, "unread rises by exactly one per run");
+    }
+
+    /// The body goes through the same absolute-path rewrite every other
+    /// body does. Mutation: skip the rewrite → reddens.
+    #[test]
+    fn job_done_body_never_contains_absolute_asset_path() {
+        let db = make_db();
+        let app = make_mock_app_with_notification_plugin();
+        let handle = app.handle();
+        emit_job_done_notification(
+            handle,
+            &db,
+            "run-leak",
+            "Lighthouse",
+            "![a lighthouse](/Users/example/Pane/Projects/Aurum/Assets/44d12345-1234-5678-9abc-1234567890ab.png)",
+            "Aurum",
+            "sess-1",
+            false,
+        );
+        let body: String = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM notifications WHERE type = 'job_done'", [], |r| r.get(0))
+            .expect("the row must exist");
+        assert!(!body.contains("/Users/"), "got: {:?}", body);
+        assert!(body.contains("Assets/44d12345-1234-5678-9abc-1234567890ab.png"), "got: {:?}", body);
     }
 }
 
