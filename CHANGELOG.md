@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.94] - 2026-12-10
+
 - internal: make the cancel mid-stream test wait for the first streamed chunk instead of a 40 ms timer (#785)
 - Connections: a consent card now appears in a job's session as soon as the job is blocked, even if you already have that session open, with no need to reload the chat. For every kind of job, the card sits above that run's closing report. (#788)
 - internal: make the scheduler's on-time-claim test independent of the time of day (#785)
