@@ -1,0 +1,11 @@
+{
+  "_note": "The card row raise_consent_request writes, as load_chat_messages returns it (#553, 4c-3). chat.rs consent_card_row_tests_553_4c3 checks a real row matches; messageVisibility.consentCard.test.ts checks the chat loaders keep it. Ids are placeholders: only whether job_id and consent_request_id are set matters.",
+  "id": "msg-card",
+  "thread_id": "sess-job",
+  "role": "assistant",
+  "content": "",
+  "synthetic": true,
+  "continued": false,
+  "job_id": "job-1",
+  "consent_request_id": "req-1"
+}

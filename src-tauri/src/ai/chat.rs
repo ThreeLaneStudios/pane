@@ -7833,6 +7833,8 @@ mod connection_job_gate_tests_553_4a {
     const JG_TOOL_NAME: &str = "save_issue";
     const JG_SESSION: &str = "test-session-job-gate";
     const JG_JOB_ID: &str = "job-jg-1";
+    /// 4c-3: the chat the job was created from. Nothing may be written there.
+    const JG_ORIGIN_SESSION: &str = "test-session-job-origin";
     const ACTS_REFUSAL: &str = "Needs your OK: background jobs are not allowed to act on Linear yet.";
     // 4c-1 (#553, Matt's ruling 6): the tool's own name, not the prefixed pane name.
     const DELETES_REFUSAL: &str = "Needs your OK: save_issue deletes on Linear.";
@@ -7890,6 +7892,25 @@ mod connection_job_gate_tests_553_4a {
         tool_results: Vec<String>,
         service_connections: u64,
         usage: Vec<(String, Option<String>, Option<String>, Option<String>)>,
+        /// 4c-3: every consent request row, oldest first.
+        requests: Vec<JgRequest>,
+        /// 4c-3: (thread, consent_request_id, job_id, synthetic, role) of every card row.
+        cards: Vec<(String, String, Option<String>, i64, String)>,
+        /// 4c-3: rows of any kind in the chat the job was created from.
+        origin_rows: i64,
+        /// 4c-3: how many `pane-consent-changed` events the run sent.
+        consent_events: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct JgRequest {
+        id: String,
+        run_id: String,
+        job_id: String,
+        session_id: Option<String>,
+        pane_name: Option<String>,
+        tool_name: Option<String>,
+        reason: String,
     }
 
     fn jg_job_context() -> Option<serde_json::Value> {
@@ -7903,6 +7924,19 @@ mod connection_job_gate_tests_553_4a {
     /// `jg_run`, plus a hook that runs on the seeded database before the
     /// loop starts (4b: turn the switch on through the real setter).
     async fn jg_run_with(setup: JgSetup<'_>, before_run: impl FnOnce(&rusqlite::Connection)) -> JgOutcome {
+        let seeded = jg_seed(&setup);
+        before_run(&seeded.db.0.lock().unwrap());
+        jg_drive(&seeded, setup.turn_origin, setup.context, setup.openclaw, 1).await
+    }
+
+    /// A seeded database and the mock service's connection counter, so one
+    /// database can be driven through more than one run (4c-3).
+    struct JgSeeded {
+        db: DbState,
+        service_connections: Arc<AtomicU64>,
+    }
+
+    fn jg_seed(setup: &JgSetup<'_>) -> JgSeeded {
         let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
         crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
         let db = DbState::new(conn);
@@ -7930,9 +7964,19 @@ mod connection_job_gate_tests_553_4a {
             )
             .expect("seed tool");
         }
+        JgSeeded { db, service_connections }
+    }
 
-        before_run(&db.0.lock().unwrap());
-
+    /// One run of the real loop on a seeded database. The model asks for the
+    /// connection tool `tool_call_turns` times in a row, then answers.
+    async fn jg_drive(
+        seeded: &JgSeeded,
+        turn_origin: TurnOrigin,
+        context: Option<serde_json::Value>,
+        openclaw: bool,
+        tool_call_turns: u64,
+    ) -> JgOutcome {
+        let db = &seeded.db;
         let call_count = Arc::new(AtomicU64::new(0));
         let call_count_for_mock = call_count.clone();
         let mut server = mockito::Server::new_async().await;
@@ -7942,13 +7986,13 @@ mod connection_job_gate_tests_553_4a {
             .with_header("content-type", "application/x-ndjson")
             .with_chunked_body(move |w| {
                 let n = call_count_for_mock.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
+                if n <= tool_call_turns {
                     w.write_all(jg_tool_call_body().as_bytes())
                 } else {
                     w.write_all(jg_plain_text_body().as_bytes())
                 }
             })
-            .expect(2)
+            .expect(tool_call_turns as usize + 1)
             .create_async()
             .await;
 
@@ -7965,12 +8009,17 @@ mod connection_job_gate_tests_553_4a {
                 done_payloads_for_listener.lock().unwrap().push(payload);
             }
         });
+        let consent_events = Arc::new(AtomicU64::new(0));
+        let consent_events_for_listener = consent_events.clone();
+        app.listen(crate::ai::mcp_consent::CONSENT_CHANGED_EVENT, move |_| {
+            consent_events_for_listener.fetch_add(1, Ordering::SeqCst);
+        });
 
         let inputs = AgentLoopInputs {
             app_handle: app.handle().clone(),
             sid: "test-job-gate".to_string(),
             db_clone: DbState(db.0.clone()),
-            context_clone: setup.context,
+            context_clone: context,
             provider_for_streaming: AiProvider::Ollama { endpoint: endpoint.clone() },
             has_override: false,
             primary_provider: AiProvider::Ollama { endpoint },
@@ -7980,7 +8029,7 @@ mod connection_job_gate_tests_553_4a {
             thread_id: "test-job-gate-thread".to_string(),
             is_compaction: false,
             dispatch_runtime_ref: None,
-            dispatch_runtime_type: if setup.openclaw { "openclaw" } else { "ollama" }.to_string(),
+            dispatch_runtime_type: if openclaw { "openclaw" } else { "ollama" }.to_string(),
             dispatch_agent_id_for_writeback: "test-agent".to_string(),
             dispatch_agent_id_for_done: "test-agent".to_string(),
             dispatch_agent_name_for_done: Some("Test Agent".to_string()),
@@ -7990,8 +8039,8 @@ mod connection_job_gate_tests_553_4a {
             full_messages: vec![jg_test_message("create the Linear issue")],
             tools: vec![],
             own_turn_session_id: JG_SESSION.to_string(),
-            own_turn_is_openclaw: setup.openclaw,
-            turn_origin: setup.turn_origin,
+            own_turn_is_openclaw: openclaw,
+            turn_origin,
             continue_policy: Some(ContinuePolicy { ceiling_remaining: 200 }),
             cancel: Arc::new(AtomicBool::new(false)),
         };
@@ -8009,8 +8058,8 @@ mod connection_job_gate_tests_553_4a {
             .map(|v| v.as_str().unwrap_or_default().to_string())
             .collect();
 
+        let conn = db.0.lock().unwrap();
         let usage = {
-            let conn = db.0.lock().unwrap();
             let mut stmt = conn
                 .prepare("SELECT outcome, job_id, session_id, agent_id FROM connection_usage_log ORDER BY id")
                 .unwrap();
@@ -8021,8 +8070,56 @@ mod connection_job_gate_tests_553_4a {
                 .unwrap();
             rows
         };
+        let requests = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, run_id, job_id, session_id, pane_name, tool_name, reason FROM connection_consent_requests ORDER BY rowid",
+                )
+                .unwrap();
+            let rows: Vec<JgRequest> = stmt
+                .query_map([], |r| {
+                    Ok(JgRequest {
+                        id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        job_id: r.get(2)?,
+                        session_id: r.get(3)?,
+                        pane_name: r.get(4)?,
+                        tool_name: r.get(5)?,
+                        reason: r.get(6)?,
+                    })
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        let cards = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT thread_id, consent_request_id, job_id, synthetic, role FROM chat_messages_local
+                     WHERE consent_request_id IS NOT NULL ORDER BY rowid",
+                )
+                .unwrap();
+            let rows: Vec<(String, String, Option<String>, i64, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        let origin_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1", rusqlite::params![JG_ORIGIN_SESSION], |r| r.get(0))
+            .unwrap();
 
-        JgOutcome { tool_results, service_connections: service_connections.load(Ordering::SeqCst), usage }
+        JgOutcome {
+            tool_results,
+            service_connections: seeded.service_connections.load(Ordering::SeqCst),
+            usage,
+            requests,
+            cards,
+            origin_rows,
+            consent_events: consent_events.load(Ordering::SeqCst),
+        }
     }
 
     fn assert_refused_before_network(out: &JgOutcome, expected: &str) {
@@ -8389,6 +8486,185 @@ mod connection_job_gate_tests_553_4a {
         assert_eq!(out.usage.len(), 1, "one usage row, got: {:?}", out.usage);
         assert_eq!(out.usage[0].1.as_deref(), Some(JG_JOB_ID), "the usage row must carry the job id");
         assert_ne!(out.usage[0].0, "refused", "a reads call in a job is not refused");
+    }
+
+    // ── §41.7, §41.9, build PR 4c-3 (#553): the refusal raises the card ──
+
+    fn jg_run_context(run_id: Option<&str>) -> Option<serde_json::Value> {
+        let mut ctx = serde_json::json!({ "sessionId": JG_SESSION, "dispatchAgentId": "test-agent", "ownJobId": JG_JOB_ID });
+        if let Some(run) = run_id {
+            ctx["ownRunId"] = serde_json::json!(run);
+        }
+        Some(ctx)
+    }
+
+    /// The job, its own session, and the chat it was created from.
+    fn jg_seed_job_and_sessions(conn: &rusqlite::Connection) {
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, is_default, is_active, workspace_path, runtime_type, model, created_at, updated_at)
+             VALUES ('test-agent', 'test-agent', 'test-agent', 0, 1, 'test-agent', 'ollama', 'test-model', datetime('now'), datetime('now'))",
+            [],
+        )
+        .expect("seed agent");
+        for (id, origin) in [(JG_SESSION, "schedule"), (JG_ORIGIN_SESSION, "chat")] {
+            conn.execute(
+                "INSERT INTO chat_sessions (id, project_id, origin, created_at, last_active_at, is_active)
+                 VALUES (?1, 'workspace', ?2, datetime('now'), datetime('now'), 0)",
+                rusqlite::params![id, origin],
+            )
+            .expect("seed session");
+        }
+        conn.execute(
+            "INSERT INTO agent_jobs (id, kind, title, brief, agent_id, project_id, session_id, origin_session_id, cron, next_run_at, status, created_at, updated_at)
+             VALUES (?1, 'recurring', 'Morning brief', 'brief', 'test-agent', 'workspace', ?2, ?3, NULL, datetime('now', '+1 day'), 'running', datetime('now'), datetime('now'))",
+            rusqlite::params![JG_JOB_ID, JG_SESSION, JG_ORIGIN_SESSION],
+        )
+        .expect("seed job");
+    }
+
+    fn jg_setup<'a>(label: &'a str, jobs_may_act: i64, run_id: Option<&str>) -> JgSetup<'a> {
+        JgSetup {
+            label,
+            jobs_may_act,
+            seed_connection_row: true,
+            turn_origin: TurnOrigin::Job,
+            context: jg_run_context(run_id),
+            openclaw: false,
+        }
+    }
+
+    /// A blocked `acts` call raises one request, keyed on the run's own id
+    /// (`ownRunId`), and one card in the job's own session, and nothing in
+    /// the chat the job was created from. The agent's refusal is unchanged.
+    /// Mutation: write the card into the job's `origin_session_id`, or key
+    /// the request on anything but `ownRunId`, and this reddens.
+    #[tokio::test]
+    async fn jg_blocked_acts_call_raises_one_request_and_one_card_in_the_job_session_only() {
+        let out = jg_run_with(jg_setup("acts", 0, Some("run-4c3-1")), jg_seed_job_and_sessions).await;
+        assert_refused_before_network(&out, ACTS_REFUSAL);
+        assert_eq!(out.requests.len(), 1, "one request: {:?}", out.requests);
+        let r = &out.requests[0];
+        assert_eq!(r.run_id, "run-4c3-1", "the request carries this run's own id");
+        assert_eq!(r.job_id, JG_JOB_ID);
+        assert_eq!(r.session_id.as_deref(), Some(JG_SESSION));
+        assert_eq!(r.reason, "jobs_may_act_off");
+        assert_eq!(r.tool_name.as_deref(), Some(JG_TOOL_NAME), "the tool's own name, from the refused tool row");
+        assert_eq!(r.pane_name.as_deref(), Some(JG_PANE_NAME));
+        assert_eq!(
+            out.cards,
+            vec![(JG_SESSION.to_string(), r.id.clone(), Some(JG_JOB_ID.to_string()), 1, "assistant".to_string())],
+            "one card row in the job's own session"
+        );
+        assert_eq!(out.origin_rows, 0, "nothing is written in the chat the job was created from");
+        assert_eq!(out.consent_events, 1, "one pane-consent-changed");
+        assert_eq!(out.usage.len(), 1, "the refusal is still logged once");
+    }
+
+    /// Within one run, a second blocked call on the same connection and
+    /// reason raises no second card.
+    #[tokio::test]
+    async fn jg_second_blocked_call_in_the_same_run_raises_no_second_card() {
+        let setup = jg_setup("acts", 0, Some("run-4c3-1"));
+        let seeded = jg_seed(&setup);
+        jg_seed_job_and_sessions(&seeded.db.0.lock().unwrap());
+        let out = jg_drive(&seeded, TurnOrigin::Job, setup.context.clone(), false, 2).await;
+        assert_eq!(
+            out.tool_results,
+            vec![format!("❌ {}", ACTS_REFUSAL), format!("❌ {}", ACTS_REFUSAL)],
+            "both calls are refused with the same text"
+        );
+        assert_eq!(out.requests.len(), 1, "one request for the run: {:?}", out.requests);
+        assert_eq!(out.cards.len(), 1, "one card for the run");
+        assert_eq!(out.consent_events, 1);
+        assert_eq!(out.usage.len(), 2, "both refusals are logged");
+    }
+
+    /// A second run of the same job raises a new request and card (R7).
+    #[tokio::test]
+    async fn jg_a_second_run_raises_a_new_request_and_card() {
+        let setup = jg_setup("acts", 0, None);
+        let seeded = jg_seed(&setup);
+        jg_seed_job_and_sessions(&seeded.db.0.lock().unwrap());
+        jg_drive(&seeded, TurnOrigin::Job, jg_run_context(Some("run-a")), false, 1).await;
+        let out = jg_drive(&seeded, TurnOrigin::Job, jg_run_context(Some("run-b")), false, 1).await;
+        let runs: Vec<&str> = out.requests.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(runs, vec!["run-a", "run-b"], "one request per run");
+        assert_eq!(out.cards.len(), 2, "one card per run");
+        assert!(out.cards.iter().all(|c| c.0 == JG_SESSION), "both in the job's own session");
+        assert_eq!(out.origin_rows, 0);
+    }
+
+    /// A job turn with no `ownRunId` falls back to the job id as the key:
+    /// fewer cards, never more (§41.7).
+    #[tokio::test]
+    async fn jg_a_run_with_no_run_id_falls_back_to_one_request_per_job() {
+        let setup = jg_setup("acts", 0, None);
+        let seeded = jg_seed(&setup);
+        jg_seed_job_and_sessions(&seeded.db.0.lock().unwrap());
+        jg_drive(&seeded, TurnOrigin::Job, jg_run_context(None), false, 1).await;
+        let out = jg_drive(&seeded, TurnOrigin::Job, jg_run_context(None), false, 1).await;
+        assert_eq!(out.requests.len(), 1, "{:?}", out.requests);
+        assert_eq!(out.requests[0].run_id, JG_JOB_ID);
+        assert_eq!(out.cards.len(), 1);
+    }
+
+    /// A `deletes` call raises a `deletes_in_job` request with the tool's own
+    /// name, and its card.
+    #[tokio::test]
+    async fn jg_blocked_delete_call_raises_a_delete_request_with_the_tools_own_name() {
+        let out = jg_run_with(jg_setup("deletes", 1, Some("run-4c3-1")), jg_seed_job_and_sessions).await;
+        assert_refused_before_network(&out, DELETES_REFUSAL);
+        assert_eq!(out.requests.len(), 1);
+        assert_eq!(out.requests[0].reason, "deletes_in_job");
+        assert_eq!(out.requests[0].tool_name.as_deref(), Some(JG_TOOL_NAME));
+        assert_eq!(out.cards.len(), 1);
+        assert_eq!(out.origin_rows, 0);
+    }
+
+    /// An allowed call raises nothing.
+    #[tokio::test]
+    async fn jg_allowed_call_raises_no_request_and_no_card() {
+        let out = jg_run_with(jg_setup("acts", 1, Some("run-4c3-1")), jg_seed_job_and_sessions).await;
+        assert_allowed_reached_network(&out);
+        assert!(out.requests.is_empty() && out.cards.is_empty(), "{:?} {:?}", out.requests, out.cards);
+        assert_eq!(out.consent_events, 0);
+    }
+
+    /// Fail closed: when the request and card cannot be written (here the
+    /// job's session does not exist), the call is still refused with the
+    /// same text, still logged, and nothing is left half written.
+    /// Mutation: let a write error skip the refusal (`continue` before the
+    /// refusal is pushed), and this reddens.
+    #[tokio::test]
+    async fn a_failed_request_write_still_refuses() {
+        let out = jg_run_with(jg_setup("acts", 0, Some("run-4c3-1")), |_| {}).await;
+        assert_refused_before_network(&out, ACTS_REFUSAL);
+        assert!(out.requests.is_empty(), "the failed write is rolled back: {:?}", out.requests);
+        assert!(out.cards.is_empty());
+        assert_eq!(out.consent_events, 0);
+        assert_eq!(out.usage.len(), 1, "the refusal is still logged");
+        assert_eq!(out.usage[0].0, "refused");
+    }
+
+    /// Only the user changes the switch: a refusal that raises a card
+    /// leaves `jobs_may_act` off, so the next run is refused again.
+    #[tokio::test]
+    async fn jg_raising_a_card_never_turns_the_switch_on() {
+        let setup = jg_setup("acts", 0, None);
+        let seeded = jg_seed(&setup);
+        jg_seed_job_and_sessions(&seeded.db.0.lock().unwrap());
+        jg_drive(&seeded, TurnOrigin::Job, jg_run_context(Some("run-a")), false, 1).await;
+        let switch: i64 = seeded
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT jobs_may_act FROM connections WHERE id = 'conn-jg'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(switch, 0);
+        let out = jg_drive(&seeded, TurnOrigin::Job, jg_run_context(Some("run-b")), false, 1).await;
+        assert_eq!(out.tool_results, vec![format!("❌ {}", ACTS_REFUSAL)], "the next run is refused again");
+        assert_eq!(out.service_connections, 0);
     }
 }
 
@@ -21541,6 +21817,108 @@ mod tests_3036_pr3_token_budget {
     }
 }
 
+
+// ── §41.9, build PR 4c-3 (#553): the card row the job gate writes ──
+//
+// Carried item (c) from Kitteh's audit of #784: a card row must reach the
+// chat. The chat's two loaders hide a synthetic row with no `job_id`
+// (`messageVisibility.ts`, `isHiddenSyntheticRow`). These tests write a
+// card through the real writer and read it back through the real loaders,
+// and pin its shape to the fixture the frontend test feeds to
+// `isVisibleLoadedMessage`.
+#[cfg(test)]
+mod consent_card_row_tests_553_4c3 {
+    use super::*;
+    use tauri::Manager;
+
+    const FIXTURE: &str = include_str!("../../../src/lib/services/consentCardRow.fixture.json");
+
+    fn card_db() -> (rusqlite::Connection, String) {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act) \
+             VALUES ('conn-card', 'Linear', 'linear', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            [],
+        )
+        .expect("seed connection");
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, origin, created_at, last_active_at, is_active) \
+             VALUES ('sess-job', 'workspace', 'schedule', datetime('now'), datetime('now'), 0)",
+            [],
+        )
+        .expect("seed session");
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at) \
+             VALUES ('msg-1', 'workspace', 'sess-job', 'user', 'make the summary', '2000-01-01 00:00:00')",
+            [],
+        )
+        .expect("seed message");
+        let request_id = crate::ai::mcp_consent::write_consent_request_and_card(
+            &conn,
+            &crate::ai::mcp_consent::RefusedJobCall {
+                run_id: Some("run-1"),
+                job_id: "job-1",
+                connection_id: "conn-card",
+                session_id: "sess-job",
+                pane_name: "linear__save_issue",
+                tool_name: "save_issue",
+                reason: crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+            },
+        )
+        .expect("write")
+        .expect("a new request and card");
+        (conn, request_id)
+    }
+
+    /// The real card row, read by the one frontend-facing history command,
+    /// has the fixture's shape: synthetic WITH the job id, so the chat's
+    /// loaders keep it. Mutation: write the card with no `job_id`, and this
+    /// reddens.
+    #[test]
+    fn a_raised_card_row_reaches_the_chat_loader_in_the_fixture_shape() {
+        let fixture: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture parses");
+        let (conn, request_id) = card_db();
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let rows = load_chat_messages("sess-job".to_string(), None, None, None, app.state::<DbState>()).expect("load");
+        let card = rows
+            .iter()
+            .find(|m| m["consent_request_id"] == serde_json::json!(request_id))
+            .expect("the card row is loaded for the chat");
+        for key in ["role", "content", "synthetic", "continued"] {
+            assert_eq!(card[key], fixture[key], "card row {} must match the fixture the frontend test uses", key);
+        }
+        for key in ["job_id", "consent_request_id"] {
+            assert!(fixture[key].is_string(), "the fixture sets {}", key);
+            assert!(card[key].is_string(), "the real card row sets {}: {:?}", key, card);
+        }
+        assert_eq!(card["job_id"], serde_json::json!("job-1"), "the card row carries the job's own id");
+    }
+
+    /// The same real row never reaches a model: the job-turn history leaves
+    /// it out, and so does the filter on history the frontend sends back.
+    #[test]
+    fn a_raised_card_row_stays_out_of_every_model_context() {
+        let (conn, _request_id) = card_db();
+        let card_id: String = conn
+            .query_row("SELECT id FROM chat_messages_local WHERE consent_request_id IS NOT NULL", [], |r| r.get(0))
+            .expect("one card row");
+        let history = crate::ai::scheduler::fetch_session_history_for_job_turn(&conn, "sess-job").expect("history");
+        let ids: Vec<&str> = history.iter().filter_map(|m| m.id.as_deref()).collect();
+        assert_eq!(ids, vec!["msg-1"], "the card row is not part of a job turn's history");
+        let sent = vec![ChatMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: Some(card_id),
+        }];
+        assert!(drop_consent_card_rows(&conn, sent).expect("filter").is_empty(), "an interactive turn drops it too");
+    }
+}
 
 // ── §41.9, build PR 4c-2 (#553): card rows never enter a model's context ──
 //
