@@ -89,6 +89,10 @@ struct SupabaseNotificationRow {
 /// of the six existing types) needs.
 pub const NOTIF_TYPE_AGENT_MESSAGE: &str = "agent_message";
 pub const NOTIF_TYPE_JOB_FAILED: &str = "job_failed";
+/// #772: one bell per finished job run, named after the job, never after an
+/// agent. Distinct from `agent_message` so the panel and the tests can tell
+/// a job run from a chat message.
+pub const NOTIF_TYPE_JOB_DONE: &str = "job_done";
 /// §41.5's Refresh bullet / ruling 8 (#553, build PR 3 piece 5): "the
 /// connection becomes `needs_reauth`, one bell notification is raised."
 pub const NOTIF_TYPE_CONNECTION_NEEDS_REAUTH: &str = "connection_needs_reauth";
@@ -197,9 +201,16 @@ fn process_notification<R: tauri::Runtime>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationScope {
     /// The firing's own session — today's bare `agent_message:{id}` key.
+    // #772: job runs now raise `job_done` (keyed on the run id), so nothing
+    // outside tests builds this key. It stays, with its tests, as the shape
+    // of the rows already stored in users' notification tables.
+    #[allow(dead_code)]
     OwnSession,
     /// A job's origin session (the chat session that scheduled the job) —
     /// today's `agent_message:{id}-origin` suffixed key.
+    // #772: the origin bell is dropped (one bell per run, on the job's own
+    // session). Same reason as `OwnSession` for keeping the variant.
+    #[allow(dead_code)]
     Origin,
     /// C45 (#3155): OC's own background pickup of a non-job session's
     /// activity (§36.6) — a genuinely different namespace from the
@@ -241,10 +252,9 @@ pub fn notification_key(firing_id: &str, scope: NotificationScope) -> String {
 /// ingested message, matching §36.7's table exactly. Dedup follows the
 /// established convention (`emit_due_notification`'s own doc comment:
 /// "Caller is responsible for the SELECT-before-INSERT dedup check") —
-/// checked here, inline, rather than pushed out to each of the call sites
-/// (`ai::scheduler`'s own-session/origin report-back hooks, the reminder
-/// firing, and `ai::scheduler`'s OC-pickup path), so all of them get the
-/// guarantee from one place.
+/// checked here, inline, rather than pushed out to the caller. Since #772 the
+/// only caller is `ai::scheduler`'s OC-pickup path (`run_oc_background_pickup`);
+/// job runs raise `job_done` through `emit_job_done_notification` instead.
 pub fn emit_agent_message_notification<R: tauri::Runtime>(
     app: &AppHandle<R>,
     db: &DbState,
@@ -311,6 +321,103 @@ pub fn emit_agent_message_notification<R: tauri::Runtime>(
         Some(idem_key.as_str()),
         Some(expires_at.as_str()),
         true, // in-app + OS popup, per §36.7's table
+    );
+}
+
+/// #772: the `idem_key` of a finished run's bell. Keyed on the RUN (the id
+/// `claim_due_jobs` mints at each claim, #553 build PR 4c-1), so a run that
+/// reaches the emit twice finds the key and skips, while the next run of the
+/// same recurring job gets a fresh key and a fresh bell.
+pub fn job_done_key(run_id: &str) -> String {
+    format!("job_done:{}", run_id)
+}
+
+/// #772: the title and body of a finished run's bell. Pane's own words: the
+/// job's title and "finished", never an agent's name. `ran_late` marks the
+/// one catch-up run that collapsed at least one skipped firing. The body
+/// is the first line of the report and the project, or "Finished with no
+/// output" when the report is empty.
+pub fn job_done_text(job_title: &str, report_first_line: &str, project_name: &str, ran_late: bool) -> (String, String) {
+    let name = job_title.trim();
+    let name = if name.is_empty() { "Job" } else { name };
+    let title = if ran_late {
+        format!("{} finished (ran late)", name)
+    } else {
+        format!("{} finished", name)
+    };
+    let first_line = report_first_line.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let body = if first_line.is_empty() {
+        format!("Finished with no output · {}", project_name)
+    } else {
+        format!("{} · {}", first_line, project_name)
+    };
+    (title, body)
+}
+
+/// #772: raises the one bell for a finished job run. The click target is the
+/// job's own session (`target_kind = 'session'`), which the panel already
+/// routes; it opens at the latest message. Dedup is a SELECT-before-INSERT
+/// on the run's key, the same as `emit_agent_message_notification`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_job_done_notification<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &DbState,
+    run_id: &str,
+    job_title: &str,
+    report: &str,
+    project_name: &str,
+    session_id: &str,
+    ran_late: bool,
+) {
+    eprintln!("[notifications] job_done: run={} session={} ran_late={}", run_id, session_id, ran_late);
+    let idem_key = job_done_key(run_id);
+
+    let already_exists = match db.0.lock() {
+        Ok(conn) => conn
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE idem_key = ?1",
+                params![idem_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0,
+        Err(e) => {
+            eprintln!("[notifications] emit_job_done_notification: lock failed on dedup check: {}", e);
+            false
+        }
+    };
+    if already_exists {
+        eprintln!("[notifications] job_done idem_key={} already recorded, skipping duplicate emit", idem_key);
+        return;
+    }
+
+    let (title, raw_body) = job_done_text(job_title, report, project_name, ran_late);
+    // Same defense-in-depth as `emit_agent_message_notification` (#3178): a
+    // report can echo an absolute asset path, and no notification body may
+    // carry one.
+    let (body, stripped) = crate::ai::image_gen::relativize_absolute_asset_paths(&raw_body);
+    if stripped > 0 {
+        eprintln!(
+            "[notifications] emit_job_done_notification: stripped {} absolute asset path(s) from notification body (#3178 defense-in-depth)",
+            stripped
+        );
+    }
+    let expires_at = (Local::now() + Duration::days(7))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    process_notification(
+        app,
+        db,
+        NOTIF_TYPE_JOB_DONE,
+        &title,
+        &body,
+        "system",
+        Some("session"),
+        Some(session_id),
+        Some(idem_key.as_str()),
+        Some(expires_at.as_str()),
+        true, // in-app + OS pop-up, like every other job bell
     );
 }
 
@@ -878,6 +985,117 @@ mod job_failed_streak_tests_3050_pr6 {
             .expect("notification row must exist");
 
         assert_eq!(body, "All done, no images this time. · Aurum");
+    }
+
+    // ─── #772: one bell per finished job run (`job_done`) ───
+
+    /// The words are Pane's own: the job's title and "finished", never an
+    /// agent's name. Mutation: add an agent name to the title → reddens.
+    #[test]
+    fn job_done_text_names_the_job_and_no_agent() {
+        let (title, body) = job_done_text("Say hello", "Hello there.\nSecond line.", "Home", false);
+        assert_eq!(title, "Say hello finished");
+        assert_eq!(body, "Hello there. · Home", "body is the first line of the report plus the project");
+    }
+
+    /// A catch-up run that collapsed a skipped firing says so in the title.
+    /// Mutation: ignore `ran_late` → reddens.
+    #[test]
+    fn job_done_text_marks_a_late_run() {
+        let (title, _) = job_done_text("Daily report", "Done.", "Home", true);
+        assert_eq!(title, "Daily report finished (ran late)");
+    }
+
+    /// An empty report still reads as a finished run, and an empty job title
+    /// still reads as a sentence. Mutation: drop either fallback → reddens.
+    #[test]
+    fn job_done_text_handles_empty_report_and_empty_title() {
+        let (title, body) = job_done_text("  ", "   ", "Aurum", false);
+        assert_eq!(title, "Job finished");
+        assert_eq!(body, "Finished with no output · Aurum");
+    }
+
+    /// The key is per run and cannot collide with an `agent_message` key.
+    /// Mutation: key on the job id instead of the run id → reddens (not
+    /// reachable from the string alone, so this pins the prefix and the
+    /// per-run shape).
+    #[test]
+    fn job_done_key_is_per_run_and_distinct_from_agent_message() {
+        assert_eq!(job_done_key("run-1"), "job_done:run-1");
+        assert_ne!(job_done_key("run-1"), job_done_key("run-2"));
+        assert_ne!(job_done_key("run-1"), notification_key("run-1", NotificationScope::OwnSession));
+    }
+
+    fn job_done_rows(db: &DbState) -> i64 {
+        db.0.lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// One run raises one `job_done` row on the job's own session, keyed on
+    /// the run, with the job's name in the title; replaying the same run
+    /// adds nothing; the next run adds exactly one more and the unread
+    /// count rises by exactly one each time. Mutation: remove the dedup
+    /// SELECT → the replay adds a row → reddens; key on the job → the
+    /// second run is skipped → reddens.
+    #[test]
+    fn emit_job_done_notification_is_one_row_per_run() {
+        let db = make_db();
+        let app = make_mock_app_with_notification_plugin();
+        let handle = app.handle();
+
+        emit_job_done_notification(handle, &db, "run-1", "Say hello", "Hello there.", "Home", "job-session-1", false);
+        assert_eq!(job_done_rows(&db), 1, "one run, one row");
+        let (title, target_kind, target_id, idem_key): (String, Option<String>, Option<String>, Option<String>) = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT title, target_kind, target_id, idem_key FROM notifications WHERE type = 'job_done'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Say hello finished");
+        assert_eq!(target_kind.as_deref(), Some("session"));
+        assert_eq!(target_id.as_deref(), Some("job-session-1"), "the click opens the job's own session");
+        assert_eq!(idem_key.as_deref(), Some("job_done:run-1"));
+        assert_eq!(get_unread_count_internal(&db.0.lock().unwrap()).unwrap(), 1);
+
+        emit_job_done_notification(handle, &db, "run-1", "Say hello", "Hello there.", "Home", "job-session-1", false);
+        assert_eq!(job_done_rows(&db), 1, "the same run raised twice must not add a row");
+
+        emit_job_done_notification(handle, &db, "run-2", "Say hello", "Hello again.", "Home", "job-session-1", false);
+        assert_eq!(job_done_rows(&db), 2, "the next run of the same job is a new bell");
+        assert_eq!(get_unread_count_internal(&db.0.lock().unwrap()).unwrap(), 2, "unread rises by exactly one per run");
+    }
+
+    /// The body goes through the same absolute-path rewrite every other
+    /// body does. Mutation: skip the rewrite → reddens.
+    #[test]
+    fn job_done_body_never_contains_absolute_asset_path() {
+        let db = make_db();
+        let app = make_mock_app_with_notification_plugin();
+        let handle = app.handle();
+        emit_job_done_notification(
+            handle,
+            &db,
+            "run-leak",
+            "Lighthouse",
+            "![a lighthouse](/Users/example/Pane/Projects/Aurum/Assets/44d12345-1234-5678-9abc-1234567890ab.png)",
+            "Aurum",
+            "sess-1",
+            false,
+        );
+        let body: String = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM notifications WHERE type = 'job_done'", [], |r| r.get(0))
+            .expect("the row must exist");
+        assert!(!body.contains("/Users/"), "got: {:?}", body);
+        assert!(body.contains("Assets/44d12345-1234-5678-9abc-1234567890ab.png"), "got: {:?}", body);
     }
 }
 
