@@ -5487,6 +5487,13 @@ pub(crate) fn settle_recurring_job_outcome(
     }
 }
 
+/// #772 (stub for the red test commit): the reason kept for a job that could
+/// not start. Not the real rule yet.
+#[allow(dead_code)]
+fn dispatch_failure_reason(error: &str) -> String {
+    error.to_string()
+}
+
 #[cfg(test)]
 mod write_job_terminal_status_tests_3050_pr8 {
     use super::*;
@@ -13713,6 +13720,115 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
                 .unwrap();
             assert_eq!(title, "Morning brief", "kind={} job session must be titled after the job", kind);
         }
+    }
+
+
+    /// The bell's plain sentence, spelled out here so changing the production
+    /// string makes these tests fail. The raw error names internal ids, so it
+    /// stays in `last_error`, not in the bell.
+    const DISPATCH_FAILURE_BELL_BODY_772: &str = "Pane could not start this job, so it did not run.";
+
+    /// A job that cannot even start (here: its agent's Ollama connection is
+    /// not configured) used to stay `running` forever with only a log line.
+    /// It now ends `failed` with the reason, and raises one failure bell
+    /// keyed on the job whose body is a plain sentence, not the raw error
+    /// with its internal ids. Mutation: restore the log-only branch, so the
+    /// job stays `running` and no bell exists, which reddens this test.
+    #[tokio::test]
+    async fn test_dispatch_error_fails_the_job_and_raises_one_bell_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772", "ollama", None);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "once", title: "Say hello", brief: "Say hello", agent_id: "no-endpoint-agent-772",
+                project_id: "workspace", cron: None, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+        let job_session_id: String = conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        // The dispatch error is raised inline, before any spawn: no polling.
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let (status, last_error): (String, Option<String>) = conn
+            .query_row("SELECT status, last_error FROM agent_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "failed", "a job that could not start must not stay 'running'");
+        assert!(last_error.unwrap_or_default().contains("No Ollama connection configured"), "the job keeps the reason it failed");
+
+        let (title, body, target_id, idem_key): (String, String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT title, body, target_id, idem_key FROM notifications WHERE type = 'job_failed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("exactly one failure bell must exist");
+        assert_eq!(title, "Say hello failed");
+        assert_eq!(body, DISPATCH_FAILURE_BELL_BODY_772, "the bell is a plain sentence");
+        assert!(!body.contains(&job_id) && !body.contains("no-endpoint-agent-772"), "no internal id in the bell: {:?}", body);
+        assert_eq!(target_id, Some(job_session_id));
+        assert_eq!(idem_key, Some(format!("job_failed:{}:dispatch", job_id)));
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 1, "one bell, nothing else");
+    }
+
+    /// A recurring job whose dispatch fails goes through the same
+    /// three-strike ladder a failed run does: it stays scheduled for the
+    /// first two strikes, and the bell is the one streak row, worded plainly.
+    /// Mutation: treat a dispatch error as terminal for recurring jobs, so
+    /// the status is `failed` after one strike, which reddens this test.
+    #[tokio::test]
+    async fn test_dispatch_error_on_a_recurring_job_counts_as_one_strike_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772b", "ollama", None);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "recurring", title: "Tick", brief: "Tick", agent_id: "no-endpoint-agent-772b",
+                project_id: "workspace", cron: Some("0 9 * * *"), run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let (status, strikes): (String, i64) = conn
+            .query_row("SELECT status, consecutive_failures FROM agent_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "pending", "a recurring job stays scheduled after its first strike");
+        assert_eq!(strikes, 1);
+        let (title, body): (String, String) = conn
+            .query_row("SELECT title, body FROM notifications WHERE type = 'job_failed'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("one failure bell must exist");
+        assert_eq!(
+            title,
+            format!("Tick failed · 1 of 3 — {}", DISPATCH_FAILURE_BELL_BODY_772),
+            "streak wording, as for a failed run, with the plain sentence"
+        );
+        assert_eq!(body, DISPATCH_FAILURE_BELL_BODY_772);
+    }
+
+    /// The reason kept on the job is the error's first non-empty line; an
+    /// error with no text still gets a fallback, never an empty `last_error`.
+    /// Mutation: return the raw error unchanged, so a multi-line error leaks
+    /// its second line and an empty error stays empty, which reddens this test.
+    #[test]
+    fn test_dispatch_failure_reason_takes_the_first_line_with_a_fallback_772() {
+        assert_eq!(dispatch_failure_reason("first line\nsecond line"), "first line");
+        assert_eq!(dispatch_failure_reason("\n  \n  indented reason \nmore"), "indented reason");
+        assert_eq!(dispatch_failure_reason(""), "the job could not start");
+        assert_eq!(dispatch_failure_reason("   \n \n"), "the job could not start");
     }
 
 }
