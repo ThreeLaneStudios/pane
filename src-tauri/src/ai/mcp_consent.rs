@@ -263,7 +263,8 @@ pub fn write_consent_request_and_card(conn: &Connection, call: &RefusedJobCall<'
 /// Called by the job gate's refusal branch (`chat.rs`, `run_agent_loop`)
 /// after the usage-log write (§41.7, §41.9, build PR 4c-3, #553). Writes the
 /// request and its card through `write_consent_request_and_card` and, only
-/// when they are new, tells every card on screen to re-read and rings the
+/// when they are new, tells every card on screen to re-read, tells the job's
+/// session to re-read when it is open on screen (#788), and rings the
 /// request's one bell (build PR 4d, `emit_connection_consent_notification`).
 /// A bell that cannot be rung is logged and does not undo the request. It never
 /// touches `jobs_may_act`: only the user changes the switch. A refusal
@@ -304,6 +305,14 @@ pub fn raise_consent_request<R: tauri::Runtime>(
     };
     if let Some(request_id) = raised.as_deref() {
         emit_consent_changed(app, request_id, call.connection_id);
+        // A new card row is in the job's own session. A session that is open
+        // on screen does not re-read on its own, so it gets the same "a row
+        // was inserted" signal a job's report does (#788). Only a row that
+        // was written gets here; a closed session shows the card when it is
+        // opened.
+        if crate::ai::chat::is_session_open(call.session_id) {
+            crate::ai::scheduler::emit_chip_changed(app, call.job_id, call.session_id, "inserted");
+        }
     }
     if let (Some(request_id), Some(card)) = (raised.as_deref(), bell) {
         crate::notifications::emit_connection_consent_notification(
