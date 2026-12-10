@@ -9359,11 +9359,15 @@ mod scheduler_v2_tests {
         seed_agent(&conn, "agent-1", "anthropic", None);
         let sid = seed_job_session(&conn, "agent-1", "schedule");
 
-        // Due a minute ago, hourly cron — a normal, on-time tick, not a
-        // collapse: the recomputed "would-be-next" from the old next_run_at
-        // is still in the future relative to now.
+        // Due a minute ago — a normal, on-time tick, not a collapse: the
+        // recomputed "would-be-next" from the old next_run_at is still in the
+        // future relative to now. The cron fires once a day at the hour twelve
+        // hours from now, so that firing is always 11 to 13 hours ahead. An
+        // hourly cron would be "missed" when this test runs in minute 0 of an
+        // hour (#785).
         let one_minute_ago = format_stored_datetime(&(Utc::now() - chrono::Duration::minutes(1)));
-        seed_job_row(&conn, "job-ontime", "recurring", "agent-1", &sid, Some("0 * * * *"), &one_minute_ago, 0);
+        let ontime_cron = format!("0 {} * * *", (Local::now() + chrono::Duration::hours(12)).hour());
+        seed_job_row(&conn, "job-ontime", "recurring", "agent-1", &sid, Some(&ontime_cron), &one_minute_ago, 0);
 
         let claimed = claim_due_jobs(&conn, 10).unwrap();
         assert_eq!(claimed.len(), 1);
@@ -9383,11 +9387,14 @@ mod scheduler_v2_tests {
     }
 
     #[test]
-    fn test_is_missed_hourly_cron_due_one_minute_ago_is_not_missed_785() {
+    fn test_is_missed_hourly_cron_due_one_minute_ago_in_minute_zero_is_missed_785() {
         let now = pinned_minute_zero();
+        // The old on-time test assumed this was not missed. In minute 0 of an
+        // hour the next firing after `now - 1 minute` is the top of this hour,
+        // already due, so an hourly cron seed is not an on-time tick there.
         assert!(
-            !is_missed("0 * * * *", now - chrono::Duration::minutes(1), now),
-            "an hourly cron due one minute ago is an on-time tick"
+            is_missed("0 * * * *", now - chrono::Duration::minutes(1), now),
+            "in minute 0 of an hour, an hourly cron due one minute ago has its next firing already due"
         );
     }
 
