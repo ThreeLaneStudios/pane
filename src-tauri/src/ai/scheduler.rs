@@ -13821,8 +13821,8 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert!(!run_raised_consent_request(&conn, "run-B"), "another run of the same job did not raise it");
         assert_eq!(
             bell_for_finished_run(&conn, "once", JobOutcome::Done, "run-A", &session_id, "Report."),
-            None,
-            "the run that raised a consent request raises no finished bell"
+            Some(JobRunBell::Finished),
+            "no consent bell exists yet (#553 build PR 4d), so a run that raised a consent request still gets its finished bell"
         );
         assert_eq!(
             bell_for_finished_run(&conn, "once", JobOutcome::Done, "run-B", &session_id, "Report."),
