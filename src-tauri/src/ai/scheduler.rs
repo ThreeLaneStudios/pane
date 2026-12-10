@@ -5341,9 +5341,22 @@ pub(crate) fn write_job_terminal_status(
     job_id: &str,
     outcome: JobOutcome,
 ) -> &'static str {
+    write_job_terminal_status_with_reason(conn, job_id, outcome, None)
+}
+
+/// #772: `write_job_terminal_status`, with the reason to store in `last_error`
+/// for a `Failed` outcome. `None` stores `JOB_FAILED_ERROR_TEXT`. The reason is
+/// part of the one terminal UPDATE, so there is never a moment (or a failed
+/// second write) where the generic text stands in for a known reason.
+pub(crate) fn write_job_terminal_status_with_reason(
+    conn: &rusqlite::Connection,
+    job_id: &str,
+    outcome: JobOutcome,
+    failed_reason: Option<&str>,
+) -> &'static str {
     let (status, last_error): (&str, Option<&str>) = match outcome {
         JobOutcome::Done => ("done", None),
-        JobOutcome::Failed => ("failed", Some(JOB_FAILED_ERROR_TEXT)),
+        JobOutcome::Failed => ("failed", Some(failed_reason.unwrap_or(JOB_FAILED_ERROR_TEXT))),
         // §36.3.4 Matt's ruling (#3050 PR 8): a job-bound turn the user
         // stopped via the Stop button now writes `'stopped'` — a real
         // terminal state, no longer silently folded into `'done'` (Reed's
@@ -5417,6 +5430,18 @@ pub(crate) fn settle_recurring_job_outcome(
     job_id: &str,
     outcome: JobOutcome,
 ) -> (&'static str, Option<(i64, i64, bool, String)>) {
+    settle_recurring_job_outcome_with_reason(conn, job_id, outcome, None)
+}
+
+/// #772: `settle_recurring_job_outcome`, with the reason stored in
+/// `last_error` if this failure is the terminal strike. `None` stores
+/// `JOB_FAILED_ERROR_TEXT`.
+pub(crate) fn settle_recurring_job_outcome_with_reason(
+    conn: &rusqlite::Connection,
+    job_id: &str,
+    outcome: JobOutcome,
+    failed_reason: Option<&str>,
+) -> (&'static str, Option<(i64, i64, bool, String)>) {
     match outcome {
         JobOutcome::Stopped => (write_job_terminal_status(conn, job_id, outcome), None),
         JobOutcome::Done => {
@@ -5456,7 +5481,7 @@ pub(crate) fn settle_recurring_job_outcome(
             let write_result = if terminal {
                 conn.execute(
                     "UPDATE agent_jobs SET status = 'failed', consecutive_failures = ?1, finished_at = datetime('now'), updated_at = datetime('now'), last_error = ?2 WHERE id = ?3",
-                    params![new_count, JOB_FAILED_ERROR_TEXT, job_id],
+                    params![new_count, failed_reason.unwrap_or(JOB_FAILED_ERROR_TEXT), job_id],
                 )
             } else if prior_count == 0 {
                 // First failure of a new streak — set last_failed_at too.
@@ -5529,21 +5554,13 @@ fn record_dispatch_failure<R: tauri::Runtime>(
             return;
         }
     };
+    // A job that never started has a real reason; it goes into the one
+    // terminal write, not the generic provider-error text.
     let (status, ladder_failure) = if job.kind == "recurring" || job.kind == "heartbeat" {
-        settle_recurring_job_outcome(&conn, &job.id, JobOutcome::Failed)
+        settle_recurring_job_outcome_with_reason(&conn, &job.id, JobOutcome::Failed, Some(&reason))
     } else {
-        (write_job_terminal_status(&conn, &job.id, JobOutcome::Failed), None)
+        (write_job_terminal_status_with_reason(&conn, &job.id, JobOutcome::Failed, Some(&reason)), None)
     };
-    if status == "failed" {
-        // The terminal write stores the generic provider-error text; a job
-        // that never started has a real reason, so keep that instead.
-        if let Err(e) = conn.execute(
-            "UPDATE agent_jobs SET last_error = ?1 WHERE id = ?2",
-            params![reason, job.id],
-        ) {
-            eprintln!("[SCHEDULER] job {}: failed to store its dispatch error: {}", job.id, e);
-        }
-    }
     drop(conn);
 
     emit_chip_changed(app, &job.id, chip_target, status);
@@ -8538,7 +8555,7 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                 // #772: this used to log and leave the job `running` forever
                 // with no bell. It now settles the job as failed (or one
                 // strike for a repeating job) and raises the failure bell.
-                eprintln!("[SCHEDULER] Failed to prepare dispatch for job {}: {}", job.id, e);
+                // `record_dispatch_failure` logs the reason once.
                 record_dispatch_failure(&db, &app, &job, &e);
             }
         }
