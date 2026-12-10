@@ -1382,6 +1382,13 @@ pub fn run() {
             ai::mcp_connections::connection_rename,
             ai::mcp_connections::connection_set_enabled,
             ai::mcp_connections::connection_set_jobs_may_act,
+            // The consent card's commands (§41.9, build PR 4c-2, #553).
+            // Frontend-invoked only; a source-derived test in
+            // mcp_connections.rs pins that tool dispatch names none of them.
+            ai::mcp_consent::consent_card_get,
+            ai::mcp_consent::consent_request_allow,
+            ai::mcp_consent::consent_request_dismiss,
+            ai::mcp_consent::consent_run_job_again,
             ai::mcp_connections::connection_check_address_origin,
             ai::mcp_connections::connection_edit_address,
             ai::mcp_connections::connection_delete,

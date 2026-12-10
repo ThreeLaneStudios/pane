@@ -2507,8 +2507,19 @@ mod tests {
     fn no_tool_dispatch_file_or_tool_names_a_jobs_may_act_writer() {
         let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
         // `connection_set_jobs_may_act` contains `set_jobs_may_act`, so one
-        // needle covers both, and the other three are the 4c commands.
-        let forbidden = ["set_jobs_may_act", "consent_request_allow", "consent_request_dismiss", "consent_run_job_again"];
+        // needle covers both. Then the card's four commands (build PR 4c-2)
+        // and the function behind each one.
+        let forbidden = [
+            "set_jobs_may_act",
+            "consent_card_get",
+            "consent_request_allow",
+            "consent_request_dismiss",
+            "consent_run_job_again",
+            "consent_card_for",
+            "allow_consent_request",
+            "dismiss_consent_request",
+            "run_job_again_for_request",
+        ];
         let dispatch_files = ["tools.rs", "chat.rs", "scheduler.rs", "mcp_transport.rs", "mcp_oauth.rs"];
         let mut violations: Vec<String> = Vec::new();
         let mut checked = 0;
@@ -2544,6 +2555,155 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The production files the crate compiles only under `cfg(test)`
+    /// (declared `#[cfg(test)] mod x;` in `lib.rs` or `ai/mod.rs`), so a
+    /// source scan does not mistake a test file's SQL for production code.
+    fn test_only_files(src_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for (decl, dir) in [(src_dir.join("lib.rs"), src_dir.to_path_buf()), (src_dir.join("ai").join("mod.rs"), src_dir.join("ai"))] {
+            let text = std::fs::read_to_string(&decl).unwrap_or_else(|e| panic!("cannot read {}: {}", decl.display(), e));
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            for (i, line) in lines.iter().enumerate() {
+                if *line != "#[cfg(test)]" {
+                    continue;
+                }
+                for next in lines.iter().skip(i + 1).take(3) {
+                    if let Some(rest) = next.strip_prefix("mod ") {
+                        if let Some(name) = rest.split(';').next().filter(|_| rest.contains(';')) {
+                            out.push(dir.join(format!("{}.rs", name.trim())));
+                            out.push(dir.join(name.trim()));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn production_files() -> Vec<(String, String)> {
+        let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
+        let mut files = Vec::new();
+        rs_files_under(&src_dir, &mut files);
+        let test_only = test_only_files(&src_dir);
+        assert!(
+            test_only.iter().any(|p| p.ends_with("migration_tests.rs")),
+            "the test-only file list must find migration_tests.rs, or the scan below proves nothing"
+        );
+        files
+            .into_iter()
+            .filter(|p| !test_only.iter().any(|t| p.starts_with(t)))
+            .filter_map(|p| {
+                let content = std::fs::read_to_string(&p).ok()?;
+                Some((p.file_name().unwrap().to_string_lossy().to_string(), production_text_collapsed(&content)))
+            })
+            .collect()
+    }
+
+    /// Every call (not the definition) of a function `name` in collapsed
+    /// production text, as (file, enclosing fn).
+    fn callers_of(files: &[(String, String)], name: &str) -> Vec<(String, String)> {
+        let needle = format!("{}(", name);
+        let mut out = Vec::new();
+        for (file, prod) in files {
+            let mut from = 0;
+            while let Some(rel) = prod[from..].find(&needle) {
+                let at = from + rel;
+                from = at + needle.len();
+                let before = &prod[..at];
+                let prev = before.chars().last();
+                if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') || before.ends_with("fn ") {
+                    continue;
+                }
+                let enclosing = before
+                    .rfind("fn ")
+                    .map(|f| before[f + 3..].split(&['(', '<'][..]).next().unwrap_or("").trim().to_string())
+                    .unwrap_or_default();
+                out.push((file.clone(), enclosing));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Spec 41.7, "only the user changes the switch" (build PR 4c-2, #553):
+    /// `set_jobs_may_act` has exactly two callers, the Settings switch's
+    /// command and the card's Allow. Mutation: call it from anywhere else
+    /// (or stop calling it from Allow), and this reddens.
+    #[test]
+    fn set_jobs_may_act_has_only_the_allowed_callers() {
+        let files = production_files();
+        assert_eq!(
+            callers_of(&files, "set_jobs_may_act"),
+            vec![
+                ("mcp_connections.rs".to_string(), "connection_set_jobs_may_act".to_string()),
+                ("mcp_consent.rs".to_string(), "allow_consent_request".to_string()),
+            ],
+            "set_jobs_may_act may be called only by the switch's command and by Allow"
+        );
+    }
+
+    /// Build PR 4c-2 (#553) ships the card inert: no production code writes
+    /// a consent request or a card message yet. 4c-3 changes this test to
+    /// name its one writer. Mutation: call `insert_consent_request` from
+    /// production code, or add an INSERT of a chat row naming
+    /// `consent_request_id`, and this reddens.
+    #[test]
+    fn no_production_code_writes_a_consent_request_or_card_yet() {
+        let files = production_files();
+        assert_eq!(callers_of(&files, "insert_consent_request"), Vec::<(String, String)>::new(), "nothing calls the request writer until 4c-3");
+        let mut card_inserts = Vec::new();
+        for (file, prod) in &files {
+            let mut rest = prod.as_str();
+            while let Some(i) = rest.find("INSERT INTO chat_messages_local") {
+                let after = &rest[i..];
+                let end = after.find('"').unwrap_or(after.len());
+                if after[..end].contains("consent_request_id") {
+                    card_inserts.push(file.clone());
+                }
+                rest = &after[end..];
+            }
+        }
+        assert!(card_inserts.is_empty(), "no production code writes a card row until 4c-3: {:?}", card_inserts);
+    }
+
+    /// Tool-dispatch files may name only the request writer's side of
+    /// `mcp_consent` (the writer 4c-3 calls, the name filter the refusal
+    /// text uses, and the reason values), never the card's commands or the
+    /// functions behind them. Mutation: call `crate::ai::mcp_consent::
+    /// allow_consent_request` from `chat.rs`, and this reddens.
+    #[test]
+    fn dispatch_files_name_only_the_request_writer_side_of_mcp_consent() {
+        let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src").join("ai");
+        let allowed = ["sanitize_tool_name", "insert_consent_request", "REASON_JOBS_MAY_ACT_OFF", "REASON_DELETES_IN_JOB"];
+        let needle = "mcp_consent::";
+        let mut seen = 0;
+        let mut violations = Vec::new();
+        for name in ["tools.rs", "chat.rs", "scheduler.rs", "mcp_transport.rs", "mcp_oauth.rs"] {
+            let path = src_dir.join(name);
+            let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {}", path.display(), e));
+            let prod = production_text_collapsed(&content);
+            let mut rest = prod.as_str();
+            while let Some(i) = rest.find(needle) {
+                let after = &rest[i + needle.len()..];
+                let item: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                seen += 1;
+                if !allowed.contains(&item.as_str()) {
+                    violations.push(format!("{}: mcp_consent::{}", name, after.chars().take(40).collect::<String>()));
+                }
+                rest = after;
+            }
+            // A `use` of the module itself would let a bare name through.
+            for bad in ["mcp_consent;", "mcp_consent::*", "mcp_consent::{", "mcp_consent as "] {
+                if prod.contains(bad) {
+                    violations.push(format!("{}: imports the module ({})", name, bad));
+                }
+            }
+        }
+        assert!(seen > 0, "chat.rs names mcp_consent::sanitize_tool_name today, so the scan must see it");
+        assert!(violations.is_empty(), "tool dispatch names the card side of mcp_consent: {:?}", violations);
     }
 
     // ── normalize_name / name_taken / slug ──────────────────────────────

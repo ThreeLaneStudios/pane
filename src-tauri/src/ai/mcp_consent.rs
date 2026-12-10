@@ -3,15 +3,24 @@
 //! OK, raised when a background job's call on a connection is refused by
 //! the job gate (`chat.rs`, `check_connection_job_gate`).
 //!
-//! This file holds the request writer and the value checks the spec lists.
-//! 4c-2 adds the card's commands here, and 4c-3 calls the writer from the
-//! gate's refusal branch. Until 4c-3 lands, nothing calls the writer in
-//! production.
+//! This file holds the request writer, the value checks the spec lists,
+//! and (build PR 4c-2) the card's four commands: `consent_card_get`,
+//! `consent_request_allow`, `consent_request_dismiss`, and
+//! `consent_run_job_again`. 4c-3 calls the writer from the gate's refusal
+//! branch. Until 4c-3 lands, nothing calls the writer in production, so no
+//! request row and no card exist and the commands have nothing to act on.
 //!
 //! Not a tool-dispatch file: no agent tool names anything here, and the
-//! switch writer (`set_jobs_may_act`) stays in `mcp_connections.rs`.
+//! switch writer (`set_jobs_may_act`) stays in `mcp_connections.rs`. The
+//! four commands are Tauri commands the frontend invokes; a source-derived
+//! test in `mcp_connections.rs` pins that no tool-dispatch file names them
+//! or the functions behind them.
 
+use crate::ai::scheduler::{RunOnceMoreOutcome, RUN_ONCE_MORE_KINDS};
+use crate::database::DbState;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use tauri::{Emitter, State};
 
 /// `reason` for an `acts` call refused because the connection's
 /// "Background jobs may act here" switch is off.
@@ -62,8 +71,8 @@ pub fn validate_reason(reason: &str) -> Result<(), String> {
 }
 
 /// Rust-side check for `connection_consent_requests.resolution` (§41.2).
-/// 4c-2 and 4c-3 call it before they close a request.
-#[allow(dead_code)] // no production caller until 4c-2 (Allow, Not now) and 4c-3 (supersede); exercised by this file's tests
+/// Allow, Not now, and (4c-3) supersede call it before they close a
+/// request, and the card checks a stored value with it before it draws it.
 pub fn validate_resolution(resolution: &str) -> Result<(), String> {
     if VALID_RESOLUTIONS.contains(&resolution) {
         Ok(())
@@ -169,6 +178,301 @@ pub fn insert_consent_request(
         ),
     }
     Ok(None)
+}
+
+/// The event every card listens for. Emitted after Allow, Not now, and Run
+/// job again, so each card on screen re-reads its own request (Allow can
+/// close several at once).
+pub const CONSENT_CHANGED_EVENT: &str = "pane-consent-changed";
+
+/// What the card draws, read by Pane from the request row and, live, from
+/// the job and the connection (§41.9). Never from message text. Pane's
+/// fixed words for a missing job, connection, or tool name live in the
+/// card component, so a value here is `None` (or an empty tool name) when
+/// there is nothing to show.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ConsentCard {
+    pub request_id: String,
+    /// `jobs_may_act_off` (a change request) or `deletes_in_job`.
+    pub reason: String,
+    /// `pending`, `allowed`, `dismissed`, or `superseded`.
+    pub state: String,
+    pub job_id: String,
+    /// The job's title, read live; `None` when the job is gone or untitled.
+    pub job_title: Option<String>,
+    /// The job's kind, read live; `None` when the job is gone.
+    pub job_kind: Option<String>,
+    /// Whether "Run job again" applies to this job (it exists, and its kind
+    /// is once, recurring, or heartbeat). The card shows the button only
+    /// after Allow.
+    pub can_run_again: bool,
+    /// `None` when the connection was removed.
+    pub connection_id: Option<String>,
+    /// The connection's name, read live; `None` when it was removed.
+    pub connection_name: Option<String>,
+    /// The tool's own name, filtered and capped again on the way out. Empty
+    /// when the service's name had no allowed characters (or for a request
+    /// copied from v98, which has none).
+    pub tool_name: String,
+}
+
+const STATE_PENDING: &str = "pending";
+
+/// Read one request as the card draws it.
+pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCard, String> {
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT r.id, r.reason, r.resolved_at, r.resolution, r.job_id, r.tool_name,
+                    j.title, j.kind, c.id, c.name
+             FROM connection_consent_requests r
+             LEFT JOIN agent_jobs j ON j.id = r.job_id
+             LEFT JOIN connections c ON c.id = r.connection_id
+             WHERE r.id = ?1",
+            params![request_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("consent_card_for: lookup failed: {}", e))?;
+    let Some((id, reason, resolved_at, resolution, job_id, tool_name, job_title, job_kind, connection_id, connection_name)) = row
+    else {
+        return Err(format!("consent request not found: {}", request_id));
+    };
+    validate_reason(&reason)?;
+    let state = match (resolved_at, resolution) {
+        (None, _) => STATE_PENDING.to_string(),
+        (Some(_), Some(res)) => {
+            validate_resolution(&res)?;
+            res
+        }
+        (Some(_), None) => return Err(format!("consent request {} is closed with no resolution", request_id)),
+    };
+    let can_run_again = job_kind.as_deref().is_some_and(|k| RUN_ONCE_MORE_KINDS.contains(&k));
+    Ok(ConsentCard {
+        request_id: id,
+        reason,
+        state,
+        job_id,
+        job_title: job_title.filter(|t| !t.trim().is_empty()),
+        job_kind,
+        can_run_again,
+        connection_id,
+        connection_name: connection_name.filter(|n| !n.trim().is_empty()),
+        tool_name: sanitize_tool_name(tool_name.as_deref().unwrap_or("")),
+    })
+}
+
+/// A request's connection, reason, and whether it is still pending.
+fn request_basics(conn: &Connection, request_id: &str) -> Result<(String, String, bool), String> {
+    conn.query_row(
+        "SELECT connection_id, reason, resolved_at IS NULL FROM connection_consent_requests WHERE id = ?1",
+        params![request_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(|e| format!("consent request lookup failed: {}", e))?
+    .ok_or_else(|| format!("consent request not found: {}", request_id))
+}
+
+/// What Allow did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowOutcome {
+    pub connection_id: String,
+    /// How many pending change requests for the connection were closed as
+    /// `allowed` (this one and every other, §41.7, Matt's ruling 2).
+    pub closed: usize,
+}
+
+/// Allow (§41.7, §41.9). In one transaction: the request must exist, be
+/// pending, and be a change request (`jobs_may_act_off`), and its
+/// connection must exist. Then the connection's switch is turned on through
+/// `set_jobs_may_act` (the one writer of the column), and every pending
+/// change request for that connection is closed as `allowed`. A delete
+/// request can never be allowed: background jobs never delete.
+pub fn allow_consent_request(conn: &Connection, request_id: &str) -> Result<AllowOutcome, String> {
+    validate_resolution(RESOLUTION_ALLOWED)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("allow: could not start a transaction: {}", e))?;
+    let (connection_id, reason, pending) = request_basics(&tx, request_id)?;
+    if !pending {
+        return Err("This request is already closed.".to_string());
+    }
+    if reason != REASON_JOBS_MAY_ACT_OFF {
+        return Err("A delete request cannot be allowed. Background jobs never delete.".to_string());
+    }
+    let connection_exists: bool = tx
+        .query_row("SELECT COUNT(*) FROM connections WHERE id = ?1", params![connection_id], |r| r.get::<_, i64>(0))
+        .map(|n| n > 0)
+        .map_err(|e| format!("allow: connection lookup failed: {}", e))?;
+    if !connection_exists {
+        return Err("The connection for this request was removed.".to_string());
+    }
+    crate::ai::mcp_connections::set_jobs_may_act(&tx, &connection_id, true)?;
+    let closed = tx
+        .execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+             WHERE connection_id = ?2 AND reason = ?3 AND resolved_at IS NULL",
+            params![RESOLUTION_ALLOWED, connection_id, REASON_JOBS_MAY_ACT_OFF],
+        )
+        .map_err(|e| format!("allow: closing requests failed: {}", e))?;
+    tx.commit().map_err(|e| format!("allow: commit failed: {}", e))?;
+    eprintln!(
+        "[CONSENT] Allowed: request={} connection={} switch on, {} pending change request(s) closed",
+        request_id, connection_id, closed
+    );
+    Ok(AllowOutcome { connection_id, closed })
+}
+
+/// Not now (§41.7, §41.9): closes this one change request as `dismissed`
+/// and nothing else. Returns the request's connection id. A delete request
+/// has no Not now; a closed request stays as it is.
+pub fn dismiss_consent_request(conn: &Connection, request_id: &str) -> Result<String, String> {
+    validate_resolution(RESOLUTION_DISMISSED)?;
+    let (connection_id, reason, pending) = request_basics(conn, request_id)?;
+    if !pending {
+        return Err("This request is already closed.".to_string());
+    }
+    if reason != REASON_JOBS_MAY_ACT_OFF {
+        return Err("A delete request has no Not now.".to_string());
+    }
+    let closed = conn
+        .execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+             WHERE id = ?2 AND resolved_at IS NULL",
+            params![RESOLUTION_DISMISSED, request_id],
+        )
+        .map_err(|e| format!("not now: update failed: {}", e))?;
+    if closed != 1 {
+        return Err("This request is already closed.".to_string());
+    }
+    eprintln!("[CONSENT] Not now: request={} connection={}", request_id, connection_id);
+    Ok(connection_id)
+}
+
+/// Run job again (§41.7, §41.9): only for an `allowed` request, and only
+/// for a job that still exists and is a once, recurring, or heartbeat job.
+/// A running job is left alone (`StillRunning`).
+pub fn run_job_again_for_request(conn: &Connection, request_id: &str) -> Result<(String, RunOnceMoreOutcome), String> {
+    let row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT job_id, connection_id, resolution FROM connection_consent_requests WHERE id = ?1",
+            params![request_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| format!("run job again: lookup failed: {}", e))?;
+    let Some((job_id, connection_id, resolution)) = row else {
+        return Err(format!("consent request not found: {}", request_id));
+    };
+    if resolution.as_deref() != Some(RESOLUTION_ALLOWED) {
+        return Err("Run job again needs this request to be allowed first.".to_string());
+    }
+    let outcome = crate::ai::scheduler::run_job_once_more(conn, &job_id)?;
+    eprintln!("[CONSENT] Run job again: request={} job={} outcome={:?}", request_id, job_id, outcome);
+    Ok((connection_id, outcome))
+}
+
+fn emit_consent_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>, request_id: &str, connection_id: &str) {
+    if let Err(e) = app.emit(
+        CONSENT_CHANGED_EVENT,
+        serde_json::json!({ "request_id": request_id, "connection_id": connection_id }),
+    ) {
+        eprintln!("[CONSENT] Could not emit {}: {}", CONSENT_CHANGED_EVENT, e);
+    }
+}
+
+/// The card's data (§41.9). Frontend-invoked only.
+#[tauri::command]
+pub fn consent_card_get(request_id: String, db: State<'_, DbState>) -> Result<ConsentCard, String> {
+    eprintln!("[CONSENT] consent_card_get: request={}", request_id);
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    consent_card_for(&conn, &request_id).map_err(|e| {
+        eprintln!("[CONSENT] consent_card_get failed: {}", e);
+        e
+    })
+}
+
+/// "Allow for <Name>" (§41.9). Frontend-invoked only; takes a request id,
+/// never a connection id.
+#[tauri::command]
+pub fn consent_request_allow<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    request_id: String,
+    db: State<'_, DbState>,
+) -> Result<(), String> {
+    eprintln!("[CONSENT] consent_request_allow: request={}", request_id);
+    let outcome = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        allow_consent_request(&conn, &request_id).map_err(|e| {
+            eprintln!("[CONSENT] consent_request_allow refused: {}", e);
+            e
+        })?
+    };
+    emit_consent_changed(&app, &request_id, &outcome.connection_id);
+    Ok(())
+}
+
+/// "Not now" (§41.9). Frontend-invoked only.
+#[tauri::command]
+pub fn consent_request_dismiss<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    request_id: String,
+    db: State<'_, DbState>,
+) -> Result<(), String> {
+    eprintln!("[CONSENT] consent_request_dismiss: request={}", request_id);
+    let connection_id = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        dismiss_consent_request(&conn, &request_id).map_err(|e| {
+            eprintln!("[CONSENT] consent_request_dismiss refused: {}", e);
+            e
+        })?
+    };
+    emit_consent_changed(&app, &request_id, &connection_id);
+    Ok(())
+}
+
+/// "Run job again" (§41.9). Frontend-invoked only.
+#[tauri::command]
+pub fn consent_run_job_again<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    request_id: String,
+    db: State<'_, DbState>,
+) -> Result<RunOnceMoreOutcome, String> {
+    eprintln!("[CONSENT] consent_run_job_again: request={}", request_id);
+    let (connection_id, outcome) = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        run_job_again_for_request(&conn, &request_id).map_err(|e| {
+            eprintln!("[CONSENT] consent_run_job_again refused: {}", e);
+            e
+        })?
+    };
+    emit_consent_changed(&app, &request_id, &connection_id);
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -349,5 +653,352 @@ mod tests {
         for ok in ["jobs_may_act_off", "deletes_in_job"] {
             assert!(validate_reason(ok).is_ok());
         }
+    }
+
+    // ── §41.9, build PR 4c-2 (#553): the card and its commands ──────────
+
+    use tauri::Manager;
+
+    fn seed_job(conn: &Connection, job_id: &str, kind: &str, status: &str, title: &str) {
+        conn.execute(
+            "INSERT OR IGNORE INTO ai_agents (id, name, slug, is_default, is_active, workspace_path, runtime_type, model, created_at, updated_at)
+             VALUES ('agent-1', 'agent-1', 'agent-1', 0, 1, 'agent-1', 'anthropic', 'test-model', datetime('now'), datetime('now'))",
+            [],
+        )
+        .expect("seed agent");
+        let session_id = format!("sess-{}", job_id);
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, origin, created_at, last_active_at, is_active)
+             VALUES (?1, 'workspace', 'schedule', datetime('now'), datetime('now'), 0)",
+            params![session_id],
+        )
+        .expect("seed job session");
+        conn.execute(
+            "INSERT INTO agent_jobs (id, kind, title, brief, agent_id, project_id, session_id, cron, next_run_at, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'brief', 'agent-1', 'workspace', ?4, NULL, datetime('now', '+1 day'), ?5, datetime('now'), datetime('now'))",
+            params![job_id, kind, title, session_id, status],
+        )
+        .expect("seed job");
+    }
+
+    fn request(conn: &Connection, run_id: &str, job_id: &str, connection_id: &str, tool: &str, reason: &str) -> String {
+        insert_consent_request(conn, Some(run_id), job_id, connection_id, Some("sess-job"), "linear__x", tool, reason)
+            .expect("write")
+            .expect("a new request")
+    }
+
+    fn state_of(conn: &Connection, id: &str) -> (Option<String>, Option<String>) {
+        conn.query_row(
+            "SELECT resolved_at, resolution FROM connection_consent_requests WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn switch(conn: &Connection, connection_id: &str) -> i64 {
+        conn.query_row("SELECT jobs_may_act FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0)).unwrap()
+    }
+
+    fn job_row(conn: &Connection, job_id: &str) -> (String, String, i64) {
+        conn.query_row(
+            "SELECT status, COALESCE(next_run_at, ''), next_run_at <= datetime('now') FROM agent_jobs WHERE id = ?1",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(0))),
+        )
+        .unwrap()
+    }
+
+    fn app_with(conn: Connection) -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app
+    }
+
+    fn with_conn<T>(app: &tauri::App<tauri::test::MockRuntime>, f: impl FnOnce(&Connection) -> T) -> T {
+        let db = app.state::<DbState>();
+        let guard = db.0.lock().unwrap();
+        f(&**guard)
+    }
+
+    /// Through the real command: the card is read from the request row and,
+    /// live, from the job and the connection.
+    #[test]
+    fn consent_card_get_reads_the_request_the_job_and_the_connection() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "Morning brief");
+        let id = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let app = app_with(conn);
+        let card = consent_card_get(id.clone(), app.state::<DbState>()).expect("the card reads");
+        assert_eq!(
+            card,
+            ConsentCard {
+                request_id: id.clone(),
+                reason: REASON_JOBS_MAY_ACT_OFF.to_string(),
+                state: "pending".to_string(),
+                job_id: "job-1".to_string(),
+                job_title: Some("Morning brief".to_string()),
+                job_kind: Some("once".to_string()),
+                can_run_again: true,
+                connection_id: Some("conn-linear".to_string()),
+                connection_name: Some("Linear".to_string()),
+                tool_name: "save_issue".to_string(),
+            }
+        );
+        // Live: a renamed job and connection show their new names.
+        with_conn(&app, |c| {
+            c.execute("UPDATE agent_jobs SET title = 'Evening brief' WHERE id = 'job-1'", []).unwrap();
+            c.execute("UPDATE connections SET name = 'Linear Work' WHERE id = 'conn-linear'", []).unwrap();
+        });
+        let card = consent_card_get(id.clone(), app.state::<DbState>()).unwrap();
+        assert_eq!(card.job_title.as_deref(), Some("Evening brief"));
+        assert_eq!(card.connection_name.as_deref(), Some("Linear Work"));
+
+        assert!(consent_card_get("no-such-request".to_string(), app.state::<DbState>()).is_err());
+    }
+
+    #[test]
+    fn consent_card_get_reports_each_state() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "recurring", "pending", "Daily");
+        let pending = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let mut ids = vec![(pending, "pending")];
+        for (run, res) in [("run-2", RESOLUTION_ALLOWED), ("run-3", RESOLUTION_DISMISSED), ("run-4", RESOLUTION_SUPERSEDED)] {
+            let id = request(&conn, run, "job-1", "conn-github", "delete_issue", REASON_DELETES_IN_JOB);
+            conn.execute(
+                "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1 WHERE id = ?2",
+                params![res, id],
+            )
+            .unwrap();
+            ids.push((id, res));
+        }
+        for (id, want) in ids {
+            assert_eq!(consent_card_for(&conn, &id).unwrap().state, want);
+        }
+        // A stored resolution outside the three valid values is an error, never drawn.
+        let odd = request(&conn, "run-9", "job-1", "conn-linear", "x", REASON_DELETES_IN_JOB);
+        conn.execute("UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'expired' WHERE id = ?1", params![odd]).unwrap();
+        assert!(consent_card_for(&conn, &odd).is_err());
+    }
+
+    /// Spawn and wake jobs get no "Run job again"; a job that is gone, a
+    /// connection that was removed, and a tool name with no allowed
+    /// characters (#782) come back empty, for the card's fixed words.
+    #[test]
+    fn consent_card_get_has_no_run_again_for_spawn_or_wake_and_empty_values_when_things_are_gone() {
+        let conn = setup_db();
+        seed_job(&conn, "job-spawn", "spawn", "done", "Spawned");
+        seed_job(&conn, "job-wake", "wake", "done", "Wake");
+        seed_job(&conn, "job-hb", "heartbeat", "pending", "  ");
+        let spawn = request(&conn, "run-1", "job-spawn", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let wake = request(&conn, "run-2", "job-wake", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let hb = request(&conn, "run-3", "job-hb", "conn-linear", "\u{202E}\u{4E2D}", REASON_JOBS_MAY_ACT_OFF);
+        assert!(!consent_card_for(&conn, &spawn).unwrap().can_run_again);
+        assert!(!consent_card_for(&conn, &wake).unwrap().can_run_again);
+        let hb_card = consent_card_for(&conn, &hb).unwrap();
+        assert!(hb_card.can_run_again);
+        assert_eq!(hb_card.job_title, None, "an untitled job has no title to show");
+        assert_eq!(hb_card.tool_name, "", "a name with no allowed characters is empty, for the card's fallback");
+
+        // A legacy row's raw tool name is filtered on the way out, too.
+        conn.execute("UPDATE connection_consent_requests SET tool_name = '<b>x</b>' WHERE id = ?1", params![hb]).unwrap();
+        assert_eq!(consent_card_for(&conn, &hb).unwrap().tool_name, "bxb");
+
+        // The job and the connection are gone (enforcement off only to set this up).
+        let orphan = request(&conn, "run-4", "job-gone", "conn-github", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM connections WHERE id = 'conn-github'; PRAGMA foreign_keys = ON;").unwrap();
+        let card = consent_card_for(&conn, &orphan).unwrap();
+        assert_eq!((card.job_title, card.job_kind, card.can_run_again), (None, None, false));
+        assert_eq!((card.connection_id, card.connection_name), (None, None));
+    }
+
+    /// Through the real command. Matt's ruling 2: Allow turns the switch on
+    /// and closes every pending change request for that connection (other
+    /// jobs, earlier runs), and nothing else.
+    #[test]
+    fn consent_request_allow_sets_the_switch_and_closes_the_request() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "Morning brief");
+        seed_job(&conn, "job-2", "recurring", "pending", "Daily");
+        let this = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let other_job = request(&conn, "run-2", "job-2", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let earlier_run = request(&conn, "run-0", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let delete = request(&conn, "run-1", "job-1", "conn-linear", "delete_issue", REASON_DELETES_IN_JOB);
+        let other_conn = request(&conn, "run-1", "job-1", "conn-github", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        assert_eq!(switch(&conn, "conn-linear"), 0);
+        let app = app_with(conn);
+
+        consent_request_allow(app.handle().clone(), this.clone(), app.state::<DbState>()).expect("allow succeeds");
+
+        with_conn(&app, |c| {
+            assert_eq!(switch(c, "conn-linear"), 1, "Allow turns the connection's switch on");
+            assert_eq!(switch(c, "conn-github"), 0, "another connection's switch does not move");
+            for id in [&this, &other_job, &earlier_run] {
+                let (at, res) = state_of(c, id);
+                assert!(at.is_some(), "every pending change request for the connection is closed");
+                assert_eq!(res.as_deref(), Some(RESOLUTION_ALLOWED));
+            }
+            assert_eq!(state_of(c, &delete), (None, None), "a delete request is never closed by Allow");
+            assert_eq!(state_of(c, &other_conn), (None, None), "another connection's request stays pending");
+        });
+        assert_eq!(consent_card_get(this, app.state::<DbState>()).unwrap().state, "allowed");
+    }
+
+    /// Mutation: let Allow accept `deletes_in_job`, and this reddens.
+    #[test]
+    fn consent_request_allow_refuses_a_delete_request() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "Morning brief");
+        let delete = request(&conn, "run-1", "job-1", "conn-linear", "delete_issue", REASON_DELETES_IN_JOB);
+        let app = app_with(conn);
+        let err = consent_request_allow(app.handle().clone(), delete.clone(), app.state::<DbState>())
+            .expect_err("a delete request can never be allowed");
+        assert!(err.contains("delete"), "the refusal says why: {}", err);
+        with_conn(&app, |c| {
+            assert_eq!(switch(c, "conn-linear"), 0, "the switch stays off");
+            assert_eq!(state_of(c, &delete), (None, None), "the delete request stays pending");
+        });
+    }
+
+    #[test]
+    fn consent_request_allow_refuses_an_already_closed_request() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "Morning brief");
+        let id = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        conn.execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'dismissed' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        let app = app_with(conn);
+        assert!(consent_request_allow(app.handle().clone(), id.clone(), app.state::<DbState>()).is_err());
+        assert!(consent_request_allow(app.handle().clone(), "no-such-request".to_string(), app.state::<DbState>()).is_err());
+        with_conn(&app, |c| {
+            assert_eq!(switch(c, "conn-linear"), 0, "the switch stays off");
+            assert_eq!(state_of(c, &id).1.as_deref(), Some(RESOLUTION_DISMISSED), "a dismissed request stays dismissed");
+        });
+    }
+
+    #[test]
+    fn consent_request_allow_refuses_when_the_connection_was_removed() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "Morning brief");
+        let id = request(&conn, "run-1", "job-1", "conn-github", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM connections WHERE id = 'conn-github'; PRAGMA foreign_keys = ON;").unwrap();
+        let app = app_with(conn);
+        assert!(consent_request_allow(app.handle().clone(), id.clone(), app.state::<DbState>()).is_err());
+        with_conn(&app, |c| assert_eq!(state_of(c, &id), (None, None), "nothing changes"));
+    }
+
+    /// Not now closes that one request; a second pending request for the
+    /// same connection stays pending, and the switch does not move.
+    #[test]
+    fn consent_request_dismiss_closes_only_that_request() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "recurring", "pending", "Daily");
+        let first = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let second = request(&conn, "run-2", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let app = app_with(conn);
+        consent_request_dismiss(app.handle().clone(), first.clone(), app.state::<DbState>()).expect("not now succeeds");
+        with_conn(&app, |c| {
+            assert_eq!(state_of(c, &first).1.as_deref(), Some(RESOLUTION_DISMISSED));
+            assert!(state_of(c, &first).0.is_some());
+            assert_eq!(state_of(c, &second), (None, None), "the other run's request stays pending");
+            assert_eq!(switch(c, "conn-linear"), 0, "Not now never touches the switch");
+        });
+        assert!(
+            consent_request_dismiss(app.handle().clone(), first, app.state::<DbState>()).is_err(),
+            "a closed request cannot be dismissed again"
+        );
+    }
+
+    #[test]
+    fn consent_request_dismiss_refuses_a_delete_request() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "Morning brief");
+        let delete = request(&conn, "run-1", "job-1", "conn-linear", "delete_issue", REASON_DELETES_IN_JOB);
+        let app = app_with(conn);
+        assert!(consent_request_dismiss(app.handle().clone(), delete.clone(), app.state::<DbState>()).is_err());
+        with_conn(&app, |c| assert_eq!(state_of(c, &delete), (None, None)));
+    }
+
+    fn allowed(conn: &Connection, job_id: &str, run: &str) -> String {
+        let id = request(conn, run, job_id, "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        allow_consent_request(conn, &id).expect("allow");
+        id
+    }
+
+    /// Matt's ruling 4: a one-time job that already finished is made
+    /// runnable again. Mutation: call `run_job_now` unchanged (no re-arm),
+    /// and this reddens, because Run now refuses a finished job.
+    #[test]
+    fn consent_run_job_again_reruns_a_finished_once_job() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "Morning brief");
+        conn.execute("UPDATE agent_jobs SET archived_at = datetime('now') WHERE id = 'job-1'", []).unwrap();
+        let id = allowed(&conn, "job-1", "run-1");
+        let app = app_with(conn);
+        let outcome = consent_run_job_again(app.handle().clone(), id, app.state::<DbState>()).expect("run job again succeeds");
+        assert_eq!(outcome, RunOnceMoreOutcome::Started);
+        with_conn(&app, |c| {
+            let (status, _, due) = job_row(c, "job-1");
+            assert_eq!(status, "pending", "the finished one-time job is runnable again");
+            assert_eq!(due, 1, "and due now");
+            let archived: Option<String> = c.query_row("SELECT archived_at FROM agent_jobs WHERE id = 'job-1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(archived, None, "and back out of the archive");
+        });
+    }
+
+    /// A recurring job gets the same update "Run now" makes.
+    #[test]
+    fn consent_run_job_again_runs_a_recurring_job_now() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "recurring", "pending", "Daily");
+        assert_eq!(job_row(&conn, "job-1").2, 0, "seeded due tomorrow");
+        let id = allowed(&conn, "job-1", "run-1");
+        assert_eq!(run_job_again_for_request(&conn, &id).unwrap().1, RunOnceMoreOutcome::Started);
+        let (status, _, due) = job_row(&conn, "job-1");
+        assert_eq!((status.as_str(), due), ("pending", 1));
+    }
+
+    #[test]
+    fn consent_run_job_again_refuses_unless_allowed() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "Morning brief");
+        let pending = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let dismissed = request(&conn, "run-2", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        dismiss_consent_request(&conn, &dismissed).unwrap();
+        let delete = request(&conn, "run-1", "job-1", "conn-linear", "delete_issue", REASON_DELETES_IN_JOB);
+        for id in [&pending, &dismissed, &delete] {
+            assert!(run_job_again_for_request(&conn, id).is_err(), "request {} is not allowed", id);
+        }
+        assert!(run_job_again_for_request(&conn, "no-such-request").is_err());
+        assert_eq!(job_row(&conn, "job-1").0, "done", "the job is untouched");
+    }
+
+    /// Spawn and wake jobs get no button, and the command refuses them too.
+    #[test]
+    fn consent_run_job_again_no_button_for_spawn_or_wake() {
+        let conn = setup_db();
+        seed_job(&conn, "job-spawn", "spawn", "done", "Spawned");
+        seed_job(&conn, "job-wake", "wake", "done", "Wake");
+        let spawn = allowed(&conn, "job-spawn", "run-1");
+        let wake = allowed(&conn, "job-wake", "run-2");
+        for (id, job) in [(&spawn, "job-spawn"), (&wake, "job-wake")] {
+            assert!(!consent_card_for(&conn, id).unwrap().can_run_again, "no button for {}", job);
+            assert!(run_job_again_for_request(&conn, id).is_err(), "{} cannot be run again", job);
+            assert_eq!(job_row(&conn, job).0, "done", "{} is untouched", job);
+        }
+    }
+
+    /// A running job never starts twice: the card shows "still running".
+    #[test]
+    fn consent_run_job_again_leaves_a_running_job_alone() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "running", "Morning brief");
+        let id = allowed(&conn, "job-1", "run-1");
+        let before = job_row(&conn, "job-1");
+        assert_eq!(run_job_again_for_request(&conn, &id).unwrap().1, RunOnceMoreOutcome::StillRunning);
+        assert_eq!(job_row(&conn, "job-1"), before, "a running job is left as it is");
     }
 }

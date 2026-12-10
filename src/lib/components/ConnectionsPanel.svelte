@@ -22,6 +22,7 @@
   import { connectionBadge, lastUsedPhrase, needsReauthListNotice } from '$lib/connectionsHelpers';
   import ConnectionDetail from './ConnectionDetail.svelte';
   import AddConnectionFlow from './AddConnectionFlow.svelte';
+  import { settingsDeepLink } from '$lib/stores/settingsDeepLink';
 
   let connections = $state<ConnectionSummary[]>([]);
   let loading = $state(true);
@@ -37,6 +38,18 @@
 
   onMount(() => {
     void loadAll();
+  });
+
+  // §41.9 (build PR 4c-2, #553): the consent card's "Settings › Connections"
+  // link names a connection. Once the list has loaded, open that connection's
+  // screen, or the list when it is gone, then clear the one-shot request.
+  $effect(() => {
+    const link = $settingsDeepLink;
+    if (!link || link.tab !== 'connections' || loading) return;
+    const known = link.connectionId !== null && connections.some((c) => c.id === link.connectionId);
+    showAddFlow = false;
+    selectedId = known ? link.connectionId : null;
+    settingsDeepLink.set(null);
   });
 
   async function loadAll() {

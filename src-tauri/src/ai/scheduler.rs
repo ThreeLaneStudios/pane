@@ -5115,6 +5115,13 @@ fn sweep_archivable_jobs(conn: &rusqlite::Connection) {
 pub fn run_job_now(job_id: String, db: State<DbState>) -> Result<(), String> {
     eprintln!("[run_job_now] called with job_id={}", job_id);
     let conn = db.0.lock().map_err(|e| format!("run_job_now lock: {}", e))?;
+    run_job_now_on(&conn, &job_id)
+}
+
+/// The body of `run_job_now`, on a connection the caller already holds, so
+/// the card's "Run job again" (§41.9, build PR 4c-2, #553) makes exactly the
+/// same update for a pending or paused job.
+pub(crate) fn run_job_now_on(conn: &rusqlite::Connection, job_id: &str) -> Result<(), String> {
     let updated = conn
         .execute(
             "UPDATE agent_jobs SET next_run_at = datetime('now'), \
@@ -5137,6 +5144,65 @@ pub fn run_job_now(job_id: String, db: State<DbState>) -> Result<(), String> {
     }
     eprintln!("[run_job_now] job_id={} next_run_at set to now", job_id);
     Ok(())
+}
+
+/// The job kinds the consent card offers "Run job again" for (§41.7, Matt's
+/// ruling 4 on Kitteh's scope, #553). Spawn and wake jobs get no button.
+pub(crate) const RUN_ONCE_MORE_KINDS: [&str; 3] = ["once", "recurring", "heartbeat"];
+
+/// What "Run job again" did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOnceMoreOutcome {
+    /// The job will be claimed on the next scheduler tick.
+    Started,
+    /// The job is running now, so nothing was changed (it never starts twice).
+    StillRunning,
+}
+
+/// Run a job once more, for the consent card's "Run job again" (§41.7,
+/// §41.9, build PR 4c-2, #553). A pending or paused job gets the same update
+/// "Run now" makes. A one-time job that already finished is made runnable
+/// again first (status back to `pending`, due now, and out of the archive),
+/// because "Run now" alone refuses a finished job (Matt's ruling 4). A
+/// recurring or heartbeat job in any other state gets "Run now"'s own answer.
+/// A running job is left alone. Spawn and wake jobs are refused.
+pub(crate) fn run_job_once_more(conn: &rusqlite::Connection, job_id: &str) -> Result<RunOnceMoreOutcome, String> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT kind, status FROM agent_jobs WHERE id = ?1",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("run_job_once_more: lookup failed for {}: {}", job_id, e))?;
+    let Some((kind, status)) = row else {
+        return Err(format!("Job not found: {}", job_id));
+    };
+    if !RUN_ONCE_MORE_KINDS.contains(&kind.as_str()) {
+        return Err(format!("run_job_once_more: a {} job cannot be run again from here", kind));
+    }
+    if status == "running" {
+        eprintln!("[run_job_once_more] job_id={} is still running, nothing changed", job_id);
+        return Ok(RunOnceMoreOutcome::StillRunning);
+    }
+    if status == "pending" || status == "paused" || kind != "once" {
+        run_job_now_on(conn, job_id)?;
+        return Ok(RunOnceMoreOutcome::Started);
+    }
+    let updated = conn
+        .execute(
+            "UPDATE agent_jobs SET status = 'pending', next_run_at = datetime('now'), \
+                    archived_at = NULL, updated_at = datetime('now') \
+             WHERE id = ?1 AND kind = 'once' AND status NOT IN ('running', 'pending', 'paused')",
+            params![job_id],
+        )
+        .map_err(|e| format!("run_job_once_more: re-arm failed for {}: {}", job_id, e))?;
+    if updated == 0 {
+        return Err(format!("run_job_once_more: job {} changed while it was being re-armed", job_id));
+    }
+    eprintln!("[run_job_once_more] job_id={} re-armed from '{}' and due now", job_id, status);
+    Ok(RunOnceMoreOutcome::Started)
 }
 
 /// §36.3.7 carry-over, #3050 PR 9 (Reed's 2026-10-29 PR 9 scope audit §6,
@@ -6585,16 +6651,18 @@ pub(crate) fn fetch_session_history_for_job_turn(
             let role: String = row.get(1)?;
             let content: String = row.get(2)?;
             let attachment_ids: Option<String> = row.get(3)?;
-            let (synthetic, continued, _job_id) = crate::ai::chat::map_bookkeeping_columns(row, 4)?;
-            Ok((id, role, content, attachment_ids, synthetic, continued))
+            let (synthetic, continued, _job_id, consent_request_id) = crate::ai::chat::map_bookkeeping_columns(row, 4)?;
+            Ok((id, role, content, attachment_ids, synthetic, continued, consent_request_id))
         })
         .map_err(|e| format!("fetch_session_history_for_job_turn query failed: {}", e))?;
 
     let mut history = Vec::new();
     for row in rows {
-        let (id, role, content, attachment_ids, synthetic, continued) =
+        let (id, role, content, attachment_ids, synthetic, continued, consent_request_id) =
             row.map_err(|e| format!("fetch_session_history_for_job_turn row read failed: {}", e))?;
-        if synthetic || continued {
+        // §41.9 (build PR 4c-2, #553): a consent card row is Pane's own UI,
+        // never a prompt, so it is skipped here as well.
+        if !crate::ai::chat::is_model_context_row(synthetic, continued, consent_request_id.as_deref()) {
             continue;
         }
         history.push(ChatMessage {

@@ -28,9 +28,18 @@
   import { isAgentModelEditable } from '$lib/utils/agentDisplay';
   import { getAgents, setMainAgent as apiSetMainAgent, listRuntimeConnections, type RuntimeConnectionInfo } from '$lib/api';
   import { REASON_CREATED, ENTITY_CATEGORY, subscribeDataChanged } from '$lib/refreshEvent';
+  import { settingsDeepLink } from '$lib/stores/settingsDeepLink';
 
   // Tab state
   let activeTab = $state('general');
+
+  // §41.9 (build PR 4c-2, #553): the consent card's "Settings › Connections"
+  // link asks for the Connections tab, whether Settings is opening now or is
+  // already open. ConnectionsPanel opens the connection and clears the request.
+  $effect(() => {
+    const link = $settingsDeepLink;
+    if (link) activeTab = link.tab;
+  });
 
   // === TEMPLATES TAB (§32.4) ===
   // spec-covered-by: #2121 (§32, ADR-0058)
