@@ -4224,15 +4224,20 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
         // no completion signal to wait on for the API path either; §36.2's
         // auto-continue PR is what wires that). The schedule's own recurrence
         // depends only on Pane's clock, never on this firing's outcome.
-        if row.kind == "recurring" || row.kind == "heartbeat" {
-            if let Err(e) = recompute_recurrence(conn, &row) {
-                eprintln!(
-                    "[SCHEDULER] Job {} ({}): failed to recompute next_run_at: {} — leaving status=running",
-                    id, row.kind, e
-                );
-                continue;
+        let ran_late = if row.kind == "recurring" || row.kind == "heartbeat" {
+            match recompute_recurrence(conn, &row) {
+                Ok(missed) => missed,
+                Err(e) => {
+                    eprintln!(
+                        "[SCHEDULER] Job {} ({}): failed to recompute next_run_at: {} — leaving status=running",
+                        id, row.kind, e
+                    );
+                    continue;
+                }
             }
-        }
+        } else {
+            false
+        };
 
         // §41.7, build PR 4c-1 (#553): a fresh id for this run. Every run,
         // "Run now" included, is claimed here, so no two runs share one.
@@ -4265,7 +4270,7 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
             wake_origin: row.wake_origin,
             run_id,
             superseded_delete_requests,
-            ran_late: false,
+            ran_late,
         });
     }
 
@@ -4383,7 +4388,7 @@ fn parse_stored_datetime(s: &str) -> Result<DateTime<Utc>, String> {
 /// by asking: if we'd recomputed from the OLD `next_run_at` instead of now,
 /// would that recomputed time ALSO already be due? If yes, at least one
 /// scheduled firing was skipped entirely — a collapse, not an on-time tick.
-fn recompute_recurrence(conn: &rusqlite::Connection, row: &ClaimedJobRow) -> Result<(), String> {
+fn recompute_recurrence(conn: &rusqlite::Connection, row: &ClaimedJobRow) -> Result<bool, String> {
     let cron = row
         .cron
         .clone()
@@ -4423,7 +4428,9 @@ fn recompute_recurrence(conn: &rusqlite::Connection, row: &ClaimedJobRow) -> Res
             row.id, row.kind, next_stored
         );
     }
-    Ok(())
+    // #772: whether this claim is the one catch-up run for missed firings,
+    // so the bell can say it ran late.
+    Ok(missed)
 }
 
 /// Minimal 5-field cron parser (minute hour day-of-month month day-of-week),
@@ -5492,54 +5499,162 @@ pub(crate) fn settle_recurring_job_outcome(
     }
 }
 
-/// #772 (red stub): which bell, if any, one finished job run raises.
+/// #772: which bell, if any, one finished job run raises. A run raises at
+/// most one of these; the consent bell (#553 build PR 4d) will stand in for
+/// `Finished` through the `consent_raised` input of `decide_job_run_notification`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JobRunBell {
+    /// "{Job} finished": the run completed and has something to show.
     Finished,
+    /// The run failed: today's `job_failed` bell, unchanged.
     Failed,
 }
 
-/// #772 (red stub): true when a heartbeat's reply is its "Nothing needed" idle phrase.
-pub(crate) fn is_idle_heartbeat_reply(_reply: &str) -> bool {
-    false
+/// The reply a heartbeat's own preset brief asks for when nothing needs doing
+/// (`docs/spec/runtime.md` §36.3.8, and `ScheduledPanel.svelte`'s Check-in brief).
+const HEARTBEAT_IDLE_PHRASE: &str = "nothing needed";
+
+/// #772: true when a heartbeat's reply is its idle phrase. Mechanical: the
+/// reply is trimmed, one trailing period is optional, and the case does not
+/// matter. Any other reply, including one that merely starts with the
+/// phrase, is not idle, so an edited brief with a different idle phrase
+/// notifies, which is the safe direction.
+pub(crate) fn is_idle_heartbeat_reply(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    let phrase = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    phrase.trim_end().eq_ignore_ascii_case(HEARTBEAT_IDLE_PHRASE)
 }
 
-/// #772 (red stub): the one place that decides a run's bell.
+/// #772 (Matt's rulings 2 to 4): the one place that decides which bell, if
+/// any, a finished job run raises. One bell per run, and it points at the
+/// job's own session.
+///
+/// - `Failed`: always the failure bell, for every kind, as before.
+/// - `Stopped`: none; the user stopped it.
+/// - `Done`: `Finished`, except none for a `wake` run (the agent resuming
+///   its own chat), none when the job's own session is on screen
+///   (`session_open`), none when this run raised a consent request
+///   (`consent_raised`: the consent bell is that run's one bell), and none
+///   for a heartbeat whose reply is "Nothing needed".
 pub(crate) fn decide_job_run_notification(
-    _kind: &str,
-    _outcome: JobOutcome,
-    _session_open: bool,
-    _consent_raised: bool,
-    _reply_text: &str,
+    kind: &str,
+    outcome: JobOutcome,
+    session_open: bool,
+    consent_raised: bool,
+    reply_text: &str,
 ) -> Option<JobRunBell> {
-    None
+    match outcome {
+        JobOutcome::Failed => Some(JobRunBell::Failed),
+        JobOutcome::Stopped => None,
+        JobOutcome::Done => {
+            if kind == "wake" || session_open || consent_raised {
+                return None;
+            }
+            if kind == "heartbeat" && is_idle_heartbeat_reply(reply_text) {
+                return None;
+            }
+            Some(JobRunBell::Finished)
+        }
+    }
 }
 
-/// #772 (red stub): whether this run wrote a consent request.
-pub(crate) fn run_raised_consent_request(_conn: &rusqlite::Connection, _run_id: &str) -> bool {
-    false
+/// #772 / #553 build PR 4c-3: whether this run wrote a consent request. A
+/// consent request is keyed on the run id the job context carries as
+/// `"ownRunId"` (`connection_consent_requests.run_id`), so this reads the
+/// real value, not a guess. A read error is logged and counts as "none": one
+/// bell too many is the safe direction.
+pub(crate) fn run_raised_consent_request(conn: &rusqlite::Connection, run_id: &str) -> bool {
+    match conn.query_row(
+        "SELECT COUNT(*) FROM connection_consent_requests WHERE run_id = ?1",
+        params![run_id],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            eprintln!("[SCHEDULER] run {}: could not read its consent requests: {}", run_id, e);
+            false
+        }
+    }
 }
 
-/// #772 (red stub): the bell for one finished run, from what the database and
-/// the viewing tracker say.
+/// #772: the bell for one finished run, from what the database and the
+/// viewing tracker say. The completion block in `scheduler_tick` and the
+/// reminder path both call this, so the consent input is the real value in
+/// both. `is_session_open` is an in-memory read; `conn` is only read.
 pub(crate) fn bell_for_finished_run(
-    _conn: &rusqlite::Connection,
-    _kind: &str,
-    _outcome: JobOutcome,
-    _run_id: &str,
-    _job_session_id: &str,
-    _reply_text: &str,
+    conn: &rusqlite::Connection,
+    kind: &str,
+    outcome: JobOutcome,
+    run_id: &str,
+    job_session_id: &str,
+    reply_text: &str,
 ) -> Option<JobRunBell> {
-    None
+    decide_job_run_notification(
+        kind,
+        outcome,
+        crate::ai::chat::is_session_open(job_session_id),
+        run_raised_consent_request(conn, run_id),
+        reply_text,
+    )
 }
 
-/// #772 (red stub): settles a job whose dispatch failed and tells the user.
+/// #772: settles a job whose dispatch failed before its turn could start, and
+/// tells the user. Before this, the branch only logged and left the job
+/// `running` forever. It goes through the same two settle functions a failed
+/// run uses: a `once`/`spawn`/`wake` job ends `failed`; a recurring job takes
+/// one strike on the three-strike ladder and stays scheduled. The bell is the
+/// existing `job_failed` one: keyed `job_failed:{job_id}:dispatch` for a
+/// single-shot job, or the streak's own key for a recurring one.
 fn record_dispatch_failure<R: tauri::Runtime>(
-    _db: &Arc<Mutex<DbConn>>,
-    _app: &tauri::AppHandle<R>,
-    _job: &ClaimedJob,
-    _error: &str,
+    db: &Arc<Mutex<DbConn>>,
+    app: &tauri::AppHandle<R>,
+    job: &ClaimedJob,
+    error: &str,
 ) {
+    let first_line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let reason = if first_line.is_empty() { "the job could not start" } else { first_line };
+    eprintln!("[SCHEDULER] job {} ({}) could not start: {}", job.id, job.kind, reason);
+
+    let chip_target: &str = job.origin_session_id.as_deref().unwrap_or(&job.session_id);
+    let conn = match db.lock() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[SCHEDULER] job {}: failed to acquire db lock to record its dispatch failure: {}", job.id, e);
+            return;
+        }
+    };
+    let (status, ladder_failure) = if job.kind == "recurring" || job.kind == "heartbeat" {
+        settle_recurring_job_outcome(&conn, &job.id, JobOutcome::Failed)
+    } else {
+        (write_job_terminal_status(&conn, &job.id, JobOutcome::Failed), None)
+    };
+    if status == "failed" {
+        // The terminal write stores the generic provider-error text; a job
+        // that never started has a real reason, so keep that instead.
+        if let Err(e) = conn.execute(
+            "UPDATE agent_jobs SET last_error = ?1 WHERE id = ?2",
+            params![reason, job.id],
+        ) {
+            eprintln!("[SCHEDULER] job {}: failed to store its dispatch error: {}", job.id, e);
+        }
+    }
+    drop(conn);
+
+    emit_chip_changed(app, &job.id, chip_target, status);
+    let (attempt, max_attempts, terminal, streak_key) =
+        ladder_failure.unwrap_or_else(|| (1, 1, true, "dispatch".to_string()));
+    crate::notifications::emit_or_update_job_failed_notification(
+        app,
+        &DbState(db.clone()),
+        &job.id,
+        &job.title,
+        &streak_key,
+        attempt,
+        max_attempts,
+        terminal,
+        reason,
+        chip_target,
+    );
 }
 
 #[cfg(test)]
@@ -7398,14 +7513,13 @@ fn fire_reminder_job<R: tauri::Runtime>(
 
     let chip_target: &str = job.origin_session_id.as_deref().unwrap_or(&job.session_id);
 
-    // C40/C41 plumbing (#3147, Reed's scope audit §1): `insert_wake_turn_reply`
-    // now returns the minted message_id — C40 (below) keys the new
-    // notification on it instead of inventing a second scheme.
+    // #772: the bell is keyed on the run id (`job.run_id`), so the message id
+    // `insert_wake_turn_reply` returns is no longer read here.
     // #3171 PR 2 (C59): a reminder firing only ever posts its own brief
     // text (`fire_reminder_job`'s own doc comment, above — "unlike a wake
     // turn, which genuinely did call a provider"), so it structurally
     // never has generated images — `None`, not a theoretical gap.
-    let reminder_message_id = match insert_wake_turn_reply(
+    if let Err(e) = insert_wake_turn_reply(
         &conn,
         &job.session_id,
         &job.project_id,
@@ -7416,17 +7530,14 @@ fn fire_reminder_job<R: tauri::Runtime>(
         None,
         Some(app),
     ) {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("[SCHEDULER] reminder job {}: failed to post reminder text: {}", job.id, e);
-            let _ = conn.execute(
-                "UPDATE agent_jobs SET status = 'failed', last_error = ?1, finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ?2",
-                params![e, job.id],
-            );
-            emit_chip_changed(app, &job.id, chip_target, "failed");
-            return;
-        }
-    };
+        eprintln!("[SCHEDULER] reminder job {}: failed to post reminder text: {}", job.id, e);
+        let _ = conn.execute(
+            "UPDATE agent_jobs SET status = 'failed', last_error = ?1, finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ?2",
+            params![e, job.id],
+        );
+        emit_chip_changed(app, &job.id, chip_target, "failed");
+        return;
+    }
 
     if let Err(e) = conn.execute(
         "UPDATE agent_jobs SET status = 'done', finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ?1",
@@ -7436,40 +7547,36 @@ fn fire_reminder_job<R: tauri::Runtime>(
         return;
     }
 
-    // C40 (#3147, live test #5): confirmed (Reed's audit §1) — this
-    // function posted into the Reminders session and returned, with
-    // ZERO calls to `emit_agent_message_notification` anywhere in its
-    // body. The C4 ruling (Matt) is "post AND notify," not "post only."
-    // Resolve what the notification needs BEFORE dropping `conn` below —
-    // `emit_agent_message_notification` re-locks the SAME `Mutex` via a
-    // fresh `DbState`, and `std::sync::Mutex` is not reentrant (same
-    // constraint the completion closure's own comment states elsewhere
-    // in this file).
-    let reminder_agent_name: String = conn
-        .query_row("SELECT name FROM ai_agents WHERE id = ?1", params![job.agent_id], |row| row.get(0))
-        .unwrap_or_else(|_| job.agent_id.clone());
+    // C40 (#3147, live test #5): the C4 ruling (Matt) is "post AND notify,"
+    // not "post only." Resolve what the notification needs BEFORE dropping
+    // `conn` below: `emit_job_done_notification` re-locks the SAME `Mutex`
+    // via a fresh `DbState`, and `std::sync::Mutex` is not reentrant (same
+    // constraint the completion closure's own comment states elsewhere in
+    // this file).
     let reminder_project_display_name = resolve_project_display_name(&conn, &job.project_id);
+    // #772: a reminder is a job run like any other, so it raises the same
+    // one bell, decided in the same place (`bell_for_finished_run` reads the
+    // run's consent requests and whether its session is on screen).
+    let reminder_bell = bell_for_finished_run(&conn, &job.kind, JobOutcome::Done, &job.run_id, &job.session_id, &job.brief);
     drop(conn);
 
     eprintln!("[SCHEDULER] reminder job {} posted directly into session {}, zero provider calls", job.id, job.session_id);
     emit_chip_changed(app, &job.id, chip_target, "done");
 
-    // Same `is_session_open` gate every other `emit_agent_message_
-    // notification` call site uses — a reminder posted while its own
-    // session is on screen needs no notification, only the live-refresh
-    // chip above. Keyed on `reminder_message_id` (#3149/C45's
-    // `NotificationScope::OwnSession`): `agent_message:{message_id}`,
-    // per-firing-unique by construction.
-    if !crate::ai::chat::is_session_open(&job.session_id) {
-        crate::notifications::emit_agent_message_notification(
+    // A reminder posted while its own session is on screen needs no
+    // notification, only the live-refresh chip above
+    // (`bell_for_finished_run` applies the same open-session gate every job
+    // run gets). Keyed on the run id, so each firing is its own bell.
+    if reminder_bell == Some(JobRunBell::Finished) {
+        crate::notifications::emit_job_done_notification(
             app,
             &crate::database::DbState(db.clone()),
-            &reminder_message_id,
-            &reminder_agent_name,
-            if job.brief.trim().is_empty() { "(no output)" } else { job.brief.trim() },
+            &job.run_id,
+            &job.title,
+            job.brief.trim(),
             &reminder_project_display_name,
             &job.session_id,
-            crate::notifications::NotificationScope::OwnSession,
+            false,
         );
     }
 }
@@ -7754,6 +7861,12 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     .ok()
                     .map(|c| resolve_project_display_name(&c, &job_project_id_for_report))
                     .unwrap_or_else(|| "Home".to_string());
+                // #772: the run's own id (minted at claim, #553 build PR 4c-1)
+                // keys the finished-run bell and finds this run's consent
+                // requests; `ran_late` is the missed-window catch-up flag.
+                let job_run_id_for_report = job.run_id.clone();
+                let job_ran_late_for_report = job.ran_late;
+                let job_title_for_bell = job.title.clone();
                 let job_wake_origin = job.wake_origin;
                 let job_chain_depth = job.chain_depth;
                 let db_for_bookkeeping = db.clone();
@@ -7825,6 +7938,18 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                             (write_job_terminal_status(&conn, &job_id_for_bookkeeping, result.outcome), None)
                         };
 
+                    // #772: which bell this run raises, if any. Decided once,
+                    // here, while `conn` is held (it reads this run's consent
+                    // requests); the emits below only act on the answer.
+                    let run_bell = bell_for_finished_run(
+                        &conn,
+                        &job_kind_for_report,
+                        result.outcome,
+                        &job_run_id_for_report,
+                        &job_session_id_for_report,
+                        &result.final_text,
+                    );
+
                     // §2 (#3050 PR 6): chip event on this terminal write —
                     // covers the API-runtime (non-OC) `done`/`failed` write
                     // site Reed's audit named (`~5382`). For a recurring/
@@ -7871,7 +7996,7 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     // key) — gated on the OUTCOME being `Failed`, not on
                     // `status == "failed"` (which stays `"pending"` for
                     // strikes 1 and 2 under the ladder, by design above).
-                    if matches!(result.outcome, JobOutcome::Failed) {
+                    if run_bell == Some(JobRunBell::Failed) {
                         let (attempt, max_attempts, terminal, streak_key) = ladder_failure
                             .unwrap_or_else(|| (1, 1, true, job_id_for_bookkeeping.clone()));
                         crate::notifications::emit_or_update_job_failed_notification(
@@ -7888,45 +8013,11 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                         );
                     }
 
-                    // §36.7/§36.8.1 (#3050 PR 6): recurring/heartbeat jobs
-                    // write their reply into their OWN session (normal turn
-                    // persistence through `run_agent_loop`'s `thread_id =
-                    // job.session_id`, not a separate report-back message)
-                    // — a notification fires here, now, if that job session
-                    // isn't the one currently on screen. `spawn`/`once`'s
-                    // own notification fires below, gated on the actual
-                    // report-back ingest succeeding (different session,
-                    // different condition) UNLESS there is no origin to
-                    // report back to — C38 (#3139, Matt's ruling, one
-                    // notification per firing never two): a `once`/`spawn`
-                    // job WITH an origin keeps exactly today's notification
-                    // (report-back's own, below) as the ONLY one — nothing
-                    // fires here for it. A `once`/`spawn` job with NO
-                    // origin raises ITS notification off this own-session
-                    // write instead, since report-back below never runs for
-                    // it (no origin to write into) — that is the case that
-                    // was silent before this fix.
-                    // C41 (#3147, live test #5): the own-session
-                    // notification used to fire RIGHT HERE, keyed on
-                    // `job-turn-{job_id}` — identical on every firing of
-                    // the same recurring/heartbeat job, so
-                    // `emit_agent_message_notification`'s own dedup
-                    // (`SELECT COUNT(*) FROM notifications WHERE idem_key
-                    // = ?1`, confirmed in `notifications.rs`) skipped every
-                    // firing after the first — one bell, ever, no matter
-                    // how many times Tick fires. Per §1's one-key-scheme
-                    // decision, the fix keys on the message id
-                    // `insert_wake_turn_reply` mints below instead —
-                    // inherently per-firing-unique — so the emit itself
-                    // must move past that call. The GATE (which kinds, and
-                    // whether the session is open) needs neither `conn`
-                    // nor the message id, so it's computed here, unchanged
-                    // in meaning, and the actual emit is deferred to
-                    // `own_session_notification_due` below.
-                    let job_has_no_origin = job_origin_session_id_for_report.is_none();
-                    let own_session_should_notify = ((job_kind_for_report == "recurring" || job_kind_for_report == "heartbeat")
-                        || ((job_kind_for_report == "once" || job_kind_for_report == "spawn") && job_has_no_origin))
-                        && !crate::ai::chat::is_session_open(&job_session_id_for_report);
+                    // #772: one bell per run, on the job's own session, raised
+                    // after the last DB write below (`run_bell`, decided above).
+                    // This replaces the own-session `agent_message` gate (C38,
+                    // C41) and the origin-session bell (C42d): the origin chat
+                    // still gets the report text, never a second bell.
 
                     let conn = match db_for_bookkeeping.lock() {
                         Ok(c) => c,
@@ -8078,20 +8169,6 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                         }
                     };
 
-                    // C41: the deferred own-session notification, now that
-                    // the per-firing message id exists. Deferred (not
-                    // emitted here) for the SAME reason report-back's own
-                    // `agent_message_due` below is deferred:
-                    // `emit_agent_message_notification` re-locks the SAME
-                    // `Mutex` via a fresh `DbState`, and `conn` is still
-                    // held through the report-back/wake-on-complete blocks
-                    // further down. `None` if the insert itself failed
-                    // (no message id minted — nothing to key a per-firing-
-                    // unique notification on; the pre-existing `eprintln!`
-                    // above already surfaces that failure).
-                    let own_session_notification_due: Option<String> =
-                        if own_session_should_notify { own_session_message_id.clone() } else { None };
-
                     // C42b (#3147, live test #5 — Reed's hidden THIRD
                     // finding, beyond the issue's own text): both the
                     // report-back notification key AND `ExternalMessage::
@@ -8129,14 +8206,6 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     // still never dispatches (§30.11.1's own invariant,
                     // untouched by this call).
                     let mut origin_agent_id_resolved: Option<String> = None;
-                    // §36.7/§36.8.1 (#3050 PR 6): deferred until after
-                    // `conn` drops (below) — `emit_agent_message_
-                    // notification` re-locks the SAME `Mutex` via a fresh
-                    // `DbState`, and `std::sync::Mutex` is not reentrant
-                    // (this file's own existing comment elsewhere makes the
-                    // same point about this one connection). Populated iff
-                    // the report-back ingest actually succeeds below.
-                    let mut agent_message_due: Option<(String, String, String)> = None;
                     // C42a (#3147, live test #5, Matt's ruling): widened
                     // from `spawn`/`once` alone to include `recurring`/
                     // `heartbeat` — a recurring/heartbeat job scheduled
@@ -8203,81 +8272,12 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                                         job_id_for_bookkeeping, origin_sid, ingest_result
                                     );
                                     if ingest_result.inserted_count > 0 {
-                                        // C42d (#3147, live test #5
-                                        // FOLLOW-UPS, Matt's live-tested
-                                        // ruling — supersedes this block's
-                                        // own prior C42 comment, below in
-                                        // git history, which argued this
-                                        // gate should stay `spawn`/`once`
-                                        // only): widened to `recurring`/
-                                        // `heartbeat` too. Matt's walk
-                                        // watches HOME, not the job's own
-                                        // hidden schedule session — a
-                                        // recurring job with an origin got
-                                        // the report-back INSERT (C42a/b)
-                                        // but the only notification fired
-                                        // was `own_session_should_notify`'s,
-                                        // targeted at the job's OWN session
-                                        // (`job_session_id_for_report`),
-                                        // never at `origin_sid`. "Three Tick
-                                        // bells" means three bells Matt
-                                        // actually sees for a Home-originated
-                                        // recurring job — this is the one
-                                        // that lands there.
+                                        // #772 (Matt's ruling 2, replaces C42d): the
+                                        // origin chat gets the report text above and
+                                        // NO bell of its own. The run's one bell
+                                        // (`job_done`) points at the job's own
+                                        // session and is raised below.
                                         //
-                                        // The prior reasoning this replaces
-                                        // was correct about the COLLISION
-                                        // risk, wrong about the fix: for
-                                        // `recurring`/`heartbeat` WITH an
-                                        // origin, `own_session_notification_
-                                        // due` (job's own session) and this
-                                        // new origin notification now BOTH
-                                        // fire for the SAME firing.
-                                        // `emit_agent_message_notification`'s
-                                        // dedup is a bare `idem_key` lookup —
-                                        // `SELECT ... WHERE idem_key = ?1`,
-                                        // global, NOT scoped by
-                                        // `target_id`/session the way
-                                        // `idx_chat_local_oc_dedup` is scoped
-                                        // by `thread_id` — so reusing
-                                        // `report_message_key` verbatim for
-                                        // BOTH calls (as `once`/`spawn`
-                                        // safely do today, since their
-                                        // own-session notification is
-                                        // gated OFF whenever an origin
-                                        // exists) would make this new origin
-                                        // call's `idem_key` collide with the
-                                        // own-session call's and get
-                                        // silently dedup-skipped — never
-                                        // reaching the origin at all. Fixed
-                                        // at the emit call site below (not
-                                        // here): the origin notification
-                                        // derives a distinct key by
-                                        // suffixing `report_message_key`
-                                        // (still per-firing, still no
-                                        // timestamp, still not job-id-only
-                                        // on the success path) rather than
-                                        // reusing it raw. `once`/`spawn`
-                                        // are unaffected either way — their
-                                        // own-session notification stays
-                                        // gated OFF when an origin exists
-                                        // (`job_has_no_origin`), so this
-                                        // report-back notification remains
-                                        // their ONLY one, as before.
-                                        //
-                                        // §36.7: "§36.8 report-back lands in
-                                        // a session that is not open" — the
-                                        // `is_session_open` check itself is
-                                        // safe to call here (no DB lock,
-                                        // just the in-memory tracker); only
-                                        // the actual notification emit
-                                        // (which DOES lock) is deferred.
-                                        if job_kind_for_report == "spawn" || job_kind_for_report == "once"
-                                            || job_kind_for_report == "recurring" || job_kind_for_report == "heartbeat"
-                                        {
-                                            agent_message_due = Some((origin_sid.clone(), finished_agent_name.clone(), report_body.clone()));
-                                        }
-
                                         // C18 (§36.7.1/§36.8.1, #3120 PR 1):
                                         // the issue's own words — "the
                                         // message appears only after
@@ -8459,65 +8459,30 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     // notification path below.
                     drop(conn);
 
-                    // C41 (#3147): the own-session notification, keyed on
-                    // the per-firing message id (§1's one key scheme) —
-                    // replaces the job-id-only `job-turn-{job_id}` key that
-                    // used to live at this gate's old, earlier call site.
-                    if let Some(message_id) = own_session_notification_due {
-                        crate::notifications::emit_agent_message_notification(
+                    // #772: the run's one finished bell, on the job's own
+                    // session, keyed on the run (a replay of the same run
+                    // finds the key and skips; the next run is a new bell).
+                    // The failure bell was raised above.
+                    if run_bell == Some(JobRunBell::Finished) {
+                        crate::notifications::emit_job_done_notification(
                             &app_for_report,
                             &DbState(db_for_bookkeeping.clone()),
-                            &message_id,
-                            &finished_agent_name,
-                            if result.final_text.trim().is_empty() { "(no output)" } else { result.final_text.trim() },
+                            &job_run_id_for_report,
+                            &job_title_for_bell,
+                            result.final_text.trim(),
                             &job_project_display_name_for_report,
                             &job_session_id_for_report,
-                            crate::notifications::NotificationScope::OwnSession,
+                            job_ran_late_for_report,
                         );
-                    }
-
-                    if let Some((origin_sid, agent_name, body_text)) = agent_message_due {
-                        if !crate::ai::chat::is_session_open(&origin_sid) {
-                            let first_line = body_text.lines().next().unwrap_or(&body_text);
-                            // C42d (#3147, live test #5 follow-ups): for
-                            // `once`/`spawn` this key is still just
-                            // `report_message_key` in effect (the scope
-                            // is harmless there — their own-session
-                            // notification never fires in parallel, so
-                            // there is nothing to collide with). For
-                            // `recurring`/`heartbeat` WITH an origin,
-                            // `own_session_notification_due`'s emit
-                            // (above, same tick) ALSO fires and already
-                            // consumed the bare `report_message_key` as
-                            // ITS `idem_key` — reusing it here would
-                            // dedup-skip this call silently (see the
-                            // widened-gate comment above for why).
-                            // #3149/C45: the `-origin` suffix is now
-                            // minted by `notification_key` via
-                            // `NotificationScope::Origin` (same
-                            // `report_message_key` firing id passed
-                            // straight through, no caller-side
-                            // `format!("{}-origin", ...)` anymore) —
-                            // byte-identical output, type-enforced scope.
-                            crate::notifications::emit_agent_message_notification(
-                                &app_for_report,
-                                &DbState(db_for_bookkeeping.clone()),
-                                &report_message_key,
-                                &agent_name,
-                                first_line,
-                                &job_project_display_name_for_report,
-                                &origin_sid,
-                                crate::notifications::NotificationScope::Origin,
-                            );
-                        }
                     }
                 });
             }
             Err(e) => {
-                eprintln!(
-                    "[SCHEDULER] Failed to prepare dispatch for job {}: {} — leaving status=running for manual recovery",
-                    job.id, e
-                );
+                // #772: this used to log and leave the job `running` forever
+                // with no bell. It now settles the job as failed (or one
+                // strike for a recurring job) and raises the failure bell.
+                eprintln!("[SCHEDULER] Failed to prepare dispatch for job {}: {}", job.id, e);
+                record_dispatch_failure(&db, &app, &job, &e);
             }
         }
     }

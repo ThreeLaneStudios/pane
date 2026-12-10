@@ -198,6 +198,10 @@ fn process_notification<R: tauri::Runtime>(
 /// enforced only by a comment, not a type. Replacing both with
 /// `notification_key(firing_id, scope)` is a pure refactor: see
 /// `notification_key`'s own doc comment for the byte-identical guarantee.
+// #772: job runs no longer raise `agent_message` bells, so only `OcPickup` is
+// constructed outside tests; `OwnSession` and `Origin` stay as the key shapes
+// already stored in users' notification rows.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationScope {
     /// The firing's own session — today's bare `agent_message:{id}` key.
@@ -318,28 +322,101 @@ pub fn emit_agent_message_notification<R: tauri::Runtime>(
     );
 }
 
-/// #772 (red stub): the `idem_key` of a finished run's bell.
-pub fn job_done_key(_run_id: &str) -> String {
-    String::new()
+/// #772: the `idem_key` of a finished run's bell. Keyed on the RUN (the id
+/// `claim_due_jobs` mints at each claim, #553 build PR 4c-1), so a run that
+/// reaches the emit twice finds the key and skips, while the next run of the
+/// same recurring job gets a fresh key and a fresh bell.
+pub fn job_done_key(run_id: &str) -> String {
+    format!("job_done:{}", run_id)
 }
 
-/// #772 (red stub): the title and body of a finished run's bell.
-pub fn job_done_text(_job_title: &str, _report_first_line: &str, _project_name: &str, _ran_late: bool) -> (String, String) {
-    (String::new(), String::new())
+/// #772: the title and body of a finished run's bell. Pane's own words: the
+/// job's title and "finished", never an agent's name. `ran_late` marks the
+/// one catch-up run for firings the app missed while it was closed. The body
+/// is the first line of the report and the project, or "Finished with no
+/// output" when the report is empty.
+pub fn job_done_text(job_title: &str, report_first_line: &str, project_name: &str, ran_late: bool) -> (String, String) {
+    let name = job_title.trim();
+    let name = if name.is_empty() { "Job" } else { name };
+    let title = if ran_late {
+        format!("{} finished (ran late)", name)
+    } else {
+        format!("{} finished", name)
+    };
+    let first_line = report_first_line.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let body = if first_line.is_empty() {
+        format!("Finished with no output · {}", project_name)
+    } else {
+        format!("{} · {}", first_line, project_name)
+    };
+    (title, body)
 }
 
-/// #772 (red stub): raises the finished-run bell.
+/// #772: raises the one bell for a finished job run. The click target is the
+/// job's own session (`target_kind = 'session'`), which the panel already
+/// routes; it opens at the latest message. Dedup is a SELECT-before-INSERT
+/// on the run's key, the same as `emit_agent_message_notification`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_job_done_notification<R: tauri::Runtime>(
-    _app: &AppHandle<R>,
-    _db: &DbState,
-    _run_id: &str,
-    _job_title: &str,
-    _report: &str,
-    _project_name: &str,
-    _session_id: &str,
-    _ran_late: bool,
+    app: &AppHandle<R>,
+    db: &DbState,
+    run_id: &str,
+    job_title: &str,
+    report: &str,
+    project_name: &str,
+    session_id: &str,
+    ran_late: bool,
 ) {
+    eprintln!("[notifications] job_done: run={} session={} ran_late={}", run_id, session_id, ran_late);
+    let idem_key = job_done_key(run_id);
+
+    let already_exists = match db.0.lock() {
+        Ok(conn) => conn
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE idem_key = ?1",
+                params![idem_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0,
+        Err(e) => {
+            eprintln!("[notifications] emit_job_done_notification: lock failed on dedup check: {}", e);
+            false
+        }
+    };
+    if already_exists {
+        eprintln!("[notifications] job_done idem_key={} already recorded — skipping duplicate emit", idem_key);
+        return;
+    }
+
+    let (title, raw_body) = job_done_text(job_title, report, project_name, ran_late);
+    // Same defense-in-depth as `emit_agent_message_notification` (#3178): a
+    // report can echo an absolute asset path, and no notification body may
+    // carry one.
+    let (body, stripped) = crate::ai::image_gen::relativize_absolute_asset_paths(&raw_body);
+    if stripped > 0 {
+        eprintln!(
+            "[notifications] emit_job_done_notification: stripped {} absolute asset path(s) from notification body (#3178 defense-in-depth)",
+            stripped
+        );
+    }
+    let expires_at = (Local::now() + Duration::days(7))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    process_notification(
+        app,
+        db,
+        NOTIF_TYPE_JOB_DONE,
+        &title,
+        &body,
+        "system",
+        Some("session"),
+        Some(session_id),
+        Some(idem_key.as_str()),
+        Some(expires_at.as_str()),
+        true, // in-app + OS pop-up, like every other job bell
+    );
 }
 
 /// §36.7 Ruling 1 (Matt, 2026-10-29) — "one notification per failure
