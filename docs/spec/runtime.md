@@ -210,6 +210,7 @@ On launch, and whenever the tick finds `next_run_at` more than one interval in t
 
 - `once`: run now.
 - `recurring` / `heartbeat`: run **once**, then recompute `next_run_at` from now. A schedule that missed 40 firings while the Mac was asleep runs one catch-up, not 40 (`missed_count` is incremented and shown in the UI).
+- A claim counts as missed only when the first firing of the cron after the OLD `next_run_at` is already due at the claim time; that test is the pure `is_missed(cron, old_next, now)` in `ai::scheduler`, which `recompute_recurrence` calls with `Local::now()` (#785). So an hourly job claimed in minute 0 of an hour, one minute after its old time, is counted as missed.
 
 ### §36.3.6 Creation and the job session
 
