@@ -4080,6 +4080,10 @@ pub(crate) struct ClaimedJob {
     /// `"ownRunId"` (`build_job_context_clone`); a consent request is keyed
     /// on it. "Run now" also goes through `claim_due_jobs`.
     pub run_id: String,
+    /// §41.7, build PR 4c-3 (#553): how many of this job's pending delete
+    /// requests this claim closed as `superseded` (its next run has
+    /// started), so `scheduler_tick` tells the cards on screen to re-read.
+    pub superseded_delete_requests: usize,
 }
 
 /// Full row shape needed only transiently, inside `claim_due_jobs`'s lock, to
@@ -4230,6 +4234,17 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
         // "Run now" included, is claimed here, so no two runs share one.
         let run_id = uuid::Uuid::new_v4().to_string();
         eprintln!("[SCHEDULER] Claimed job={} kind={} run={}", row.id, row.kind, run_id);
+
+        // §41.7, build PR 4c-3 (#553, Matt's ruling 1): the job's next run
+        // has started, so its pending delete requests close as
+        // `superseded`. A failure is logged and never stops the run.
+        let superseded_delete_requests = match crate::ai::mcp_consent::supersede_pending_delete_requests(conn, &row.id) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("[SCHEDULER] Job {}: could not supersede its delete requests: {}", row.id, e);
+                0
+            }
+        };
         claimed.push(ClaimedJob {
             id: row.id,
             kind: row.kind,
@@ -4245,6 +4260,7 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
             chain_depth: row.chain_depth,
             wake_origin: row.wake_origin,
             run_id,
+            superseded_delete_requests,
         });
     }
 
@@ -5160,13 +5176,20 @@ pub enum RunOnceMoreOutcome {
     StillRunning,
 }
 
+/// The statuses of a one-time job that "Run job again" re-arms: the job ran
+/// to an end on its own (§41.7; Matt, #553, 2026-12-10). A job the user
+/// cancelled or stopped, or one in the retired `sent` state, is not.
+pub(crate) const RUN_ONCE_MORE_REARM_STATUSES: [&str; 3] = ["done", "failed", "missed"];
+
 /// Run a job once more, for the consent card's "Run job again" (§41.7,
 /// §41.9, build PR 4c-2, #553). A pending or paused job gets the same update
-/// "Run now" makes. A one-time job that already finished is made runnable
-/// again first (status back to `pending`, due now, and out of the archive),
-/// because "Run now" alone refuses a finished job (Matt's ruling 4). A
-/// recurring or heartbeat job in any other state gets "Run now"'s own answer.
-/// A running job is left alone. Spawn and wake jobs are refused.
+/// "Run now" makes. A one-time job that finished on its own (done, failed,
+/// or missed) is made runnable again first (status back to `pending`, due
+/// now, and out of the archive), because "Run now" alone refuses a finished
+/// job (Matt's ruling 4); a cancelled, stopped, or sent one-time job is
+/// refused (build PR 4c-3). A recurring or heartbeat job in any other state
+/// gets "Run now"'s own answer. A running job is left alone. Spawn and wake
+/// jobs are refused.
 pub(crate) fn run_job_once_more(conn: &rusqlite::Connection, job_id: &str) -> Result<RunOnceMoreOutcome, String> {
     let row: Option<(String, String)> = conn
         .query_row(
@@ -5190,11 +5213,15 @@ pub(crate) fn run_job_once_more(conn: &rusqlite::Connection, job_id: &str) -> Re
         run_job_now_on(conn, job_id)?;
         return Ok(RunOnceMoreOutcome::Started);
     }
+    if !RUN_ONCE_MORE_REARM_STATUSES.contains(&status.as_str()) {
+        eprintln!("[run_job_once_more] job_id={} is '{}', not re-armed", job_id, status);
+        return Err(format!("This job was {}, so it can't be run again from here.", status));
+    }
     let updated = conn
         .execute(
             "UPDATE agent_jobs SET status = 'pending', next_run_at = datetime('now'), \
                     archived_at = NULL, updated_at = datetime('now') \
-             WHERE id = ?1 AND kind = 'once' AND status NOT IN ('running', 'pending', 'paused')",
+             WHERE id = ?1 AND kind = 'once' AND status IN ('done', 'failed', 'missed')",
             params![job_id],
         )
         .map_err(|e| format!("run_job_once_more: re-arm failed for {}: {}", job_id, e))?;
@@ -7508,6 +7535,11 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
         // touching `claim_job`/`claim_due_jobs`'s tested signatures at all.
         let chip_target_claim: &str = job.origin_session_id.as_deref().unwrap_or(&job.session_id);
         emit_chip_changed(&app, &job.id, chip_target_claim, "running");
+        // §41.7, build PR 4c-3 (#553): the claim closed this job's earlier
+        // delete requests; their cards re-read and show "Earlier run".
+        if job.superseded_delete_requests > 0 {
+            crate::ai::mcp_consent::emit_consent_changed_for_job(&app, &job.id);
+        }
 
         // C4 (#3120 PR 2, Reed's re-cut brief): `reminder` fires with ZERO
         // provider calls — ahead of BOTH the OC branch below (which would
@@ -10837,7 +10869,7 @@ mod scheduler_v2_tests {
             session_id: chained_claimed.session_id, runtime_type: chained_claimed.runtime_type,
             origin_session_id: chained_claimed.origin_session_id, parent_job_id: chained_claimed.parent_job_id,
             root_job_id: chained_claimed.root_job_id, chain_depth: chained_claimed.chain_depth,
-            wake_origin: chained_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(),
+            wake_origin: chained_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0,
         };
 
         let app = tauri::test::mock_app();
@@ -10866,7 +10898,7 @@ mod scheduler_v2_tests {
             session_id: standalone_claimed.session_id, runtime_type: standalone_claimed.runtime_type,
             origin_session_id: standalone_claimed.origin_session_id, parent_job_id: standalone_claimed.parent_job_id,
             root_job_id: standalone_claimed.root_job_id, chain_depth: standalone_claimed.chain_depth,
-            wake_origin: standalone_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(),
+            wake_origin: standalone_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0,
         };
         drop(conn2);
         let prep2 = prepare_job_dispatch(&db, &app.handle(), &standalone_claimed).await.expect("prepare_job_dispatch must succeed");
@@ -10887,7 +10919,7 @@ mod scheduler_v2_tests {
             project_id: row.project_id, session_id: row.session_id, runtime_type: row.runtime_type,
             origin_session_id: row.origin_session_id, parent_job_id: row.parent_job_id,
             root_job_id: row.root_job_id, chain_depth: row.chain_depth, wake_origin: row.wake_origin,
-            run_id: uuid::Uuid::new_v4().to_string(),
+            run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0,
         }
     }
 

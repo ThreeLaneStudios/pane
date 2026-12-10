@@ -277,4 +277,40 @@ describe('ConsentCard: the buttons call the commands with the request id', () =>
     );
     expect(view.container.querySelectorAll('button')).toHaveLength(0);
   });
+
+  /**
+   * Carried item (c) of Kitteh's audit of #784, fixed in build PR 4c-3:
+   * when a re-read after pane-consent-changed fails, the old card must not
+   * stay on screen with live buttons. Mutation: keep the last card when
+   * the re-read fails, and this reddens.
+   */
+  it('a re-read that fails replaces the card, so no stale button can be clicked', async () => {
+    const { view, el } = await mount(card());
+    expect(parts(el).buttons).toEqual(['Allow for Linear', 'Not now']);
+    const listener = mocks.listeners.find((l) => l.event === 'pane-consent-changed');
+    mocks.consentCardGet.mockRejectedValue('consent request not found: req-1');
+    listener!.handler();
+    await waitFor(() =>
+      expect(norm(view.container.querySelector('[data-testid="consent-card-load-error"]')?.textContent)).toBe(
+        "Couldn't load this request: consent request not found: req-1"
+      ),
+      { container: view.container }
+    );
+    expect(view.container.querySelector('[data-testid="consent-card"]')).toBeNull();
+    expect(view.container.querySelectorAll('button')).toHaveLength(0);
+  });
+
+  it('a re-read that fails after a button click also leaves no buttons', async () => {
+    const { view, el } = await mount(card());
+    mocks.consentRequestAllow.mockResolvedValue(undefined);
+    mocks.consentCardGet.mockRejectedValue('database is locked');
+    await fireEvent.click(el.querySelectorAll('button')[0]);
+    await waitFor(() =>
+      expect(norm(view.container.querySelector('[data-testid="consent-card-load-error"]')?.textContent)).toBe(
+        "Couldn't load this request: database is locked"
+      ),
+      { container: view.container }
+    );
+    expect(view.container.querySelectorAll('button')).toHaveLength(0);
+  });
 });

@@ -4,11 +4,13 @@
 //! the job gate (`chat.rs`, `check_connection_job_gate`).
 //!
 //! This file holds the request writer, the value checks the spec lists,
-//! and (build PR 4c-2) the card's four commands: `consent_card_get`,
+//! (build PR 4c-2) the card's four commands: `consent_card_get`,
 //! `consent_request_allow`, `consent_request_dismiss`, and
-//! `consent_run_job_again`. 4c-3 calls the writer from the gate's refusal
-//! branch. Until 4c-3 lands, nothing calls the writer in production, so no
-//! request row and no card exist and the commands have nothing to act on.
+//! `consent_run_job_again`, and (build PR 4c-3) `raise_consent_request`,
+//! which the job gate's refusal branch calls to write the request and its
+//! card, plus the clean-up steps: closing change requests when the switch
+//! is turned on, superseding a job's delete requests when its next run
+//! starts, and deleting requests and cards with their connection or job.
 //!
 //! Not a tool-dispatch file: no agent tool names anything here, and the
 //! switch writer (`set_jobs_may_act`) stays in `mcp_connections.rs`. The
@@ -102,7 +104,6 @@ pub fn validate_resolution(resolution: &str) -> Result<(), String> {
 /// can land between the count and the insert. `ON CONFLICT ... DO NOTHING`
 /// names the one unique key it skips on; any other constraint failure is
 /// an error, not a silent skip.
-#[allow(dead_code)] // no production caller until 4c-3 wires it into the job gate's refusal branch; exercised by this file's tests
 #[allow(clippy::too_many_arguments)]
 pub fn insert_consent_request(
     conn: &Connection,
@@ -180,9 +181,207 @@ pub fn insert_consent_request(
     Ok(None)
 }
 
-/// The event every card listens for. Emitted after Allow, Not now, and Run
-/// job again, so each card on screen re-reads its own request (Allow can
-/// close several at once).
+/// What one refused call in a background job carries into a consent
+/// request (§41.7, build PR 4c-3, #553). Every value comes from Pane: the
+/// job context (`ownJobId`, `ownRunId`), the turn's own session, and the
+/// dispatch-time tool row the gate refused. None comes from model text.
+#[derive(Debug, Clone, Copy)]
+pub struct RefusedJobCall<'a> {
+    /// `ownRunId` from the job context; `None` falls back to the job id.
+    pub run_id: Option<&'a str>,
+    /// `ownJobId` from the job context.
+    pub job_id: &'a str,
+    pub connection_id: &'a str,
+    /// The job's own session (the turn's `own_turn_session_id`), where the
+    /// card is written. Never the chat the job was created from.
+    pub session_id: &'a str,
+    pub pane_name: &'a str,
+    /// `CallableTool.remote_name`, filtered and capped by the writer.
+    pub tool_name: &'a str,
+    /// The gate's refusal reason.
+    pub reason: &'a str,
+}
+
+/// Write the request and, only when it is new, its card row, in one
+/// transaction (§41.7, §41.9, build PR 4c-3, #553). Returns the request id
+/// when both were written, `None` when nothing was (a second refusal in the
+/// same run, or the connection's 20 waiting requests). An error rolls both
+/// back, so a request never exists without its card or a card without its
+/// request.
+///
+/// The card row is `role = 'assistant'`, `synthetic = 1`, the job's id in
+/// `job_id`, empty content, and `consent_request_id` set, in the job's own
+/// session only. `synthetic` with `job_id` set is the shape the chat's
+/// loaders show (`messageVisibility.ts`, `isHiddenSyntheticRow` hides only
+/// a synthetic row with no `job_id`); `consent_request_id` keeps it out of
+/// every model context (`chat::is_model_context_row`). The session must be
+/// a real chat session, or nothing is written.
+pub fn write_consent_request_and_card(conn: &Connection, call: &RefusedJobCall<'_>) -> Result<Option<String>, String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("raise consent request: could not start a transaction: {}", e))?;
+    let Some(request_id) = insert_consent_request(
+        &tx,
+        call.run_id,
+        call.job_id,
+        call.connection_id,
+        Some(call.session_id),
+        call.pane_name,
+        call.tool_name,
+        call.reason,
+    )?
+    else {
+        return Ok(None);
+    };
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let written = tx
+        .execute(
+            "INSERT INTO chat_messages_local
+                 (id, project_id, thread_id, role, content, created_at, synthetic, job_id, consent_request_id)
+             SELECT ?1, COALESCE(s.project_id, ''), s.id, 'assistant', '', datetime('now'), 1, ?3, ?4
+             FROM chat_sessions s WHERE s.id = ?2",
+            params![message_id, call.session_id, call.job_id, request_id],
+        )
+        .map_err(|e| format!("raise consent request: card insert failed: {}", e))?;
+    if written != 1 {
+        return Err(format!(
+            "raise consent request: no chat session {} for the card, nothing written",
+            call.session_id
+        ));
+    }
+    tx.commit().map_err(|e| format!("raise consent request: commit failed: {}", e))?;
+    eprintln!(
+        "[CONSENT] Card written: request={} message={} session={} job={}",
+        request_id, message_id, call.session_id, call.job_id
+    );
+    Ok(Some(request_id))
+}
+
+/// Called by the job gate's refusal branch (`chat.rs`, `run_agent_loop`)
+/// after the usage-log write (§41.7, §41.9, build PR 4c-3, #553). Writes the
+/// request and its card through `write_consent_request_and_card` and, only
+/// when they are new, tells every card on screen to re-read. It never
+/// touches `jobs_may_act`: only the user changes the switch. A refusal
+/// reason with no request kind (an unknown label) raises nothing.
+///
+/// The caller logs an error and refuses the call regardless: the gate's
+/// decision never depends on this write.
+pub fn raise_consent_request<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    db: &DbState,
+    call: &RefusedJobCall<'_>,
+) -> Result<Option<String>, String> {
+    if validate_reason(call.reason).is_err() {
+        eprintln!(
+            "[CONSENT] No request for reason={} (not a request kind), job={} connection={}",
+            call.reason, call.job_id, call.connection_id
+        );
+        return Ok(None);
+    }
+    // The lock is released before the event is sent.
+    let raised = {
+        let conn = db.0.lock().map_err(|e| format!("raise consent request: DB lock error: {}", e))?;
+        write_consent_request_and_card(&conn, call)?
+    };
+    if let Some(request_id) = raised.as_deref() {
+        emit_consent_changed(app, request_id, call.connection_id);
+    }
+    Ok(raised)
+}
+
+/// Close every pending change request (`jobs_may_act_off`) on a connection
+/// as `allowed`. The one statement both Allow and the Settings switch use
+/// to close requests when the switch is turned on (§41.7, Matt's ruling 2).
+/// Returns how many were closed.
+pub fn close_pending_change_requests(conn: &Connection, connection_id: &str) -> Result<usize, String> {
+    validate_resolution(RESOLUTION_ALLOWED)?;
+    conn.execute(
+        "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+         WHERE connection_id = ?2 AND reason = ?3 AND resolved_at IS NULL",
+        params![RESOLUTION_ALLOWED, connection_id, REASON_JOBS_MAY_ACT_OFF],
+    )
+    .map_err(|e| format!("closing pending change requests failed: {}", e))
+}
+
+/// A job's next run has started: its pending delete requests close as
+/// `superseded` (§41.7, Matt's ruling 1). Change requests are left alone;
+/// each run raises its own. Called by `scheduler::claim_due_jobs`. Returns
+/// how many were closed.
+pub fn supersede_pending_delete_requests(conn: &Connection, job_id: &str) -> Result<usize, String> {
+    validate_resolution(RESOLUTION_SUPERSEDED)?;
+    let closed = conn
+        .execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+             WHERE job_id = ?2 AND reason = ?3 AND resolved_at IS NULL",
+            params![RESOLUTION_SUPERSEDED, job_id, REASON_DELETES_IN_JOB],
+        )
+        .map_err(|e| format!("superseding delete requests failed for job {}: {}", job_id, e))?;
+    if closed > 0 {
+        eprintln!("[CONSENT] Superseded {} pending delete request(s) for job={}", closed, job_id);
+    }
+    Ok(closed)
+}
+
+/// Delete the requests that `owner_sql` selects (`WHERE` on the request
+/// table) and their card rows, card rows first: a card row references its
+/// request, and foreign keys are enforced (§41.2). One savepoint, so it
+/// works inside a caller's transaction too, and a failure leaves both
+/// tables as they were.
+fn delete_requests_and_cards(conn: &Connection, owner_sql: &str, owner_id: &str, what: &str) -> Result<(usize, usize), String> {
+    conn.execute_batch("SAVEPOINT consent_delete")
+        .map_err(|e| format!("deleting consent requests for {}: savepoint failed: {}", what, e))?;
+    let result = (|| -> Result<(usize, usize), String> {
+        let cards = conn
+            .execute(
+                &format!(
+                    "DELETE FROM chat_messages_local WHERE consent_request_id IN
+                         (SELECT id FROM connection_consent_requests WHERE {} = ?1)",
+                    owner_sql
+                ),
+                params![owner_id],
+            )
+            .map_err(|e| format!("deleting consent cards for {}: {}", what, e))?;
+        let requests = conn
+            .execute(&format!("DELETE FROM connection_consent_requests WHERE {} = ?1", owner_sql), params![owner_id])
+            .map_err(|e| format!("deleting consent requests for {}: {}", what, e))?;
+        Ok((requests, cards))
+    })();
+    match result {
+        Ok(counts) => {
+            conn.execute_batch("RELEASE consent_delete")
+                .map_err(|e| format!("deleting consent requests for {}: release failed: {}", what, e))?;
+            if counts != (0, 0) {
+                eprintln!("[CONSENT] Deleted {} request(s) and {} card(s) for {}", counts.0, counts.1, what);
+            }
+            Ok(counts)
+        }
+        Err(e) => {
+            if let Err(rb) = conn.execute_batch("ROLLBACK TO consent_delete; RELEASE consent_delete") {
+                eprintln!("[CONSENT] Rollback after a failed delete also failed: {}", rb);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// A connection is being deleted: delete its requests and their cards
+/// first (both `connection_delete` paths, `mcp_connections.rs`). Returns
+/// (requests, cards) deleted.
+pub fn delete_consent_for_connection(conn: &Connection, connection_id: &str) -> Result<(usize, usize), String> {
+    delete_requests_and_cards(conn, "connection_id", connection_id, &format!("connection {}", connection_id))
+}
+
+/// A job is being deleted: delete its requests and their cards
+/// (`tools::execute_delete_archived_job`). Returns (requests, cards).
+pub fn delete_consent_for_job(conn: &Connection, job_id: &str) -> Result<(usize, usize), String> {
+    delete_requests_and_cards(conn, "job_id", job_id, &format!("job {}", job_id))
+}
+
+/// The event every card listens for. Emitted when a request is raised,
+/// after Allow, Not now, and Run job again, when the Settings switch closes
+/// requests, and when a job's next run supersedes its delete requests, so
+/// each card on screen re-reads its own request (one change can close
+/// several at once).
 pub const CONSENT_CHANGED_EVENT: &str = "pane-consent-changed";
 
 /// What the card draws, read by Pane from the request row and, live, from
@@ -333,13 +532,7 @@ pub fn allow_consent_request(conn: &Connection, request_id: &str) -> Result<Allo
         return Err("The connection for this request was removed.".to_string());
     }
     crate::ai::mcp_connections::set_jobs_may_act(&tx, &connection_id, true)?;
-    let closed = tx
-        .execute(
-            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
-             WHERE connection_id = ?2 AND reason = ?3 AND resolved_at IS NULL",
-            params![RESOLUTION_ALLOWED, connection_id, REASON_JOBS_MAY_ACT_OFF],
-        )
-        .map_err(|e| format!("allow: closing requests failed: {}", e))?;
+    let closed = close_pending_change_requests(&tx, &connection_id).map_err(|e| format!("allow: {}", e))?;
     tx.commit().map_err(|e| format!("allow: commit failed: {}", e))?;
     eprintln!(
         "[CONSENT] Allowed: request={} connection={} switch on, {} pending change request(s) closed",
@@ -397,11 +590,22 @@ pub fn run_job_again_for_request(conn: &Connection, request_id: &str) -> Result<
     Ok((connection_id, outcome))
 }
 
-fn emit_consent_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>, request_id: &str, connection_id: &str) {
-    if let Err(e) = app.emit(
-        CONSENT_CHANGED_EVENT,
-        serde_json::json!({ "request_id": request_id, "connection_id": connection_id }),
-    ) {
+pub(crate) fn emit_consent_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>, request_id: &str, connection_id: &str) {
+    emit_consent_payload(app, serde_json::json!({ "request_id": request_id, "connection_id": connection_id }));
+}
+
+/// The Settings switch closed a connection's change requests (4c-3).
+pub(crate) fn emit_consent_changed_for_connection<R: tauri::Runtime>(app: &tauri::AppHandle<R>, connection_id: &str) {
+    emit_consent_payload(app, serde_json::json!({ "connection_id": connection_id }));
+}
+
+/// A job's next run superseded its delete requests (4c-3).
+pub(crate) fn emit_consent_changed_for_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: &str) {
+    emit_consent_payload(app, serde_json::json!({ "job_id": job_id }));
+}
+
+fn emit_consent_payload<R: tauri::Runtime>(app: &tauri::AppHandle<R>, payload: serde_json::Value) {
+    if let Err(e) = app.emit(CONSENT_CHANGED_EVENT, payload) {
         eprintln!("[CONSENT] Could not emit {}: {}", CONSENT_CHANGED_EVENT, e);
     }
 }
@@ -1000,5 +1204,301 @@ mod tests {
         let before = job_row(&conn, "job-1");
         assert_eq!(run_job_again_for_request(&conn, &id).unwrap().1, RunOnceMoreOutcome::StillRunning);
         assert_eq!(job_row(&conn, "job-1"), before, "a running job is left as it is");
+    }
+
+    // ── §41.7, §41.9, build PR 4c-3 (#553): raising a request and its card ──
+
+    use tauri::Listener;
+
+    const ORIGIN_SESSION: &str = "sess-origin";
+
+    /// A job seeded by `seed_job` (its own session is `sess-<job_id>`) that
+    /// was created from the chat `sess-origin`.
+    fn seed_job_from_chat(conn: &Connection, job_id: &str, kind: &str, status: &str) {
+        seed_job(conn, job_id, kind, status, "Morning brief");
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_sessions (id, project_id, origin, created_at, last_active_at, is_active)
+             VALUES (?1, 'workspace', 'chat', datetime('now'), datetime('now'), 1)",
+            params![ORIGIN_SESSION],
+        )
+        .expect("seed origin chat");
+        conn.execute("UPDATE agent_jobs SET origin_session_id = ?1 WHERE id = ?2", params![ORIGIN_SESSION, job_id])
+            .expect("link the job to its origin chat");
+    }
+
+    fn call<'a>(run_id: Option<&'a str>, job_id: &'a str, session_id: &'a str, reason: &'a str) -> RefusedJobCall<'a> {
+        RefusedJobCall {
+            run_id,
+            job_id,
+            connection_id: "conn-linear",
+            session_id,
+            pane_name: "linear__save_issue",
+            tool_name: "save_issue",
+            reason,
+        }
+    }
+
+    /// (thread, consent_request_id, job_id, synthetic, role, content) of every card row.
+    fn cards(conn: &Connection) -> Vec<(String, String, Option<String>, i64, String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT thread_id, consent_request_id, job_id, synthetic, role, content FROM chat_messages_local
+                 WHERE consent_request_id IS NOT NULL ORDER BY rowid",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    fn rows_in(conn: &Connection, thread: &str) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1", params![thread], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn event_counter(app: &tauri::App<tauri::test::MockRuntime>) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n_for_listener = n.clone();
+        app.listen(CONSENT_CHANGED_EVENT, move |_| {
+            n_for_listener.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        n
+    }
+
+    /// One request and one card, in the job's own session, and nothing in
+    /// the chat the job was created from (§41.9, R6). Mutation: write the
+    /// card into the job's `origin_session_id` too, and this reddens.
+    #[test]
+    fn raise_writes_one_request_and_one_card_in_the_job_session_only() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        let app = app_with(conn);
+        let events = event_counter(&app);
+        let raised = raise_consent_request(
+            app.handle(),
+            &app.state::<DbState>(),
+            &call(Some("run-1"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF),
+        )
+        .expect("raise succeeds")
+        .expect("a new request");
+        with_conn(&app, |c| {
+            assert_eq!(count(c, "1 = 1"), 1, "one request");
+            let (run, session): (String, Option<String>) = c
+                .query_row("SELECT run_id, session_id FROM connection_consent_requests WHERE id = ?1", params![raised], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((run.as_str(), session.as_deref()), ("run-1", Some("sess-job-1")));
+            assert_eq!(
+                cards(c),
+                vec![(
+                    "sess-job-1".to_string(),
+                    raised.clone(),
+                    Some("job-1".to_string()),
+                    1,
+                    "assistant".to_string(),
+                    String::new()
+                )],
+                "one card row in the job's own session: synthetic, with the job id, empty text"
+            );
+            assert_eq!(rows_in(c, ORIGIN_SESSION), 0, "nothing is written in the chat the job was created from");
+            assert_eq!(switch(c, "conn-linear"), 0, "raising a request never turns the switch on");
+        });
+        assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 1, "one pane-consent-changed for a new request");
+    }
+
+    /// Within one run, a second refusal for the same connection and reason
+    /// raises no second card and no second event.
+    #[test]
+    fn raise_writes_nothing_for_a_second_refusal_in_the_same_run() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "recurring", "running");
+        let app = app_with(conn);
+        let events = event_counter(&app);
+        let db = app.state::<DbState>();
+        let c1 = call(Some("run-1"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF);
+        assert!(raise_consent_request(app.handle(), &db, &c1).unwrap().is_some());
+        assert_eq!(raise_consent_request(app.handle(), &db, &c1).unwrap(), None, "the second refusal raises nothing");
+        with_conn(&app, |c| {
+            assert_eq!(count(c, "1 = 1"), 1);
+            assert_eq!(cards(c).len(), 1, "one card for the run");
+        });
+        assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 1, "no event when nothing was written");
+    }
+
+    /// Every blocked run raises its own card (R7). Mutation: key on the job
+    /// id only (ignore `run_id`), and this reddens.
+    #[test]
+    fn raise_writes_a_new_request_and_card_for_a_second_run() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "recurring", "running");
+        let app = app_with(conn);
+        let db = app.state::<DbState>();
+        let first = raise_consent_request(app.handle(), &db, &call(Some("run-1"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF))
+            .unwrap()
+            .expect("first run");
+        let second = raise_consent_request(app.handle(), &db, &call(Some("run-2"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF))
+            .unwrap()
+            .expect("second run");
+        assert_ne!(first, second);
+        with_conn(&app, |c| {
+            let card_ids: Vec<String> = cards(c).into_iter().map(|row| row.1).collect();
+            assert_eq!(card_ids, vec![first.clone(), second.clone()], "one card per run, in order");
+        });
+    }
+
+    /// A card that cannot be written takes its request with it, and the
+    /// error comes back to the caller (the gate logs it and still refuses).
+    #[test]
+    fn raise_rolls_the_request_back_when_the_card_cannot_be_written() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        let app = app_with(conn);
+        let events = event_counter(&app);
+        let err = raise_consent_request(
+            app.handle(),
+            &app.state::<DbState>(),
+            &call(Some("run-1"), "job-1", "no-such-session", REASON_JOBS_MAY_ACT_OFF),
+        )
+        .expect_err("a card with no session is an error");
+        assert!(err.contains("no-such-session"), "the error names the session: {}", err);
+        with_conn(&app, |c| {
+            assert_eq!(count(c, "1 = 1"), 0, "the request is rolled back with its card");
+            assert!(cards(c).is_empty());
+        });
+        assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A refusal for an unknown label has no request kind: nothing is raised.
+    #[test]
+    fn raise_writes_nothing_for_a_reason_that_is_not_a_request_kind() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        let app = app_with(conn);
+        let raised = raise_consent_request(app.handle(), &app.state::<DbState>(), &call(Some("run-1"), "job-1", "sess-job-1", "unknown_label"))
+            .expect("not an error");
+        assert_eq!(raised, None);
+        with_conn(&app, |c| assert_eq!((count(c, "1 = 1"), cards(c).len()), (0, 0)));
+    }
+
+    /// The job-spam bound: however many jobs are blocked on one connection,
+    /// at most 20 requests, and so 20 cards, wait at once (ruling 5, as
+    /// amended Dec 9: every waiting request counts).
+    #[test]
+    fn at_most_twenty_cards_wait_on_a_connection_however_many_jobs_are_blocked() {
+        let conn = setup_db();
+        for i in 0..25 {
+            seed_job_from_chat(&conn, &format!("job-{}", i), "spawn", "running");
+        }
+        let app = app_with(conn);
+        let db = app.state::<DbState>();
+        let mut raised = 0;
+        for i in 0..25 {
+            let job = format!("job-{}", i);
+            let session = format!("sess-{}", job);
+            let run = format!("run-{}", i);
+            let reason = if i % 2 == 0 { REASON_JOBS_MAY_ACT_OFF } else { REASON_DELETES_IN_JOB };
+            if raise_consent_request(app.handle(), &db, &call(Some(&run), &job, &session, reason)).unwrap().is_some() {
+                raised += 1;
+            }
+        }
+        assert_eq!(raised, MAX_PENDING_REQUESTS_PER_CONNECTION);
+        with_conn(&app, |c| {
+            assert_eq!(count(c, "resolved_at IS NULL"), MAX_PENDING_REQUESTS_PER_CONNECTION);
+            assert_eq!(cards(c).len() as i64, MAX_PENDING_REQUESTS_PER_CONNECTION, "no card past the cap");
+        });
+    }
+
+    /// Matt's ruling 1: when a job's next run starts, its pending delete
+    /// requests close as `superseded`; its change requests stay. Through the
+    /// real claim. Mutation: drop the supersede call from `claim_due_jobs`,
+    /// and this reddens.
+    #[test]
+    fn next_run_start_supersedes_pending_delete_requests() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "pending");
+        seed_job_from_chat(&conn, "job-2", "once", "done");
+        let delete = request(&conn, "run-1", "job-1", "conn-linear", "delete_issue", REASON_DELETES_IN_JOB);
+        let change = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let other_job = request(&conn, "run-9", "job-2", "conn-linear", "delete_issue", REASON_DELETES_IN_JOB);
+        conn.execute("UPDATE agent_jobs SET next_run_at = datetime('now', '-1 minute') WHERE id = 'job-1'", []).unwrap();
+
+        let claimed = crate::ai::scheduler::claim_due_jobs(&conn, 10).expect("claim");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].superseded_delete_requests, 1, "the claim reports what it closed, for the event");
+        assert_eq!(state_of(&conn, &delete).1.as_deref(), Some(RESOLUTION_SUPERSEDED));
+        assert!(state_of(&conn, &delete).0.is_some());
+        assert_eq!(state_of(&conn, &change), (None, None), "a change request is not superseded");
+        assert_eq!(state_of(&conn, &other_job), (None, None), "another job's delete request stays");
+        assert_eq!(consent_card_for(&conn, &delete).unwrap().state, "superseded", "the card draws \"Earlier run\"");
+    }
+
+    /// A request and its card row in `session`, written directly, so this
+    /// test does not depend on the raise path.
+    fn request_with_card(conn: &Connection, run: &str, job_id: &str, session: &str, reason: &str) -> String {
+        let id = request(conn, run, job_id, "conn-linear", "save_issue", reason);
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, synthetic, job_id, consent_request_id)
+             VALUES (?1, 'workspace', ?2, 'assistant', '', datetime('now'), 1, ?3, ?4)",
+            params![format!("msg-{}", id), session, job_id, id],
+        )
+        .expect("card row");
+        id
+    }
+
+    /// Deleting a job deletes its requests and their cards, wherever the
+    /// cards are, through the real delete. Mutation: drop the clean-up call
+    /// from `execute_delete_archived_job`, and this reddens.
+    #[test]
+    fn job_delete_removes_requests_and_cards() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "done");
+        seed_job_from_chat(&conn, "job-2", "once", "done");
+        let in_job_session = request_with_card(&conn, "run-1", "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF);
+        // A card for the same job in another session (a wake job's own
+        // session is the chat it was created from).
+        let elsewhere = request_with_card(&conn, "run-2", "job-1", ORIGIN_SESSION, REASON_DELETES_IN_JOB);
+        let kept = request_with_card(&conn, "run-3", "job-2", "sess-job-2", REASON_JOBS_MAY_ACT_OFF);
+        let app = app_with(conn);
+
+        crate::ai::tools::execute_delete_archived_job(&serde_json::json!({ "job_id": "job-1" }), &app.state::<DbState>())
+            .expect("the job is deleted");
+
+        with_conn(&app, |c| {
+            assert_eq!(count(c, "job_id = 'job-1'"), 0, "the job's requests are gone");
+            let left: Vec<String> = cards(c).into_iter().map(|row| row.1).collect();
+            assert_eq!(left, vec![kept.clone()], "the job's cards are gone, in its session and elsewhere");
+            assert!(!left.contains(&in_job_session) && !left.contains(&elsewhere));
+            assert_eq!(count(c, "job_id = 'job-2'"), 1, "another job's request stays");
+        });
+    }
+
+    /// Carried item (a), Matt, #553, 2026-12-10: "Run job again" re-arms a
+    /// one-time job only when it ended on its own (done, failed, missed),
+    /// never one the user cancelled or stopped, or one marked sent.
+    /// Mutation: re-arm any status but running, pending, and paused (the
+    /// 4c-2 code), and this reddens.
+    #[test]
+    fn run_job_again_rearms_only_a_done_failed_or_missed_once_job() {
+        let conn = setup_db();
+        for status in ["done", "failed", "missed"] {
+            let job = format!("job-{}", status);
+            seed_job(&conn, &job, "once", status, "Morning brief");
+            let id = allowed(&conn, &job, &format!("run-{}", status));
+            assert_eq!(run_job_again_for_request(&conn, &id).unwrap().1, RunOnceMoreOutcome::Started, "{} is re-armed", status);
+            let (now, _, due) = job_row(&conn, &job);
+            assert_eq!((now.as_str(), due), ("pending", 1), "{} is runnable and due now", status);
+        }
+        for status in ["cancelled", "stopped", "sent"] {
+            let job = format!("job-{}", status);
+            seed_job(&conn, &job, "once", status, "Morning brief");
+            let id = allowed(&conn, &job, &format!("run-{}", status));
+            let err = run_job_again_for_request(&conn, &id).expect_err("not re-armed");
+            assert!(err.contains(status), "the refusal says why: {}", err);
+            assert_eq!(job_row(&conn, &job).0, status, "a {} job is left as it is", status);
+        }
     }
 }

@@ -416,6 +416,10 @@ fn sweep_orphaned_oauth_sign_ins(conn: &Connection, in_progress: &HashSet<String
 /// this predicate's own definition — discovered tool, any usage-log row)
 /// rather than two copies of the same four statements drifting apart.
 fn delete_provisional_oauth_row(conn: &Connection, connection_id: &str) -> Result<(), String> {
+    // §41.2, build PR 4c-3 (#553): consent requests reference the
+    // connection and card rows reference the requests, so both go first.
+    crate::ai::mcp_consent::delete_consent_for_connection(conn, connection_id)
+        .map_err(|e| format!("delete_provisional_oauth_row: {}", e))?;
     crate::secrets::delete_secret_for_connection(conn, connection_id)?;
     conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
         .map_err(|e| format!("delete_provisional_oauth_row: tools delete failed: {}", e))?;
@@ -1629,15 +1633,46 @@ pub fn set_jobs_may_act(conn: &Connection, connection_id: &str, enabled: bool) -
 
 /// The "Background jobs may act here" switch (screen 3, frames 1a and 1b).
 /// Off by default. Frontend-invoked only; see `set_jobs_may_act`.
+///
+/// Turning it on also closes every pending change request for the
+/// connection as `allowed`, in the same transaction, as Allow on a card
+/// does (§41.7, Matt's ruling 2, build PR 4c-3, #553); the cards on screen
+/// are then told to re-read. Turning it off closes nothing.
 #[tauri::command]
-pub fn connection_set_jobs_may_act(connection_id: String, enabled: bool, db: State<DbState>) -> Result<(), String> {
+pub fn connection_set_jobs_may_act<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    connection_id: String,
+    enabled: bool,
+    db: State<DbState>,
+) -> Result<(), String> {
     eprintln!("[CONNECTIONS] connection_set_jobs_may_act: id={}, enabled={}", connection_id, enabled);
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    set_jobs_may_act(&conn, &connection_id, enabled).map_err(|e| {
+    let fail = |e: String| {
         let msg = format!("connection_set_jobs_may_act: {}", e);
         eprintln!("[CONNECTIONS] {}", msg);
         msg
-    })
+    };
+    let closed = {
+        let conn = db.0.lock().map_err(|e| fail(format!("DB lock error: {}", e)))?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| fail(format!("could not start a transaction: {}", e)))?;
+        set_jobs_may_act(&tx, &connection_id, enabled).map_err(fail)?;
+        let closed = if enabled {
+            crate::ai::mcp_consent::close_pending_change_requests(&tx, &connection_id).map_err(fail)?
+        } else {
+            0
+        };
+        tx.commit().map_err(|e| fail(format!("commit failed: {}", e)))?;
+        closed
+    };
+    if closed > 0 {
+        eprintln!(
+            "[CONNECTIONS] connection_set_jobs_may_act: id={} switch on, {} pending change request(s) closed",
+            connection_id, closed
+        );
+        crate::ai::mcp_consent::emit_consent_changed_for_connection(&app, &connection_id);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1718,6 +1753,11 @@ pub(crate) async fn connection_delete_impl(db: &DbState, connection_id: &str) ->
     }
 
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    // §41.2, build PR 4c-3 (#553): the connection's consent requests and
+    // their card rows go first (cards reference requests, requests
+    // reference the connection), before anything that cannot be undone.
+    crate::ai::mcp_consent::delete_consent_for_connection(&conn, connection_id)
+        .map_err(|e| format!("connection_delete: {}", e))?;
     crate::secrets::delete_secret_for_connection(&conn, connection_id)?;
     conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
         .map_err(|e| format!("connection_delete: tools delete failed: {}", e))?;
@@ -2130,6 +2170,17 @@ mod tests {
             CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, project_id TEXT);
             CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT);
             CREATE TABLE ai_agents (id TEXT PRIMARY KEY, name TEXT);
+            CREATE TABLE connection_consent_requests (
+                id TEXT PRIMARY KEY, connection_id TEXT REFERENCES connections(id), job_id TEXT NOT NULL,
+                run_id TEXT NOT NULL, session_id TEXT, origin_session_id TEXT, pane_name TEXT, tool_name TEXT,
+                reason TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT, resolution TEXT,
+                UNIQUE (run_id, connection_id, reason)
+            );
+            CREATE TABLE chat_messages_local (
+                id TEXT PRIMARY KEY, project_id TEXT, thread_id TEXT, role TEXT, content TEXT, created_at TEXT,
+                synthetic INTEGER NOT NULL DEFAULT 0, job_id TEXT,
+                consent_request_id TEXT REFERENCES connection_consent_requests(id)
+            );
             ",
         )
         .unwrap();
@@ -2172,7 +2223,7 @@ mod tests {
         let app = tauri::test::mock_app();
         app.manage(crate::database::DbState::new(conn));
 
-        connection_set_jobs_may_act("c1".to_string(), true, app.state::<crate::database::DbState>()).unwrap();
+        connection_set_jobs_may_act(app.handle().clone(), "c1".to_string(), true, app.state::<crate::database::DbState>()).unwrap();
         {
             let db = app.state::<crate::database::DbState>();
             let conn = db.0.lock().unwrap();
@@ -2182,7 +2233,7 @@ mod tests {
             assert!(rows.iter().find(|r| r.id == "c1").unwrap().jobs_may_act);
             assert!(!rows.iter().find(|r| r.id == "c2").unwrap().jobs_may_act);
         }
-        connection_set_jobs_may_act("c1".to_string(), false, app.state::<crate::database::DbState>()).unwrap();
+        connection_set_jobs_may_act(app.handle().clone(), "c1".to_string(), false, app.state::<crate::database::DbState>()).unwrap();
         let db = app.state::<crate::database::DbState>();
         let conn = db.0.lock().unwrap();
         assert_eq!(jobs_may_act_column(&conn, "c1"), 0);
@@ -2196,12 +2247,121 @@ mod tests {
         insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
         let app = tauri::test::mock_app();
         app.manage(crate::database::DbState::new(conn));
-        let err = connection_set_jobs_may_act("nope".to_string(), true, app.state::<crate::database::DbState>())
+        let err = connection_set_jobs_may_act(app.handle().clone(), "nope".to_string(), true, app.state::<crate::database::DbState>())
             .expect_err("an unknown connection id must be an error, not a silent no-op");
         assert!(err.contains("connection_set_jobs_may_act"), "error carries context, got: {}", err);
         let db = app.state::<crate::database::DbState>();
         let conn = db.0.lock().unwrap();
         assert_eq!(jobs_may_act_column(&conn, "c1"), 0);
+    }
+
+    // ── §41.7, build PR 4c-3 (#553): requests follow the switch and the connection ──
+
+    fn consent_request(conn: &Connection, run: &str, job: &str, connection_id: &str, reason: &str) -> String {
+        crate::ai::mcp_consent::insert_consent_request(conn, Some(run), job, connection_id, Some("sess-job"), "x__t", "t", reason)
+            .unwrap()
+            .expect("a new request")
+    }
+
+    fn card_row(conn: &Connection, request_id: &str) {
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, synthetic, job_id, consent_request_id)
+             VALUES (?1, 'workspace', 'sess-job', 'assistant', '', datetime('now'), 1, 'job-1', ?2)",
+            params![format!("msg-{}", request_id), request_id],
+        )
+        .unwrap();
+    }
+
+    fn resolution_of(conn: &Connection, id: &str) -> Option<String> {
+        conn.query_row("SELECT resolution FROM connection_consent_requests WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+    }
+
+    fn consent_counts(conn: &Connection, connection_id: &str) -> (i64, i64) {
+        let requests = conn
+            .query_row("SELECT COUNT(*) FROM connection_consent_requests WHERE connection_id = ?1", params![connection_id], |r| r.get(0))
+            .unwrap();
+        let cards = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_messages_local WHERE consent_request_id IN
+                     (SELECT id FROM connection_consent_requests WHERE connection_id = ?1)
+                 OR (consent_request_id IS NOT NULL AND consent_request_id NOT IN (SELECT id FROM connection_consent_requests))",
+                params![connection_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (requests, cards)
+    }
+
+    /// Matt's ruling 2: turning the switch on in Settings closes every
+    /// pending change request for that connection as `allowed`, as Allow
+    /// does; delete requests and other connections' requests stay, and
+    /// turning it off closes nothing. Through the real command. Mutation:
+    /// drop the close from `connection_set_jobs_may_act`, and this reddens.
+    #[test]
+    fn switching_on_in_settings_closes_pending_requests() {
+        use tauri::Manager;
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        insert_connection(&conn, "c2", "Notion", "https://mcp.notion.com", "connected");
+        let change_a = consent_request(&conn, "run-1", "job-1", "c1", "jobs_may_act_off");
+        let change_b = consent_request(&conn, "run-2", "job-2", "c1", "jobs_may_act_off");
+        let delete = consent_request(&conn, "run-1", "job-1", "c1", "deletes_in_job");
+        let other = consent_request(&conn, "run-1", "job-1", "c2", "jobs_may_act_off");
+        let app = tauri::test::mock_app();
+        app.manage(crate::database::DbState::new(conn));
+        let db = || app.state::<crate::database::DbState>();
+
+        connection_set_jobs_may_act(app.handle().clone(), "c1".to_string(), false, db()).unwrap();
+        {
+            let state = db();
+            let conn = state.0.lock().unwrap();
+            assert_eq!(resolution_of(&conn, &change_a), None, "turning the switch off closes nothing");
+        }
+
+        connection_set_jobs_may_act(app.handle().clone(), "c1".to_string(), true, db()).unwrap();
+        let state = db();
+        let conn = state.0.lock().unwrap();
+        assert_eq!(jobs_may_act_column(&conn, "c1"), 1);
+        for id in [&change_a, &change_b] {
+            assert_eq!(resolution_of(&conn, id).as_deref(), Some("allowed"), "every pending change request closes as allowed");
+        }
+        assert_eq!(resolution_of(&conn, &delete), None, "a delete request is never closed by the switch");
+        assert_eq!(resolution_of(&conn, &other), None, "another connection's request stays");
+    }
+
+    /// Both delete paths remove the connection's requests and their card
+    /// rows, and nothing of another connection's. Foreign keys are enforced
+    /// (§41.2), so without the clean-up the delete itself fails. Mutation:
+    /// drop the clean-up from either path, and this reddens.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_delete_removes_requests_and_card_rows() {
+        let _kc = KeychainGuard::set();
+        // `connection_delete` (Disconnect).
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        insert_connection(&conn, "c2", "Notion", "https://mcp.notion.com", "connected");
+        for (run, connection_id, reason) in [("run-1", "c1", "jobs_may_act_off"), ("run-1", "c1", "deletes_in_job"), ("run-1", "c2", "jobs_may_act_off")] {
+            let id = consent_request(&conn, run, "job-1", connection_id, reason);
+            card_row(&conn, &id);
+        }
+        let db = DbState::new(conn);
+        connection_delete_impl(&db, "c1").await.expect("the connection is deleted with its requests");
+        {
+            let conn = db.0.lock().unwrap();
+            assert_eq!(consent_counts(&conn, "c1"), (0, 0), "no request or card of the deleted connection is left");
+            assert_eq!(consent_counts(&conn, "c2"), (1, 1), "another connection's request and card stay");
+            let gone: i64 = conn.query_row("SELECT COUNT(*) FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(gone, 0);
+        }
+
+        // The provisional sign-in clean-up.
+        let conn = setup_db();
+        insert_connection(&conn, "c3", "Riverside", "https://mcp.riverside.fm", "needs_reauth");
+        let id = consent_request(&conn, "run-1", "job-1", "c3", "jobs_may_act_off");
+        card_row(&conn, &id);
+        delete_provisional_oauth_row(&conn, "c3").expect("the provisional row is deleted with its requests");
+        assert_eq!(consent_counts(&conn, "c3"), (0, 0));
     }
 
     /// Proves the schema default only: the row here is inserted with raw SQL
@@ -2519,6 +2679,9 @@ mod tests {
             "allow_consent_request",
             "dismiss_consent_request",
             "run_job_again_for_request",
+            // 4c-3: the statement Allow and the Settings switch close
+            // change requests with.
+            "close_pending_change_requests",
         ];
         let dispatch_files = ["tools.rs", "chat.rs", "scheduler.rs", "mcp_transport.rs", "mcp_oauth.rs"];
         let mut violations: Vec<String> = Vec::new();
@@ -2645,15 +2808,33 @@ mod tests {
         );
     }
 
-    /// Build PR 4c-2 (#553) ships the card inert: no production code writes
-    /// a consent request or a card message yet. 4c-3 changes this test to
-    /// name its one writer. Mutation: call `insert_consent_request` from
-    /// production code, or add an INSERT of a chat row naming
-    /// `consent_request_id`, and this reddens.
+    /// Build PR 4c-3 (#553): exactly one production path writes a consent
+    /// request or a card row. The job gate's refusal branch (`chat.rs`,
+    /// `run_agent_loop`) calls `raise_consent_request`, which calls
+    /// `write_consent_request_and_card`, the one caller of the request
+    /// writer and the one INSERT of a chat row naming `consent_request_id`.
+    /// Mutation: call `insert_consent_request` (or add a card INSERT)
+    /// anywhere else, or raise a request from anywhere but the gate, and
+    /// this reddens.
     #[test]
-    fn no_production_code_writes_a_consent_request_or_card_yet() {
+    fn the_only_writer_of_requests_and_cards_is_the_job_gate() {
         let files = production_files();
-        assert_eq!(callers_of(&files, "insert_consent_request"), Vec::<(String, String)>::new(), "nothing calls the request writer until 4c-3");
+        let one = |file: &str, func: &str| vec![(file.to_string(), func.to_string())];
+        assert_eq!(
+            callers_of(&files, "insert_consent_request"),
+            one("mcp_consent.rs", "write_consent_request_and_card"),
+            "the request writer has one caller"
+        );
+        assert_eq!(
+            callers_of(&files, "write_consent_request_and_card"),
+            one("mcp_consent.rs", "raise_consent_request"),
+            "the request-and-card writer has one caller"
+        );
+        assert_eq!(
+            callers_of(&files, "raise_consent_request"),
+            one("chat.rs", "run_agent_loop"),
+            "only the job gate's refusal branch raises a request"
+        );
         let mut card_inserts = Vec::new();
         for (file, prod) in &files {
             let mut rest = prod.as_str();
@@ -2661,12 +2842,14 @@ mod tests {
                 let after = &rest[i..];
                 let end = after.find('"').unwrap_or(after.len());
                 if after[..end].contains("consent_request_id") {
-                    card_inserts.push(file.clone());
+                    let before = &prod[..prod.len() - rest.len() + i];
+                    let enclosing = before.rfind("fn ").map(|f| before[f + 3..].split(&['(', '<'][..]).next().unwrap_or("").trim().to_string()).unwrap_or_default();
+                    card_inserts.push((file.clone(), enclosing));
                 }
                 rest = &after[end..];
             }
         }
-        assert!(card_inserts.is_empty(), "no production code writes a card row until 4c-3: {:?}", card_inserts);
+        assert_eq!(card_inserts, one("mcp_consent.rs", "write_consent_request_and_card"), "one INSERT writes a card row");
     }
 
     /// Tool-dispatch files may name only the request writer's side of
@@ -2677,7 +2860,20 @@ mod tests {
     #[test]
     fn dispatch_files_name_only_the_request_writer_side_of_mcp_consent() {
         let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src").join("ai");
-        let allowed = ["sanitize_tool_name", "insert_consent_request", "REASON_JOBS_MAY_ACT_OFF", "REASON_DELETES_IN_JOB"];
+        // 4c-3 adds the gate's raise call, the run-start supersede and its
+        // event, and the job delete's clean-up. None of them resolves a
+        // request for the user or writes the switch.
+        let allowed = [
+            "sanitize_tool_name",
+            "insert_consent_request",
+            "REASON_JOBS_MAY_ACT_OFF",
+            "REASON_DELETES_IN_JOB",
+            "RefusedJobCall",
+            "raise_consent_request",
+            "supersede_pending_delete_requests",
+            "emit_consent_changed_for_job",
+            "delete_consent_for_job",
+        ];
         let needle = "mcp_consent::";
         let mut seen = 0;
         let mut violations = Vec::new();

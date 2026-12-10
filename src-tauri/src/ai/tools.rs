@@ -11612,6 +11612,9 @@ pub(crate) fn execute_delete_archived_job(params: &serde_json::Value, db: &DbSta
             .map_err(|e| format!("delete extraction_queue: {}", e))?;
         conn.execute("DELETE FROM compaction_summaries WHERE thread_id = ?1", params![session_id])
             .map_err(|e| format!("delete compaction_summaries: {}", e))?;
+        // §41.2, build PR 4c-3 (#553): the job's consent requests and their
+        // card rows, wherever the cards are, so none is left behind.
+        crate::ai::mcp_consent::delete_consent_for_job(&conn, job_id)?;
         conn.execute("DELETE FROM chat_messages_local WHERE thread_id = ?1", params![session_id])
             .map_err(|e| format!("delete chat_messages_local: {}", e))?;
         conn.execute("DELETE FROM agent_jobs WHERE id = ?1", params![job_id])
