@@ -4084,6 +4084,10 @@ pub(crate) struct ClaimedJob {
     /// requests this claim closed as `superseded` (its next run has
     /// started), so `scheduler_tick` tells the cards on screen to re-read.
     pub superseded_delete_requests: usize,
+    /// #772: this run is the one catch-up run for firings the app missed
+    /// while it was closed (`recompute_recurrence` collapsed them). Only
+    /// the bell's title reads it.
+    pub ran_late: bool,
 }
 
 /// Full row shape needed only transiently, inside `claim_due_jobs`'s lock, to
@@ -4261,6 +4265,7 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
             wake_origin: row.wake_origin,
             run_id,
             superseded_delete_requests,
+            ran_late: false,
         });
     }
 
@@ -5485,6 +5490,56 @@ pub(crate) fn settle_recurring_job_outcome(
             )
         }
     }
+}
+
+/// #772 (red stub): which bell, if any, one finished job run raises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobRunBell {
+    Finished,
+    Failed,
+}
+
+/// #772 (red stub): true when a heartbeat's reply is its "Nothing needed" idle phrase.
+pub(crate) fn is_idle_heartbeat_reply(_reply: &str) -> bool {
+    false
+}
+
+/// #772 (red stub): the one place that decides a run's bell.
+pub(crate) fn decide_job_run_notification(
+    _kind: &str,
+    _outcome: JobOutcome,
+    _session_open: bool,
+    _consent_raised: bool,
+    _reply_text: &str,
+) -> Option<JobRunBell> {
+    None
+}
+
+/// #772 (red stub): whether this run wrote a consent request.
+pub(crate) fn run_raised_consent_request(_conn: &rusqlite::Connection, _run_id: &str) -> bool {
+    false
+}
+
+/// #772 (red stub): the bell for one finished run, from what the database and
+/// the viewing tracker say.
+pub(crate) fn bell_for_finished_run(
+    _conn: &rusqlite::Connection,
+    _kind: &str,
+    _outcome: JobOutcome,
+    _run_id: &str,
+    _job_session_id: &str,
+    _reply_text: &str,
+) -> Option<JobRunBell> {
+    None
+}
+
+/// #772 (red stub): settles a job whose dispatch failed and tells the user.
+fn record_dispatch_failure<R: tauri::Runtime>(
+    _db: &Arc<Mutex<DbConn>>,
+    _app: &tauri::AppHandle<R>,
+    _job: &ClaimedJob,
+    _error: &str,
+) {
 }
 
 #[cfg(test)]
@@ -10869,7 +10924,7 @@ mod scheduler_v2_tests {
             session_id: chained_claimed.session_id, runtime_type: chained_claimed.runtime_type,
             origin_session_id: chained_claimed.origin_session_id, parent_job_id: chained_claimed.parent_job_id,
             root_job_id: chained_claimed.root_job_id, chain_depth: chained_claimed.chain_depth,
-            wake_origin: chained_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0,
+            wake_origin: chained_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0, ran_late: false,
         };
 
         let app = tauri::test::mock_app();
@@ -10898,7 +10953,7 @@ mod scheduler_v2_tests {
             session_id: standalone_claimed.session_id, runtime_type: standalone_claimed.runtime_type,
             origin_session_id: standalone_claimed.origin_session_id, parent_job_id: standalone_claimed.parent_job_id,
             root_job_id: standalone_claimed.root_job_id, chain_depth: standalone_claimed.chain_depth,
-            wake_origin: standalone_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0,
+            wake_origin: standalone_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0, ran_late: false,
         };
         drop(conn2);
         let prep2 = prepare_job_dispatch(&db, &app.handle(), &standalone_claimed).await.expect("prepare_job_dispatch must succeed");
@@ -10919,7 +10974,7 @@ mod scheduler_v2_tests {
             project_id: row.project_id, session_id: row.session_id, runtime_type: row.runtime_type,
             origin_session_id: row.origin_session_id, parent_job_id: row.parent_job_id,
             root_job_id: row.root_job_id, chain_depth: row.chain_depth, wake_origin: row.wake_origin,
-            run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0,
+            run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0, ran_late: false,
         }
     }
 
@@ -11470,9 +11525,19 @@ mod scheduler_v2_tests {
             )
             .await;
 
+            // #772: the run's one bell is a `job_done` on the JOB's own session,
+            // so the origin chat being open or closed no longer decides it.
+            poll_until(
+                || async {
+                    let conn = db.lock().unwrap();
+                    conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 1
+                },
+                "the finished run must raise its one job_done bell whether the origin chat is open or closed",
+            )
+            .await;
             let conn = db.lock().unwrap();
             let notif_count: i64 = conn
-                .query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM notifications WHERE type IN ('job_done', 'agent_message')", [], |r| r.get(0))
                 .unwrap_or(0);
             drop(conn);
             crate::ai::chat::set_viewing_session(None).unwrap();
@@ -11492,14 +11557,14 @@ mod scheduler_v2_tests {
             open_inserted_events.iter().any(|e| e["session_id"] == open_session_id.as_str()),
             "a report-back into an OPEN session must emit pane-chip-changed status=inserted — got: {:?}", open_inserted_events
         );
-        assert_eq!(open_notif_count, 0, "an OPEN session must NOT also raise an agent_message notification (no double-signal)");
+        assert_eq!(open_notif_count, 1, "an OPEN origin chat gets the live refresh; the run's one bell (job_done, on the job's own session) is unchanged");
 
         let (closed_inserted_events, closed_notif_count, closed_session_id) = run_one_spawn_and_collect_inserted_events(false).await;
         assert!(
             !closed_inserted_events.iter().any(|e| e["session_id"] == closed_session_id.as_str()),
             "a report-back into a CLOSED session must NOT emit the live-refresh signal — got: {:?}", closed_inserted_events
         );
-        assert_eq!(closed_notif_count, 1, "a CLOSED session must raise exactly one agent_message notification instead");
+        assert_eq!(closed_notif_count, 1, "a CLOSED origin chat must not add a second bell: exactly one job_done for the run");
     }
 
     /// C18, second half (§36.4.5's own "the turn runs directly in the real
@@ -11978,11 +12043,11 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         poll_until(
             || async {
                 let conn = db.lock().unwrap();
-                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get::<_, i64>(0))
+                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0))
                     .unwrap_or(0)
                     == 1
             },
-            "firing 1 must raise exactly one agent_message notification",
+            "firing 1 must raise exactly one job_done notification",
         )
         .await;
 
@@ -12003,11 +12068,11 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         poll_until(
             || async {
                 let conn = db.lock().unwrap();
-                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get::<_, i64>(0))
+                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0))
                     .unwrap_or(0)
                     == 2
             },
-            "firing 2 of the SAME recurring job must raise a SECOND, distinct agent_message notification — not a dedup-skipped repeat of the first (C41's exact bug)",
+            "firing 2 of the SAME recurring job must raise a SECOND, distinct job_done notification — not a dedup-skipped repeat of the first (C41's exact bug)",
         )
         .await;
 
@@ -12015,14 +12080,25 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
 
         let conn = db.lock().unwrap();
         let notif_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(notif_count, 2, "Tick firing twice must produce TWO notification bells, not one");
 
         let distinct_keys: i64 = conn
-            .query_row("SELECT COUNT(DISTINCT idem_key) FROM notifications WHERE type = 'agent_message'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(DISTINCT idem_key) FROM notifications WHERE type = 'job_done'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(distinct_keys, 2, "the two notification rows must carry two DIFFERENT idem_keys — proves the key is per-firing, not job-id-only");
+
+        // #772: the bell is named after the job, never the agent, and each
+        // unread run adds exactly one to the badge count.
+        let titles: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT title FROM notifications WHERE type = 'job_done'").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|t| t.unwrap()).collect()
+        };
+        assert!(titles.iter().all(|t| t == "Tick finished"), "every run's bell reads '<Job> finished': {:?}", titles);
+        assert_eq!(crate::notifications::get_unread_count_internal(&conn).unwrap(), 2, "two runs, two unread");
+        let legacy: i64 = conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get(0)).unwrap();
+        assert_eq!(legacy, 0, "a job run no longer raises an agent_message bell");
     }
 
     // ─── C38 (#3139, live test #4) — once/spawn own-session reply persistence ───
@@ -12291,36 +12367,32 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
                     return false;
                 }
                 let conn = db.lock().unwrap();
-                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 1
+                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 1
             },
-            "a no-origin once-job must raise exactly one agent_message notification, off its own-session write",
+            "a no-origin once-job must raise exactly one job_done notification, off its own-session write",
         )
         .await;
 
         let conn = db.lock().unwrap();
-        let notif_count: i64 = conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get(0)).unwrap();
+        let notif_count: i64 = conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get(0)).unwrap();
         assert_eq!(notif_count, 1, "exactly one notification, never zero and never two");
         let (target_id, title): (Option<String>, String) = conn
-            .query_row("SELECT target_id, title FROM notifications WHERE type = 'agent_message'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT target_id, title FROM notifications WHERE type = 'job_done'", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
         assert_eq!(target_id, Some(job_session_id), "the notification must be keyed on the JOB session — there is no origin");
-        assert_eq!(title, "Message from notif-dialog-agent", "title must name the agent, not the job title (leftover 3)");
+        assert_eq!(title, "Dialog notif job finished", "title names the job and never the agent (#772)");
     }
 
-    /// The regression-catching half, per Reed's scope: a `once` job WITH an
-    /// origin must raise exactly ONE notification — keyed on the ORIGIN
-    /// (report-back's existing notification, unchanged) — and explicitly
-    /// NONE on the job's own session. Asserts the absence, not just the
-    /// presence, which is the only way to actually catch a regression into
-    /// double-notifying for the common "spawn/once from Home, report back
-    /// to Home" case.
+    /// #772 (replaces the C38/C42d origin bell, Matt's ruling 2): a `once`
+    /// job WITH an origin raises exactly ONE bell, a `job_done` on the JOB's
+    /// own session. The origin chat gets the report text and NO bell.
+    /// Asserts the absence on the origin as well as the presence on the job
+    /// session, which is the only way to catch a double-notify regression.
     ///
-    /// Mutation: widen the own-session notification gate to fire
-    /// unconditionally for `once`/`spawn` (drop the `job_has_no_origin`
-    /// check) — reddens: TWO notifications exist, and one is keyed on the
-    /// job session, not the origin.
+    /// Mutation: restore the origin-session emit (`agent_message_due`) →
+    /// reddens: a second bell exists, one of them on the origin.
     #[tokio::test]
-    async fn test_once_job_with_origin_gets_exactly_one_notification_keyed_on_origin_not_job_session_c38() {
+    async fn test_once_job_with_origin_gets_exactly_one_notification_keyed_on_job_session_not_origin_c38_772() {
         let conn = make_conn();
         seed_agent(&conn, "notif-captain-c38", "ollama", None);
         seed_agent(&conn, "notif-worker-c38", "ollama", None);
@@ -12363,9 +12435,9 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
                     return false;
                 }
                 let conn = db.lock().unwrap();
-                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) >= 1
+                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) >= 1
             },
-            "a with-origin once-job must raise its (unchanged) report-back notification",
+            "a with-origin once-job must raise its one job_done bell",
         )
         .await;
 
@@ -12386,46 +12458,47 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         .await;
 
         let conn = db.lock().unwrap();
-        let notif_count: i64 = conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get(0)).unwrap();
+        let notif_count: i64 = conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get(0)).unwrap();
         assert_eq!(notif_count, 1, "exactly one notification total — never two for a single firing");
 
         let on_origin: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM notifications WHERE type = 'agent_message' AND target_id = ?1",
+            "SELECT COUNT(*) FROM notifications WHERE type = 'job_done' AND target_id = ?1",
             params![origin_session.id],
             |r| r.get(0),
         ).unwrap();
-        assert_eq!(on_origin, 1, "the one notification must be keyed on the ORIGIN session");
+        assert_eq!(on_origin, 0, "#772 (replaces C42d): no bell on the origin chat, the report text lands there instead");
 
         let on_job_session: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM notifications WHERE type = 'agent_message' AND target_id = ?1",
+            "SELECT COUNT(*) FROM notifications WHERE type = 'job_done' AND target_id = ?1",
             params![job_session_id],
             |r| r.get(0),
         ).unwrap();
-        assert_eq!(on_job_session, 0, "must be ZERO notifications keyed on the job's own session — the absence that catches a double-notify regression");
+        assert_eq!(on_job_session, 1, "#772: the one bell points at the JOB's own session");
+
+        let report_in_origin: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1 AND job_id = ?2",
+            params![origin_session.id, job_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(report_in_origin, 1, "the report text still lands in the chat the job was made from");
     }
 
-    // ─── C42d (#3147, live test #5 FOLLOW-UPS, Matt's live-tested ruling) ───
-    // ─── recurring/heartbeat-with-origin must ALSO bell the origin ─────────
+    // ─── #772 (replaces C42d, Matt's ruling 2) ───
+    // ─── recurring/heartbeat-with-origin: ONE bell per run, on the job's session ───
 
-    /// Matt's exact live-test-#5-followups repro: "three Tick bells" —
-    /// watching HOME, not the recurring job's own hidden schedule session.
-    /// Before this fix, a recurring job with an origin got the report-back
-    /// INSERT (C42a/b, into the origin) but the only notification fired was
-    /// `own_session_should_notify`'s, targeted at the job's OWN session —
-    /// never one Matt would see while looking at the origin (Home). Fires
-    /// the SAME recurring job twice and asserts the origin gets a distinct
-    /// `agent_message` bell on EACH firing — not zero, not a dedup-skipped
-    /// repeat of the own-session bell that fires in parallel.
+    /// Before #772 a recurring job with an origin raised two bells per run:
+    /// one on its own session and a second on the origin chat (C42d). Matt's
+    /// ruling 2 drops the second. Fires the SAME recurring job twice and
+    /// asserts: two bells total (one per run), every one on the JOB's own
+    /// session, none on the origin, and the report text still lands in the
+    /// origin both times.
     ///
-    /// Mutation: revert the widened gate back to `job_kind_for_report ==
-    /// "spawn" || job_kind_for_report == "once"` alone — reddens: zero
-    /// `agent_message` notifications land on the origin session for either
-    /// firing (only the own-session ones, keyed on the job's own session,
-    /// exist).
+    /// Mutation: restore the origin-session emit (`agent_message_due`) →
+    /// reddens: four bells, two of them on the origin.
     #[tokio::test]
-    async fn test_recurring_job_with_origin_raises_bell_on_origin_too_c42d() {
+    async fn test_recurring_job_with_origin_raises_one_bell_per_run_on_job_session_772() {
         let conn = make_conn();
-        seed_agent(&conn, "tick-agent-c42d", "ollama", None);
+        seed_agent(&conn, "tick-agent-772", "ollama", None);
 
         let mut server = mockito::Server::new_async().await;
         let mock = server
@@ -12438,16 +12511,12 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             .await;
         crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
 
-        // Origin session created but never opened — both this test's bell
-        // and the own-session bell require the relevant session not be the
-        // one on screen, same precondition every other notification test
-        // in this module uses.
-        let origin_session = create_session_internal(&conn, "workspace", "tick-agent-c42d", "user", true, None).unwrap();
+        let origin_session = create_session_internal(&conn, "workspace", "tick-agent-772", "user", true, None).unwrap();
         let next_run_at = format_stored_datetime(&Utc::now());
         let job_id = create_job(
             &conn,
             NewJobParams {
-                kind: "recurring", title: "Tick", brief: "Tick", agent_id: "tick-agent-c42d",
+                kind: "recurring", title: "Tick", brief: "Tick", agent_id: "tick-agent-772",
                 project_id: "workspace", cron: Some("0 9 * * *"), run_at: None, next_run_at: &next_run_at,
                 origin_session_id: Some(&origin_session.id), origin_message_id: None,
                 parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
@@ -12458,109 +12527,48 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         let app = test_app_handle();
         let db = Arc::new(Mutex::new(DbConn::new(conn)));
 
-        // Firing 1.
         scheduler_tick(db.clone(), app.clone()).await;
         poll_until(
             || async {
                 let conn = db.lock().unwrap();
-                conn.query_row(
-                    "SELECT COUNT(*) FROM notifications WHERE type = 'agent_message' AND target_id = ?1",
-                    params![origin_session.id],
-                    |r| r.get::<_, i64>(0),
-                ).unwrap_or(0) == 1
+                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 1
             },
-            "firing 1 must raise exactly one agent_message bell keyed on the ORIGIN — Matt's \"three Tick bells\" repro, bell #1",
+            "firing 1 must raise one job_done bell",
         )
         .await;
-
-        // #3149/C45/C46: the refactor to `notification_key(firing_id,
-        // scope)` must not just happen to produce matching strings — the
-        // own-session and origin idem_keys for THIS SAME firing must be
-        // exactly what the helper computes for `OwnSession`/`Origin` from
-        // the same firing id, not independently-hand-rolled strings that
-        // coincidentally look right. Mutation: swap the origin call site
-        // back to a caller-side `format!("{}-origin", ...)` (pre-#3149
-        // shape) — this assertion still passes (same bytes), but a
-        // mutation that makes `notification_key`'s `Origin` arm format
-        // differently (e.g. `-source` instead of `-origin`) reddens here
-        // without needing a second, separate unit test to catch it.
-        {
-            let conn = db.lock().unwrap();
-            let own_idem_key: String = conn
-                .query_row(
-                    "SELECT idem_key FROM notifications WHERE type = 'agent_message' AND target_id = ?1",
-                    params![job_session_id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let origin_idem_key: String = conn
-                .query_row(
-                    "SELECT idem_key FROM notifications WHERE type = 'agent_message' AND target_id = ?1",
-                    params![origin_session.id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let firing_id = own_idem_key
-                .strip_prefix("agent_message:")
-                .expect("own-session idem_key must carry the agent_message: prefix")
-                .to_string();
-            assert_eq!(
-                own_idem_key,
-                crate::notifications::notification_key(&firing_id, crate::notifications::NotificationScope::OwnSession),
-                "own-session idem_key must be EXACTLY notification_key(firing_id, OwnSession)"
-            );
-            assert_eq!(
-                origin_idem_key,
-                crate::notifications::notification_key(&firing_id, crate::notifications::NotificationScope::Origin),
-                "origin idem_key must be EXACTLY notification_key(firing_id, Origin), sharing the SAME firing_id as the own-session key for this firing"
-            );
-        }
-
-        // Force the SAME recurring job due again — same technique C41's/
-        // C42b's own two-firings tests use.
         {
             let conn = db.lock().unwrap();
             conn.execute("UPDATE agent_jobs SET next_run_at = datetime('now') WHERE id = ?1", params![job_id]).unwrap();
         }
-
-        // Firing 2 — the bug this test pins: before the fix, there is no
-        // origin bell at all (gate excludes `recurring`); after the gate
-        // widen alone (without C42d's distinct-key fix at the emit call
-        // site), firing 1's origin bell would already exist but firing 2's
-        // would compute the SAME `idem_key` as firing 1's OWN-session bell
-        // and dedup-skip — this assertion catches either failure mode.
         scheduler_tick(db.clone(), app.clone()).await;
         poll_until(
             || async {
                 let conn = db.lock().unwrap();
-                conn.query_row(
-                    "SELECT COUNT(*) FROM notifications WHERE type = 'agent_message' AND target_id = ?1",
-                    params![origin_session.id],
-                    |r| r.get::<_, i64>(0),
-                ).unwrap_or(0) == 2
+                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 2
             },
-            "firing 2 of the SAME recurring job must raise a SECOND, distinct origin bell — Matt's \"three Tick bells\" repro, bell #2",
+            "firing 2 must raise its own, second job_done bell",
         )
         .await;
 
         mock.assert_async().await;
 
         let conn = db.lock().unwrap();
-        let on_origin: i64 = conn
-            .query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message' AND target_id = ?1", params![origin_session.id], |r| r.get(0))
-            .unwrap();
-        assert_eq!(on_origin, 2, "two firings of a recurring job with an origin must raise TWO bells keyed on the origin, not zero and not one dedup-skipped");
-
         let on_job_session: i64 = conn
-            .query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message' AND target_id = ?1", params![job_session_id], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done' AND target_id = ?1", params![job_session_id], |r| r.get(0))
             .unwrap();
-        assert_eq!(on_job_session, 2, "the pre-existing own-session bell (C41) must ALSO still be two — this fix adds the origin bell, it does not replace the own-session one");
-
-        let total_notifs: i64 = conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'agent_message'", [], |r| r.get(0)).unwrap();
-        assert_eq!(total_notifs, 4, "two firings × two bells each (own-session + origin) = four total, never collapsed by a key collision");
-
-        let distinct_keys: i64 = conn.query_row("SELECT COUNT(DISTINCT idem_key) FROM notifications WHERE type = 'agent_message'", [], |r| r.get(0)).unwrap();
-        assert_eq!(distinct_keys, 4, "all four bells must carry four DIFFERENT idem_keys — proves the origin bell's suffixed key never collides with the own-session bell's raw key, across two firings");
+        assert_eq!(on_job_session, 2, "both bells point at the job's own session");
+        let on_origin: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notifications WHERE target_id = ?1", params![origin_session.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(on_origin, 0, "no bell of any type on the origin chat (replaces C42d)");
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 2, "two runs, two bells, never four");
+        let distinct_keys: i64 = conn.query_row("SELECT COUNT(DISTINCT idem_key) FROM notifications", [], |r| r.get(0)).unwrap();
+        assert_eq!(distinct_keys, 2, "each run has its own key");
+        let reports_in_origin: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1 AND job_id = ?2", params![origin_session.id, job_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reports_in_origin, 2, "the report text of both runs still lands in the origin chat");
     }
 
     // ─── C39 (#3139, live test #4) — wake-on-complete scoped to spawn/once ───
@@ -13284,14 +13292,15 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     /// `emit_agent_message_notification` anywhere in the function. Matt's
     /// C4 ruling is "post AND notify," not "post only." This test fires a
     /// reminder with its own session NOT open (the common case) and
-    /// asserts exactly one `agent_message` notification row lands, keyed
-    /// on the reminder's own session.
+    /// asserts exactly one notification row lands, keyed on the reminder's
+    /// own session. #772: a reminder is a job run, so the row is the same
+    /// `job_done` bell every other run raises, not an `agent_message`.
     ///
     /// Mutation: delete the new `if !is_session_open(&job.session_id) {
     /// emit_agent_message_notification(...) }` block added by this commit
     /// — reddens: zero `notifications` rows.
     #[tokio::test]
-    async fn test_reminder_job_firing_emits_agent_message_notification_c40() {
+    async fn test_reminder_job_firing_emits_job_done_notification_c40_772() {
         let conn = make_conn();
         seed_agent(&conn, "reminder-agent-c40", "ollama", None);
 
@@ -13320,21 +13329,21 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         let conn = db.lock().unwrap();
         let notif_count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM notifications WHERE type = 'agent_message' AND target_id = ?1",
+                "SELECT COUNT(*) FROM notifications WHERE type = 'job_done' AND target_id = ?1",
                 params![session_id],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(notif_count, 1, "a reminder firing into a closed session must raise exactly one agent_message notification");
+        assert_eq!(notif_count, 1, "a reminder firing into a closed session must raise exactly one job_done notification");
 
         let (title, body): (String, String) = conn
             .query_row(
-                "SELECT title, body FROM notifications WHERE type = 'agent_message' AND target_id = ?1",
+                "SELECT title, body FROM notifications WHERE type = 'job_done' AND target_id = ?1",
                 params![session_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(title, "Message from reminder-agent-c40", "the notification must name the reminder's own agent");
+        assert_eq!(title, "Take out trash finished", "the bell names the job, never the agent (#772)");
         assert!(body.starts_with("take the trash out"), "the notification body must carry the reminder text: {}", body);
     }
 
@@ -13713,6 +13722,389 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
                 .unwrap();
             assert_eq!(title, "Morning brief", "kind={} job session must be titled after the job", kind);
         }
+    }
+
+
+    // ─── #772: a notification for every job run ───
+
+    /// Every kind that reports a result raises exactly one finished bell
+    /// when its session is not on screen. Mutation: make the decision
+    /// return `None` for any one kind → reddens naming that kind.
+    #[test]
+    fn test_decide_job_run_notification_finished_run_bells_for_every_reporting_kind_772() {
+        for kind in ["once", "spawn", "recurring", "heartbeat", "reminder"] {
+            assert_eq!(
+                decide_job_run_notification(kind, JobOutcome::Done, false, false, "Here is the report."),
+                Some(JobRunBell::Finished),
+                "a finished {} run must raise one finished bell",
+                kind
+            );
+        }
+    }
+
+    /// A wake run and a run the user stopped stay quiet. Each negative is
+    /// paired with the positive it differs from, so a decision that never
+    /// notifies cannot pass. Mutation: drop the `wake` rule → reddens.
+    #[test]
+    fn test_decide_job_run_notification_wake_and_stopped_runs_are_quiet_772() {
+        assert_eq!(decide_job_run_notification("once", JobOutcome::Done, false, false, "Report."), Some(JobRunBell::Finished));
+        assert_eq!(decide_job_run_notification("wake", JobOutcome::Done, false, false, "Report."), None, "a wake run is the agent resuming its own chat");
+        assert_eq!(decide_job_run_notification("once", JobOutcome::Stopped, false, false, "Report."), None, "a run the user stopped needs no bell");
+        assert_eq!(decide_job_run_notification("recurring", JobOutcome::Stopped, false, false, "Report."), None);
+    }
+
+    /// The job's own session being on screen needs no bell. Mutation:
+    /// ignore `session_open` → reddens.
+    #[test]
+    fn test_decide_job_run_notification_open_session_is_quiet_772() {
+        assert_eq!(decide_job_run_notification("recurring", JobOutcome::Done, false, false, "Report."), Some(JobRunBell::Finished));
+        assert_eq!(decide_job_run_notification("recurring", JobOutcome::Done, true, false, "Report."), None);
+    }
+
+    /// One bell per run: a run that raised a consent request does not also
+    /// raise "finished", but a run that failed still raises its failure.
+    /// Mutation: ignore `consent_raised` → reddens.
+    #[test]
+    fn test_decide_job_run_notification_consent_replaces_finished_but_not_failed_772() {
+        assert_eq!(decide_job_run_notification("once", JobOutcome::Done, false, false, "Report."), Some(JobRunBell::Finished));
+        assert_eq!(decide_job_run_notification("once", JobOutcome::Done, false, true, "Report."), None, "the consent bell stands in for the finished bell");
+        assert_eq!(decide_job_run_notification("once", JobOutcome::Failed, false, true, "Report."), Some(JobRunBell::Failed));
+    }
+
+    /// A failed run always raises the failure bell: for every kind, `wake`
+    /// included, and even when the session is on screen (as before #772).
+    /// Mutation: gate `Failed` on `session_open` or on `wake` → reddens.
+    #[test]
+    fn test_decide_job_run_notification_failed_run_always_bells_failed_772() {
+        for kind in ["once", "spawn", "recurring", "heartbeat", "reminder", "wake"] {
+            for session_open in [false, true] {
+                assert_eq!(
+                    decide_job_run_notification(kind, JobOutcome::Failed, session_open, false, "boom"),
+                    Some(JobRunBell::Failed),
+                    "a failed {} run must raise the failure bell (session_open={})",
+                    kind,
+                    session_open
+                );
+            }
+        }
+    }
+
+    /// A heartbeat that says "Nothing needed" is quiet; one with something
+    /// to say is not; and the quiet phrase on any OTHER kind still bells.
+    /// Mutation: drop the heartbeat rule, or widen it to every kind → reddens.
+    #[test]
+    fn test_decide_job_run_notification_idle_heartbeat_is_quiet_other_replies_are_not_772() {
+        assert_eq!(decide_job_run_notification("heartbeat", JobOutcome::Done, false, false, "Nothing needed."), None);
+        assert_eq!(decide_job_run_notification("heartbeat", JobOutcome::Done, false, false, "  nothing needed  "), None);
+        assert_eq!(
+            decide_job_run_notification("heartbeat", JobOutcome::Done, false, false, "Two tasks are overdue."),
+            Some(JobRunBell::Finished)
+        );
+        assert_eq!(
+            decide_job_run_notification("recurring", JobOutcome::Done, false, false, "Nothing needed."),
+            Some(JobRunBell::Finished),
+            "only a heartbeat's idle reply is quiet"
+        );
+        assert_eq!(
+            decide_job_run_notification("heartbeat", JobOutcome::Failed, false, false, "Nothing needed."),
+            Some(JobRunBell::Failed),
+            "a failed heartbeat still notifies"
+        );
+    }
+
+    /// The idle phrase is matched mechanically: trimmed, case-insensitive,
+    /// one optional trailing period. Anything else is not idle.
+    #[test]
+    fn test_is_idle_heartbeat_reply_772() {
+        for idle in ["Nothing needed", "Nothing needed.", "nothing needed.", "NOTHING NEEDED", "  Nothing needed.\n"] {
+            assert!(is_idle_heartbeat_reply(idle), "{:?} is the idle reply", idle);
+        }
+        for busy in ["", "(no output)", "Nothing needed, but the build is red.", "Nothing needed. Also, one task is late.", "Needed nothing", "Nothing needed.."] {
+            assert!(!is_idle_heartbeat_reply(busy), "{:?} is not the idle reply", busy);
+        }
+    }
+
+    /// The wiring behind the decision: the real consent value for THIS run
+    /// is read from the requests table. A request written by another run
+    /// does not silence this run's bell. Mutation: query by job id, or
+    /// return `false` → reddens.
+    #[test]
+    fn test_bell_for_finished_run_reads_this_runs_consent_requests_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "consent-agent-772", "ollama", None);
+        let session_id = seed_job_session(&conn, "consent-agent-772", "schedule");
+        seed_job_row(&conn, "job-consent-772", "once", "consent-agent-772", &session_id, None, "2020-01-01 00:00:00", 0);
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act)
+             VALUES ('conn-772', 'Linear', 'linear', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            [],
+        ).unwrap();
+
+        assert!(!run_raised_consent_request(&conn, "run-A"), "no request yet");
+        assert_eq!(
+            bell_for_finished_run(&conn, "once", JobOutcome::Done, "run-A", &session_id, "Report."),
+            Some(JobRunBell::Finished)
+        );
+
+        let written = crate::ai::mcp_consent::insert_consent_request(
+            &conn, Some("run-A"), "job-consent-772", "conn-772", Some(&session_id), "save_issue", "save_issue",
+            crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+        ).unwrap();
+        assert!(written.is_some(), "the request must be written for the test to mean anything");
+
+        assert!(run_raised_consent_request(&conn, "run-A"));
+        assert!(!run_raised_consent_request(&conn, "run-B"), "another run of the same job did not raise it");
+        assert_eq!(
+            bell_for_finished_run(&conn, "once", JobOutcome::Done, "run-A", &session_id, "Report."),
+            None,
+            "the run that raised a consent request raises no finished bell"
+        );
+        assert_eq!(
+            bell_for_finished_run(&conn, "once", JobOutcome::Done, "run-B", &session_id, "Report."),
+            Some(JobRunBell::Finished),
+            "a later run that raised nothing still notifies"
+        );
+    }
+
+    /// A heartbeat that replies "Nothing needed." raises no bell, while the
+    /// next firing with something to say does. Two firings in order, so the
+    /// quiet one is proven by the bell that follows it. Mutation: drop the
+    /// heartbeat rule → two bells, reddens.
+    #[tokio::test]
+    async fn test_heartbeat_idle_reply_raises_no_bell_but_a_real_reply_does_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "heartbeat-agent-772", "ollama", None);
+
+        let mut idle_server = mockito::Server::new_async().await;
+        let idle_mock = idle_server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_body(b"{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Nothing needed.\"},\"done\":true}\n" as &[u8])
+            .create_async()
+            .await;
+        let mut busy_server = mockito::Server::new_async().await;
+        let busy_mock = busy_server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_body(b"{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Two tasks are overdue.\"},\"done\":true}\n" as &[u8])
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &idle_server.url()).unwrap();
+
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "heartbeat", title: "Check-in", brief: "Review open tasks", agent_id: "heartbeat-agent-772",
+                project_id: "workspace", cron: Some("0 */4 * * *"), run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+
+        // Firing 1: idle. Wait for its reply to be persisted.
+        scheduler_tick(db.clone(), app.clone()).await;
+        poll_until(
+            || async {
+                if !idle_mock.matched_async().await {
+                    return false;
+                }
+                let conn = db.lock().unwrap();
+                conn.query_row(
+                    "SELECT COUNT(*) FROM chat_messages_local WHERE job_id = ?1 AND role = 'assistant' AND synthetic = 0",
+                    params![job_id],
+                    |r| r.get::<_, i64>(0),
+                ).unwrap_or(0) == 1
+            },
+            "the idle heartbeat's reply must be persisted",
+        )
+        .await;
+
+        // Firing 2: something to say.
+        {
+            let conn = db.lock().unwrap();
+            crate::database::set_ai_setting(&conn, "ollama_endpoint", &busy_server.url()).unwrap();
+            conn.execute("UPDATE agent_jobs SET next_run_at = datetime('now') WHERE id = ?1", params![job_id]).unwrap();
+        }
+        scheduler_tick(db.clone(), app.clone()).await;
+        poll_until(
+            || async {
+                let conn = db.lock().unwrap();
+                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) >= 1
+            },
+            "the heartbeat with a real reply must raise a bell",
+        )
+        .await;
+        busy_mock.assert_async().await;
+
+        let conn = db.lock().unwrap();
+        let bodies: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT body FROM notifications WHERE type = 'job_done'").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|b| b.unwrap()).collect()
+        };
+        assert_eq!(bodies.len(), 1, "only the firing with something to say raised a bell: {:?}", bodies);
+        assert!(bodies[0].starts_with("Two tasks are overdue."), "the one bell is the busy firing's: {:?}", bodies);
+    }
+
+    /// `claim_due_jobs` marks the one catch-up run for firings the app
+    /// missed while closed, and only that run. Mutation: drop the flag →
+    /// reddens on the missed job; mark every claim → reddens on the on-time one.
+    #[test]
+    fn test_claim_marks_only_the_catch_up_run_as_ran_late_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "late-agent-772", "anthropic", None);
+        let sid_late = seed_job_session(&conn, "late-agent-772", "schedule");
+        let sid_ontime = seed_job_session(&conn, "late-agent-772", "schedule");
+        let three_days_ago = format_stored_datetime(&(Utc::now() - chrono::Duration::days(3)));
+        seed_job_row(&conn, "job-late-772", "recurring", "late-agent-772", &sid_late, Some("0 * * * *"), &three_days_ago, 0);
+        let just_due = format_stored_datetime(&(Utc::now() - chrono::Duration::minutes(1)));
+        seed_job_row(&conn, "job-ontime-772", "recurring", "late-agent-772", &sid_ontime, Some("0 * * * *"), &just_due, 0);
+        let sid_once = seed_job_session(&conn, "late-agent-772", "schedule");
+        seed_job_row(&conn, "job-once-772", "once", "late-agent-772", &sid_once, None, &three_days_ago, 0);
+
+        let claimed = claim_due_jobs(&conn, 10).unwrap();
+        let by_id = |id: &str| claimed.iter().find(|j| j.id == id).expect("the job must be claimed").ran_late;
+        assert!(by_id("job-late-772"), "the collapsed catch-up run is marked late");
+        assert!(!by_id("job-ontime-772"), "an on-time run is not marked late");
+        assert!(!by_id("job-once-772"), "a one-time job has no schedule to be late for");
+    }
+
+    /// End to end: the catch-up run's bell says it ran late, once, however
+    /// many firings were missed. Mutation: stop threading `ran_late` into
+    /// the bell → reddens.
+    #[tokio::test]
+    async fn test_catch_up_run_bell_says_ran_late_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "late-bell-agent-772", "ollama", None);
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_body(b"{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Report.\"},\"done\":true}\n" as &[u8])
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+
+        let three_days_ago = format_stored_datetime(&(Utc::now() - chrono::Duration::days(3)));
+        create_job(
+            &conn,
+            NewJobParams {
+                kind: "recurring", title: "Hourly report", brief: "Report", agent_id: "late-bell-agent-772",
+                project_id: "workspace", cron: Some("0 * * * *"), run_at: None, next_run_at: &three_days_ago,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), app.clone()).await;
+        poll_until(
+            || async {
+                if !mock.matched_async().await {
+                    return false;
+                }
+                let conn = db.lock().unwrap();
+                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 1
+            },
+            "the catch-up run must raise one bell",
+        )
+        .await;
+
+        let conn = db.lock().unwrap();
+        let title: String = conn.query_row("SELECT title FROM notifications WHERE type = 'job_done'", [], |r| r.get(0)).unwrap();
+        assert_eq!(title, "Hourly report finished (ran late)");
+    }
+
+    /// A job that cannot even start (here: its agent's Ollama connection is
+    /// not configured) used to stay `running` forever with only a log line.
+    /// It now ends `failed` with the reason, and raises one failure bell
+    /// keyed on the job. Mutation: restore the log-only branch → the job
+    /// stays `running` and no bell exists → reddens.
+    #[tokio::test]
+    async fn test_dispatch_error_fails_the_job_and_raises_one_bell_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772", "ollama", None);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "once", title: "Say hello", brief: "Say hello", agent_id: "no-endpoint-agent-772",
+                project_id: "workspace", cron: None, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+        let job_session_id: String = conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        // The dispatch error is raised inline, before any spawn: no polling.
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let (status, last_error): (String, Option<String>) = conn
+            .query_row("SELECT status, last_error FROM agent_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "failed", "a job that could not start must not stay 'running'");
+        assert!(last_error.unwrap_or_default().contains("No Ollama connection configured"), "the job keeps the reason it failed");
+
+        let (title, body, target_id, idem_key): (String, String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT title, body, target_id, idem_key FROM notifications WHERE type = 'job_failed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("exactly one failure bell must exist");
+        assert_eq!(title, "Say hello failed");
+        assert!(body.contains("No Ollama connection configured"), "the bell says why: {:?}", body);
+        assert_eq!(target_id, Some(job_session_id));
+        assert_eq!(idem_key, Some(format!("job_failed:{}:dispatch", job_id)));
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 1, "one bell, nothing else");
+    }
+
+    /// A recurring job whose dispatch fails goes through the same
+    /// three-strike ladder a failed run does: it stays scheduled for the
+    /// first two strikes, and the bell is the one streak row. Mutation:
+    /// treat a dispatch error as terminal for recurring jobs → status
+    /// `failed` after one strike, reddens.
+    #[tokio::test]
+    async fn test_dispatch_error_on_a_recurring_job_counts_as_one_strike_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772b", "ollama", None);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "recurring", title: "Tick", brief: "Tick", agent_id: "no-endpoint-agent-772b",
+                project_id: "workspace", cron: Some("0 9 * * *"), run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let (status, strikes): (String, i64) = conn
+            .query_row("SELECT status, consecutive_failures FROM agent_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "pending", "a recurring job stays scheduled after its first strike");
+        assert_eq!(strikes, 1);
+        let title: String = conn
+            .query_row("SELECT title FROM notifications WHERE type = 'job_failed'", [], |r| r.get(0))
+            .expect("one failure bell must exist");
+        assert!(title.starts_with("Tick failed · 1 of 3"), "streak wording, as for a failed run: {:?}", title);
     }
 
 }
