@@ -3115,11 +3115,14 @@ mod no_progress_timeout_tests_3053 {
 /// seam (already used elsewhere in this file, e.g.
 /// `real_loop_integration_tests_3059`'s own doc comment on the same
 /// mechanism) gives a test REAL, separate `.await` yield points between
-/// chunks — the cancel flag is flipped from a concurrently-spawned task
-/// during the real (short) gap between chunk 1 and chunk 2, so chunk 2 is
-/// provably never requested once cancelled: this is "driven by a real
-/// multi-poll window," not "no real waits at all," stated honestly per
-/// this file's own established convention for this exact seam.
+/// chunks. In the first test the cancel flag is flipped by an
+/// `ai-stream-chunk` listener once chunk 1 is appended (the mock holds
+/// chunk 2 until then); in the second it is flipped from a
+/// concurrently-spawned task during the real (short) gap between chunk 1
+/// and chunk 2. Either way chunk 2 is provably never requested once
+/// cancelled: this is "driven by a real multi-poll window," not "no real
+/// waits at all," stated honestly per this file's own established
+/// convention for this exact seam.
 #[cfg(test)]
 mod stop_mid_stream_tests_3050_pr6 {
     use super::*;
@@ -3172,8 +3175,8 @@ mod stop_mid_stream_tests_3050_pr6 {
                 // #785: a slow runner delays chunk 1; the old 40ms timer
                 // then fired before chunk 1 arrived.
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                // Chunk 1 — "Hello". Written first; the test's own
-                // concurrent task cannot flip `cancel` before this exists
+                // Chunk 1 — "Hello". Written first; the `ai-stream-chunk`
+                // listener cannot flip `cancel` before this exists
                 // on the wire (the mock handler runs synchronously inside
                 // mockito's own server task, so this write happens before
                 // the client's `stream.next()` can resolve at all).
