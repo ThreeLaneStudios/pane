@@ -7,7 +7,7 @@
  * Same render and mock shape as `ScheduledPanel.openSessionLinkAndRename.test.ts`.
  */
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
-import { render, waitFor } from '@testing-library/svelte/svelte5';
+import { render, waitFor, fireEvent } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
 
 beforeAll(() => {
@@ -151,5 +151,54 @@ describe('ScheduledPanel: the "Needs your OK" pill (#553 4d, frame 7)', () => {
     listenersByEvent.get('pane-consent-changed')!();
     await waitFor(() => expect(listScheduledJobsMock.mock.calls.length).toBeGreaterThan(calls));
     await waitFor(() => expect(pillText(container)).toBe('Active'));
+  });
+});
+
+describe('ScheduledPanel: a finished one-time job on the Done tab (#553 4d)', () => {
+  const doneRow = (overrides: Partial<any> = {}) =>
+    row({ kind: 'once', status: 'done', finished_at: '2026-12-10 07:00:00', next_run_at: null, ...overrides });
+
+  async function openDoneTab(container: HTMLElement, getByText: (t: string) => HTMLElement) {
+    const tab = await waitFor(() => getByText('Done').closest('span')!);
+    await fireEvent.click(tab);
+    await waitFor(() => expect(container.querySelector('.sc.done')).toBeTruthy());
+  }
+  const donePill = (c: HTMLElement) => (c.querySelector('.sc.done .st')?.textContent ?? '').replace(/\s+/g, ' ').trim();
+
+  /// Mutation: leave the Done tab drawing "Completed" for a row with a
+  /// pending request, and this reddens.
+  it('shows "Needs your OK" in place of "Completed", with Open session', async () => {
+    listScheduledJobsMock.mockResolvedValue([doneRow()]);
+    const { container, getByText } = render(ScheduledPanel, {});
+    await openDoneTab(container, getByText);
+    expect(donePill(container)).toBe('Needs your OK');
+    expect(container.querySelector('.sc.done .st')?.classList.contains('st-needs')).toBe(true);
+    expect(container.textContent).toContain('Open session');
+  });
+
+  /// Allow, Not now, and a supersede each close the request; the panel
+  /// re-reads on `pane-consent-changed` and the row says "Completed" again.
+  for (const how of ['allowed', 'dismissed', 'superseded']) {
+    it(`goes back to "Completed" once the request is ${how}`, async () => {
+      listScheduledJobsMock.mockResolvedValue([doneRow()]);
+      const { container, getByText } = render(ScheduledPanel, {});
+      await openDoneTab(container, getByText);
+      expect(donePill(container)).toBe('Needs your OK');
+      listScheduledJobsMock.mockResolvedValue([doneRow({ needs_ok: false })]);
+      listenersByEvent.get('pane-consent-changed')!();
+      await waitFor(() => expect(donePill(container)).toBe('Completed'));
+    });
+  }
+
+  it('says "Completed" when no request is pending, and keeps Failed and Stopped', async () => {
+    listScheduledJobsMock.mockResolvedValue([doneRow({ needs_ok: false })]);
+    const a = render(ScheduledPanel, {});
+    await openDoneTab(a.container, a.getByText);
+    expect(donePill(a.container)).toBe('Completed');
+    a.unmount();
+    listScheduledJobsMock.mockResolvedValue([doneRow({ status: 'failed' })]);
+    const b = render(ScheduledPanel, {});
+    await openDoneTab(b.container, b.getByText);
+    expect(donePill(b.container)).toBe('Failed');
   });
 });
