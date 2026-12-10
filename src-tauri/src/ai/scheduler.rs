@@ -4383,6 +4383,18 @@ fn parse_stored_datetime(s: &str) -> Result<DateTime<Utc>, String> {
     Ok(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
 }
 
+/// Pure form of the "missed" decision in `recompute_recurrence` (#785): true
+/// when the first firing of `cron` after `old_next` is already due at `now`,
+/// meaning at least one scheduled firing was skipped. A cron that cannot be
+/// evaluated counts as not missed. Takes `now` as a parameter so a test can
+/// pin the instant; the production caller passes `Local::now()`.
+fn is_missed(cron: &str, old_next: DateTime<Local>, now: DateTime<Local>) -> bool {
+    match next_cron_occurrence(cron, old_next) {
+        Ok(would_be_next) => would_be_next <= now,
+        Err(_) => false,
+    }
+}
+
 /// §36.3.5 + Ruling 1: recompute `next_run_at` and flip `status` back to
 /// `'pending'`, incrementing `missed_count` by exactly one PER COLLAPSE EVENT
 /// (never per missed interval — §36.3.5's own wording: "a schedule that
@@ -4400,10 +4412,7 @@ fn recompute_recurrence(conn: &rusqlite::Connection, row: &ClaimedJobRow) -> Res
     let missed = match &row.next_run_at {
         Some(old_next_str) => {
             let old_next_local = parse_stored_datetime(old_next_str)?.with_timezone(&Local);
-            match next_cron_occurrence(&cron, old_next_local) {
-                Ok(would_be_next) => would_be_next <= now_local,
-                Err(_) => false,
-            }
+            is_missed(&cron, old_next_local, now_local)
         }
         None => false,
     };
@@ -9363,6 +9372,41 @@ mod scheduler_v2_tests {
             .query_row("SELECT missed_count FROM agent_jobs WHERE id = 'job-ontime'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(missed_count, 0, "an on-time tick must not be counted as a missed collapse");
+    }
+
+    // #785: `is_missed` pinned at an instant inside minute 0 of an hour, the
+    // window where the old on-time test seeding (hourly cron, due one minute
+    // ago) saw the next firing already due. Fixed instants, so no test below
+    // depends on the time of day.
+    fn pinned_minute_zero() -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 12, 10, 18, 0, 30).unwrap()
+    }
+
+    #[test]
+    fn test_is_missed_hourly_cron_due_one_minute_ago_is_not_missed_785() {
+        let now = pinned_minute_zero();
+        assert!(
+            !is_missed("0 * * * *", now - chrono::Duration::minutes(1), now),
+            "an hourly cron due one minute ago is an on-time tick"
+        );
+    }
+
+    #[test]
+    fn test_is_missed_daily_cron_twelve_hours_ahead_is_not_missed_785() {
+        let now = pinned_minute_zero();
+        assert!(
+            !is_missed("0 6 * * *", now - chrono::Duration::minutes(1), now),
+            "a daily cron at the hour twelve ahead is never due one minute after its old time"
+        );
+    }
+
+    #[test]
+    fn test_is_missed_three_days_overdue_is_missed_785() {
+        let now = pinned_minute_zero();
+        assert!(
+            is_missed("0 * * * *", now - chrono::Duration::days(3), now),
+            "a job three days overdue skipped firings"
+        );
     }
 
     // ─── Job session storage shape (§36.3.6/§36.11) ──────────────────────
