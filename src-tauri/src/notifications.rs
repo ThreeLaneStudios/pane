@@ -385,7 +385,7 @@ pub fn emit_job_done_notification<R: tauri::Runtime>(
         }
     };
     if already_exists {
-        eprintln!("[notifications] job_done idem_key={} already recorded — skipping duplicate emit", idem_key);
+        eprintln!("[notifications] job_done idem_key={} already recorded, skipping duplicate emit", idem_key);
         return;
     }
 
