@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: make the cancel mid-stream test wait for the first streamed chunk instead of a 40 ms timer (#785)
 - Connections: a consent card now appears in a job's session as soon as the job is blocked, even if you already have that session open, with no need to reload the chat. For every kind of job, the card sits above that run's closing report. (#788)
 - internal: make the scheduler's on-time-claim test independent of the time of day (#785)
 - Connections: when a background job is refused a change or a delete on a connected service, the bell now shows one notification for that run: "<Job> needs your OK" with "Allow background actions on <Name>" for a change, or "<Job> wants to delete on <Name>" with "Open the session to ask your agent for it" for a delete. It never names the tool and has no Allow button; click it to open the job's session, where the card is. It shows in Pane's bell only, with no pop-up outside Pane, and a run that rings it no longer also says "finished". On Home, the job's row in the Jobs panel says "Needs your OK" in place of "Active" (or, for a one-time job that has finished and sits on the Done tab, in place of "Completed") until you answer the card ("Allow for <Name>" or "Not now"), turn the switch on in Settings, or, for a delete, the job runs again. The job's receipt in the chat where you created it says "needs your OK" for the same time. (#553)
