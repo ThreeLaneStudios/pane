@@ -855,14 +855,16 @@
         {/each}
       {:else}
         {#each done as row (row.id)}
+          {@const doneState = rowVisualState(row)}
           <div class="sc done" onclick={() => openRow(row)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openRow(row); }} data-testid="scheduled-row" data-job-id={row.id}>
             <div class="sc-top">
               <span class="sc-t">
                 {row.title}
                 {#if row.kind === 'once'}<span class="once">Once</span>{/if}
               </span>
-              <span class="st" class:st-done={row.status === 'done'} class:st-fail={row.status === 'failed' || row.status === 'stopped'} class:st-del={row.status === 'cancelled'}>
-                {#if row.status === 'done'}Completed
+              <span class="st" class:st-needs={doneState === 'needs_ok'} class:st-done={row.status === 'done' && doneState !== 'needs_ok'} class:st-fail={row.status === 'failed' || row.status === 'stopped'} class:st-del={row.status === 'cancelled'}>
+                {#if doneState === 'needs_ok'}Needs your OK
+                {:else if row.status === 'done'}Completed
                 {:else if row.status === 'failed'}Failed
                 {:else if row.status === 'stopped'}Stopped
                 {:else}Deleted{/if}

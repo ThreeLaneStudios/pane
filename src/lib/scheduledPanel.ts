@@ -113,9 +113,13 @@ export function rowVisualState(row: ScheduledJobRow): RowVisualState {
   if (row.status === 'paused') return 'paused';
   if (isActiveStatus(row.status) && row.last_error) return 'failed';
   if (isActiveStatus(row.status) && row.missed_count > 0) return 'missed';
-  if (isDoneStatus(row.status)) return 'done';
   // #553 build PR 4d (spec 41.9, Matt's ruling 9): "Needs your OK" takes the
-  // place of "Active" only. Every state above wins over it.
+  // place of "Active", and of "Completed" for a job that ended `done` (a
+  // one-time job that was refused still ends `done` and sits in the Done
+  // tab). Running, Missed, Failed, and Paused above win over it, and so do a
+  // failed, stopped, or deleted Done row.
+  if (row.status === 'done' && row.needs_ok) return 'needs_ok';
+  if (isDoneStatus(row.status)) return 'done';
   if (row.needs_ok) return 'needs_ok';
   return 'active';
 }
