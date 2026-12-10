@@ -897,6 +897,38 @@
     };
   });
 
+  /**
+   * #553 build PR 4d (spec 41.9): the receipt says "needs your OK" while a
+   * consent request for its job is pending. A request is raised, allowed,
+   * dismissed, or superseded outside this chat (the card is in the job's
+   * own session), and a finished job's status is terminal so the poll no
+   * longer reads it. `pane-consent-changed` therefore re-reads every job
+   * receipt in view through the same `get_job_status` and merge the chip
+   * listener uses. No card is written here.
+   */
+  $effect(() => {
+    let cancelled = false;
+    let unlistenFn: (() => void) | null = null;
+    listen('pane-consent-changed', () => {
+      const ids = new Set(
+        visibleMessages
+          .filter(m => m.job_id && !m.synthetic && !m.model)
+          .map(m => m.job_id as string)
+      );
+      for (const id of ids) void handleChipStatusFlip(id);
+    }).then(fn => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenFn = fn;
+      }
+    });
+    return () => {
+      cancelled = true;
+      unlistenFn?.();
+    };
+  });
+
   $effect(() => {
     // Poll on a fixed interval while there's at least one non-terminal
     // chip in view; tear down entirely once none remain (and on unmount,

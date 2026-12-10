@@ -2707,6 +2707,9 @@ export interface JobStatusInfo {
    *  reformatted at render time (local timezone) instead of a baked-UTC
    *  string frozen into the chip's stored content at creation time. */
   next_run_at: string | null;
+  /** #553 build PR 4d (spec 41.9): a consent request for the job is
+   *  pending; the receipt says "needs your OK" while it is. */
+  needs_ok?: boolean;
 }
 
 /** Read a single job's live status/timestamps by id, for the spawn/schedule

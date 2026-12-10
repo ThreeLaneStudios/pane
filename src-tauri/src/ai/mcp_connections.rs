@@ -2895,6 +2895,9 @@ mod tests {
             "supersede_pending_delete_requests",
             "emit_consent_changed_for_job",
             "delete_consent_for_job",
+            // 4d: a read-only check the scheduler makes to decide one bell
+            // per run. It resolves nothing and writes nothing.
+            "run_rang_consent_bell",
         ];
         let needle = "mcp_consent::";
         let mut seen = 0;

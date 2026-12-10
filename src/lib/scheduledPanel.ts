@@ -46,6 +46,10 @@ export interface ScheduledJobRow {
   cron: string | null;
   run_at: string | null;
   agent_id: string;
+  /** #553 build PR 4d (spec 41.9): a consent request for this job is
+   *  pending (`list_scheduled_jobs`). Optional so older fixtures that
+   *  predate the field still type-check; absent reads as false. */
+  needs_ok?: boolean;
 }
 
 /** §36.3.8: "Two tabs, driven by `status`." */
@@ -102,7 +106,7 @@ export function partitionScheduledJobs(
  * analogous non-terminal signal (`missed_count > 0`). `paused` overrides
  * both (Notes: "Paused rows dim instead" of showing a color stripe).
  */
-export type RowVisualState = 'running' | 'missed' | 'failed' | 'paused' | 'active' | 'done';
+export type RowVisualState = 'running' | 'missed' | 'failed' | 'paused' | 'needs_ok' | 'active' | 'done';
 
 export function rowVisualState(row: ScheduledJobRow): RowVisualState {
   if (row.status === 'running') return 'running';
@@ -110,6 +114,9 @@ export function rowVisualState(row: ScheduledJobRow): RowVisualState {
   if (isActiveStatus(row.status) && row.last_error) return 'failed';
   if (isActiveStatus(row.status) && row.missed_count > 0) return 'missed';
   if (isDoneStatus(row.status)) return 'done';
+  // #553 build PR 4d (spec 41.9, Matt's ruling 9): "Needs your OK" takes the
+  // place of "Active" only. Every state above wins over it.
+  if (row.needs_ok) return 'needs_ok';
   return 'active';
 }
 

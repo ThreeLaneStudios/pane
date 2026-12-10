@@ -551,21 +551,89 @@ pub fn connection_consent_key(request_id: &str) -> String {
     format!("connection_consent:{}", request_id)
 }
 
-/// RED STUB (4d): replaced by the real wording in the next commit.
-pub fn connection_consent_text(_reason: &str, _job_title: &str, _connection_name: &str) -> Option<(String, String)> {
-    None
+/// Pane's fixed words for a job with no title or a connection that was
+/// removed. The same two phrases the card uses (`ConsentCard.svelte`).
+const CONSENT_FALLBACK_JOB: &str = "A background job";
+const CONSENT_FALLBACK_CONNECTION: &str = "a connection that was removed";
+
+/// The bell's title and body for one consent request, or `None` when
+/// `reason` is not a request kind (§41.9, Matt's ruling 8). Pane's own
+/// words around the job's title and the connection's name. The tool's name
+/// is not an input, so it cannot reach the bell, and neither can any text
+/// the connected service sent. A change request is "{Job} needs your OK" /
+/// "Allow background actions on {Name}"; a delete request has its own
+/// wording because it has nothing to allow.
+pub fn connection_consent_text(reason: &str, job_title: &str, connection_name: &str) -> Option<(String, String)> {
+    use crate::ai::mcp_consent::{REASON_DELETES_IN_JOB, REASON_JOBS_MAY_ACT_OFF};
+    let job = job_title.trim();
+    let job = if job.is_empty() { CONSENT_FALLBACK_JOB } else { job };
+    let name = connection_name.trim();
+    let name = if name.is_empty() { CONSENT_FALLBACK_CONNECTION } else { name };
+    match reason {
+        r if r == REASON_JOBS_MAY_ACT_OFF => Some((format!("{} needs your OK", job), format!("Allow background actions on {}", name))),
+        r if r == REASON_DELETES_IN_JOB => Some((
+            format!("{} wants to delete on {}", job, name),
+            "Open the session to ask your agent for it".to_string(),
+        )),
+        _ => None,
+    }
 }
 
-/// RED STUB (4d): replaced by the real emitter in the next commit.
+/// Rings the one bell for a consent request that was newly written (§41.9).
+/// Called only by `raise_consent_request`. The click target is the job's own
+/// session (`target_kind = 'session'`); the bell has no action of its own,
+/// so there is nothing to allow from here. Dedup is a SELECT-before-INSERT
+/// on the request's key, so a repeat for the same request writes nothing,
+/// and a new run's request is a new bell. In-app only (`runtime.md` §36.7);
+/// the row expires after 7 days like the other job bells, while the request
+/// and its card stay until the user answers them.
+///
+/// Failures are logged here and never change the refusal the agent receives.
 pub fn emit_connection_consent_notification<R: tauri::Runtime>(
-    _app: &AppHandle<R>,
-    _db: &DbState,
-    _request_id: &str,
-    _reason: &str,
-    _job_title: &str,
-    _connection_name: &str,
-    _session_id: &str,
+    app: &AppHandle<R>,
+    db: &DbState,
+    request_id: &str,
+    reason: &str,
+    job_title: &str,
+    connection_name: &str,
+    session_id: &str,
 ) {
+    eprintln!("[notifications] connection_consent: request={} reason={} session={}", request_id, reason, session_id);
+    let Some((title, body)) = connection_consent_text(reason, job_title, connection_name) else {
+        eprintln!("[notifications] connection_consent: no bell for reason={} (not a request kind), request={}", reason, request_id);
+        return;
+    };
+    let idem_key = connection_consent_key(request_id);
+
+    let already_exists = match db.0.lock() {
+        Ok(conn) => conn
+            .query_row("SELECT COUNT(*) FROM notifications WHERE idem_key = ?1", params![idem_key], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            > 0,
+        Err(e) => {
+            eprintln!("[notifications] emit_connection_consent_notification: lock failed on dedup check: {}", e);
+            false
+        }
+    };
+    if already_exists {
+        eprintln!("[notifications] connection_consent idem_key={} already recorded, skipping duplicate emit", idem_key);
+        return;
+    }
+
+    let expires_at = (Local::now() + Duration::days(7)).format("%Y-%m-%d %H:%M:%S").to_string();
+    process_notification(
+        app,
+        db,
+        NOTIF_TYPE_CONNECTION_CONSENT,
+        &title,
+        &body,
+        "system",
+        Some("session"),
+        Some(session_id),
+        Some(idem_key.as_str()),
+        Some(expires_at.as_str()),
+        false, // in-app only, as the `connection_consent` row of `runtime.md` §36.7
+    );
 }
 
 // ─── §41.5 Refresh / ruling 8 (#553, build PR 3 piece 5): connection needs_reauth ─

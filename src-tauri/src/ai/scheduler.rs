@@ -4802,6 +4802,22 @@ pub(crate) fn create_wake_job(
     .map_err(|e| format!("create_wake_job upsert failed: {}", e))
 }
 
+/// #553 build PR 4d (§41.9): the SQL for "a consent request for this job is
+/// pending", one definition for the two reads that show it (the Jobs
+/// panel's pill, `list_scheduled_jobs`, and the receipt in the chat where
+/// the job was created, `get_job_status`). `job_id_expr` is the job's id
+/// column as that query spells it, qualified by its table or alias (an
+/// unqualified `id` would bind to the request's own `id`). Any pending request for the job counts,
+/// from any run; Allow, Not now, and a supersede each close one, so the
+/// state clears when the user answers (Matt's rulings 3 and 9). A literal
+/// column name only, never user input.
+fn needs_ok_sql(job_id_expr: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.job_id = {} AND cr.resolved_at IS NULL)",
+        job_id_expr
+    )
+}
+
 /// Matt's addition (not in Reed's scope — a direct ask, PR 5): "chips show
 /// live status." The spawn chip AND PR 4's schedule chip read
 /// `agent_jobs.status`/`finished_at`/`started_at` by the `job_id` already
@@ -4835,11 +4851,18 @@ pub(crate) fn create_wake_job(
 /// panel's own `formatScheduleDateTime` (`scheduledPanel.ts`) — one
 /// formatter, two consumers, never a second Rust-side reimplementation of
 /// the same Today/Tomorrow/weekday local-time logic.
+///
+/// `needs_ok` added (#553 build PR 4d, §41.9): a consent request for the job
+/// is pending (`needs_ok_sql`). The receipt in the chat where the job was
+/// created says so while it is true.
 #[tauri::command]
 pub fn get_job_status(job_id: String, db: State<DbState>) -> Result<Option<serde_json::Value>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     conn.query_row(
-        "SELECT status, started_at, finished_at, last_error, next_run_at FROM agent_jobs WHERE id = ?1",
+        &format!(
+            "SELECT status, started_at, finished_at, last_error, next_run_at, {} FROM agent_jobs WHERE id = ?1",
+            needs_ok_sql("agent_jobs.id")
+        ),
         params![job_id],
         |row| {
             Ok(serde_json::json!({
@@ -4848,6 +4871,7 @@ pub fn get_job_status(job_id: String, db: State<DbState>) -> Result<Option<serde
                 "finished_at": row.get::<_, Option<String>>(2)?,
                 "last_error": row.get::<_, Option<String>>(3)?,
                 "next_run_at": row.get::<_, Option<String>>(4)?,
+                "needs_ok": row.get::<_, bool>(5)?,
             }))
         },
     )
@@ -4940,14 +4964,17 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
             // Done tab's own "Show deleted" toggle (that toggle only
             // governs the `cancelled` sub-filter among NON-archived rows
             // — an orthogonal, frontend-only concern, `scheduledPanel.ts`).
-            "SELECT j.id, j.title, j.kind, a.name, COALESCE(p.name, 'Home') as project_name, j.project_id, \
-                    j.next_run_at, j.status, j.missed_count, j.started_at, j.finished_at, j.last_error, j.session_id, \
-                    j.brief, j.cron, j.run_at, j.agent_id \
-             FROM agent_jobs j \
-             JOIN ai_agents a ON a.id = j.agent_id \
-             LEFT JOIN projects p ON p.id = j.project_id \
-             WHERE j.kind NOT IN ('spawn', 'wake') AND j.archived_at IS NULL \
-             ORDER BY j.next_run_at",
+            &format!(
+                "SELECT j.id, j.title, j.kind, a.name, COALESCE(p.name, 'Home') as project_name, j.project_id, \
+                        j.next_run_at, j.status, j.missed_count, j.started_at, j.finished_at, j.last_error, j.session_id, \
+                        j.brief, j.cron, j.run_at, j.agent_id, {} \
+                 FROM agent_jobs j \
+                 JOIN ai_agents a ON a.id = j.agent_id \
+                 LEFT JOIN projects p ON p.id = j.project_id \
+                 WHERE j.kind NOT IN ('spawn', 'wake') AND j.archived_at IS NULL \
+                 ORDER BY j.next_run_at",
+                needs_ok_sql("j.id")
+            ),
         )
         .map_err(|e| format!("list_scheduled_jobs prepare: {}", e))?;
     let rows = stmt
@@ -4970,6 +4997,8 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
                 "cron": row.get::<_, Option<String>>(14)?,
                 "run_at": row.get::<_, Option<String>>(15)?,
                 "agent_id": row.get::<_, String>(16)?,
+                // #553 build PR 4d (§41.9): a request for this job is pending.
+                "needs_ok": row.get::<_, bool>(17)?,
             }))
         })
         .map_err(|e| format!("list_scheduled_jobs query_map: {}", e))?
@@ -5528,7 +5557,7 @@ pub(crate) fn settle_recurring_job_outcome_with_reason(
 }
 
 /// #772: which bell, if any, one finished job run raises. A run raises at
-/// most one of these; the consent bell (#553 build PR 4d) will stand in for
+/// most one of these; the consent bell (#553 build PR 4d) stands in for
 /// `Finished` through the `consent_raised` input of `decide_job_run_notification`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JobRunBell {
@@ -5591,24 +5620,21 @@ pub(crate) fn decide_job_run_notification(
 /// this, so every run's bell is decided through `decide_job_run_notification`.
 /// `is_session_open` is an in-memory read.
 ///
-/// NOTE FOR #553 BUILD PR 4d (the consent bell): `consent_raised` is `false`
-/// here on purpose. A run that raised a consent request writes a row in
-/// `connection_consent_requests` today (`raise_consent_request`), but no
-/// consent notification exists yet, so suppressing the finished bell would
-/// leave a blocked run with no bell at all. When 4d raises the consent bell,
-/// replace the `false` below with whether THIS run raised one (for example, a
-/// read of `connection_consent_requests WHERE run_id = ?`, which needs this
-/// function to take the connection and the run id again). The decision
-/// function and its tests already handle `true`.
+/// One bell per run (#553 build PR 4d): a run that rang a consent bell
+/// (`run_rang_consent_bell`: its request AND that request's bell exist) gets
+/// that bell and no "finished" one; a blocked run whose consent bell could
+/// not be written still gets "finished", so no blocked run is left with no
+/// bell. `run_id` is the run's own id (`ClaimedJob.run_id`, the same value
+/// the job context carries as `ownRunId`).
 pub(crate) fn bell_for_finished_run(
-    _conn: &rusqlite::Connection,
-    _run_id: &str,
+    conn: &rusqlite::Connection,
+    run_id: &str,
     kind: &str,
     outcome: JobOutcome,
     job_session_id: &str,
     reply_text: &str,
 ) -> Option<JobRunBell> {
-    let consent_raised = false; // RED STUB (4d)
+    let consent_raised = crate::ai::mcp_consent::run_rang_consent_bell(conn, run_id);
     decide_job_run_notification(
         kind,
         outcome,
@@ -7585,8 +7611,8 @@ fn fire_reminder_job<R: tauri::Runtime>(
     let reminder_project_display_name = resolve_project_display_name(&conn, &job.project_id);
     // #772: a reminder is a job run like any other, so it raises the same
     // one bell, decided in the same place (`bell_for_finished_run` reads
-    // whether its session is on screen; it passes `consent_raised = false`
-    // today, and 4d passes the real value there).
+    // whether its session is on screen and whether this run rang a consent
+    // bell).
     let reminder_bell = bell_for_finished_run(&conn, &job.run_id, &job.kind, JobOutcome::Done, &job.session_id, &job.brief);
     drop(conn);
 
@@ -7894,9 +7920,8 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                 // #772: the run's own id (minted at claim, #553 build PR 4c-1)
                 // keys the finished-run bell. `ran_late` is true only for the
                 // catch-up run of a recurring or heartbeat job that skipped a
-                // whole firing. (4d will also use the run id to find this
-                // run's consent requests; `bell_for_finished_run` does not
-                // read them yet.)
+                // whole firing. `bell_for_finished_run` also uses the run id
+                // to find whether this run rang a consent bell (#553 4d).
                 let job_run_id_for_report = job.run_id.clone();
                 let job_ran_late_for_report = job.ran_late;
                 let job_title_for_bell = job.title.clone();
