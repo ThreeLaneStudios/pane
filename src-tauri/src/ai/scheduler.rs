@@ -13889,6 +13889,88 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert_eq!(body, DISPATCH_FAILURE_BELL_BODY_772);
     }
 
+    /// Creates a log table and a trigger that records every value written to
+    /// `agent_jobs.last_error`, in order, so a test can see the whole write
+    /// sequence and not only the last value.
+    fn log_last_error_writes_772(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE last_error_log_772 (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT);
+             CREATE TRIGGER last_error_log_trg_772 AFTER UPDATE OF last_error ON agent_jobs
+             BEGIN INSERT INTO last_error_log_772 (value) VALUES (NEW.last_error); END;",
+        )
+        .unwrap();
+    }
+
+    fn last_error_writes_772(conn: &Connection) -> Vec<Option<String>> {
+        let mut stmt = conn.prepare("SELECT value FROM last_error_log_772 ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get::<_, Option<String>>(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    /// A one-time job that cannot start has its real reason written ONCE.
+    /// Before, the generic provider-error text was written first and a second
+    /// UPDATE then replaced it, so a failed second write left the misleading
+    /// text. Mutation: write the generic text first and overwrite it (the old
+    /// shape), so the write log holds two values, which reddens this test.
+    #[tokio::test]
+    async fn test_dispatch_error_writes_the_real_reason_once_for_a_one_time_job_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772c", "ollama", None);
+        log_last_error_writes_772(&conn);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "once", title: "Say hello", brief: "Say hello", agent_id: "no-endpoint-agent-772c",
+                project_id: "workspace", cron: None, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let status: String = conn.query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "failed");
+        let writes = last_error_writes_772(&conn);
+        assert_eq!(writes.len(), 1, "last_error is written once, got {:?}", writes);
+        let value = writes[0].clone().unwrap_or_default();
+        assert!(value.contains("No Ollama connection configured"), "the one write is the real reason: {:?}", value);
+        assert!(!value.contains("provider error"), "the generic text is never written: {:?}", value);
+    }
+
+    /// The same for the third strike of a recurring job, which ends `failed`
+    /// through the ladder's own terminal write. Mutation: as above.
+    #[tokio::test]
+    async fn test_dispatch_error_writes_the_real_reason_once_on_the_terminal_strike_772() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-772d", "ollama", None);
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "recurring", title: "Tick", brief: "Tick", agent_id: "no-endpoint-agent-772d",
+                project_id: "workspace", cron: Some("0 9 * * *"), run_at: None, next_run_at: &next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+        conn.execute("UPDATE agent_jobs SET consecutive_failures = ?1 WHERE id = ?2", params![RUNTIME_MAX_CONSECUTIVE_FAILURES - 1, job_id]).unwrap();
+        log_last_error_writes_772(&conn);
+        let app = test_app_handle();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), app.clone()).await;
+
+        let conn = db.lock().unwrap();
+        let status: String = conn.query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "failed", "the last strike ends the job");
+        let writes = last_error_writes_772(&conn);
+        assert_eq!(writes.len(), 1, "last_error is written once, got {:?}", writes);
+        let value = writes[0].clone().unwrap_or_default();
+        assert!(value.contains("No Ollama connection configured"), "the one write is the real reason: {:?}", value);
+    }
+
     /// The reason kept on the job is the error's first non-empty line; an
     /// error with no text still gets a fallback, never an empty `last_error`.
     /// Mutation: return the raw error unchanged, so a multi-line error leaks
