@@ -13188,9 +13188,8 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     /// own session. #772: a reminder is a job run, so the row is the same
     /// `job_done` bell every other run raises, not an `agent_message`.
     ///
-    /// Mutation: delete the new `if !is_session_open(&job.session_id) {
-    /// emit_agent_message_notification(...) }` block added by this commit
-    /// — reddens: zero `notifications` rows.
+    /// Mutation: delete the `emit_job_done_notification` call in
+    /// `fire_reminder_job` — reddens: zero `notifications` rows.
     #[tokio::test]
     async fn test_reminder_job_firing_emits_job_done_notification_c40_772() {
         let conn = make_conn();
@@ -13843,7 +13842,12 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         let three_days_ago = format_stored_datetime(&(Utc::now() - chrono::Duration::days(3)));
         seed_job_row(&conn, "job-late-772", "recurring", "late-agent-772", &sid_late, Some("0 * * * *"), &three_days_ago, 0);
         let just_due = format_stored_datetime(&(Utc::now() - chrono::Duration::minutes(1)));
-        seed_job_row(&conn, "job-ontime-772", "recurring", "late-agent-772", &sid_ontime, Some("0 * * * *"), &just_due, 0);
+        // The on-time job's cron fires once a day at the hour twelve hours
+        // from now, so the occurrence after its old `next_run_at` is always
+        // 11 to 13 hours ahead. A fixed cron such as `0 * * * *` would be
+        // "missed" when this test runs in the first minute after the hour.
+        let ontime_cron = format!("0 {} * * *", (Local::now() + chrono::Duration::hours(12)).hour());
+        seed_job_row(&conn, "job-ontime-772", "recurring", "late-agent-772", &sid_ontime, Some(&ontime_cron), &just_due, 0);
         let sid_once = seed_job_session(&conn, "late-agent-772", "schedule");
         seed_job_row(&conn, "job-once-772", "once", "late-agent-772", &sid_once, None, &three_days_ago, 0);
 
