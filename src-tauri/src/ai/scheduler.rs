@@ -5487,11 +5487,80 @@ pub(crate) fn settle_recurring_job_outcome(
     }
 }
 
-/// #772 (stub for the red test commit): the reason kept for a job that could
-/// not start. Not the real rule yet.
-#[allow(dead_code)]
+/// The plain sentence the bell carries for a job that could not start. The
+/// raw error names internal ids (job and agent ids), so it is kept on the job
+/// as `last_error` and not shown in the bell.
+const DISPATCH_FAILURE_BELL_BODY: &str = "Pane could not start this job, so it did not run.";
+
+/// #772: the reason kept on a job that could not start: the first non-empty
+/// line of the error, or a fallback when the error has no text.
 fn dispatch_failure_reason(error: &str) -> String {
-    error.to_string()
+    error
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("the job could not start")
+        .to_string()
+}
+
+/// #772: settles a job whose dispatch failed before its turn could start, and
+/// tells the user. Before this, the branch only logged and left the job
+/// `running` forever. It goes through the same two settle functions a failed
+/// run uses: a `once`/`spawn`/`wake` job ends `failed`; a `recurring` or
+/// `heartbeat` job takes one strike on the three-strike ladder and stays
+/// scheduled. The bell is the existing `job_failed` one: keyed
+/// `job_failed:{job_id}:dispatch` for a single-shot job, or the streak's own
+/// key for a repeating one. Its text is `DISPATCH_FAILURE_BELL_BODY`; the real
+/// reason is kept in the job's `last_error` (terminal case) and the log.
+fn record_dispatch_failure<R: tauri::Runtime>(
+    db: &Arc<Mutex<DbConn>>,
+    app: &tauri::AppHandle<R>,
+    job: &ClaimedJob,
+    error: &str,
+) {
+    let reason = dispatch_failure_reason(error);
+    eprintln!("[SCHEDULER] job {} ({}) could not start: {}", job.id, job.kind, reason);
+
+    let chip_target: &str = job.origin_session_id.as_deref().unwrap_or(&job.session_id);
+    let conn = match db.lock() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[SCHEDULER] job {}: failed to acquire db lock to record its dispatch failure: {}", job.id, e);
+            return;
+        }
+    };
+    let (status, ladder_failure) = if job.kind == "recurring" || job.kind == "heartbeat" {
+        settle_recurring_job_outcome(&conn, &job.id, JobOutcome::Failed)
+    } else {
+        (write_job_terminal_status(&conn, &job.id, JobOutcome::Failed), None)
+    };
+    if status == "failed" {
+        // The terminal write stores the generic provider-error text; a job
+        // that never started has a real reason, so keep that instead.
+        if let Err(e) = conn.execute(
+            "UPDATE agent_jobs SET last_error = ?1 WHERE id = ?2",
+            params![reason, job.id],
+        ) {
+            eprintln!("[SCHEDULER] job {}: failed to store its dispatch error: {}", job.id, e);
+        }
+    }
+    drop(conn);
+
+    emit_chip_changed(app, &job.id, chip_target, status);
+    let (attempt, max_attempts, terminal, streak_key) =
+        ladder_failure.unwrap_or_else(|| (1, 1, true, "dispatch".to_string()));
+    crate::notifications::emit_or_update_job_failed_notification(
+        app,
+        &DbState(db.clone()),
+        &job.id,
+        &job.title,
+        &streak_key,
+        attempt,
+        max_attempts,
+        terminal,
+        DISPATCH_FAILURE_BELL_BODY,
+        chip_target,
+    );
 }
 
 #[cfg(test)]
@@ -8466,10 +8535,11 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                 });
             }
             Err(e) => {
-                eprintln!(
-                    "[SCHEDULER] Failed to prepare dispatch for job {}: {} — leaving status=running for manual recovery",
-                    job.id, e
-                );
+                // #772: this used to log and leave the job `running` forever
+                // with no bell. It now settles the job as failed (or one
+                // strike for a repeating job) and raises the failure bell.
+                eprintln!("[SCHEDULER] Failed to prepare dispatch for job {}: {}", job.id, e);
+                record_dispatch_failure(&db, &app, &job, &e);
             }
         }
     }
