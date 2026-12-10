@@ -1487,14 +1487,12 @@ mod tests {
         assert!(chips.lock().unwrap().is_empty(), "no signal for a session that is not open: {:?}", chips.lock().unwrap());
     }
 
-    /// No row, no signal: a second refusal in the same run, a request past
-    /// the cap, and a card that cannot be written (the request rolls back)
-    /// all send nothing, even with the session open.
+    /// No row, no signal: a request past the cap sends nothing, even with
+    /// the session open.
     #[test]
     #[serial_test::serial(viewing_session_3050_pr6)]
     fn raise_sends_no_inserted_signal_when_no_card_row_was_written() {
         let conn = setup_db();
-        seed_job_from_chat(&conn, "job-1", "recurring", "running");
         for i in 0..MAX_PENDING_REQUESTS_PER_CONNECTION {
             let job = format!("job-fill-{}", i);
             seed_job_from_chat(&conn, &job, "spawn", "running");
@@ -1518,12 +1516,28 @@ mod tests {
         crate::ai::chat::set_viewing_session(Some("sess-job-over".to_string())).unwrap();
         let over = raise_consent_request(app.handle(), &db, &call(Some("run-over"), "job-over", "sess-job-over", REASON_JOBS_MAY_ACT_OFF));
         assert_eq!(over.unwrap(), None, "past the cap nothing is raised");
-
-        // A card that cannot be written (no such session), session open.
-        crate::ai::chat::set_viewing_session(Some("no-such-session".to_string())).unwrap();
-        raise_consent_request(app.handle(), &db, &call(Some("run-x"), "job-over", "no-such-session", REASON_DELETES_IN_JOB))
-            .expect_err("a card with no session is an error");
         crate::ai::chat::set_viewing_session(None).unwrap();
+        assert!(chips.lock().unwrap().is_empty(), "no row, no signal: {:?}", chips.lock().unwrap());
+    }
+
+    /// A card that cannot be written (no such session) rolls its request
+    /// back and sends no signal, even when that session id is the open one.
+    #[test]
+    #[serial_test::serial(viewing_session_3050_pr6)]
+    fn raise_sends_no_inserted_signal_when_the_card_cannot_be_written() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        let app = app_with(conn);
+        let chips = chip_events(&app);
+        crate::ai::chat::set_viewing_session(Some("no-such-session".to_string())).unwrap();
+        let err = raise_consent_request(
+            app.handle(),
+            &app.state::<DbState>(),
+            &call(Some("run-1"), "job-1", "no-such-session", REASON_JOBS_MAY_ACT_OFF),
+        )
+        .expect_err("a card with no session is an error");
+        crate::ai::chat::set_viewing_session(None).unwrap();
+        assert!(err.contains("no-such-session"), "{}", err);
         assert!(chips.lock().unwrap().is_empty(), "no row, no signal: {:?}", chips.lock().unwrap());
     }
 
