@@ -32,6 +32,10 @@ export interface JobStatusSnapshot {
    *  so existing callers/tests that predate this field still type-check;
    *  `chipDisplayText` degrades gracefully to no "next" clause when absent. */
   next_run_at?: string | null;
+  /** #553 build PR 4d (spec 41.9): a consent request for this job is
+   *  pending (`get_job_status`). Optional so older callers and tests that
+   *  predate the field still type-check. */
+  needs_ok?: boolean;
 }
 
 /** SQLite's own `datetime('now')` format ("YYYY-MM-DD HH:MM:SS", no
@@ -57,6 +61,11 @@ export function elapsedSeconds(startedAt: string | null, finishedAt: string | nu
   return secs >= 0 ? secs : null;
 }
 
+/** #553 build PR 4d (spec 41.9, Matt's ruling 7): the receipt's words while a
+ *  consent request for the job is pending. Shown only for a finished job or
+ *  one waiting for its next run; running, failed, and paused keep theirs. */
+const NEEDS_OK_SUFFIX = ' · needs your OK';
+
 /** The live-status SUFFIX appended to a chip's own static text (e.g.
  *  "Scheduled: Monday reminder · next Mon 9:00 AM" or "Spawned agent on
  *  '...'"). Empty string for an unknown/pending job (the chip's own
@@ -71,10 +80,14 @@ export function chipStatusSuffix(snapshot: JobStatusSnapshot | undefined): strin
       // self-heals at the next scheduled firing) — last_error being
       // non-NULL is the only observable trace of that failure, up to the
       // 3-consecutive-failures flip to 'failed' below.
-      return snapshot.last_error ? ' · last run failed' : '';
+      if (snapshot.last_error) return ' · last run failed';
+      return snapshot.needs_ok ? NEEDS_OK_SUFFIX : '';
     case 'running':
       return ' · running';
     case 'done': {
+      // #553 build PR 4d: a job that finished but is waiting on the user's
+      // OK says so instead of a duration.
+      if (snapshot.needs_ok) return NEEDS_OK_SUFFIX;
       const secs = elapsedSeconds(snapshot.started_at, snapshot.finished_at);
       return secs !== null ? ` · done in ${secs}s` : ' · done';
     }

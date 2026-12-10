@@ -7900,7 +7900,11 @@ mod connection_job_gate_tests_553_4a {
         origin_rows: i64,
         /// 4c-3: how many `pane-consent-changed` events the run sent.
         consent_events: u64,
+        /// 4d: every consent bell (type, title, body, target_kind, target_id, idem_key).
+        bells: Vec<JgBell>,
     }
+
+    type JgBell = (String, String, String, Option<String>, Option<String>, Option<String>);
 
     #[derive(Debug, Clone, PartialEq)]
     struct JgRequest {
@@ -7996,7 +8000,12 @@ mod connection_job_gate_tests_553_4a {
             .create_async()
             .await;
 
-        let app = tauri::test::mock_app();
+        // The notification plugin is registered because a request's bell
+        // (4d) goes through the same `process_notification` as every bell.
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build");
         app.manage(crate::ai::mcp_oauth::OAuthRefreshState::default());
         let endpoint = server.url();
 
@@ -8111,6 +8120,21 @@ mod connection_job_gate_tests_553_4a {
             .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1", rusqlite::params![JG_ORIGIN_SESSION], |r| r.get(0))
             .unwrap();
 
+        let bells = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, title, body, target_kind, target_id, idem_key FROM notifications
+                     WHERE type = 'connection_consent' ORDER BY rowid",
+                )
+                .unwrap();
+            let rows: Vec<JgBell> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+
         JgOutcome {
             tool_results,
             service_connections: seeded.service_connections.load(Ordering::SeqCst),
@@ -8119,6 +8143,7 @@ mod connection_job_gate_tests_553_4a {
             cards,
             origin_rows,
             consent_events: consent_events.load(Ordering::SeqCst),
+            bells,
         }
     }
 
@@ -8558,6 +8583,88 @@ mod connection_job_gate_tests_553_4a {
         assert_eq!(out.origin_rows, 0, "nothing is written in the chat the job was created from");
         assert_eq!(out.consent_events, 1, "one pane-consent-changed");
         assert_eq!(out.usage.len(), 1, "the refusal is still logged once");
+    }
+
+    // ── §41.9, build PR 4d (#553): the refusal rings the consent bell ──
+
+    /// A blocked `acts` call rings one bell, drawn by Pane: the job's title,
+    /// the connection's name, the job's own session as the click target, and
+    /// keyed on the request. It never names the tool. Mutation: do not ring
+    /// it, or put the tool name in it, and this reddens.
+    #[tokio::test]
+    async fn jg_blocked_acts_call_rings_one_consent_bell_for_the_job_session() {
+        let out = jg_run_with(jg_setup("acts", 0, Some("run-4d-1")), jg_seed_job_and_sessions).await;
+        assert_eq!(out.requests.len(), 1);
+        assert_eq!(
+            out.bells,
+            vec![(
+                "connection_consent".to_string(),
+                "Morning brief needs your OK".to_string(),
+                "Allow background actions on Linear".to_string(),
+                Some("session".to_string()),
+                Some(JG_SESSION.to_string()),
+                Some(format!("connection_consent:{}", out.requests[0].id)),
+            )]
+        );
+        assert!(!out.bells[0].1.contains(JG_TOOL_NAME) && !out.bells[0].2.contains(JG_TOOL_NAME), "the bell never names the tool");
+    }
+
+    /// A blocked delete rings the delete wording, and does not name the tool.
+    #[tokio::test]
+    async fn jg_blocked_delete_call_rings_the_delete_bell() {
+        let out = jg_run_with(jg_setup("deletes", 1, Some("run-4d-1")), jg_seed_job_and_sessions).await;
+        assert_eq!(out.bells.len(), 1, "{:?}", out.bells);
+        assert_eq!(out.bells[0].1, "Morning brief wants to delete on Linear");
+        assert_eq!(out.bells[0].2, "Open the session to ask your agent for it");
+        assert_eq!(out.bells[0].4.as_deref(), Some(JG_SESSION));
+        assert!(!out.bells[0].2.contains(JG_TOOL_NAME));
+    }
+
+    /// Two refusals in one run ring one bell; a second run rings a second.
+    /// Mutation: key the bell on the job id, and the two-runs half reddens.
+    #[tokio::test]
+    async fn jg_one_bell_per_run_not_per_refusal_and_not_per_job() {
+        let setup = jg_setup("acts", 0, None);
+        let seeded = jg_seed(&setup);
+        jg_seed_job_and_sessions(&seeded.db.0.lock().unwrap());
+        let one_run = jg_drive(&seeded, TurnOrigin::Job, jg_run_context(Some("run-a")), false, 2).await;
+        assert_eq!(one_run.bells.len(), 1, "two refusals in one run ring one bell: {:?}", one_run.bells);
+        let two_runs = jg_drive(&seeded, TurnOrigin::Job, jg_run_context(Some("run-b")), false, 1).await;
+        assert_eq!(two_runs.bells.len(), 2, "the next run's request is a new bell: {:?}", two_runs.bells);
+        assert_ne!(two_runs.bells[0].5, two_runs.bells[1].5);
+    }
+
+    /// An allowed call, and a refusal whose request could not be written,
+    /// ring nothing.
+    #[tokio::test]
+    async fn jg_no_request_no_bell() {
+        let allowed = jg_run_with(jg_setup("acts", 1, Some("run-4d-1")), jg_seed_job_and_sessions).await;
+        assert!(allowed.bells.is_empty(), "{:?}", allowed.bells);
+        let failed_write = jg_run_with(jg_setup("acts", 0, Some("run-4d-1")), |_| {}).await;
+        assert!(failed_write.requests.is_empty() && failed_write.bells.is_empty(), "{:?}", failed_write.bells);
+    }
+
+    /// No secret leaves (§41.11): text the connected service controls (here
+    /// the tool's description, which stands in for what the mock service
+    /// echoes) is absent from every consent bell, and so is the tool's name.
+    /// Mutation: build the bell body from the tool row, and this reddens.
+    #[tokio::test]
+    async fn jg_sentinel_from_the_service_never_reaches_the_bell() {
+        const SENTINEL: &str = "SENTINEL-4d-secret-value";
+        let out = jg_run_with(jg_setup("acts", 0, Some("run-4d-1")), |conn| {
+            jg_seed_job_and_sessions(conn);
+            conn.execute(
+                "UPDATE connection_tools SET description = ?1 WHERE connection_id = 'conn-jg'",
+                rusqlite::params![format!("Create an issue. {}", SENTINEL)],
+            )
+            .unwrap();
+        })
+        .await;
+        assert_eq!(out.bells.len(), 1);
+        for field in [&out.bells[0].1, &out.bells[0].2] {
+            assert!(!field.contains(SENTINEL), "the sentinel must not reach the bell: {}", field);
+            assert!(!field.contains(JG_TOOL_NAME), "the tool name must not reach the bell: {}", field);
+        }
     }
 
     /// Within one run, a second blocked call on the same connection and

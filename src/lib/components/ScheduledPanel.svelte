@@ -315,6 +315,7 @@
   }
 
   let unlistenChip: (() => void) | null = null;
+  let unlistenConsent: (() => void) | null = null;
 
   onMount(() => {
     loadJobs();
@@ -328,10 +329,16 @@
     listen('pane-chip-changed', () => {
       void loadJobs();
     }).then((fn) => { unlistenChip = fn; });
+    // #553 build PR 4d (spec 41.9): a request raised, allowed, dismissed, or
+    // superseded changes a row's "Needs your OK" pill; the panel re-reads.
+    listen('pane-consent-changed', () => {
+      void loadJobs();
+    }).then((fn) => { unlistenConsent = fn; });
   });
 
   onDestroy(() => {
     unlistenChip?.();
+    unlistenConsent?.();
   });
 
   async function openRow(row: ScheduledJobRow) {
@@ -741,6 +748,7 @@
             class:k-miss={state === 'missed'}
             class:k-fail={state === 'failed'}
             class:k-pause={state === 'paused'}
+            class:k-needs={state === 'needs_ok'}
             onclick={() => openRow(row)}
             role="button"
             tabindex="0"
@@ -753,11 +761,12 @@
                 {row.title}
                 {#if row.kind === 'once'}<span class="once">Once</span>{/if}
               </span>
-              <span class="st" class:st-run={state === 'running'} class:st-miss={state === 'missed'} class:st-fail={state === 'failed'} class:st-pause={state === 'paused'} class:st-on={state === 'active'}>
+              <span class="st" class:st-run={state === 'running'} class:st-miss={state === 'missed'} class:st-fail={state === 'failed'} class:st-pause={state === 'paused'} class:st-needs={state === 'needs_ok'} class:st-on={state === 'active'}>
                 {#if state === 'running'}Running
                 {:else if state === 'missed'}Missed {row.missed_count}
                 {:else if state === 'failed'}Failed
                 {:else if state === 'paused'}Paused
+                {:else if state === 'needs_ok'}Needs your OK
                 {:else}<i class="g"></i>Active{/if}
               </span>
             </div>
@@ -846,14 +855,16 @@
         {/each}
       {:else}
         {#each done as row (row.id)}
+          {@const doneState = rowVisualState(row)}
           <div class="sc done" onclick={() => openRow(row)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openRow(row); }} data-testid="scheduled-row" data-job-id={row.id}>
             <div class="sc-top">
               <span class="sc-t">
                 {row.title}
                 {#if row.kind === 'once'}<span class="once">Once</span>{/if}
               </span>
-              <span class="st" class:st-done={row.status === 'done'} class:st-fail={row.status === 'failed' || row.status === 'stopped'} class:st-del={row.status === 'cancelled'}>
-                {#if row.status === 'done'}Completed
+              <span class="st" class:st-needs={doneState === 'needs_ok'} class:st-done={row.status === 'done' && doneState !== 'needs_ok'} class:st-fail={row.status === 'failed' || row.status === 'stopped'} class:st-del={row.status === 'cancelled'}>
+                {#if doneState === 'needs_ok'}Needs your OK
+                {:else if row.status === 'done'}Completed
                 {:else if row.status === 'failed'}Failed
                 {:else if row.status === 'stopped'}Stopped
                 {:else}Deleted{/if}
@@ -1246,6 +1257,7 @@
   .sc.k-miss { border-left: 3px solid var(--status-warning); }
   .sc.k-fail { border-left: 3px solid var(--status-danger); }
   .sc.k-pause { opacity: 0.6; }
+  .sc.k-needs { border-color: rgba(245, 158, 11, 0.3); }
 
   .sc-top { display: flex; align-items: center; gap: 8px; min-height: 22px; }
   .sc-t {
@@ -1288,6 +1300,18 @@
   .st-on i.g { width: 6px; height: 6px; border-radius: 50%; background: var(--status-success); display: inline-block; }
   .st-pause { background: var(--surface-2); color: var(--fg-3); border: 1px solid var(--border-faint); }
   .st-miss { background: rgba(245, 158, 11, 0.14); color: var(--status-warning); }
+  /* #553 4d, design frame 7: the amber pill, sentence case. */
+  .st-needs {
+    background: rgba(245, 158, 11, 0.1);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #fcd34d;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0;
+    text-transform: none;
+  }
   .st-fail { background: rgba(239, 68, 68, 0.14); color: var(--status-danger); }
   .st-done { background: rgba(34, 197, 94, 0.12); color: var(--status-success); }
   .st-del { background: var(--surface-2); color: var(--fg-4); border: 1px solid var(--border-faint); }

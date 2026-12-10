@@ -11,6 +11,9 @@
 //! card, plus the clean-up steps: closing change requests when the switch
 //! is turned on, superseding a job's delete requests when its next run
 //! starts, and deleting requests and cards with their connection or job.
+//! Build PR 4d adds the request's one bell (rung by `raise_consent_request`)
+//! and `run_rang_consent_bell`, the read the scheduler uses to give a
+//! blocked run that bell instead of "finished".
 //!
 //! Not a tool-dispatch file: no agent tool names anything here, and the
 //! switch writer (`set_jobs_may_act`) stays in `mcp_connections.rs`. The
@@ -260,7 +263,9 @@ pub fn write_consent_request_and_card(conn: &Connection, call: &RefusedJobCall<'
 /// Called by the job gate's refusal branch (`chat.rs`, `run_agent_loop`)
 /// after the usage-log write (§41.7, §41.9, build PR 4c-3, #553). Writes the
 /// request and its card through `write_consent_request_and_card` and, only
-/// when they are new, tells every card on screen to re-read. It never
+/// when they are new, tells every card on screen to re-read and rings the
+/// request's one bell (build PR 4d, `emit_connection_consent_notification`).
+/// A bell that cannot be rung is logged and does not undo the request. It never
 /// touches `jobs_may_act`: only the user changes the switch. A refusal
 /// reason with no request kind (an unknown label) raises nothing.
 ///
@@ -278,15 +283,64 @@ pub fn raise_consent_request<R: tauri::Runtime>(
         );
         return Ok(None);
     }
-    // The lock is released before the event is sent.
-    let raised = {
+    // The lock is released before the event and the bell are sent. The
+    // bell's words are read from the request row (the job's title and the
+    // connection's name, live), never from model text and never with the
+    // tool's name.
+    let (raised, bell) = {
         let conn = db.0.lock().map_err(|e| format!("raise consent request: DB lock error: {}", e))?;
-        write_consent_request_and_card(&conn, call)?
+        let raised = write_consent_request_and_card(&conn, call)?;
+        let bell = match raised.as_deref() {
+            Some(request_id) => match consent_card_for(&conn, request_id) {
+                Ok(card) => Some(card),
+                Err(e) => {
+                    eprintln!("[CONSENT] No bell for request {}: could not read the request: {}", request_id, e);
+                    None
+                }
+            },
+            None => None,
+        };
+        (raised, bell)
     };
     if let Some(request_id) = raised.as_deref() {
         emit_consent_changed(app, request_id, call.connection_id);
     }
+    if let (Some(request_id), Some(card)) = (raised.as_deref(), bell) {
+        crate::notifications::emit_connection_consent_notification(
+            app,
+            db,
+            request_id,
+            &card.reason,
+            card.job_title.as_deref().unwrap_or(""),
+            card.connection_name.as_deref().unwrap_or(""),
+            call.session_id,
+        );
+    }
     Ok(raised)
+}
+
+/// Whether this run rang a consent bell (§41.9, build PR 4d). True only
+/// when a request keyed on `run_id` exists AND its bell (`type =
+/// 'connection_consent'`, keyed `connection_consent:<request id>`) is in
+/// `notifications`. The consent bell stands in for the run's "finished"
+/// bell, so a request whose bell could not be written must not silence the
+/// run: it reads as `false` and the run still gets "finished". A read error
+/// is logged and reads as `false`, the same direction. Read-only.
+pub fn run_rang_consent_bell(conn: &Connection, run_id: &str) -> bool {
+    match conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM connection_consent_requests r
+             JOIN notifications n ON n.idem_key = 'connection_consent:' || r.id AND n.type = 'connection_consent'
+             WHERE r.run_id = ?1)",
+        params![run_id],
+        |r| r.get::<_, bool>(0),
+    ) {
+        Ok(rang) => rang,
+        Err(e) => {
+            eprintln!("[CONSENT] Could not tell whether run={} rang a consent bell, treating it as no: {}", run_id, e);
+            false
+        }
+    }
 }
 
 /// Close every pending change request (`jobs_may_act_off`) on a connection
@@ -913,8 +967,13 @@ mod tests {
         .unwrap()
     }
 
+    /// A mock app with the notification plugin, because a request's bell
+    /// (4d) goes through the same `process_notification` every bell does.
     fn app_with(conn: Connection) -> tauri::App<tauri::test::MockRuntime> {
-        let app = tauri::test::mock_app();
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build");
         app.manage(DbState::new(conn));
         app
     }
@@ -1348,6 +1407,110 @@ mod tests {
             let card_ids: Vec<String> = cards(c).into_iter().map(|row| row.1).collect();
             assert_eq!(card_ids, vec![first.clone(), second.clone()], "one card per run, in order");
         });
+    }
+
+    /// (type, title, body, target_kind, target_id, idem_key) of every consent bell.
+    fn consent_bells(c: &Connection) -> Vec<(String, String, String, Option<String>, Option<String>, Option<String>)> {
+        let mut stmt = c
+            .prepare(
+                "SELECT type, title, body, target_kind, target_id, idem_key FROM notifications
+                 WHERE type = 'connection_consent' ORDER BY rowid",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    /// A newly written request rings one bell, drawn by Pane from the
+    /// request row: the job's title, the connection's name, the job's own
+    /// session as the click target, keyed on the request. The tool's name
+    /// is on the row but never in the bell. Mutation: do not raise the
+    /// bell, or put the tool name in it, and this reddens.
+    #[test]
+    fn raise_rings_one_bell_for_a_new_request_and_never_names_the_tool() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        let app = app_with(conn);
+        let request_id = raise_consent_request(
+            app.handle(),
+            &app.state::<DbState>(),
+            &call(Some("run-1"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF),
+        )
+        .unwrap()
+        .expect("a new request");
+        with_conn(&app, |c| {
+            assert_eq!(
+                consent_bells(c),
+                vec![(
+                    "connection_consent".to_string(),
+                    "Morning brief needs your OK".to_string(),
+                    "Allow background actions on Linear".to_string(),
+                    Some("session".to_string()),
+                    Some("sess-job-1".to_string()),
+                    Some(format!("connection_consent:{}", request_id)),
+                )]
+            );
+            let b = &consent_bells(c)[0];
+            assert!(!b.1.contains("save_issue") && !b.2.contains("save_issue"), "the bell never names the tool");
+        });
+    }
+
+    /// A delete request rings its own wording, and does not name the tool.
+    #[test]
+    fn raise_rings_the_delete_bell_for_a_delete_request() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        let app = app_with(conn);
+        let mut c1 = call(Some("run-1"), "job-1", "sess-job-1", REASON_DELETES_IN_JOB);
+        c1.tool_name = "delete_issue";
+        raise_consent_request(app.handle(), &app.state::<DbState>(), &c1).unwrap().expect("a new request");
+        with_conn(&app, |c| {
+            let bells = consent_bells(c);
+            assert_eq!(bells.len(), 1);
+            assert_eq!(bells[0].1, "Morning brief wants to delete on Linear");
+            assert_eq!(bells[0].2, "Open the session to ask your agent for it");
+            assert!(!bells[0].1.contains("delete_issue") && !bells[0].2.contains("delete_issue"));
+        });
+    }
+
+    /// Two refusals in one run: one request, one bell. Two runs: two bells.
+    /// A refused write rings nothing. Mutation: key the bell on the job id
+    /// (or ring for a request that was not written), and this reddens.
+    #[test]
+    fn raise_rings_once_per_run_and_again_for_a_new_run() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "recurring", "running");
+        let app = app_with(conn);
+        let db = app.state::<DbState>();
+        let first = call(Some("run-1"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF);
+        raise_consent_request(app.handle(), &db, &first).unwrap().expect("first run");
+        assert_eq!(raise_consent_request(app.handle(), &db, &first).unwrap(), None);
+        with_conn(&app, |c| assert_eq!(consent_bells(c).len(), 1, "two refusals in one run ring one bell"));
+        raise_consent_request(app.handle(), &db, &call(Some("run-2"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF))
+            .unwrap()
+            .expect("second run");
+        with_conn(&app, |c| {
+            let keys: std::collections::HashSet<Option<String>> = consent_bells(c).into_iter().map(|b| b.5).collect();
+            assert_eq!(keys.len(), 2, "a second run's request is a second bell");
+        });
+    }
+
+    /// A request that is not written (a card that cannot be written rolls
+    /// it back; an unknown reason is no request kind) rings no bell.
+    #[test]
+    fn raise_rings_no_bell_when_nothing_was_written() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        let app = app_with(conn);
+        let db = app.state::<DbState>();
+        raise_consent_request(app.handle(), &db, &call(Some("run-1"), "job-1", "no-such-session", REASON_JOBS_MAY_ACT_OFF))
+            .expect_err("a card with no session is an error");
+        raise_consent_request(app.handle(), &db, &call(Some("run-1"), "job-1", "sess-job-1", "unknown_label")).unwrap();
+        with_conn(&app, |c| assert!(consent_bells(c).is_empty(), "no request, no bell"));
     }
 
     /// A card that cannot be written takes its request with it, and the

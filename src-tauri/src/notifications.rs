@@ -96,6 +96,9 @@ pub const NOTIF_TYPE_JOB_DONE: &str = "job_done";
 /// §41.5's Refresh bullet / ruling 8 (#553, build PR 3 piece 5): "the
 /// connection becomes `needs_reauth`, one bell notification is raised."
 pub const NOTIF_TYPE_CONNECTION_NEEDS_REAUTH: &str = "connection_needs_reauth";
+/// §41.9 (#553 build PR 4d): a background job's call on a connection was
+/// refused and a new consent request was written. One bell per request.
+pub const NOTIF_TYPE_CONNECTION_CONSENT: &str = "connection_consent";
 
 /// Insert a notification row into the `notifications` table.
 ///
@@ -540,6 +543,99 @@ pub fn emit_or_update_job_failed_notification<R: tauri::Runtime>(
     }
 }
 
+// ─── §41.9 (#553, build PR 4d): the consent bell ─────────────────────────
+
+/// The key of a consent request's bell. One request, one bell; a new run's
+/// request has its own id, so it gets its own bell (Matt's ruling 7, #553).
+pub fn connection_consent_key(request_id: &str) -> String {
+    format!("connection_consent:{}", request_id)
+}
+
+/// Pane's fixed words for a job with no title or a connection that was
+/// removed. The same two phrases the card uses (`ConsentCard.svelte`).
+const CONSENT_FALLBACK_JOB: &str = "A background job";
+const CONSENT_FALLBACK_CONNECTION: &str = "a connection that was removed";
+
+/// The bell's title and body for one consent request, or `None` when
+/// `reason` is not a request kind (§41.9, Matt's ruling 8). Pane's own
+/// words around the job's title and the connection's name. The tool's name
+/// is not an input, so it cannot reach the bell, and neither can any text
+/// the connected service sent. A change request is "{Job} needs your OK" /
+/// "Allow background actions on {Name}"; a delete request has its own
+/// wording because it has nothing to allow.
+pub fn connection_consent_text(reason: &str, job_title: &str, connection_name: &str) -> Option<(String, String)> {
+    use crate::ai::mcp_consent::{REASON_DELETES_IN_JOB, REASON_JOBS_MAY_ACT_OFF};
+    let job = job_title.trim();
+    let job = if job.is_empty() { CONSENT_FALLBACK_JOB } else { job };
+    let name = connection_name.trim();
+    let name = if name.is_empty() { CONSENT_FALLBACK_CONNECTION } else { name };
+    match reason {
+        r if r == REASON_JOBS_MAY_ACT_OFF => Some((format!("{} needs your OK", job), format!("Allow background actions on {}", name))),
+        r if r == REASON_DELETES_IN_JOB => Some((
+            format!("{} wants to delete on {}", job, name),
+            "Open the session to ask your agent for it".to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// Rings the one bell for a consent request that was newly written (§41.9).
+/// Called only by `raise_consent_request`. The click target is the job's own
+/// session (`target_kind = 'session'`); the bell has no action of its own,
+/// so there is nothing to allow from here. Dedup is a SELECT-before-INSERT
+/// on the request's key, so a repeat for the same request writes nothing,
+/// and a new run's request is a new bell. In-app only (`runtime.md` §36.7);
+/// the row expires after 7 days like the other job bells, while the request
+/// and its card stay until the user answers them.
+///
+/// Failures are logged here and never change the refusal the agent receives.
+pub fn emit_connection_consent_notification<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &DbState,
+    request_id: &str,
+    reason: &str,
+    job_title: &str,
+    connection_name: &str,
+    session_id: &str,
+) {
+    eprintln!("[notifications] connection_consent: request={} reason={} session={}", request_id, reason, session_id);
+    let Some((title, body)) = connection_consent_text(reason, job_title, connection_name) else {
+        eprintln!("[notifications] connection_consent: no bell for reason={} (not a request kind), request={}", reason, request_id);
+        return;
+    };
+    let idem_key = connection_consent_key(request_id);
+
+    let already_exists = match db.0.lock() {
+        Ok(conn) => conn
+            .query_row("SELECT COUNT(*) FROM notifications WHERE idem_key = ?1", params![idem_key], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            > 0,
+        Err(e) => {
+            eprintln!("[notifications] emit_connection_consent_notification: lock failed on dedup check: {}", e);
+            false
+        }
+    };
+    if already_exists {
+        eprintln!("[notifications] connection_consent idem_key={} already recorded, skipping duplicate emit", idem_key);
+        return;
+    }
+
+    let expires_at = (Local::now() + Duration::days(7)).format("%Y-%m-%d %H:%M:%S").to_string();
+    process_notification(
+        app,
+        db,
+        NOTIF_TYPE_CONNECTION_CONSENT,
+        &title,
+        &body,
+        "system",
+        Some("session"),
+        Some(session_id),
+        Some(idem_key.as_str()),
+        Some(expires_at.as_str()),
+        false, // in-app only, as the `connection_consent` row of `runtime.md` §36.7
+    );
+}
+
 // ─── §41.5 Refresh / ruling 8 (#553, build PR 3 piece 5): connection needs_reauth ─
 
 /// §41.5's Refresh bullet: "the connection becomes `needs_reauth`, one
@@ -725,6 +821,131 @@ mod connection_needs_reauth_notification_tests_pr3_piece5 {
         assert_eq!(body, "Riverside's sign-in pages changed since you connected. Sign in again to confirm.");
     }
 }
+
+#[cfg(test)]
+mod connection_consent_bell_tests_553_4d {
+    use super::*;
+    use crate::database::DbState;
+
+    fn make_mock_app() -> tauri::App<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build")
+    }
+
+    fn make_db() -> DbState {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        DbState::new(conn)
+    }
+
+    type Bell = (String, String, String, Option<String>, Option<String>, Option<String>, i64);
+
+    fn bells(db: &DbState) -> Vec<Bell> {
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT type, title, body, target_kind, target_id, idem_key, read FROM notifications
+                 WHERE type = 'connection_consent' ORDER BY rowid",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    /// The exact words for a change request (§41.9, Matt's ruling 8).
+    /// Mutation: change one word of the title or the body, and this reddens.
+    #[test]
+    fn the_change_request_bell_says_needs_your_ok_and_allow_background_actions() {
+        assert_eq!(
+            connection_consent_text("jobs_may_act_off", "Morning brief", "Linear"),
+            Some(("Morning brief needs your OK".to_string(), "Allow background actions on Linear".to_string()))
+        );
+    }
+
+    /// The exact words for a delete request: its own wording, because a
+    /// delete has nothing to allow. Mutation: reuse the change wording for
+    /// a delete, and this reddens.
+    #[test]
+    fn the_delete_request_bell_has_its_own_words_and_no_allow() {
+        let (title, body) = connection_consent_text("deletes_in_job", "Morning brief", "Linear").expect("a delete request has a bell");
+        assert_eq!(title, "Morning brief wants to delete on Linear");
+        assert_eq!(body, "Open the session to ask your agent for it");
+        assert!(!title.contains("Allow") && !body.contains("Allow"), "a delete bell never says Allow");
+    }
+
+    /// A reason that is not a request kind has no bell.
+    #[test]
+    fn a_reason_that_is_not_a_request_kind_has_no_bell_text() {
+        assert_eq!(connection_consent_text("unknown_label", "Morning brief", "Linear"), None);
+        assert_eq!(connection_consent_text("", "Morning brief", "Linear"), None);
+    }
+
+    /// One row: type, wording, the job's own session as the click target,
+    /// the per-request key, unread, and a 7-day expiry like every job bell.
+    /// Mutation: target the wrong id, or drop the key, and this reddens.
+    #[test]
+    fn emit_writes_one_unread_row_for_the_job_session_keyed_on_the_request() {
+        let db = make_db();
+        let app = make_mock_app();
+        emit_connection_consent_notification(app.handle(), &db, "req-1", "jobs_may_act_off", "Morning brief", "Linear", "sess-job");
+        assert_eq!(
+            bells(&db),
+            vec![(
+                "connection_consent".to_string(),
+                "Morning brief needs your OK".to_string(),
+                "Allow background actions on Linear".to_string(),
+                Some("session".to_string()),
+                Some("sess-job".to_string()),
+                Some("connection_consent:req-1".to_string()),
+                0,
+            )]
+        );
+        let expires: Option<String> = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT expires_at FROM notifications WHERE type = 'connection_consent'", [], |r| r.get(0))
+            .unwrap();
+        assert!(expires.is_some(), "the bell expires like the other job bells");
+    }
+
+    /// One bell per request, a new request is a new bell. Mutation: key the
+    /// bell on the job or the session instead of the request, and the
+    /// two-requests half reddens; drop the duplicate check, and the
+    /// same-request half reddens.
+    #[test]
+    fn one_bell_per_request_and_a_second_request_is_a_second_bell() {
+        let db = make_db();
+        let app = make_mock_app();
+        for _ in 0..2 {
+            emit_connection_consent_notification(app.handle(), &db, "req-1", "jobs_may_act_off", "Morning brief", "Linear", "sess-job");
+        }
+        assert_eq!(bells(&db).len(), 1, "the same request never rings twice");
+        emit_connection_consent_notification(app.handle(), &db, "req-2", "jobs_may_act_off", "Morning brief", "Linear", "sess-job");
+        let keys: Vec<Option<String>> = bells(&db).into_iter().map(|b| b.5).collect();
+        assert_eq!(
+            keys,
+            vec![Some("connection_consent:req-1".to_string()), Some("connection_consent:req-2".to_string())],
+            "a new run's request, for the same job and session, is a new bell"
+        );
+    }
+
+    /// A reason with no request kind raises nothing.
+    #[test]
+    fn emit_for_a_reason_that_is_not_a_request_kind_writes_nothing() {
+        let db = make_db();
+        let app = make_mock_app();
+        emit_connection_consent_notification(app.handle(), &db, "req-1", "unknown_label", "Morning brief", "Linear", "sess-job");
+        assert!(bells(&db).is_empty());
+    }
+}
+
 
 #[cfg(test)]
 mod job_failed_streak_tests_3050_pr6 {
