@@ -3123,6 +3123,7 @@ mod no_progress_timeout_tests_3053 {
 #[cfg(test)]
 mod stop_mid_stream_tests_3050_pr6 {
     use super::*;
+    use tauri::Listener;
 
     fn smt_test_message(text: &str) -> ChatMessage {
         ChatMessage {
@@ -3139,9 +3140,9 @@ mod stop_mid_stream_tests_3050_pr6 {
     /// Lowest-level proof, directly against `stream_openrouter` (not
     /// `run_agent_loop`) — isolates the exact mechanism Ruling 4 adds,
     /// independent of the loop's own bookkeeping. Two SSE chunks are
-    /// written with a real gap between them; a concurrent task flips
-    /// `cancel` during that gap, strictly after chunk 1 is written and
-    /// strictly before chunk 2 is written.
+    /// written with a gap between them; an `ai-stream-chunk` listener flips
+    /// `cancel` once chunk 1 has been appended (#785), and the mock writes
+    /// chunk 2 only after that, so the order never depends on timing.
     ///
     /// **Mutation (actually run — see report):** removed the
     /// `if cancel.load(Ordering::Relaxed) { ... return Err(...) }` check
@@ -3154,7 +3155,13 @@ mod stop_mid_stream_tests_3050_pr6 {
     #[tokio::test]
     async fn test_stream_openrouter_cancel_mid_stream_aborts_within_one_chunk_preserves_partial() {
         let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_for_mock = cancel.clone();
+
+        // #785: the mock holds chunk 2 until the app has emitted
+        // `ai-stream-chunk` for chunk 1. The listener flips `cancel` and
+        // signals this channel; the 5 s bound makes a missing event fail
+        // fast instead of hanging.
+        let (chunk_seen_tx, chunk_seen_rx) = std::sync::mpsc::channel::<()>();
+        let chunk_seen_rx = std::sync::Mutex::new(chunk_seen_rx);
 
         let mut server = mockito::Server::new_async().await;
         let mock = server
@@ -3171,9 +3178,13 @@ mod stop_mid_stream_tests_3050_pr6 {
                 // mockito's own server task, so this write happens before
                 // the client's `stream.next()` can resolve at all).
                 w.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n")?;
-                // Real gap — this is the window the test's concurrent task
-                // uses to flip `cancel` between chunk 1 and chunk 2.
-                std::thread::sleep(std::time::Duration::from_millis(120));
+                // Wait for the app to report chunk 1 (the listener below
+                // has set `cancel` by then), then write chunk 2.
+                chunk_seen_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|e| std::io::Error::other(format!("ai-stream-chunk for chunk 1 never arrived: {e}")))?;
                 // Chunk 2 — " world". Must NEVER be read/appended once
                 // `cancel` is set during the gap above.
                 w.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\ndata: [DONE]\n\n")
@@ -3181,16 +3192,12 @@ mod stop_mid_stream_tests_3050_pr6 {
             .create_async()
             .await;
 
-        // Flips `cancel` ~40ms in — comfortably inside the 120ms gap above,
-        // after chunk 1 has had time to arrive and be processed, well
-        // before chunk 2 is written.
-        let cancel_flipper = cancel_for_mock.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-            cancel_flipper.store(true, Ordering::Relaxed);
-        });
-
         let app = tauri::test::mock_app();
+        let cancel_for_listener = cancel.clone();
+        app.listen("ai-stream-chunk", move |_| {
+            cancel_for_listener.store(true, Ordering::Relaxed);
+            let _ = chunk_seen_tx.send(());
+        });
         let result = crate::ai::openrouter::stream_openrouter(
             app.handle(),
             "cancel-mid-stream-test",

@@ -148,6 +148,7 @@ The turn ends when one of these fires, in this priority:
 ### §36.2.4 Tests
 
 - Ceiling: fake model that always returns a tool call; `max_tool_iterations = 5`, `job_ceiling_tool_calls = 12` → exactly 12 tool calls executed, 2 continuations, exit "Ceiling".
+- Stop mid-stream: the stream test sets `cancel` from an `ai-stream-chunk` listener after chunk 1 arrives and holds chunk 2 until then (`test_stream_openrouter_cancel_mid_stream_aborts_within_one_chunk_preserves_partial`, #785), so the partial is always chunk 1.
 - Stop: set `cancel` after tool call 7 → exit "Stopped", 7 results saved, no further dispatch.
 - Done: fake model returns tool calls for 2 iterations then text → exit "Done", no continuation message appended.
 - OC-bound session with the same inputs → no continuation ever (gate test for §36.0.1).
