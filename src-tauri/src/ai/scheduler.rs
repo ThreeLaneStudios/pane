@@ -4084,9 +4084,11 @@ pub(crate) struct ClaimedJob {
     /// requests this claim closed as `superseded` (its next run has
     /// started), so `scheduler_tick` tells the cards on screen to re-read.
     pub superseded_delete_requests: usize,
-    /// #772: this run is the one catch-up run for firings the app missed
-    /// while it was closed (`recompute_recurrence` collapsed them). Only
-    /// the bell's title reads it.
+    /// #772: this run is the one catch-up run of a recurring or heartbeat
+    /// job that skipped at least one whole scheduled firing, for example
+    /// while Pane was closed (`recompute_recurrence` collapsed them). It is
+    /// false for `once` jobs and for a run that is merely late inside its
+    /// own window. Only the bell's title reads it.
     pub ran_late: bool,
 }
 
@@ -4428,8 +4430,9 @@ fn recompute_recurrence(conn: &rusqlite::Connection, row: &ClaimedJobRow) -> Res
             row.id, row.kind, next_stored
         );
     }
-    // #772: whether this claim is the one catch-up run for missed firings,
-    // so the bell can say it ran late.
+    // #772: whether this claim collapsed at least one whole skipped firing
+    // (`missed`), so the bell can say it ran late. A run that is only late
+    // inside its own window is not marked.
     Ok(missed)
 }
 
@@ -7486,8 +7489,9 @@ fn fire_reminder_job<R: tauri::Runtime>(
     // this file).
     let reminder_project_display_name = resolve_project_display_name(&conn, &job.project_id);
     // #772: a reminder is a job run like any other, so it raises the same
-    // one bell, decided in the same place (`bell_for_finished_run` reads the
-    // run's consent requests and whether its session is on screen).
+    // one bell, decided in the same place (`bell_for_finished_run` reads
+    // whether its session is on screen; it passes `consent_raised = false`
+    // today, and 4d passes the real value there).
     let reminder_bell = bell_for_finished_run(&job.kind, JobOutcome::Done, &job.session_id, &job.brief);
     drop(conn);
 
@@ -7793,8 +7797,11 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     .map(|c| resolve_project_display_name(&c, &job_project_id_for_report))
                     .unwrap_or_else(|| "Home".to_string());
                 // #772: the run's own id (minted at claim, #553 build PR 4c-1)
-                // keys the finished-run bell and finds this run's consent
-                // requests; `ran_late` is the missed-window catch-up flag.
+                // keys the finished-run bell. `ran_late` is true only for the
+                // catch-up run of a recurring or heartbeat job that skipped a
+                // whole firing. (4d will also use the run id to find this
+                // run's consent requests; `bell_for_finished_run` does not
+                // read them yet.)
                 let job_run_id_for_report = job.run_id.clone();
                 let job_ran_late_for_report = job.ran_late;
                 let job_title_for_bell = job.title.clone();
@@ -7887,17 +7894,12 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     // SAME listener's status-FLIP arm (any status but
                     // `"inserted"` re-reads the real row via `get_job_
                     // status`, `ChatPanel.svelte`).
-                    // The finished job's own agent name — used by the
-                    // own-session notification below (leftover 3, #3139:
-                    // this call site previously passed `job_title_for_
-                    // report`, a JOB title like "Tick" or "Morning brief"
-                    // — reads as a session title to the user, not who sent
-                    // it), BOTH of report-back's attribution line and the
-                    // wake brief's "by {agent}" clause further down.
-                    // Hoisted to HERE (before `conn` drops, below) so it's
-                    // in scope for the notification call that now needs it
-                    // — previously computed only after the re-lock a few
-                    // lines down, which was too late for this call site.
+                    // The finished job's own agent name — used by
+                    // report-back's attribution line and the wake brief's
+                    // "by {agent}" clause further down. (Before #772 it
+                    // also fed the own-session notification; the job_done
+                    // bell now names the job, never an agent.) Hoisted to
+                    // HERE, before `conn` drops, so it is read once.
                     let finished_agent_name: String = conn
                         .query_row(
                             "SELECT name FROM ai_agents WHERE id = ?1",
@@ -7961,8 +7963,7 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     // `finished_agent_name` — used by report-back's
                     // attribution line and the wake brief's "by {agent}"
                     // clause below — was already resolved above, before
-                    // `conn` dropped (hoisted there, leftover 3/#3139, so
-                    // the own-session notification call could use it too).
+                    // `conn` dropped.
                     // §7.1 — "job identifier" is `agent_jobs.id` (a UUID),
                     // not a sequence number; the spec's "#123" illustration
                     // is not a literal format this PR matches.
@@ -8556,8 +8557,9 @@ fn emit_oc_message_ingested<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sessio
 }
 
 /// §3a of Reed's audit: `agent_message`'s §36.6 half never existed —
-/// `emit_agent_message_notification` was called from exactly two sites,
-/// both inside this file for §36.8 report-back. §36.7's own trigger table
+/// `emit_agent_message_notification` was called only for §36.8 report-back
+/// (since #772 job runs raise `job_done` instead, so this OC pickup is its
+/// only caller). §36.7's own trigger table
 /// says `agent_message` fires on EITHER report-back landing in a non-open
 /// session OR §36.6 ingesting into a non-open session; this is that second
 /// call, built here. Resolves the agent name + project + a content preview
@@ -13705,6 +13707,8 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
 
     /// The idle phrase is matched mechanically: trimmed, case-insensitive,
     /// one optional trailing period. Anything else is not idle.
+    /// Mutation: make the match case-sensitive, or drop the trailing-period
+    /// strip, or match by substring → reddens.
     #[test]
     fn test_is_idle_heartbeat_reply_772() {
         for idle in ["Nothing needed", "Nothing needed.", "nothing needed.", "NOTHING NEEDED", "  Nothing needed.\n"] {
@@ -13830,8 +13834,8 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert!(bodies[0].starts_with("Two tasks are overdue."), "the one bell is the busy firing's: {:?}", bodies);
     }
 
-    /// `claim_due_jobs` marks the one catch-up run for firings the app
-    /// missed while closed, and only that run. Mutation: drop the flag →
+    /// `claim_due_jobs` marks the one catch-up run that collapsed a skipped
+    /// firing, and only that run. Mutation: drop the flag →
     /// reddens on the missed job; mark every claim → reddens on the on-time one.
     #[test]
     fn test_claim_marks_only_the_catch_up_run_as_ran_late_772() {
@@ -13859,7 +13863,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     }
 
     /// End to end: the catch-up run's bell says it ran late, once, however
-    /// many firings were missed. Mutation: stop threading `ran_late` into
+    /// many firings were skipped. Mutation: stop threading `ran_late` into
     /// the bell → reddens.
     #[tokio::test]
     async fn test_catch_up_run_bell_says_ran_late_772() {

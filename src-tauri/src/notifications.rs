@@ -252,10 +252,9 @@ pub fn notification_key(firing_id: &str, scope: NotificationScope) -> String {
 /// ingested message, matching §36.7's table exactly. Dedup follows the
 /// established convention (`emit_due_notification`'s own doc comment:
 /// "Caller is responsible for the SELECT-before-INSERT dedup check") —
-/// checked here, inline, rather than pushed out to each of the call sites
-/// (`ai::scheduler`'s own-session/origin report-back hooks, the reminder
-/// firing, and `ai::scheduler`'s OC-pickup path), so all of them get the
-/// guarantee from one place.
+/// checked here, inline, rather than pushed out to the caller. Since #772 the
+/// only caller is `ai::scheduler`'s OC-pickup path (`run_oc_background_pickup`);
+/// job runs raise `job_done` through `emit_job_done_notification` instead.
 pub fn emit_agent_message_notification<R: tauri::Runtime>(
     app: &AppHandle<R>,
     db: &DbState,
@@ -335,7 +334,7 @@ pub fn job_done_key(run_id: &str) -> String {
 
 /// #772: the title and body of a finished run's bell. Pane's own words: the
 /// job's title and "finished", never an agent's name. `ran_late` marks the
-/// one catch-up run for firings the app missed while it was closed. The body
+/// one catch-up run that collapsed at least one skipped firing. The body
 /// is the first line of the report and the project, or "Finished with no
 /// output" when the report is empty.
 pub fn job_done_text(job_title: &str, report_first_line: &str, project_name: &str, ran_late: bool) -> (String, String) {
@@ -999,7 +998,7 @@ mod job_failed_streak_tests_3050_pr6 {
         assert_eq!(body, "Hello there. · Home", "body is the first line of the report plus the project");
     }
 
-    /// A run that was collapsed from missed windows says so in the title.
+    /// A catch-up run that collapsed a skipped firing says so in the title.
     /// Mutation: ignore `ran_late` → reddens.
     #[test]
     fn job_done_text_marks_a_late_run() {
