@@ -9359,7 +9359,7 @@ mod scheduler_v2_tests {
         seed_agent(&conn, "agent-1", "anthropic", None);
         let sid = seed_job_session(&conn, "agent-1", "schedule");
 
-        // Due a minute ago — a normal, on-time tick, not a collapse: the
+        // Due a minute ago, a normal on-time tick and not a collapse: the
         // recomputed "would-be-next" from the old next_run_at is still in the
         // future relative to now. The cron fires once a day at the hour twelve
         // hours from now, so that firing is always 11 to 13 hours ahead. An
