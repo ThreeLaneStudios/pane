@@ -1409,6 +1409,144 @@ mod tests {
         });
     }
 
+    /// Every `pane-chip-changed` payload the app sends. It is the one signal
+    /// that brings a new row into a session that is open on screen (#788).
+    fn chip_events(app: &tauri::App<tauri::test::MockRuntime>) -> std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_for_listener = events.clone();
+        app.listen(crate::ai::scheduler::CHIP_CHANGED_EVENT, move |event| {
+            events_for_listener.lock().unwrap().push(serde_json::from_str(event.payload()).unwrap());
+        });
+        events
+    }
+
+    /// A new card in the job's own session, which is open on screen, sends
+    /// one "a row was inserted" signal for that session and job, so the open
+    /// chat re-reads and shows the card without a reload (#788). Mutation:
+    /// drop the emit from `raise_consent_request`, and this reddens.
+    #[test]
+    #[serial_test::serial(viewing_session_3050_pr6)]
+    fn raise_sends_one_inserted_signal_when_the_job_session_is_open() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        let app = app_with(conn);
+        let chips = chip_events(&app);
+        crate::ai::chat::set_viewing_session(Some("sess-job-1".to_string())).unwrap();
+        let raised = raise_consent_request(
+            app.handle(),
+            &app.state::<DbState>(),
+            &call(Some("run-1"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF),
+        );
+        crate::ai::chat::set_viewing_session(None).unwrap();
+        assert!(raised.unwrap().is_some(), "a new request was raised");
+        let chips = chips.lock().unwrap().clone();
+        assert_eq!(
+            chips,
+            vec![serde_json::json!({"job_id": "job-1", "session_id": "sess-job-1", "status": "inserted"})],
+            "exactly one inserted signal, for the job's own session"
+        );
+    }
+
+    /// The same for a wake job, whose session is the one its replies are
+    /// written into: the signal names that session.
+    #[test]
+    #[serial_test::serial(viewing_session_3050_pr6)]
+    fn raise_sends_the_inserted_signal_for_a_wake_job_session() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-wake", "wake", "running");
+        let app = app_with(conn);
+        let chips = chip_events(&app);
+        crate::ai::chat::set_viewing_session(Some("sess-job-wake".to_string())).unwrap();
+        let raised = raise_consent_request(
+            app.handle(),
+            &app.state::<DbState>(),
+            &call(Some("run-1"), "job-wake", "sess-job-wake", REASON_JOBS_MAY_ACT_OFF),
+        );
+        crate::ai::chat::set_viewing_session(None).unwrap();
+        assert!(raised.unwrap().is_some());
+        let chips = chips.lock().unwrap().clone();
+        assert_eq!(chips.len(), 1, "one signal: {:?}", chips);
+        assert_eq!((chips[0]["session_id"].as_str(), chips[0]["status"].as_str()), (Some("sess-job-wake"), Some("inserted")));
+    }
+
+    /// A session that is not on screen gets no signal (the card is there
+    /// when it is opened), and neither does a different session being open.
+    #[test]
+    #[serial_test::serial(viewing_session_3050_pr6)]
+    fn raise_sends_no_inserted_signal_when_the_job_session_is_not_open() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        let app = app_with(conn);
+        let chips = chip_events(&app);
+        crate::ai::chat::set_viewing_session(None).unwrap();
+        let first = raise_consent_request(app.handle(), &app.state::<DbState>(), &call(Some("run-1"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF));
+        crate::ai::chat::set_viewing_session(Some(ORIGIN_SESSION.to_string())).unwrap();
+        let second = raise_consent_request(app.handle(), &app.state::<DbState>(), &call(Some("run-2"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF));
+        crate::ai::chat::set_viewing_session(None).unwrap();
+        assert!(first.unwrap().is_some() && second.unwrap().is_some(), "both cards were written");
+        assert!(chips.lock().unwrap().is_empty(), "no signal for a session that is not open: {:?}", chips.lock().unwrap());
+    }
+
+    /// No row, no signal: a second refusal in the same run, a request past
+    /// the cap, and a card that cannot be written (the request rolls back)
+    /// all send nothing, even with the session open.
+    #[test]
+    #[serial_test::serial(viewing_session_3050_pr6)]
+    fn raise_sends_no_inserted_signal_when_no_card_row_was_written() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "recurring", "running");
+        for i in 0..MAX_PENDING_REQUESTS_PER_CONNECTION {
+            let job = format!("job-fill-{}", i);
+            seed_job_from_chat(&conn, &job, "spawn", "running");
+        }
+        seed_job_from_chat(&conn, "job-over", "spawn", "running");
+        let app = app_with(conn);
+        let db = app.state::<DbState>();
+        // Fill the cap with the session closed, so these send nothing either way.
+        crate::ai::chat::set_viewing_session(None).unwrap();
+        for i in 0..MAX_PENDING_REQUESTS_PER_CONNECTION {
+            let job = format!("job-fill-{}", i);
+            let session = format!("sess-{}", job);
+            let run = format!("run-fill-{}", i);
+            raise_consent_request(app.handle(), &db, &call(Some(&run), &job, &session, REASON_JOBS_MAY_ACT_OFF))
+                .unwrap()
+                .expect("under the cap");
+        }
+        let chips = chip_events(&app);
+
+        // Past the cap, session open.
+        crate::ai::chat::set_viewing_session(Some("sess-job-over".to_string())).unwrap();
+        let over = raise_consent_request(app.handle(), &db, &call(Some("run-over"), "job-over", "sess-job-over", REASON_JOBS_MAY_ACT_OFF));
+        assert_eq!(over.unwrap(), None, "past the cap nothing is raised");
+
+        // A card that cannot be written (no such session), session open.
+        crate::ai::chat::set_viewing_session(Some("no-such-session".to_string())).unwrap();
+        raise_consent_request(app.handle(), &db, &call(Some("run-x"), "job-over", "no-such-session", REASON_DELETES_IN_JOB))
+            .expect_err("a card with no session is an error");
+        crate::ai::chat::set_viewing_session(None).unwrap();
+        assert!(chips.lock().unwrap().is_empty(), "no row, no signal: {:?}", chips.lock().unwrap());
+    }
+
+    /// A second refusal in the same run writes no row, so it sends no
+    /// second signal, with the session open.
+    #[test]
+    #[serial_test::serial(viewing_session_3050_pr6)]
+    fn raise_sends_the_inserted_signal_once_for_a_repeated_refusal_in_a_run() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "recurring", "running");
+        let app = app_with(conn);
+        let chips = chip_events(&app);
+        let db = app.state::<DbState>();
+        crate::ai::chat::set_viewing_session(Some("sess-job-1".to_string())).unwrap();
+        let c1 = call(Some("run-1"), "job-1", "sess-job-1", REASON_JOBS_MAY_ACT_OFF);
+        let first = raise_consent_request(app.handle(), &db, &c1);
+        let second = raise_consent_request(app.handle(), &db, &c1);
+        crate::ai::chat::set_viewing_session(None).unwrap();
+        assert!(first.unwrap().is_some());
+        assert_eq!(second.unwrap(), None);
+        assert_eq!(chips.lock().unwrap().len(), 1, "one row, one signal");
+    }
+
     /// (type, title, body, target_kind, target_id, idem_key) of every consent bell.
     fn consent_bells(c: &Connection) -> Vec<(String, String, String, Option<String>, Option<String>, Option<String>)> {
         let mut stmt = c
