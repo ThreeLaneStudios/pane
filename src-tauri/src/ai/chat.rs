@@ -11396,6 +11396,43 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         eprintln!("[JOB-GATE] usage log write failed: {}", e);
                                     }
                                 }
+                                // §41.7, §41.9, build PR 4c-3 (#553): raise the
+                                // consent request and its card in the job's own
+                                // session, keyed on this run's own id
+                                // (`ownRunId`). Never in the chat the job was
+                                // created from. A failed write is logged and the
+                                // call stays refused with the same text: the
+                                // gate's decision never depends on it.
+                                let own_run_id = context_clone
+                                    .as_ref()
+                                    .and_then(|c| c.get("ownRunId"))
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string());
+                                match usage_job_id.as_deref() {
+                                    Some(job_id) => {
+                                        let call = crate::ai::mcp_consent::RefusedJobCall {
+                                            run_id: own_run_id.as_deref(),
+                                            job_id,
+                                            connection_id: &connection_id,
+                                            session_id: &own_turn_session_id,
+                                            pane_name: &pane_name,
+                                            tool_name: &remote_name,
+                                            reason,
+                                        };
+                                        if let Err(e) =
+                                            crate::ai::mcp_consent::raise_consent_request(&app_handle, &db_clone, &call)
+                                        {
+                                            eprintln!(
+                                                "[JOB-GATE] consent request not raised, the call stays refused: {}",
+                                                e
+                                            );
+                                        }
+                                    }
+                                    None => eprintln!(
+                                        "[JOB-GATE] job turn has no ownJobId, no consent request raised: connection={} tool={}",
+                                        connection_slug, pane_name
+                                    ),
+                                }
                                 tool_results_log.push(format!("❌ {}", refusal));
                                 tool_results_for_provider.push(refusal);
                                 continue;

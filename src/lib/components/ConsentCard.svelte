@@ -18,7 +18,8 @@
 
   Pane's own words never name a specific agent; they say "your agent".
 
-  Inert until build PR 4c-3: nothing writes a card row yet.
+  Reachable since build PR 4c-3: the job gate writes a card row when it
+  refuses a background job's call (`raise_consent_request`).
 -->
 <script lang="ts">
   import { listen } from '@tauri-apps/api/event';
@@ -68,6 +69,11 @@
       card = await consentCardGet(requestId);
       loadError = '';
     } catch (e) {
+      // A failed re-read (after pane-consent-changed or a button) must not
+      // leave the last card on screen with live buttons: the request may be
+      // closed or gone. Drop it and show the load error, which has none.
+      card = null;
+      runNote = '';
       loadError = e instanceof Error ? e.message : String(e);
       console.error('[ConsentCard] consent_card_get failed:', e);
     }

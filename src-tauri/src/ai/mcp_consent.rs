@@ -216,9 +216,45 @@ pub struct RefusedJobCall<'a> {
 /// a synthetic row with no `job_id`); `consent_request_id` keeps it out of
 /// every model context (`chat::is_model_context_row`). The session must be
 /// a real chat session, or nothing is written.
-#[allow(unused_variables)] // red-first stub (#553, 4c-3): writes nothing yet
 pub fn write_consent_request_and_card(conn: &Connection, call: &RefusedJobCall<'_>) -> Result<Option<String>, String> {
-    Ok(None)
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("raise consent request: could not start a transaction: {}", e))?;
+    let Some(request_id) = insert_consent_request(
+        &tx,
+        call.run_id,
+        call.job_id,
+        call.connection_id,
+        Some(call.session_id),
+        call.pane_name,
+        call.tool_name,
+        call.reason,
+    )?
+    else {
+        return Ok(None);
+    };
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let written = tx
+        .execute(
+            "INSERT INTO chat_messages_local
+                 (id, project_id, thread_id, role, content, created_at, synthetic, job_id, consent_request_id)
+             SELECT ?1, COALESCE(s.project_id, ''), s.id, 'assistant', '', datetime('now'), 1, ?3, ?4
+             FROM chat_sessions s WHERE s.id = ?2",
+            params![message_id, call.session_id, call.job_id, request_id],
+        )
+        .map_err(|e| format!("raise consent request: card insert failed: {}", e))?;
+    if written != 1 {
+        return Err(format!(
+            "raise consent request: no chat session {} for the card, nothing written",
+            call.session_id
+        ));
+    }
+    tx.commit().map_err(|e| format!("raise consent request: commit failed: {}", e))?;
+    eprintln!(
+        "[CONSENT] Card written: request={} message={} session={} job={}",
+        request_id, message_id, call.session_id, call.job_id
+    );
+    Ok(Some(request_id))
 }
 
 /// Called by the job gate's refusal branch (`chat.rs`, `run_agent_loop`)
@@ -230,7 +266,6 @@ pub fn write_consent_request_and_card(conn: &Connection, call: &RefusedJobCall<'
 ///
 /// The caller logs an error and refuses the call regardless: the gate's
 /// decision never depends on this write.
-#[allow(dead_code)]
 pub fn raise_consent_request<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     db: &DbState,
@@ -272,9 +307,19 @@ pub fn close_pending_change_requests(conn: &Connection, connection_id: &str) -> 
 /// `superseded` (§41.7, Matt's ruling 1). Change requests are left alone;
 /// each run raises its own. Called by `scheduler::claim_due_jobs`. Returns
 /// how many were closed.
-#[allow(dead_code, unused_variables)] // red-first stub (#553, 4c-3): closes nothing yet
 pub fn supersede_pending_delete_requests(conn: &Connection, job_id: &str) -> Result<usize, String> {
-    Ok(0)
+    validate_resolution(RESOLUTION_SUPERSEDED)?;
+    let closed = conn
+        .execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+             WHERE job_id = ?2 AND reason = ?3 AND resolved_at IS NULL",
+            params![RESOLUTION_SUPERSEDED, job_id, REASON_DELETES_IN_JOB],
+        )
+        .map_err(|e| format!("superseding delete requests failed for job {}: {}", job_id, e))?;
+    if closed > 0 {
+        eprintln!("[CONSENT] Superseded {} pending delete request(s) for job={}", closed, job_id);
+    }
+    Ok(closed)
 }
 
 /// Delete the requests that `owner_sql` selects (`WHERE` on the request
@@ -282,22 +327,52 @@ pub fn supersede_pending_delete_requests(conn: &Connection, job_id: &str) -> Res
 /// request, and foreign keys are enforced (§41.2). One savepoint, so it
 /// works inside a caller's transaction too, and a failure leaves both
 /// tables as they were.
-#[allow(unused_variables)] // red-first stub (#553, 4c-3): deletes nothing yet
 fn delete_requests_and_cards(conn: &Connection, owner_sql: &str, owner_id: &str, what: &str) -> Result<(usize, usize), String> {
-    Ok((0, 0))
+    conn.execute_batch("SAVEPOINT consent_delete")
+        .map_err(|e| format!("deleting consent requests for {}: savepoint failed: {}", what, e))?;
+    let result = (|| -> Result<(usize, usize), String> {
+        let cards = conn
+            .execute(
+                &format!(
+                    "DELETE FROM chat_messages_local WHERE consent_request_id IN
+                         (SELECT id FROM connection_consent_requests WHERE {} = ?1)",
+                    owner_sql
+                ),
+                params![owner_id],
+            )
+            .map_err(|e| format!("deleting consent cards for {}: {}", what, e))?;
+        let requests = conn
+            .execute(&format!("DELETE FROM connection_consent_requests WHERE {} = ?1", owner_sql), params![owner_id])
+            .map_err(|e| format!("deleting consent requests for {}: {}", what, e))?;
+        Ok((requests, cards))
+    })();
+    match result {
+        Ok(counts) => {
+            conn.execute_batch("RELEASE consent_delete")
+                .map_err(|e| format!("deleting consent requests for {}: release failed: {}", what, e))?;
+            if counts != (0, 0) {
+                eprintln!("[CONSENT] Deleted {} request(s) and {} card(s) for {}", counts.0, counts.1, what);
+            }
+            Ok(counts)
+        }
+        Err(e) => {
+            if let Err(rb) = conn.execute_batch("ROLLBACK TO consent_delete; RELEASE consent_delete") {
+                eprintln!("[CONSENT] Rollback after a failed delete also failed: {}", rb);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// A connection is being deleted: delete its requests and their cards
 /// first (both `connection_delete` paths, `mcp_connections.rs`). Returns
 /// (requests, cards) deleted.
-#[allow(dead_code)]
 pub fn delete_consent_for_connection(conn: &Connection, connection_id: &str) -> Result<(usize, usize), String> {
     delete_requests_and_cards(conn, "connection_id", connection_id, &format!("connection {}", connection_id))
 }
 
 /// A job is being deleted: delete its requests and their cards
 /// (`tools::execute_delete_archived_job`). Returns (requests, cards).
-#[allow(dead_code)]
 pub fn delete_consent_for_job(conn: &Connection, job_id: &str) -> Result<(usize, usize), String> {
     delete_requests_and_cards(conn, "job_id", job_id, &format!("job {}", job_id))
 }

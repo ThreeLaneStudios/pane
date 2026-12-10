@@ -416,6 +416,10 @@ fn sweep_orphaned_oauth_sign_ins(conn: &Connection, in_progress: &HashSet<String
 /// this predicate's own definition — discovered tool, any usage-log row)
 /// rather than two copies of the same four statements drifting apart.
 fn delete_provisional_oauth_row(conn: &Connection, connection_id: &str) -> Result<(), String> {
+    // §41.2, build PR 4c-3 (#553): consent requests reference the
+    // connection and card rows reference the requests, so both go first.
+    crate::ai::mcp_consent::delete_consent_for_connection(conn, connection_id)
+        .map_err(|e| format!("delete_provisional_oauth_row: {}", e))?;
     crate::secrets::delete_secret_for_connection(conn, connection_id)?;
     conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
         .map_err(|e| format!("delete_provisional_oauth_row: tools delete failed: {}", e))?;
@@ -1653,7 +1657,11 @@ pub fn connection_set_jobs_may_act<R: tauri::Runtime>(
             .unchecked_transaction()
             .map_err(|e| fail(format!("could not start a transaction: {}", e)))?;
         set_jobs_may_act(&tx, &connection_id, enabled).map_err(fail)?;
-        let closed: usize = 0; // red-first (#553, 4c-3): closes nothing yet
+        let closed = if enabled {
+            crate::ai::mcp_consent::close_pending_change_requests(&tx, &connection_id).map_err(fail)?
+        } else {
+            0
+        };
         tx.commit().map_err(|e| fail(format!("commit failed: {}", e)))?;
         closed
     };
@@ -1745,6 +1753,11 @@ pub(crate) async fn connection_delete_impl(db: &DbState, connection_id: &str) ->
     }
 
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    // §41.2, build PR 4c-3 (#553): the connection's consent requests and
+    // their card rows go first (cards reference requests, requests
+    // reference the connection), before anything that cannot be undone.
+    crate::ai::mcp_consent::delete_consent_for_connection(&conn, connection_id)
+        .map_err(|e| format!("connection_delete: {}", e))?;
     crate::secrets::delete_secret_for_connection(&conn, connection_id)?;
     conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
         .map_err(|e| format!("connection_delete: tools delete failed: {}", e))?;
