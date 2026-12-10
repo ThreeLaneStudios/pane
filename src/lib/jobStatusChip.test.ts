@@ -204,3 +204,32 @@ describe('isTerminalJobStatus', () => {
     expect(isTerminalJobStatus(undefined)).toBe(false);
   });
 });
+
+// #553 build PR 4d (spec 41.9, Matt's ruling 7): the receipt in the chat where
+// the job was created says the job needs an OK while a request is pending.
+describe('chipStatusSuffix: needs_ok (#553 4d)', () => {
+  it('says "needs your OK" for a finished or waiting job with a pending request', () => {
+    expect(chipStatusSuffix({ status: 'done', started_at: '2026-10-28 09:00:00', finished_at: '2026-10-28 09:00:48', needs_ok: true })).toBe(' · needs your OK');
+    expect(chipStatusSuffix({ status: 'pending', started_at: null, finished_at: null, needs_ok: true })).toBe(' · needs your OK');
+  });
+
+  /// Mutation: ignore `needs_ok`, and the first test reddens; let it win over
+  /// every status, and this one reddens.
+  it('never hides running, failed, paused, or a failed last run', () => {
+    expect(chipStatusSuffix({ status: 'running', started_at: null, finished_at: null, needs_ok: true })).toBe(' · running');
+    expect(chipStatusSuffix({ status: 'failed', started_at: null, finished_at: null, needs_ok: true })).toBe(' · failed');
+    expect(chipStatusSuffix({ status: 'paused', started_at: null, finished_at: null, needs_ok: true })).toBe(' · paused');
+    expect(chipStatusSuffix({ status: 'pending', started_at: null, finished_at: null, last_error: 'boom', needs_ok: true })).toBe(' · last run failed');
+  });
+
+  it('is unchanged when no request is pending', () => {
+    expect(chipStatusSuffix({ status: 'done', started_at: '2026-10-28 09:00:00', finished_at: '2026-10-28 09:00:48', needs_ok: false })).toBe(' · done in 48s');
+    expect(chipStatusSuffix({ status: 'pending', started_at: null, finished_at: null, needs_ok: false })).toBe('');
+  });
+
+  it('goes into the chip text after the message and the next-run clause', () => {
+    expect(
+      chipDisplayText('Scheduled: Morning brief', { status: 'done', started_at: null, finished_at: null, needs_ok: true })
+    ).toBe('Scheduled: Morning brief · needs your OK');
+  });
+});
