@@ -250,6 +250,62 @@ describe('ConsentCard: the buttons call the commands with the request id', () =>
     );
   });
 
+  it('Run job again turns into a disabled "Running again now" label and cannot start twice (#808)', async () => {
+    mocks.consentRunJobAgain.mockResolvedValue('started');
+    const { el } = await mount(card({ state: 'allowed' }));
+    const btn = el.querySelectorAll('button')[0] as HTMLButtonElement;
+    await fireEvent.click(btn);
+    await waitFor(() =>
+      expect(norm(el.querySelector('[data-testid="consent-card-note"]')?.textContent)).toBe('Running again now.'),
+      { container: el }
+    );
+    const after = el.querySelectorAll('button')[0] as HTMLButtonElement;
+    expect(norm(after.textContent)).toBe('Running again now');
+    expect(after.disabled).toBe(true);
+    await fireEvent.click(after);
+    expect(mocks.consentRunJobAgain).toHaveBeenCalledTimes(1);
+  });
+
+  it('Run job again on a still running job disables the button with "Still running" (#808)', async () => {
+    mocks.consentRunJobAgain.mockResolvedValue('still_running');
+    const { el } = await mount(card({ state: 'allowed' }));
+    await fireEvent.click(el.querySelectorAll('button')[0]);
+    await waitFor(() =>
+      expect(norm(el.querySelector('[data-testid="consent-card-note"]')?.textContent)).toBe('This job is still running.'),
+      { container: el }
+    );
+    const after = el.querySelectorAll('button')[0] as HTMLButtonElement;
+    expect(norm(after.textContent)).toBe('Still running');
+    expect(after.disabled).toBe(true);
+  });
+
+  it('a refused Run job again leaves the button live (#808)', async () => {
+    mocks.consentRunJobAgain.mockRejectedValue('This job was cancelled, so it can\'t be run again from here.');
+    const { el } = await mount(card({ state: 'allowed' }));
+    await fireEvent.click(el.querySelectorAll('button')[0]);
+    await waitFor(() => expect(el.querySelector('[data-testid="consent-card-error"]')).toBeTruthy(), { container: el });
+    const after = el.querySelectorAll('button')[0] as HTMLButtonElement;
+    expect(norm(after.textContent)).toBe('Run job again');
+    expect(after.disabled).toBe(false);
+  });
+
+  it('source pin: the note rule exists and is not dimmer than the body (#808)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const svelte = readFileSync('src/lib/components/ConsentCard.svelte', 'utf8');
+    expect(svelte).toMatch(/\.cc-note\s*\{[^}]*color:\s*#e8e8ed/);
+  });
+
+  it('source pin: the disabled primary button is grey, not dimmed cyan (#808)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const svelte = readFileSync('src/lib/components/ConsentCard.svelte', 'utf8');
+    const rule = svelte.match(/\.cc-btn\.primary:disabled\s*\{([^}]*)\}/);
+    expect(rule).toBeTruthy();
+    expect(rule![1]).toMatch(/background:\s*rgba\(255,\s*255,\s*255,\s*0\.08\)/);
+    expect(rule![1]).toMatch(/color:\s*#a0a0a0/);
+    expect(rule![1]).toMatch(/border-color:\s*rgba\(255,\s*255,\s*255,\s*0\.08\)/);
+    expect(rule![1]).toMatch(/opacity:\s*1/);
+  });
+
   it('re-reads itself when any request changes', async () => {
     const { el } = await mount(card());
     const listener = mocks.listeners.find((l) => l.event === 'pane-consent-changed');

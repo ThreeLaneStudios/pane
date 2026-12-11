@@ -44,6 +44,8 @@
   let loadError = $state('');
   let actionError = $state('');
   let runNote = $state('');
+  // #808: once Run job again has been answered, the button stays a disabled label.
+  let runAgainLabel = $state('');
   let busy = $state(false);
 
   let job = $derived(card?.job_title?.trim() || FALLBACK_JOB);
@@ -74,6 +76,7 @@
       // closed or gone. Drop it and show the load error, which has none.
       card = null;
       runNote = '';
+      runAgainLabel = '';
       loadError = e instanceof Error ? e.message : String(e);
       console.error('[ConsentCard] consent_card_get failed:', e);
     }
@@ -125,6 +128,7 @@
     void act(async () => {
       const outcome = await consentRunJobAgain(requestId);
       runNote = outcome === 'still_running' ? 'This job is still running.' : 'Running again now.';
+      runAgainLabel = outcome === 'still_running' ? 'Still running' : 'Running again now';
     });
   }
 
@@ -172,7 +176,7 @@
       </div>
     {:else if showRunAgain}
       <div class="cc-actions">
-        <button type="button" class="cc-btn primary" onclick={runAgain} disabled={busy}>Run job again</button>
+        <button type="button" class="cc-btn primary" onclick={runAgain} disabled={busy || runAgainLabel !== ''}>{runAgainLabel || 'Run job again'}</button>
       </div>
     {/if}
     {#if runNote}
@@ -303,6 +307,14 @@
     cursor: default;
   }
 
+  /* #808: the disabled "Running again now" label is grey, not dimmed cyan. */
+  .cc-btn.primary:disabled {
+    border-color: rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.08);
+    color: #a0a0a0;
+    opacity: 1;
+  }
+
   .cc-note,
   .cc-error {
     margin-top: 8px;
@@ -310,7 +322,7 @@
   }
 
   .cc-note {
-    color: #a0a0a0;
+    color: #e8e8ed;
   }
 
   .cc-error {
