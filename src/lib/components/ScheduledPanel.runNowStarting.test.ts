@@ -1,5 +1,5 @@
 /**
- * ScheduledPanel.runNowStarting.test.ts — #808.
+ * ScheduledPanel.runNowStarting.test.ts, #808.
  *
  * After a successful Run now the row reads "Starting…" and the lightning
  * button is disabled until the row shows Running, a finished status, or a
@@ -153,6 +153,18 @@ describe('ScheduledPanel: Run now shows Starting until the job runs (#808)', () 
     await waitFor(() => expect(utils.container.querySelector('[data-testid="run-now-error"]')).toBeTruthy());
     expect(pillText(utils.container)).toBe('Active');
     expect(btn.disabled).toBe(false);
+  });
+
+  it('a Needs your OK row never shows Starting and never carries both classes', async () => {
+    listScheduledJobsMock.mockResolvedValue([activeRow({ next_run_at: SAME_RUN_AT, needs_ok: true })]);
+    runJobNowMock.mockResolvedValue(undefined);
+    const utils = render(ScheduledPanel, {});
+    await clickRunNow(utils);
+    await waitFor(() => expect(runJobNowMock).toHaveBeenCalledTimes(1));
+
+    expect(pillText(utils.container)).toBe('Needs your OK');
+    expect(utils.container.querySelector('.st.st-needs')).toBeTruthy();
+    expect(utils.container.querySelector('.st-starting')).toBeNull();
   });
 
   it('source pin: the .st-starting style exists', async () => {

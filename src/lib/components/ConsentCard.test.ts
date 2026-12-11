@@ -295,6 +295,17 @@ describe('ConsentCard: the buttons call the commands with the request id', () =>
     expect(svelte).toMatch(/\.cc-note\s*\{[^}]*color:\s*#e8e8ed/);
   });
 
+  it('source pin: the disabled primary button is grey, not dimmed cyan (#808)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const svelte = readFileSync('src/lib/components/ConsentCard.svelte', 'utf8');
+    const rule = svelte.match(/\.cc-btn\.primary:disabled\s*\{([^}]*)\}/);
+    expect(rule).toBeTruthy();
+    expect(rule![1]).toMatch(/background:\s*rgba\(255,\s*255,\s*255,\s*0\.08\)/);
+    expect(rule![1]).toMatch(/color:\s*#a0a0a0/);
+    expect(rule![1]).toMatch(/border-color:\s*rgba\(255,\s*255,\s*255,\s*0\.08\)/);
+    expect(rule![1]).toMatch(/opacity:\s*1/);
+  });
+
   it('re-reads itself when any request changes', async () => {
     const { el } = await mount(card());
     const listener = mocks.listeners.find((l) => l.event === 'pane-consent-changed');
