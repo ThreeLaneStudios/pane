@@ -5377,11 +5377,12 @@ mod tests {
         assert!(summary.tool_list_unreadable, "the summary must carry the reason as a flag, not only as text");
     }
 
-    /// #719: any post-sign-in failure (not only an unreadable list) is
-    /// reported as "signed in, tool list unreadable": the sign-in itself
-    /// just worked, so the service was reached.
+    /// #719: a post-sign-in failure other than a 401 or 403 (here,
+    /// unreachable) is reported as "signed in, tool list unreadable": the
+    /// sign-in itself just worked, so the service was reached. A 401 or
+    /// 403 has its own reason (#811, the test below).
     #[tokio::test]
-    async fn discover_tools_after_sign_in_via_treats_every_discovery_failure_as_unreadable() {
+    async fn discover_tools_after_sign_in_via_treats_a_non_401_or_403_failure_as_unreadable() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
