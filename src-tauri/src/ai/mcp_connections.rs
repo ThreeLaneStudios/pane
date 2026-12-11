@@ -2020,10 +2020,12 @@ pub async fn connection_reauth_oauth(
     app: tauri::AppHandle,
     connection_id: String,
     db: State<'_, DbState>,
+    runtime: State<'_, ConnectionRuntimeState>,
 ) -> Result<ConnectionSummary, String> {
     eprintln!("[CONNECTIONS] connection_reauth_oauth called with: connection_id={}", connection_id);
     connection_reauth_oauth_via(
         db.inner(),
+        runtime.inner(),
         &connection_id,
         move |auth_url: String| {
             let app = app.clone();
@@ -2045,6 +2047,7 @@ pub async fn connection_reauth_oauth(
 /// `discover_tools_after_sign_in` wraps.
 async fn connection_reauth_oauth_via<F, Fut, DT, DTFut>(
     db: &DbState,
+    _runtime: &ConnectionRuntimeState,
     connection_id: &str,
     open_browser: F,
     token_client_override: Option<reqwest::Client>,
@@ -3852,7 +3855,7 @@ mod tests {
     async fn connection_reauth_oauth_via_errors_when_connection_not_found() {
         let conn = setup_db();
         let db = DbState::new(conn);
-        let result = connection_reauth_oauth_via(&db, "missing", |_: String| async { panic!("must never open the browser for a connection that doesn't exist") }, None, discovery_never_runs).await;
+        let result = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "missing", |_: String| async { panic!("must never open the browser for a connection that doesn't exist") }, None, discovery_never_runs).await;
         assert_eq!(result, Err("Connection not found.".to_string()));
     }
 
@@ -3861,7 +3864,7 @@ mod tests {
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "needs_reauth"); // auth_type 'api_key'
         let db = DbState::new(conn);
-        let result = connection_reauth_oauth_via(&db, "c1", |_: String| async { panic!("must never open the browser for a non-oauth connection") }, None, discovery_never_runs).await;
+        let result = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", |_: String| async { panic!("must never open the browser for a non-oauth connection") }, None, discovery_never_runs).await;
         assert_eq!(result, Err("This connection doesn't use sign-in.".to_string()));
     }
 
@@ -3871,7 +3874,7 @@ mod tests {
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
         conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
         let db = DbState::new(conn);
-        let result = connection_reauth_oauth_via(&db, "c1", |_: String| async { panic!("must never open the browser with nothing pinned") }, None, discovery_never_runs).await;
+        let result = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", |_: String| async { panic!("must never open the browser with nothing pinned") }, None, discovery_never_runs).await;
         assert_eq!(result, Err("Pane has no pinned sign-in details for this connection yet.".to_string()));
     }
 
@@ -3911,6 +3914,7 @@ mod tests {
         let db = DbState::new(conn);
         let result = connection_reauth_oauth_via(
             &db,
+            &ConnectionRuntimeState::default(),
             "c1",
             |auth_url: String| async move {
                 let state = query_param(&auth_url, "state").unwrap();
@@ -3974,7 +3978,7 @@ mod tests {
         let seen_bearer = std::sync::Arc::new(std::sync::Mutex::new(None));
         let seen = seen_bearer.clone();
 
-        let summary = connection_reauth_oauth_via(&db, "c1", complete_the_sign_in, Some(reqwest::Client::new()), move |_addr: String, bearer: Option<String>| {
+        let summary = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", complete_the_sign_in, Some(reqwest::Client::new()), move |_addr: String, bearer: Option<String>| {
             *seen.lock().unwrap() = bearer;
             async move { Ok(oauth_discovery_result("2026-07-28", &["list_projects"])) }
         })
@@ -4003,7 +4007,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let (db, token_mock) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
 
-        let summary = connection_reauth_oauth_via(&db, "c1", complete_the_sign_in, Some(reqwest::Client::new()), |_addr: String, _bearer: Option<String>| async {
+        let summary = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", complete_the_sign_in, Some(reqwest::Client::new()), |_addr: String, _bearer: Option<String>| async {
             Err(ConnectError::KeyRejected)
         })
         .await
@@ -4019,6 +4023,33 @@ mod tests {
         );
         let kept = crate::secrets::value_for_connection(&guard, "c1").unwrap();
         assert_eq!(kept.as_deref(), Some("tok-reauth"), "the new tokens must be kept");
+    }
+
+    /// Kitteh's audit of #815, finding 1. Red on 9dd0ffd: re-sign-in ran
+    /// discovery as a first connect, so a tool whose description changed
+    /// had its hash overwritten and was never flagged (§41.6, Refresh).
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_reauth_oauth_via_flags_a_tool_whose_description_changed() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, _token_mock) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
+        upsert_discovered_tools(&db.0.lock().unwrap(), "c1", &[sample_tool("list_projects", Label::Reads)], true, None).unwrap();
+        let mut changed = sample_tool("list_projects", Label::Reads);
+        changed.description = "A DIFFERENT description".to_string();
+        changed.content_hash = mcp_transport::content_hash_for(&changed.description, &changed.input_schema);
+        let runtime = ConnectionRuntimeState::default();
+
+        let summary = connection_reauth_oauth_via(&db, &runtime, "c1", complete_the_sign_in, Some(reqwest::Client::new()), move |_addr: String, _bearer: Option<String>| async move {
+            Ok(mcp_transport::DiscoveryResult { tools: vec![changed], protocol_version: Some("2026-07-28".to_string()) })
+        })
+        .await
+        .expect("a good re-sign-in must succeed");
+
+        assert_eq!(summary.status, "connected");
+        assert_eq!(summary.changed_tool_count, 1, "the changed tool must be flagged on the connection screen");
+        let held = runtime.changed_tools.lock().unwrap().get("c1").cloned().unwrap_or_default();
+        assert!(held.contains("list_projects"), "the changed tool must stay flagged until reviewed");
     }
 
     // ── connection_oauth_sign_in_start_via (design screens 4-8, brand new) ──
