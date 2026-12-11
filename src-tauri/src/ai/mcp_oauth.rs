@@ -1482,12 +1482,11 @@ where
 /// code_sign_in` UNCHANGED — the exact same call, with the exact same
 /// arguments, `reauth_oauth_connection` made directly before this
 /// function existed — so production's code path is untouched, not just
-/// equivalent. `Some(...)` is confined to this module's own tests —
-/// module-private (no `pub`), the same stronger-than-`pub(crate)` bar
-/// `register_client_via`/`continue_pasted_oauth_sign_in_via` already set
-/// (confined to callers inside THIS file, which only `#[cfg(test)] mod
-/// tests` below is).
-async fn reauth_oauth_connection_via<F, Fut>(
+/// equivalent. `Some(...)` is only ever constructed by tests: this
+/// module's own, and `connection_reauth_oauth_via`'s test-only `Some`
+/// branch (#811), the same `pub(crate)` shape `register_new_oauth_
+/// connection_token_via` already uses for the new-connection route.
+pub(crate) async fn reauth_oauth_connection_via<F, Fut>(
     db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
