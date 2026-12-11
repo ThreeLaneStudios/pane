@@ -2007,6 +2007,17 @@ mod tests {
         );
     }
 
+    /// #811: the log label names the class only, so a 401 or 403 is
+    /// distinguishable in the log and no service text reaches it.
+    #[test]
+    fn log_class_names_the_class_and_never_carries_service_text() {
+        assert_eq!(ConnectError::KeyRejected.log_class(), "rejected_401_or_403");
+        assert_eq!(ConnectError::ToolListUnreadable.log_class(), "tool_list_unreadable");
+        assert_eq!(ConnectError::TimedOut.log_class(), "timed_out");
+        assert_eq!(ConnectError::Moved { location: Some("https://example.com/?code=abc".to_string()) }.log_class(), "moved");
+        assert_eq!(ConnectError::Other("Bearer sentinel-value-123".to_string()).log_class(), "other");
+    }
+
     // ── hint_to_label ────────────────────────────────────────────────────
 
     #[test]
