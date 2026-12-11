@@ -778,7 +778,6 @@
          needs and the project list itself lacks until expanded. -->
     <button
       class="nav-item"
-      class:active={$sidebarMenuOpen}
       onclick={(e: MouseEvent) => {
         // #502 focus-management ruling: event.detail === 0 is the
         // spec-guaranteed way to distinguish a UA-synthesized click
@@ -801,10 +800,18 @@
       aria-label="Toggle sidebar menu"
       aria-expanded={sidebarExpanded}
     >
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <line x1="3" y1="6" x2="21" y2="6"/>
-        <line x1="3" y1="12" x2="21" y2="12"/>
-        <line x1="3" y1="18" x2="21" y2="18"/>
+      <!-- #809: the Menu row is not a page, so it never takes the page
+           marker. Pinned shows as the icon: three lines unpinned, a left
+           chevron pinned open, same grey as the other icons. -->
+      <svg data-testid="menu-toggle-icon" data-pinned={$sidebarMenuOpen ? 'true' : 'false'} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        {#if $sidebarMenuOpen}
+          <polyline points="11 17 6 12 11 7"/>
+          <polyline points="18 17 13 12 18 7"/>
+        {:else}
+          <line x1="3" y1="6" x2="21" y2="6"/>
+          <line x1="3" y1="12" x2="21" y2="12"/>
+          <line x1="3" y1="18" x2="21" y2="18"/>
+        {/if}
       </svg>
       <span class="nav-label">Menu</span>
     </button>
@@ -1453,9 +1460,7 @@
     background: rgba(255,255,255,0.05);
   }
 
-  .nav-item.active {
-    background: rgba(0,228,228,0.1);
-  }
+  /* #809: current page is the bar plus teal, no band behind the row. */
 
   .nav-item.active::before {
     content: '';
@@ -1654,9 +1659,7 @@
     background: rgba(255,255,255,0.06);
   }
 
-  .project-item.active {
-    background: rgba(13,115,119,0.15);
-  }
+  /* #809: current page is the bar plus teal, no band behind the row. */
 
   .project-item.active::before {
     content: '';
@@ -1815,9 +1818,7 @@
     background: rgba(255,255,255,0.06);
   }
   
-  .folder-item.active {
-    background: rgba(13,115,119,0.15);
-  }
+  /* #809: current page is the bar plus teal, no band behind the row. */
   
   .folder-item.active::before {
     content: '';

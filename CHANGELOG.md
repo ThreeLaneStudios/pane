@@ -13,6 +13,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - Jobs: clicking Run now shows "Starting…" on the job right away and locks the button until the job is running. On the Allow card, Run job again now changes to "Running again now" after you click it, so it is clear it worked. (#808)
 - Connections: two connections can now offer a tool with the same name. Each tool's name for the agent now starts with its connection's short name, so a Basecamp tool no longer clashes with a Linear or Riverside tool of the same name. Tools you already have pick up the new names the next time you press Test or sign in again, and keep their labels and on/off switches. In Settings, each tool is still listed by its own name. (#811)
 - Connections: saving a service's tool list is now all or nothing. If it fails part way, Pane keeps the list it had before instead of a partial one. (#811)
+- Menu: the current page now has one marker, the teal bar on the left, with no highlight band behind the row. The Menu button shows a left arrow when the menu is pinned open, instead of a highlight. (#809)
 
 ## [1.0.95] - 2026-12-11
 
