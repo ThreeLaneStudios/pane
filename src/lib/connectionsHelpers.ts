@@ -209,12 +209,23 @@ export function toolMatchesQuickFilter(tool: ConnectionToolRow, filter: QuickFil
   }
 }
 
+/** §41.8 v21 (Matt's ruling 2, #811): Settings lists a tool by its own
+ *  name, the service's `remote_name`. The prefixed `pane_name` is the name
+ *  the agent uses and is not shown here. */
+export function toolDisplayName(tool: ConnectionToolRow): string {
+  return tool.remote_name;
+}
+
 export function filterTools(tools: ConnectionToolRow[], query: string, filter: QuickFilter): ConnectionToolRow[] {
   const q = query.trim().toLowerCase();
   return tools.filter((t) => {
     if (!toolMatchesQuickFilter(t, filter)) return false;
     if (q.length === 0) return true;
-    return t.pane_name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q);
+    return (
+      t.remote_name.toLowerCase().includes(q) ||
+      t.pane_name.toLowerCase().includes(q) ||
+      t.description.toLowerCase().includes(q)
+    );
   });
 }
 

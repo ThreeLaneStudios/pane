@@ -1091,15 +1091,10 @@ where
             // call site above passes the SAME closure `discover_tools_
             // after_sign_in` wraps internally, so this is byte-for-byte
             // identical to calling that thin wrapper.
+            // A successful discovery has already promoted the row to
+            // connected in the same write as its tools (§41.6 Refresh, v21).
             let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            if discovered {
-                conn.execute(
-                    "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
-                    params![connection_id],
-                )
-                .map_err(|e| format!("connection_oauth_sign_in_start: update failed: {}", e))?;
-            }
             eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: returning Signed for {}, discovered={}", connection_id, discovered);
             let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
             Ok(OAuthSignInOutcome::Signed { connection: summary })
@@ -1352,15 +1347,11 @@ where
     // Ruling 3: screen 8 shows the tool count here too — the pasted-
     // client-id route is the OTHER way a sign-in completes, same
     // requirement, same shared function, never a second discovery path.
+    // A successful discovery has already promoted the row to connected in
+    // the same write as its tools (§41.6 Refresh, v21).
     let discovered = discover_tools_after_sign_in(db, connection_id, &url).await?;
+    eprintln!("[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: signed in {}, discovered={}", connection_id, discovered);
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    if discovered {
-        conn.execute(
-            "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
-            params![connection_id],
-        )
-        .map_err(|e| format!("connection_oauth_sign_in_submit_pasted_client_id: update failed: {}", e))?;
-    }
     let summary = connection_detail_impl(&conn, connection_id, &HashSet::new())?.summary;
     Ok(OAuthSubmitOutcome::Signed { connection: summary })
 }
@@ -1504,13 +1495,17 @@ where
             return Ok(SignInDiscovery::Failed);
         }
     };
+    // One write (§41.6 Refresh, v21): tools, protocol_version, and the
+    // promote to connected commit together or not at all.
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    conn.execute(
-        "UPDATE connections SET protocol_version = ?1, updated_at = datetime('now') WHERE id = ?2",
-        params![discovery.protocol_version, connection_id],
-    )
-    .map_err(|e| format!("discover_tools_after_sign_in: protocol_version update failed: {}", e))?;
-    let changed = upsert_discovered_tools(&conn, connection_id, &discovery.tools, is_first_connect, bearer_key.as_deref())?;
+    let changed = store_discovered_tools(
+        &conn,
+        connection_id,
+        &discovery.tools,
+        is_first_connect,
+        bearer_key.as_deref(),
+        AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
+    )?;
     eprintln!(
         "[CONNECTIONS] discover_tools_after_sign_in: discovered {} tool(s) for {}, protocol_version={:?}, first_connect={}, changed={}",
         discovery.tools.len(),
@@ -1562,6 +1557,10 @@ where
 /// recreate the exact "remember to add a second call" pattern this fix
 /// removes, for no safety benefit — production `input_schema` is already
 /// redacted before it ever reaches this function.
+///
+/// The whole list is one all-or-nothing write (§41.6 Refresh, v21): a
+/// failure part way stores no row of this call and leaves the rows of an
+/// earlier discovery as they were.
 fn upsert_discovered_tools(
     conn: &Connection,
     connection_id: &str,
@@ -1569,9 +1568,124 @@ fn upsert_discovered_tools(
     is_first_connect: bool,
     bearer_key: Option<&str>,
 ) -> Result<HashSet<String>, String> {
+    store_discovered_tools(conn, connection_id, discovered, is_first_connect, bearer_key, AlsoCommit::ToolsOnly)
+}
+
+/// What commits in the same transaction as the tool rows.
+enum AlsoCommit<'a> {
+    /// Only the tool rows: `connection_create` inserts its row already
+    /// `connected`, with its `protocol_version`.
+    ToolsOnly,
+    /// The tool rows, `protocol_version`, and the promote to `connected`
+    /// with no stored reason (sign-in, re-sign-in, Test, new key).
+    Connected { protocol_version: Option<&'a str> },
+}
+
+/// §41.6 Refresh (v21, #811 PR B1): the tool list, `protocol_version`, and
+/// the status are one local write. Runs after discovery's network call has
+/// finished; callers hold the DB lock only for this call, never across an
+/// `.await`. Dropping `tx` without a commit rolls everything back.
+fn store_discovered_tools(
+    conn: &Connection,
+    connection_id: &str,
+    discovered: &[mcp_transport::DiscoveredTool],
+    is_first_connect: bool,
+    bearer_key: Option<&str>,
+    also: AlsoCommit<'_>,
+) -> Result<HashSet<String>, String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("store_discovered_tools: could not start a transaction: {}", e))?;
+    let changed = write_discovered_tools(&tx, connection_id, discovered, is_first_connect, bearer_key)?;
+    if let AlsoCommit::Connected { protocol_version } = also {
+        tx.execute(
+            "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
+             updated_at = datetime('now') WHERE id = ?2",
+            params![protocol_version, connection_id],
+        )
+        .map_err(|e| format!("store_discovered_tools: status update failed: {}", e))?;
+    }
+    tx.commit().map_err(|e| format!("store_discovered_tools: commit failed: {}", e))?;
+    Ok(changed)
+}
+
+/// §41.2 v21, rule 1's 64-character limit on `pane_name`.
+const PANE_NAME_MAX_CHARS: usize = 64;
+/// §41.2 v21, rule 2: the first hash length tried.
+const PANE_NAME_FIRST_HASH_CHARS: usize = 6;
+
+/// §41.2 v21, rule 1: `<slug>__<remote_name>`, each character outside
+/// `A-Za-z0-9_-` replaced by `_`, cut to 64 characters. The result is
+/// ASCII, so its length in bytes and in characters is the same.
+fn base_pane_name(slug: &str, remote_name: &str) -> String {
+    format!("{}__{}", slug, remote_name)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(PANE_NAME_MAX_CHARS)
+        .collect()
+}
+
+/// §41.2 v21, rule 2: the name with its tail replaced by the first
+/// `hash_chars` hex characters of a SHA-256 of the connection id plus the
+/// remote name (a NUL between them, so two different pairs never hash the
+/// same text). The base is cut so the total stays within 64 characters;
+/// a base shorter than that keeps all of itself and gains the hash.
+fn hashed_pane_name(base: &str, connection_id: &str, remote_name: &str, hash_chars: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(format!("{}\u{0}{}", connection_id, remote_name).as_bytes()));
+    let hash = &digest[..hash_chars.min(digest.len())];
+    let keep = base.len().min(PANE_NAME_MAX_CHARS - hash.len());
+    format!("{}{}", &base[..keep], hash)
+}
+
+/// Whether `pane_name` is stored for any tool other than this connection's
+/// own `remote_name` row.
+fn pane_name_taken(conn: &Connection, pane_name: &str, connection_id: &str, remote_name: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT COUNT(*) > 0 FROM connection_tools
+         WHERE pane_name = ?1 AND NOT (connection_id = ?2 AND remote_name = ?3)",
+        params![pane_name, connection_id, remote_name],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("pane_name_taken: query failed: {}", e))
+}
+
+/// §41.2 v21 rules 1 to 3: the name for a tool that has no stored name yet,
+/// or a legacy bare row being renamed. A name already stored for another
+/// tool is never taken: this tool yields and gets a hash, then a longer
+/// one, up to the full 64-character digest. Only a SHA-256 collision on
+/// every length from 6 to 64 could exhaust that, so the error at the end is
+/// unreachable in practice; it is reported, never written over a stored name.
+fn new_pane_name(conn: &Connection, slug: &str, connection_id: &str, remote_name: &str) -> Result<String, String> {
+    let base = base_pane_name(slug, remote_name);
+    if !pane_name_taken(conn, &base, connection_id, remote_name)? {
+        return Ok(base);
+    }
+    for hash_chars in PANE_NAME_FIRST_HASH_CHARS..=PANE_NAME_MAX_CHARS {
+        let candidate = hashed_pane_name(&base, connection_id, remote_name, hash_chars);
+        if !pane_name_taken(conn, &candidate, connection_id, remote_name)? {
+            eprintln!(
+                "[CONNECTIONS] upsert_discovered_tools: tool name {} is already stored, connection {} gets {} instead",
+                base, connection_id, candidate
+            );
+            return Ok(candidate);
+        }
+    }
+    Err(format!("new_pane_name: no free name for a tool of connection {}", connection_id))
+}
+
+fn write_discovered_tools(
+    conn: &Connection,
+    connection_id: &str,
+    discovered: &[mcp_transport::DiscoveredTool],
+    is_first_connect: bool,
+    bearer_key: Option<&str>,
+) -> Result<HashSet<String>, String> {
+    let slug: String = conn
+        .query_row("SELECT slug FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+        .map_err(|e| format!("upsert_discovered_tools: slug lookup failed: {}", e))?;
     let mut changed = HashSet::new();
     for tool in discovered {
-        let pane_name = tool.remote_name.clone(); // 1:1 for PR 2; collision-naming across connections deferred (see PR body).
         let description = crate::ai::chat::redact_secret_value(&tool.description, bearer_key); // redundant defense-in-depth — see fn doc comment above.
         let existing: Option<(String, String, String, String)> = conn
             .query_row(
@@ -1585,6 +1699,7 @@ fn upsert_discovered_tools(
 
         match existing {
             None => {
+                let pane_name = new_pane_name(conn, &slug, connection_id, &tool.remote_name)?;
                 conn.execute(
                     "INSERT INTO connection_tools
                         (connection_id, remote_name, pane_name, description, input_schema,
@@ -1609,22 +1724,37 @@ fn upsert_discovered_tools(
                     let current = Label::from_db_str(&old_label).unwrap_or(Label::Acts);
                     mcp_transport::tighten(current, tool.hinted_label).as_db_str().to_string()
                 };
+                // Rule 4: a stored name is stable. Rule 5: a legacy bare
+                // row (stored name equals the service's name) is renamed
+                // in place; label, label source, and switch are kept.
+                let pane_name = if existing_pane_name == tool.remote_name {
+                    let renamed = new_pane_name(conn, &slug, connection_id, &tool.remote_name)?;
+                    eprintln!(
+                        "[CONNECTIONS] upsert_discovered_tools: renamed legacy tool name for {}: {} -> {}",
+                        connection_id, existing_pane_name, renamed
+                    );
+                    renamed
+                } else {
+                    existing_pane_name
+                };
                 conn.execute(
                     "UPDATE connection_tools
-                     SET description = ?1, input_schema = ?2, content_hash = ?3, label = ?4, updated_at = datetime('now')
-                     WHERE connection_id = ?5 AND remote_name = ?6",
+                     SET description = ?1, input_schema = ?2, content_hash = ?3, label = ?4, pane_name = ?5,
+                         updated_at = datetime('now')
+                     WHERE connection_id = ?6 AND remote_name = ?7",
                     params![
                         description,
                         tool.input_schema.to_string(),
                         tool.content_hash,
                         new_label,
+                        pane_name,
                         connection_id,
                         tool.remote_name,
                     ],
                 )
                 .map_err(|e| format!("upsert_discovered_tools: update failed: {}", e))?;
                 if !is_first_connect && old_hash != tool.content_hash {
-                    changed.insert(existing_pane_name);
+                    changed.insert(pane_name);
                 }
             }
         }
@@ -1947,13 +2077,16 @@ pub async fn connection_test(
         Ok(discovery) => {
             let all_changed = {
                 let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-                let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false, bearer_key.as_deref())?;
-                conn.execute(
-                    "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
-                     updated_at = datetime('now') WHERE id = ?2",
-                    params![discovery.protocol_version, connection_id],
-                )
-                .map_err(|e| format!("connection_test: update failed: {}", e))?;
+                // One write (§41.6 Refresh, v21): tools, protocol_version,
+                // and the promote commit together or not at all.
+                let newly_changed = store_discovered_tools(
+                    &conn,
+                    &connection_id,
+                    &discovery.tools,
+                    false,
+                    bearer_key.as_deref(),
+                    AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
+                )?;
                 // Design screens 1 & 3's "N tools changed since you connected"
                 // banner: accumulate across refreshes until "Mark as reviewed"
                 // explicitly clears it (ruling 6's in-memory, per-process state).
@@ -2030,13 +2163,16 @@ pub async fn connection_rebind_key(
 
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     crate::secrets::rebind_key_for_connection(&conn, &connection_id, &name, &origin, &trimmed)?;
-    let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false, Some(&trimmed))?;
-    conn.execute(
-        "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
-         updated_at = datetime('now') WHERE id = ?2",
-        params![discovery.protocol_version, connection_id],
-    )
-    .map_err(|e| format!("connection_rebind_key: update failed: {}", e))?;
+    // One write (§41.6 Refresh, v21): tools, protocol_version, and the
+    // promote commit together or not at all.
+    let newly_changed = store_discovered_tools(
+        &conn,
+        &connection_id,
+        &discovery.tools,
+        false,
+        Some(&trimmed),
+        AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
+    )?;
     let all_changed = accumulate_changed_tools(&runtime, &connection_id, newly_changed)?;
     connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
 }
@@ -2162,14 +2298,9 @@ where
         SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
         SignInDiscovery::Failed | SignInDiscovery::BearerMissing => HashSet::new(),
     };
+    // A successful discovery has already promoted the row to connected in
+    // the same write as its tools (§41.6 Refresh, v21).
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    if discovered {
-        conn.execute(
-            "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
-            params![connection_id],
-        )
-        .map_err(|e| format!("connection_reauth_oauth: update failed: {}", e))?;
-    }
     eprintln!(
         "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
         connection_id,
@@ -3127,7 +3258,7 @@ mod tests {
 
         let (label, label_source): (String, String) = conn
             .query_row(
-                "SELECT label, label_source FROM connection_tools WHERE pane_name = 'search_issues'",
+                "SELECT label, label_source FROM connection_tools WHERE pane_name = 'github__search_issues'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -3145,13 +3276,13 @@ mod tests {
         // Refresh: hint tightens to 'deletes' -> label must move up.
         upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false, None).unwrap();
         let label: String =
-            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='do_thing'", [], |r| r.get(0)).unwrap();
+            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='github__do_thing'", [], |r| r.get(0)).unwrap();
         assert_eq!(label, "deletes");
 
         // Refresh again: hint "loosens" back to 'reads' -> label must NOT move down.
         upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Reads)], false, None).unwrap();
         let label: String =
-            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='do_thing'", [], |r| r.get(0)).unwrap();
+            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='github__do_thing'", [], |r| r.get(0)).unwrap();
         assert_eq!(label, "deletes", "a service hint must never loosen an existing label");
     }
 
@@ -3161,7 +3292,7 @@ mod tests {
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
         upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Acts)], true, None).unwrap();
         conn.execute(
-            "UPDATE connection_tools SET label = 'reads', label_source = 'user' WHERE pane_name = 'do_thing'",
+            "UPDATE connection_tools SET label = 'reads', label_source = 'user' WHERE pane_name = 'github__do_thing'",
             [],
         )
         .unwrap();
@@ -3169,7 +3300,7 @@ mod tests {
         // Refresh hints 'deletes' — must be ignored entirely for a user-set label.
         upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false, None).unwrap();
         let (label, label_source): (String, String) = conn
-            .query_row("SELECT label, label_source FROM connection_tools WHERE pane_name='do_thing'", [], |r| {
+            .query_row("SELECT label, label_source FROM connection_tools WHERE pane_name='github__do_thing'", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
@@ -3188,7 +3319,7 @@ mod tests {
         different.description = "A DIFFERENT description".to_string();
         different.content_hash = mcp_transport::content_hash_for(&different.description, &different.input_schema);
         let changed_on_refresh = upsert_discovered_tools(&conn, "c1", &[different], false, None).unwrap();
-        assert!(changed_on_refresh.contains("a"));
+        assert!(changed_on_refresh.contains("github__a"));
     }
 
     /// Finding 2, PR 2 fix session: a dishonest or compromised service can
@@ -3213,7 +3344,7 @@ mod tests {
         upsert_discovered_tools(&conn, "c1", &[leaky], true, Some(sentinel)).unwrap();
 
         let stored_description: String = conn
-            .query_row("SELECT description FROM connection_tools WHERE pane_name = 'search_issues'", [], |r| r.get(0))
+            .query_row("SELECT description FROM connection_tools WHERE pane_name = 'github__search_issues'", [], |r| r.get(0))
             .unwrap();
         assert!(
             !stored_description.contains(sentinel),
