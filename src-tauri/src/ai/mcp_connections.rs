@@ -4486,7 +4486,7 @@ mod tests {
         assert_eq!(summary.status, "connected");
         assert_eq!(summary.changed_tool_count, 1, "the changed tool must be flagged on the connection screen");
         let held = runtime.changed_tools.lock().unwrap().get("c1").cloned().unwrap_or_default();
-        assert!(held.contains("list_projects"), "the changed tool must stay flagged until reviewed");
+        assert!(held.contains("basecamp__list_projects"), "the changed tool must stay flagged until reviewed");
     }
 
     /// A keychain that accepts every store and then reads back nothing:
