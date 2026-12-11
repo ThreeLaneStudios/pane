@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: the number in the Jobs header now matches what the Active and Done tabs show, instead of also counting deleted jobs. (#773)
+- Jobs: in New job, a one-time job now has a separate time field next to the date, so you can set the time as well as the day. (#807)
+
 ## [1.0.95] - 2026-12-11
 
 - Connections: "Sign in again" on a sign-in connection now finishes the job. After you sign in, Pane reads the service's tool list and the connection shows as connected, instead of staying on "Sign in again". If the tool list cannot be read, the connection shows as an error, and your sign-in is kept so Test can recover it. Tools whose description changed are marked as changed for you to review, as after a Test. If Pane cannot read your new sign-in back from your system keychain, it sends the service nothing and the connection stays on "Sign in again". (#811)
