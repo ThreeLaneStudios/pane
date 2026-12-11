@@ -107,7 +107,7 @@
   let startingJobs: Map<string, string | null> = $state(new Map());
 
   function isStarting(row: ScheduledJobRow): boolean {
-    return row.status === 'pending' && startingJobs.has(row.id) && startingJobs.get(row.id) === row.next_run_at;
+    return row.status === 'pending' && rowVisualState(row) !== 'needs_ok' && startingJobs.has(row.id) && startingJobs.get(row.id) === row.next_run_at;
   }
   // C31 (#3128, UI half): a refused Run now (e.g. "Run now is disabled
   // while a run is already in flight") previously only reached

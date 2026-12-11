@@ -307,6 +307,14 @@
     cursor: default;
   }
 
+  /* #808: the disabled "Running again now" label is grey, not dimmed cyan. */
+  .cc-btn.primary:disabled {
+    border-color: rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.08);
+    color: #a0a0a0;
+    opacity: 1;
+  }
+
   .cc-note,
   .cc-error {
     margin-top: 8px;
