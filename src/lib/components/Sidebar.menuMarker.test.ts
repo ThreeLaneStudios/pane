@@ -106,9 +106,12 @@ describe('#809 - the current-page band is gone, the bar and teal stay', () => {
   it.each(['.nav-item.active', '.project-item.active', '.folder-item.active'])(
     '%s has no background declaration',
     (selector) => {
-      const body = ruleBody(`${selector}`);
-      expect(body).not.toBeNull();
-      expect(body).not.toMatch(/background/);
+      const body = ruleBody(selector);
+      // The rule may be gone entirely, or present without a background.
+      if (body !== null) expect(body).not.toMatch(/background/);
+      expect(sidebarSource).not.toMatch(
+        new RegExp(selector.replace(/\./g, '\\.') + '\\s*\\{[^}]*background\\s*:')
+      );
     }
   );
 
