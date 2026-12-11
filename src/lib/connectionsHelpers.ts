@@ -266,6 +266,29 @@ export function signedInToolListUnreadableNotice(name: string): string {
   return `${name} is signed in, but Pane couldn't read its tool list. Press Review tools, then Test again.`;
 }
 
+/** §41.5 v21 (#811 PR B2, Matt's ruling 5), verbatim: the reason the
+ *  backend stores when the tool list could not be saved on this computer. */
+export function toolListNotSavedReason(name: string): string {
+  return `${name} signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.`;
+}
+
+/** §41.5 v21 (#811 PR B2, Matt's ruling 5), verbatim: the add flow's last
+ *  screen when the tool list could not be saved. */
+export function signedInToolListNotSavedNotice(name: string): string {
+  return `${name} is signed in, but Pane couldn't save its tool list. Press Test again.`;
+}
+
+/** §41.5 v21: the add flow's last screen for a signed-in connection left in
+ *  `error` with `tool_list_unreadable` false. A tool list that could not be
+ *  saved gets the approved short line; any other case shows the stored
+ *  reason, and never "Pane found N tools". With no stored reason, the
+ *  detail banner's own fallback title. */
+export function signedInErrorNotice(summary: ConnectionSummary): string {
+  const stored = summary.last_error?.trim() ?? '';
+  if (stored === toolListNotSavedReason(summary.name)) return signedInToolListNotSavedNotice(summary.name);
+  return stored || `Pane couldn't reach ${summary.name}`;
+}
+
 /** #719: the Test banner title when the service was reached and only the
  *  tool list could not be read. */
 export function toolListUnreadableBannerTitle(name: string): string {

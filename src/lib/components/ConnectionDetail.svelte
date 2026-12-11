@@ -156,6 +156,9 @@
     } catch (e) {
       reauthError = e instanceof Error ? e.message : String(e);
       console.error('[ConnectionDetail] connectionReauthOauth failed:', e);
+      // §41.5 v21 (#811): a failed re-sign-in may have stored a new status
+      // and reason, so show those, not what was loaded before.
+      await load();
     } finally {
       reauthing = false;
     }

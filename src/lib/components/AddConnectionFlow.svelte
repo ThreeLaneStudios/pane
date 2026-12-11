@@ -36,7 +36,7 @@
     connectionOauthSignInSubmitPastedClientId,
   } from '$lib/api';
   import type { SecretSummary, ConnectionSummary, ProbeOutcome, OAuthSignInOutcome, OAuthSubmitOutcome } from '$lib/types';
-  import { normalizeConnectionName, autoKeyNamePreview, signedInToolListUnreadableNotice } from '$lib/connectionsHelpers';
+  import { normalizeConnectionName, autoKeyNamePreview, signedInToolListUnreadableNotice, signedInErrorNotice } from '$lib/connectionsHelpers';
 
   interface Props {
     existingNames: string[];
@@ -559,12 +559,16 @@
   <div role="dialog" aria-label="Add connection, connected" class="dialog" tabindex="-1" data-testid="add-connection-done-dialog">
     <div>
       <div class="step-label">Step 3 of 3</div>
-      <div class="dialog-title">{created.tool_list_unreadable ? `${created.name} is signed in` : `${created.name} is connected`}</div>
+      <div class="dialog-title">{created.tool_list_unreadable || created.status === 'error' ? `${created.name} is signed in` : `${created.name} is connected`}</div>
     </div>
     {#if created.tool_list_unreadable}
       <!-- #719: sign-in worked but the tool list could not be read. Not
            "found 0 tools", and no counters, which would read as zero. -->
       <div class="error-notice" role="status" data-testid="add-connection-tool-list-unreadable">{signedInToolListUnreadableNotice(created.name)}</div>
+    {:else if created.status === 'error'}
+      <!-- §41.5 v21 (#811): signed in, but left in error for another
+           reason. The stored reason, no counters. -->
+      <div class="error-notice" role="status" data-testid="add-connection-signed-in-error">{signedInErrorNotice(created)}</div>
     {:else}
       <!-- Design screen 8 (oauth) vs screen 13 (api_key) differ in this
            ONE line only — branched on `created.auth_type`, never a second

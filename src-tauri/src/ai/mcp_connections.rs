@@ -849,17 +849,35 @@ fn create_connection_rows(
     if let Err(e) = written {
         eprintln!("[CONNECTIONS] connection_create: local write failed for {}, nothing kept: {}", connection_id, e);
         if new_key {
-            if let Err(cleanup_err) = crate::secrets::delete_secret_for_connection(&tx, &connection_id) {
-                eprintln!("[CONNECTIONS] connection_create: CRITICAL, new key's keychain entry for {} not removed: {}", connection_id, cleanup_err);
-            }
+            remove_new_key_before_rollback(&tx, &connection_id);
         }
         return Err(e);
     }
-    tx.commit().map_err(|e| {
+    // COMMIT runs on the open transaction, not through `tx.commit()`, which
+    // rolls back as soon as COMMIT fails: the cleanup below needs the
+    // secret row to find the new key's keychain entry (Kitteh's audit of
+    // #827). After a good COMMIT, dropping `tx` does nothing.
+    if let Err(e) = tx.execute_batch("COMMIT") {
         eprintln!("[CONNECTIONS] connection_create: commit failed for {}, nothing kept (new key: {}): {}", connection_id, new_key, e);
-        format!("connection_create: commit failed: {}", e)
-    })?;
+        if new_key {
+            if tx.is_autocommit() {
+                eprintln!("[CONNECTIONS] connection_create: CRITICAL, the database rolled back on its own, so the new key's keychain entry for {} could not be found to remove", connection_id);
+            } else {
+                remove_new_key_before_rollback(&tx, &connection_id);
+            }
+        }
+        return Err(format!("connection_create: commit failed: {}", e));
+    }
     Ok(connection_id)
+}
+
+/// A failed create removes the new key's keychain entry through
+/// `secrets.rs` while its secret row is still visible; the rollback that
+/// follows removes the rows.
+fn remove_new_key_before_rollback(tx: &Connection, connection_id: &str) {
+    if let Err(cleanup_err) = crate::secrets::delete_secret_for_connection(tx, connection_id) {
+        eprintln!("[CONNECTIONS] connection_create: CRITICAL, new key's keychain entry for {} not removed: {}", connection_id, cleanup_err);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1459,23 +1477,75 @@ where
         .map(|outcome| matches!(outcome, SignInDiscovery::Found(_)))
 }
 
-/// §41.5 v21 (#811 PR B2): a local failure right after a good sign-in or
-/// a Test, told apart from a failed request. Scaffolding only in this
-/// commit, so the red tests compile.
+/// §41.5 v21 (#811 PR B2): a failure on this computer right after a good
+/// sign-in or during Test, told apart from a failed request. The
+/// connection is set to `error` with one of these reasons and keeps its
+/// tokens. No database or keychain text is stored, returned, or logged.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum LocalFailure {
+    /// The tool list could not be written locally.
     ToolListNotSaved,
+    /// The saved sign-in could not be read back (an error, not "none").
     SavedSignInUnreadable,
 }
 
 impl LocalFailure {
-    fn user_message(&self, _name: &str) -> String {
-        unimplemented!("#811 PR B2")
+    /// The fixed class label for the log.
+    fn log_class(&self) -> &'static str {
+        match self {
+            LocalFailure::ToolListNotSaved => "local_save_failed",
+            LocalFailure::SavedSignInUnreadable => "saved_sign_in_unreadable",
+        }
+    }
+
+    /// §41.5 v21 (Matt's ruling 5 on #811 PR B), verbatim.
+    fn user_message(&self, name: &str) -> String {
+        match self {
+            LocalFailure::ToolListNotSaved => format!(
+                "{} signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.",
+                name
+            ),
+            LocalFailure::SavedSignInUnreadable => format!(
+                "{} signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.",
+                name
+            ),
+        }
     }
 }
 
-fn local_failure_log_line(_failure: LocalFailure, _connection_id: &str) -> String {
-    unimplemented!("#811 PR B2")
+/// The one log line for a `LocalFailure`: class label and connection id only.
+fn local_failure_log_line(failure: LocalFailure, connection_id: &str) -> String {
+    format!(
+        "[CONNECTIONS] discovery could not finish on this computer for {}, class={}, setting status=error with the sign-in kept",
+        connection_id,
+        failure.log_class()
+    )
+}
+
+/// Sets `error` with `reason`. If that write fails too, the reason is
+/// returned as the error text, so the screen still gets the plain reason
+/// and never database text.
+fn set_error_reason(db: &DbState, connection_id: &str, reason: &str, class: &str) -> Result<(), String> {
+    let written = match db.0.lock() {
+        Ok(conn) => conn
+            .execute(
+                "UPDATE connections SET status = 'error', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
+                params![reason, connection_id],
+            )
+            .is_ok(),
+        Err(_) => false,
+    };
+    if !written {
+        eprintln!("[CONNECTIONS] set_error_reason: could not store status=error for {}, class={}, returning the reason instead", connection_id, class);
+        return Err(reason.to_string());
+    }
+    Ok(())
+}
+
+/// Logs `failure`, then stores it as `error` with its plain reason.
+fn record_local_failure(db: &DbState, connection_id: &str, name: &str, failure: LocalFailure) -> Result<(), String> {
+    eprintln!("{}", local_failure_log_line(failure, connection_id));
+    set_error_reason(db, connection_id, &failure.user_message(name), failure.log_class())
 }
 
 /// What tool discovery right after a sign-in came to.
@@ -1510,9 +1580,21 @@ where
     D: FnOnce(String, Option<String>) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
-    let bearer_key = {
+    let (name, bearer_read) = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        crate::secrets::value_for_connection(&conn, connection_id)?
+        let name: String = conn
+            .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+            .map_err(|_| "Connection not found.".to_string())?;
+        (name, crate::secrets::value_for_connection(&conn, connection_id))
+    };
+    // §41.5 v21: a keychain read that fails with an error (not "no token")
+    // is its own class, first sign-in and re-sign-in alike. No request.
+    let bearer_key = match bearer_read {
+        Ok(bearer_key) => bearer_key,
+        Err(_) => {
+            record_local_failure(db, connection_id, &name, LocalFailure::SavedSignInUnreadable)?;
+            return Ok(SignInDiscovery::Failed);
+        }
     };
     if refuse_if_bearer_missing && bearer_key.is_none() {
         eprintln!(
@@ -1534,34 +1616,33 @@ where
                 e.log_class(),
                 e
             );
-            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            let name: String = conn
-                .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
-                .map_err(|e| format!("discover_tools_after_sign_in: name lookup failed: {}", e))?;
             let reason = if matches!(e, ConnectError::KeyRejected) {
                 refused_after_sign_in_message(&name)
             } else {
                 ConnectError::ToolListUnreadable.user_message(&name)
             };
-            conn.execute(
-                "UPDATE connections SET status = 'error', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![reason, connection_id],
-            )
-            .map_err(|e| format!("discover_tools_after_sign_in: error status update failed: {}", e))?;
+            set_error_reason(db, connection_id, &reason, e.log_class())?;
             return Ok(SignInDiscovery::Failed);
         }
     };
     // One write (§41.6 Refresh, v21): tools, protocol_version, and the
-    // promote to connected commit together or not at all.
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    let changed = store_discovered_tools(
-        &conn,
-        connection_id,
-        &discovery.tools,
-        is_first_connect,
-        bearer_key.as_deref(),
-        AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
-    )?;
+    // promote to connected commit together or not at all. A failure there
+    // is its own class (§41.5 v21), stored after the rollback.
+    let stored = match db.0.lock() {
+        Ok(conn) => store_discovered_tools(
+            &conn,
+            connection_id,
+            &discovery.tools,
+            is_first_connect,
+            bearer_key.as_deref(),
+            AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
+        ),
+        Err(_) => Err(String::new()),
+    };
+    let Ok(changed) = stored else {
+        record_local_failure(db, connection_id, &name, LocalFailure::ToolListNotSaved)?;
+        return Ok(SignInDiscovery::Failed);
+    };
     eprintln!(
         "[CONNECTIONS] discover_tools_after_sign_in: discovered {} tool(s) for {}, protocol_version={:?}, first_connect={}, changed={}",
         discovery.tools.len(),
@@ -2136,16 +2217,18 @@ where
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
     let connection_id = connection_id.to_string();
-    let (url, name, bearer_key) = {
+    let (url, name, auth_type, bearer_key) = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        let (url, name): (String, String) = conn
-            .query_row("SELECT url, name FROM connections WHERE id = ?1", params![connection_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let (url, name, auth_type): (String, String, String) = conn
+            .query_row("SELECT url, name, auth_type FROM connections WHERE id = ?1", params![connection_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .map_err(|_| "Connection not found.".to_string())?;
         // §5.2 of Reed's PR 2 scope audit — calls INTO secrets.rs's
         // sanctioned surface; never constructs or receives the raw
         // `secret_<id>` account string itself.
         let bearer_key = crate::secrets::value_for_connection(&conn, &connection_id)?;
-        (url, name, bearer_key)
+        (url, name, auth_type, bearer_key)
     };
 
     match discover(url.clone(), bearer_key.clone()).await {
@@ -2154,14 +2237,28 @@ where
                 let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
                 // One write (§41.6 Refresh, v21): tools, protocol_version,
                 // and the promote commit together or not at all.
-                let newly_changed = store_discovered_tools(
+                let stored = store_discovered_tools(
                     &conn,
                     &connection_id,
                     &discovery.tools,
                     false,
                     bearer_key.as_deref(),
                     AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
-                )?;
+                );
+                let newly_changed = match stored {
+                    Ok(newly_changed) => newly_changed,
+                    // §41.5 v21: a failed local save is stored as `error`
+                    // with its plain reason. The approved wording speaks of
+                    // a sign-in, so it covers only an oauth connection; any
+                    // other kind returns its error as before.
+                    Err(e) if auth_type != "oauth" => return Err(e),
+                    Err(_) => {
+                        drop(conn);
+                        record_local_failure(db, &connection_id, &name, LocalFailure::ToolListNotSaved)?;
+                        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+                        return connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary);
+                    }
+                };
                 // Design screens 1 & 3's "N tools changed since you connected"
                 // banner: accumulate across refreshes until "Mark as reviewed"
                 // explicitly clears it (ruling 6's in-memory, per-process state).
