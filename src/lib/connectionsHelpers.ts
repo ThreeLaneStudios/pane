@@ -109,11 +109,17 @@ export function oauthMetaLine(summary: ConnectionSummary, now: Date = new Date()
  *  Matt-authorized text from the same ruling, never invented, for the
  *  one case no numbered screen depicts: no stated expiry to name a date
  *  from. Both end in the same fixed policy sentence the design always
- *  appends, regardless of which reason line precedes it. */
-export function oauthNeedsReauthBannerBody(summary: ConnectionSummary): string {
-  const reason = summary.oauth_expires_at
-    ? `Your ${summary.name} sign-in ended on ${formatDate(summary.oauth_expires_at)}.`
-    : `${summary.name} stopped accepting your sign-in.`;
+ *  appends, regardless of which reason line precedes it.
+ *
+ *  §41.5 v20 (#811): the date line only when the stored expiry has
+ *  passed. Otherwise the stored reason (`last_error`), and only when none
+ *  is stored, the "stopped accepting" line. `now` is injectable for tests. */
+export function oauthNeedsReauthBannerBody(summary: ConnectionSummary, now: Date = new Date()): string {
+  const expiry = summary.oauth_expires_at;
+  const expired = expiry !== null && parseStoredTimestamp(expiry).getTime() <= now.getTime();
+  const reason = expired
+    ? `Your ${summary.name} sign-in ended on ${formatDate(expiry)}.`
+    : (summary.last_error ?? `${summary.name} stopped accepting your sign-in.`);
   return `${reason} Agents can't use ${summary.name} until you sign in again. Your tool choices are kept.`;
 }
 
