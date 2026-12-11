@@ -230,6 +230,16 @@ describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
     );
   });
 
+  it('treats a blank stored reason as no reason', () => {
+    const body = oauthNeedsReauthBannerBody(
+      conn({ name: 'Basecamp', auth_type: 'oauth', status: 'needs_reauth', oauth_expires_at: null, last_error: '   ' }),
+      NOW,
+    );
+    expect(body).toBe(
+      "Basecamp stopped accepting your sign-in. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+    );
+  });
+
   it('keeps the date line when the stored expiry has passed', () => {
     const body = oauthNeedsReauthBannerBody(
       conn({ name: 'Basecamp', auth_type: 'oauth', status: 'needs_reauth', oauth_expires_at: '2026-12-10T12:00:00Z', last_error: 'anything' }),
