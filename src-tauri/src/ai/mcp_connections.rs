@@ -3513,6 +3513,37 @@ mod tests {
 
     /// Rule 1's 64-character cut, and rule 2 when the cut makes two names
     /// equal. Red on 4b3d999: both names are stored at their full length.
+    /// Kitteh's audit of #827, finding 3: rule 2's "a longer hash if that is
+    /// also taken" branch. Another connection already holds both the base
+    /// name and its 6-character hashed name, so the incoming tool gets the
+    /// 7-character hash, and neither stored row changes.
+    #[test]
+    fn upsert_discovered_tools_gets_a_longer_hash_when_the_6_character_name_is_taken_too() {
+        let conn = setup_db();
+        insert_connection(&conn, "c-other", "Other", "https://other.example.com", "connected");
+        insert_connection(&conn, "c-linear", "Linear", "https://mcp.linear.app", "connected");
+        let hashed_6 = hashed_pane_name("linear__x", "c-linear", "x", 6);
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled, content_hash)
+             VALUES ('c-other', 'base', 'linear__x', 'Held first', '{}', 'deletes', 'user', 0, 'h-base'),
+                    ('c-other', 'hashed', ?1, 'Held second', '{}', 'reads', 'service', 1, 'h-hashed')",
+            params![hashed_6],
+        )
+        .unwrap();
+        let before_base = tool_row(&conn, "c-other", "base").unwrap();
+        let before_hashed = tool_row(&conn, "c-other", "hashed").unwrap();
+
+        upsert_discovered_tools(&conn, "c-linear", &[sample_tool("x", Label::Reads)], true, None).unwrap();
+
+        let incoming = pane_name_of(&conn, "c-linear", "x");
+        assert_eq!(incoming.len(), "linear__x".len() + 7, "the 7-character hash is used: {}", incoming);
+        assert_eq!(incoming, hashed_pane_name("linear__x", "c-linear", "x", 7));
+        assert_ne!(incoming, hashed_6);
+        assert!(is_valid_pane_name(&incoming), "{}", incoming);
+        assert_eq!(tool_row(&conn, "c-other", "base").unwrap(), before_base, "the stored base-name row is unchanged");
+        assert_eq!(tool_row(&conn, "c-other", "hashed").unwrap(), before_hashed, "the stored hashed-name row is unchanged");
+    }
+
     #[test]
     fn upsert_discovered_tools_cuts_names_to_64_and_two_long_names_stay_distinct() {
         let conn = setup_db();
