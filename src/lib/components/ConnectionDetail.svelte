@@ -56,7 +56,7 @@
     connectionReauthOauth,
   } from '$lib/api';
   import type { ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
-  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, toolListUnreadableBannerTitle, type QuickFilter } from '$lib/connectionsHelpers';
+  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, toolDisplayName, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, toolListUnreadableBannerTitle, type QuickFilter } from '$lib/connectionsHelpers';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
@@ -540,7 +540,7 @@
             <div class="tool-row">
               <div class="tool-main" class:disabled-tool={!tool.enabled}>
                 <div class="tool-name">
-                  {tool.pane_name}
+                  {toolDisplayName(tool)}
                   {#if tool.changed}<span class="pill amber-pill">Changed</span>{/if}
                 </div>
                 <div class="tool-desc">{tool.description}</div>
@@ -561,7 +561,7 @@
                 type="button"
                 role="switch"
                 aria-checked={tool.enabled}
-                aria-label={`Allow agents to use ${tool.pane_name}`}
+                aria-label={`Allow agents to use ${toolDisplayName(tool)}`}
                 class="switch small"
                 class:on={tool.enabled}
                 onclick={() => onToolEnabledToggle(tool)}

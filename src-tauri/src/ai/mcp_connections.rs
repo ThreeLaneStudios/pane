@@ -817,16 +817,60 @@ pub async fn connection_create(
         .await
         .map_err(|e| e.user_message(&name))?;
 
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    if name_taken(&conn, &name, None)? {
-        return Err(format!("A connection named \"{}\" already exists.", name));
-    }
-    let connection_id = Uuid::new_v4().to_string();
-    let slug = unique_slug(&conn, &name)?;
     let auth_type_db = match &key_source {
         KeySource::None => "none",
         _ => "api_key",
     };
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    let connection_id =
+        create_connection_rows(&conn, &name, &url.to_string(), &origin, auth_type_db, bind_after, &discovery, bearer_key.as_deref())?;
+
+    connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
+}
+
+/// `connection_create`'s local write, after discovery's network call has
+/// finished. §41.6 Refresh (v21, #811): the row, the local secret row, and
+/// the tool rows commit together or roll back together, so a retry with the
+/// same name is never refused. The keychain is outside the transaction: a
+/// new key's entry is removed through `secrets.rs` before the rollback, as a
+/// failed bind removes its own. A picked stored secret is only unbound.
+#[allow(clippy::too_many_arguments)]
+fn create_connection_rows(
+    conn: &Connection, name: &str, url: &str, origin: &str, auth_type_db: &str,
+    bind_after: BindPlan, discovery: &mcp_transport::DiscoveryResult, bearer_key: Option<&str>,
+) -> Result<String, String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("connection_create: could not start a transaction: {}", e))?;
+    let new_key = matches!(bind_after, BindPlan::NewKey(_));
+    let connection_id = Uuid::new_v4().to_string();
+    let written =
+        write_new_connection_rows(&tx, &connection_id, name, url, origin, auth_type_db, bind_after, discovery, bearer_key);
+    if let Err(e) = written {
+        eprintln!("[CONNECTIONS] connection_create: local write failed for {}, nothing kept: {}", connection_id, e);
+        if new_key {
+            if let Err(cleanup_err) = crate::secrets::delete_secret_for_connection(&tx, &connection_id) {
+                eprintln!("[CONNECTIONS] connection_create: CRITICAL, new key's keychain entry for {} not removed: {}", connection_id, cleanup_err);
+            }
+        }
+        return Err(e);
+    }
+    tx.commit().map_err(|e| {
+        eprintln!("[CONNECTIONS] connection_create: commit failed for {}, nothing kept (new key: {}): {}", connection_id, new_key, e);
+        format!("connection_create: commit failed: {}", e)
+    })?;
+    Ok(connection_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_new_connection_rows(
+    conn: &Connection, connection_id: &str, name: &str, url: &str, origin: &str, auth_type_db: &str,
+    bind_after: BindPlan, discovery: &mcp_transport::DiscoveryResult, bearer_key: Option<&str>,
+) -> Result<(), String> {
+    if name_taken(conn, name, None)? {
+        return Err(format!("A connection named \"{}\" already exists.", name));
+    }
+    let slug = unique_slug(conn, name)?;
 
     conn.execute(
         "INSERT INTO connections
@@ -838,7 +882,7 @@ pub async fn connection_create(
             connection_id,
             name,
             slug,
-            url.to_string(),
+            url,
             origin,
             auth_type_db,
             mcp_transport::FIXED_AUTH_HEADER,
@@ -851,19 +895,11 @@ pub async fn connection_create(
     match bind_after {
         BindPlan::None => {}
         BindPlan::NewKey(value) => {
-            let secret_name = crate::secrets::generate_unique_secret_name(&conn, &name)?;
+            // A failed bind removes its own keychain entry; the caller's
+            // rollback removes the row inserted above.
+            let secret_name = crate::secrets::generate_unique_secret_name(conn, name)?;
             let secret_id = Uuid::new_v4().to_string();
-            if let Err(e) = crate::secrets::bind_secret_to_connection(
-                &conn,
-                &secret_id,
-                &secret_name,
-                &connection_id,
-                &origin,
-                &value,
-            ) {
-                let _ = conn.execute("DELETE FROM connections WHERE id = ?1", params![connection_id]);
-                return Err(e);
-            }
+            crate::secrets::bind_secret_to_connection(conn, &secret_id, &secret_name, connection_id, origin, &value)?;
         }
         BindPlan::ExistingSecret(secret_id) => {
             conn.execute(
@@ -874,9 +910,10 @@ pub async fn connection_create(
         }
     }
 
-    upsert_discovered_tools(&conn, &connection_id, &discovery.tools, true, bearer_key.as_deref())?;
-
-    connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
+    // Inside the caller's transaction, so not `upsert_discovered_tools`,
+    // which opens its own.
+    write_discovered_tools(conn, connection_id, &discovery.tools, true, bearer_key)?;
+    Ok(())
 }
 
 enum BindPlan {
@@ -1091,15 +1128,10 @@ where
             // call site above passes the SAME closure `discover_tools_
             // after_sign_in` wraps internally, so this is byte-for-byte
             // identical to calling that thin wrapper.
+            // A successful discovery has already promoted the row to
+            // connected in the same write as its tools (§41.6 Refresh, v21).
             let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            if discovered {
-                conn.execute(
-                    "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
-                    params![connection_id],
-                )
-                .map_err(|e| format!("connection_oauth_sign_in_start: update failed: {}", e))?;
-            }
             eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: returning Signed for {}, discovered={}", connection_id, discovered);
             let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
             Ok(OAuthSignInOutcome::Signed { connection: summary })
@@ -1352,15 +1384,11 @@ where
     // Ruling 3: screen 8 shows the tool count here too — the pasted-
     // client-id route is the OTHER way a sign-in completes, same
     // requirement, same shared function, never a second discovery path.
+    // A successful discovery has already promoted the row to connected in
+    // the same write as its tools (§41.6 Refresh, v21).
     let discovered = discover_tools_after_sign_in(db, connection_id, &url).await?;
+    eprintln!("[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: signed in {}, discovered={}", connection_id, discovered);
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    if discovered {
-        conn.execute(
-            "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
-            params![connection_id],
-        )
-        .map_err(|e| format!("connection_oauth_sign_in_submit_pasted_client_id: update failed: {}", e))?;
-    }
     let summary = connection_detail_impl(&conn, connection_id, &HashSet::new())?.summary;
     Ok(OAuthSubmitOutcome::Signed { connection: summary })
 }
@@ -1504,13 +1532,17 @@ where
             return Ok(SignInDiscovery::Failed);
         }
     };
+    // One write (§41.6 Refresh, v21): tools, protocol_version, and the
+    // promote to connected commit together or not at all.
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    conn.execute(
-        "UPDATE connections SET protocol_version = ?1, updated_at = datetime('now') WHERE id = ?2",
-        params![discovery.protocol_version, connection_id],
-    )
-    .map_err(|e| format!("discover_tools_after_sign_in: protocol_version update failed: {}", e))?;
-    let changed = upsert_discovered_tools(&conn, connection_id, &discovery.tools, is_first_connect, bearer_key.as_deref())?;
+    let changed = store_discovered_tools(
+        &conn,
+        connection_id,
+        &discovery.tools,
+        is_first_connect,
+        bearer_key.as_deref(),
+        AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
+    )?;
     eprintln!(
         "[CONNECTIONS] discover_tools_after_sign_in: discovered {} tool(s) for {}, protocol_version={:?}, first_connect={}, changed={}",
         discovery.tools.len(),
@@ -1562,6 +1594,10 @@ where
 /// recreate the exact "remember to add a second call" pattern this fix
 /// removes, for no safety benefit — production `input_schema` is already
 /// redacted before it ever reaches this function.
+///
+/// The whole list is one all-or-nothing write (§41.6 Refresh, v21): a
+/// failure part way stores no row of this call and leaves the rows of an
+/// earlier discovery as they were.
 fn upsert_discovered_tools(
     conn: &Connection,
     connection_id: &str,
@@ -1569,9 +1605,123 @@ fn upsert_discovered_tools(
     is_first_connect: bool,
     bearer_key: Option<&str>,
 ) -> Result<HashSet<String>, String> {
+    store_discovered_tools(conn, connection_id, discovered, is_first_connect, bearer_key, AlsoCommit::ToolsOnly)
+}
+
+/// What commits in the same transaction as the tool rows.
+enum AlsoCommit<'a> {
+    /// Only the tool rows (`upsert_discovered_tools`).
+    ToolsOnly,
+    /// The tool rows, `protocol_version`, and the promote to `connected`
+    /// with no stored reason (sign-in, re-sign-in, Test, new key).
+    Connected { protocol_version: Option<&'a str> },
+}
+
+/// §41.6 Refresh (v21, #811 PR B1): the tool list, `protocol_version`, and
+/// the status are one local write. Runs after discovery's network call has
+/// finished; callers hold the DB lock only for this call, never across an
+/// `.await`. Dropping `tx` without a commit rolls everything back.
+fn store_discovered_tools(
+    conn: &Connection,
+    connection_id: &str,
+    discovered: &[mcp_transport::DiscoveredTool],
+    is_first_connect: bool,
+    bearer_key: Option<&str>,
+    also: AlsoCommit<'_>,
+) -> Result<HashSet<String>, String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("store_discovered_tools: could not start a transaction: {}", e))?;
+    let changed = write_discovered_tools(&tx, connection_id, discovered, is_first_connect, bearer_key)?;
+    if let AlsoCommit::Connected { protocol_version } = also {
+        tx.execute(
+            "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
+             updated_at = datetime('now') WHERE id = ?2",
+            params![protocol_version, connection_id],
+        )
+        .map_err(|e| format!("store_discovered_tools: status update failed: {}", e))?;
+    }
+    tx.commit().map_err(|e| format!("store_discovered_tools: commit failed: {}", e))?;
+    Ok(changed)
+}
+
+/// §41.2 v21, rule 1's 64-character limit on `pane_name`.
+const PANE_NAME_MAX_CHARS: usize = 64;
+/// §41.2 v21, rule 2: the first hash length tried.
+const PANE_NAME_FIRST_HASH_CHARS: usize = 6;
+
+/// §41.2 v21, rule 1: `<slug>__<remote_name>`, each character outside
+/// `A-Za-z0-9_-` replaced by `_`, cut to 64 characters. The result is
+/// ASCII, so its length in bytes and in characters is the same.
+fn base_pane_name(slug: &str, remote_name: &str) -> String {
+    format!("{}__{}", slug, remote_name)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(PANE_NAME_MAX_CHARS)
+        .collect()
+}
+
+/// §41.2 v21, rule 2: the name with its tail replaced by the first
+/// `hash_chars` hex characters of a SHA-256 of the connection id plus the
+/// remote name (a NUL between them, so two different pairs never hash the
+/// same text). The base is cut so the total stays within 64 characters;
+/// a base shorter than that keeps all of itself and gains the hash.
+fn hashed_pane_name(base: &str, connection_id: &str, remote_name: &str, hash_chars: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(format!("{}\u{0}{}", connection_id, remote_name).as_bytes()));
+    let hash = &digest[..hash_chars.min(digest.len())];
+    let keep = base.len().min(PANE_NAME_MAX_CHARS - hash.len());
+    format!("{}{}", &base[..keep], hash)
+}
+
+/// Whether `pane_name` is stored for any tool other than this connection's
+/// own `remote_name` row.
+fn pane_name_taken(conn: &Connection, pane_name: &str, connection_id: &str, remote_name: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT COUNT(*) > 0 FROM connection_tools
+         WHERE pane_name = ?1 AND NOT (connection_id = ?2 AND remote_name = ?3)",
+        params![pane_name, connection_id, remote_name],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("pane_name_taken: query failed: {}", e))
+}
+
+/// §41.2 v21 rules 1 to 3: the name for a tool that has no stored name yet,
+/// or a legacy bare row being renamed. A name already stored for another
+/// tool is never taken: this tool yields and gets a hash, then a longer
+/// one, up to the full 64-character digest. Only a SHA-256 collision on
+/// every length from 6 to 64 could exhaust that, so the error at the end is
+/// unreachable in practice; it is reported, never written over a stored name.
+fn new_pane_name(conn: &Connection, slug: &str, connection_id: &str, remote_name: &str) -> Result<String, String> {
+    let base = base_pane_name(slug, remote_name);
+    if !pane_name_taken(conn, &base, connection_id, remote_name)? {
+        return Ok(base);
+    }
+    for hash_chars in PANE_NAME_FIRST_HASH_CHARS..=PANE_NAME_MAX_CHARS {
+        let candidate = hashed_pane_name(&base, connection_id, remote_name, hash_chars);
+        if !pane_name_taken(conn, &candidate, connection_id, remote_name)? {
+            eprintln!(
+                "[CONNECTIONS] upsert_discovered_tools: tool name {} is already stored, connection {} gets {} instead",
+                base, connection_id, candidate
+            );
+            return Ok(candidate);
+        }
+    }
+    Err(format!("new_pane_name: no free name for a tool of connection {}", connection_id))
+}
+
+fn write_discovered_tools(
+    conn: &Connection,
+    connection_id: &str,
+    discovered: &[mcp_transport::DiscoveredTool],
+    is_first_connect: bool,
+    bearer_key: Option<&str>,
+) -> Result<HashSet<String>, String> {
+    let slug: String = conn
+        .query_row("SELECT slug FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+        .map_err(|e| format!("upsert_discovered_tools: slug lookup failed: {}", e))?;
     let mut changed = HashSet::new();
     for tool in discovered {
-        let pane_name = tool.remote_name.clone(); // 1:1 for PR 2; collision-naming across connections deferred (see PR body).
         let description = crate::ai::chat::redact_secret_value(&tool.description, bearer_key); // redundant defense-in-depth — see fn doc comment above.
         let existing: Option<(String, String, String, String)> = conn
             .query_row(
@@ -1585,6 +1735,7 @@ fn upsert_discovered_tools(
 
         match existing {
             None => {
+                let pane_name = new_pane_name(conn, &slug, connection_id, &tool.remote_name)?;
                 conn.execute(
                     "INSERT INTO connection_tools
                         (connection_id, remote_name, pane_name, description, input_schema,
@@ -1609,22 +1760,37 @@ fn upsert_discovered_tools(
                     let current = Label::from_db_str(&old_label).unwrap_or(Label::Acts);
                     mcp_transport::tighten(current, tool.hinted_label).as_db_str().to_string()
                 };
+                // Rule 4: a stored name is stable. Rule 5: a legacy bare
+                // row (stored name equals the service's name) is renamed
+                // in place; label, label source, and switch are kept.
+                let pane_name = if existing_pane_name == tool.remote_name {
+                    let renamed = new_pane_name(conn, &slug, connection_id, &tool.remote_name)?;
+                    eprintln!(
+                        "[CONNECTIONS] upsert_discovered_tools: renamed legacy tool name for {}: {} -> {}",
+                        connection_id, existing_pane_name, renamed
+                    );
+                    renamed
+                } else {
+                    existing_pane_name
+                };
                 conn.execute(
                     "UPDATE connection_tools
-                     SET description = ?1, input_schema = ?2, content_hash = ?3, label = ?4, updated_at = datetime('now')
-                     WHERE connection_id = ?5 AND remote_name = ?6",
+                     SET description = ?1, input_schema = ?2, content_hash = ?3, label = ?4, pane_name = ?5,
+                         updated_at = datetime('now')
+                     WHERE connection_id = ?6 AND remote_name = ?7",
                     params![
                         description,
                         tool.input_schema.to_string(),
                         tool.content_hash,
                         new_label,
+                        pane_name,
                         connection_id,
                         tool.remote_name,
                     ],
                 )
                 .map_err(|e| format!("upsert_discovered_tools: update failed: {}", e))?;
                 if !is_first_connect && old_hash != tool.content_hash {
-                    changed.insert(existing_pane_name);
+                    changed.insert(pane_name);
                 }
             }
         }
@@ -1947,13 +2113,16 @@ pub async fn connection_test(
         Ok(discovery) => {
             let all_changed = {
                 let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-                let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false, bearer_key.as_deref())?;
-                conn.execute(
-                    "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
-                     updated_at = datetime('now') WHERE id = ?2",
-                    params![discovery.protocol_version, connection_id],
-                )
-                .map_err(|e| format!("connection_test: update failed: {}", e))?;
+                // One write (§41.6 Refresh, v21): tools, protocol_version,
+                // and the promote commit together or not at all.
+                let newly_changed = store_discovered_tools(
+                    &conn,
+                    &connection_id,
+                    &discovery.tools,
+                    false,
+                    bearer_key.as_deref(),
+                    AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
+                )?;
                 // Design screens 1 & 3's "N tools changed since you connected"
                 // banner: accumulate across refreshes until "Mark as reviewed"
                 // explicitly clears it (ruling 6's in-memory, per-process state).
@@ -2030,13 +2199,16 @@ pub async fn connection_rebind_key(
 
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     crate::secrets::rebind_key_for_connection(&conn, &connection_id, &name, &origin, &trimmed)?;
-    let newly_changed = upsert_discovered_tools(&conn, &connection_id, &discovery.tools, false, Some(&trimmed))?;
-    conn.execute(
-        "UPDATE connections SET status = 'connected', last_error = NULL, protocol_version = ?1,
-         updated_at = datetime('now') WHERE id = ?2",
-        params![discovery.protocol_version, connection_id],
-    )
-    .map_err(|e| format!("connection_rebind_key: update failed: {}", e))?;
+    // One write (§41.6 Refresh, v21): tools, protocol_version, and the
+    // promote commit together or not at all.
+    let newly_changed = store_discovered_tools(
+        &conn,
+        &connection_id,
+        &discovery.tools,
+        false,
+        Some(&trimmed),
+        AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
+    )?;
     let all_changed = accumulate_changed_tools(&runtime, &connection_id, newly_changed)?;
     connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
 }
@@ -2162,14 +2334,9 @@ where
         SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
         SignInDiscovery::Failed | SignInDiscovery::BearerMissing => HashSet::new(),
     };
+    // A successful discovery has already promoted the row to connected in
+    // the same write as its tools (§41.6 Refresh, v21).
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    if discovered {
-        conn.execute(
-            "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
-            params![connection_id],
-        )
-        .map_err(|e| format!("connection_reauth_oauth: update failed: {}", e))?;
-    }
     eprintln!(
         "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
         connection_id,
@@ -3127,7 +3294,7 @@ mod tests {
 
         let (label, label_source): (String, String) = conn
             .query_row(
-                "SELECT label, label_source FROM connection_tools WHERE pane_name = 'search_issues'",
+                "SELECT label, label_source FROM connection_tools WHERE pane_name = 'github__search_issues'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -3145,13 +3312,13 @@ mod tests {
         // Refresh: hint tightens to 'deletes' -> label must move up.
         upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false, None).unwrap();
         let label: String =
-            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='do_thing'", [], |r| r.get(0)).unwrap();
+            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='github__do_thing'", [], |r| r.get(0)).unwrap();
         assert_eq!(label, "deletes");
 
         // Refresh again: hint "loosens" back to 'reads' -> label must NOT move down.
         upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Reads)], false, None).unwrap();
         let label: String =
-            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='do_thing'", [], |r| r.get(0)).unwrap();
+            conn.query_row("SELECT label FROM connection_tools WHERE pane_name='github__do_thing'", [], |r| r.get(0)).unwrap();
         assert_eq!(label, "deletes", "a service hint must never loosen an existing label");
     }
 
@@ -3161,7 +3328,7 @@ mod tests {
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
         upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Acts)], true, None).unwrap();
         conn.execute(
-            "UPDATE connection_tools SET label = 'reads', label_source = 'user' WHERE pane_name = 'do_thing'",
+            "UPDATE connection_tools SET label = 'reads', label_source = 'user' WHERE pane_name = 'github__do_thing'",
             [],
         )
         .unwrap();
@@ -3169,7 +3336,7 @@ mod tests {
         // Refresh hints 'deletes' — must be ignored entirely for a user-set label.
         upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false, None).unwrap();
         let (label, label_source): (String, String) = conn
-            .query_row("SELECT label, label_source FROM connection_tools WHERE pane_name='do_thing'", [], |r| {
+            .query_row("SELECT label, label_source FROM connection_tools WHERE pane_name='github__do_thing'", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
@@ -3188,7 +3355,7 @@ mod tests {
         different.description = "A DIFFERENT description".to_string();
         different.content_hash = mcp_transport::content_hash_for(&different.description, &different.input_schema);
         let changed_on_refresh = upsert_discovered_tools(&conn, "c1", &[different], false, None).unwrap();
-        assert!(changed_on_refresh.contains("a"));
+        assert!(changed_on_refresh.contains("github__a"));
     }
 
     /// Finding 2, PR 2 fix session: a dishonest or compromised service can
@@ -3213,13 +3380,381 @@ mod tests {
         upsert_discovered_tools(&conn, "c1", &[leaky], true, Some(sentinel)).unwrap();
 
         let stored_description: String = conn
-            .query_row("SELECT description FROM connection_tools WHERE pane_name = 'search_issues'", [], |r| r.get(0))
+            .query_row("SELECT description FROM connection_tools WHERE pane_name = 'github__search_issues'", [], |r| r.get(0))
             .unwrap();
         assert!(
             !stored_description.contains(sentinel),
             "a live key echoed back in a discovered tool's description must never be stored verbatim: {}",
             stored_description
         );
+    }
+
+    // ── §41.2 v21 "How a tool is named" and one all-or-nothing write (#811 PR B1) ──
+
+    fn tool_row(conn: &Connection, connection_id: &str, remote_name: &str) -> Option<(String, String, String, String, i64, String, String)> {
+        conn.query_row(
+            "SELECT pane_name, description, label, label_source, enabled, content_hash, input_schema
+             FROM connection_tools WHERE connection_id = ?1 AND remote_name = ?2",
+            params![connection_id, remote_name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn pane_name_of(conn: &Connection, connection_id: &str, remote_name: &str) -> String {
+        tool_row(conn, connection_id, remote_name).expect("the tool row must exist").0
+    }
+
+    fn is_valid_pane_name(name: &str) -> bool {
+        !name.is_empty() && name.chars().count() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
+    /// Matt's Basecamp failure (#811): two connections that each offer a
+    /// tool of the same name. Red on 4b3d999: the second write fails on
+    /// `UNIQUE (pane_name)` because the bare name is stored for both.
+    #[test]
+    fn upsert_discovered_tools_two_connections_sharing_a_tool_name_both_store_their_rows() {
+        let conn = setup_db();
+        insert_connection(&conn, "c-linear", "Linear", "https://mcp.linear.app", "connected");
+        insert_connection(&conn, "c-basecamp", "Basecamp", "https://mcp.basecamp.com", "connected");
+
+        upsert_discovered_tools(&conn, "c-linear", &[sample_tool("save_issue", Label::Acts)], true, None).unwrap();
+        let second = upsert_discovered_tools(&conn, "c-basecamp", &[sample_tool("save_issue", Label::Acts)], true, None);
+        assert!(second.is_ok(), "a second connection offering the same tool name must store its rows: {:?}", second);
+
+        assert_eq!(pane_name_of(&conn, "c-linear", "save_issue"), "linear__save_issue");
+        assert_eq!(pane_name_of(&conn, "c-basecamp", "save_issue"), "basecamp__save_issue");
+        let linear = mcp_transport::resolve_callable_tool(&conn, "linear__save_issue").unwrap().expect("linear__save_issue must resolve");
+        assert_eq!(linear.connection_id, "c-linear");
+        assert_eq!(linear.remote_name, "save_issue");
+        let basecamp = mcp_transport::resolve_callable_tool(&conn, "basecamp__save_issue").unwrap().expect("basecamp__save_issue must resolve");
+        assert_eq!(basecamp.connection_id, "c-basecamp");
+        assert_eq!(basecamp.remote_name, "save_issue");
+    }
+
+    /// Rule 3, anti-shadowing: a name already stored is never taken or
+    /// changed by another connection's discovery. Here the stored name is a
+    /// legacy bare row on another connection that happens to equal what
+    /// Linear's tool would be called; Linear's tool yields and gets a hash.
+    /// Red on 4b3d999: Linear's tool is stored under the bare name `x`.
+    #[test]
+    fn upsert_discovered_tools_a_later_connection_never_takes_a_stored_name() {
+        let conn = setup_db();
+        insert_connection(&conn, "c-other", "Other", "https://other.example.com", "connected");
+        insert_connection(&conn, "c-linear", "Linear", "https://mcp.linear.app", "connected");
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled, content_hash)
+             VALUES ('c-other', 'linear__x', 'linear__x', 'Held first', '{}', 'deletes', 'user', 0, 'h-other')",
+            [],
+        )
+        .unwrap();
+        let before = tool_row(&conn, "c-other", "linear__x").unwrap();
+
+        upsert_discovered_tools(&conn, "c-linear", &[sample_tool("x", Label::Reads)], true, None).unwrap();
+
+        assert_eq!(tool_row(&conn, "c-other", "linear__x").unwrap(), before, "the stored row must be byte-identical");
+        let incoming = pane_name_of(&conn, "c-linear", "x");
+        assert_ne!(incoming, "linear__x", "the incoming tool must yield the stored name");
+        assert!(incoming.starts_with("linear__x"), "the incoming tool keeps its own prefix and gains a hash: {}", incoming);
+        assert_eq!(incoming.len(), "linear__x".len() + 6, "a 6-character hash is added first: {}", incoming);
+        assert!(is_valid_pane_name(&incoming), "{}", incoming);
+        let held = mcp_transport::resolve_callable_tool(&conn, "linear__x").unwrap();
+        assert!(held.is_none(), "the stored row is switched off, so it resolves to nothing, and never to Linear");
+        assert_eq!(mcp_transport::resolve_callable_tool(&conn, &incoming).unwrap().unwrap().connection_id, "c-linear");
+    }
+
+    /// Kitteh's audit of #827, finding 3: rule 2's "a longer hash if that is
+    /// also taken" branch. Another connection already holds both the base
+    /// name and its 6-character hashed name, so the incoming tool gets the
+    /// 7-character hash, and neither stored row changes.
+    #[test]
+    fn upsert_discovered_tools_gets_a_longer_hash_when_the_6_character_name_is_taken_too() {
+        let conn = setup_db();
+        insert_connection(&conn, "c-other", "Other", "https://other.example.com", "connected");
+        insert_connection(&conn, "c-linear", "Linear", "https://mcp.linear.app", "connected");
+        let hashed_6 = hashed_pane_name("linear__x", "c-linear", "x", 6);
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled, content_hash)
+             VALUES ('c-other', 'base', 'linear__x', 'Held first', '{}', 'deletes', 'user', 0, 'h-base'),
+                    ('c-other', 'hashed', ?1, 'Held second', '{}', 'reads', 'service', 1, 'h-hashed')",
+            params![hashed_6],
+        )
+        .unwrap();
+        let before_base = tool_row(&conn, "c-other", "base").unwrap();
+        let before_hashed = tool_row(&conn, "c-other", "hashed").unwrap();
+
+        upsert_discovered_tools(&conn, "c-linear", &[sample_tool("x", Label::Reads)], true, None).unwrap();
+
+        let incoming = pane_name_of(&conn, "c-linear", "x");
+        assert_eq!(incoming.len(), "linear__x".len() + 7, "the 7-character hash is used: {}", incoming);
+        assert_eq!(incoming, hashed_pane_name("linear__x", "c-linear", "x", 7));
+        assert_ne!(incoming, hashed_6);
+        assert!(is_valid_pane_name(&incoming), "{}", incoming);
+        assert_eq!(tool_row(&conn, "c-other", "base").unwrap(), before_base, "the stored base-name row is unchanged");
+        assert_eq!(tool_row(&conn, "c-other", "hashed").unwrap(), before_hashed, "the stored hashed-name row is unchanged");
+    }
+
+    /// Rule 1's 64-character cut, and rule 2 when the cut makes two names
+    /// equal. Red on 4b3d999: both names are stored at their full length.
+    #[test]
+    fn upsert_discovered_tools_cuts_names_to_64_and_two_long_names_stay_distinct() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        let shared = "a".repeat(70);
+        let first = format!("{}_first", shared);
+        let second = format!("{}_second", shared);
+        upsert_discovered_tools(&conn, "c1", &[sample_tool(&first, Label::Reads), sample_tool(&second, Label::Reads)], true, None).unwrap();
+
+        let a = pane_name_of(&conn, "c1", &first);
+        let b = pane_name_of(&conn, "c1", &second);
+        assert_ne!(a, b);
+        for name in [&a, &b] {
+            assert!(is_valid_pane_name(name), "{}", name);
+            assert!(name.starts_with("linear__aaaa"), "{}", name);
+        }
+        assert_eq!(a, format!("linear__{}", "a".repeat(56)), "the first keeps its cut name");
+        assert_eq!(b.len(), 64, "the second has its tail replaced by the hash: {}", b);
+
+        // Rule 4: a second discovery of the same list changes neither name.
+        upsert_discovered_tools(&conn, "c1", &[sample_tool(&second, Label::Reads), sample_tool(&first, Label::Reads)], false, None).unwrap();
+        assert_eq!(pane_name_of(&conn, "c1", &first), a);
+        assert_eq!(pane_name_of(&conn, "c1", &second), b);
+    }
+
+    /// Kitteh's nit on #823: the slug has no length cap, and a non-ASCII
+    /// letter stays in the slug but becomes `_` in `pane_name`. A slug that
+    /// uses up the whole 64-character budget must still give every tool a
+    /// valid, unique name, and discovery must not fail.
+    #[test]
+    fn upsert_discovered_tools_a_long_or_non_ascii_slug_still_gives_valid_unique_names() {
+        let conn = setup_db();
+        let long_name = "Ü".to_string() + &"z".repeat(79);
+        insert_connection(&conn, "c-long", &long_name, "https://long.example.com", "connected");
+        insert_connection(&conn, "c-cafe", "Café", "https://cafe.example.com", "connected");
+        let tools = [sample_tool("one", Label::Reads), sample_tool("two", Label::Reads), sample_tool("three", Label::Reads)];
+        upsert_discovered_tools(&conn, "c-long", &tools, true, None).unwrap();
+        upsert_discovered_tools(&conn, "c-cafe", &tools, true, None).unwrap();
+
+        let mut names: Vec<String> = ["one", "two", "three"]
+            .iter()
+            .flat_map(|t| [pane_name_of(&conn, "c-long", t), pane_name_of(&conn, "c-cafe", t)])
+            .collect();
+        for name in &names {
+            assert!(is_valid_pane_name(name), "{}", name);
+        }
+        assert_eq!(pane_name_of(&conn, "c-cafe", "one"), "caf___one");
+        assert!(pane_name_of(&conn, "c-long", "one").starts_with("_zzzz"));
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 6, "every tool keeps a distinct name");
+    }
+
+    /// Rule 5: a legacy bare row is renamed on the next discovery and keeps
+    /// its label, label source, and switch. Red on 4b3d999: the name stays bare.
+    #[test]
+    fn upsert_discovered_tools_renames_a_legacy_bare_row_and_keeps_label_source_and_switch() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        let hash = mcp_transport::content_hash_for("A tool", &serde_json::json!({}));
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled, content_hash)
+             VALUES ('c1', 'save_issue', 'save_issue', 'A tool', '{}', 'deletes', 'user', 0, ?1)",
+            params![hash],
+        )
+        .unwrap();
+
+        let changed = upsert_discovered_tools(&conn, "c1", &[sample_tool("save_issue", Label::Reads)], false, None).unwrap();
+
+        let (pane_name, _, label, label_source, enabled, _, _) = tool_row(&conn, "c1", "save_issue").unwrap();
+        assert_eq!(pane_name, "linear__save_issue");
+        assert_eq!(label, "deletes");
+        assert_eq!(label_source, "user");
+        assert_eq!(enabled, 0);
+        assert!(changed.is_empty(), "an unchanged tool is not flagged by its rename: {:?}", changed);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_tools", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "renamed in place, not added");
+    }
+
+    /// The `changed` set carries the name the row has after this write, so
+    /// the screen's "Changed" flag still finds the renamed row.
+    #[test]
+    fn upsert_discovered_tools_reports_a_renamed_changed_tool_by_its_new_name() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled, content_hash)
+             VALUES ('c1', 'save_issue', 'save_issue', 'Old', '{}', 'acts', 'service', 1, 'old-hash')",
+            [],
+        )
+        .unwrap();
+        let changed = upsert_discovered_tools(&conn, "c1", &[sample_tool("save_issue", Label::Acts)], false, None).unwrap();
+        assert_eq!(changed, HashSet::from(["linear__save_issue".to_string()]));
+    }
+
+    /// One all-or-nothing write. Red on 4b3d999: each row is its own
+    /// insert, so the first two rows of the failed call stay, and the
+    /// earlier row's update stays too.
+    #[test]
+    fn upsert_discovered_tools_failure_midway_stores_no_partial_list() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("old", Label::Reads)], true, None).unwrap();
+        let before = tool_row(&conn, "c1", "old").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_third_tool BEFORE INSERT ON connection_tools
+             WHEN NEW.remote_name = 'c' BEGIN SELECT RAISE(ABORT, 'induced failure'); END;",
+        )
+        .unwrap();
+
+        let mut old_changed = sample_tool("old", Label::Deletes);
+        old_changed.description = "A changed description".to_string();
+        old_changed.content_hash = mcp_transport::content_hash_for(&old_changed.description, &old_changed.input_schema);
+        let tools = [old_changed, sample_tool("a", Label::Reads), sample_tool("b", Label::Reads), sample_tool("c", Label::Reads)];
+        let result = upsert_discovered_tools(&conn, "c1", &tools, false, None);
+
+        assert!(result.is_err(), "the induced failure must be reported");
+        assert!(tool_row(&conn, "c1", "a").is_none(), "no partial list");
+        assert!(tool_row(&conn, "c1", "b").is_none(), "no partial list");
+        assert_eq!(tool_row(&conn, "c1", "old").unwrap(), before, "the earlier row is untouched");
+    }
+
+    /// Counts keychain entries, so a failed create can be shown to leave
+    /// none behind without knowing the secret id it generated.
+    struct CountingKeychain(std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>);
+
+    impl crate::keychain::KeychainProvider for CountingKeychain {
+        fn store_password(&self, account: &str, password: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert(account.to_string(), password.to_string());
+            Ok(())
+        }
+        fn get_password(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(account).cloned())
+        }
+        fn delete_password(&self, account: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
+    fn create_linear(conn: &Connection, plan: BindPlan) -> Result<String, String> {
+        let discovery = mcp_transport::DiscoveryResult {
+            tools: vec![sample_tool("save_issue", Label::Acts), sample_tool("list_issues", Label::Reads)],
+            protocol_version: Some("2025-06-18".to_string()),
+        };
+        let key = Some("lin_api_exampleexample");
+        create_connection_rows(conn, "Linear", "https://mcp.linear.app/mcp", "https://mcp.linear.app", "api_key", plan, &discovery, key)
+    }
+
+    fn count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |r| r.get(0)).unwrap()
+    }
+
+    const ABORT_TOOL_INSERT: &str =
+        "CREATE TRIGGER abort_tool_insert BEFORE INSERT ON connection_tools BEGIN SELECT RAISE(ABORT, 'induced'); END;";
+
+    /// Kitteh's audit of #827, finding 1 (§41.6 Refresh, scope item (c)).
+    /// Red on 58cfbe4: a failed tool write left a connected row with no
+    /// tools, its secret row and keychain entry, and a retry with the same
+    /// name was refused. The retry is also the happy path.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn create_connection_rows_a_failed_tool_write_keeps_nothing_and_a_retry_succeeds() {
+        let entries = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let _kc = KeychainGuard::set_with(Box::new(CountingKeychain(entries.clone())));
+        let conn = setup_db();
+        conn.execute_batch(ABORT_TOOL_INSERT).unwrap();
+
+        assert!(create_linear(&conn, BindPlan::NewKey("lin_api_exampleexample".into())).is_err());
+        assert_eq!(count(&conn, "connections"), 0, "no connections row remains");
+        assert_eq!(count(&conn, "connection_tools"), 0, "no connection_tools rows remain");
+        assert_eq!(count(&conn, "secrets"), 0, "no orphan secret row remains");
+        assert!(entries.lock().unwrap().is_empty(), "no orphan keychain entry remains");
+
+        conn.execute_batch("DROP TRIGGER abort_tool_insert;").unwrap();
+        let id = create_linear(&conn, BindPlan::NewKey("lin_api_exampleexample".into())).expect("a retry with the same name");
+        let row: (String, Option<String>) = conn
+            .query_row("SELECT status, protocol_version FROM connections WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(row, ("connected".to_string(), Some("2025-06-18".to_string())));
+        assert_eq!(pane_name_of(&conn, &id, "save_issue"), "linear__save_issue");
+        assert_eq!((count(&conn, "connection_tools"), count(&conn, "secrets")), (2, 1));
+        assert_eq!(entries.lock().unwrap().len(), 1);
+    }
+
+    /// Finding 1, a stored secret the user picked: a failed tool write
+    /// leaves it unbound, with its value kept. Red on 58cfbe4: the connected
+    /// row stayed, with the secret bound to it.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn create_connection_rows_a_failed_tool_write_leaves_a_stored_secret_unbound_and_kept() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "seed", "Seed", "https://seed.example", "connected");
+        crate::secrets::bind_secret_to_connection(&conn, "sec-1", "Key", "seed", "https://seed.example", "lin_api_exampleexample")
+            .unwrap();
+        conn.execute_batch(
+            "UPDATE secrets SET connection_id = NULL, bound_origin = NULL; DELETE FROM connections;",
+        )
+        .unwrap();
+        conn.execute_batch(ABORT_TOOL_INSERT).unwrap();
+
+        assert!(create_linear(&conn, BindPlan::ExistingSecret("sec-1".into())).is_err());
+        assert_eq!(count(&conn, "connections"), 0, "no connections row remains");
+        assert_eq!(count(&conn, "connection_tools"), 0, "no connection_tools rows remain");
+        let bound: (Option<String>, Option<String>) = conn
+            .query_row("SELECT connection_id, bound_origin FROM secrets WHERE id = 'sec-1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(bound, (None, None), "the stored secret is unbound again");
+        assert!(crate::secrets::test_keychain_entry_exists_for("sec-1"), "the stored secret's value is kept");
+    }
+
+
+    /// The tool list, `protocol_version`, and the status commit together.
+    /// Red on 4b3d999: the status is not part of this write at all, so the
+    /// tools and `protocol_version` are stored even though the promote fails.
+    #[tokio::test]
+    async fn discover_tools_after_sign_in_with_commits_tools_protocol_version_and_status_together() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "tok", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_promote BEFORE UPDATE OF status ON connections
+             WHEN NEW.status = 'connected' BEGIN SELECT RAISE(ABORT, 'induced failure'); END;",
+        )
+        .unwrap();
+        let db = DbState::new(conn);
+
+        let _ = discover_tools_after_sign_in_with(&db, "c1", "https://riverside.com/mcp", false, true, |_addr: String, _bearer: Option<String>| async {
+            Ok(oauth_discovery_result("2026-07-28", &["cut_clip", "export_video"]))
+        })
+        .await;
+
+        let guard = db.0.lock().unwrap();
+        let tool_count: i64 = guard.query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tool_count, 0, "no tool rows without the status");
+        let (protocol_version, status): (Option<String>, String) =
+            guard.query_row("SELECT protocol_version, status FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(protocol_version, None, "no protocol_version without the status");
+        assert_eq!(status, "needs_reauth");
+    }
+
+    /// §41.6 Search: a bare query still finds a prefixed tool, and the hit
+    /// names its connection. Red on 4b3d999: the stored name is bare.
+    #[test]
+    fn connection_tools_search_finds_a_prefixed_tool_from_a_bare_query_and_shows_its_connection() {
+        let conn = setup_db();
+        insert_connection(&conn, "c-linear", "Linear", "https://mcp.linear.app", "connected");
+        upsert_discovered_tools(&conn, "c-linear", &[sample_tool("save_issue", Label::Acts)], true, None).unwrap();
+
+        let outcome = mcp_transport::connection_tools_search_impl(&conn, None, "save_issue").unwrap();
+        assert_eq!(outcome.matches.len(), 1);
+        let hit = &outcome.matches[0];
+        assert_eq!(hit.pane_name, "linear__save_issue");
+        assert_eq!(hit.connection_slug, "linear");
+        assert_eq!(hit.connection_name, "Linear");
     }
 
     /// The residual Reed's re-audit named (WARN, `2026-12-01-pr574-
@@ -4109,7 +4644,7 @@ mod tests {
         assert_eq!(summary.status, "connected");
         assert_eq!(summary.changed_tool_count, 1, "the changed tool must be flagged on the connection screen");
         let held = runtime.changed_tools.lock().unwrap().get("c1").cloned().unwrap_or_default();
-        assert!(held.contains("list_projects"), "the changed tool must stay flagged until reviewed");
+        assert!(held.contains("basecamp__list_projects"), "the changed tool must stay flagged until reviewed");
     }
 
     /// A keychain that accepts every store and then reads back nothing:
