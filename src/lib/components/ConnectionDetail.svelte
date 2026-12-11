@@ -486,6 +486,10 @@
               <!-- #719: the service answered; only the tool list failed. -->
               <div class="banner-title red-text">{toolListUnreadableBannerTitle(detail.summary.name)}</div>
               <div class="banner-desc red-sub">Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
+            {:else if detail.summary.last_error?.trim()}
+              <!-- Spec v20 §41.5 (#811): show the stored reason, never a guess. -->
+              <div class="banner-title red-text" data-testid="error-banner-reason">{detail.summary.last_error.trim()}</div>
+              <div class="banner-desc red-sub">Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
             {:else}
               <div class="banner-title red-text">Pane couldn't reach {detail.summary.name}</div>
               <div class="banner-desc red-sub">The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>

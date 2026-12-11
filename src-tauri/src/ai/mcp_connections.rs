@@ -1100,6 +1100,7 @@ where
                 )
                 .map_err(|e| format!("connection_oauth_sign_in_start: update failed: {}", e))?;
             }
+            eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: returning Signed for {}, discovered={}", connection_id, discovered);
             let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
             Ok(OAuthSignInOutcome::Signed { connection: summary })
         }
@@ -1400,11 +1401,21 @@ async fn discover_tools_after_sign_in(db: &DbState, connection_id: &str, resourc
     .await
 }
 
+/// §41.5 v20 (Matt's ruling 2, #811), verbatim: the reason stored when a
+/// service answers Pane's first request with 401 or 403 right after a good
+/// sign-in.
+fn refused_after_sign_in_message(name: &str) -> String {
+    format!(
+        "{} signed you in, but then refused Pane's first request. Some services need an account owner or administrator to approve a new app before it can connect. Ask the owner, then try again.",
+        name
+    )
+}
+
 /// Test seam for the function above — same shape every other injectable
 /// `_via` function in this module already uses, since the production
 /// entry point's own `mcp_transport::discover_with_rmcp` call is
 /// HTTPS-only (`open_guarded_connection`) and would refuse a plain-HTTP
-/// mock server by construction.
+/// mock server by construction. A first sign-in: nothing to diff against.
 async fn discover_tools_after_sign_in_via<D, DFut>(
     db: &DbState,
     connection_id: &str,
@@ -1415,29 +1426,82 @@ where
     D: FnOnce(String, Option<String>) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
+    discover_tools_after_sign_in_with(db, connection_id, resource, true, false, discover)
+        .await
+        .map(|outcome| matches!(outcome, SignInDiscovery::Found(_)))
+}
+
+/// What tool discovery right after a sign-in came to.
+enum SignInDiscovery {
+    /// Discovery ran; carries the changed pane_names for the caller to
+    /// fold into `ConnectionRuntimeState`.
+    Found(HashSet<String>),
+    /// Discovery ran and failed; the row is now `error` with its reason.
+    Failed,
+    /// No bearer could be read back, so no request was sent and the row
+    /// was left alone (re-sign-in only, Matt's ruling 7, #811).
+    BearerMissing,
+}
+
+/// The shared body. `is_first_connect` is passed straight to
+/// `upsert_discovered_tools`: `true` for a first sign-in, `false` for a
+/// re-sign-in (#811, Kitteh's audit of #815), whose existing tool rows
+/// must be diffed so a changed tool is flagged as on Test (§41.6,
+/// Refresh). `refuse_if_bearer_missing` is set by the re-sign-in path
+/// only (Matt's ruling 7, #811): when the stored token cannot be read
+/// back, nothing is sent and the row keeps its status and reason. A
+/// first sign-in passes `false` and is unchanged.
+async fn discover_tools_after_sign_in_with<D, DFut>(
+    db: &DbState,
+    connection_id: &str,
+    resource: &str,
+    is_first_connect: bool,
+    refuse_if_bearer_missing: bool,
+    discover: D,
+) -> Result<SignInDiscovery, String>
+where
+    D: FnOnce(String, Option<String>) -> DFut,
+    DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
+{
     let bearer_key = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
         crate::secrets::value_for_connection(&conn, connection_id)?
     };
+    if refuse_if_bearer_missing && bearer_key.is_none() {
+        eprintln!(
+            "[CONNECTIONS] discover_tools_after_sign_in: no token could be read back for {} after re-sign-in, class=bearer_missing, sent no request, status left unchanged",
+            connection_id
+        );
+        return Ok(SignInDiscovery::BearerMissing);
+    }
     let discovery = match discover(resource.to_string(), bearer_key.clone()).await {
         Ok(d) => d,
         Err(e) => {
             // The sign-in just worked, so the service was reached whatever
             // the discovery error was. Say that, and say it is not connected.
+            // A 401 or 403 keeps its own reason (#811); every other class
+            // keeps the tool-list-unreadable reason.
             eprintln!(
-                "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, marking it error with tokens kept: {:?}",
-                connection_id, e
+                "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, class={}, marking it error with tokens kept: {:?}",
+                connection_id,
+                e.log_class(),
+                e
             );
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             let name: String = conn
                 .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
                 .map_err(|e| format!("discover_tools_after_sign_in: name lookup failed: {}", e))?;
+            let reason = if matches!(e, ConnectError::KeyRejected) {
+                refused_after_sign_in_message(&name)
+            } else {
+                ConnectError::ToolListUnreadable.user_message(&name)
+            };
             conn.execute(
                 "UPDATE connections SET status = 'error', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![mcp_transport::ConnectError::ToolListUnreadable.user_message(&name), connection_id],
+                params![reason, connection_id],
             )
             .map_err(|e| format!("discover_tools_after_sign_in: error status update failed: {}", e))?;
-            return Ok(false);
+            return Ok(SignInDiscovery::Failed);
         }
     };
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -1446,14 +1510,16 @@ where
         params![discovery.protocol_version, connection_id],
     )
     .map_err(|e| format!("discover_tools_after_sign_in: protocol_version update failed: {}", e))?;
-    upsert_discovered_tools(&conn, connection_id, &discovery.tools, true, bearer_key.as_deref())?;
+    let changed = upsert_discovered_tools(&conn, connection_id, &discovery.tools, is_first_connect, bearer_key.as_deref())?;
     eprintln!(
-        "[CONNECTIONS] discover_tools_after_sign_in: discovered {} tool(s) for {}, protocol_version={:?}",
+        "[CONNECTIONS] discover_tools_after_sign_in: discovered {} tool(s) for {}, protocol_version={:?}, first_connect={}, changed={}",
         discovery.tools.len(),
         connection_id,
-        discovery.protocol_version
+        discovery.protocol_version,
+        is_first_connect,
+        changed.len()
     );
-    Ok(true)
+    Ok(SignInDiscovery::Found(changed))
 }
 
 /// Writes discovered tools: insert new ones at the hinted label
@@ -1864,6 +1930,7 @@ pub async fn connection_test(
     runtime: State<'_, ConnectionRuntimeState>,
     oauth_refresh: State<'_, mcp_oauth::OAuthRefreshState>,
 ) -> Result<ConnectionSummary, String> {
+    eprintln!("[CONNECTIONS] connection_test called with: connection_id={}", connection_id);
     let (url, name, bearer_key) = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
         let (url, name): (String, String) = conn
@@ -1913,6 +1980,7 @@ pub async fn connection_test(
         Err(e) => {
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             let status = if matches!(e, ConnectError::KeyRejected) { "needs_reauth" } else { "error" };
+            eprintln!("[CONNECTIONS] connection_test: test failed for {}, class={}, setting status={}", connection_id, e.log_class(), status);
             conn.execute(
                 "UPDATE connections SET status = ?1, last_error = ?2, updated_at = datetime('now') WHERE id = ?3",
                 params![status, e.user_message(&name), connection_id],
@@ -1998,26 +2066,44 @@ pub async fn connection_reauth_oauth(
     app: tauri::AppHandle,
     connection_id: String,
     db: State<'_, DbState>,
+    runtime: State<'_, ConnectionRuntimeState>,
 ) -> Result<ConnectionSummary, String> {
     eprintln!("[CONNECTIONS] connection_reauth_oauth called with: connection_id={}", connection_id);
-    connection_reauth_oauth_via(db.inner(), &connection_id, move |auth_url: String| {
-        let app = app.clone();
-        async move {
-            #[allow(deprecated)]
-            app.shell().open(auth_url, None).map_err(|e| format!("couldn't open the browser: {}", e))
-        }
-    })
+    connection_reauth_oauth_via(
+        db.inner(),
+        runtime.inner(),
+        &connection_id,
+        move |auth_url: String| {
+            let app = app.clone();
+            async move {
+                #[allow(deprecated)]
+                app.shell().open(auth_url, None).map_err(|e| format!("couldn't open the browser: {}", e))
+            }
+        },
+        None,
+        |addr: String, bearer: Option<String>| async move { mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await },
+    )
     .await
 }
 
-async fn connection_reauth_oauth_via<F, Fut>(
+/// `token_client_override` and `discover_tools` (#811) are the same two
+/// seams `connection_oauth_sign_in_start_via` takes, for the same reason:
+/// production passes `None` (so `mcp_oauth::reauth_oauth_connection`
+/// runs unchanged) and the exact `discover_with_rmcp` closure
+/// `discover_tools_after_sign_in` wraps.
+async fn connection_reauth_oauth_via<F, Fut, DT, DTFut>(
     db: &DbState,
+    runtime: &ConnectionRuntimeState,
     connection_id: &str,
     open_browser: F,
+    token_client_override: Option<reqwest::Client>,
+    discover_tools: DT,
 ) -> Result<ConnectionSummary, String>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
+    DT: FnOnce(String, Option<String>) -> DTFut,
+    DTFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
     let (name, url, origin, auth_type) = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -2038,17 +2124,12 @@ where
     };
 
     let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    let result = mcp_oauth::reauth_oauth_connection(
-        db,
-        connection_id,
-        &name,
-        &origin,
-        &url,
-        &oauth_meta,
-        open_browser,
-        cancel_rx,
-    )
-    .await;
+    let result = match token_client_override {
+        None => mcp_oauth::reauth_oauth_connection(db, connection_id, &name, &origin, &url, &oauth_meta, open_browser, cancel_rx).await,
+        Some(client) => {
+            mcp_oauth::reauth_oauth_connection_via(db, connection_id, &name, &origin, &url, &oauth_meta, Some(client), open_browser, cancel_rx).await
+        }
+    };
 
     if let Err(e) = result {
         eprintln!("[CONNECTIONS] connection_reauth_oauth: sign-in failed for {}: {:?}", connection_id, e);
@@ -2061,8 +2142,42 @@ where
         return Err(e.user_message(&name));
     }
 
+    // §41.5 v20 (#811): a good re-sign-in runs tool discovery, then promotes
+    // the row. It is not a first connect: the connection already has tool
+    // rows, so a changed tool is flagged as on Test (§41.6, Refresh). A
+    // failed discovery has already set `error` with its reason, tokens kept.
+    // A token that cannot be read back sends nothing and leaves the row at
+    // `needs_reauth` with its current reason (Matt's ruling 7).
+    let outcome = discover_tools_after_sign_in_with(db, connection_id, &url, false, true, discover_tools).await.map_err(|e| {
+        eprintln!("[CONNECTIONS] connection_reauth_oauth: tool discovery could not run for {} after sign-in: {}", connection_id, e);
+        e
+    })?;
+    let discovered = matches!(outcome, SignInDiscovery::Found(_));
+    let status_label = match outcome {
+        SignInDiscovery::Found(_) => "connected",
+        SignInDiscovery::Failed => "error",
+        SignInDiscovery::BearerMissing => "unchanged",
+    };
+    let all_changed = match outcome {
+        SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
+        SignInDiscovery::Failed | SignInDiscovery::BearerMissing => HashSet::new(),
+    };
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
+    if discovered {
+        conn.execute(
+            "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
+            params![connection_id],
+        )
+        .map_err(|e| format!("connection_reauth_oauth: update failed: {}", e))?;
+    }
+    eprintln!(
+        "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
+        connection_id,
+        discovered,
+        status_label,
+        all_changed.len()
+    );
+    connection_detail_impl(&conn, connection_id, &all_changed).map(|d| d.summary)
 }
 
 // ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────
@@ -3800,7 +3915,7 @@ mod tests {
     async fn connection_reauth_oauth_via_errors_when_connection_not_found() {
         let conn = setup_db();
         let db = DbState::new(conn);
-        let result = connection_reauth_oauth_via(&db, "missing", |_: String| async { panic!("must never open the browser for a connection that doesn't exist") }).await;
+        let result = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "missing", |_: String| async { panic!("must never open the browser for a connection that doesn't exist") }, None, discovery_never_runs).await;
         assert_eq!(result, Err("Connection not found.".to_string()));
     }
 
@@ -3809,7 +3924,7 @@ mod tests {
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "needs_reauth"); // auth_type 'api_key'
         let db = DbState::new(conn);
-        let result = connection_reauth_oauth_via(&db, "c1", |_: String| async { panic!("must never open the browser for a non-oauth connection") }).await;
+        let result = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", |_: String| async { panic!("must never open the browser for a non-oauth connection") }, None, discovery_never_runs).await;
         assert_eq!(result, Err("This connection doesn't use sign-in.".to_string()));
     }
 
@@ -3819,7 +3934,7 @@ mod tests {
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
         conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
         let db = DbState::new(conn);
-        let result = connection_reauth_oauth_via(&db, "c1", |_: String| async { panic!("must never open the browser with nothing pinned") }).await;
+        let result = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", |_: String| async { panic!("must never open the browser with nothing pinned") }, None, discovery_never_runs).await;
         assert_eq!(result, Err("Pane has no pinned sign-in details for this connection yet.".to_string()));
     }
 
@@ -3857,12 +3972,19 @@ mod tests {
         write_oauth_meta(&conn, "c1", &oauth_meta_for_test()).unwrap();
 
         let db = DbState::new(conn);
-        let result = connection_reauth_oauth_via(&db, "c1", |auth_url: String| async move {
-            let state = query_param(&auth_url, "state").unwrap();
-            let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
-            spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
-            Ok(())
-        })
+        let result = connection_reauth_oauth_via(
+            &db,
+            &ConnectionRuntimeState::default(),
+            "c1",
+            |auth_url: String| async move {
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
+                Ok(())
+            },
+            None,
+            discovery_never_runs,
+        )
         .await;
 
         assert_eq!(result, Err("Riverside refused the sign-in. Nothing was saved.".to_string()));
@@ -3871,6 +3993,170 @@ mod tests {
             db.0.lock().unwrap().query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(status, "needs_reauth");
         assert_eq!(last_error, Some("Riverside refused the sign-in. Nothing was saved.".to_string()));
+    }
+
+    fn discovery_never_runs(_addr: String, _bearer: Option<String>) -> std::future::Ready<Result<mcp_transport::DiscoveryResult, ConnectError>> {
+        panic!("tool discovery must not run on this path")
+    }
+
+    /// A `needs_reauth` oauth row with a stale reason, a pinned client,
+    /// and a token endpoint served by `server` (#811).
+    async fn stuck_oauth_row_with_mock_token_endpoint(server: &mut mockito::ServerGuard) -> (DbState, mockito::Mock) {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Basecamp", "https://basecamp.example.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth', last_error = 'Basecamp stopped accepting your sign-in.' WHERE id = 'c1'", []).unwrap();
+        let mut meta = oauth_meta_for_test();
+        meta.endpoints.token_endpoint = format!("{}/token", server.url());
+        write_oauth_meta(&conn, "c1", &meta).unwrap();
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-reauth"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        (DbState::new(conn), token_mock)
+    }
+
+    fn complete_the_sign_in(auth_url: String) -> std::future::Ready<Result<(), String>> {
+        let state = query_param(&auth_url, "state").unwrap();
+        let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+        spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state)]));
+        std::future::ready(Ok(()))
+    }
+
+    /// #811 item 1. Red on 4b2acaf: a good re-sign-in only stored tokens,
+    /// so the row stayed `needs_reauth` with its old reason and discovery
+    /// never ran.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_reauth_oauth_via_promotes_a_needs_reauth_row_after_a_good_sign_in() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, token_mock) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
+        let seen_bearer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen = seen_bearer.clone();
+
+        let summary = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", complete_the_sign_in, Some(reqwest::Client::new()), move |_addr: String, bearer: Option<String>| {
+            *seen.lock().unwrap() = bearer;
+            async move { Ok(oauth_discovery_result("2026-07-28", &["list_projects"])) }
+        })
+        .await
+        .expect("a good re-sign-in must succeed");
+
+        assert!(token_mock.matched_async().await, "the token exchange must actually have happened");
+        assert_eq!(seen_bearer.lock().unwrap().as_deref(), Some("tok-reauth"), "discovery must run with the token the re-sign-in just stored");
+        assert_eq!(summary.status, "connected");
+        let guard = db.0.lock().unwrap();
+        let (status, last_error): (String, Option<String>) =
+            guard.query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "connected");
+        assert_eq!(last_error, None, "the old reason must be cleared");
+        let tool_count: i64 = guard.query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tool_count, 1);
+    }
+
+    /// #811 items 1 and 3. Red on 4b2acaf: the row stayed `needs_reauth`
+    /// with the old reason. A 401 or 403 right after a good re-sign-in
+    /// sets `error` with the approved refused copy and keeps the tokens.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_reauth_oauth_via_sets_error_with_the_refused_reason_when_the_first_request_is_rejected() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, token_mock) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
+
+        let summary = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", complete_the_sign_in, Some(reqwest::Client::new()), |_addr: String, _bearer: Option<String>| async {
+            Err(ConnectError::KeyRejected)
+        })
+        .await
+        .expect("the sign-in itself worked, so the call reports the row, not an error");
+
+        assert!(token_mock.matched_async().await);
+        assert_eq!(summary.status, "error");
+        let guard = db.0.lock().unwrap();
+        let last_error: Option<String> = guard.query_row("SELECT last_error FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            last_error.as_deref(),
+            Some("Basecamp signed you in, but then refused Pane's first request. Some services need an account owner or administrator to approve a new app before it can connect. Ask the owner, then try again.")
+        );
+        let kept = crate::secrets::value_for_connection(&guard, "c1").unwrap();
+        assert_eq!(kept.as_deref(), Some("tok-reauth"), "the new tokens must be kept");
+    }
+
+    /// Kitteh's audit of #815, finding 1. Red on 9dd0ffd: re-sign-in ran
+    /// discovery as a first connect, so a tool whose description changed
+    /// had its hash overwritten and was never flagged (§41.6, Refresh).
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_reauth_oauth_via_flags_a_tool_whose_description_changed() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, _token_mock) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
+        upsert_discovered_tools(&db.0.lock().unwrap(), "c1", &[sample_tool("list_projects", Label::Reads)], true, None).unwrap();
+        let mut changed = sample_tool("list_projects", Label::Reads);
+        changed.description = "A DIFFERENT description".to_string();
+        changed.content_hash = mcp_transport::content_hash_for(&changed.description, &changed.input_schema);
+        let runtime = ConnectionRuntimeState::default();
+
+        let summary = connection_reauth_oauth_via(&db, &runtime, "c1", complete_the_sign_in, Some(reqwest::Client::new()), move |_addr: String, _bearer: Option<String>| async move {
+            Ok(mcp_transport::DiscoveryResult { tools: vec![changed], protocol_version: Some("2026-07-28".to_string()) })
+        })
+        .await
+        .expect("a good re-sign-in must succeed");
+
+        assert_eq!(summary.status, "connected");
+        assert_eq!(summary.changed_tool_count, 1, "the changed tool must be flagged on the connection screen");
+        let held = runtime.changed_tools.lock().unwrap().get("c1").cloned().unwrap_or_default();
+        assert!(held.contains("list_projects"), "the changed tool must stay flagged until reviewed");
+    }
+
+    /// A keychain that accepts every store and then reads back nothing:
+    /// the re-sign-in's new token is stored, but cannot be read back.
+    struct ForgetfulKeychain;
+
+    impl crate::keychain::KeychainProvider for ForgetfulKeychain {
+        fn store_password(&self, _account: &str, _password: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_password(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn delete_password(&self, _account: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Kitteh's third audit of #815, finding 1, and Matt's ruling 7. Red
+    /// on b630a20: with no bearer to read back, discovery still dialled the
+    /// service with no Authorization header, and its 401 stored the
+    /// "refused Pane's first request" copy, blaming the service for Pane's
+    /// missing token. Now no request is sent and the row is left alone.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_reauth_oauth_via_sends_no_request_when_the_new_token_cannot_be_read_back() {
+        let _kc = KeychainGuard::set_with(Box::new(ForgetfulKeychain));
+        let mut server = mockito::Server::new_async().await;
+        let (db, token_mock) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
+        let discovery_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = discovery_calls.clone();
+
+        let summary = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", complete_the_sign_in, Some(reqwest::Client::new()), move |_addr: String, _bearer: Option<String>| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err(ConnectError::KeyRejected) }
+        })
+        .await
+        .expect("the sign-in itself worked, so the call reports the row, not an error");
+
+        assert!(token_mock.matched_async().await, "the token exchange must actually have happened");
+        assert_eq!(discovery_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no request may be sent without the token");
+        assert_eq!(summary.status, "needs_reauth");
+        let (status, last_error): (String, Option<String>) =
+            db.0.lock().unwrap().query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "needs_reauth");
+        assert_eq!(last_error.as_deref(), Some("Basecamp stopped accepting your sign-in."), "the current reason must be kept");
+        assert!(!last_error.unwrap_or_default().contains("refused Pane's first request"), "the service must not be blamed for Pane's missing token");
     }
 
     // ── connection_oauth_sign_in_start_via (design screens 4-8, brand new) ──
@@ -5168,11 +5454,12 @@ mod tests {
         assert!(summary.tool_list_unreadable, "the summary must carry the reason as a flag, not only as text");
     }
 
-    /// #719: any post-sign-in failure (not only an unreadable list) is
-    /// reported as "signed in, tool list unreadable": the sign-in itself
-    /// just worked, so the service was reached.
+    /// #719: a post-sign-in failure other than a 401 or 403 (here,
+    /// unreachable) is reported as "signed in, tool list unreadable": the
+    /// sign-in itself just worked, so the service was reached. A 401 or
+    /// 403 has its own reason (#811, the test below).
     #[tokio::test]
-    async fn discover_tools_after_sign_in_via_treats_every_discovery_failure_as_unreadable() {
+    async fn discover_tools_after_sign_in_via_treats_a_non_401_or_403_failure_as_unreadable() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
         insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
@@ -5190,6 +5477,33 @@ mod tests {
         let summary = connections_list_impl(&guard, None, &HashSet::new()).unwrap().remove(0);
         assert_eq!(summary.status, "error");
         assert!(summary.tool_list_unreadable);
+    }
+
+    /// #811 item 3. Red on 4b2acaf: a 401 or 403 right after sign-in was
+    /// collapsed to the tool-list-unreadable reason.
+    #[tokio::test]
+    async fn discover_tools_after_sign_in_via_keeps_a_401_or_403_as_its_own_refused_reason() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Basecamp", "https://basecamp.example.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Basecamp", "https://basecamp.example.com", "tok", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        let db = DbState::new(conn);
+
+        let result = discover_tools_after_sign_in_via(&db, "c1", "https://basecamp.example.com/mcp", |_addr: String, _bearer: Option<String>| async {
+            Err(mcp_transport::ConnectError::KeyRejected)
+        })
+        .await;
+
+        assert_eq!(result, Ok(false));
+        let guard = db.0.lock().unwrap();
+        let summary = connections_list_impl(&guard, None, &HashSet::new()).unwrap().remove(0);
+        assert_eq!(summary.status, "error");
+        assert_eq!(
+            summary.last_error.as_deref(),
+            Some("Basecamp signed you in, but then refused Pane's first request. Some services need an account owner or administrator to approve a new app before it can connect. Ask the owner, then try again.")
+        );
+        assert!(!summary.tool_list_unreadable, "a refusal is not an unreadable tool list");
     }
 
     /// #719: a real success, including a real zero-tool success, is not

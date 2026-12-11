@@ -115,8 +115,33 @@ describe('connection detail, Test banner', () => {
     expect(banner.textContent).not.toContain("didn't answer");
   });
 
-  it('keeps the "couldn\'t reach" wording for a real unreachable failure', async () => {
+  // Spec v20 §41.5 (#811, Matt's ruling 5): a stored reason is shown, not
+  // replaced by the banner's own "couldn't reach" guess.
+  it('shows the stored reason for a real unreachable failure', async () => {
     const view = await renderDetail(summary({ status: 'error', tool_list_unreadable: false, last_error: "Pane couldn't reach this address." }));
+    const banner = view.getByTestId('error-banner');
+    expect(banner.textContent).toContain("Pane couldn't reach this address.");
+    expect(banner.textContent).not.toContain("The service didn't answer the last time Pane tried.");
+  });
+
+  it('shows the refused-after-sign-in reason word for word (#811)', async () => {
+    const refused = "Linear signed you in, but then refused Pane's first request. Some services need an account owner or administrator to approve a new app before it can connect. Ask the owner, then try again.";
+    const view = await renderDetail(summary({ status: 'error', tool_list_unreadable: false, last_error: refused }));
+    const banner = view.getByTestId('error-banner');
+    expect(banner.textContent).toContain(refused);
+    expect(banner.textContent).not.toContain("Pane couldn't reach Linear");
+    expect(banner.textContent).not.toContain("didn't answer");
+  });
+
+  it('keeps the "couldn\'t reach" wording when no reason is stored', async () => {
+    const view = await renderDetail(summary({ status: 'error', tool_list_unreadable: false, last_error: null }));
+    const banner = view.getByTestId('error-banner');
+    expect(banner.textContent).toContain("Pane couldn't reach Linear");
+    expect(banner.textContent).toContain("The service didn't answer the last time Pane tried.");
+  });
+
+  it('keeps the "couldn\'t reach" wording when the stored reason is blank', async () => {
+    const view = await renderDetail(summary({ status: 'error', tool_list_unreadable: false, last_error: '   ' }));
     const banner = view.getByTestId('error-banner');
     expect(banner.textContent).toContain("Pane couldn't reach Linear");
     expect(banner.textContent).toContain("The service didn't answer the last time Pane tried.");
