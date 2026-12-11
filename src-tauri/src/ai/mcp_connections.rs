@@ -6477,6 +6477,32 @@ mod tests {
         }
     }
 
+    /// When even the `error` status cannot be stored, the plain reason is
+    /// returned, never database text. Red on f98a8fd: the raw insert error.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_failed_local_write_whose_error_status_also_fails_returns_only_the_plain_reason() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "tok", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        conn.execute_batch(ABORT_TOOL_INSERT).unwrap();
+        conn.execute_batch("CREATE TRIGGER abort_status BEFORE UPDATE OF status ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;")
+            .unwrap();
+        let db = DbState::new(conn);
+
+        let outcome = discover_tools_after_sign_in_with(&db, "c1", "https://riverside.com/mcp", true, false, |_addr: String, _bearer: Option<String>| async {
+            Ok(oauth_discovery_result("2026-07-28", &["cut_clip"]))
+        })
+        .await;
+
+        match outcome {
+            Err(text) => assert_eq!(text, TOOL_LIST_NOT_SAVED_BASECAMP.replace("Basecamp", "Riverside")),
+            Ok(_) => panic!("the status could not be stored, so the reason must come back as the error text"),
+        }
+    }
+
     /// Scope B2 test 6. The log line itself is not captured by the test
     /// harness, so this checks the one function that builds it: a fixed
     /// `[CONNECTIONS]` line with the class label, the connection id, and no
