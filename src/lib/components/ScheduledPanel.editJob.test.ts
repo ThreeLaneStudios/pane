@@ -208,9 +208,9 @@ describe('#3134 C26 — openEditJobModal pre-fill', () => {
   /// have `openEditJobModal` pass `row.next_run_at` through
   /// `.slice(0, 16).replace(' ', 'T')` (a UTC-literal slice) instead of
   /// `toDatetimeLocalValue(row.run_at, editDatetimeTz)` — reddens (the
-  /// datetime-local input would show the UTC hour, "14:00", not the
+  /// time input would show the UTC hour, "14:00", not the
   /// local one).
-  it('prefills the once-job datetime-local input with the LOCAL time, not UTC', async () => {
+  it('prefills the once-job date and time inputs with the LOCAL time, not UTC', async () => {
     listScheduledJobsMock.mockResolvedValue([
       activeRow({ id: 'job-once', kind: 'once', status: 'pending', run_at: '2026-06-15 18:00:00' }),
     ]);
@@ -221,10 +221,14 @@ describe('#3134 C26 — openEditJobModal pre-fill', () => {
     await fireEvent.click(editBtn);
     await waitFor(() => expect(container.querySelector('[data-testid="new-schedule-modal"]')).toBeTruthy());
 
-    const dtInput = container.querySelector('input[type="datetime-local"]') as HTMLInputElement;
-    expect(dtInput).toBeTruthy();
+    expect(container.querySelector('input[type="datetime-local"]')).toBeNull();
+    const dateInput = container.querySelector('.when input[type="date"]') as HTMLInputElement;
+    const timeInput = container.querySelector('.when input[type="time"]') as HTMLInputElement;
+    expect(dateInput).toBeTruthy();
+    expect(timeInput).toBeTruthy();
     // 2026-06-15 18:00:00 UTC == 2026-06-15 14:00 EDT (UTC-4, DST).
-    expect(dtInput.value).toBe('2026-06-15T14:00');
+    expect(dateInput.value).toBe('2026-06-15');
+    expect(timeInput.value).toBe('14:00');
   });
 
   /// Named test: a recurring job whose cron matches `buildCron()`'s

@@ -116,10 +116,12 @@ describe('C12 — preset-prompt pass: Check-in\u2019s brief stays pinned to the 
 describe('C29 (#3128, dark-calendar half) — Once picker\'s date/time popups render dark', () => {
   /// Mutation (actually run — see report): remove the `color-scheme:
   /// dark;` declaration from the new rule — reddens (declaration absent).
-  it('the Once picker\'s datetime-local/time inputs declare color-scheme: dark', () => {
-    const match = panelSource.match(/\.when input\[type="datetime-local"\][^{]*\{[^}]*\}/);
-    expect(match, 'the datetime-local/time rule must exist').toBeTruthy();
+  it('the Once picker\'s date and time inputs declare color-scheme: dark', () => {
+    const match = panelSource.match(/\.when input\[type="date"\][^{]*\{[^}]*\}/);
+    expect(match, 'the date/time rule must exist').toBeTruthy();
+    expect(match![0]).toMatch(/input\[type="time"\]/);
     expect(match![0]).toMatch(/color-scheme:\s*dark/);
+    expect(panelSource).not.toMatch(/type="datetime-local"/);
   });
 });
 

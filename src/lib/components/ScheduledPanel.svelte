@@ -130,7 +130,12 @@
   let formAgentId = $state('');
   let formFrequency: 'once' | 'daily' | 'weekdays' | 'hourly' | 'weekly' = $state('daily');
   let formTime = $state('09:00');
-  let formOnceDateTime = $state('');
+  // #807: the Once field is two inputs, a date and a typed time (the same
+  // time input Daily uses). `formOnceDateTime` stays the one value the
+  // submit paths read, in the unchanged `YYYY-MM-DDTHH:MM` local shape.
+  let formOnceDate = $state('');
+  let formOnceTime = $state('');
+  const formOnceDateTime = $derived(formOnceDate && formOnceTime ? `${formOnceDate}T${formOnceTime}` : '');
   let formError: string | null = $state(null);
   let formSubmitting = $state(false);
   // #3134 C26 — Edit: `null` means "New job" (the only state before this
@@ -537,7 +542,7 @@
     formError = null;
     if (row.kind === 'once') {
       formFrequency = 'once';
-      formOnceDateTime = toDatetimeLocalValue(row.run_at, editDatetimeTz);
+      [formOnceDate = '', formOnceTime = ''] = toDatetimeLocalValue(row.run_at, editDatetimeTz).split('T');
       formRawCron = null;
     } else {
       const parsed = row.cron ? cronToFrequency(row.cron) : null;
@@ -673,7 +678,7 @@
          deliberately untouched — not named by the ruling, left as a
          noted inconsistency rather than silently widened. -->
     <span class="eyb">Jobs</span>
-    <span class="n">{jobs.length}</span>
+    <span class="n" data-testid="jobs-count">{active.length + done.length}</span>
     <span class="sp"></span>
     <button class="btn-o" type="button" onclick={() => openNewScheduleModal(null)}>
       <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
@@ -1064,7 +1069,8 @@
               <option value="weekly">Weekly (Monday)</option>
             </select>
             {#if formFrequency === 'once'}
-              <input class="inp" type="datetime-local" bind:value={formOnceDateTime} />
+              <input class="inp" type="date" bind:value={formOnceDate} />
+              <input class="inp tm" type="time" bind:value={formOnceTime} />
             {:else}
               <span class="at">at</span>
               <input class="inp tm" type="time" bind:value={formTime} />
@@ -1536,14 +1542,14 @@
   .when { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .when .inp { width: auto; }
   /* C29 (#3128, dark-calendar half): the Once picker's native
-     datetime-local/time popups rendered in the browser's LIGHT theme by
+     date/time popups rendered in the browser's LIGHT theme by
      default, clashing with this panel's dark UI — §8a sibling-parity
      check (git log -S'color-scheme' on this file) confirmed this was a
      plain omission, same pattern as Editor.svelte's .pill-date-picker and
      TaskMetadataHeader.svelte's input[type="date"]. The "seconds"/time-
      field half of C29 is explicitly NOT this — see Matt's correction, a
      separate backend commit fixing parse_run_at_local. */
-  .when input[type="datetime-local"],
+  .when input[type="date"],
   .when input[type="time"] {
     color-scheme: dark;
   }
