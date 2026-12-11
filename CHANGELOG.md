@@ -11,6 +11,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - Jobs: the number in the Jobs header now matches what the Active and Done tabs show, instead of also counting deleted jobs. (#773)
 - Jobs: in New job, a one-time job now has a separate time field next to the date, so you can set the time as well as the day. (#807)
 - Jobs: clicking Run now shows "Starting…" on the job right away and locks the button until the job is running. On the Allow card, Run job again now changes to "Running again now" after you click it, so it is clear it worked. (#808)
+- Menu: the current page now has one marker, the teal bar on the left, with no highlight band behind the row. The Menu button shows a left arrow when the menu is pinned open, instead of a highlight. (#809)
 
 ## [1.0.95] - 2026-12-11
 

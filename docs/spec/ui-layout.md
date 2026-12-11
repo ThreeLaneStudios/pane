@@ -335,6 +335,14 @@ This section did not exist before this PR — the wiki-link create-on-miss behav
 - Unchanged: `hoverSuppressed`, keyboard focus handling, `$sidebarCollapsed`, and NotificationPanel's `left: 52/224` math (#424).
 - **Verification:** `src/routes/page.pinned-menu-pushes-content.test.ts` checks the wiring at source level, since jsdom has no layout and the #3190 ban on width, position, and `elementFromPoint` assertions still applies. No new screenshot baseline is added: the committed baselines are `-webkit-darwin.png` and cannot be produced on Linux. Matt's live check on Home with a job is the acceptance test.
 
+**Correction (#809): one marker for the current page, an icon for pinned.** Matt's ruling (2026-12-11) reverses #771's use of the page marker for the pinned state. Cause: the Menu button carried `class:active` while the menu was pinned, so a pinned menu on Home showed two marked rows, and the marker's highlight band made the menu look heavy.
+
+- **Current page:** a left bar, a teal icon, and a teal label. There is no highlight band behind the row. This applies to the top page rows, and to project and folder rows (which keep the bar and the caret). Category rows are unchanged. Hover keeps its light background.
+- **Menu row:** it is not a page, so it never gets the bar, the band, the teal icon, or the teal label. Its label stays the normal grey in every state.
+- **Menu icon:** three lines when the menu is not pinned, a left double chevron when it is pinned open, drawn in the same grey as the other icons. The icon carries `data-testid="menu-toggle-icon"` and `data-pinned`.
+- Unchanged: the toggle handlers, the hover and pin state machine, `$sidebarMenuOpen`, the push in the #771 correction above, and the button's `aria-label`, `title`, and `aria-expanded`.
+- **Verification:** `src/lib/components/Sidebar.menuMarker.test.ts` checks classes, attributes, and CSS text, not pixels. The six `c65-*-webkit-darwin.png` baselines show Home's old band, so they are regenerated on the `macos-latest` job with `--update-snapshots` after audit, per the baseline rule in `testing.md`, never on a laptop.
+
 ---
 
 ## Composer Textarea Horizontal Overflow (`.message-input`)
