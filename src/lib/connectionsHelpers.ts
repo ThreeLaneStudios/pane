@@ -117,9 +117,11 @@ export function oauthMetaLine(summary: ConnectionSummary, now: Date = new Date()
 export function oauthNeedsReauthBannerBody(summary: ConnectionSummary, now: Date = new Date()): string {
   const expiry = summary.oauth_expires_at;
   const expired = expiry !== null && parseStoredTimestamp(expiry).getTime() <= now.getTime();
+  // Same blank check as the error banner in ConnectionDetail.svelte.
+  const stored = summary.last_error?.trim();
   const reason = expired
     ? `Your ${summary.name} sign-in ended on ${formatDate(expiry)}.`
-    : (summary.last_error ?? `${summary.name} stopped accepting your sign-in.`);
+    : stored || `${summary.name} stopped accepting your sign-in.`;
   return `${reason} Agents can't use ${summary.name} until you sign in again. Your tool choices are kept.`;
 }
 
