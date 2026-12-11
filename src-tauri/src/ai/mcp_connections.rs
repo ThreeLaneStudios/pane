@@ -1426,23 +1426,39 @@ where
     D: FnOnce(String, Option<String>) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
-    discover_tools_after_sign_in_with(db, connection_id, resource, true, discover).await.map(|found| found.is_some())
+    discover_tools_after_sign_in_with(db, connection_id, resource, true, false, discover)
+        .await
+        .map(|outcome| matches!(outcome, SignInDiscovery::Found(_)))
+}
+
+/// What tool discovery right after a sign-in came to.
+enum SignInDiscovery {
+    /// Discovery ran; carries the changed pane_names for the caller to
+    /// fold into `ConnectionRuntimeState`.
+    Found(HashSet<String>),
+    /// Discovery ran and failed; the row is now `error` with its reason.
+    Failed,
+    /// No bearer could be read back, so no request was sent and the row
+    /// was left alone (re-sign-in only, Matt's ruling 7, #811).
+    BearerMissing,
 }
 
 /// The shared body. `is_first_connect` is passed straight to
 /// `upsert_discovered_tools`: `true` for a first sign-in, `false` for a
 /// re-sign-in (#811, Kitteh's audit of #815), whose existing tool rows
 /// must be diffed so a changed tool is flagged as on Test (§41.6,
-/// Refresh). `Ok(None)` means discovery failed and the row is `error`;
-/// `Ok(Some(changed))` carries the changed pane_names for the caller to
-/// fold into `ConnectionRuntimeState`.
+/// Refresh). `refuse_if_bearer_missing` is set by the re-sign-in path
+/// only (Matt's ruling 7, #811): when the stored token cannot be read
+/// back, nothing is sent and the row keeps its status and reason. A
+/// first sign-in passes `false` and is unchanged.
 async fn discover_tools_after_sign_in_with<D, DFut>(
     db: &DbState,
     connection_id: &str,
     resource: &str,
     is_first_connect: bool,
+    refuse_if_bearer_missing: bool,
     discover: D,
-) -> Result<Option<HashSet<String>>, String>
+) -> Result<SignInDiscovery, String>
 where
     D: FnOnce(String, Option<String>) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
@@ -1451,6 +1467,13 @@ where
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
         crate::secrets::value_for_connection(&conn, connection_id)?
     };
+    if refuse_if_bearer_missing && bearer_key.is_none() {
+        eprintln!(
+            "[CONNECTIONS] discover_tools_after_sign_in: no token could be read back for {} after re-sign-in, class=bearer_missing, sent no request, status left unchanged",
+            connection_id
+        );
+        return Ok(SignInDiscovery::BearerMissing);
+    }
     let discovery = match discover(resource.to_string(), bearer_key.clone()).await {
         Ok(d) => d,
         Err(e) => {
@@ -1478,7 +1501,7 @@ where
                 params![reason, connection_id],
             )
             .map_err(|e| format!("discover_tools_after_sign_in: error status update failed: {}", e))?;
-            return Ok(None);
+            return Ok(SignInDiscovery::Failed);
         }
     };
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -1496,7 +1519,7 @@ where
         is_first_connect,
         changed.len()
     );
-    Ok(Some(changed))
+    Ok(SignInDiscovery::Found(changed))
 }
 
 /// Writes discovered tools: insert new ones at the hinted label
@@ -2123,14 +2146,21 @@ where
     // the row. It is not a first connect: the connection already has tool
     // rows, so a changed tool is flagged as on Test (§41.6, Refresh). A
     // failed discovery has already set `error` with its reason, tokens kept.
-    let found = discover_tools_after_sign_in_with(db, connection_id, &url, false, discover_tools).await.map_err(|e| {
+    // A token that cannot be read back sends nothing and leaves the row at
+    // `needs_reauth` with its current reason (Matt's ruling 7).
+    let outcome = discover_tools_after_sign_in_with(db, connection_id, &url, false, true, discover_tools).await.map_err(|e| {
         eprintln!("[CONNECTIONS] connection_reauth_oauth: tool discovery could not run for {} after sign-in: {}", connection_id, e);
         e
     })?;
-    let discovered = found.is_some();
-    let all_changed = match found {
-        Some(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
-        None => HashSet::new(),
+    let discovered = matches!(outcome, SignInDiscovery::Found(_));
+    let status_label = match outcome {
+        SignInDiscovery::Found(_) => "connected",
+        SignInDiscovery::Failed => "error",
+        SignInDiscovery::BearerMissing => "unchanged",
+    };
+    let all_changed = match outcome {
+        SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
+        SignInDiscovery::Failed | SignInDiscovery::BearerMissing => HashSet::new(),
     };
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     if discovered {
@@ -2144,7 +2174,7 @@ where
         "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
         connection_id,
         discovered,
-        if discovered { "connected" } else { "error" },
+        status_label,
         all_changed.len()
     );
     connection_detail_impl(&conn, connection_id, &all_changed).map(|d| d.summary)
