@@ -1415,13 +1415,34 @@ fn refused_after_sign_in_message(name: &str) -> String {
 /// `_via` function in this module already uses, since the production
 /// entry point's own `mcp_transport::discover_with_rmcp` call is
 /// HTTPS-only (`open_guarded_connection`) and would refuse a plain-HTTP
-/// mock server by construction.
+/// mock server by construction. A first sign-in: nothing to diff against.
 async fn discover_tools_after_sign_in_via<D, DFut>(
     db: &DbState,
     connection_id: &str,
     resource: &str,
     discover: D,
 ) -> Result<bool, String>
+where
+    D: FnOnce(String, Option<String>) -> DFut,
+    DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
+{
+    discover_tools_after_sign_in_with(db, connection_id, resource, true, discover).await.map(|found| found.is_some())
+}
+
+/// The shared body. `is_first_connect` is passed straight to
+/// `upsert_discovered_tools`: `true` for a first sign-in, `false` for a
+/// re-sign-in (#811, Kitteh's audit of #815), whose existing tool rows
+/// must be diffed so a changed tool is flagged as on Test (§41.6,
+/// Refresh). `Ok(None)` means discovery failed and the row is `error`;
+/// `Ok(Some(changed))` carries the changed pane_names for the caller to
+/// fold into `ConnectionRuntimeState`.
+async fn discover_tools_after_sign_in_with<D, DFut>(
+    db: &DbState,
+    connection_id: &str,
+    resource: &str,
+    is_first_connect: bool,
+    discover: D,
+) -> Result<Option<HashSet<String>>, String>
 where
     D: FnOnce(String, Option<String>) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
@@ -1457,7 +1478,7 @@ where
                 params![reason, connection_id],
             )
             .map_err(|e| format!("discover_tools_after_sign_in: error status update failed: {}", e))?;
-            return Ok(false);
+            return Ok(None);
         }
     };
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -1466,14 +1487,16 @@ where
         params![discovery.protocol_version, connection_id],
     )
     .map_err(|e| format!("discover_tools_after_sign_in: protocol_version update failed: {}", e))?;
-    upsert_discovered_tools(&conn, connection_id, &discovery.tools, true, bearer_key.as_deref())?;
+    let changed = upsert_discovered_tools(&conn, connection_id, &discovery.tools, is_first_connect, bearer_key.as_deref())?;
     eprintln!(
-        "[CONNECTIONS] discover_tools_after_sign_in: discovered {} tool(s) for {}, protocol_version={:?}",
+        "[CONNECTIONS] discover_tools_after_sign_in: discovered {} tool(s) for {}, protocol_version={:?}, first_connect={}, changed={}",
         discovery.tools.len(),
         connection_id,
-        discovery.protocol_version
+        discovery.protocol_version,
+        is_first_connect,
+        changed.len()
     );
-    Ok(true)
+    Ok(Some(changed))
 }
 
 /// Writes discovered tools: insert new ones at the hinted label
@@ -2047,7 +2070,7 @@ pub async fn connection_reauth_oauth(
 /// `discover_tools_after_sign_in` wraps.
 async fn connection_reauth_oauth_via<F, Fut, DT, DTFut>(
     db: &DbState,
-    _runtime: &ConnectionRuntimeState,
+    runtime: &ConnectionRuntimeState,
     connection_id: &str,
     open_browser: F,
     token_client_override: Option<reqwest::Client>,
@@ -2096,13 +2119,19 @@ where
         return Err(e.user_message(&name));
     }
 
-    // §41.5 v20 (#811): a good re-sign-in runs the same tool discovery as a
-    // first sign-in, then promotes the row. A failed discovery has already
-    // set `error` with its reason, tokens kept.
-    let discovered = discover_tools_after_sign_in_via(db, connection_id, &url, discover_tools).await.map_err(|e| {
+    // §41.5 v20 (#811): a good re-sign-in runs tool discovery, then promotes
+    // the row. It is not a first connect: the connection already has tool
+    // rows, so a changed tool is flagged as on Test (§41.6, Refresh). A
+    // failed discovery has already set `error` with its reason, tokens kept.
+    let found = discover_tools_after_sign_in_with(db, connection_id, &url, false, discover_tools).await.map_err(|e| {
         eprintln!("[CONNECTIONS] connection_reauth_oauth: tool discovery could not run for {} after sign-in: {}", connection_id, e);
         e
     })?;
+    let discovered = found.is_some();
+    let all_changed = match found {
+        Some(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
+        None => HashSet::new(),
+    };
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     if discovered {
         conn.execute(
@@ -2112,12 +2141,13 @@ where
         .map_err(|e| format!("connection_reauth_oauth: update failed: {}", e))?;
     }
     eprintln!(
-        "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}",
+        "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
         connection_id,
         discovered,
-        if discovered { "connected" } else { "error" }
+        if discovered { "connected" } else { "error" },
+        all_changed.len()
     );
-    connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
+    connection_detail_impl(&conn, connection_id, &all_changed).map(|d| d.summary)
 }
 
 // ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────
