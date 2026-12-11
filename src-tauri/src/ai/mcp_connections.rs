@@ -4082,6 +4082,53 @@ mod tests {
         assert!(held.contains("list_projects"), "the changed tool must stay flagged until reviewed");
     }
 
+    /// A keychain that accepts every store and then reads back nothing:
+    /// the re-sign-in's new token is stored, but cannot be read back.
+    struct ForgetfulKeychain;
+
+    impl crate::keychain::KeychainProvider for ForgetfulKeychain {
+        fn store_password(&self, _account: &str, _password: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_password(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn delete_password(&self, _account: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Kitteh's third audit of #815, finding 1, and Matt's ruling 7. Red
+    /// on b630a20: with no bearer to read back, discovery still dialled the
+    /// service with no Authorization header, and its 401 stored the
+    /// "refused Pane's first request" copy, blaming the service for Pane's
+    /// missing token. Now no request is sent and the row is left alone.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_reauth_oauth_via_sends_no_request_when_the_new_token_cannot_be_read_back() {
+        let _kc = KeychainGuard::set_with(Box::new(ForgetfulKeychain));
+        let mut server = mockito::Server::new_async().await;
+        let (db, token_mock) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
+        let discovery_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = discovery_calls.clone();
+
+        let summary = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", complete_the_sign_in, Some(reqwest::Client::new()), move |_addr: String, _bearer: Option<String>| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err(ConnectError::KeyRejected) }
+        })
+        .await
+        .expect("the sign-in itself worked, so the call reports the row, not an error");
+
+        assert!(token_mock.matched_async().await, "the token exchange must actually have happened");
+        assert_eq!(discovery_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no request may be sent without the token");
+        assert_eq!(summary.status, "needs_reauth");
+        let (status, last_error): (String, Option<String>) =
+            db.0.lock().unwrap().query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "needs_reauth");
+        assert_eq!(last_error.as_deref(), Some("Basecamp stopped accepting your sign-in."), "the current reason must be kept");
+        assert!(!last_error.unwrap_or_default().contains("refused Pane's first request"), "the service must not be blamed for Pane's missing token");
+    }
+
     // ── connection_oauth_sign_in_start_via (design screens 4-8, brand new) ──
 
     fn oauth_meta_cimd() -> mcp_transport::OAuthMeta {
