@@ -101,6 +101,14 @@
   let activeTab: 'active' | 'done' = $state('active');
   let confirmDeleteId: string | null = $state(null);
   let runNowInFlight: Set<string> = $state(new Set());
+  // #808: job id to the next_run_at the list showed right after a successful
+  // Run now. The row reads "Starting…" while it is still pending with that
+  // same next_run_at; any other state or time clears it (see isStarting).
+  let startingJobs: Map<string, string | null> = $state(new Map());
+
+  function isStarting(row: ScheduledJobRow): boolean {
+    return row.status === 'pending' && startingJobs.has(row.id) && startingJobs.get(row.id) === row.next_run_at;
+  }
   // C31 (#3128, UI half): a refused Run now (e.g. "Run now is disabled
   // while a run is already in flight") previously only reached
   // console.error — nothing in the DOM changed. Keyed by row id (not a
@@ -311,6 +319,16 @@
     loadError = null;
     try {
       jobs = await api.listScheduledJobs();
+      // #808: drop "Starting…" for any job that is no longer waiting on the
+      // same run time (running, finished, rescheduled, or gone).
+      if (startingJobs.size > 0) {
+        const kept = new Map<string, string | null>();
+        for (const [id, at] of startingJobs) {
+          const r = jobs.find((j) => j.id === id);
+          if (r && r.status === 'pending' && r.next_run_at === at) kept.set(id, at);
+        }
+        if (kept.size !== startingJobs.size) startingJobs = kept;
+      }
     } catch (e) {
       loadError = e instanceof Error ? e.message : String(e);
       console.error('[ScheduledPanel] listScheduledJobs failed:', e);
@@ -373,7 +391,7 @@
 
   async function handleRunNow(e: MouseEvent, row: ScheduledJobRow) {
     e.stopPropagation();
-    if (row.status === 'running' || runNowInFlight.has(row.id)) return;
+    if (row.status === 'running' || runNowInFlight.has(row.id) || isStarting(row)) return;
     runNowInFlight = new Set([...runNowInFlight, row.id]);
     // C31 (#3128, UI half): clear any stale error from a previous refusal
     // before retrying — a fresh attempt shouldn't still show the last one.
@@ -385,6 +403,10 @@
     try {
       await api.runJobNow(row.id);
       await loadJobs();
+      const after = jobs.find((j) => j.id === row.id);
+      if (after && after.status === 'pending') {
+        startingJobs = new Map(startingJobs).set(row.id, after.next_run_at);
+      }
     } catch (e) {
       console.error('[ScheduledPanel] runJobNow failed:', e);
       const next = new Map(runNowError);
@@ -747,6 +769,7 @@
       {#if activeTab === 'active'}
         {#each active as row (row.id)}
           {@const state = rowVisualState(row)}
+          {@const starting = isStarting(row)}
           <div
             class="sc"
             class:k-run={state === 'running'}
@@ -766,8 +789,9 @@
                 {row.title}
                 {#if row.kind === 'once'}<span class="once">Once</span>{/if}
               </span>
-              <span class="st" class:st-run={state === 'running'} class:st-miss={state === 'missed'} class:st-fail={state === 'failed'} class:st-pause={state === 'paused'} class:st-needs={state === 'needs_ok'} class:st-on={state === 'active'}>
-                {#if state === 'running'}Running
+              <span class="st" class:st-run={state === 'running'} class:st-miss={state === 'missed'} class:st-fail={state === 'failed'} class:st-pause={state === 'paused'} class:st-needs={state === 'needs_ok'} class:st-on={state === 'active' && !starting} class:st-starting={starting}>
+                {#if starting}Starting…
+                {:else if state === 'running'}Running
                 {:else if state === 'missed'}Missed {row.missed_count}
                 {:else if state === 'failed'}Failed
                 {:else if state === 'paused'}Paused
@@ -780,7 +804,7 @@
               <span class="dt">·</span>
               <span class="agent-name">{row.agent}</span>
               <span class="acts">
-                <button class="ib" class:off={row.status === 'running' || runNowInFlight.has(row.id)} title="Run now" type="button" disabled={row.status === 'running' || runNowInFlight.has(row.id)} onclick={(e) => handleRunNow(e, row)}>
+                <button class="ib" class:off={row.status === 'running' || runNowInFlight.has(row.id) || starting} title="Run now" type="button" disabled={row.status === 'running' || runNowInFlight.has(row.id) || starting} onclick={(e) => handleRunNow(e, row)}>
                   <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
                 </button>
                 <!-- #3134 C26: Edit — kind IN ('once','recurring') only
@@ -1305,6 +1329,7 @@
   .st-on { background: var(--surface-2); color: var(--fg-3); border: 1px solid var(--border-faint); }
   .st-on i.g { width: 6px; height: 6px; border-radius: 50%; background: var(--status-success); display: inline-block; }
   .st-pause { background: var(--surface-2); color: var(--fg-3); border: 1px solid var(--border-faint); }
+  .st-starting { background: rgba(245, 158, 11, 0.14); color: var(--status-warning); }
   .st-miss { background: rgba(245, 158, 11, 0.14); color: var(--status-warning); }
   /* #553 4d, design frame 7: the amber pill, sentence case. */
   .st-needs {

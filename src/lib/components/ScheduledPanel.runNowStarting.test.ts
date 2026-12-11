@@ -135,13 +135,13 @@ describe('ScheduledPanel: Run now shows Starting until the job runs (#808)', () 
     listScheduledJobsMock.mockResolvedValue([activeRow({ next_run_at: SAME_RUN_AT })]);
     runJobNowMock.mockResolvedValue(undefined);
     const utils = render(ScheduledPanel, {});
-    const btn = await clickRunNow(utils);
+    await clickRunNow(utils);
     await waitFor(() => expect(pillText(utils.container)).toBe('Starting…'));
 
     listScheduledJobsMock.mockResolvedValue([activeRow({ next_run_at: '2026-12-13T10:00:00.000Z' })]);
     chipListeners.forEach((h) => h());
     await waitFor(() => expect(pillText(utils.container)).toBe('Active'));
-    expect(btn.disabled).toBe(false);
+    expect((utils.getAllByTitle('Run now')[0] as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('a rejected click shows the error and never shows Starting', async () => {
