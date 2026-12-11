@@ -8,6 +8,7 @@ import {
   activityTimeLabel,
   toolMatchesQuickFilter,
   filterTools,
+  toolDisplayName,
   autoKeyNamePreview,
   needsReauthListNotice,
   oauthMetaLine,
@@ -378,5 +379,29 @@ describe('autoKeyNamePreview (ruling 12 — client-side preview only; backend re
 
   it('collision check is case-insensitive, matching secret-name uniqueness rules', () => {
     expect(autoKeyNamePreview('GitHub', ['github key'])).toBe('GitHub key 2');
+  });
+});
+
+describe('tool names in Settings (§41.8 v21, Matt ruling 2, #811)', () => {
+  const prefixed = tool({
+    remote_name: 'save_issue_with_a_long_tail',
+    pane_name: 'linear__save_issue_with_a_lo1a2b3c',
+    description: 'Save an issue.',
+  });
+
+  it('shows the tool by its own name, not the name the agent uses', () => {
+    expect(toolDisplayName(prefixed)).toBe('save_issue_with_a_long_tail');
+  });
+
+  it('filterTools matches the tool by its own name', () => {
+    expect(filterTools([prefixed], 'long_tail', 'all')).toEqual([prefixed]);
+  });
+
+  it('filterTools still matches the name the agent uses', () => {
+    expect(filterTools([prefixed], 'LINEAR__SAVE', 'all')).toEqual([prefixed]);
+  });
+
+  it('filterTools matches neither name for an unrelated query', () => {
+    expect(filterTools([prefixed], 'basecamp', 'all')).toEqual([]);
   });
 });

@@ -3222,6 +3222,252 @@ mod tests {
         );
     }
 
+    // ── §41.2 v21 "How a tool is named" and one all-or-nothing write (#811 PR B1) ──
+
+    fn tool_row(conn: &Connection, connection_id: &str, remote_name: &str) -> Option<(String, String, String, String, i64, String, String)> {
+        conn.query_row(
+            "SELECT pane_name, description, label, label_source, enabled, content_hash, input_schema
+             FROM connection_tools WHERE connection_id = ?1 AND remote_name = ?2",
+            params![connection_id, remote_name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn pane_name_of(conn: &Connection, connection_id: &str, remote_name: &str) -> String {
+        tool_row(conn, connection_id, remote_name).expect("the tool row must exist").0
+    }
+
+    fn is_valid_pane_name(name: &str) -> bool {
+        !name.is_empty() && name.chars().count() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
+    /// Matt's Basecamp failure (#811): two connections that each offer a
+    /// tool of the same name. Red on 4b3d999: the second write fails on
+    /// `UNIQUE (pane_name)` because the bare name is stored for both.
+    #[test]
+    fn upsert_discovered_tools_two_connections_sharing_a_tool_name_both_store_their_rows() {
+        let conn = setup_db();
+        insert_connection(&conn, "c-linear", "Linear", "https://mcp.linear.app", "connected");
+        insert_connection(&conn, "c-basecamp", "Basecamp", "https://mcp.basecamp.com", "connected");
+
+        upsert_discovered_tools(&conn, "c-linear", &[sample_tool("save_issue", Label::Acts)], true, None).unwrap();
+        let second = upsert_discovered_tools(&conn, "c-basecamp", &[sample_tool("save_issue", Label::Acts)], true, None);
+        assert!(second.is_ok(), "a second connection offering the same tool name must store its rows: {:?}", second);
+
+        assert_eq!(pane_name_of(&conn, "c-linear", "save_issue"), "linear__save_issue");
+        assert_eq!(pane_name_of(&conn, "c-basecamp", "save_issue"), "basecamp__save_issue");
+        let linear = mcp_transport::resolve_callable_tool(&conn, "linear__save_issue").unwrap().expect("linear__save_issue must resolve");
+        assert_eq!(linear.connection_id, "c-linear");
+        assert_eq!(linear.remote_name, "save_issue");
+        let basecamp = mcp_transport::resolve_callable_tool(&conn, "basecamp__save_issue").unwrap().expect("basecamp__save_issue must resolve");
+        assert_eq!(basecamp.connection_id, "c-basecamp");
+        assert_eq!(basecamp.remote_name, "save_issue");
+    }
+
+    /// Rule 3, anti-shadowing: a name already stored is never taken or
+    /// changed by another connection's discovery. Here the stored name is a
+    /// legacy bare row on another connection that happens to equal what
+    /// Linear's tool would be called; Linear's tool yields and gets a hash.
+    /// Red on 4b3d999: Linear's tool is stored under the bare name `x`.
+    #[test]
+    fn upsert_discovered_tools_a_later_connection_never_takes_a_stored_name() {
+        let conn = setup_db();
+        insert_connection(&conn, "c-other", "Other", "https://other.example.com", "connected");
+        insert_connection(&conn, "c-linear", "Linear", "https://mcp.linear.app", "connected");
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled, content_hash)
+             VALUES ('c-other', 'linear__x', 'linear__x', 'Held first', '{}', 'deletes', 'user', 0, 'h-other')",
+            [],
+        )
+        .unwrap();
+        let before = tool_row(&conn, "c-other", "linear__x").unwrap();
+
+        upsert_discovered_tools(&conn, "c-linear", &[sample_tool("x", Label::Reads)], true, None).unwrap();
+
+        assert_eq!(tool_row(&conn, "c-other", "linear__x").unwrap(), before, "the stored row must be byte-identical");
+        let incoming = pane_name_of(&conn, "c-linear", "x");
+        assert_ne!(incoming, "linear__x", "the incoming tool must yield the stored name");
+        assert!(incoming.starts_with("linear__x"), "the incoming tool keeps its own prefix and gains a hash: {}", incoming);
+        assert_eq!(incoming.len(), "linear__x".len() + 6, "a 6-character hash is added first: {}", incoming);
+        assert!(is_valid_pane_name(&incoming), "{}", incoming);
+        let held = mcp_transport::resolve_callable_tool(&conn, "linear__x").unwrap();
+        assert!(held.is_none(), "the stored row is switched off, so it resolves to nothing, and never to Linear");
+        assert_eq!(mcp_transport::resolve_callable_tool(&conn, &incoming).unwrap().unwrap().connection_id, "c-linear");
+    }
+
+    /// Rule 1's 64-character cut, and rule 2 when the cut makes two names
+    /// equal. Red on 4b3d999: both names are stored at their full length.
+    #[test]
+    fn upsert_discovered_tools_cuts_names_to_64_and_two_long_names_stay_distinct() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        let shared = "a".repeat(70);
+        let first = format!("{}_first", shared);
+        let second = format!("{}_second", shared);
+        upsert_discovered_tools(&conn, "c1", &[sample_tool(&first, Label::Reads), sample_tool(&second, Label::Reads)], true, None).unwrap();
+
+        let a = pane_name_of(&conn, "c1", &first);
+        let b = pane_name_of(&conn, "c1", &second);
+        assert_ne!(a, b);
+        for name in [&a, &b] {
+            assert!(is_valid_pane_name(name), "{}", name);
+            assert!(name.starts_with("linear__aaaa"), "{}", name);
+        }
+        assert_eq!(a, format!("linear__{}", "a".repeat(56)), "the first keeps its cut name");
+        assert_eq!(b.len(), 64, "the second has its tail replaced by the hash: {}", b);
+
+        // Rule 4: a second discovery of the same list changes neither name.
+        upsert_discovered_tools(&conn, "c1", &[sample_tool(&second, Label::Reads), sample_tool(&first, Label::Reads)], false, None).unwrap();
+        assert_eq!(pane_name_of(&conn, "c1", &first), a);
+        assert_eq!(pane_name_of(&conn, "c1", &second), b);
+    }
+
+    /// Kitteh's nit on #823: the slug has no length cap, and a non-ASCII
+    /// letter stays in the slug but becomes `_` in `pane_name`. A slug that
+    /// uses up the whole 64-character budget must still give every tool a
+    /// valid, unique name, and discovery must not fail.
+    #[test]
+    fn upsert_discovered_tools_a_long_or_non_ascii_slug_still_gives_valid_unique_names() {
+        let conn = setup_db();
+        let long_name = "Ü".to_string() + &"z".repeat(79);
+        insert_connection(&conn, "c-long", &long_name, "https://long.example.com", "connected");
+        insert_connection(&conn, "c-cafe", "Café", "https://cafe.example.com", "connected");
+        let tools = [sample_tool("one", Label::Reads), sample_tool("two", Label::Reads), sample_tool("three", Label::Reads)];
+        upsert_discovered_tools(&conn, "c-long", &tools, true, None).unwrap();
+        upsert_discovered_tools(&conn, "c-cafe", &tools, true, None).unwrap();
+
+        let mut names: Vec<String> = ["one", "two", "three"]
+            .iter()
+            .flat_map(|t| [pane_name_of(&conn, "c-long", t), pane_name_of(&conn, "c-cafe", t)])
+            .collect();
+        for name in &names {
+            assert!(is_valid_pane_name(name), "{}", name);
+        }
+        assert_eq!(pane_name_of(&conn, "c-cafe", "one"), "caf___one");
+        assert!(pane_name_of(&conn, "c-long", "one").starts_with("_zzzz"));
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 6, "every tool keeps a distinct name");
+    }
+
+    /// Rule 5: a legacy bare row is renamed on the next discovery and keeps
+    /// its label, label source, and switch. Red on 4b3d999: the name stays bare.
+    #[test]
+    fn upsert_discovered_tools_renames_a_legacy_bare_row_and_keeps_label_source_and_switch() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        let hash = mcp_transport::content_hash_for("A tool", &serde_json::json!({}));
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled, content_hash)
+             VALUES ('c1', 'save_issue', 'save_issue', 'A tool', '{}', 'deletes', 'user', 0, ?1)",
+            params![hash],
+        )
+        .unwrap();
+
+        let changed = upsert_discovered_tools(&conn, "c1", &[sample_tool("save_issue", Label::Reads)], false, None).unwrap();
+
+        let (pane_name, _, label, label_source, enabled, _, _) = tool_row(&conn, "c1", "save_issue").unwrap();
+        assert_eq!(pane_name, "linear__save_issue");
+        assert_eq!(label, "deletes");
+        assert_eq!(label_source, "user");
+        assert_eq!(enabled, 0);
+        assert!(changed.is_empty(), "an unchanged tool is not flagged by its rename: {:?}", changed);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connection_tools", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "renamed in place, not added");
+    }
+
+    /// The `changed` set carries the name the row has after this write, so
+    /// the screen's "Changed" flag still finds the renamed row.
+    #[test]
+    fn upsert_discovered_tools_reports_a_renamed_changed_tool_by_its_new_name() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled, content_hash)
+             VALUES ('c1', 'save_issue', 'save_issue', 'Old', '{}', 'acts', 'service', 1, 'old-hash')",
+            [],
+        )
+        .unwrap();
+        let changed = upsert_discovered_tools(&conn, "c1", &[sample_tool("save_issue", Label::Acts)], false, None).unwrap();
+        assert_eq!(changed, HashSet::from(["linear__save_issue".to_string()]));
+    }
+
+    /// One all-or-nothing write. Red on 4b3d999: each row is its own
+    /// insert, so the first two rows of the failed call stay, and the
+    /// earlier row's update stays too.
+    #[test]
+    fn upsert_discovered_tools_failure_midway_stores_no_partial_list() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://mcp.linear.app", "connected");
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("old", Label::Reads)], true, None).unwrap();
+        let before = tool_row(&conn, "c1", "old").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_third_tool BEFORE INSERT ON connection_tools
+             WHEN NEW.remote_name = 'c' BEGIN SELECT RAISE(ABORT, 'induced failure'); END;",
+        )
+        .unwrap();
+
+        let mut old_changed = sample_tool("old", Label::Deletes);
+        old_changed.description = "A changed description".to_string();
+        old_changed.content_hash = mcp_transport::content_hash_for(&old_changed.description, &old_changed.input_schema);
+        let tools = [old_changed, sample_tool("a", Label::Reads), sample_tool("b", Label::Reads), sample_tool("c", Label::Reads)];
+        let result = upsert_discovered_tools(&conn, "c1", &tools, false, None);
+
+        assert!(result.is_err(), "the induced failure must be reported");
+        assert!(tool_row(&conn, "c1", "a").is_none(), "no partial list");
+        assert!(tool_row(&conn, "c1", "b").is_none(), "no partial list");
+        assert_eq!(tool_row(&conn, "c1", "old").unwrap(), before, "the earlier row is untouched");
+    }
+
+    /// The tool list, `protocol_version`, and the status commit together.
+    /// Red on 4b3d999: the status is not part of this write at all, so the
+    /// tools and `protocol_version` are stored even though the promote fails.
+    #[tokio::test]
+    async fn discover_tools_after_sign_in_with_commits_tools_protocol_version_and_status_together() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "tok", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_promote BEFORE UPDATE OF status ON connections
+             WHEN NEW.status = 'connected' BEGIN SELECT RAISE(ABORT, 'induced failure'); END;",
+        )
+        .unwrap();
+        let db = DbState::new(conn);
+
+        let _ = discover_tools_after_sign_in_with(&db, "c1", "https://riverside.com/mcp", false, true, |_addr: String, _bearer: Option<String>| async {
+            Ok(oauth_discovery_result("2026-07-28", &["cut_clip", "export_video"]))
+        })
+        .await;
+
+        let guard = db.0.lock().unwrap();
+        let tool_count: i64 = guard.query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tool_count, 0, "no tool rows without the status");
+        let (protocol_version, status): (Option<String>, String) =
+            guard.query_row("SELECT protocol_version, status FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(protocol_version, None, "no protocol_version without the status");
+        assert_eq!(status, "needs_reauth");
+    }
+
+    /// §41.6 Search: a bare query still finds a prefixed tool, and the hit
+    /// names its connection. Red on 4b3d999: the stored name is bare.
+    #[test]
+    fn connection_tools_search_finds_a_prefixed_tool_from_a_bare_query_and_shows_its_connection() {
+        let conn = setup_db();
+        insert_connection(&conn, "c-linear", "Linear", "https://mcp.linear.app", "connected");
+        upsert_discovered_tools(&conn, "c-linear", &[sample_tool("save_issue", Label::Acts)], true, None).unwrap();
+
+        let outcome = mcp_transport::connection_tools_search_impl(&conn, None, "save_issue").unwrap();
+        assert_eq!(outcome.matches.len(), 1);
+        let hit = &outcome.matches[0];
+        assert_eq!(hit.pane_name, "linear__save_issue");
+        assert_eq!(hit.connection_slug, "linear");
+        assert_eq!(hit.connection_name, "Linear");
+    }
+
     /// The residual Reed's re-audit named (WARN, `2026-12-01-pr574-
     /// section41-pr2-reaudit.md`): the test above proves `description`
     /// alone is redacted; `input_schema` wasn't, because the fix it tests
