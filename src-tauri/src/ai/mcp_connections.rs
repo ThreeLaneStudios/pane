@@ -1459,6 +1459,25 @@ where
         .map(|outcome| matches!(outcome, SignInDiscovery::Found(_)))
 }
 
+/// §41.5 v21 (#811 PR B2): a local failure right after a good sign-in or
+/// a Test, told apart from a failed request. Scaffolding only in this
+/// commit, so the red tests compile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LocalFailure {
+    ToolListNotSaved,
+    SavedSignInUnreadable,
+}
+
+impl LocalFailure {
+    fn user_message(&self, _name: &str) -> String {
+        unimplemented!("#811 PR B2")
+    }
+}
+
+fn local_failure_log_line(_failure: LocalFailure, _connection_id: &str) -> String {
+    unimplemented!("#811 PR B2")
+}
+
 /// What tool discovery right after a sign-in came to.
 enum SignInDiscovery {
     /// Discovery ran; carries the changed pane_names for the caller to
@@ -2097,6 +2116,26 @@ pub async fn connection_test(
     oauth_refresh: State<'_, mcp_oauth::OAuthRefreshState>,
 ) -> Result<ConnectionSummary, String> {
     eprintln!("[CONNECTIONS] connection_test called with: connection_id={}", connection_id);
+    connection_test_via(db.inner(), runtime.inner(), oauth_refresh.inner(), &connection_id, |addr: String, bearer: Option<String>| async move {
+        mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await
+    })
+    .await
+}
+
+/// Test seam for `connection_test`, same shape as the other `_via`
+/// functions here: production passes the `discover_with_rmcp` closure.
+async fn connection_test_via<D, DFut>(
+    db: &DbState,
+    runtime: &ConnectionRuntimeState,
+    oauth_refresh: &mcp_oauth::OAuthRefreshState,
+    connection_id: &str,
+    discover: D,
+) -> Result<ConnectionSummary, String>
+where
+    D: FnOnce(String, Option<String>) -> DFut,
+    DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
+{
+    let connection_id = connection_id.to_string();
     let (url, name, bearer_key) = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
         let (url, name): (String, String) = conn
@@ -2109,7 +2148,7 @@ pub async fn connection_test(
         (url, name, bearer_key)
     };
 
-    match mcp_transport::discover_with_rmcp(&url, bearer_key.as_deref()).await {
+    match discover(url.clone(), bearer_key.clone()).await {
         Ok(discovery) => {
             let all_changed = {
                 let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -2126,7 +2165,7 @@ pub async fn connection_test(
                 // Design screens 1 & 3's "N tools changed since you connected"
                 // banner: accumulate across refreshes until "Mark as reviewed"
                 // explicitly clears it (ruling 6's in-memory, per-process state).
-                accumulate_changed_tools(&runtime, &connection_id, newly_changed)?
+                accumulate_changed_tools(runtime, &connection_id, newly_changed)?
                 // `conn`'s lock guard is dropped here, at the end of this
                 // block — it must NOT still be held across the `.await`
                 // below (a `std::sync::Mutex` isn't reentrant, and a
@@ -2140,7 +2179,7 @@ pub async fn connection_test(
             // the SAME `OAuthRefreshState` — a no-op for a non-oauth
             // connection (`recheck_endpoints_at_test` returns `Ok(false)`
             // immediately when `read_oauth_meta` finds nothing pinned).
-            if let Err(e) = mcp_oauth::recheck_endpoints_at_test(db.inner(), &oauth_refresh, &connection_id, &name, &url).await {
+            if let Err(e) = mcp_oauth::recheck_endpoints_at_test(db, oauth_refresh, &connection_id, &name, &url).await {
                 eprintln!("[CONNECTIONS] connection_test: ruling 9 re-discovery check failed for {}: {}", connection_id, e);
             }
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -3738,7 +3777,7 @@ mod tests {
         let (protocol_version, status): (Option<String>, String) =
             guard.query_row("SELECT protocol_version, status FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(protocol_version, None, "no protocol_version without the status");
-        assert_eq!(status, "needs_reauth");
+        assert_eq!(status, "error", "§41.5 v21: a failed local save sets error, it never leaves the old status");
     }
 
     /// §41.6 Search: a bare query still finds a prefixed tool, and the hit
@@ -6122,5 +6161,268 @@ mod tests {
         let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
         assert_eq!(rows[0].last_error.as_deref(), Some("Pane couldn't reach this address."));
         assert!(!rows[0].tool_list_unreadable);
+    }
+
+    // ── §41.5 v21, #811 PR B2: a failed local save keeps its own class ──────
+
+    const TOOL_LIST_NOT_SAVED_BASECAMP: &str =
+        "Basecamp signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.";
+    const SAVED_SIGN_IN_UNREADABLE_RIVERSIDE: &str =
+        "Riverside signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
+
+    /// Text that must never reach a stored reason, a returned summary, or a
+    /// screen (scope "Audit fails on"), plus the triggers' own message.
+    const INTERNAL_TEXT: [&str; 7] =
+        ["upsert_discovered_tools", "UNIQUE", "insert failed", "DB lock", "value_for_connection", "induced", "store_discovered_tools"];
+
+    fn assert_no_internal_text(what: &str, text: &str) {
+        for needle in INTERNAL_TEXT {
+            assert!(!text.contains(needle), "{} must not carry internal text {:?}: {}", what, needle, text);
+        }
+    }
+
+    fn status_and_reason(db: &DbState, id: &str) -> (String, Option<String>) {
+        db.0.lock().unwrap().query_row("SELECT status, last_error FROM connections WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    /// A keychain that stores, then fails every read of an entry it holds:
+    /// the sign-in's tokens are stored, but reading them back errors.
+    struct UnreadableAfterStoreKeychain(std::sync::Mutex<HashMap<String, String>>);
+
+    impl crate::keychain::KeychainProvider for UnreadableAfterStoreKeychain {
+        fn store_password(&self, account: &str, password: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert(account.to_string(), password.to_string());
+            Ok(())
+        }
+        fn get_password(&self, account: &str) -> Result<Option<String>, String> {
+            if self.0.lock().unwrap().contains_key(account) {
+                Err("induced keychain read failure".to_string())
+            } else {
+                Ok(None)
+            }
+        }
+        fn delete_password(&self, account: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
+    /// Scope B2 test 1 (#811 item 1 of Matt's trace). Red on f98a8fd: the
+    /// failed tool write returned `Err` with the raw database text and the
+    /// row stayed `needs_reauth` with its old reason.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_reauth_oauth_via_a_failed_local_write_sets_error_with_the_plain_reason() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, token_mock) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
+        db.0.lock().unwrap().execute_batch(ABORT_TOOL_INSERT).unwrap();
+
+        let summary = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", complete_the_sign_in, Some(reqwest::Client::new()), |_addr: String, _bearer: Option<String>| async {
+            Ok(oauth_discovery_result("2026-07-28", &["list_projects"]))
+        })
+        .await
+        .expect("the sign-in worked, so the call reports the row, not an error");
+
+        assert!(token_mock.matched_async().await, "the token exchange must actually have happened");
+        assert_eq!(summary.status, "error");
+        assert_eq!(summary.last_error.as_deref(), Some(TOOL_LIST_NOT_SAVED_BASECAMP));
+        assert!(!summary.tool_list_unreadable, "a failed local save is not an unreadable tool list");
+        assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(TOOL_LIST_NOT_SAVED_BASECAMP.to_string())));
+        let guard = db.0.lock().unwrap();
+        assert_eq!(crate::secrets::value_for_connection(&guard, "c1").unwrap().as_deref(), Some("tok-reauth"), "the new tokens must be kept");
+        let tools: i64 = guard.query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = 'c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tools, 0, "no half list");
+    }
+
+    /// Scope B2 test 2 (#811, the v1.0.94 first sign-in). Red on f98a8fd:
+    /// the failed tool write returned `Err` with the raw database text.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_oauth_sign_in_start_via_signed_with_a_failed_local_write_reports_error_not_err() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        conn.execute_batch(ABORT_TOOL_INSERT).unwrap();
+        let db = DbState::new(conn);
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let runtime = ConnectionRuntimeState::default();
+        let mut server = mockito::Server::new_async().await;
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let mut meta = oauth_meta_cimd();
+        meta.endpoints.token_endpoint = format!("{}/token", server.url());
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &pending,
+            &runtime,
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            |auth_url: String| complete_the_sign_in(auth_url),
+            Some(reqwest::Client::new()),
+            |_addr: String, _bearer: Option<String>| async move { Ok(oauth_discovery_result("2026-07-28", &["list_projects"])) },
+        )
+        .await;
+
+        let connection = match result {
+            Ok(OAuthSignInOutcome::Signed { connection }) => connection,
+            other => panic!("expected Signed with the row in error, got {:?}", other),
+        };
+        assert!(token_mock.matched_async().await);
+        assert_eq!(connection.status, "error");
+        assert_eq!(connection.last_error, Some(TOOL_LIST_NOT_SAVED_BASECAMP.replace("Basecamp", "Riverside")));
+        assert!(!connection.tool_list_unreadable);
+        assert_eq!(connection.tool_count, 0);
+        let guard = db.0.lock().unwrap();
+        assert_eq!(crate::secrets::value_for_connection(&guard, &connection.id).unwrap().as_deref(), Some("tok-1"), "the tokens must be kept");
+    }
+
+    /// Scope B2 test 3. Red on f98a8fd: Test returned `Err` with the raw
+    /// database text and left the status as it was.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_test_a_failed_local_write_sets_error_with_the_plain_reason() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Basecamp", "https://basecamp.example.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Basecamp", "https://basecamp.example.com", "tok-1", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("list_projects", Label::Reads)], true, None).unwrap();
+        let before = tool_row(&conn, "c1", "list_projects").unwrap();
+        conn.execute_batch(ABORT_TOOL_INSERT).unwrap();
+        let db = DbState::new(conn);
+
+        let summary = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+            Ok(oauth_discovery_result("2026-07-28", &["list_projects", "create_todo"]))
+        })
+        .await
+        .expect("a failed local save is reported on the row, not as an error string");
+
+        assert_eq!(summary.status, "error");
+        assert_eq!(summary.last_error.as_deref(), Some(TOOL_LIST_NOT_SAVED_BASECAMP));
+        assert!(!summary.tool_list_unreadable);
+        assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(TOOL_LIST_NOT_SAVED_BASECAMP.to_string())));
+        let guard = db.0.lock().unwrap();
+        assert_eq!(tool_row(&guard, "c1", "list_projects").unwrap(), before, "the earlier tool list is untouched");
+        assert!(tool_row(&guard, "c1", "create_todo").is_none(), "no half list");
+        assert_eq!(crate::secrets::value_for_connection(&guard, "c1").unwrap().as_deref(), Some("tok-1"), "the sign-in is kept");
+    }
+
+    /// Scope B2 test 4. Red on f98a8fd: the raw `Err` carried the database
+    /// text ("insert failed", the trigger's message) to the screen.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_failed_local_write_never_puts_internal_text_in_the_summary_or_reason() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, _token_mock) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
+        db.0.lock().unwrap().execute_batch(ABORT_TOOL_INSERT).unwrap();
+
+        let reauth = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", complete_the_sign_in, Some(reqwest::Client::new()), |_addr: String, _bearer: Option<String>| async {
+            Ok(oauth_discovery_result("2026-07-28", &["list_projects"]))
+        })
+        .await;
+        let returned = match &reauth {
+            Ok(s) => s.last_error.clone().unwrap_or_default(),
+            Err(e) => e.clone(),
+        };
+        assert_no_internal_text("the re-sign-in's returned text", &returned);
+        assert_no_internal_text("the stored reason after re-sign-in", &status_and_reason(&db, "c1").1.unwrap_or_default());
+
+        let test = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+            Ok(oauth_discovery_result("2026-07-28", &["list_projects"]))
+        })
+        .await;
+        let returned = match &test {
+            Ok(s) => s.last_error.clone().unwrap_or_default(),
+            Err(e) => e.clone(),
+        };
+        assert_no_internal_text("Test's returned text", &returned);
+        assert_no_internal_text("the stored reason after Test", &status_and_reason(&db, "c1").1.unwrap_or_default());
+        assert!(reauth.is_ok() && test.is_ok(), "both report the row, never an error string");
+    }
+
+    /// Scope B2 test 5 (#817 items 1 and 3). Red on f98a8fd: the keychain
+    /// read error went back through `?` as raw `value_for_connection` text
+    /// and the row kept its old status. Covers re-sign-in and first sign-in.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn discover_tools_after_sign_in_with_a_keychain_read_error_sets_error_without_calling_discovery() {
+        for (is_first_connect, refuse_if_bearer_missing) in [(false, true), (true, false)] {
+            let _kc = KeychainGuard::set_with(Box::new(UnreadableAfterStoreKeychain(std::sync::Mutex::new(HashMap::new()))));
+            let conn = setup_db();
+            insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+            conn.execute("UPDATE connections SET auth_type = 'oauth', last_error = 'Riverside stopped accepting your sign-in.' WHERE id = 'c1'", []).unwrap();
+            crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "tok", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+            let db = DbState::new(conn);
+
+            let outcome = discover_tools_after_sign_in_with(&db, "c1", "https://riverside.com/mcp", is_first_connect, refuse_if_bearer_missing, discovery_never_runs).await;
+
+            assert!(matches!(outcome, Ok(SignInDiscovery::Failed)), "first_connect={}: must be reported on the row, not as an error string", is_first_connect);
+            assert_eq!(
+                status_and_reason(&db, "c1"),
+                ("error".to_string(), Some(SAVED_SIGN_IN_UNREADABLE_RIVERSIDE.to_string())),
+                "first_connect={}",
+                is_first_connect
+            );
+            let guard = db.0.lock().unwrap();
+            assert!(!connections_list_impl(&guard, None, &HashSet::new()).unwrap()[0].tool_list_unreadable);
+        }
+    }
+
+    /// Scope B2 test 6. The log line itself is not captured by the test
+    /// harness, so this checks the one function that builds it: a fixed
+    /// `[CONNECTIONS]` line with the class label, the connection id, and no
+    /// internal text. Red on f98a8fd: no such class or line existed.
+    #[test]
+    fn a_failed_local_write_is_logged_with_a_class_and_no_internal_text() {
+        let saved = local_failure_log_line(LocalFailure::ToolListNotSaved, "conn-1");
+        let unreadable = local_failure_log_line(LocalFailure::SavedSignInUnreadable, "conn-1");
+        assert!(saved.starts_with("[CONNECTIONS] "), "{}", saved);
+        assert!(saved.contains("class=local_save_failed"), "{}", saved);
+        assert!(unreadable.contains("class=saved_sign_in_unreadable"), "{}", unreadable);
+        for line in [&saved, &unreadable] {
+            assert!(line.contains("conn-1"), "{}", line);
+            assert!(line.contains("status=error"), "{}", line);
+            assert_no_internal_text("the log line", line);
+        }
+        assert_eq!(LocalFailure::ToolListNotSaved.user_message("Basecamp"), TOOL_LIST_NOT_SAVED_BASECAMP);
+        assert_eq!(LocalFailure::SavedSignInUnreadable.user_message("Riverside"), SAVED_SIGN_IN_UNREADABLE_RIVERSIDE);
+        assert_ne!(LocalFailure::ToolListNotSaved.user_message("Basecamp"), ConnectError::ToolListUnreadable.user_message("Basecamp"));
+    }
+
+    /// Kitteh's audit of #827, Should fix 1. A deferred foreign key that no
+    /// row satisfies makes COMMIT itself fail after every write succeeded.
+    /// Red on f98a8fd: the commit failure rolled back the secret row but
+    /// left the new key's keychain entry behind.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn create_connection_rows_a_failed_commit_leaves_no_keychain_entry() {
+        let entries = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let _kc = KeychainGuard::set_with(Box::new(CountingKeychain(entries.clone())));
+        let conn = setup_db();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE commit_probe (connection_id TEXT REFERENCES connections(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_at_commit AFTER INSERT ON connection_tools
+             BEGIN INSERT INTO commit_probe VALUES ('no-such-connection'); END;",
+        )
+        .unwrap();
+
+        assert!(create_linear(&conn, BindPlan::NewKey("lin_api_exampleexample".into())).is_err(), "the failed commit must be reported");
+        assert!(conn.is_autocommit(), "no transaction is left open");
+        assert_eq!(count(&conn, "connections"), 0, "no connections row remains");
+        assert_eq!(count(&conn, "secrets"), 0, "no secret row remains");
+        assert!(entries.lock().unwrap().is_empty(), "no orphan keychain entry remains");
     }
 }
