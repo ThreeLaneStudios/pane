@@ -817,16 +817,44 @@ pub async fn connection_create(
         .await
         .map_err(|e| e.user_message(&name))?;
 
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    if name_taken(&conn, &name, None)? {
-        return Err(format!("A connection named \"{}\" already exists.", name));
-    }
-    let connection_id = Uuid::new_v4().to_string();
-    let slug = unique_slug(&conn, &name)?;
     let auth_type_db = match &key_source {
         KeySource::None => "none",
         _ => "api_key",
     };
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    let connection_id = create_connection_rows(
+        &conn,
+        &name,
+        &url.to_string(),
+        &origin,
+        auth_type_db,
+        bind_after,
+        &discovery,
+        bearer_key.as_deref(),
+    )?;
+
+    connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
+}
+
+/// `connection_create`'s local write, run after discovery's network call
+/// has finished: the connection row, its key, and its tool list. Returns
+/// the new connection's id.
+#[allow(clippy::too_many_arguments)]
+fn create_connection_rows(
+    conn: &Connection,
+    name: &str,
+    url: &str,
+    origin: &str,
+    auth_type_db: &str,
+    bind_after: BindPlan,
+    discovery: &mcp_transport::DiscoveryResult,
+    bearer_key: Option<&str>,
+) -> Result<String, String> {
+    if name_taken(conn, name, None)? {
+        return Err(format!("A connection named \"{}\" already exists.", name));
+    }
+    let connection_id = Uuid::new_v4().to_string();
+    let slug = unique_slug(conn, name)?;
 
     conn.execute(
         "INSERT INTO connections
@@ -838,7 +866,7 @@ pub async fn connection_create(
             connection_id,
             name,
             slug,
-            url.to_string(),
+            url,
             origin,
             auth_type_db,
             mcp_transport::FIXED_AUTH_HEADER,
@@ -851,14 +879,14 @@ pub async fn connection_create(
     match bind_after {
         BindPlan::None => {}
         BindPlan::NewKey(value) => {
-            let secret_name = crate::secrets::generate_unique_secret_name(&conn, &name)?;
+            let secret_name = crate::secrets::generate_unique_secret_name(conn, name)?;
             let secret_id = Uuid::new_v4().to_string();
             if let Err(e) = crate::secrets::bind_secret_to_connection(
-                &conn,
+                conn,
                 &secret_id,
                 &secret_name,
                 &connection_id,
-                &origin,
+                origin,
                 &value,
             ) {
                 let _ = conn.execute("DELETE FROM connections WHERE id = ?1", params![connection_id]);
@@ -874,9 +902,9 @@ pub async fn connection_create(
         }
     }
 
-    upsert_discovered_tools(&conn, &connection_id, &discovery.tools, true, bearer_key.as_deref())?;
+    upsert_discovered_tools(conn, &connection_id, &discovery.tools, true, bearer_key)?;
 
-    connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
+    Ok(connection_id)
 }
 
 enum BindPlan {
@@ -3550,6 +3578,163 @@ mod tests {
         assert!(tool_row(&conn, "c1", "a").is_none(), "no partial list");
         assert!(tool_row(&conn, "c1", "b").is_none(), "no partial list");
         assert_eq!(tool_row(&conn, "c1", "old").unwrap(), before, "the earlier row is untouched");
+    }
+
+    /// A keychain whose entries the test can count, so a failed create can
+    /// be shown to leave no keychain entry behind without the test knowing
+    /// the secret id the create generated.
+    struct CountingKeychain(std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>);
+
+    impl crate::keychain::KeychainProvider for CountingKeychain {
+        fn store_password(&self, account: &str, password: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert(account.to_string(), password.to_string());
+            Ok(())
+        }
+        fn get_password(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(account).cloned())
+        }
+        fn delete_password(&self, account: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
+    fn create_discovery() -> mcp_transport::DiscoveryResult {
+        mcp_transport::DiscoveryResult {
+            tools: vec![sample_tool("save_issue", Label::Acts), sample_tool("list_issues", Label::Reads)],
+            protocol_version: Some("2025-06-18".to_string()),
+        }
+    }
+
+    fn table_count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |r| r.get(0)).unwrap()
+    }
+
+    /// Kitteh's audit of #827, finding 1 (§41.6 Refresh, scope item (c)):
+    /// create is one all-or-nothing write. Red on 58cfbe4: the row was
+    /// inserted `connected` and the key bound before the tool write, so a
+    /// failed tool write left a connected row with no tools, its secret row
+    /// and keychain entry, and a retry with the same name was refused.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn create_connection_rows_a_failed_tool_write_keeps_nothing_and_a_retry_succeeds() {
+        let entries = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let _kc = KeychainGuard::set_with(Box::new(CountingKeychain(entries.clone())));
+        let conn = setup_db();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_tool_insert BEFORE INSERT ON connection_tools
+             BEGIN SELECT RAISE(ABORT, 'induced failure'); END;",
+        )
+        .unwrap();
+
+        let result = create_connection_rows(
+            &conn,
+            "Linear",
+            "https://mcp.linear.app/mcp",
+            "https://mcp.linear.app",
+            "api_key",
+            BindPlan::NewKey("lin_api_exampleexample".to_string()),
+            &create_discovery(),
+            Some("lin_api_exampleexample"),
+        );
+
+        assert!(result.is_err(), "the induced failure must be reported");
+        assert_eq!(table_count(&conn, "connections"), 0, "no connections row remains");
+        assert_eq!(table_count(&conn, "connection_tools"), 0, "no connection_tools rows remain");
+        assert_eq!(table_count(&conn, "secrets"), 0, "no orphan secret row remains");
+        assert!(entries.lock().unwrap().is_empty(), "no orphan keychain entry remains");
+
+        conn.execute_batch("DROP TRIGGER abort_tool_insert;").unwrap();
+        let connection_id = create_connection_rows(
+            &conn,
+            "Linear",
+            "https://mcp.linear.app/mcp",
+            "https://mcp.linear.app",
+            "api_key",
+            BindPlan::NewKey("lin_api_exampleexample".to_string()),
+            &create_discovery(),
+            Some("lin_api_exampleexample"),
+        )
+        .expect("a retry with the same name must succeed");
+        let status: String =
+            conn.query_row("SELECT status FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "connected");
+        assert_eq!(table_count(&conn, "connection_tools"), 2);
+        assert_eq!(table_count(&conn, "secrets"), 1);
+        assert_eq!(entries.lock().unwrap().len(), 1);
+    }
+
+    /// Finding 1, the stored-secret branch: a failed tool write leaves the
+    /// user's own stored secret as it was, unbound, with its keychain entry.
+    /// Red on 58cfbe4: the connected row stayed, with the secret bound to it.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn create_connection_rows_a_failed_tool_write_leaves_a_stored_secret_unbound_and_kept() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "seed", "Seed", "https://seed.example", "connected");
+        crate::secrets::bind_secret_to_connection(&conn, "sec-1", "Linear key", "seed", "https://seed.example", "lin_api_exampleexample")
+            .unwrap();
+        conn.execute("UPDATE secrets SET connection_id = NULL, bound_origin = NULL WHERE id = 'sec-1'", []).unwrap();
+        conn.execute("DELETE FROM connections WHERE id = 'seed'", []).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_tool_insert BEFORE INSERT ON connection_tools
+             BEGIN SELECT RAISE(ABORT, 'induced failure'); END;",
+        )
+        .unwrap();
+
+        let result = create_connection_rows(
+            &conn,
+            "Linear",
+            "https://mcp.linear.app/mcp",
+            "https://mcp.linear.app",
+            "api_key",
+            BindPlan::ExistingSecret("sec-1".to_string()),
+            &create_discovery(),
+            Some("lin_api_exampleexample"),
+        );
+
+        assert!(result.is_err(), "the induced failure must be reported");
+        assert_eq!(table_count(&conn, "connections"), 0, "no connections row remains");
+        assert_eq!(table_count(&conn, "connection_tools"), 0, "no connection_tools rows remain");
+        let (bound, origin): (Option<String>, Option<String>) = conn
+            .query_row("SELECT connection_id, bound_origin FROM secrets WHERE id = 'sec-1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((bound, origin), (None, None), "the stored secret is unbound again");
+        assert!(crate::secrets::test_keychain_entry_exists_for("sec-1"), "the stored secret's value is kept");
+    }
+
+    /// Happy path: create stores the row `connected` with its
+    /// `protocol_version`, its key, and every tool under the slug.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn create_connection_rows_stores_the_row_key_and_tools_together() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        let connection_id = create_connection_rows(
+            &conn,
+            "Linear",
+            "https://mcp.linear.app/mcp",
+            "https://mcp.linear.app",
+            "api_key",
+            BindPlan::NewKey("lin_api_exampleexample".to_string()),
+            &create_discovery(),
+            Some("lin_api_exampleexample"),
+        )
+        .unwrap();
+        let (status, version): (String, Option<String>) = conn
+            .query_row("SELECT status, protocol_version FROM connections WHERE id = ?1", params![connection_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(status, "connected");
+        assert_eq!(version.as_deref(), Some("2025-06-18"));
+        assert!(tool_row(&conn, &connection_id, "save_issue").is_some());
+        let pane_name: String = conn
+            .query_row("SELECT pane_name FROM connection_tools WHERE remote_name = 'save_issue'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pane_name, "linear__save_issue");
+        assert_eq!(table_count(&conn, "secrets"), 1);
     }
 
     /// The tool list, `protocol_version`, and the status commit together.
