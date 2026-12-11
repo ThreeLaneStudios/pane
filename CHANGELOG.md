@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.95] - 2026-12-11
+
 - Connections: "Sign in again" on a sign-in connection now finishes the job. After you sign in, Pane reads the service's tool list and the connection shows as connected, instead of staying on "Sign in again". If the tool list cannot be read, the connection shows as an error, and your sign-in is kept so Test can recover it. Tools whose description changed are marked as changed for you to review, as after a Test. If Pane cannot read your new sign-in back from your system keychain, it sends the service nothing and the connection stays on "Sign in again". (#811)
 - Connections: the "Sign in again" banner says your sign-in ended on a date only when that date has passed. Otherwise it shows the reason Pane stored. (#811)
 - Connections: when a connection shows an error, its detail screen now shows the reason Pane stored instead of always saying Pane couldn't reach the service. If a service signs you in and then refuses Pane's first request, the screen says so and suggests asking the account owner or an administrator to approve the app. (#811)
