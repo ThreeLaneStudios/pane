@@ -1100,6 +1100,7 @@ where
                 )
                 .map_err(|e| format!("connection_oauth_sign_in_start: update failed: {}", e))?;
             }
+            eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: returning Signed for {}, discovered={}", connection_id, discovered);
             let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
             Ok(OAuthSignInOutcome::Signed { connection: summary })
         }
@@ -1400,6 +1401,16 @@ async fn discover_tools_after_sign_in(db: &DbState, connection_id: &str, resourc
     .await
 }
 
+/// §41.5 v20 (Matt's ruling 2, #811), verbatim: the reason stored when a
+/// service answers Pane's first request with 401 or 403 right after a good
+/// sign-in.
+fn refused_after_sign_in_message(name: &str) -> String {
+    format!(
+        "{} signed you in, but then refused Pane's first request. Some services need an account owner or administrator to approve a new app before it can connect. Ask the owner, then try again.",
+        name
+    )
+}
+
 /// Test seam for the function above — same shape every other injectable
 /// `_via` function in this module already uses, since the production
 /// entry point's own `mcp_transport::discover_with_rmcp` call is
@@ -1424,17 +1435,26 @@ where
         Err(e) => {
             // The sign-in just worked, so the service was reached whatever
             // the discovery error was. Say that, and say it is not connected.
+            // A 401 or 403 keeps its own reason (#811); every other class
+            // keeps the tool-list-unreadable reason.
             eprintln!(
-                "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, marking it error with tokens kept: {:?}",
-                connection_id, e
+                "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, class={}, marking it error with tokens kept: {:?}",
+                connection_id,
+                e.log_class(),
+                e
             );
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             let name: String = conn
                 .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
                 .map_err(|e| format!("discover_tools_after_sign_in: name lookup failed: {}", e))?;
+            let reason = if matches!(e, ConnectError::KeyRejected) {
+                refused_after_sign_in_message(&name)
+            } else {
+                ConnectError::ToolListUnreadable.user_message(&name)
+            };
             conn.execute(
                 "UPDATE connections SET status = 'error', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![mcp_transport::ConnectError::ToolListUnreadable.user_message(&name), connection_id],
+                params![reason, connection_id],
             )
             .map_err(|e| format!("discover_tools_after_sign_in: error status update failed: {}", e))?;
             return Ok(false);
@@ -1864,6 +1884,7 @@ pub async fn connection_test(
     runtime: State<'_, ConnectionRuntimeState>,
     oauth_refresh: State<'_, mcp_oauth::OAuthRefreshState>,
 ) -> Result<ConnectionSummary, String> {
+    eprintln!("[CONNECTIONS] connection_test called with: connection_id={}", connection_id);
     let (url, name, bearer_key) = {
         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
         let (url, name): (String, String) = conn
@@ -1913,6 +1934,7 @@ pub async fn connection_test(
         Err(e) => {
             let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             let status = if matches!(e, ConnectError::KeyRejected) { "needs_reauth" } else { "error" };
+            eprintln!("[CONNECTIONS] connection_test: test failed for {}, class={}, setting status={}", connection_id, e.log_class(), status);
             conn.execute(
                 "UPDATE connections SET status = ?1, last_error = ?2, updated_at = datetime('now') WHERE id = ?3",
                 params![status, e.user_message(&name), connection_id],
@@ -2071,7 +2093,27 @@ where
         return Err(e.user_message(&name));
     }
 
+    // §41.5 v20 (#811): a good re-sign-in runs the same tool discovery as a
+    // first sign-in, then promotes the row. A failed discovery has already
+    // set `error` with its reason, tokens kept.
+    let discovered = discover_tools_after_sign_in_via(db, connection_id, &url, discover_tools).await.map_err(|e| {
+        eprintln!("[CONNECTIONS] connection_reauth_oauth: tool discovery could not run for {} after sign-in: {}", connection_id, e);
+        e
+    })?;
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    if discovered {
+        conn.execute(
+            "UPDATE connections SET status = 'connected', last_error = NULL, updated_at = datetime('now') WHERE id = ?1",
+            params![connection_id],
+        )
+        .map_err(|e| format!("connection_reauth_oauth: update failed: {}", e))?;
+    }
+    eprintln!(
+        "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}",
+        connection_id,
+        discovered,
+        if discovered { "connected" } else { "error" }
+    );
     connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
 }
 

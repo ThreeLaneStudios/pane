@@ -2198,6 +2198,10 @@ pub(crate) async fn recheck_endpoints_at_test(
                 rusqlite::params![reason, connection_id],
             )
             .map_err(|e| format!("recheck_endpoints_at_test: update failed: {}", e))?;
+            eprintln!(
+                "[OAUTH] recheck_endpoints_at_test: pinned sign-in endpoints changed for {}, setting status=needs_reauth",
+                connection_id
+            );
             Ok(true)
         }
         Ok(_) => Ok(false),

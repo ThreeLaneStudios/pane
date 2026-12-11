@@ -796,6 +796,21 @@ impl ConnectError {
             ConnectError::Other(msg) => msg.clone(),
         }
     }
+
+    /// A fixed label for `[CONNECTIONS]` log lines (#811): names the class
+    /// of failure, never any text from the service, so it can carry no
+    /// token, code, or secret.
+    pub fn log_class(&self) -> &'static str {
+        match self {
+            ConnectError::Unreachable => "unreachable",
+            ConnectError::TimedOut => "timed_out",
+            ConnectError::KeyRejected => "rejected_401_or_403",
+            ConnectError::NotMcp => "not_mcp",
+            ConnectError::Moved { .. } => "moved",
+            ConnectError::ToolListUnreadable => "tool_list_unreadable",
+            ConnectError::Other(_) => "other",
+        }
+    }
 }
 
 /// The real, authenticated MCP session: `rmcp`'s `StreamableHttpClientTransport`
