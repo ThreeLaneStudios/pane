@@ -839,6 +839,15 @@ pub async fn connection_create(
 /// `connection_create`'s local write, run after discovery's network call
 /// has finished: the connection row, its key, and its tool list. Returns
 /// the new connection's id.
+///
+/// §41.6 Refresh (v21, #811 PR B1, Kitteh's audit of #827 finding 1): one
+/// all-or-nothing write. The row, the local secret row, and the tool rows
+/// commit together; on any failure the transaction rolls back, so no row
+/// stays and a retry with the same name is not refused. The keychain is not
+/// part of the transaction, so a new key's entry, once stored by
+/// `bind_secret_to_connection`, is removed through `secrets.rs` before the
+/// rollback, as a failed bind already removes its own entry. A stored secret
+/// the user picked is only unbound by the rollback; its value is kept.
 #[allow(clippy::too_many_arguments)]
 fn create_connection_rows(
     conn: &Connection,
@@ -850,10 +859,64 @@ fn create_connection_rows(
     discovery: &mcp_transport::DiscoveryResult,
     bearer_key: Option<&str>,
 ) -> Result<String, String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("connection_create: could not start a transaction: {}", e))?;
+    let new_key = matches!(bind_after, BindPlan::NewKey(_));
+    let connection_id = Uuid::new_v4().to_string();
+    let written = write_new_connection_rows(
+        &tx,
+        &connection_id,
+        name,
+        url,
+        origin,
+        auth_type_db,
+        bind_after,
+        discovery,
+        bearer_key,
+    );
+    if let Err(e) = written {
+        eprintln!(
+            "[CONNECTIONS] connection_create: local write failed for {}, nothing kept: {}",
+            connection_id, e
+        );
+        if new_key {
+            if let Err(cleanup_err) = crate::secrets::delete_secret_for_connection(&tx, &connection_id) {
+                eprintln!(
+                    "[CONNECTIONS] connection_create: CRITICAL, the new key's keychain entry for {} could not be removed: {}",
+                    connection_id, cleanup_err
+                );
+            }
+        }
+        return Err(e);
+    }
+    tx.commit().map_err(|e| {
+        eprintln!(
+            "[CONNECTIONS] connection_create: commit failed for {}, nothing kept{}: {}",
+            connection_id,
+            if new_key { ", the new key's keychain entry may remain" } else { "" },
+            e
+        );
+        format!("connection_create: commit failed: {}", e)
+    })?;
+    Ok(connection_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_new_connection_rows(
+    conn: &Connection,
+    connection_id: &str,
+    name: &str,
+    url: &str,
+    origin: &str,
+    auth_type_db: &str,
+    bind_after: BindPlan,
+    discovery: &mcp_transport::DiscoveryResult,
+    bearer_key: Option<&str>,
+) -> Result<(), String> {
     if name_taken(conn, name, None)? {
         return Err(format!("A connection named \"{}\" already exists.", name));
     }
-    let connection_id = Uuid::new_v4().to_string();
     let slug = unique_slug(conn, name)?;
 
     conn.execute(
@@ -879,19 +942,11 @@ fn create_connection_rows(
     match bind_after {
         BindPlan::None => {}
         BindPlan::NewKey(value) => {
+            // A failed bind removes its own keychain entry; the caller's
+            // rollback removes the row inserted above.
             let secret_name = crate::secrets::generate_unique_secret_name(conn, name)?;
             let secret_id = Uuid::new_v4().to_string();
-            if let Err(e) = crate::secrets::bind_secret_to_connection(
-                conn,
-                &secret_id,
-                &secret_name,
-                &connection_id,
-                origin,
-                &value,
-            ) {
-                let _ = conn.execute("DELETE FROM connections WHERE id = ?1", params![connection_id]);
-                return Err(e);
-            }
+            crate::secrets::bind_secret_to_connection(conn, &secret_id, &secret_name, connection_id, origin, &value)?;
         }
         BindPlan::ExistingSecret(secret_id) => {
             conn.execute(
@@ -902,9 +957,10 @@ fn create_connection_rows(
         }
     }
 
-    upsert_discovered_tools(conn, &connection_id, &discovery.tools, true, bearer_key)?;
-
-    Ok(connection_id)
+    // Inside the caller's transaction, so not `upsert_discovered_tools`,
+    // which opens its own.
+    write_discovered_tools(conn, connection_id, &discovery.tools, true, bearer_key)?;
+    Ok(())
 }
 
 enum BindPlan {
@@ -1601,8 +1657,7 @@ fn upsert_discovered_tools(
 
 /// What commits in the same transaction as the tool rows.
 enum AlsoCommit<'a> {
-    /// Only the tool rows: `connection_create` inserts its row already
-    /// `connected`, with its `protocol_version`.
+    /// Only the tool rows (`upsert_discovered_tools`).
     ToolsOnly,
     /// The tool rows, `protocol_version`, and the promote to `connected`
     /// with no stored reason (sign-in, re-sign-in, Test, new key).
