@@ -187,6 +187,58 @@ describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
       "Riverside stopped accepting your sign-in. Agents can't use Riverside until you sign in again. Your tool choices are kept.",
     );
   });
+
+  // #811: the date line is a claim that the sign-in ended, so it only
+  // appears when the stored expiry has passed. Otherwise the stored reason
+  // is shown, never a reason the screen invents.
+  const NOW = new Date('2026-12-11T15:00:00Z');
+
+  it('never says the sign-in ended when the stored expiry is still in the future', () => {
+    const body = oauthNeedsReauthBannerBody(
+      conn({ name: 'Basecamp', auth_type: 'oauth', status: 'needs_reauth', oauth_expires_at: '2026-12-11T20:00:00Z', last_error: null }),
+      NOW,
+    );
+    expect(body).not.toContain('ended');
+    expect(body).toBe(
+      "Basecamp stopped accepting your sign-in. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+    );
+  });
+
+  it('shows the stored reason when the expiry is in the future', () => {
+    const body = oauthNeedsReauthBannerBody(
+      conn({
+        name: 'Basecamp',
+        auth_type: 'oauth',
+        status: 'needs_reauth',
+        oauth_expires_at: '2026-12-11T20:00:00Z',
+        last_error: "Basecamp's sign-in pages changed since you connected. Sign in again to confirm.",
+      }),
+      NOW,
+    );
+    expect(body).toBe(
+      "Basecamp's sign-in pages changed since you connected. Sign in again to confirm. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+    );
+  });
+
+  it('shows the stored reason when no expiry is known', () => {
+    const body = oauthNeedsReauthBannerBody(
+      conn({ name: 'Basecamp', auth_type: 'oauth', status: 'needs_reauth', oauth_expires_at: null, last_error: 'Basecamp refused the sign-in. Nothing was saved.' }),
+      NOW,
+    );
+    expect(body).toBe(
+      "Basecamp refused the sign-in. Nothing was saved. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+    );
+  });
+
+  it('keeps the date line when the stored expiry has passed', () => {
+    const body = oauthNeedsReauthBannerBody(
+      conn({ name: 'Basecamp', auth_type: 'oauth', status: 'needs_reauth', oauth_expires_at: '2026-12-10T12:00:00Z', last_error: 'anything' }),
+      NOW,
+    );
+    expect(body).toBe(
+      "Your Basecamp sign-in ended on Dec 10, 2026. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+    );
+  });
 });
 
 describe('lastUsedLabel', () => {
