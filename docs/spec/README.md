@@ -13,7 +13,7 @@ This directory contains the Pane architecture specification, split into domain-s
 |------|----------|-------------|
 | [core-data-model.md](core-data-model.md) | §1 | Unified entity system: notes, tasks, tags, projects, folders |
 | [file-system.md](file-system.md) | §2, §2A-2D | File structure, lifecycle, deletion, DB safety, write safety, audit |
-| [ui-layout.md](ui-layout.md) | §3 | AI context system, sidebar, cards, editor, chat panel |
+| [ui-layout.md](ui-layout.md) | §3 | AI context system, sidebar (current-page marker is a left bar with no band, pinned Menu shows a chevron icon, #809), cards, editor, chat panel |
 | [ai-integration.md](ai-integration.md) | §4, §4A, §26, Appendix A | Chat, tools, streaming, tool calling, prompt caching, system prompt |
 | [memory-pipeline.md](memory-pipeline.md) | §5 | Memory extraction, synthesis, decay, search scoring |
 | [sync.md](sync.md) | §9, §22B | cr-sqlite, CRDTs, Supabase, Pane Bridge, encryption |
