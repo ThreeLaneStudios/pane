@@ -13,6 +13,7 @@ import {
   openScheduledJobSession,
   jobAwareEmptyStateHint,
   toDatetimeLocalValue,
+  defaultOnceDateTime,
   cronToFrequency,
   type ScheduledJobRow,
 } from './scheduledPanel';
@@ -461,5 +462,34 @@ describe('#3134 C26 — cronToFrequency (the recurring-job inverse formatter, Ru
   it('rejects out-of-range minute/hour values rather than misclassifying them', () => {
     expect(cronToFrequency('99 9 * * *')).toBeNull();
     expect(cronToFrequency('0 99 * * *')).toBeNull();
+  });
+});
+
+
+describe('#846 - defaultOnceDateTime (next full hour for a new Once job)', () => {
+  it('gives the next full hour the same day', () => {
+    expect(defaultOnceDateTime(new Date('2026-12-12T14:20:00Z'), 'UTC')).toEqual({ date: '2026-12-12', time: '15:00' });
+  });
+
+  it('on an exact hour gives the next hour, strictly after now', () => {
+    expect(defaultOnceDateTime(new Date('2026-12-12T14:00:00Z'), 'UTC')).toEqual({ date: '2026-12-12', time: '15:00' });
+  });
+
+  it('rolls to 00:00 the next day at 23:30', () => {
+    expect(defaultOnceDateTime(new Date('2026-12-12T23:30:00Z'), 'UTC')).toEqual({ date: '2026-12-13', time: '00:00' });
+  });
+
+  it('rolls the month and year at the end of December', () => {
+    expect(defaultOnceDateTime(new Date('2026-12-31T23:59:00Z'), 'UTC')).toEqual({ date: '2027-01-01', time: '00:00' });
+  });
+
+  it('uses the given zone, not UTC', () => {
+    // 03:30 UTC is 22:30 the previous day in New York (EST, UTC-5, December).
+    expect(defaultOnceDateTime(new Date('2026-12-12T03:30:00Z'), 'America/New_York')).toEqual({ date: '2026-12-11', time: '23:00' });
+  });
+
+  it('keeps the wall-clock hour in a half-hour zone', () => {
+    // 14:20 UTC is 19:50 in Kolkata (UTC+5:30), so the next full hour is 20:00 there.
+    expect(defaultOnceDateTime(new Date('2026-12-12T14:20:00Z'), 'Asia/Kolkata')).toEqual({ date: '2026-12-12', time: '20:00' });
   });
 });

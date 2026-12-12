@@ -5,7 +5,7 @@
  * `YYYY-MM-DDTHH:MM`.
  */
 
-import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
 
@@ -82,6 +82,14 @@ vi.mock('$lib/api', () => ({
   runJobNow: vi.fn(),
 }));
 
+// #846: pin the clock (Date only). 2026-12-12 14:20 UTC.
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-12T14:20:00Z') });
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 beforeEach(() => {
   listScheduledJobsMock.mockReset().mockResolvedValue([]);
   getAgentsMock.mockReset().mockResolvedValue([{ id: 'agent-brit', name: 'Brit Freed' }]);
@@ -89,7 +97,7 @@ beforeEach(() => {
 });
 
 async function openOnceForm() {
-  const utils = render(ScheduledPanel, {});
+  const utils = render(ScheduledPanel, { props: { editDatetimeTz: 'UTC' } });
   await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
   await fireEvent.click(await waitFor(() => utils.getByText('New job')));
   await waitFor(() => expect(utils.container.querySelector('[data-testid="new-schedule-modal"]')).toBeTruthy());
@@ -106,7 +114,7 @@ describe('#807 - Once takes a date field and a time field', () => {
     expect(container.querySelectorAll('.when input[type="date"]').length).toBe(1);
     expect(container.querySelectorAll('.when input[type="time"]').length).toBe(1);
     expect(container.querySelector('input[type="datetime-local"]')).toBeNull();
-    expect((container.querySelector('.when input[type="time"]') as HTMLInputElement).value).toBe('');
+    expect((container.querySelector('.when input[type="time"]') as HTMLInputElement).value).toBe('15:00');
   });
 
   it('sends runAt as local YYYY-MM-DDTHH:MM from the two fields', async () => {
@@ -121,8 +129,17 @@ describe('#807 - Once takes a date field and a time field', () => {
   it('asks for a date and time when only the date is filled, and does not create', async () => {
     const { container, getByText } = await openOnceForm();
     await fireEvent.input(container.querySelector('.when input[type="date"]') as HTMLInputElement, { target: { value: '2026-12-20' } });
+    // #846: the time now starts filled, so clear it to leave only the date.
+    await fireEvent.input(container.querySelector('.when input[type="time"]') as HTMLInputElement, { target: { value: '' } });
     await fireEvent.click(getByText('Create job'));
     await waitFor(() => expect(getByText('Pick a date and time.')).toBeTruthy());
     expect(createScheduledJobMock).not.toHaveBeenCalled();
+  });
+
+  it('creates at the next full hour when Create is pressed without touching the fields (#846)', async () => {
+    const { getByText } = await openOnceForm();
+    await fireEvent.click(getByText('Create job'));
+    await waitFor(() => expect(createScheduledJobMock).toHaveBeenCalled());
+    expect(createScheduledJobMock.mock.calls[0][0].runAt).toBe('2026-12-12T15:00');
   });
 });

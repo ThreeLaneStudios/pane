@@ -71,6 +71,7 @@
     sortDoneRows,
     visibleDoneRows,
     toDatetimeLocalValue,
+    defaultOnceDateTime,
     cronToFrequency,
     rowVisualState,
     isDueToStart,
@@ -545,8 +546,8 @@
     formFrequency = preset ? (preset.frequency === 'hourly' ? 'hourly' : preset.frequency) : 'daily';
     formTime = preset?.time ?? '09:00';
     // #822: never inherit the Once date/time from the last job edited.
-    formOnceDate = '';
-    formOnceTime = '';
+    // #846: start from a real default (next full hour) so Create works untouched.
+    ({ date: formOnceDate, time: formOnceTime } = defaultOnceDateTime(new Date(), editDatetimeTz));
     formProjectId = 'workspace';
     formAgentId = agentsList[0]?.id ?? '';
     formError = null;
@@ -576,8 +577,8 @@
       formTime = '09:00';
     } else {
       // #822: a recurring edit must not show the last once job's values.
-      formOnceDate = '';
-      formOnceTime = '';
+      // #846: use the real default so switching it to Once saves untouched.
+      ({ date: formOnceDate, time: formOnceTime } = defaultOnceDateTime(new Date(), editDatetimeTz));
       const parsed = row.cron ? cronToFrequency(row.cron) : null;
       if (parsed) {
         formFrequency = parsed.frequency;
