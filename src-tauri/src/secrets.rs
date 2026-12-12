@@ -622,6 +622,12 @@ pub(crate) struct OAuthSecretBlob {
 /// rollback-on-DB-failure shape as `bind_secret_to_connection` — one
 /// function per operation, this is that operation's `oauth`-kind sibling,
 /// not a second ad hoc write path.
+/// #817 PR 7 red stub: refuses nothing yet.
+#[allow(dead_code)]
+pub(crate) fn check_oauth_client_secret(_client_secret: &str) -> Result<(), String> {
+    Ok(())
+}
+
 #[allow(dead_code)] // no production caller until mcp_oauth.rs's registration flow is wired into a Tauri command (piece 4); exercised directly by this file's and mcp_oauth.rs's own tests
 pub(crate) fn bind_oauth_secret_to_connection(
     conn: &Connection,
@@ -1675,6 +1681,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, SAVE_FAILED_ERROR);
         assert!(test_oauth_secret_blob_for("sec-1").is_none(), "the keychain write must be rolled back when the DB insert fails");
+    }
+
+    /// #817 PR 7 (Matt's ruling): `check_oauth_client_secret` is the one
+    /// length rule for an oauth client secret. The bind refuses exactly what
+    /// it refuses, with the same text, so the rule cannot drift.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn check_oauth_client_secret_and_the_bind_refuse_the_same_values() {
+        let _kc = KeychainGuard::set();
+        for (i, value) in ["", "short", "1234567", "  1234567  ", "12345678", "  12345678  "].into_iter().enumerate() {
+            let conn = setup_db();
+            let checked = check_oauth_client_secret(value);
+            let bound = bind_oauth_secret_to_connection(&conn, &format!("sec-{}", i), "x", "conn-1", "https://x.com", value);
+            assert_eq!(checked, bound, "case {}", i);
+        }
+        assert_eq!(check_oauth_client_secret("short"), Err(SHORT_VALUE_ERROR.to_string()));
     }
 
     // ── store_oauth_tokens (ruling 5, PR 3 piece 4) ───────────────────────
