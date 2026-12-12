@@ -1595,7 +1595,8 @@ enum SignInDiscovery {
 /// Refresh). `refuse_if_bearer_missing` is set by the re-sign-in path
 /// only (Matt's ruling 7, #811): when the stored token cannot be read
 /// back, nothing is sent and the row keeps its status and reason. A
-/// first sign-in passes `false` and is unchanged.
+/// first sign-in passes `false`: with no token it also sends nothing, and
+/// sets `error` with the saved-sign-in reason (Matt's Q1, #817).
 async fn discover_tools_after_sign_in_with<D, DFut>(
     db: &DbState,
     connection_id: &str,
@@ -1631,6 +1632,17 @@ where
             connection_id
         );
         return Ok(SignInDiscovery::BearerMissing);
+    }
+    // §41.5 (Matt's Q1, #817): a first sign-in with no token to read back
+    // sends nothing either. It keeps its row and tokens as `error` with the
+    // saved-sign-in reason, so the screen offers Sign in again.
+    if bearer_key.is_none() {
+        eprintln!(
+            "[CONNECTIONS] discover_tools_after_sign_in: no token could be read back for {} after first sign-in, class=bearer_missing, sent no request, setting status=error with the sign-in kept",
+            connection_id
+        );
+        set_error_reason(db, connection_id, &LocalFailure::SavedSignInUnreadable.user_message(&name), "bearer_missing")?;
+        return Ok(SignInDiscovery::Failed);
     }
     let discovery = match discover(resource.to_string(), bearer_key.clone()).await {
         Ok(d) => d,
