@@ -15019,6 +15019,57 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert_eq!(again, snapshot, "a second call changes nothing");
     }
 
+    /// The tick wires the supervisor to every run it starts. A repeating
+    /// run is held inside its model request by the mock, the db lock is
+    /// poisoned while the run holds no lock, then the run is let go: its
+    /// own bookkeeping cannot take the lock and returns without settling.
+    /// The supervisor the tick spawned releases the row: one strike, back
+    /// to `pending`. No timing luck: the mock gate orders every step. Red
+    /// when the tick does not spawn `supervise_job_run`: the row stays
+    /// `running`.
+    #[tokio::test]
+    async fn tick_supervises_its_runs_and_releases_an_unsettled_one() {
+        use std::io::Write as _;
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "ollama", None);
+        seed_due_repeating_833(&conn, "job-tick-supervised-833", "recurring");
+
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let mut server = mockito::Server::new_async().await;
+        let chat_mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| {
+                let _ = gate.lock().unwrap().recv();
+                w.write_all(b"{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}\n")
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        poll_until(|| async { chat_mock.matched_async().await }, "the run must reach its model request").await;
+
+        let poison = db.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poison.lock().unwrap();
+            panic!("#833 test: poison the db lock while the run waits on the model");
+        })
+        .join();
+        assert!(db.is_poisoned(), "the db lock must be poisoned before the run continues");
+        release.send(()).unwrap();
+
+        wait_for_job_to_settle_833(&db, "job-tick-supervised-833").await;
+        let (status, _, _, _, strikes) = job_state_833(&db.lock().unwrap_or_else(|e| e.into_inner()), "job-tick-supervised-833");
+        assert_eq!(status, "pending", "the supervisor returns the unsettled repeating run to pending");
+        assert_eq!(strikes, 1, "the unsettled run counts as one failed strike");
+        chat_mock.assert_async().await;
+    }
+
     /// The launch pass runs the sweep before its first tick: a repeating job
     /// left `running` and due is recovered first, so that same first tick
     /// claims it (its agent has no connection, so the run could not start:
