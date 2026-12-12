@@ -129,6 +129,8 @@ describe('#807 - Once takes a date field and a time field', () => {
   it('asks for a date and time when only the date is filled, and does not create', async () => {
     const { container, getByText } = await openOnceForm();
     await fireEvent.input(container.querySelector('.when input[type="date"]') as HTMLInputElement, { target: { value: '2026-12-20' } });
+    // #846: the time now starts filled, so clear it to leave only the date.
+    await fireEvent.input(container.querySelector('.when input[type="time"]') as HTMLInputElement, { target: { value: '' } });
     await fireEvent.click(getByText('Create job'));
     await waitFor(() => expect(getByText('Pick a date and time.')).toBeTruthy());
     expect(createScheduledJobMock).not.toHaveBeenCalled();
