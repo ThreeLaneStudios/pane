@@ -321,8 +321,7 @@ fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
         let keychain_entry_present = match crate::secrets::value_for_connection(conn, &connection_id) {
             Ok(value) => value.is_some(),
             // Q8 (#817): one unreadable key never fails the whole list; its
-            // row keeps its status. The error text is not logged: it comes
-            // from the stored value's reader.
+            // row keeps its status. No error text is logged.
             Err(_) => {
                 eprintln!("[CONNECTIONS] reconcile_missing_keychain_entries: could not read the key for {}, class=saved_key_unreadable, status left as it is", connection_id);
                 continue;
@@ -802,8 +801,7 @@ pub async fn connection_create(
     .await
 }
 
-/// Test seam for `connection_create`, same shape as `connection_test_via`:
-/// production passes the `discover_with_rmcp` closure.
+/// Test seam for `connection_create`, same shape as `connection_test_via`.
 async fn connection_create_via<D, DFut>(
     db: &DbState,
     name: String,
@@ -1682,9 +1680,8 @@ fn local_failure_summary(db: &DbState, connection_id: &str, name: &str, failure:
     connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
 }
 
-/// §41.5 (Matt's Q3, #817): a create that saved nothing. Logs the class
-/// and the local error text (database or keychain text, never a key) and
-/// returns the plain line.
+/// §41.5 (Matt's Q3, #817): a create or rekey that saved nothing. Logs the
+/// class and the local error text (never a key); returns the plain line.
 fn nothing_saved_line(context: &str, name: &str, detail: &str) -> String {
     eprintln!("[CONNECTIONS] {}: could not save {} on this computer, class=local_save_failed, nothing kept: {}", context, name, detail);
     format!("Pane couldn't save {} on this computer. Nothing was saved. Try again.", name)
@@ -2382,8 +2379,7 @@ where
         // `secret_<id>` account string itself.
         let bearer_key = match crate::secrets::value_for_connection(&conn, &connection_id) {
             Ok(bearer_key) => bearer_key,
-            // §41.5 (#817 item 11): no request without the key. The error
-            // text is not logged: it comes from the stored value's reader.
+            // §41.5 (#817 item 11): no request without the key; no error text logged.
             Err(_) => {
                 drop(conn);
                 let failure = if auth_type == "oauth" { LocalFailure::SavedSignInUnreadable } else { LocalFailure::SavedKeyUnreadable };
@@ -2409,9 +2405,8 @@ where
                 );
                 let newly_changed = match stored {
                     Ok(newly_changed) => newly_changed,
-                    // §41.5 (v21, and #817 for API-key and keyless
-                    // connections): a failed local save is stored as `error`
-                    // with the plain reason for the connection's kind.
+                    // §41.5 (v21, #817): a failed local save is stored as
+                    // `error` with the plain reason for the connection's kind.
                     Err(internal) => {
                         drop(conn);
                         let failure = LocalFailure::tool_list_not_saved_for(&auth_type);
@@ -2459,8 +2454,7 @@ where
     }
 }
 
-/// Test seam for `connection_rebind_key` below, same shape as
-/// `connection_test_via`.
+/// Test seam for `connection_rebind_key` below, as `connection_test_via`.
 async fn connection_rebind_key_via<D, DFut>(
     db: &DbState,
     runtime: &ConnectionRuntimeState,
@@ -2501,15 +2495,14 @@ where
     }
     // One write (§41.6 Refresh, v21): tools, protocol_version, and the
     // promote commit together or not at all.
-    let stored = store_discovered_tools(
+    let newly_changed = match store_discovered_tools(
         &conn,
         &connection_id,
         &discovery.tools,
         false,
         Some(&trimmed),
         AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
-    );
-    let newly_changed = match stored {
+    ) {
         Ok(newly_changed) => newly_changed,
         Err(internal) => {
             drop(conn);
@@ -7083,14 +7076,6 @@ mod tests {
     const KEY_UNREADABLE_LINEAR: &str = "Pane couldn't read Linear's saved key on this computer. Press Test again to try once more.";
     const CREATE_NOT_SAVED_LINEAR: &str = "Pane couldn't save Linear on this computer. Nothing was saved. Try again.";
 
-    /// Item 10's needles on top of `INTERNAL_TEXT`.
-    fn assert_no_internal_text_817(what: &str, text: &str) {
-        assert_no_internal_text(what, text);
-        for needle in ["connection_create", "rebind_key_for_connection", "connection_test", "keychain read failed"] {
-            assert!(!text.contains(needle), "{} must not carry internal text {:?}: {}", what, needle, text);
-        }
-    }
-
     fn linear_discovery() -> mcp_transport::DiscoveryResult {
         mcp_transport::DiscoveryResult {
             tools: vec![sample_tool("save_issue", Label::Acts), sample_tool("list_issues", Label::Reads)],
@@ -7183,12 +7168,11 @@ mod tests {
         crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.example.com", "tok-1", None, crate::secrets::TokenExpiry::Unknown).unwrap();
         let db = DbState::new(conn);
 
-        let result = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+        let summary = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
             panic!("no request may be sent without a readable sign-in")
         })
-        .await;
-
-        let summary = result.expect("an unreadable sign-in is reported on the row");
+        .await
+        .expect("an unreadable sign-in is reported on the row");
         assert_eq!(summary.status, "error");
         assert_eq!(summary.last_error.as_deref(), Some(SAVED_SIGN_IN_UNREADABLE_RIVERSIDE));
     }
@@ -7236,9 +7220,8 @@ mod tests {
         }
     }
 
-    /// Item 10, rekey where the new key itself was not saved: "Your key is
-    /// still saved" would be untrue, so the nothing-saved line is returned
-    /// and the row is left as it was. Red on 3f5ccd4: the keychain's line.
+    /// Item 10, rekey with the new key not saved: "Your key is still saved"
+    /// would be untrue. Red on 3f5ccd4: the keychain's line.
     #[tokio::test]
     #[serial_test::serial(keychain_override)]
     async fn connection_rebind_key_a_new_key_that_was_not_saved_leaves_the_row_and_says_nothing_was_saved() {
@@ -7260,9 +7243,8 @@ mod tests {
         assert_eq!(crate::secrets::value_for_connection(&guard, "c1").unwrap().as_deref(), Some("lin_api_old_key_123"));
     }
 
-    /// Item 10 (Matt's Q3), create. Red on 3f5ccd4: `Err` with the raw
-    /// database text. Nothing is left: no row, no `secrets` row, and no
-    /// keychain entry. The name-taken line is unchanged.
+    /// Item 10 (Matt's Q3), create. Red on 3f5ccd4: the raw database text.
+    /// Nothing is left behind, and the name-taken line is unchanged.
     #[tokio::test]
     #[serial_test::serial(keychain_override)]
     async fn connection_create_a_failed_local_save_keeps_nothing_and_says_nothing_was_saved() {
@@ -7280,7 +7262,8 @@ mod tests {
         let err = create("Linear").await.expect_err("a failed local save is a failed create");
 
         assert_eq!(err, CREATE_NOT_SAVED_LINEAR);
-        assert_no_internal_text_817("the create's returned text", &err);
+        assert_no_internal_text("the create's returned text", &err);
+        assert!(!err.contains("connection_create"), "{}", err);
         {
             let guard = db.0.lock().unwrap();
             assert_eq!((count(&guard, "connections"), count(&guard, "secrets"), count(&guard, "connection_tools")), (0, 0, 0));
