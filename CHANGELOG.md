@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.96] - 2026-12-11
+
 - Jobs: the number in the Jobs header now matches what the Active and Done tabs show, instead of also counting deleted jobs. (#773)
 - Jobs: in New job, a one-time job now has a separate time field next to the date, so you can set the time as well as the day. (#807)
 - Jobs: clicking Run now shows "Starting…" on the job right away and locks the button until the job is running. On the Allow card, Run job again now changes to "Running again now" after you click it, so it is clear it worked. (#808)
