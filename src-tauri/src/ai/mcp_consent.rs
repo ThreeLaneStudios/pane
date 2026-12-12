@@ -21,7 +21,7 @@
 //! test in `mcp_connections.rs` pins that no tool-dispatch file names them
 //! or the functions behind them.
 
-use crate::ai::scheduler::{RunOnceMoreOutcome, RUN_ONCE_MORE_KINDS};
+use crate::ai::scheduler::{RunOnceMoreOutcome, SchedulerWake, RUN_ONCE_MORE_KINDS};
 use crate::database::DbState;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -724,11 +724,16 @@ pub fn consent_request_dismiss<R: tauri::Runtime>(
 }
 
 /// "Run job again" (§41.9). Frontend-invoked only.
+///
+/// #820: when the job was started (not `StillRunning`), it wakes the
+/// scheduler tick after the update so the job starts at once. A refused
+/// click or a job that is still running wakes nothing.
 #[tauri::command]
 pub fn consent_run_job_again<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     request_id: String,
     db: State<'_, DbState>,
+    wake: State<'_, SchedulerWake>,
 ) -> Result<RunOnceMoreOutcome, String> {
     eprintln!("[CONSENT] consent_run_job_again: request={}", request_id);
     let (connection_id, outcome) = {
@@ -739,6 +744,9 @@ pub fn consent_run_job_again<R: tauri::Runtime>(
         })?
     };
     emit_consent_changed(&app, &request_id, &connection_id);
+    if outcome == RunOnceMoreOutcome::Started {
+        wake.signal(&format!("consent_run_job_again request={}", request_id));
+    }
     Ok(outcome)
 }
 
@@ -984,6 +992,7 @@ mod tests {
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app with notification plugin must build");
         app.manage(DbState::new(conn));
+        app.manage(SchedulerWake::new());
         app
     }
 
@@ -1210,7 +1219,8 @@ mod tests {
         conn.execute("UPDATE agent_jobs SET archived_at = datetime('now') WHERE id = 'job-1'", []).unwrap();
         let id = allowed(&conn, "job-1", "run-1");
         let app = app_with(conn);
-        let outcome = consent_run_job_again(app.handle().clone(), id, app.state::<DbState>()).expect("run job again succeeds");
+        let outcome = consent_run_job_again(app.handle().clone(), id, app.state::<DbState>(), app.state::<SchedulerWake>())
+            .expect("run job again succeeds");
         assert_eq!(outcome, RunOnceMoreOutcome::Started);
         with_conn(&app, |c| {
             let (status, _, due) = job_row(c, "job-1");
@@ -1219,6 +1229,37 @@ mod tests {
             let archived: Option<String> = c.query_row("SELECT archived_at FROM agent_jobs WHERE id = 'job-1'", [], |r| r.get(0)).unwrap();
             assert_eq!(archived, None, "and back out of the archive");
         });
+    }
+
+    /// #820: Run job again wakes the scheduler tick only when it started
+    /// the job. A job that is still running, or a request that is not
+    /// allowed, leaves no wake. Through the real command.
+    ///
+    /// Red on the no-op wake: the started job leaves no wake either.
+    #[test]
+    fn consent_run_job_again_wakes_the_tick_only_when_started_820() {
+        let conn = setup_db();
+        seed_job(&conn, "job-running", "recurring", "running", "Still going");
+        seed_job(&conn, "job-done", "once", "done", "Morning brief");
+        let still_running = allowed(&conn, "job-running", "run-1");
+        let not_allowed = request(&conn, "run-2", "job-done", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        dismiss_consent_request(&conn, &not_allowed).unwrap();
+        let started = allowed(&conn, "job-done", "run-3");
+        let app = app_with(conn);
+        let wake = app.state::<SchedulerWake>().inner().clone();
+
+        let outcome = consent_run_job_again(app.handle().clone(), still_running, app.state::<DbState>(), app.state::<SchedulerWake>())
+            .expect("a running job is not an error");
+        assert_eq!(outcome, RunOnceMoreOutcome::StillRunning);
+        assert!(!wake.take_pending_signal(), "StillRunning must not wake the tick");
+
+        assert!(consent_run_job_again(app.handle().clone(), not_allowed, app.state::<DbState>(), app.state::<SchedulerWake>()).is_err());
+        assert!(!wake.take_pending_signal(), "a refused Run job again must not wake the tick");
+
+        let outcome = consent_run_job_again(app.handle().clone(), started, app.state::<DbState>(), app.state::<SchedulerWake>())
+            .expect("run job again succeeds");
+        assert_eq!(outcome, RunOnceMoreOutcome::Started);
+        assert!(wake.take_pending_signal(), "Run job again that started the job must wake the tick");
     }
 
     /// A recurring job gets the same update "Run now" makes.

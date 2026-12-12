@@ -73,6 +73,7 @@
     toDatetimeLocalValue,
     cronToFrequency,
     rowVisualState,
+    isDueToStart,
     formatNextRun,
     formatLastRun,
     openScheduledJobSession,
@@ -104,10 +105,12 @@
   // #808: job id to the next_run_at the list showed right after a successful
   // Run now. The row reads "Starting…" while it is still pending with that
   // same next_run_at; any other state or time clears it (see isStarting).
+  // #820: and only while that time is already due (isDueToStart), so a
+  // repeating job the tick claimed before the reload never sticks.
   let startingJobs: Map<string, string | null> = $state(new Map());
 
   function isStarting(row: ScheduledJobRow): boolean {
-    return row.status === 'pending' && rowVisualState(row) !== 'needs_ok' && startingJobs.has(row.id) && startingJobs.get(row.id) === row.next_run_at;
+    return isDueToStart(row) && rowVisualState(row) !== 'needs_ok' && startingJobs.has(row.id) && startingJobs.get(row.id) === row.next_run_at;
   }
   // C31 (#3128, UI half): a refused Run now (e.g. "Run now is disabled
   // while a run is already in flight") previously only reached
@@ -325,7 +328,7 @@
         const kept = new Map<string, string | null>();
         for (const [id, at] of startingJobs) {
           const r = jobs.find((j) => j.id === id);
-          if (r && r.status === 'pending' && r.next_run_at === at) kept.set(id, at);
+          if (r && isDueToStart(r) && r.next_run_at === at) kept.set(id, at);
         }
         if (kept.size !== startingJobs.size) startingJobs = kept;
       }
@@ -404,7 +407,7 @@
       await api.runJobNow(row.id);
       await loadJobs();
       const after = jobs.find((j) => j.id === row.id);
-      if (after && after.status === 'pending') {
+      if (after && isDueToStart(after)) {
         startingJobs = new Map(startingJobs).set(row.id, after.next_run_at);
       }
     } catch (e) {
