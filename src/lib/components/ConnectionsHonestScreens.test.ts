@@ -19,6 +19,9 @@ const mocks = vi.hoisted(() => ({
   connectionOauthSignInStart: vi.fn(),
   connectionDetail: vi.fn(),
   connectionReauthOauth: vi.fn(),
+  connectionCreate: vi.fn(),
+  connectionTest: vi.fn(),
+  connectionRebindKey: vi.fn(),
 }));
 
 vi.mock('$lib/api', async (importOriginal) => {
@@ -240,5 +243,56 @@ describe('connection detail, banner wording (#817)', () => {
     expect(detailSource.match(/Agents can't use it until a test succeeds\. Your key and tool choices are still saved\./g)?.length).toBe(3);
     expect(detailSource).toContain("The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are still saved.");
     expect(detailSource).not.toMatch(/(is|are) kept/);
+  });
+});
+
+// #817 PR 3 (items 10 and 11): API-key and keyless connections show the
+// approved plain lines (Matt's Q2 and Q3), never internal text.
+const KEY_NOT_SAVED_REASON = "Pane couldn't save Linear's tool list on this computer. Your key is still saved. Press Test again to try once more.";
+const CREATE_NOT_SAVED = "Pane couldn't save Linear on this computer. Nothing was saved. Try again.";
+
+describe('API-key connections, a failed local save (#817)', () => {
+  it('reloads after a Test that fails, so the banner shows the stored status and reason', async () => {
+    const before = summary({ auth_type: 'api_key', oauth_signed_in_at: null });
+    const after = summary({ auth_type: 'api_key', oauth_signed_in_at: null, status: 'error', last_error: KEY_NOT_SAVED_REASON });
+    mocks.connectionDetail.mockResolvedValueOnce(detailOf(before)).mockResolvedValue(detailOf(after));
+    mocks.connectionTest.mockRejectedValue(new Error('Linear could not be shown.'));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+
+    await fireEvent.click(await view.findByTestId('test-btn'));
+
+    const banner = await view.findByTestId('error-banner');
+    expect(mocks.connectionDetail).toHaveBeenCalledTimes(2);
+    expect(banner.textContent).toContain(KEY_NOT_SAVED_REASON);
+  });
+
+  it('closes the Re-enter key dialog and shows the stored reason when the new key is saved but the tool list is not', async () => {
+    const before = summary({ auth_type: 'api_key', oauth_signed_in_at: null, status: 'needs_reauth' });
+    const after = summary({ auth_type: 'api_key', oauth_signed_in_at: null, status: 'error', last_error: KEY_NOT_SAVED_REASON });
+    mocks.connectionDetail.mockResolvedValueOnce(detailOf(before)).mockResolvedValue(detailOf(after));
+    mocks.connectionRebindKey.mockResolvedValue(after);
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    await fireEvent.click(await view.findByTestId('reenter-key-btn'));
+    await fireEvent.input(view.getByTestId('reenter-key-input'), { target: { value: 'lin_api_new_key_456' } });
+
+    await fireEvent.click(view.getByTestId('reenter-key-save-btn'));
+
+    expect((await view.findByTestId('error-banner')).textContent).toContain(KEY_NOT_SAVED_REASON);
+    expect(view.queryByTestId('reenter-key-dialog')).toBeNull();
+  });
+
+  it('shows the create line on the key step when a create saves nothing', async () => {
+    mocks.connectionCheckNameAndAddress.mockResolvedValue(undefined);
+    mocks.connectionProbeAddress.mockResolvedValue('ApiKeyRequired');
+    mocks.connectionCreate.mockRejectedValue(CREATE_NOT_SAVED);
+    const view = render(AddConnectionFlow, { props: { existingNames: [], unboundSecrets: [], onDone: vi.fn(), onCancel: vi.fn() } });
+    await fireEvent.input(view.getByTestId('add-connection-name-input'), { target: { value: 'Linear' } });
+    await fireEvent.input(view.getByTestId('add-connection-address-input'), { target: { value: 'https://mcp.linear.app/mcp' } });
+    await fireEvent.click(view.getByTestId('add-connection-continue-btn'));
+    await fireEvent.input(await view.findByTestId('add-connection-key-input'), { target: { value: 'lin_api_exampleexample' } });
+
+    await fireEvent.click(view.getByTestId('add-connection-save-btn'));
+
+    expect((await view.findByTestId('add-connection-key-error')).textContent).toBe(CREATE_NOT_SAVED);
   });
 });
