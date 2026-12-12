@@ -9167,6 +9167,25 @@ mod scheduler_v2_tests {
         }
     }
 
+    /// #833: wait until a dispatched job's row has left `running`, so its
+    /// detached run has made its requests before the test returns and its
+    /// pooled mockito server is handed to another test. Reads through a
+    /// poisoned lock too.
+    async fn wait_for_job_to_settle_833(db: &Arc<Mutex<DbConn>>, job_id: &str) {
+        poll_until(
+            || async {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                let status: Option<String> = conn
+                    .query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0))
+                    .optional()
+                    .unwrap();
+                status.is_some_and(|s| s != "running")
+            },
+            "the dispatched job must leave 'running' before the test ends",
+        )
+        .await;
+    }
+
     /// #3050 PR 6: `dispatch_oc_job` gained an `app: AppHandle<R>` parameter
     /// (needed to emit `pane-chip-changed`/`job_failed` notifications at its
     /// own status-write sites) — this helper gives every pre-existing test
@@ -9922,11 +9941,14 @@ mod scheduler_v2_tests {
             .expect(1)
             .create_async()
             .await;
-        let _chat_mock = server
+        // #833: the run's POST must land on this test's own mock before the
+        // test returns (see `test_claim_job_pending_to_running_fires_chip_changed_running`).
+        let chat_mock = server
             .mock("POST", "/v1/chat/completions")
             .with_status(200)
             .with_header("content-type", "text/event-stream")
             .with_body("data: {\"choices\":[{\"delta\":{\"content\":\"Job done.\"}}]}\n\ndata: [DONE]\n\n")
+            .expect(1)
             .create_async()
             .await;
 
@@ -9954,7 +9976,8 @@ mod scheduler_v2_tests {
         .await;
 
         baseline_mock.assert_async().await;
-        let _ = job_id;
+        wait_for_job_to_settle_833(&db, &job_id).await;
+        chat_mock.assert_async().await;
     }
 
     // --- C9 (#3120 PR 2) --- unique OC session label per job firing
@@ -10044,6 +10067,7 @@ mod scheduler_v2_tests {
         assert!(hit.is_some(), "a claimed (pending→running) job must fire pane-chip-changed with status=running — got: {:?}", events);
         assert_eq!(hit.unwrap()["session_id"], origin_sid, "the chip target must be the originating chat (origin_session_id), same fallback every other emit site uses");
 
+        wait_for_job_to_settle_833(&db, "job-claim-running").await;
         chat_mock.assert_async().await;
     }
 
