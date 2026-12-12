@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Connections: if a service signs you in but Pane cannot find the new sign-in on this computer, Pane no longer contacts the service without it and then says the service refused. The connection shows an error saying Pane could not read the sign-in back from your system keychain, keeps the connection, and offers Sign in again. Pane's log now records sign-in failures by kind only, never the service's own reply or any part of a saved sign-in, and notes when Test or a new key sets a connection to connected. (#817)
+
 ## [1.0.97] - 2026-12-12
 
 - Connections: some messages now read more clearly. "Your sign-in is kept" and "Your tool choices are kept" now say "still saved", and the message for a sign-in Pane cannot read back now says it could not read it from your system keychain and asks you to press Sign in again. (#817)

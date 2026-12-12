@@ -1113,7 +1113,7 @@ where
             meta
         }
         Err(e) => {
-            eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: discovery failed for {}: {:?}", name, e);
+            eprintln!("{}", oauth_discovery_failure_log_line(&name, &e));
             let msg = e.user_message(&name);
             clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
             connection_delete_impl(db, &connection_id).await?;
@@ -1159,7 +1159,7 @@ where
         // screen 7 continues against the same row, hidden the whole time.
         Ok(mcp_oauth::NewOAuthSignInOutcome::RequiresPastedClientId) => Ok(OAuthSignInOutcome::RequiresPastedClientId { connection_id }),
         Err(e) => {
-            eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: sign-in failed for {}: {:?}", name, e);
+            eprintln!("{}", sign_in_failure_log_line("connection_oauth_sign_in_start", &name, &e));
             let msg = e.user_message(&name);
             clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
             connection_delete_impl(db, &connection_id).await?;
@@ -1353,10 +1353,7 @@ where
     pending.clear();
 
     if let Err(e) = result {
-        eprintln!(
-            "[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: sign-in failed for {}: {:?}",
-            connection_id, e
-        );
+        eprintln!("{}", sign_in_failure_log_line("connection_oauth_sign_in_submit_pasted_client_id", connection_id, &e));
         let msg = e.user_message(&name);
         if e.is_retryable_client_id_rejection() {
             // Ruling 1 (#553, Matt, 2026-12-03): a rejected or mistyped
@@ -1526,6 +1523,63 @@ fn local_failure_log_line(failure: LocalFailure, connection_id: &str, detail: Op
     )
 }
 
+/// §41.5 (#817 item 6): the line logged when a Test or a new key succeeds
+/// and the connection is set to `status`.
+fn status_change_log_line(connection_id: &str, status: &str) -> String {
+    format!("[CONNECTIONS] status change for {}, class=status_change, status={}", connection_id, status)
+}
+
+/// The log line for a tool discovery that failed right after a sign-in.
+/// §41.5 (#817 item 7): the class only. The error's own text can carry the
+/// service's reply.
+fn sign_in_discovery_failure_log_line(connection_id: &str, e: &ConnectError) -> String {
+    format!(
+        "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, class={}, marking it error with tokens kept",
+        connection_id,
+        e.log_class()
+    )
+}
+
+/// The class label of a failed sign-in, for the log. No variant's text is
+/// used: `Refused` carries the service's callback text.
+fn sign_in_error_log_class(e: &mcp_oauth::SignInError) -> &'static str {
+    use mcp_oauth::SignInError;
+    match e {
+        SignInError::TimedOut => "timed_out",
+        SignInError::Cancelled => "cancelled",
+        SignInError::Refused(_) => "refused",
+        SignInError::BrowserCouldNotOpen => "browser_could_not_open",
+        SignInError::ReplyMismatch => "reply_mismatch",
+        SignInError::Other(_) => "other",
+        SignInError::ClientIdRejected(_) => "client_id_rejected",
+    }
+}
+
+/// The log line for a sign-in that failed. `context` names the caller.
+fn sign_in_failure_log_line(context: &str, subject: &str, e: &mcp_oauth::SignInError) -> String {
+    format!("[CONNECTIONS] {}: sign-in failed for {}, class={}", context, subject, sign_in_error_log_class(e))
+}
+
+/// The class label of a failed sign-in details discovery, for the log.
+fn oauth_discovery_error_log_class(e: &mcp_transport::OAuthDiscoveryError) -> &'static str {
+    use mcp_transport::OAuthDiscoveryError as E;
+    match e {
+        E::Blocked(_) => "blocked",
+        E::PrmUnreachable(_) => "prm_unreachable",
+        E::PrmMalformed(_) => "prm_malformed",
+        E::PrmNoAuthorizationServers => "prm_no_authorization_servers",
+        E::AsMetadataUnreachable(_) => "as_metadata_unreachable",
+        E::AsMetadataMalformed(_) => "as_metadata_malformed",
+        E::AsMetadataMissingPkceSupport => "as_metadata_missing_pkce_support",
+    }
+}
+
+/// The log line for a sign-in details discovery (the service's sign-in
+/// metadata) that failed before a sign-in started.
+fn oauth_discovery_failure_log_line(name: &str, e: &mcp_transport::OAuthDiscoveryError) -> String {
+    format!("[CONNECTIONS] connection_oauth_sign_in_start: discovery failed for {}, class={}", name, oauth_discovery_error_log_class(e))
+}
+
 /// Sets `error` with `reason`. If that write fails too, the reason is
 /// returned as the error text, so the screen still gets the plain reason
 /// and never database text.
@@ -1571,7 +1625,8 @@ enum SignInDiscovery {
 /// Refresh). `refuse_if_bearer_missing` is set by the re-sign-in path
 /// only (Matt's ruling 7, #811): when the stored token cannot be read
 /// back, nothing is sent and the row keeps its status and reason. A
-/// first sign-in passes `false` and is unchanged.
+/// first sign-in passes `false`: with no token it also sends nothing, and
+/// sets `error` with the saved-sign-in reason (Matt's Q1, #817).
 async fn discover_tools_after_sign_in_with<D, DFut>(
     db: &DbState,
     connection_id: &str,
@@ -1608,6 +1663,17 @@ where
         );
         return Ok(SignInDiscovery::BearerMissing);
     }
+    // §41.5 (Matt's Q1, #817): a first sign-in with no token to read back
+    // sends nothing either. It keeps its row and tokens as `error` with the
+    // saved-sign-in reason, so the screen offers Sign in again.
+    if bearer_key.is_none() {
+        eprintln!(
+            "[CONNECTIONS] discover_tools_after_sign_in: no token could be read back for {} after first sign-in, class=bearer_missing, sent no request, setting status=error with the sign-in kept",
+            connection_id
+        );
+        set_error_reason(db, connection_id, &LocalFailure::SavedSignInUnreadable.user_message(&name), "bearer_missing")?;
+        return Ok(SignInDiscovery::Failed);
+    }
     let discovery = match discover(resource.to_string(), bearer_key.clone()).await {
         Ok(d) => d,
         Err(e) => {
@@ -1615,12 +1681,7 @@ where
             // the discovery error was. Say that, and say it is not connected.
             // A 401 or 403 keeps its own reason (#811); every other class
             // keeps the tool-list-unreadable reason.
-            eprintln!(
-                "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, class={}, marking it error with tokens kept: {:?}",
-                connection_id,
-                e.log_class(),
-                e
-            );
+            eprintln!("{}", sign_in_discovery_failure_log_line(connection_id, &e));
             let reason = if matches!(e, ConnectError::KeyRejected) {
                 refused_after_sign_in_message(&name)
             } else {
@@ -2267,6 +2328,7 @@ where
                         return connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary);
                     }
                 };
+                eprintln!("{}", status_change_log_line(&connection_id, "connected"));
                 // Design screens 1 & 3's "N tools changed since you connected"
                 // banner: accumulate across refreshes until "Mark as reviewed"
                 // explicitly clears it (ruling 6's in-memory, per-process state).
@@ -2353,6 +2415,7 @@ pub async fn connection_rebind_key(
         Some(&trimmed),
         AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
     )?;
+    eprintln!("{}", status_change_log_line(&connection_id, "connected"));
     let all_changed = accumulate_changed_tools(&runtime, &connection_id, newly_changed)?;
     connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
 }
@@ -2457,7 +2520,7 @@ where
     };
 
     if let Err(e) = result {
-        eprintln!("[CONNECTIONS] connection_reauth_oauth: sign-in failed for {}: {:?}", connection_id, e);
+        eprintln!("{}", sign_in_failure_log_line("connection_reauth_oauth", connection_id, &e));
         // Finding 1 of Kitteh's audit of #830: if the status cannot be
         // stored, the plain sign-in reason still goes back, as in
         // `set_error_reason`; the database text is logged only.
@@ -2833,6 +2896,7 @@ mod tests {
     /// Mutation: make the INSERT in that function write `jobs_may_act = 1`,
     /// this reddens.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn oauth_sign_in_creation_path_leaves_jobs_may_act_off() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -3876,6 +3940,7 @@ mod tests {
     /// Red on 4b3d999: the status is not part of this write at all, so the
     /// tools and `protocol_version` are stored even though the promote fails.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_with_commits_tools_protocol_version_and_status_together() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -4660,6 +4725,7 @@ mod tests {
     /// ever called, so it is NOT blocked by this gap.
 
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_reauth_oauth_via_writes_needs_reauth_and_last_error_when_the_service_refuses() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -4957,6 +5023,7 @@ mod tests {
     /// secret, so this also proves a secret-less registration doesn't
     /// somehow still leave a stray row), no keychain entry.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_start_via_rolls_back_fully_when_the_service_refuses() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5056,6 +5123,7 @@ mod tests {
     /// `connection_oauth_sign_in_start_via` and re-running this test,
     /// which reproduced exactly that error and was reverted after.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_start_via_clears_an_abandoned_same_name_row_before_inserting() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5102,6 +5170,7 @@ mod tests {
     /// guard is what this test actually exercises, not a vacuous pass.
     /// Reverted after capturing that failure.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_start_via_never_clears_a_row_belonging_to_a_live_sign_in() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5150,6 +5219,7 @@ mod tests {
     /// predicate `sweep_orphaned_oauth_sign_ins` already uses, reused
     /// rather than reinvented.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_start_via_never_clears_a_connected_connection_with_the_same_name() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5444,6 +5514,7 @@ mod tests {
     /// no_partial_row` above cannot cover, because firing `cancel()`
     /// itself already empties the slot regardless of `clear()`.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_cancel_is_a_no_op_after_a_sign_in_concludes_on_its_own() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5634,6 +5705,7 @@ mod tests {
     /// opened a browser. Also proves the secret value never leaks into
     /// the returned error string.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_submit_pasted_client_id_via_rolls_back_fully_when_the_service_refuses() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5729,6 +5801,7 @@ mod tests {
     /// test would not have been able to tell apart from "rolled back
     /// correctly" without the `connection_count` assertion also passing).
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_submit_pasted_client_id_via_stays_retryable_when_the_service_rejects_the_client_id() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5779,6 +5852,7 @@ mod tests {
     /// `is_retryable_client_id_rejection` isn't accidentally `true` for
     /// everything.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_submit_pasted_client_id_via_still_rolls_back_when_the_browser_cannot_open() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5834,6 +5908,7 @@ mod tests {
     /// marked somehow" — then completes the sign-in for real and proves
     /// the SAME row is now present, unhidden, the moment it's `Signed`.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connections_list_hides_a_live_in_progress_oauth_sign_in_but_shows_it_once_signed() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5929,6 +6004,7 @@ mod tests {
     /// ins` at all, so the row (and its orphaned secret) survived
     /// forever.
     #[test]
+    #[serial_test::serial(keychain_override)]
     fn sweep_orphaned_oauth_sign_ins_removes_a_row_left_behind_by_a_crash() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5992,6 +6068,7 @@ mod tests {
     /// zero tools) is NOT an abandoned sign-in. The sweep must keep the
     /// row and its secret.
     #[test]
+    #[serial_test::serial(keychain_override)]
     fn sweep_keeps_a_signed_in_oauth_row_that_went_needs_reauth_with_zero_tools() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6014,6 +6091,7 @@ mod tests {
     /// #727: the by-name clear shares the sweep's predicate, so the same
     /// kind of row survives a new attempt under the same name.
     #[test]
+    #[serial_test::serial(keychain_override)]
     fn clear_abandoned_by_name_keeps_the_same_kind_of_row() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6044,6 +6122,7 @@ mod tests {
     /// what the list itself shows afterward, not just what the row
     /// count says.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connections_list_impl_shows_nothing_after_a_cancelled_or_failed_sign_in() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6092,6 +6171,7 @@ mod tests {
     /// sanctioned reader (`secrets::value_for_connection`) — never a
     /// second, divergent read of the stored blob.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_populates_tools_and_protocol_version() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6124,6 +6204,7 @@ mod tests {
     /// tools" either. The connection stays (tokens kept) in `error`, with
     /// the reached-but-unreadable reason stored, and the summary says so.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_marks_the_connection_unreadable_when_discovery_fails() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6156,6 +6237,7 @@ mod tests {
     /// sign-in itself just worked, so the service was reached. A 401 or
     /// 403 has its own reason (#811, the test below).
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_treats_a_non_401_or_403_failure_as_unreadable() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6179,6 +6261,7 @@ mod tests {
     /// #811 item 3. Red on 4b2acaf: a 401 or 403 right after sign-in was
     /// collapsed to the tool-list-unreadable reason.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_keeps_a_401_or_403_as_its_own_refused_reason() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6206,6 +6289,7 @@ mod tests {
     /// #719: a real success, including a real zero-tool success, is not
     /// the unreadable state.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_reports_success_for_zero_tools_without_the_unreadable_flag() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6620,5 +6704,245 @@ mod tests {
         assert_eq!(count(&conn, "connections"), 0, "no connections row remains");
         assert_eq!(count(&conn, "secrets"), 0, "no secret row remains");
         assert!(entries.lock().unwrap().is_empty(), "no orphan keychain entry remains");
+    }
+
+    // ── #817 item 2: every test that swaps the keychain is serialised ──────
+
+    fn is_fn_line(line: &str) -> bool {
+        let mut t = line.trim_start();
+        for prefix in ["pub(crate) ", "pub ", "async "] {
+            t = t.strip_prefix(prefix).unwrap_or(t);
+        }
+        t.starts_with("fn ")
+    }
+
+    fn fn_name(line: &str) -> String {
+        let after = &line[line.find("fn ").map(|i| i + 3).unwrap_or(0)..];
+        after.split(|c: char| c == '(' || c == '<').next().unwrap_or("").trim().to_string()
+    }
+
+    /// Names of the functions in `src` whose body swaps the keychain
+    /// override with no `serial(keychain_override)` attribute above them.
+    /// The override is one global, so two such tests running at once can
+    /// clear or replace each other's keychain. Line based: the enclosing
+    /// function is the nearest `fn` line above the call, and its attributes
+    /// are the attribute and comment lines right above that.
+    fn fns_missing_keychain_serial(src: &str) -> Vec<String> {
+        let needle = ["KeychainGuard", "::set"].concat();
+        let lines: Vec<&str> = src.lines().collect();
+        let mut missing = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") || !t.contains(&needle) {
+                continue;
+            }
+            let Some(f) = (0..i).rev().find(|&j| is_fn_line(lines[j])) else { continue };
+            let attributes = lines[..f].iter().rev().take_while(|l| {
+                let a = l.trim_start();
+                a.starts_with("#[") || a.starts_with("//")
+            });
+            let serial = attributes.into_iter().any(|a| a.contains("serial(keychain_override)"));
+            let name = fn_name(lines[f]);
+            if !serial && !missing.contains(&name) {
+                missing.push(name);
+            }
+        }
+        missing
+    }
+
+    /// #817 item 2. Red on 31b5800: 21 tests here swap the keychain with no
+    /// serial attribute, and the failure text names each one.
+    #[test]
+    fn every_test_that_swaps_the_keychain_is_serialised_on_keychain_override() {
+        let missing = fns_missing_keychain_serial(include_str!("mcp_connections.rs"));
+        assert!(missing.is_empty(), "add #[serial_test::serial(keychain_override)] to these {} tests: {}", missing.len(), missing.join(", "));
+    }
+
+    /// The scan above is a real check: a test with no attribute is named,
+    /// and one with the attribute (under a doc comment) is not.
+    #[test]
+    fn the_keychain_serial_scan_names_a_test_without_the_attribute() {
+        let call = ["KeychainGuard", "::set()"].concat();
+        let without = format!("    /// Doc.\n    #[tokio::test]\n    async fn a_test() {{\n        let _kc = {};\n    }}\n", call);
+        let with = format!("    /// Doc.\n    #[test]\n    #[serial_test::serial(keychain_override)]\n    fn b_test() {{\n        let _kc = {};\n    }}\n", call);
+        assert_eq!(fns_missing_keychain_serial(&without), vec!["a_test".to_string()]);
+        assert!(fns_missing_keychain_serial(&with).is_empty());
+        assert_eq!(fns_missing_keychain_serial(&format!("{}{}", with, without)), vec!["a_test".to_string()]);
+    }
+
+    // ── #817 item 5 (Matt's Q1): a first sign-in with no token sends nothing
+
+    /// An oauth row whose token was stored but reads back as nothing
+    /// (`ForgetfulKeychain` must be installed by the caller).
+    fn oauth_row_whose_token_reads_back_as_nothing() -> DbState {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "tok", None, crate::secrets::TokenExpiry::Unknown).unwrap();
+        DbState::new(conn)
+    }
+
+    /// Red on 31b5800: with no token to read back, a first sign-in still
+    /// called discovery with no bearer.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn discover_tools_after_sign_in_with_a_missing_token_on_first_sign_in_sends_no_request_and_sets_error() {
+        let _kc = KeychainGuard::set_with(Box::new(ForgetfulKeychain));
+        let db = oauth_row_whose_token_reads_back_as_nothing();
+
+        let result = discover_tools_after_sign_in_via(&db, "c1", "https://riverside.com/mcp", discovery_never_runs).await;
+
+        assert_eq!(result, Ok(false), "discovery did not succeed");
+        assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(SAVED_SIGN_IN_UNREADABLE_RIVERSIDE.to_string())));
+        let guard = db.0.lock().unwrap();
+        let summary = connections_list_impl(&guard, None, &HashSet::new()).unwrap().remove(0);
+        assert_eq!(summary.status, "error");
+        assert_eq!(count(&guard, "secrets"), 1, "the sign-in is kept");
+    }
+
+    /// The same through the whole first sign-in. Red on 31b5800: discovery
+    /// was called, and its 401 blamed the service.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_oauth_sign_in_start_via_with_a_missing_token_keeps_the_row_as_error_and_sends_no_request() {
+        let _kc = KeychainGuard::set_with(Box::new(ForgetfulKeychain));
+        let db = DbState::new(setup_db());
+        let mut server = mockito::Server::new_async().await;
+        let token_mock = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": "tok-1"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let mut meta = oauth_meta_cimd();
+        meta.endpoints.token_endpoint = format!("{}/token", server.url());
+        let discovery_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = discovery_calls.clone();
+
+        let result = connection_oauth_sign_in_start_via(
+            &db,
+            "Riverside",
+            "https://riverside.com/mcp",
+            &mcp_oauth::PendingOAuthSignIn::default(),
+            &ConnectionRuntimeState::default(),
+            move |_addr: String| {
+                let meta = meta.clone();
+                async move { Ok(meta) }
+            },
+            complete_the_sign_in,
+            Some(reqwest::Client::new()),
+            move |_addr: String, _bearer: Option<String>| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err(ConnectError::KeyRejected) }
+            },
+        )
+        .await;
+
+        assert!(token_mock.matched_async().await, "the token exchange must actually have happened");
+        assert_eq!(discovery_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no request may be sent without the token");
+        let connection = match result {
+            Ok(OAuthSignInOutcome::Signed { connection }) => connection,
+            other => panic!("expected Signed with the row in error, got {:?}", other.map(|_| "an outcome")),
+        };
+        assert_eq!(connection.status, "error");
+        assert_eq!(connection.last_error.as_deref(), Some(SAVED_SIGN_IN_UNREADABLE_RIVERSIDE));
+        assert_eq!(connection_count(&db), 1, "the row is kept, not deleted");
+    }
+
+    /// The pasted-client-id route reaches discovery only through
+    /// `discover_tools_after_sign_in` (its `_via` has no token-client seam),
+    /// so this drives that wrapper. The `.internal` address is refused by
+    /// the address guard before any network use. Red on 31b5800: the
+    /// request was attempted and the tool-list reason stored.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn discover_tools_after_sign_in_for_the_pasted_client_id_route_with_a_missing_token_sends_no_request() {
+        let _kc = KeychainGuard::set_with(Box::new(ForgetfulKeychain));
+        let db = oauth_row_whose_token_reads_back_as_nothing();
+
+        let result = discover_tools_after_sign_in(&db, "c1", "https://pane-test.internal/mcp").await;
+
+        assert_eq!(result, Ok(false));
+        assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(SAVED_SIGN_IN_UNREADABLE_RIVERSIDE.to_string())));
+    }
+
+    // ── #817 item 6: a successful Test or new key logs the status change ──
+
+    #[test]
+    fn status_change_log_line_names_the_connection_and_the_new_status() {
+        assert_eq!(status_change_log_line("c1", "connected"), "[CONNECTIONS] status change for c1, class=status_change, status=connected");
+    }
+
+    /// The log is not captured by the test harness, so this uses the
+    /// file's source-scan helpers (`production_text_collapsed`): Test and
+    /// rekey each call the builder for `connected`. Red on 31b5800.
+    #[test]
+    fn test_and_a_new_key_log_the_status_change_when_they_set_connected() {
+        let src = production_text_collapsed(include_str!("mcp_connections.rs"));
+        for name in ["connection_test_via", "connection_rebind_key"] {
+            let start = src.find(&format!("fn {}", name)).unwrap_or_else(|| panic!("{} not found", name));
+            let body = &src[start..];
+            let end = body[3..].find(" fn ").map(|e| e + 3).unwrap_or(body.len());
+            assert!(
+                body[..end].contains("eprintln!(\"{}\", status_change_log_line(&connection_id, \"connected\"));"),
+                "{} must log the status change when it sets connected",
+                name
+            );
+        }
+    }
+
+    // ── #817 item 7: failure log lines carry a class, never error text ─────
+
+    const LOG_SENTINEL: &str = "sentinel-123";
+
+    /// Red on 31b5800: the line carried `{:?}` of the error.
+    #[test]
+    fn the_discovery_failure_log_line_carries_the_class_and_never_the_service_text() {
+        let line = sign_in_discovery_failure_log_line("c1", &ConnectError::Other(format!("Bearer {}", LOG_SENTINEL)));
+        assert!(!line.contains(LOG_SENTINEL), "the log line must not carry the error's text");
+        assert!(line.contains("class=other"), "{}", line);
+        assert!(line.contains("c1"), "{}", line);
+    }
+
+    /// Red on 31b5800: the line carried `{:?}` of the error.
+    #[test]
+    fn the_sign_in_failure_log_line_carries_the_class_and_never_the_error_text() {
+        use mcp_oauth::SignInError;
+        let cases = [
+            (SignInError::TimedOut, "timed_out"),
+            (SignInError::Cancelled, "cancelled"),
+            (SignInError::Refused(LOG_SENTINEL.to_string()), "refused"),
+            (SignInError::BrowserCouldNotOpen, "browser_could_not_open"),
+            (SignInError::ReplyMismatch, "reply_mismatch"),
+            (SignInError::Other(LOG_SENTINEL.to_string()), "other"),
+            (SignInError::ClientIdRejected(LOG_SENTINEL.to_string()), "client_id_rejected"),
+        ];
+        for (e, class) in cases {
+            let line = sign_in_failure_log_line("connection_reauth_oauth", "c1", &e);
+            assert!(!line.contains(LOG_SENTINEL), "the log line must not carry the error's text (class {})", class);
+            assert!(line.contains(&format!("class={}", class)), "{}", line);
+        }
+    }
+
+    /// Red on 31b5800: the line carried `{:?}` of the error.
+    #[test]
+    fn the_sign_in_details_failure_log_line_carries_the_class_and_never_the_error_text() {
+        use mcp_transport::OAuthDiscoveryError as E;
+        let cases = [
+            (E::Blocked(LOG_SENTINEL.to_string()), "blocked"),
+            (E::PrmUnreachable(vec![LOG_SENTINEL.to_string()]), "prm_unreachable"),
+            (E::PrmMalformed(LOG_SENTINEL.to_string()), "prm_malformed"),
+            (E::PrmNoAuthorizationServers, "prm_no_authorization_servers"),
+            (E::AsMetadataUnreachable(vec![LOG_SENTINEL.to_string()]), "as_metadata_unreachable"),
+            (E::AsMetadataMalformed(LOG_SENTINEL.to_string()), "as_metadata_malformed"),
+            (E::AsMetadataMissingPkceSupport, "as_metadata_missing_pkce_support"),
+        ];
+        for (e, class) in cases {
+            let line = oauth_discovery_failure_log_line("Riverside", &e);
+            assert!(!line.contains(LOG_SENTINEL), "the log line must not carry the error's text (class {})", class);
+            assert!(line.contains(&format!("class={}", class)), "{}", line);
+        }
     }
 }
