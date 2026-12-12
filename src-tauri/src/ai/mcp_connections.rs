@@ -1514,7 +1514,7 @@ impl LocalFailure {
 }
 
 /// The one log line for a `LocalFailure`: class label and connection id only.
-fn local_failure_log_line(failure: LocalFailure, connection_id: &str) -> String {
+fn local_failure_log_line(failure: LocalFailure, connection_id: &str, _detail: Option<&str>) -> String {
     format!(
         "[CONNECTIONS] discovery could not finish on this computer for {}, class={}, setting status=error with the sign-in kept",
         connection_id,
@@ -1544,7 +1544,7 @@ fn set_error_reason(db: &DbState, connection_id: &str, reason: &str, class: &str
 
 /// Logs `failure`, then stores it as `error` with its plain reason.
 fn record_local_failure(db: &DbState, connection_id: &str, name: &str, failure: LocalFailure) -> Result<(), String> {
-    eprintln!("{}", local_failure_log_line(failure, connection_id));
+    eprintln!("{}", local_failure_log_line(failure, connection_id, None));
     set_error_reason(db, connection_id, &failure.user_message(name), failure.log_class())
 }
 
