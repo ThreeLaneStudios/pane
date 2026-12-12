@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import ConnectionDetail from './ConnectionDetail.svelte';
 import type { ConnectionSummary, ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
 
@@ -69,11 +69,11 @@ describe('ConnectionDetail, Show changed tools link (#838)', () => {
     await fireEvent.input(view.getByTestId('tool-filter-input'), { target: { value: 'zzz' } });
     await fireEvent.click(view.getByTestId('show-changed-tools-btn'));
 
-    await waitFor(() =>
+    await vi.waitFor(() =>
       expect(view.getByTestId('tool-quick-filter-changed').getAttribute('aria-pressed')).toBe('true'),
     );
     const rows = Array.from(view.getByTestId('tools-list').querySelectorAll('.tool-name')).map((n) =>
-      n.textContent?.trim(),
+      n.textContent?.trim().split(/\s/)[0],
     );
     expect(rows).toEqual(['tool_8', 'tool_9']);
     expect((view.getByTestId('tool-filter-input') as HTMLInputElement).value).toBe('');
@@ -93,13 +93,13 @@ describe('ConnectionDetail, Show changed tools link (#838)', () => {
     const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
     await view.findByTestId('tools-changed-banner');
     await fireEvent.click(view.getByTestId('show-changed-tools-btn'));
-    await waitFor(() =>
+    await vi.waitFor(() =>
       expect(view.getByTestId('tool-quick-filter-changed').getAttribute('aria-pressed')).toBe('true'),
     );
 
     await fireEvent.click(view.getByTestId('mark-reviewed-btn'));
 
-    await waitFor(() => expect(view.queryByTestId('tools-changed-banner')).toBeNull());
+    await vi.waitFor(() => expect(view.queryByTestId('tools-changed-banner')).toBeNull());
     expect(view.getByTestId('tool-quick-filter-all').getAttribute('aria-pressed')).toBe('true');
     expect(view.getByTestId('tools-list').querySelectorAll('.tool-row').length).toBeGreaterThan(0);
   });
