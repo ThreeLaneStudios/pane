@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: Run now, and Run job again on the Allow card, now start the job right away instead of waiting up to a minute for the next check. (#820)
 - Jobs: opening New job now starts with an empty date and time under Once, instead of showing the ones from the last job you edited. (#822)
 
 ## [1.0.96] - 2026-12-11

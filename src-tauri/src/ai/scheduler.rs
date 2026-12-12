@@ -5180,11 +5180,19 @@ fn sweep_archivable_jobs(conn: &rusqlite::Connection) {
 /// `done`, `failed`, `cancelled`, `sent`) is left alone — same
 /// "no meaning" status-guard shape `pause_job`/`resume_job`
 /// (`ai/tools.rs::execute_pause_job`/`execute_resume_job`) already use.
+///
+/// #820: after the update succeeds (and the DB lock is released), it wakes
+/// the scheduler tick so the job starts at once, through the tick's one
+/// claim. A refused click wakes nothing.
 #[tauri::command]
-pub fn run_job_now(job_id: String, db: State<DbState>) -> Result<(), String> {
+pub fn run_job_now(job_id: String, db: State<DbState>, wake: State<SchedulerWake>) -> Result<(), String> {
     eprintln!("[run_job_now] called with job_id={}", job_id);
-    let conn = db.0.lock().map_err(|e| format!("run_job_now lock: {}", e))?;
-    run_job_now_on(&conn, &job_id)
+    {
+        let conn = db.0.lock().map_err(|e| format!("run_job_now lock: {}", e))?;
+        run_job_now_on(&conn, &job_id)?;
+    }
+    wake.signal(&format!("run_job_now job_id={}", job_id));
+    Ok(())
 }
 
 /// The body of `run_job_now`, on a connection the caller already holds, so
@@ -5223,7 +5231,8 @@ pub(crate) const RUN_ONCE_MORE_KINDS: [&str; 3] = ["once", "recurring", "heartbe
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunOnceMoreOutcome {
-    /// The job will be claimed on the next scheduler tick.
+    /// The job is due now; the command wakes the scheduler tick, which
+    /// claims it at once (#820).
     Started,
     /// The job is running now, so nothing was changed (it never starts twice).
     StillRunning,
@@ -6365,9 +6374,10 @@ mod list_scheduled_jobs_and_run_now_tests_3050_pr8 {
 
         let app = tauri::test::mock_app();
         app.manage(DbState::new(conn));
+        app.manage(SchedulerWake::new());
         let db_state = app.state::<DbState>();
 
-        run_job_now("job-1".to_string(), db_state.clone()).expect("run_job_now should succeed");
+        run_job_now("job-1".to_string(), db_state.clone(), app.state::<SchedulerWake>()).expect("run_job_now should succeed");
 
         let guard = db_state.0.lock().unwrap();
         let (status, next_run_at): (String, String) = guard
@@ -6393,9 +6403,10 @@ mod list_scheduled_jobs_and_run_now_tests_3050_pr8 {
 
         let app = tauri::test::mock_app();
         app.manage(DbState::new(conn));
+        app.manage(SchedulerWake::new());
         let db_state = app.state::<DbState>();
 
-        run_job_now("job-1".to_string(), db_state.clone()).expect("run_job_now should succeed");
+        run_job_now("job-1".to_string(), db_state.clone(), app.state::<SchedulerWake>()).expect("run_job_now should succeed");
 
         let guard = db_state.0.lock().unwrap();
         let (status, next_run_at): (String, String) = guard
@@ -6423,6 +6434,7 @@ mod list_scheduled_jobs_and_run_now_tests_3050_pr8 {
 
         let app = tauri::test::mock_app();
         app.manage(DbState::new(conn));
+        app.manage(SchedulerWake::new());
         let db_state = app.state::<DbState>();
 
         let before: String = db_state
@@ -6432,7 +6444,7 @@ mod list_scheduled_jobs_and_run_now_tests_3050_pr8 {
             .query_row("SELECT next_run_at FROM agent_jobs WHERE id = 'job-1'", [], |row| row.get(0))
             .unwrap();
 
-        let result = run_job_now("job-1".to_string(), db_state.clone());
+        let result = run_job_now("job-1".to_string(), db_state.clone(), app.state::<SchedulerWake>());
         assert!(result.is_err(), "run_job_now on a running row must error, not silently succeed");
 
         let after: String = db_state
@@ -6458,9 +6470,10 @@ mod list_scheduled_jobs_and_run_now_tests_3050_pr8 {
 
         let app = tauri::test::mock_app();
         app.manage(DbState::new(conn));
+        app.manage(SchedulerWake::new());
         let db_state = app.state::<DbState>();
 
-        run_job_now("job-1".to_string(), db_state.clone()).expect("run_job_now should succeed");
+        run_job_now("job-1".to_string(), db_state.clone(), app.state::<SchedulerWake>()).expect("run_job_now should succeed");
 
         let guard = db_state.0.lock().unwrap();
         let claimed = claim_due_jobs(&guard, 1).expect("claim_due_jobs should succeed");
@@ -7680,8 +7693,10 @@ fn build_job_context_clone(job: &ClaimedJob) -> serde_json::Value {
 /// `openclaw` (there is no longer a separate OC dispatch branch here;
 /// `prepare_job_dispatch` resolves `AiProvider::OpenClaw` credentials the
 /// same way an interactive OC chat turn does). Called from
-/// `start_scheduler_tick` as both the one-shot launch pass and every
-/// `RUNTIME_TICK_SECS` thereafter — the SAME function, two call sites.
+/// `start_scheduler_tick` as the one-shot launch pass, every
+/// `RUNTIME_TICK_SECS` thereafter, and (#820) at once when Run now or Run
+/// job again wakes the loop through `SchedulerWake`. The SAME function for
+/// all three triggers; a wake adds no second claim or dispatch path.
 pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: tauri::AppHandle<R>) {
     // §36.6.2 (#3050 PR 7): the background OC pickup is its own independent
     // step, not folded into the job-claim loop below — called unconditionally,
@@ -8887,11 +8902,49 @@ pub(crate) async fn run_oc_background_pickup<R: tauri::Runtime>(
     }
 }
 
+/// #820: the scheduler tick's wake signal. Managed once in `lib.rs` and
+/// handed to `start_scheduler_tick`; Run now and Run job again call
+/// `signal` after their update succeeds, and the loop runs the normal
+/// `scheduler_tick` at once. It is only a nudge: the tick's one claim
+/// (`claim_due_jobs`/`claim_job`) still decides what runs, so a click and a
+/// tick can never both start one job. `Notify::notify_one` keeps one permit
+/// when the loop is not waiting (a tick is running, or the loop has not
+/// reached its first wait at launch), so a signal is never lost, and many
+/// signals collapse to one extra tick.
+#[derive(Clone, Default)]
+pub struct SchedulerWake(Arc<tokio::sync::Notify>);
+
+impl SchedulerWake {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask the tick loop to run one tick now.
+    pub(crate) fn signal(&self, reason: &str) {
+        eprintln!("[SCHEDULER] Wake requested: {}", reason);
+        self.0.notify_one();
+    }
+
+    /// Resolves when a signal is waiting, consuming it.
+    async fn woken(&self) {
+        self.0.notified().await;
+    }
+
+    /// Test aid: consume a waiting signal without waiting. True when one was
+    /// there.
+    #[cfg(test)]
+    pub(crate) fn take_pending_signal(&self) -> bool {
+        use futures_util::FutureExt;
+        self.0.notified().now_or_never().is_some()
+    }
+}
+
 /// Spawned once from `lib.rs`'s `.setup()` closure, same shape as
 /// `ai::extraction_worker::start_extraction_worker` — a free-standing async
 /// task via `tauri::async_runtime::spawn`, never a Tauri command, never on
-/// the main thread.
-pub async fn start_scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: tauri::AppHandle<R>) {
+/// the main thread. #820: `wake` lets Run now and Run job again run the next
+/// tick at once instead of waiting out the interval.
+pub async fn start_scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: tauri::AppHandle<R>, wake: SchedulerWake) {
     eprintln!("[SCHEDULER] Tick started (interval={}s)", RUNTIME_TICK_SECS);
 
     // §36.3.5's own wording: "on launch, and whenever the tick finds
@@ -8901,8 +8954,16 @@ pub async fn start_scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app
     // differently-shaped "run due jobs on launch" function.
     scheduler_tick(db.clone(), app.clone()).await;
 
+    // #820: the third call site. Each pass waits for whichever comes first,
+    // the interval or a wake from Run now / Run job again, then runs the same
+    // `scheduler_tick`. The interval stays the safety net; it is not shortened.
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(RUNTIME_TICK_SECS)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(RUNTIME_TICK_SECS)) => {}
+            _ = wake.woken() => {
+                eprintln!("[SCHEDULER] Tick woken early");
+            }
+        }
         scheduler_tick(db.clone(), app.clone()).await;
     }
 }
@@ -14380,6 +14441,174 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert_eq!(dispatch_failure_reason(""), "the job could not start");
         assert_eq!(dispatch_failure_reason("   \n \n"), "the job could not start");
     }
+
+    // --- #820: Run now and Run job again wake the tick ---
+
+    /// #820: the longest any #820 test waits for an event before it fails.
+    /// A failure limit, not a synchronising sleep: the wait ends the moment
+    /// the event arrives. Well under `RUNTIME_TICK_SECS` (60 s), so the
+    /// periodic tick can never satisfy it. 20 s matches `poll_until`'s
+    /// ceiling, chosen there from CI evidence.
+    const WAKE_TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// A mock app with the notification plugin (reminder bells need it), a
+    /// real-schema DB, and the wake signal, managed the way `lib.rs` does.
+    fn wake_test_app(conn: Connection) -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build");
+        app.manage(DbState::new(conn));
+        app.manage(SchedulerWake::new());
+        app
+    }
+
+    /// Forward every `pane-chip-changed` payload onto a channel.
+    fn forward_chip_events(app: &tauri::App<tauri::test::MockRuntime>) -> tokio::sync::mpsc::UnboundedReceiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.listen(CHIP_CHANGED_EVENT, move |event| {
+            let payload: serde_json::Value = serde_json::from_str(event.payload()).expect("chip payload is JSON");
+            let _ = tx.send(payload);
+        });
+        rx
+    }
+
+    /// Wait, up to `WAKE_TEST_DEADLINE`, for the "running" chip event of one
+    /// job. Panics with `why` when the deadline passes first.
+    async fn wait_for_running_chip(rx: &mut tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>, job_id: &str, why: &str) {
+        let found = tokio::time::timeout(WAKE_TEST_DEADLINE, async {
+            while let Some(e) = rx.recv().await {
+                if e["job_id"] == job_id && e["status"] == "running" {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(found, Ok(true), "{}", why);
+    }
+
+    /// A one-time reminder (fires with no provider call) due at `next_run_at`.
+    fn seed_reminder_820(conn: &Connection, title: &str, next_run_at: &str) -> String {
+        create_job(
+            conn,
+            NewJobParams {
+                kind: "reminder", title, brief: title, agent_id: "agent-820",
+                project_id: "workspace", cron: None, run_at: None, next_run_at,
+                origin_session_id: None, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        )
+        .expect("seed reminder job")
+    }
+
+    /// #820: Run now starts the job through the running tick loop at once,
+    /// not at the next one-minute tick. The loop is the real
+    /// `start_scheduler_tick`, with the real 60 s interval. A first job, due
+    /// at launch, marks the end of the launch pass, so the clicked job can
+    /// only be claimed by a woken tick (or, 60 s later, the periodic one).
+    ///
+    /// Red on the no-op wake: no "running" event for the clicked job before
+    /// the deadline.
+    #[tokio::test]
+    async fn test_run_job_now_starts_without_waiting_for_the_tick_820() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-820", "ollama", None);
+        let now = format_stored_datetime(&Utc::now());
+        let launch_job = seed_reminder_820(&conn, "Launch marker", &now);
+        let clicked = seed_reminder_820(&conn, "Clicked job", "2099-01-01 09:00:00");
+
+        let app = wake_test_app(conn);
+        let mut chips = forward_chip_events(&app);
+        let db = app.state::<DbState>().0.clone();
+        let wake = app.state::<SchedulerWake>().inner().clone();
+        let loop_task = tokio::spawn(start_scheduler_tick(db.clone(), app.handle().clone(), wake));
+
+        wait_for_running_chip(&mut chips, &launch_job, "the launch pass must claim the job that is due at launch").await;
+        {
+            let conn = db.lock().unwrap();
+            let status: String = conn.query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![clicked], |r| r.get(0)).unwrap();
+            assert_eq!(status, "pending", "the launch pass must leave the far-future job alone");
+        }
+
+        run_job_now(clicked.clone(), app.state::<DbState>(), app.state::<SchedulerWake>()).expect("run_job_now succeeds");
+
+        wait_for_running_chip(&mut chips, &clicked, "Run now must start the job at once, not at the next one-minute tick").await;
+        let status: String = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![clicked], |r| r.get(0))
+            .unwrap();
+        assert_ne!(status, "pending", "the woken tick claimed the row");
+        loop_task.abort();
+    }
+
+    /// #820: Run now, then a tick that happens to claim the job first, then
+    /// the tick the click woke. The job is claimed and run exactly once: one
+    /// "running" event, one reminder message, one finished-run bell. The
+    /// conditional claim (`claim_job`) decides; the woken tick finds nothing.
+    ///
+    /// Red on the no-op wake: the click leaves no wake for the tick.
+    #[tokio::test]
+    async fn test_wake_and_tick_claim_a_job_exactly_once_820() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-820", "ollama", None);
+        let job_id = seed_reminder_820(&conn, "Once only", "2099-01-01 09:00:00");
+        let session_id: String = conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+
+        let app = wake_test_app(conn);
+        let mut chips = forward_chip_events(&app);
+        let db = app.state::<DbState>().0.clone();
+        let wake = app.state::<SchedulerWake>().inner().clone();
+
+        run_job_now(job_id.clone(), app.state::<DbState>(), app.state::<SchedulerWake>()).expect("run_job_now succeeds");
+        scheduler_tick(db.clone(), app.handle().clone()).await;
+        let woken = tokio::time::timeout(WAKE_TEST_DEADLINE, wake.woken()).await;
+        assert!(woken.is_ok(), "Run now must leave a wake for the tick loop");
+        scheduler_tick(db.clone(), app.handle().clone()).await;
+
+        let mut running = 0;
+        while let Ok(e) = chips.try_recv() {
+            if e["job_id"] == job_id.as_str() && e["status"] == "running" {
+                running += 1;
+            }
+        }
+        assert_eq!(running, 1, "a click and a tick must never both start one job");
+        let conn = db.lock().unwrap();
+        let messages: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE job_id = ?1", params![job_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(messages, 1, "the job ran once");
+        let bells: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done' AND target_id = ?1", params![session_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bells, 1, "one run, one finished-run bell");
+    }
+
+    /// #820: Run now wakes the tick only when its update succeeded. A
+    /// refused click (a running job, a missing job) leaves no wake.
+    ///
+    /// Red on the no-op wake: the successful click leaves no wake either.
+    #[test]
+    fn test_run_job_now_wakes_the_tick_only_on_success_820() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-820", "ollama", None);
+        let running = seed_reminder_820(&conn, "Already running", "2099-01-01 09:00:00");
+        conn.execute("UPDATE agent_jobs SET status = 'running' WHERE id = ?1", params![running]).unwrap();
+        let pending = seed_reminder_820(&conn, "Waiting", "2099-01-01 09:00:00");
+
+        let app = wake_test_app(conn);
+        let wake = app.state::<SchedulerWake>().inner().clone();
+
+        assert!(run_job_now(running, app.state::<DbState>(), app.state::<SchedulerWake>()).is_err());
+        assert!(!wake.take_pending_signal(), "a refused Run now must not wake the tick");
+        assert!(run_job_now("no-such-job".to_string(), app.state::<DbState>(), app.state::<SchedulerWake>()).is_err());
+        assert!(!wake.take_pending_signal(), "Run now on a missing job must not wake the tick");
+
+        run_job_now(pending, app.state::<DbState>(), app.state::<SchedulerWake>()).expect("run_job_now succeeds");
+        assert!(wake.take_pending_signal(), "a successful Run now must wake the tick");
+    }
+
 
 }
 

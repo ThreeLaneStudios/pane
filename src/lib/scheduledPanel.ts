@@ -170,6 +170,18 @@ function parseStored(raw: string | null): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
+/** #820: Run now starts the job at once, so a row is still waiting to
+ *  start only while it is `pending` and its next run time is already due.
+ *  A repeating job the tick already claimed is `pending` again with its
+ *  next run time in the future, and is not waiting to start. Reads the
+ *  stored format (UTC, no zone) and an ISO time with a zone. */
+export function isDueToStart(row: ScheduledJobRow, now: Date = new Date()): boolean {
+  if (row.status !== 'pending' || !row.next_run_at) return false;
+  const raw = row.next_run_at;
+  const at = /(Z|[+-]\d\d:\d\d)$/i.test(raw) ? new Date(raw) : parseStored(raw);
+  return at !== null && !Number.isNaN(at.getTime()) && at.getTime() <= now.getTime();
+}
+
 /** Zero-padded 24-hour `HH:MM` — Matt's explicit override of the design
  *  sheet's 12-hour rendering (`9:00 AM`) for this build. No `hour12`. */
 function formatClock24(d: Date): string {
