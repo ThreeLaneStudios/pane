@@ -10008,17 +10008,17 @@ mod scheduler_v2_tests {
     async fn test_claim_job_pending_to_running_fires_chip_changed_running() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
-        // Not asserted/awaited — the claim's own chip event fires
-        // synchronously before this job's dispatch (through
-        // prepare_job_dispatch/run_agent_loop, #3129 C28(b)) is even
-        // spawned, so this mock only exists to give the detached
-        // background task somewhere harmless to land rather than a hard
-        // connection-refused.
-        let _mock = server
+        // #833: the detached run's one request must land here, on this
+        // test's own mock, before the test returns. A mockito server goes
+        // back to a shared pool when the test ends, so a run still in
+        // flight then hits the next test's server (and, on the 501, retries
+        // there through the OC reconnect loop).
+        let chat_mock = server
             .mock("POST", "/v1/chat/completions")
             .with_status(200)
             .with_header("content-type", "text/event-stream")
             .with_body("data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n")
+            .expect(1)
             .create_async()
             .await;
 
@@ -10043,6 +10043,8 @@ mod scheduler_v2_tests {
         let hit = events.iter().find(|e| e["job_id"] == "job-claim-running" && e["status"] == "running");
         assert!(hit.is_some(), "a claimed (pending→running) job must fire pane-chip-changed with status=running — got: {:?}", events);
         assert_eq!(hit.unwrap()["session_id"], origin_sid, "the chip target must be the originating chat (origin_session_id), same fallback every other emit site uses");
+
+        chat_mock.assert_async().await;
     }
 
 
