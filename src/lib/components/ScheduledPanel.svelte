@@ -75,6 +75,7 @@
     cronToFrequency,
     rowVisualState,
     isDueToStart,
+    isQueued,
     formatNextRun,
     formatLastRun,
     openScheduledJobSession,
@@ -786,7 +787,8 @@
       {#if activeTab === 'active'}
         {#each active as row (row.id)}
           {@const state = rowVisualState(row)}
-          {@const starting = isStarting(row)}
+          {@const queued = isQueued(row)}
+          {@const starting = !queued && isStarting(row)}
           <div
             class="sc"
             class:k-run={state === 'running'}
@@ -806,8 +808,9 @@
                 {row.title}
                 {#if row.kind === 'once'}<span class="once">Once</span>{/if}
               </span>
-              <span class="st" class:st-run={state === 'running'} class:st-miss={state === 'missed'} class:st-fail={state === 'failed'} class:st-pause={state === 'paused'} class:st-needs={state === 'needs_ok'} class:st-on={state === 'active' && !starting} class:st-starting={starting}>
-                {#if starting}Starting…
+              <span class="st" class:st-run={state === 'running'} class:st-miss={state === 'missed'} class:st-fail={state === 'failed'} class:st-pause={state === 'paused'} class:st-needs={state === 'needs_ok'} class:st-on={state === 'active' && !starting && !queued} class:st-starting={starting} class:st-queued={queued}>
+                {#if queued}Queued
+                {:else if starting}Starting…
                 {:else if state === 'running'}Running
                 {:else if state === 'missed'}Missed {row.missed_count}
                 {:else if state === 'failed'}Failed
@@ -890,6 +893,11 @@
               <div><span class="k">Last</span>{formatLastRun(row)}</div>
               <span class="lnk">Open session</span>
             </div>
+            {#if queued}
+              <!-- #834: the same quiet row note shape the Run now error
+                   uses, in the normal text colour. -->
+              <div class="sp-status row-err" data-testid="queued-note">Starts when another job finishes.</div>
+            {/if}
             {#if runNowError.has(row.id)}
               <!-- C31 (#3128, UI half): reuses the modal's own
                    sp-status--error visual language rather than inventing
@@ -1347,6 +1355,7 @@
   .st-on i.g { width: 6px; height: 6px; border-radius: 50%; background: var(--status-success); display: inline-block; }
   .st-pause { background: var(--surface-2); color: var(--fg-3); border: 1px solid var(--border-faint); }
   .st-starting { background: rgba(245, 158, 11, 0.14); color: var(--status-warning); }
+  .st-queued { background: rgba(245, 158, 11, 0.14); color: var(--status-warning); }
   .st-miss { background: rgba(245, 158, 11, 0.14); color: var(--status-warning); }
   /* #553 4d, design frame 7: the amber pill, sentence case. */
   .st-needs {

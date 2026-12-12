@@ -50,6 +50,10 @@ export interface ScheduledJobRow {
    *  pending (`list_scheduled_jobs`). Optional so older fixtures that
    *  predate the field still type-check; absent reads as false. */
   needs_ok?: boolean;
+  /** #834: `list_scheduled_jobs` sets this only while the row is `pending`
+   *  and due and the Concurrent jobs limit is reached. Optional so older
+   *  fixtures type-check; absent reads as false. */
+  queued?: boolean;
 }
 
 /** §36.3.8: "Two tabs, driven by `status`." */
@@ -181,6 +185,14 @@ export function isDueToStart(row: ScheduledJobRow, now: Date = new Date()): bool
   const raw = row.next_run_at;
   const at = /(Z|[+-]\d\d:\d\d)$/i.test(raw) ? new Date(raw) : parseStored(raw);
   return at !== null && !Number.isNaN(at.getTime()) && at.getTime() <= now.getTime();
+}
+
+/** #834: the row is held back by the Concurrent jobs limit. The backend
+ *  computes the flag from the same count as the claim, so the panel never
+ *  guesses the limit. A running row is never queued, and neither is a row
+ *  that needs the user's OK. */
+export function isQueued(row: ScheduledJobRow): boolean {
+  return row.queued === true && row.status === 'pending' && rowVisualState(row) !== 'needs_ok';
 }
 
 /** Zero-padded 24-hour `HH:MM` — Matt's explicit override of the design

@@ -3610,7 +3610,7 @@
             <div class="form-row">
               <div class="form-row-left">
                 <div class="form-row-label">Concurrent jobs</div>
-                <div class="form-row-sublabel">How many scheduled jobs the scheduler runs at once. Interactive turns are never counted against this — they always run.</div>
+                <div class="form-row-sublabel">The most scheduled jobs that run at the same time. Others queue until one finishes. Reminders and chat turns are never counted.</div>
               </div>
               <div class="form-row-right" style="display:flex;align-items:center;gap:8px;padding-right:8px">
                 {#if abJobConcurrencySavedVisible}
