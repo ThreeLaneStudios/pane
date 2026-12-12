@@ -438,4 +438,11 @@ describe('a failed local save, add flow last screen (§41.5 v21, #811 PR B2)', (
     expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', last_error: toolListNotSavedReason('Basecamp') }))).toBe(false);
     expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'api_key', status: 'error', last_error: reason }))).toBe(false);
   });
+
+  it('still offers Sign in again for the reason stored by 1.0.96, before the wording changed (#817)', () => {
+    const legacy = "Basecamp signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
+    expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', last_error: legacy }))).toBe(true);
+    expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'api_key', status: 'error', last_error: legacy }))).toBe(false);
+    expect(savedSignInUnreadable(conn({ name: 'Linear', auth_type: 'oauth', status: 'error', last_error: legacy }))).toBe(false);
+  });
 });
