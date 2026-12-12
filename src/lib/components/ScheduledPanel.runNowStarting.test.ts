@@ -148,11 +148,12 @@ describe('ScheduledPanel: Run now shows Starting until the job runs (#808)', () 
     listScheduledJobsMock.mockResolvedValue([activeRow({ next_run_at: SAME_RUN_AT })]);
     runJobNowMock.mockRejectedValue(new Error('Run now is disabled while a run is already in flight'));
     const utils = render(ScheduledPanel, {});
-    const btn = await clickRunNow(utils);
+    await clickRunNow(utils);
 
     await waitFor(() => expect(utils.container.querySelector('[data-testid="run-now-error"]')).toBeTruthy());
     expect(pillText(utils.container)).toBe('Active');
-    expect(btn.disabled).toBe(false);
+    // A refusal reloads the list (#833), so the row re-renders: read the button afresh.
+    expect((utils.getAllByTitle('Run now')[0] as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('a Needs your OK row never shows Starting and never carries both classes', async () => {
