@@ -622,9 +622,15 @@ pub(crate) struct OAuthSecretBlob {
 /// rollback-on-DB-failure shape as `bind_secret_to_connection` — one
 /// function per operation, this is that operation's `oauth`-kind sibling,
 /// not a second ad hoc write path.
-/// #817 PR 7 red stub: refuses nothing yet.
-#[allow(dead_code)]
-pub(crate) fn check_oauth_client_secret(_client_secret: &str) -> Result<(), String> {
+/// The one length rule for an oauth client secret (#817 PR 7, Matt's
+/// ruling): trimmed, at least `MIN_SECRET_LENGTH` characters. The bind
+/// below calls it, and `persist_registration_outcome` (`mcp_oauth.rs`)
+/// calls it before any write, so a refusal is told apart from a failed
+/// local write by where it came from, never by its text.
+pub(crate) fn check_oauth_client_secret(client_secret: &str) -> Result<(), String> {
+    if trim_value(client_secret).chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
     Ok(())
 }
 
@@ -637,10 +643,8 @@ pub(crate) fn bind_oauth_secret_to_connection(
     bound_origin: &str,
     client_secret: &str,
 ) -> Result<(), String> {
+    check_oauth_client_secret(client_secret)?;
     let client_secret = trim_value(client_secret);
-    if client_secret.chars().count() < MIN_SECRET_LENGTH {
-        return Err(SHORT_VALUE_ERROR.to_string());
-    }
 
     let blob = OAuthSecretBlob { client_secret: Some(client_secret.to_string()), ..Default::default() };
     let serialized =

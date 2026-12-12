@@ -419,21 +419,28 @@ async fn register_client_via(
 /// goes into the connection's ONE sign-in entry via
 /// `secrets::bind_oauth_secret_to_connection` — ruling 3, never a second
 /// row, never a bespoke write path per registration path.
+///
+/// #817 item 2 (Matt's Q9): the error is typed, so a caller never tells a
+/// refusal from a failed local write by its text.
 #[allow(dead_code)] // no production caller until piece 4 wires the sign-in flow; exercised directly by this module's own tests
 fn persist_registration_outcome(
     conn: &rusqlite::Connection,
     connection_id: &str,
     oauth_meta: &OAuthMeta,
     outcome: &ClientRegistrationOutcome,
-) -> Result<(), String> {
+) -> Result<(), PersistRegistrationError> {
     let registration = match outcome {
         ClientRegistrationOutcome::Dcr(r) | ClientRegistrationOutcome::Cimd(r) | ClientRegistrationOutcome::Pasted(r) => r,
         ClientRegistrationOutcome::RequiresPastedClientId => return Ok(()),
     };
+    if let Some(client_secret) = &registration.client_secret {
+        crate::secrets::check_oauth_client_secret(client_secret).map_err(PersistRegistrationError::Refused)?;
+    }
 
     let mut fresh = oauth_meta.clone();
     fresh.client_id = Some(registration.client_id.clone());
-    mcp_connections::write_oauth_meta(conn, connection_id, &fresh)?;
+    mcp_connections::write_oauth_meta(conn, connection_id, &fresh)
+        .map_err(|_| PersistRegistrationError::LocalWrite("write_oauth_meta"))?;
 
     if let Some(client_secret) = &registration.client_secret {
         let (connection_name, bound_origin): (String, String) = conn
@@ -442,13 +449,26 @@ fn persist_registration_outcome(
                 rusqlite::params![connection_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(|_| "Connection not found.".to_string())?;
-        let secret_name = crate::secrets::generate_unique_oauth_secret_name(conn, &connection_name)?;
+            .map_err(|_| PersistRegistrationError::LocalWrite("connection_lookup"))?;
+        let secret_name = crate::secrets::generate_unique_oauth_secret_name(conn, &connection_name)
+            .map_err(|_| PersistRegistrationError::LocalWrite("secret_name"))?;
         let secret_id = Uuid::new_v4().to_string();
-        crate::secrets::bind_oauth_secret_to_connection(conn, &secret_id, &secret_name, connection_id, &bound_origin, client_secret)?;
+        crate::secrets::bind_oauth_secret_to_connection(conn, &secret_id, &secret_name, connection_id, &bound_origin, client_secret)
+            .map_err(|_| PersistRegistrationError::LocalWrite("bind_secret"))?;
     }
 
     Ok(())
+}
+
+/// Why saving a registration failed (#817 item 2, Matt's Q9).
+#[derive(Debug, PartialEq)]
+pub enum PersistRegistrationError {
+    /// Pane's own check refused a pasted value before anything was
+    /// written. Carries Pane's own line; screen 7 lets the user retry.
+    Refused(String),
+    /// A local read or write failed. Carries only the step, for the log,
+    /// never the error's text. Shows W1 and ends the attempt.
+    LocalWrite(&'static str),
 }
 
 /// Piece 4's entry point for the DCR/CIMD half of registration: register,
@@ -486,7 +506,7 @@ pub async fn register_and_persist_client(
 ) -> Result<ClientRegistrationOutcome, String> {
     let outcome = register_client(oauth_meta, loopback_redirect_uri).await;
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    persist_registration_outcome(&conn, connection_id, oauth_meta, &outcome)?;
+    persist_registration_outcome(&conn, connection_id, oauth_meta, &outcome).map_err(|e| format!("{:?}", e))?;
     Ok(outcome)
 }
 
@@ -501,8 +521,8 @@ pub fn register_and_persist_pasted_client(
     oauth_meta: &OAuthMeta,
     client_id: String,
     client_secret: Option<String>,
-) -> Result<ClientRegistrationOutcome, String> {
-    let registration = register_with_pasted_client_id(client_id, client_secret)?;
+) -> Result<ClientRegistrationOutcome, PersistRegistrationError> {
+    let registration = register_with_pasted_client_id(client_id, client_secret).map_err(PersistRegistrationError::Refused)?;
     let outcome = ClientRegistrationOutcome::Pasted(registration);
     persist_registration_outcome(conn, connection_id, oauth_meta, &outcome)?;
     Ok(outcome)
@@ -1445,12 +1465,18 @@ where
     };
     {
         let conn = db.0.lock().map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "save_pasted_client", "db_lock"))?;
-        // Ruling 1 (#553, Matt, 2026-12-03): this specific failure — Pane's
-        // own local validation, before any network call — is the "mistyped
-        // client id" case the caller must treat as retryable-in-place, so
-        // it gets its own variant rather than `SetupFailed`.
-        register_and_persist_pasted_client(&conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone())
-            .map_err(SignInError::ClientIdRejected)?;
+        // Ruling 1 (#553, Matt, 2026-12-03): Pane's own refusal, before any
+        // network call, is the "mistyped client id" case the caller treats
+        // as retryable-in-place. A failed local write is W1 and ends the
+        // attempt (Matt's Q9, #817). Told apart by type, never by text.
+        register_and_persist_pasted_client(&conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone()).map_err(
+            |e| match e {
+                PersistRegistrationError::Refused(line) => SignInError::ClientIdRejected(line),
+                PersistRegistrationError::LocalWrite(step) => {
+                    sign_in_step_failed(SignInError::SetupFailed, "save_pasted_client", step)
+                }
+            },
+        )?;
     }
     let listener = LoopbackListener::bind().await?;
     run_authorization_code_sign_in_via(
