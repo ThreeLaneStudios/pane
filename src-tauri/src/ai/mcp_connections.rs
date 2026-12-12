@@ -2852,6 +2852,7 @@ mod tests {
     /// Mutation: make the INSERT in that function write `jobs_may_act = 1`,
     /// this reddens.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn oauth_sign_in_creation_path_leaves_jobs_may_act_off() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -3895,6 +3896,7 @@ mod tests {
     /// Red on 4b3d999: the status is not part of this write at all, so the
     /// tools and `protocol_version` are stored even though the promote fails.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_with_commits_tools_protocol_version_and_status_together() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -4679,6 +4681,7 @@ mod tests {
     /// ever called, so it is NOT blocked by this gap.
 
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_reauth_oauth_via_writes_needs_reauth_and_last_error_when_the_service_refuses() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -4976,6 +4979,7 @@ mod tests {
     /// secret, so this also proves a secret-less registration doesn't
     /// somehow still leave a stray row), no keychain entry.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_start_via_rolls_back_fully_when_the_service_refuses() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5075,6 +5079,7 @@ mod tests {
     /// `connection_oauth_sign_in_start_via` and re-running this test,
     /// which reproduced exactly that error and was reverted after.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_start_via_clears_an_abandoned_same_name_row_before_inserting() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5121,6 +5126,7 @@ mod tests {
     /// guard is what this test actually exercises, not a vacuous pass.
     /// Reverted after capturing that failure.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_start_via_never_clears_a_row_belonging_to_a_live_sign_in() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5169,6 +5175,7 @@ mod tests {
     /// predicate `sweep_orphaned_oauth_sign_ins` already uses, reused
     /// rather than reinvented.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_start_via_never_clears_a_connected_connection_with_the_same_name() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5463,6 +5470,7 @@ mod tests {
     /// no_partial_row` above cannot cover, because firing `cancel()`
     /// itself already empties the slot regardless of `clear()`.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_cancel_is_a_no_op_after_a_sign_in_concludes_on_its_own() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5653,6 +5661,7 @@ mod tests {
     /// opened a browser. Also proves the secret value never leaks into
     /// the returned error string.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_submit_pasted_client_id_via_rolls_back_fully_when_the_service_refuses() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5748,6 +5757,7 @@ mod tests {
     /// test would not have been able to tell apart from "rolled back
     /// correctly" without the `connection_count` assertion also passing).
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_submit_pasted_client_id_via_stays_retryable_when_the_service_rejects_the_client_id() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5798,6 +5808,7 @@ mod tests {
     /// `is_retryable_client_id_rejection` isn't accidentally `true` for
     /// everything.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connection_oauth_sign_in_submit_pasted_client_id_via_still_rolls_back_when_the_browser_cannot_open() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5853,6 +5864,7 @@ mod tests {
     /// marked somehow" — then completes the sign-in for real and proves
     /// the SAME row is now present, unhidden, the moment it's `Signed`.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connections_list_hides_a_live_in_progress_oauth_sign_in_but_shows_it_once_signed() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -5948,6 +5960,7 @@ mod tests {
     /// ins` at all, so the row (and its orphaned secret) survived
     /// forever.
     #[test]
+    #[serial_test::serial(keychain_override)]
     fn sweep_orphaned_oauth_sign_ins_removes_a_row_left_behind_by_a_crash() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6011,6 +6024,7 @@ mod tests {
     /// zero tools) is NOT an abandoned sign-in. The sweep must keep the
     /// row and its secret.
     #[test]
+    #[serial_test::serial(keychain_override)]
     fn sweep_keeps_a_signed_in_oauth_row_that_went_needs_reauth_with_zero_tools() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6033,6 +6047,7 @@ mod tests {
     /// #727: the by-name clear shares the sweep's predicate, so the same
     /// kind of row survives a new attempt under the same name.
     #[test]
+    #[serial_test::serial(keychain_override)]
     fn clear_abandoned_by_name_keeps_the_same_kind_of_row() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6063,6 +6078,7 @@ mod tests {
     /// what the list itself shows afterward, not just what the row
     /// count says.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn connections_list_impl_shows_nothing_after_a_cancelled_or_failed_sign_in() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6111,6 +6127,7 @@ mod tests {
     /// sanctioned reader (`secrets::value_for_connection`) — never a
     /// second, divergent read of the stored blob.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_populates_tools_and_protocol_version() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6143,6 +6160,7 @@ mod tests {
     /// tools" either. The connection stays (tokens kept) in `error`, with
     /// the reached-but-unreadable reason stored, and the summary says so.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_marks_the_connection_unreadable_when_discovery_fails() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6175,6 +6193,7 @@ mod tests {
     /// sign-in itself just worked, so the service was reached. A 401 or
     /// 403 has its own reason (#811, the test below).
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_treats_a_non_401_or_403_failure_as_unreadable() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6198,6 +6217,7 @@ mod tests {
     /// #811 item 3. Red on 4b2acaf: a 401 or 403 right after sign-in was
     /// collapsed to the tool-list-unreadable reason.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_keeps_a_401_or_403_as_its_own_refused_reason() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
@@ -6225,6 +6245,7 @@ mod tests {
     /// #719: a real success, including a real zero-tool success, is not
     /// the unreadable state.
     #[tokio::test]
+    #[serial_test::serial(keychain_override)]
     async fn discover_tools_after_sign_in_via_reports_success_for_zero_tools_without_the_unreadable_flag() {
         let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
