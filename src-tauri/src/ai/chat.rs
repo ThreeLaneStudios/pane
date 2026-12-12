@@ -2698,6 +2698,9 @@ pub(crate) fn check_connection_job_gate(
         Some(crate::ai::mcp_transport::Label::Acts) if jobs_may_act => Ok(()),
         Some(crate::ai::mcp_transport::Label::Acts) => Err(("jobs_may_act_off", acts_refusal())),
         Some(crate::ai::mcp_transport::Label::Deletes) => {
+            // A name with no allowed character is stored as "", and the
+            // card calls it "a tool" (#782).
+            let tool_name = if tool_name.is_empty() { "a tool" } else { tool_name };
             Err(("deletes_in_job", format!("Needs your OK: {} deletes on {}.", tool_name, connection_name)))
         }
         None => Err(("unknown_label", acts_refusal())),

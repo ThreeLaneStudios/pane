@@ -461,11 +461,14 @@ fn sweep_orphaned_oauth_sign_ins(conn: &Connection, in_progress: &HashSet<String
 /// this predicate's own definition — discovered tool, any usage-log row)
 /// rather than two copies of the same four statements drifting apart.
 fn delete_provisional_oauth_row(conn: &Connection, connection_id: &str) -> Result<(), String> {
+    // The keychain entry first, as in `connection_delete_impl` (#782): a
+    // failed removal leaves the row, its requests, and its cards in place.
+    crate::secrets::delete_secret_for_connection(conn, connection_id)?;
     // §41.2, build PR 4c-3 (#553): consent requests reference the
-    // connection and card rows reference the requests, so both go first.
+    // connection and card rows reference the requests, so both go before
+    // the rows they reference.
     crate::ai::mcp_consent::delete_consent_for_connection(conn, connection_id)
         .map_err(|e| format!("delete_provisional_oauth_row: {}", e))?;
-    crate::secrets::delete_secret_for_connection(conn, connection_id)?;
     conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
         .map_err(|e| format!("delete_provisional_oauth_row: tools delete failed: {}", e))?;
     conn.execute("DELETE FROM connection_usage_log WHERE connection_id = ?1", params![connection_id])
@@ -2456,7 +2459,8 @@ pub fn connection_edit_address(connection_id: String, new_address: String, db: S
 /// the tokens it needs to revoke still exist — then the keychain entry
 /// (via `delete_secret_for_connection`, which aborts the WHOLE delete if
 /// the keychain removal fails — nothing else is touched in that case),
-/// then tools/usage-log rows, then the connection row itself. A
+/// then the consent requests and their cards (§41.2, #782), then
+/// tools/usage-log rows, then the connection row itself. A
 /// connection with no OAuth sign-in at all (`api_key`/`none`, or an
 /// `oauth` connection that never completed one) is unaffected —
 /// `revoke_tokens_best_effort` is a no-op the moment it finds no pinned
@@ -2479,12 +2483,14 @@ pub(crate) async fn connection_delete_impl(db: &DbState, connection_id: &str) ->
     }
 
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    // §41.2, build PR 4c-3 (#553): the connection's consent requests and
-    // their card rows go first (cards reference requests, requests
-    // reference the connection), before anything that cannot be undone.
+    // The keychain entry goes first: it cannot be undone, and no
+    // transaction spans it, so a failed removal returns here with the
+    // connection, its requests, and its cards all still in place (#782).
+    crate::secrets::delete_secret_for_connection(&conn, connection_id)?;
+    // §41.2, build PR 4c-3 (#553): then the consent requests and their card
+    // rows (cards reference requests, requests reference the connection).
     crate::ai::mcp_consent::delete_consent_for_connection(&conn, connection_id)
         .map_err(|e| format!("connection_delete: {}", e))?;
-    crate::secrets::delete_secret_for_connection(&conn, connection_id)?;
     conn.execute("DELETE FROM connection_tools WHERE connection_id = ?1", params![connection_id])
         .map_err(|e| format!("connection_delete: tools delete failed: {}", e))?;
     conn.execute("DELETE FROM connection_usage_log WHERE connection_id = ?1", params![connection_id])
@@ -3641,21 +3647,58 @@ mod tests {
     /// `INSERT` is not counted here: the creation paths are pinned by
     /// `every_production_connection_insert_writes_jobs_may_act_zero`.
     fn jobs_may_act_writers(file: &str, prod: &str) -> Vec<(String, String)> {
-        // Stub for the red commit: the old case-sensitive, UPDATE-only scan.
-        let needle = ["UPDATE connections", " SET "].concat();
-        let mut writers = Vec::new();
-        let mut rest = prod;
-        while let Some(i) = rest.find(&needle) {
-            let after = &rest[i + needle.len()..];
-            let stmt_end = after.find('"').unwrap_or(after.len());
-            if after[..stmt_end].contains("jobs_may_act") {
-                let before = &rest[..i];
-                let enclosing_fn = before.rfind("fn ").map(|f| before[f + 3..].split('(').next().unwrap_or("").trim().to_string()).unwrap_or_default();
-                writers.push((file.to_string(), enclosing_fn));
+        // ASCII lower-casing keeps every byte offset, so `prod` can be indexed with them.
+        let lower = prod.to_ascii_lowercase();
+        let mut found: Vec<(usize, String)> = Vec::new();
+        for verb in ["update ", "insert ", "replace "] {
+            let mut from = 0;
+            while let Some(rel) = lower[from..].find(verb) {
+                let at = from + rel;
+                from = at + verb.len();
+                if lower[..at].chars().last().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                    continue;
+                }
+                // `INSERT OR REPLACE` is read once, from its `INSERT`.
+                if verb == "replace " && lower[..at].ends_with("or ") {
+                    continue;
+                }
+                let end = lower[from..].find('"').map(|e| from + e).unwrap_or(lower.len());
+                let stmt = &lower[at..end];
+                let mut tokens = stmt.split_whitespace().skip(1);
+                let mut next = tokens.next();
+                if next == Some("or") {
+                    tokens.next();
+                    next = tokens.next();
+                }
+                if verb != "update " {
+                    if next != Some("into") {
+                        continue;
+                    }
+                    next = tokens.next();
+                }
+                let table = next.and_then(|t| t.split('(').next()).unwrap_or("").trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']');
+                if table.strip_prefix("main.").unwrap_or(table) != "connections" {
+                    continue;
+                }
+                let counts = match verb {
+                    "update " => stmt.contains("jobs_may_act"),
+                    "replace " => true,
+                    _ => stmt.contains(" or replace ") || stmt.contains("do update"),
+                };
+                if counts {
+                    found.push((at, verb.to_string()));
+                }
             }
-            rest = &after[stmt_end..];
         }
-        writers
+        found.sort();
+        found
+            .into_iter()
+            .map(|(at, _)| {
+                let before = &prod[..at];
+                let enclosing = before.rfind("fn ").map(|f| before[f + 3..].split('(').next().unwrap_or("").trim().to_string()).unwrap_or_default();
+                (file.to_string(), enclosing)
+            })
+            .collect()
     }
 
     /// #782: the scan sees a writer in any of the forms SQLite allows, not

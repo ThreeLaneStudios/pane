@@ -803,9 +803,12 @@ fn refused_sign_in_log_line(connection_name: &str, _service_error: &str) -> Stri
     format!("[OAUTH] run_authorization_code_sign_in: {} refused the sign-in, class=refused", connection_name)
 }
 
-/// The log line for a reply whose `iss` is not the pinned issuer.
-fn issuer_mismatch_log_line(connection_name: &str, got: &str, expected: &str) -> String {
-    format!("[OAUTH] run_authorization_code_sign_in: iss mismatch for {} (got {}, expected {}) — the reply was ignored", connection_name, got, expected)
+/// The log line for a reply whose `iss` is not the pinned issuer (#782,
+/// §41.5): a class label only. Both values are outside text (the reply's
+/// own, and the one discovery pinned from the service), so neither is
+/// logged.
+fn issuer_mismatch_log_line(connection_name: &str, _got_iss: &str, _pinned_issuer: &str) -> String {
+    format!("[OAUTH] run_authorization_code_sign_in: {} sent a reply from a different issuer, class=issuer_mismatch — the reply was ignored", connection_name)
 }
 
 /// Refresh line 6 (§41.5): the service accepted the sign-in but Pane
@@ -1096,10 +1099,7 @@ where
 
     if let Some(iss) = &callback.iss {
         if iss != &oauth_meta.endpoints.issuer {
-            eprintln!(
-                "[OAUTH] run_authorization_code_sign_in: iss mismatch for {} (got {}, expected {}) — the reply was ignored",
-                connection_name, iss, oauth_meta.endpoints.issuer
-            );
+            eprintln!("{}", issuer_mismatch_log_line(connection_name, iss, &oauth_meta.endpoints.issuer));
             return Err(SignInError::ReplyMismatch);
         }
     }
