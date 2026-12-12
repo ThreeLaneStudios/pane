@@ -6109,7 +6109,7 @@ mod settle_recurring_job_outcome_tests_3133 {
     }
 
     /// A recurring/heartbeat job's row the moment `scheduler_tick`'s
-    /// post-completion bookkeeping reaches it — `status = 'running'` (the
+    /// post-completion bookkeeping reaches it: `status = 'running'` (the
     /// row stays `running` for the whole run, #833; the finish returns it
     /// to `pending`), `next_run_at` already in the future (moved by
     /// `recompute_recurrence` AT CLAIM TIME, §36.3.5). `settle_recurring_job_outcome` must never need to touch
