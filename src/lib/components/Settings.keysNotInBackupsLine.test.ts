@@ -28,6 +28,10 @@ describe('Settings: Backups keys line (#555)', () => {
   });
 
   it('does not name a computer brand in the line', () => {
-    expect(LINE.toLowerCase()).not.toMatch(/\bmac\b|macos|windows|linux/);
+    const found = [...backupsSection().matchAll(/<div class="form-row-sublabel">([^<]*)<\/div>/g)]
+      .map((m) => m[1])
+      .filter((text) => text.includes('API keys'));
+    expect(found.length).toBe(1);
+    expect(found[0].toLowerCase()).not.toMatch(/\bmac\b|macos|windows|linux/);
   });
 });
