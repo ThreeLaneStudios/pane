@@ -373,6 +373,44 @@ export function toDatetimeLocalValue(raw: string | null, tz?: string): string {
   return `${yyyy}-${mm}-${dd}T${hh}:${mi}`;
 }
 
+/** #846: the default date and time for a new Once job: the next full hour
+ *  strictly after `now` (exactly on the hour still moves to the next one),
+ *  as wall-clock `YYYY-MM-DD` and `HH:MM` in `tz` (an IANA zone name) or,
+ *  when `tz` is omitted, the local zone, the same rule as
+ *  `toDatetimeLocalValue`. Pure: the caller passes `now`, nothing here reads
+ *  the clock. The hour is added on the wall-clock fields, so the date rolls
+ *  over midnight (23:30 gives 00:00 the next day). */
+export function defaultOnceDateTime(now: Date, tz?: string): { date: string; time: string } {
+  let y: number, mo: number, d: number, h: number;
+  if (tz) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const num = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
+    y = num('year');
+    mo = num('month');
+    d = num('day');
+    h = num('hour');
+  } else {
+    y = now.getFullYear();
+    mo = now.getMonth() + 1;
+    d = now.getDate();
+    h = now.getHours();
+  }
+  // Wall-clock arithmetic in UTC fields so month and year roll correctly.
+  const next = new Date(Date.UTC(y, mo - 1, d, h + 1, 0, 0));
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    date: `${next.getUTCFullYear()}-${pad(next.getUTCMonth() + 1)}-${pad(next.getUTCDate())}`,
+    time: `${pad(next.getUTCHours())}:00`,
+  };
+}
+
 /** Recurring-job pre-fill: the inverse of `ScheduledPanel.svelte`'s
  *  `buildCron()` — matches exactly the 4 literal shapes that function
  *  can produce (`daily`: `MM HH * * *`; `weekdays`: `MM HH * * 1-5`;
