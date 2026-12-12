@@ -792,6 +792,15 @@ fn sign_in_step_failed(error: SignInError, step: &str, class: &str) -> SignInErr
     error
 }
 
+/// The cap on one sign-in attempt's wait for the browser (ruling 14). One
+/// value for every sign-in route.
+pub(crate) const FIVE_MINUTES: Duration = Duration::from_secs(300);
+
+/// The log line for a sign-in the service refused (#817 item 4).
+fn refused_sign_in_log_line(connection_name: &str, service_error: &str) -> String {
+    format!("[OAUTH] run_authorization_code_sign_in: {} refused the sign-in: {}", connection_name, service_error)
+}
+
 /// Refresh line 6 (§41.5): the service accepted the sign-in but Pane
 /// could not store it. Shared by the refresh and the sign-in.
 fn token_save_failed_line(name: &str) -> String {
@@ -1069,7 +1078,7 @@ where
     let callback = listener.await_callback(attempt_timeout, cancel_rx).await?;
 
     if let Some(error) = callback.error {
-        eprintln!("[OAUTH] run_authorization_code_sign_in: {} refused the sign-in: {}", connection_name, error);
+        eprintln!("{}", refused_sign_in_log_line(connection_name, &error));
         return Err(SignInError::Refused(error));
     }
 
@@ -1158,7 +1167,6 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    const FIVE_MINUTES: Duration = Duration::from_secs(300);
     let (_, token_client) = mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
         .await
         .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "token_client", "refused_by_guard"))?;
@@ -1385,7 +1393,6 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    const FIVE_MINUTES: Duration = Duration::from_secs(300);
     let listener = LoopbackListener::bind().await?;
     let redirect_uri = listener.redirect_uri();
     let outcome = register_client(oauth_meta, &redirect_uri).await;
@@ -1439,7 +1446,7 @@ where
 /// is the thin wrapper every real caller still uses, passing `None`;
 /// `Some(...)` is confined to this module's own tests.
 #[allow(clippy::too_many_arguments)]
-async fn continue_pasted_oauth_sign_in_via<F, Fut>(
+pub(crate) async fn continue_pasted_oauth_sign_in_via<F, Fut>(
     db: &crate::database::DbState,
     connection_id: &str,
     connection_name: &str,
@@ -1517,7 +1524,6 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    const FIVE_MINUTES: Duration = Duration::from_secs(300);
     continue_pasted_oauth_sign_in_via(
         db,
         connection_id,
@@ -1630,7 +1636,6 @@ where
             .await
         }
         Some(token_client) => {
-            const FIVE_MINUTES: Duration = Duration::from_secs(300);
             run_authorization_code_sign_in_via(
                 db,
                 connection_id,
@@ -4602,6 +4607,14 @@ mod tests {
         let line = token_exchange_log_line(&TokenExchangeError::Status(reqwest::StatusCode::BAD_REQUEST));
         assert!(line.contains("class=status") && line.contains("status=400"), "{}", line);
         assert!(!line.contains("Bad Request"), "only the status code, never its text: {}", line);
+    }
+
+    /// #817 item 4. Red on the old line: it carried the service's `error`.
+    #[test]
+    fn a_refused_sign_in_logs_a_class_and_not_the_services_text() {
+        let line = refused_sign_in_log_line("Riverside", SIGN_IN_SENTINEL);
+        assert!(line.contains("class="), "{}", line);
+        assert!(!line.contains(SIGN_IN_SENTINEL), "the log line must not carry the service's text: {}", line);
     }
 }
 
