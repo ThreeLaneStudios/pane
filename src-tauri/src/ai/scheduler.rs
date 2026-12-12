@@ -10566,9 +10566,12 @@ mod scheduler_v2_tests {
         );
 
         assert_ne!(job_session_id, origin_session.id, "sanity: the job's own session and the origin session must be two different rows");
+        // `synthetic = 0` picks the reply, not the job's synthetic brief row
+        // (which also carries `job_id`): without it the row returned depends
+        // on the query plan, which #810's two new columns changed.
         let own_session_content: String = conn
             .query_row(
-                "SELECT content FROM chat_messages_local WHERE thread_id = ?1 AND job_id = ?2",
+                "SELECT content FROM chat_messages_local WHERE thread_id = ?1 AND job_id = ?2 AND synthetic = 0",
                 params![job_session_id, job_id],
                 |r| r.get(0),
             )
