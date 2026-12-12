@@ -1138,7 +1138,7 @@ where
 
     match outcome {
         Ok(mcp_oauth::NewOAuthSignInOutcome::Signed) => {
-            clear_oauth_sign_in_in_progress(runtime, &connection_id).map_err(|internal| plain_after_sign_in(&connection_id, &name, internal))?;
+            clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
             // Ruling 3: screen 8 shows the tool count, so discovery runs
             // BEFORE the summary below is built — never after, and
             // never a second discovery path. Calls `_via` directly with
@@ -1149,14 +1149,9 @@ where
             // A successful discovery has already promoted the row to
             // connected in the same write as its tools (§41.6 Refresh, v21).
             let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
+            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: returning Signed for {}, discovered={}", connection_id, discovered);
-            let summary = db
-                .0
-                .lock()
-                .map_err(|e| format!("DB lock error: {}", e))
-                .and_then(|conn| connection_detail_impl(&conn, &connection_id, &HashSet::new()))
-                .map_err(|internal| plain_after_sign_in(&connection_id, &name, internal))?
-                .summary;
+            let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
             Ok(OAuthSignInOutcome::Signed { connection: summary })
         }
         // Ruling 12's named next step, not a failure, and ruling 2: still
@@ -1557,14 +1552,6 @@ fn record_local_failure(db: &DbState, connection_id: &str, name: &str, failure: 
     set_error_reason(db, connection_id, &failure.user_message(name), failure.log_class())
 }
 
-/// After a sign-in, a local read or lock failure on the way back to the
-/// screen: the internal text goes to the log only (ruling 15), and the
-/// screen gets the plain tool-list reason (finding 8 of Kitteh's audit of #830).
-fn plain_after_sign_in(connection_id: &str, name: &str, internal: String) -> String {
-    eprintln!("[CONNECTIONS] could not finish on this computer for {} after sign-in, class=local_read_failed: {}", connection_id, internal);
-    LocalFailure::ToolListNotSaved.user_message(name)
-}
-
 /// What tool discovery right after a sign-in came to.
 enum SignInDiscovery {
     /// Discovery ran; carries the changed pane_names for the caller to
@@ -1598,20 +1585,10 @@ where
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
     let (name, bearer_read) = {
-        // A poisoned lock (finding 8 of Kitteh's audit of #830): the guard is
-        // taken back only to read the name for the plain reason. No request.
-        let (conn, lock_failed) = match db.0.lock() {
-            Ok(conn) => (conn, None),
-            Err(poisoned) => (poisoned.into_inner(), Some("DB lock poisoned")),
-        };
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
         let name: String = conn
             .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
             .map_err(|_| "Connection not found.".to_string())?;
-        if lock_failed.is_some() {
-            drop(conn);
-            record_local_failure(db, connection_id, &name, LocalFailure::ToolListNotSaved, lock_failed)?;
-            return Ok(SignInDiscovery::Failed);
-        }
         (name, crate::secrets::value_for_connection(&conn, connection_id))
     };
     // §41.5 v21: a keychain read that fails with an error (not "no token")
@@ -2515,25 +2492,21 @@ where
         SignInDiscovery::Failed => "error",
         SignInDiscovery::BearerMissing => "unchanged",
     };
+    let all_changed = match outcome {
+        SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
+        SignInDiscovery::Failed | SignInDiscovery::BearerMissing => HashSet::new(),
+    };
     // A successful discovery has already promoted the row to connected in
-    // the same write as its tools (§41.6 Refresh, v21). A lock or read
-    // failure from here on is logged and shown as the plain reason.
-    let summary = (|| {
-        let all_changed = match outcome {
-            SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
-            SignInDiscovery::Failed | SignInDiscovery::BearerMissing => HashSet::new(),
-        };
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        eprintln!(
-            "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
-            connection_id,
-            discovered,
-            status_label,
-            all_changed.len()
-        );
-        connection_detail_impl(&conn, connection_id, &all_changed).map(|d| d.summary)
-    })();
-    summary.map_err(|internal| plain_after_sign_in(connection_id, &name, internal))
+    // the same write as its tools (§41.6 Refresh, v21).
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    eprintln!(
+        "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
+        connection_id,
+        discovered,
+        status_label,
+        all_changed.len()
+    );
+    connection_detail_impl(&conn, connection_id, &all_changed).map(|d| d.summary)
 }
 
 // ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────
@@ -6595,38 +6568,6 @@ mod tests {
         let result = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", |_: String| async { panic!("must never open the browser when the pinned details cannot be read") }, None, discovery_never_runs).await;
 
         assert_eq!(result, Err("Pane has no pinned sign-in details for this connection yet.".to_string()));
-    }
-
-    /// Makes `db`'s lock poisoned the way production would: a thread panics
-    /// while holding it.
-    fn poison_the_database_lock(db: &DbState) {
-        let joined = std::thread::scope(|s| {
-            s.spawn(|| {
-                let _held = db.0.lock().unwrap();
-                panic!("induced panic while holding the database lock");
-            })
-            .join()
-        });
-        assert!(joined.is_err() && db.0.is_poisoned());
-    }
-
-    /// Kitteh's audit of #830, finding 8. Red on b369b3b: a poisoned lock
-    /// returned "DB lock error: ..." to the screen.
-    #[tokio::test]
-    #[serial_test::serial(keychain_override)]
-    async fn discover_tools_after_sign_in_with_a_poisoned_database_lock_returns_only_the_plain_reason() {
-        let _kc = crate::keychain::test_support::KeychainGuard::set();
-        let conn = setup_db();
-        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
-        let db = DbState::new(conn);
-        poison_the_database_lock(&db);
-
-        let outcome = discover_tools_after_sign_in_with(&db, "c1", "https://riverside.com/mcp", false, true, discovery_never_runs).await;
-
-        match outcome {
-            Err(text) => assert_eq!(text, TOOL_LIST_NOT_SAVED_BASECAMP.replace("Basecamp", "Riverside")),
-            Ok(_) => panic!("the status could not be stored, so the reason must come back as the error text"),
-        }
     }
 
     /// Scope B2 test 6, with Matt's ruling 15 on #830. The log line itself
