@@ -6755,7 +6755,7 @@ mod tests {
     /// Every reason the code stores that names the connection. Needs the
     /// keychain override (the refresh code reads it).
     fn stored_reasons_naming(name: &str) -> Vec<Stored> {
-        use crate::ai::mcp_oauth::RefreshFailureReason as R;
+        use crate::ai::mcp_oauth::{RefreshFailureReason as R, SignInError};
         use mcp_transport::ConnectError as E;
         let st = |label, auth, status, text: String, flags| Stored { label, auth, status, current: text.clone(), text, flags };
         let none = (false, false, false);
@@ -6773,6 +6773,16 @@ mod tests {
             st("refresh_storage_failed", "oauth", "needs_reauth", stored_by_refresh(name, R::StorageFailed), none),
             st("refresh_rejected", "oauth", "needs_reauth", stored_by_refresh(name, R::Rejected), none),
         ];
+        // `connection_reauth_oauth_via` stores `SignInError::user_message` for a failed re-sign-in.
+        for (label, e) in [
+            ("sign_in_timed_out", SignInError::TimedOut),
+            ("sign_in_cancelled", SignInError::Cancelled),
+            ("sign_in_refused", SignInError::Refused("access_denied".to_string())),
+            ("sign_in_reply_mismatch", SignInError::ReplyMismatch),
+            ("sign_in_finish_failed", SignInError::FinishFailed),
+        ] {
+            out.push(st(label, "oauth", "needs_reauth", e.user_message(name), none));
+        }
         // What 1.0.96 stored before the wording changed (#817, #841).
         let mut old = st(
             "old_saved_sign_in_unreadable",
@@ -6805,6 +6815,32 @@ mod tests {
             LocalFailure::SavedSignInUnreadable.user_message("Linear"), // names another connection
         ]
     }
+
+    /// Each function that stores a reason in `last_error`, with the table
+    /// labels (`stored_reasons_naming`) of the name-bearing reasons it
+    /// stores. The scan below pins the functions; the enforcement test pins
+    /// the labels, so a counted writer cannot be left out of the table.
+    const WRITER_REASON_GROUPS: &[(&str, &[&str])] = &[
+        ("apply_refresh_failure", &["refresh_endpoints_changed", "refresh_storage_failed", "refresh_rejected"]),
+        ("connection_reauth_oauth_via", &["sign_in_timed_out", "sign_in_cancelled", "sign_in_refused", "sign_in_reply_mismatch", "sign_in_finish_failed"]),
+        ("connection_rename_impl", &[]), // carries the reasons above
+        ("connection_test_via", &["no_sign_in", "key_rejected"]),
+        ("reconcile_missing_keychain_entries", &[]), // the no-key line names nothing
+        (
+            "set_error_reason",
+            &[
+                "refused_after_sign_in",
+                "tool_list_unreadable",
+                "tool_list_not_saved",
+                "key_tool_list_not_saved",
+                "keyless_tool_list_not_saved",
+                "saved_sign_in_unreadable",
+                "saved_key_unreadable",
+            ],
+        ),
+        ("recheck_endpoints_at_test", &["refresh_endpoints_changed"]),
+        ("secrets_delete_impl", &[]), // the no-key line names nothing
+    ];
 
     fn seed_reason(conn: &Connection, name: &str, auth_type: &str, status: &str, reason: &str) {
         insert_connection(conn, "c1", name, "https://riverside.com", status);
@@ -6872,7 +6908,7 @@ mod tests {
     #[test]
     #[serial_test::serial(keychain_override)]
     fn rename_carries_exactly_the_stored_reasons_that_name_the_connection() {
-        use crate::ai::mcp_oauth::RefreshFailureReason as R;
+        use crate::ai::mcp_oauth::{RefreshFailureReason as R, SignInError};
         use mcp_transport::ConnectError as E;
         let _kc = KeychainGuard::set();
         let _ = |f: &LocalFailure| match f {
@@ -6888,10 +6924,25 @@ mod tests {
         let _ = |r: &R| match r {
             R::EndpointsChanged | R::StorageFailed | R::Rejected => (),
         };
+        let _ = |e: &SignInError| match e {
+            SignInError::TimedOut
+            | SignInError::Cancelled
+            | SignInError::Refused(_)
+            | SignInError::BrowserCouldNotOpen
+            | SignInError::ReplyMismatch
+            | SignInError::SetupFailed
+            | SignInError::FinishFailed
+            | SignInError::TokenSaveFailed
+            | SignInError::ClientIdRejected(_) => (),
+        };
         let name = "Zed";
         let mut every: Vec<(String, String)> = stored_reasons_naming(name).into_iter().map(|r| (r.label.to_string(), r.text)).collect();
         for e in [E::Unreachable, E::TimedOut, E::NotMcp, E::Moved { location: None }, E::Other("other".to_string())] {
             every.push(("connect_error".to_string(), e.user_message(name)));
+        }
+        // The other `SignInError`s: two name nothing, one is the refresh line already in the table.
+        for e in [SignInError::BrowserCouldNotOpen, SignInError::SetupFailed, SignInError::ClientIdRejected("Paste the client ID.".to_string()), SignInError::TokenSaveFailed] {
+            every.push(("sign_in_other".to_string(), e.user_message(name)));
         }
         every.extend(stored_reasons_not_naming().into_iter().map(|t| ("not_naming".to_string(), t)));
         let listed: Vec<String> = named_reasons(name).into_iter().map(|(_, t)| t).collect();
@@ -6904,37 +6955,63 @@ mod tests {
         for text in listed.iter().filter(|t| !every.iter().any(|(_, e)| e == *t)) {
             problems.push(format!("listed but nothing stores it: {}", text));
         }
+        // Every writer's group is in the table, and every table row belongs to a writer.
+        let labels: Vec<&str> = stored_reasons_naming(name).iter().map(|r| r.label).collect();
+        let grouped: Vec<&str> = WRITER_REASON_GROUPS.iter().flat_map(|(_, ls)| ls.iter().copied()).collect();
+        for l in &grouped {
+            if !labels.contains(l) {
+                problems.push(format!("a writer group names a row the table does not have: {}", l));
+            }
+        }
+        for l in labels.iter().filter(|l| !l.starts_with("old_")) {
+            if !grouped.contains(l) {
+                problems.push(format!("table row stored by no counted writer: {}", l));
+            }
+        }
         assert!(problems.is_empty(), "{:#?}", problems);
     }
 
-    /// Item 13, the tripwire: exactly nine statements store a reason in
-    /// `last_error`. Mutation: add another, this reddens.
+    /// Item 13, the tripwire: the functions that store a reason in
+    /// `last_error` are exactly the ones in `WRITER_REASON_GROUPS` (nine
+    /// statements), and the enforcement test above ties each group to table
+    /// rows. Mutation: add another writer, this reddens.
     #[test]
-    fn only_nine_statements_store_a_reason_in_last_error() {
-        let mut count = 0;
+    fn only_the_listed_functions_store_a_reason_in_last_error() {
+        let mut statements = 0;
+        let mut writers: Vec<String> = Vec::new();
         for src in [include_str!("mcp_connections.rs"), include_str!("mcp_oauth.rs"), include_str!("../secrets.rs")] {
             let prod = production_text_collapsed(src);
-            let mut rest = prod.as_str();
-            while let Some(i) = rest.find("UPDATE connections SET ") {
-                let after = &rest[i..];
-                let end = after[1..].find('"').map_or(after.len(), |e| e + 1);
-                let stmt = &after[..end];
+            let mut at = 0;
+            while let Some(i) = prod[at..].find("UPDATE connections SET ") {
+                let start = at + i;
+                let end = prod[start + 1..].find('"').map_or(prod.len(), |e| start + 1 + e);
+                let stmt = &prod[start..end];
                 if stmt.contains("last_error = ") && !stmt.contains("last_error = NULL") {
-                    count += 1;
+                    statements += 1;
+                    let before = &prod[..start];
+                    let f = before.match_indices("fn ").filter_map(|(f, _)| {
+                        let n: String = before[f + 3..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                        matches!(before[f + 3 + n.len()..].chars().next(), Some('(') | Some('<')).then_some(n)
+                    });
+                    writers.push(f.last().unwrap_or_default());
                 }
-                rest = &after[end..];
+                at = end;
             }
         }
-        assert_eq!(count, 9, "a statement that stores a reason was added or removed: add its name-bearing reasons to `NamedReason`");
+        writers.sort();
+        writers.dedup();
+        let mut listed: Vec<String> = WRITER_REASON_GROUPS.iter().map(|(f, _)| f.to_string()).collect();
+        listed.sort();
+        assert_eq!((statements, writers), (9, listed), "a statement that stores a reason was added or removed: add the function and its table rows to `WRITER_REASON_GROUPS`");
     }
 
     /// Item 9b: the detail lists tools by plain name, as the screen shows
-    /// them. Red on 41eefc2: ordered by `pane_name`.
+    /// them, ignoring letter case. Red on 41eefc2: ordered by `pane_name`.
     #[test]
     fn connection_detail_lists_tools_by_their_plain_names() {
         let conn = setup_db();
         insert_connection(&conn, "c1", "Linear", "https://linear.test", "connected");
-        for (remote, pane) in [("alpha_tool", "zz__alpha_tool"), ("beta_tool", "linear__beta_tool"), ("charlie_tool", "linear__charlie_tool")] {
+        for (remote, pane) in [("alpha_tool", "zz__alpha_tool"), ("beta_tool", "linear__beta_tool"), ("charlie_tool", "linear__charlie_tool"), ("Zeta_tool", "linear__Zeta_tool")] {
             conn.execute(
                 "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, content_hash)
                  VALUES ('c1', ?1, ?2, '', '{}', 'reads', 'service', 'h')",
@@ -6944,7 +7021,7 @@ mod tests {
         }
         let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
         let order: Vec<&str> = detail.tools.iter().map(|t| t.remote_name.as_str()).collect();
-        assert_eq!(order, vec!["alpha_tool", "beta_tool", "charlie_tool"]);
+        assert_eq!(order, vec!["alpha_tool", "beta_tool", "charlie_tool", "Zeta_tool"], "ordered as you read them, not by letter case");
     }
 
     // ── §41.5 v21, #811 PR B2: a failed local save keeps its own class ──────
