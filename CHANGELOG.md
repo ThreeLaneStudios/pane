@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Connections: the banner about changed tools now has a Show changed tools link that opens the Changed filter, so you see exactly the tools that changed. The banner no longer says they are marked below, and Mark as reviewed returns the list to All. (#838)
 - Jobs: a new job set to Once now starts with a real date and time, the next full hour, so Create job works without touching every field. The same default applies when you switch a repeating job to Once while editing. (#846)
 - Connections: if a service signs you in but Pane cannot find the new sign-in on this computer, Pane no longer contacts the service without it and then says the service refused. The connection shows an error saying Pane could not read the sign-in back from your system keychain, keeps the connection, and offers Sign in again. Pane's log now records sign-in failures by kind only, never the service's own reply or any part of a saved sign-in, and notes when Test or a new key sets a connection to connected. (#817)
 
