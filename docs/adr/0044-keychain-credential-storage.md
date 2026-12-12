@@ -89,6 +89,8 @@ The flag is the fast-path; the state enumeration is the correctness guarantee wh
 
 Because the account labels are fixed string constants (Decision 1), the exporter enumerates them statically — no runtime derivation. The backup export blob remains plaintext on disk per the ADR-0024 backup-encryption amendment (2026-05-07): backup-file confidentiality at rest is the user's responsibility; the keychain export is decrypted-extraction for migration. The three AI credentials join the existing `supabase_*` accounts in that export.
 
+> **Amended 2026-12-12 by Addendum C (#555):** the export now holds `sync_master_key` only, and restore imports only that account. The account list in this Decision no longer applies.
+
 Restore reseeds the keychain from the export. A backup created before this ADR (no AI accounts in the export) restores with no AI credentials in keychain — the post-restore state is "AI not configured" (Decision 5), recoverable via Settings re-entry. This is acceptable: a pre-ADR backup predates keychain-resident AI credentials, so there's nothing to lose that wasn't already going to require re-entry.
 
 ### 5. Post-migration read miss — "not configured," never a silent plaintext fallback.
@@ -134,7 +136,7 @@ The `apiKeyRef` misnomer is evidence that a non-normative intent gets lost: the 
 - Three bearer-equivalent secrets leave plaintext on-disk storage entirely (SQLite + config.json), aligning AI credentials with the Supabase-token precedent and ADR-0024's trust model.
 - The shared-`api_key` conflation is resolved — read sites fetch credentials by unambiguous name.
 - The `apiKeyRef` field name finally matches its content (a reference/sentinel, not the secret).
-- Backups correctly carry AI credentials for machine migration.
+- Backups correctly carry AI credentials for machine migration. *(Amended 2026-12-12 by Addendum C, #555: backups now carry `sync_master_key` only; after a restore on another computer the user enters AI credentials again.)*
 - A keychain failure surfaces as "re-authenticate" rather than silently degrading or reviving plaintext.
 
 ### Negative
@@ -182,6 +184,7 @@ The `apiKeyRef` misnomer is evidence that a non-normative intent gets lost: the 
 - **CI check: blocklist ↔ backup-account-list ↔ credential-set sync.** Candidate mechanization so a future credential can't be added without updating both the config.json blocklist and the backup export list.
 - **sync_key.bin (#1498) reuse of this contract.** Resolved — see Addendum A below.
 - **`ai_internal_key`'s retirement + the plaintext `embeddings_api_key` row this ADR never accounted for.** Resolved — see Addendum B below.
+- **Provider keys out of backups (#555).** Resolved, see Addendum C below.
 
 ## Addendum A — Sync master key (#1498)
 
@@ -241,3 +244,12 @@ Reed's #3172 audit (§6) of #3171 PR 1 found that PR correctly and completely up
 **Rollback (Decision 6).** Unaffected in kind — a downgrade to a pre-#3171-PR-1 build finds no `embeddings_api_key` row and no `ai_internal_key` keychain entry (both cleared by the migration), so the old build's Smart Features/Semantic Search sections read as "not configured" until re-entered in that old build's own UI. Same accepted-pre-launch-only posture as the rest of Decision 6; no new rollback hazard introduced (both retired slots are strictly OPTIONAL per-feature conveniences, not the primary/gateway credentials Decision 6's own worked example concerns).
 
 **Spec cross-references (already correct, unaffected by this Addendum):** `docs/spec/ai-integration.md`'s credential-storage summary line (demotes `ai_internal_key`, names `embeddings_api_key`'s retirement for the first time) and the Smart Features section (`internal_configured_at`/probe-skip mechanics); `docs/spec/memory-pipeline.md` §5.9.2 (Credential source paragraph + "Venice is the one deliberate exception" paragraph, Venice's shape now the norm for all three engines); `docs/spec/runtime.md` §39.1 (closes its own forward reference to this ticket). This Addendum amends the ADR DOCUMENT itself to match what those spec sections and the shipped code already state — no behavior changes as a result of writing this Addendum.
+
+## Addendum C: provider keys out of backups (#555, Matt's ruling 2026-11-30)
+
+**Date:** 2026-12-12
+**Status:** Accepted; BUILT (#555)
+
+This amends Decision 4, and the Decision 4 paragraph of Addendum B. The keychain export in a backup holds one account, `sync_master_key`. No `ai_*` account, no `supabase_*` account, no account named by an email address, and no `secret_*` account is exported. Without `sync_master_key` a restored database holds synced data it cannot read; every other credential can be entered again. A restore never deletes a keychain entry and imports only `sync_master_key` from any backup, old or new. A restore onto the same computer keeps the keys already there. A restore onto another computer finds no key and reads as not configured (Decision 5), and the user enters it again in Settings. Older backup files on this computer are cleaned at launch: each keychain file in the backups folder is rewritten to keep only `sync_master_key`. A copy of a backup the user made elsewhere is not reached.
+
+The keychain file is written owner-only (mode 0600 on macOS and Linux; on Windows it takes the permissions of the backups folder). `sync_master_key` stays in it in plain text, per the ADR-0024 amendment of 2026-05-07. `ALL_AI_KEYCHAIN_ACCOUNTS` is removed: it existed only for the export. Spec: `docs/spec/backup.md` (Artifacts, Restore, Keychain clean-up).

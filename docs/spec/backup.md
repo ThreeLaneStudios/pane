@@ -2,7 +2,7 @@
 
 **Status:** Implemented  
 **Relates to:** §25 (Automated Database Backup System), #325, #1910, #1915, #2723  
-**Last updated:** 2026-10-24 (#2723 PR B — `create_migration_backup` threads an `Option<&AppHandle>` through to `backup://progress`; see §35 `docs/spec/startup.md` for the window-first launch sequencing and ordering guarantee this feeds into)
+**Last updated:** 2026-12-12 (#555: the keychain export holds `sync_master_key` only, restore imports only that account, and older keychain files are cleaned at launch; ADR-0044 Addendum C). Previously: 2026-10-24 (#2723 PR B — `create_migration_backup` threads an `Option<&AppHandle>` through to `backup://progress`; see §35 `docs/spec/startup.md` for the window-first launch sequencing and ordering guarantee this feeds into)
 
 ---
 
@@ -28,7 +28,7 @@ Every backup produces a set of sidecar files alongside the main `.db` copy. The 
 | DB copy | `.db` | Full SQLite backup via backup API; WAL checkpointed (TRUNCATE) before copy | All types |
 | System files | `_system.tar.gz` | `~/Pane/.pane/system/` — agent workspace files (SOUL.md, MEMORY.md, AGENTS.md, IDENTITY.md, etc.) | All types **except Migration** (skipped — #2723, see below) |
 | Install UUID | `_install-uuid.json` | Copy of install UUID file | All types |
-| Keychain export | `_keychain.json` | Keychain items for known accounts | All types |
+| Keychain export | `_keychain.json` | `sync_master_key` only (#555, ADR-0044 Addendum C). No provider key, no `supabase_*` token, no account password, no `secret_*` account. Plain text, written owner-only (0600 on macOS and Linux; on Windows the backups folder's permissions) | All types |
 | Metadata | `_metadata.json` | App version, timestamp, backup type, schema version, account email | All types |
 | Media archive | `_assets.tar.gz` | `~/Pane/Projects/*/Assets/` + `~/Pane/.pane/attachments/` — user attachment blobs | **Never** (see #1915) |
 
@@ -115,7 +115,7 @@ Central implementation. All backup entry points delegate here.
 6. Backs up `~/Pane/.pane/system/` → `_system.tar.gz` (non-fatal) — **skipped entirely for `BackupType::Migration`** (#2723, see Artifacts above).
 7. ~~Archives `Projects/*/Assets/` + `.pane/attachments/` → `_assets.tar.gz`~~ — **removed in #1915.** All backup types skip the media archive. Users rely on Time Machine / iCloud for media.
 8. Copies install-uuid.json.
-9. Exports keychain items → `_keychain.json`.
+9. Exports `sync_master_key` → `_keychain.json`, owner-only, by temp file and rename (#555).
 10. Writes `_metadata.json`.
 
 ### Entry point delegates
@@ -153,9 +153,13 @@ When a backup `.db` is deleted, **all sidecars are deleted atomically** by itera
    `ai_settings` schema version, not `PRAGMA user_version`; blocks a
    backup whose schema is newer than the current binary).
 2. System files from `_system.tar.gz` if present.
-3. Keychain items from `_keychain.json` if present (partial failures produce non-fatal `RestoreWarning`).
+3. `sync_master_key` only, from `_keychain.json` if present, from any backup old or new; every other account in the file is skipped and only the skipped count is logged (#555). Restore never deletes a keychain entry, so a restore onto the same computer keeps the keys already there; on another computer providers read as not configured (ADR-0044 Decision 5) and the user enters keys again in Settings. Partial failures produce non-fatal `RestoreWarning`.
 4. Install UUID from `_install-uuid.json` if present.
 5. Attachment files from `_assets.tar.gz` if present (absent sidecar is non-fatal — new backups post-#1915 never produce this file; older backups that carry it are still restored gracefully).
+
+### Keychain clean-up at launch (#555)
+
+`scrub_keychain_sidecars()` runs once per launch on the daily-backup thread, before the daily backup. It rewrites each `*_keychain.json` in the backups folder to keep only `sync_master_key` (a file without it becomes `{}`), by temp file and rename in the same folder, owner-only. It is safe to repeat: a file that already holds only that account and is owner-only is not written. It never follows a symlink, never touches a `.db` or any other sidecar, leaves a file that will not parse as it is, and logs file names and error classes, never a value. A missing or unreadable folder is logged and launch continues. A copy of a backup made elsewhere is not reached.
 
 Restore is exposed via Settings UI (Manual backup section). Migration backups are visible in the backup list but are not intended for user-initiated restore under normal operation.
 

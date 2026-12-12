@@ -293,59 +293,146 @@ fn get_account_email(db_path: &Path) -> Option<String> {
     email
 }
 
-/// Get known keychain accounts for backup export (ADR-0026, ADR-0044).
+/// The one keychain account a backup exports and a restore imports (#555,
+/// ADR-0044 Addendum C). Without it a restored database holds synced data it
+/// cannot read (Addendum A, #1498); every other credential (provider keys,
+/// the Pane account session and password) can be entered again in Settings.
+const BACKUP_KEYCHAIN_ACCOUNT: &str = crate::sync::keystore::KEYCHAIN_ACCOUNT;
+
+/// Keychain accounts for the backup export (ADR-0044 Addendum C, #555):
+/// `BACKUP_KEYCHAIN_ACCOUNT` only. `_db_path` is unused since #555 (no
+/// `users` query); the parameter stays so callers and tests are unchanged.
 ///
-/// Returns a statically enumerated list of all known keychain account labels:
-/// - Supabase auth tokens (email-keyed, queried from DB)
-/// - AI credentials (fixed constants, ADR-0044 Decision 4)
-///
-/// The AI credential accounts are fixed string constants so the exporter
-/// can enumerate them without runtime derivation.
-///
-/// **Deliberate, not accidental (§41.1, ADR-0071 Decision 8, build PR 1,
-/// #553): no account beginning `secret_` is ever added here.** The
-/// `secret_<uuid>` family (the general secrets store, `secrets.rs`) is
-/// excluded from every backup export by construction — this function
-/// enumerates only `ALL_AI_KEYCHAIN_ACCOUNTS` (a fixed constant array with
-/// zero `secret_*` entries), two fixed sync/Supabase literals, and an
-/// email-keyed DB query, none of which can ever produce a `secret_`-prefixed
-/// string. `test_no_secret_account_in_known_keychain_accounts` (below)
-/// mechanically pins this, with a real mutation that reddens it — this
-/// comment and that test are the "deliberate" half of §41.11's Backup test.
-fn get_known_keychain_accounts(db_path: &Path) -> Vec<String> {
-    let mut accounts = Vec::new();
-    
-    // ADR-0044 Decision 4: always include the three AI credential accounts
-    // These are fixed string constants — no runtime derivation required.
-    for account in crate::ai::credential_migration::ALL_AI_KEYCHAIN_ACCOUNTS {
-        accounts.push(account.to_string());
+/// **Deliberate, not accidental (§41.1, ADR-0071 Decision 8, #553): no
+/// account beginning `secret_` is ever added here.**
+/// `test_no_secret_account_in_known_keychain_accounts` (below) pins this.
+fn get_known_keychain_accounts(_db_path: &Path) -> Vec<String> {
+    vec![BACKUP_KEYCHAIN_ACCOUNT.to_string()]
+}
+
+/// Suffix of the keychain file written beside each backup `.db`.
+const KEYCHAIN_SIDECAR_SUFFIX: &str = "_keychain.json";
+
+/// A keychain file is a handful of short strings; anything larger is not one
+/// of ours and is left alone. Bounds the clean-up's per-file read at launch.
+const MAX_KEYCHAIN_SIDECAR_BYTES: u64 = 1024 * 1024;
+
+/// What one run of `scrub_keychain_sidecars` did, by count (#555).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct KeychainScrubSummary {
+    pub rewritten: usize,
+    pub already_clean: usize,
+    pub left_alone: usize,
+}
+
+/// Write `contents` to `path` through a temp file in the same directory and a
+/// rename, so `path` is always either the old file or the whole new one (#555).
+/// On Unix the temp file is created 0600 (owner read and write only) and the
+/// rename keeps that mode. On Windows there is no mode: the file takes the
+/// permissions (ACL) of the backups folder, as every other Pane file does.
+fn write_owner_only_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    // A temp file left by a run that was closed mid-write holds nothing the
+    // final file does not need; remove it so `create_new` can succeed.
+    let _ = fs::remove_file(&tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let result = options.open(&tmp).and_then(|mut file| {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
 
-    // ADR-0044 Addendum A (#1498): sync master key account — single fixed label,
-    // not email-scoped. Must be included so keychain export carries the encryption root.
-    // Without it, a restored machine holds synced ciphertext it cannot decrypt.
-    accounts.push(crate::sync::keystore::KEYCHAIN_ACCOUNT.to_string());
+/// True when no one but the owner can read the file. Windows has no mode
+/// bits; there the folder's ACL decides, so this is always true.
+fn is_owner_only(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
 
-    // Supabase session tokens (#1008) — re-login-recoverable, but included for backup
-    // completeness so a restored machine retains an active session without forcing
-    // immediate re-authentication. Fixed labels, not email-scoped.
-    accounts.push("supabase_access_token".to_string());
-    accounts.push("supabase_refresh_token".to_string());
-
-    // Also include Supabase email-keyed entries (existing behavior)
-    if let Ok(conn) = Connection::open(db_path) {
-        if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT email FROM users WHERE email IS NOT NULL") {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(row)) = rows.next() {
-                    if let Ok(email) = row.get::<_, String>(0) {
-                        accounts.push(email);
-                    }
-                }
+/// #555 (ADR-0044 Addendum C): rewrite each `*_keychain.json` in the backups
+/// folder so it holds only `sync_master_key`. Runs once per launch on the
+/// daily-backup thread. Safe to repeat: a file that already holds only that
+/// account and is owner-only is not written. Never follows a symlink, never
+/// touches a `.db` or any other sidecar, and leaves a file that will not
+/// parse as it is. Logs file names and error classes, never a value.
+pub fn scrub_keychain_sidecars() -> KeychainScrubSummary {
+    let dir = get_backups_dir();
+    let mut summary = KeychainScrubSummary::default();
+    eprintln!("[BACKUP] Keychain clean-up: start");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("[BACKUP] Keychain clean-up: no backups folder, nothing to do");
+            return summary;
+        }
+        Err(e) => {
+            eprintln!("[BACKUP] Keychain clean-up: cannot read the backups folder ({:?}), skipped", e.kind());
+            return summary;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(KEYCHAIN_SIDECAR_SUFFIX) {
+            continue;
+        }
+        match scrub_one_keychain_sidecar(&entry.path()) {
+            Ok(true) => summary.rewritten += 1,
+            Ok(false) => summary.already_clean += 1,
+            Err(class) => {
+                summary.left_alone += 1;
+                eprintln!("[BACKUP] Keychain clean-up: left {} as it is ({})", name, class);
             }
         }
     }
-    
-    accounts
+    eprintln!(
+        "[BACKUP] Keychain clean-up: {} rewritten, {} already clean, {} left as they are",
+        summary.rewritten, summary.already_clean, summary.left_alone
+    );
+    summary
+}
+
+/// `Ok(true)` rewritten, `Ok(false)` already clean, `Err(class)` left alone.
+fn scrub_one_keychain_sidecar(path: &Path) -> Result<bool, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("metadata: {:?}", e.kind()))?;
+    if !meta.file_type().is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > MAX_KEYCHAIN_SIDECAR_BYTES {
+        return Err("too large".to_string());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("read: {:?}", e.kind()))?;
+    let items: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&text).map_err(|_| "unparseable".to_string())?;
+    if items.keys().all(|k| k == BACKUP_KEYCHAIN_ACCOUNT) && is_owner_only(&meta) {
+        return Ok(false);
+    }
+    let kept: serde_json::Map<String, serde_json::Value> =
+        items.into_iter().filter(|(k, _)| k == BACKUP_KEYCHAIN_ACCOUNT).collect();
+    let json = serde_json::to_string_pretty(&kept).map_err(|_| "serialize".to_string())?;
+    write_owner_only_atomic(path, &json).map_err(|e| format!("write: {:?}", e.kind()))?;
+    Ok(true)
 }
 
 /// Ensure backups directory exists
@@ -569,10 +656,11 @@ pub fn create_backup(
             HashMap::new()
         });
     
-    let keychain_filename = format!("{}_keychain.json", filename.trim_end_matches(".db"));
+    let keychain_filename = format!("{}{}", filename.trim_end_matches(".db"), KEYCHAIN_SIDECAR_SUFFIX);
     let keychain_path = get_backups_dir().join(&keychain_filename);
     if let Ok(keychain_json) = serde_json::to_string_pretty(&keychain_export) {
-        if let Err(e) = fs::write(&keychain_path, keychain_json) {
+        // #555: owner-only, written by temp file and rename.
+        if let Err(e) = write_owner_only_atomic(&keychain_path, &keychain_json) {
             eprintln!("[BACKUP] Failed to write keychain export: {}", e);
         } else {
             eprintln!("[BACKUP] Exported {} keychain items", keychain_export.len());
@@ -1342,6 +1430,19 @@ fn restore_backup_internal(
             Ok(contents) => {
                 match serde_json::from_str::<HashMap<String, String>>(&contents) {
                     Ok(keychain_items) => {
+                        // #555 (ADR-0044 Addendum C): import only sync_master_key,
+                        // from any backup old or new, so a stale key in an old
+                        // backup never overwrites a newer one. Counts only.
+                        let total = keychain_items.len();
+                        let keychain_items: HashMap<String, String> = keychain_items
+                            .into_iter()
+                            .filter(|(account, _)| account == BACKUP_KEYCHAIN_ACCOUNT)
+                            .collect();
+                        eprintln!(
+                            "[RESTORE] Keychain backup: importing {} item(s), skipped {} other account(s)",
+                            keychain_items.len(),
+                            total - keychain_items.len()
+                        );
                         match crate::keychain::import_keychain_items(&keychain_items) {
                             Ok(_) => {
                                 eprintln!("[RESTORE] Restored {} keychain items", keychain_items.len());
@@ -1811,6 +1912,275 @@ mod tests {
              Per §41.1/ADR-0071 Decision 8, the secret_ family is NEVER exported in a backup.",
             violations
         );
+    }
+
+    // ── #555: provider keys out of backups (ADR-0044 Addendum C) ──────────
+    // Every value below is a made-up sentinel. No test reads a real keychain.
+
+    const SENTINEL_SMK: &str = "sentinel-555-sync-master";
+    const SENTINEL_EMAIL: &str = "sentinel-555@example.invalid";
+
+    /// Every kind of account the old export carried: seven `ai_*`, the sync
+    /// key, two Supabase tokens, and one email-named account password.
+    fn seeded_accounts() -> Vec<(&'static str, String)> {
+        let names = [
+            "ai_provider_key", "ai_anthropic_key", "ai_openrouter_key", "ai_gateway_token",
+            "ai_internal_key", "ai_brave_key", "ai_venice_key",
+            "supabase_access_token", "supabase_refresh_token", SENTINEL_EMAIL,
+        ];
+        names.iter().map(|n| (*n, format!("sentinel-555-value-{}", n))).collect()
+    }
+
+    fn pane_root_in(temp: &TempDir) -> TestRootGuard {
+        fs::create_dir_all(temp.path().join("Pane")).unwrap();
+        TestRootGuard::set(temp.path().join("Pane"))
+    }
+
+    /// Mock keychain access goes through the bulk import and export that
+    /// the backup itself uses. A direct single-account call in this file
+    /// would trip the §41.1 one-reader scan in `secrets.rs` (this file also
+    /// holds a `secret_` literal in the test above).
+    fn kc_set(account: &str, value: &str) {
+        let items: HashMap<String, String> = [(account.to_string(), value.to_string())].into_iter().collect();
+        crate::keychain::import_keychain_items(&items).unwrap();
+    }
+
+    fn kc_get(account: &str) -> Option<String> {
+        crate::keychain::export_all_keychain_items(&[account.to_string()]).unwrap().remove(account)
+    }
+
+    fn seed_mock_keychain() {
+        kc_set(crate::sync::keystore::KEYCHAIN_ACCOUNT, SENTINEL_SMK);
+        for (name, value) in seeded_accounts() {
+            kc_set(name, &value);
+        }
+    }
+
+    /// Test DB with a `users` row, so the old export also enumerated an
+    /// email-named account.
+    fn create_test_db_with_user(path: &Path) {
+        let conn = create_test_db(path);
+        conn.execute_batch("CREATE TABLE users (email TEXT);").unwrap();
+        conn.execute("INSERT INTO users (email) VALUES (?1)", [SENTINEL_EMAIL]).unwrap();
+    }
+
+    fn keychain_sidecar_for(backup_path: &Path) -> PathBuf {
+        let name = backup_path.file_name().unwrap().to_str().unwrap();
+        get_backups_dir().join(name.replace(".db", "_keychain.json"))
+    }
+
+    fn sidecar_names(path: &Path) -> std::collections::BTreeSet<String> {
+        let map: HashMap<String, String> =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        map.into_keys().collect()
+    }
+
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[test]
+    fn backup_keychain_export_holds_only_the_sync_master_key() {
+        let _kc = KeychainGuard::set();
+        let temp = TempDir::new().unwrap();
+        let _root = pane_root_in(&temp);
+        let db_path = temp.path().join("test.db");
+        create_test_db_with_user(&db_path);
+        seed_mock_keychain();
+
+        let backup_path = create_backup(&db_path, BackupType::Manual, None, None, BackupPacing::FullSpeed).unwrap();
+
+        let names = sidecar_names(&keychain_sidecar_for(&backup_path));
+        let expected: std::collections::BTreeSet<String> =
+            [crate::sync::keystore::KEYCHAIN_ACCOUNT.to_string()].into_iter().collect();
+        assert_eq!(names, expected, "the keychain export must hold sync_master_key and nothing else");
+    }
+
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[test]
+    fn backup_keychain_sidecar_text_has_no_seeded_value() {
+        let _kc = KeychainGuard::set();
+        let temp = TempDir::new().unwrap();
+        let _root = pane_root_in(&temp);
+        let db_path = temp.path().join("test.db");
+        create_test_db_with_user(&db_path);
+        seed_mock_keychain();
+
+        let backup_path = create_backup(&db_path, BackupType::Manual, None, None, BackupPacing::FullSpeed).unwrap();
+
+        let text = fs::read_to_string(keychain_sidecar_for(&backup_path)).unwrap();
+        for (name, value) in seeded_accounts() {
+            assert!(!text.contains(&value), "the keychain export holds the seeded value of {}", name);
+        }
+        assert!(text.contains(SENTINEL_SMK), "the sync master key must still be exported");
+    }
+
+    /// Overwrite a fresh backup's keychain file with a hand-made old-format
+    /// one, as a backup made before #555 would hold.
+    fn write_old_format_sidecar(backup_path: &Path, extra: &[(&str, &str)]) {
+        let mut old: HashMap<String, String> = HashMap::new();
+        old.insert(crate::sync::keystore::KEYCHAIN_ACCOUNT.to_string(), SENTINEL_SMK.to_string());
+        for (k, v) in extra {
+            old.insert(k.to_string(), v.to_string());
+        }
+        fs::write(keychain_sidecar_for(backup_path), serde_json::to_string_pretty(&old).unwrap()).unwrap();
+    }
+
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[test]
+    fn restore_ignores_every_account_but_the_sync_master_key() {
+        let _kc = KeychainGuard::set();
+        let temp = TempDir::new().unwrap();
+        let _root = pane_root_in(&temp);
+        let db_path = temp.path().join("test.db");
+        create_test_db(&db_path);
+        crate::install_uuid::get_or_create_install_uuid().unwrap();
+        let backup_path = create_backup(&db_path, BackupType::Manual, None, None, BackupPacing::FullSpeed).unwrap();
+        write_old_format_sidecar(&backup_path, &[
+            ("ai_openrouter_key", "sentinel-555-old-openrouter"),
+            ("supabase_access_token", "sentinel-555-old-session"),
+        ]);
+        kc_set("ai_openrouter_key", "sentinel-555-newer-openrouter");
+        kc_set(crate::sync::keystore::KEYCHAIN_ACCOUNT, "sentinel-555-other-smk");
+
+        let summary = restore_backup(&backup_path, &db_path, &make_test_db_state()).unwrap();
+
+        assert!(summary.warnings.is_empty(), "restore must not warn: {:?}", summary.warnings.iter().map(|w| &w.class).collect::<Vec<_>>());
+        assert_eq!(
+            kc_get("ai_openrouter_key").as_deref(),
+            Some("sentinel-555-newer-openrouter"),
+            "an old backup's provider key must not overwrite the newer one"
+        );
+        assert_eq!(kc_get("supabase_access_token"), None,
+            "restore must not import a Supabase token");
+        assert_eq!(
+            kc_get(crate::sync::keystore::KEYCHAIN_ACCOUNT).as_deref(),
+            Some(SENTINEL_SMK),
+            "sync_master_key must still be restored"
+        );
+    }
+
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[test]
+    fn restore_onto_an_empty_keychain_reads_provider_keys_as_not_configured() {
+        let _kc = KeychainGuard::set();
+        let temp = TempDir::new().unwrap();
+        let _root = pane_root_in(&temp);
+        let db_path = temp.path().join("test.db");
+        create_test_db(&db_path);
+        crate::install_uuid::get_or_create_install_uuid().unwrap();
+        let backup_path = create_backup(&db_path, BackupType::Manual, None, None, BackupPacing::FullSpeed).unwrap();
+        write_old_format_sidecar(&backup_path, &[
+            ("ai_anthropic_key", "sentinel-555-old-anthropic"),
+            ("ai_venice_key", "sentinel-555-old-venice"),
+        ]);
+        // Another computer: a keychain with nothing in it.
+        let _kc = KeychainGuard::set();
+
+        let summary = restore_backup(&backup_path, &db_path, &make_test_db_state()).unwrap();
+
+        assert!(summary.warnings.is_empty(), "restore must not warn: {:?}", summary.warnings.iter().map(|w| &w.class).collect::<Vec<_>>());
+        let conn = Connection::open(&db_path).unwrap();
+        assert!(crate::ai::credential_migration::read_provider_key(&conn, "anthropic").is_none(),
+            "anthropic must read as not configured after a restore onto another computer");
+        assert!(crate::ai::credential_migration::read_provider_key(&conn, "venice").is_none(),
+            "venice must read as not configured after a restore onto another computer");
+        assert!(kc_get(crate::sync::keystore::KEYCHAIN_ACCOUNT).is_some(),
+            "sync_master_key must still be restored");
+    }
+
+    #[serial_test::serial(pane_test_root)]
+    #[test]
+    fn scrub_keeps_only_the_sync_master_key_in_old_sidecars() {
+        let temp = TempDir::new().unwrap();
+        let _root = pane_root_in(&temp);
+        let dir = get_backups_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let old = format!(
+            "{{\"{}\": \"{}\", \"ai_anthropic_key\": \"sentinel-555-a\", \"{}\": \"sentinel-555-p\"}}",
+            crate::sync::keystore::KEYCHAIN_ACCOUNT, SENTINEL_SMK, SENTINEL_EMAIL
+        );
+        let stems = ["pane_20261201_030000", "pane_manual-20261202_030000", "pane_pre-migration-v1.0.0_20261203_030000"];
+        for stem in stems {
+            fs::write(dir.join(format!("{}_keychain.json", stem)), &old).unwrap();
+            fs::write(dir.join(format!("{}.db", stem)), b"db-bytes-sentinel-555 ai_anthropic_key").unwrap();
+            fs::write(dir.join(format!("{}_metadata.json", stem)), b"{\"ai_anthropic_key\": 1}").unwrap();
+        }
+        let malformed = dir.join("pane_20261204_030000_keychain.json");
+        fs::write(&malformed, b"{ not json ai_anthropic_key sentinel-555").unwrap();
+        let no_smk = dir.join("pane_20261205_030000_keychain.json");
+        fs::write(&no_smk, b"{\"ai_brave_key\": \"sentinel-555-b\"}").unwrap();
+
+        let first = scrub_keychain_sidecars();
+        assert_eq!(first, KeychainScrubSummary { rewritten: 4, already_clean: 0, left_alone: 1 });
+
+        for stem in stems {
+            let path = dir.join(format!("{}_keychain.json", stem));
+            let map: HashMap<String, String> = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(map.len(), 1, "{} must hold one account", stem);
+            assert_eq!(map.get(crate::sync::keystore::KEYCHAIN_ACCOUNT).map(String::as_str), Some(SENTINEL_SMK));
+            assert_eq!(fs::read(dir.join(format!("{}.db", stem))).unwrap(), b"db-bytes-sentinel-555 ai_anthropic_key", "the .db must be untouched");
+            assert_eq!(fs::read(dir.join(format!("{}_metadata.json", stem))).unwrap(), b"{\"ai_anthropic_key\": 1}", "other sidecars must be untouched");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "{} must be owner-only", stem);
+            }
+        }
+        assert_eq!(fs::read(&malformed).unwrap(), b"{ not json ai_anthropic_key sentinel-555", "a malformed file must be left alone");
+        let empty: HashMap<String, String> = serde_json::from_str(&fs::read_to_string(&no_smk).unwrap()).unwrap();
+        assert!(empty.is_empty(), "a file without sync_master_key becomes an empty object");
+        let leftovers: Vec<String> = fs::read_dir(&dir).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp")).collect();
+        assert!(leftovers.is_empty(), "no temp file may be left behind: {:?}", leftovers);
+
+        // Safe to repeat: the second run rewrites nothing and changes no bytes.
+        let snapshot: Vec<(PathBuf, Vec<u8>)> = fs::read_dir(&dir).unwrap().flatten()
+            .map(|e| (e.path(), fs::read(e.path()).unwrap())).collect();
+        let second = scrub_keychain_sidecars();
+        assert_eq!(second, KeychainScrubSummary { rewritten: 0, already_clean: 4, left_alone: 1 });
+        for (path, bytes) in snapshot {
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{:?} changed on the second run", path.file_name());
+        }
+    }
+
+    /// Edge cases: a missing backups folder, and a symlink in the folder
+    /// (never followed out of it).
+    #[serial_test::serial(pane_test_root)]
+    #[test]
+    fn scrub_skips_a_missing_folder_and_never_follows_a_symlink() {
+        let temp = TempDir::new().unwrap();
+        let _root = pane_root_in(&temp);
+        assert_eq!(scrub_keychain_sidecars(), KeychainScrubSummary::default(), "a missing folder is a no-op");
+
+        #[cfg(unix)]
+        {
+            let dir = get_backups_dir();
+            fs::create_dir_all(&dir).unwrap();
+            let outside = temp.path().join("outside_keychain.json");
+            fs::write(&outside, b"{\"ai_anthropic_key\": \"sentinel-555-outside\"}").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("pane_20261206_030000_keychain.json")).unwrap();
+            let summary = scrub_keychain_sidecars();
+            assert_eq!(summary, KeychainScrubSummary { rewritten: 0, already_clean: 0, left_alone: 1 });
+            assert_eq!(fs::read(&outside).unwrap(), b"{\"ai_anthropic_key\": \"sentinel-555-outside\"}", "the symlink target must be untouched");
+            assert!(fs::symlink_metadata(dir.join("pane_20261206_030000_keychain.json")).unwrap().file_type().is_symlink());
+        }
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[test]
+    fn new_keychain_sidecar_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _kc = KeychainGuard::set();
+        let temp = TempDir::new().unwrap();
+        let _root = pane_root_in(&temp);
+        let db_path = temp.path().join("test.db");
+        create_test_db(&db_path);
+        seed_mock_keychain();
+
+        let backup_path = create_backup(&db_path, BackupType::Manual, None, None, BackupPacing::FullSpeed).unwrap();
+
+        let mode = fs::metadata(keychain_sidecar_for(&backup_path)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the keychain file must be readable and writable by its owner only, got {:o}", mode);
     }
 
     #[serial_test::serial(pane_test_root)]

@@ -4438,6 +4438,7 @@
               <div class="form-row-left">
                 <div class="form-row-label">Manual Backup</div>
                 <div class="form-row-sublabel">Create a backup of your database now</div>
+                <div class="form-row-sublabel">Backups don't include your API keys. After restoring on another computer, enter your keys again in Settings.</div>
               </div>
               <div class="form-row-right">
                 <button class="btn btn-sm btn-primary" onclick={createBackupNow} disabled={creatingBackup}>

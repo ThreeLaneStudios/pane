@@ -2564,6 +2564,11 @@ fn complete_db_dependent_startup(
             // §25: Daily backup in background (non-blocking) — issue #353
             // Runs after window renders instead of during database init
             std::thread::spawn(move || {
+                // #555 (ADR-0044 Addendum C): clean older keychain files in the
+                // backups folder to `sync_master_key` only. Here, off the window
+                // path, after the keychain migrations above, and before the daily
+                // backup on this same thread, so the two never run at once.
+                crate::backup::scrub_keychain_sidecars();
                 let db_path = crate::database::get_db_path();
                 match crate::backup::create_daily_backup(&db_path) {
                     Ok(path) => eprintln!("[BACKUP] Daily backup created: {}", path.display()),

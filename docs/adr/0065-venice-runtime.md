@@ -69,6 +69,8 @@ Storage: `ai_settings.venice_system_prompt_enabled`, values `"1"` / `"0"`, absen
 
 New constant `KEYCHAIN_ACCOUNT_VENICE_KEY = "ai_venice_key"`, added to `ALL_AI_KEYCHAIN_ACCOUNTS` so backup export carries it (ADR-0044 Decision 4). `provider_keychain_account` gains the `"venice"` arm so `write_provider_key`, `read_provider_key`, and the `"anthropic" | "openrouter"` arm of `ai_configure_and_save` (which writes `{runtime}_configured_at` by `format!`, yielding `venice_configured_at` for free) all work unchanged.
 
+> **Amended 2026-12-12 (#555, ADR-0044 Addendum C):** the backup half of this decision is removed. `ALL_AI_KEYCHAIN_ACCOUNTS` is gone and a backup exports `sync_master_key` only, so `ai_venice_key` is not in any backup.
+
 One divergence, mechanical: `read_provider_key_from_snapshot`'s pre-migration plaintext fallback to `ai_settings.api_key` must never apply to Venice. The key postdates ADR-0044; there is no plaintext era. The Venice arm returns None on keychain miss regardless of the migration flag, the same posture as `read_brave_key`. `ai_disconnect_runtime` gains `DELETE ... WHERE key = 'venice_configured_at'` beside the three existing deletes and deletes the keychain account.
 
 ### D5. Live `/models`; Venice's tier label relayed verbatim; Pane says nothing about privacy

@@ -12,6 +12,8 @@
 >
 > **v82 split safety invariant (#2565, hardened by #2717).** A legacy provider credential may be deleted only after its exact bytes are confirmed in the intended provider-specific destination. Provider provenance is resolved before idempotency handling; a populated unrelated slot is not evidence of migration. Ambiguous provenance or a conflicting destination preserves the legacy value rather than guessing or overwriting. Keychain read/write/read-back/delete failures propagate out of v82 so the outer schema migration is not stamped complete and retries on the next launch. Preserved legacy values remain included in keychain backup export.
 >
+> **Amended 2026-12-12 (#555, ADR-0044 Addendum C):** the last sentence above no longer holds. A backup's keychain export holds `sync_master_key` only, so preserved legacy values are not in any backup.
+>
 > **BUILT (#616, PR #657): `AiProvider`'s `Debug` is hand-written, not derived.** `AiProvider` (`ai/provider.rs`) previously derived `Debug` directly on an enum whose variants carry raw credentials (`api_key` on Anthropic/OpenRouter/Venice, `token` on OpenClaw) — any `{:?}` on a value of this type printed the key verbatim, a different exposure surface than the IPC payload or log lines the rest of this `#616` series closed: a derive makes EVERY existing and future `{:?}`/`.format!("{:?}", ...)`/`panic!`-with-`{:?}` call site on this type a leak, with no central place to audit. No regex/identifier guard can catch this — PR #654's own G10 guard reported zero hits against code containing nine known defects of exactly this shape, three hops behind a derive. Fixed by removing `Debug` from the derive list and hand-writing `impl std::fmt::Debug for AiProvider`: every credential field (`api_key`, `token`) prints the literal word `redacted` in place of its real value; every non-secret field (`endpoint`, `base_url`, `runtime_ref`, `include_system_prompt`) and the variant name stay readable, so the type remains genuinely useful for debugging. `Clone`/`Serialize`/`Deserialize` are unaffected and remain derived — `Serialize` has zero current reach today (no `#[tauri::command]` returns this type, no `serde_json` call touches it) and is tracked separately on #656 (the secrets wrapper type). Regression-locked by `src-tauri/src/tests/test_ai_provider_debug_redaction.rs` (5 tests), captured failing against the derive before this fix, passing after.
 >
 > **BUILT (#616, PR #615): `ai_status`'s IPC payload drops the key.** `ai_status` (`connections.rs`) is a Tauri command, so its return value crosses the IPC boundary into the webview on every call — reachable from devtools, a future `console.log(status)`, or any error-reporting/telemetry hook that serializes a caught response, a different exposure surface than a backend log line. It previously returned `api_key`/`key_length` (the real Anthropic/OpenRouter/Venice key, or the OpenClaw gateway bearer token, verbatim, plus its length) on every call. Both fields are removed; the response carries a `has_key: bool` presence flag only (`!api_key.is_empty()`/`!token.is_empty()`, computed, never a cloned value). The only caller, `ChatSidebar.svelte`, reads `.configured` alone, which `has_key` feeds the same way `key_length > 0` used to — unaffected. Same PR also removed several secret-derived LENGTH/PREFIX log lines and routed provider-error-body logging through the existing `redact_secret_value` (`ai/chat.rs`); those are log-line changes with no documented payload/contract shape elsewhere in this spec, so no further spec text changes accompany them.
@@ -1880,6 +1882,10 @@ export includes it. The key is never written to `ai_settings` or `config.json`. 
 pre-migration plaintext fallback for this key (it postdates ADR-0044), so
 `read_brave_key` is keychain-only: miss means not configured.
 
+> **Amended 2026-12-12 (#555, ADR-0044 Addendum C):** the backup half of this paragraph is
+> removed. `ALL_AI_KEYCHAIN_ACCOUNTS` is gone and a backup exports `sync_master_key` only, so
+> `ai_brave_key` is not in any backup.
+
 **Settings states** (Settings → AI → Web Search card; layout is a Claude Design pass):
 
 | State | Condition | Status line |
@@ -1995,7 +2001,9 @@ stub.
 15. Brave 401 and 429 (Part 2) return their exact 4.6.7 texts.
 16. Keychain (Part 2): `write_brave_key` then `read_brave_key` round-trips via
     `MockKeychain`; `delete_brave_key` clears it; `ai_brave_key` is in
-    `ALL_AI_KEYCHAIN_ACCOUNTS`.
+    `ALL_AI_KEYCHAIN_ACCOUNTS`. *Amended 2026-12-12 (#555, ADR-0044 Addendum C): the
+    membership check is removed with the constant; the test now checks only that the
+    account name is exactly `ai_brave_key` (`test_ai_brave_key_account_name`).*
 
 #### 4.6.11 Part boundaries
 
@@ -2010,6 +2018,9 @@ only one web tool exists.
 `tools.rs` (`web_search` def), `credential_migration.rs` (`ai_brave_key` helpers,
 `ALL_AI_KEYCHAIN_ACCOUNTS`), `ai_settings.searxng_endpoint` writer, Settings card states
 and copy per 4.6.8, tests 13 through 16.
+
+> **Amended 2026-12-12 (#555, ADR-0044 Addendum C):** `ALL_AI_KEYCHAIN_ACCOUNTS`, named above
+> as a Part 2 file, is removed; the backup half of Part 2 no longer applies.
 
 **Part 3 (forward pointer only):** rendering fallback for JS-heavy pages via an opt-in
 hosted renderer key. Not designed here.
