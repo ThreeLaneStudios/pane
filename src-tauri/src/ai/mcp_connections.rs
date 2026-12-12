@@ -318,7 +318,16 @@ fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("reconcile_missing_keychain_entries: collect failed: {}", e))?;
     for connection_id in candidates {
-        let keychain_entry_present = crate::secrets::value_for_connection(conn, &connection_id)?.is_some();
+        let keychain_entry_present = match crate::secrets::value_for_connection(conn, &connection_id) {
+            Ok(value) => value.is_some(),
+            // Q8 (#817): one unreadable key never fails the whole list; its
+            // row keeps its status. The error text is not logged: it comes
+            // from the stored value's reader.
+            Err(_) => {
+                eprintln!("[CONNECTIONS] reconcile_missing_keychain_entries: could not read the key for {}, class=saved_key_unreadable, status left as it is", connection_id);
+                continue;
+            }
+        };
         if !keychain_entry_present {
             conn.execute(
                 "UPDATE connections SET status = 'needs_reauth',
@@ -820,11 +829,12 @@ where
             ("api_key", Some(value.trim().to_string()), BindPlan::NewKey(value.trim().to_string()))
         }
         KeySource::ExistingSecret { secret_id } => {
-            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            let conn = db.0.lock().map_err(|e| nothing_saved_line("connection_create", &name, &e.to_string()))?;
             // §5.2 of Reed's PR 2 scope audit — this must call INTO
             // secrets.rs's sanctioned surface, never construct or receive
             // the raw `secret_<id>` account string itself.
-            let value = crate::secrets::value_for_unbound_secret(&conn, secret_id)?;
+            let value = crate::secrets::value_for_unbound_secret(&conn, secret_id)
+                .map_err(|e| nothing_saved_line("connection_create", &name, &e))?;
             ("api_key", Some(value), BindPlan::ExistingSecret(secret_id.clone()))
         }
     };
@@ -838,9 +848,17 @@ where
         KeySource::None => "none",
         _ => "api_key",
     };
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    let conn = db.0.lock().map_err(|e| nothing_saved_line("connection_create", &name, &e.to_string()))?;
+    // §41.5 (#817): the name-taken line stays; every other failed write
+    // saved nothing (the rows roll back and a new key's entry is removed).
+    match name_taken(&conn, &name, None) {
+        Ok(false) => {}
+        Ok(true) => return Err(format!("A connection named \"{}\" already exists.", name)),
+        Err(e) => return Err(nothing_saved_line("connection_create", &name, &e)),
+    }
     let connection_id =
-        create_connection_rows(&conn, &name, &url.to_string(), &origin, auth_type_db, bind_after, &discovery, bearer_key.as_deref())?;
+        create_connection_rows(&conn, &name, &url.to_string(), &origin, auth_type_db, bind_after, &discovery, bearer_key.as_deref())
+            .map_err(|e| nothing_saved_line("connection_create", &name, &e))?;
 
     connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
 }
@@ -1502,14 +1520,35 @@ enum LocalFailure {
     ToolListNotSaved,
     /// The saved sign-in could not be read back (an error, not "none").
     SavedSignInUnreadable,
+    /// An API-key connection's tool list could not be written locally,
+    /// and its key is saved (Matt's Q2, #817).
+    KeyToolListNotSaved,
+    /// A keyless connection's tool list could not be written locally
+    /// (Matt's Q4, #817).
+    KeylessToolListNotSaved,
+    /// A saved API key could not be read for Test (Matt's Q5, #817).
+    SavedKeyUnreadable,
 }
 
 impl LocalFailure {
     /// The fixed class label for the log.
     fn log_class(&self) -> &'static str {
         match self {
-            LocalFailure::ToolListNotSaved => "local_save_failed",
+            LocalFailure::ToolListNotSaved | LocalFailure::KeyToolListNotSaved | LocalFailure::KeylessToolListNotSaved => {
+                "local_save_failed"
+            }
             LocalFailure::SavedSignInUnreadable => "saved_sign_in_unreadable",
+            LocalFailure::SavedKeyUnreadable => "saved_key_unreadable",
+        }
+    }
+
+    /// The tool-list class for a connection of `auth_type`. Only an
+    /// `api_key` connection is told its key is still saved.
+    fn tool_list_not_saved_for(auth_type: &str) -> Self {
+        match auth_type {
+            "oauth" => LocalFailure::ToolListNotSaved,
+            "api_key" => LocalFailure::KeyToolListNotSaved,
+            _ => LocalFailure::KeylessToolListNotSaved,
         }
     }
 
@@ -1524,6 +1563,16 @@ impl LocalFailure {
                 "{} signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.",
                 name
             ),
+            LocalFailure::KeyToolListNotSaved => format!(
+                "Pane couldn't save {}'s tool list on this computer. Your key is still saved. Press Test again to try once more.",
+                name
+            ),
+            LocalFailure::KeylessToolListNotSaved => {
+                format!("Pane couldn't save {}'s tool list on this computer. Press Test again to try once more.", name)
+            }
+            LocalFailure::SavedKeyUnreadable => {
+                format!("Pane couldn't read {}'s saved key on this computer. Press Test again to try once more.", name)
+            }
         }
     }
 }
@@ -1533,7 +1582,7 @@ impl LocalFailure {
 /// caller passes database text only, never service text or a token.
 fn local_failure_log_line(failure: LocalFailure, connection_id: &str, detail: Option<&str>) -> String {
     format!(
-        "[CONNECTIONS] discovery could not finish on this computer for {}, class={}, setting status=error with the sign-in kept{}",
+        "[CONNECTIONS] discovery could not finish on this computer for {}, class={}, setting status=error with what is saved kept{}",
         connection_id,
         failure.log_class(),
         detail.map(|d| format!(": {}", d)).unwrap_or_default()
@@ -1623,6 +1672,22 @@ fn set_error_reason(db: &DbState, connection_id: &str, reason: &str, class: &str
 fn record_local_failure(db: &DbState, connection_id: &str, name: &str, failure: LocalFailure, detail: Option<&str>) -> Result<(), String> {
     eprintln!("{}", local_failure_log_line(failure, connection_id, detail));
     set_error_reason(db, connection_id, &failure.user_message(name), failure.log_class())
+}
+
+/// `record_local_failure`, then the row as it now stands, for Test and
+/// rekey. The caller must not hold the database lock.
+fn local_failure_summary(db: &DbState, connection_id: &str, name: &str, failure: LocalFailure, detail: Option<&str>) -> Result<ConnectionSummary, String> {
+    record_local_failure(db, connection_id, name, failure, detail)?;
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
+}
+
+/// §41.5 (Matt's Q3, #817): a create that saved nothing. Logs the class
+/// and the local error text (database or keychain text, never a key) and
+/// returns the plain line.
+fn nothing_saved_line(context: &str, name: &str, detail: &str) -> String {
+    eprintln!("[CONNECTIONS] {}: could not save {} on this computer, class=local_save_failed, nothing kept: {}", context, name, detail);
+    format!("Pane couldn't save {} on this computer. Nothing was saved. Try again.", name)
 }
 
 /// What tool discovery right after a sign-in came to.
@@ -2315,7 +2380,16 @@ where
         // §5.2 of Reed's PR 2 scope audit — calls INTO secrets.rs's
         // sanctioned surface; never constructs or receives the raw
         // `secret_<id>` account string itself.
-        let bearer_key = crate::secrets::value_for_connection(&conn, &connection_id)?;
+        let bearer_key = match crate::secrets::value_for_connection(&conn, &connection_id) {
+            Ok(bearer_key) => bearer_key,
+            // §41.5 (#817 item 11): no request without the key. The error
+            // text is not logged: it comes from the stored value's reader.
+            Err(_) => {
+                drop(conn);
+                let failure = if auth_type == "oauth" { LocalFailure::SavedSignInUnreadable } else { LocalFailure::SavedKeyUnreadable };
+                return local_failure_summary(db, &connection_id, &name, failure, None);
+            }
+        };
         (url, name, auth_type, bearer_key)
     };
 
@@ -2335,16 +2409,13 @@ where
                 );
                 let newly_changed = match stored {
                     Ok(newly_changed) => newly_changed,
-                    // §41.5 v21: a failed local save is stored as `error`
-                    // with its plain reason. The approved wording speaks of
-                    // a sign-in, so it covers only an oauth connection; any
-                    // other kind returns its error as before.
-                    Err(e) if auth_type != "oauth" => return Err(e),
+                    // §41.5 (v21, and #817 for API-key and keyless
+                    // connections): a failed local save is stored as `error`
+                    // with the plain reason for the connection's kind.
                     Err(internal) => {
                         drop(conn);
-                        record_local_failure(db, &connection_id, &name, LocalFailure::ToolListNotSaved, Some(&internal))?;
-                        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-                        return connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary);
+                        let failure = LocalFailure::tool_list_not_saved_for(&auth_type);
+                        return local_failure_summary(db, &connection_id, &name, failure, Some(&internal));
                     }
                 };
                 eprintln!("{}", status_change_log_line(&connection_id, "connected"));
@@ -2379,10 +2450,75 @@ where
                 "UPDATE connections SET status = ?1, last_error = ?2, updated_at = datetime('now') WHERE id = ?3",
                 params![status, e.user_message(&name), connection_id],
             )
-            .map_err(|db_err| format!("connection_test: update failed: {}", db_err))?;
+            .map_err(|db_err| {
+                eprintln!("[CONNECTIONS] connection_test: could not store status={} for {}, class=local_save_failed: {}", status, connection_id, db_err);
+                e.user_message(&name)
+            })?;
             connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
         }
     }
+}
+
+/// Test seam for `connection_rebind_key` below, same shape as
+/// `connection_test_via`.
+async fn connection_rebind_key_via<D, DFut>(
+    db: &DbState,
+    runtime: &ConnectionRuntimeState,
+    connection_id: &str,
+    value: &str,
+    discover: D,
+) -> Result<ConnectionSummary, String>
+where
+    D: FnOnce(String, Option<String>) -> DFut,
+    DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
+{
+    let connection_id = connection_id.to_string();
+    if value.trim().chars().count() < 8 {
+        return Err("A key must be at least 8 characters.".to_string());
+    }
+    let (url, name, origin) = {
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        conn.query_row(
+            "SELECT url, name, origin FROM connections WHERE id = ?1",
+            params![connection_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )
+        .map_err(|_| "Connection not found.".to_string())?
+    };
+
+    let trimmed = value.trim().to_string();
+    let discovery = discover(url, Some(trimmed.clone())).await.map_err(|e| e.user_message(&name))?;
+
+    let conn = db.0.lock().map_err(|e| nothing_saved_line("connection_rebind_key", &name, &e.to_string()))?;
+    if let Err(e) = crate::secrets::rebind_key_for_connection(&conn, &connection_id, &name, &origin, &trimmed) {
+        // §41.5 (#817): "Your key is still saved" only when the new key is.
+        let new_key_saved = matches!(crate::secrets::value_for_connection(&conn, &connection_id), Ok(Some(saved)) if saved == trimmed);
+        if !new_key_saved {
+            return Err(nothing_saved_line("connection_rebind_key", &name, &e));
+        }
+        drop(conn);
+        return local_failure_summary(db, &connection_id, &name, LocalFailure::KeyToolListNotSaved, Some(&e));
+    }
+    // One write (§41.6 Refresh, v21): tools, protocol_version, and the
+    // promote commit together or not at all.
+    let stored = store_discovered_tools(
+        &conn,
+        &connection_id,
+        &discovery.tools,
+        false,
+        Some(&trimmed),
+        AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
+    );
+    let newly_changed = match stored {
+        Ok(newly_changed) => newly_changed,
+        Err(internal) => {
+            drop(conn);
+            return local_failure_summary(db, &connection_id, &name, LocalFailure::KeyToolListNotSaved, Some(&internal));
+        }
+    };
+    eprintln!("{}", status_change_log_line(&connection_id, "connected"));
+    let all_changed = accumulate_changed_tools(runtime, &connection_id, newly_changed)?;
+    connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
 }
 
 /// Design screen 4's "Re-enter key" button. No design screen specifies
@@ -2408,51 +2544,6 @@ pub async fn connection_rebind_key(
         mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await
     })
     .await
-}
-
-/// Test seam for `connection_rebind_key`, same shape as `connection_test_via`.
-async fn connection_rebind_key_via<D, DFut>(
-    db: &DbState,
-    runtime: &ConnectionRuntimeState,
-    connection_id: &str,
-    value: &str,
-    discover: D,
-) -> Result<ConnectionSummary, String>
-where
-    D: FnOnce(String, Option<String>) -> DFut,
-    DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
-{
-    if value.trim().chars().count() < 8 {
-        return Err("A key must be at least 8 characters.".to_string());
-    }
-    let (url, name, origin) = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        conn.query_row(
-            "SELECT url, name, origin FROM connections WHERE id = ?1",
-            params![connection_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-        )
-        .map_err(|_| "Connection not found.".to_string())?
-    };
-
-    let trimmed = value.trim().to_string();
-    let discovery = discover(url, Some(trimmed.clone())).await.map_err(|e| e.user_message(&name))?;
-
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    crate::secrets::rebind_key_for_connection(&conn, connection_id, &name, &origin, &trimmed)?;
-    // One write (§41.6 Refresh, v21): tools, protocol_version, and the
-    // promote commit together or not at all.
-    let newly_changed = store_discovered_tools(
-        &conn,
-        connection_id,
-        &discovery.tools,
-        false,
-        Some(&trimmed),
-        AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
-    )?;
-    eprintln!("{}", status_change_log_line(connection_id, "connected"));
-    let all_changed = accumulate_changed_tools(runtime, connection_id, newly_changed)?;
-    connection_detail_impl(&conn, connection_id, &all_changed).map(|d| d.summary)
 }
 
 /// Design screen 2's "Sign in again" button, for an existing `oauth`

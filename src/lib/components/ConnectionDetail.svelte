@@ -141,6 +141,9 @@
       await load();
     } catch (e) {
       console.error('[ConnectionDetail] connectionTest failed:', e);
+      // §41.5 (#817): a failed Test may have stored a new status and
+      // reason, so show those, not what was loaded before.
+      await load();
     } finally {
       testing = false;
     }
