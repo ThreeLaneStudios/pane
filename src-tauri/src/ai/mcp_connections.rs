@@ -2137,14 +2137,21 @@ fn store_discovered_tools(
 
 /// §41.2 v21, rule 1's 64-character limit on `pane_name`.
 const PANE_NAME_MAX_CHARS: usize = 64;
+/// §41.2 rule 1 (Matt's Q6, #817): the most characters of the connection's
+/// slug that go into a tool's name.
+const PANE_NAME_SLUG_MAX_CHARS: usize = 40;
 /// §41.2 v21, rule 2: the first hash length tried.
 const PANE_NAME_FIRST_HASH_CHARS: usize = 6;
 
 /// §41.2 v21, rule 1: `<slug>__<remote_name>`, each character outside
 /// `A-Za-z0-9_-` replaced by `_`, cut to 64 characters. The result is
-/// ASCII, so its length in bytes and in characters is the same.
+/// ASCII, so its length in bytes and in characters is the same. Only the
+/// first 40 characters of the slug go in, so a long connection name leaves
+/// room for the tool's own name (Matt's Q6, #817). The slug itself is not
+/// changed.
 fn base_pane_name(slug: &str, remote_name: &str) -> String {
-    format!("{}__{}", slug, remote_name)
+    let slug_part: String = slug.chars().take(PANE_NAME_SLUG_MAX_CHARS).collect();
+    format!("{}__{}", slug_part, remote_name)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .take(PANE_NAME_MAX_CHARS)
