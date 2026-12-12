@@ -2047,13 +2047,18 @@ fn complete_db_dependent_startup(
             // `tauri::async_runtime::spawn`, never a `#[tauri::command]`, never on
             // the main thread — #3085's lesson). `start_scheduler_tick` runs one
             // launch pass immediately, then ticks every `RUNTIME_TICK_SECS`.
+            // #820: the wake signal is managed before the spawn, so Run now and
+            // Run job again can reach it, and a click during launch is kept.
             {
                 let db_for_scheduler = db_for_ai.0.clone();
                 let app_for_scheduler = app.clone();
+                let wake_for_scheduler = ai::scheduler::SchedulerWake::new();
+                app.manage(wake_for_scheduler.clone());
                 tauri::async_runtime::spawn(async move {
                     ai::scheduler::start_scheduler_tick(
                         db_for_scheduler,
                         app_for_scheduler,
+                        wake_for_scheduler,
                     )
                     .await;
                 });
