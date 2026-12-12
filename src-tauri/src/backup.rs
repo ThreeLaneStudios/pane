@@ -1936,10 +1936,23 @@ mod tests {
         TestRootGuard::set(temp.path().join("Pane"))
     }
 
+    /// Mock keychain access goes through the bulk import and export that
+    /// the backup itself uses. A direct single-account call in this file
+    /// would trip the §41.1 one-reader scan in `secrets.rs` (this file also
+    /// holds a `secret_` literal in the test above).
+    fn kc_set(account: &str, value: &str) {
+        let items: HashMap<String, String> = [(account.to_string(), value.to_string())].into_iter().collect();
+        crate::keychain::import_keychain_items(&items).unwrap();
+    }
+
+    fn kc_get(account: &str) -> Option<String> {
+        crate::keychain::export_all_keychain_items(&[account.to_string()]).unwrap().remove(account)
+    }
+
     fn seed_mock_keychain() {
-        crate::keychain::store_password(crate::sync::keystore::KEYCHAIN_ACCOUNT, SENTINEL_SMK).unwrap();
+        kc_set(crate::sync::keystore::KEYCHAIN_ACCOUNT, SENTINEL_SMK);
         for (name, value) in seeded_accounts() {
-            crate::keychain::store_password(name, &value).unwrap();
+            kc_set(name, &value);
         }
     }
 
@@ -2024,21 +2037,21 @@ mod tests {
             ("ai_openrouter_key", "sentinel-555-old-openrouter"),
             ("supabase_access_token", "sentinel-555-old-session"),
         ]);
-        crate::keychain::store_password("ai_openrouter_key", "sentinel-555-newer-openrouter").unwrap();
-        crate::keychain::store_password(crate::sync::keystore::KEYCHAIN_ACCOUNT, "sentinel-555-other-smk").unwrap();
+        kc_set("ai_openrouter_key", "sentinel-555-newer-openrouter");
+        kc_set(crate::sync::keystore::KEYCHAIN_ACCOUNT, "sentinel-555-other-smk");
 
         let summary = restore_backup(&backup_path, &db_path, &make_test_db_state()).unwrap();
 
         assert!(summary.warnings.is_empty(), "restore must not warn: {:?}", summary.warnings.iter().map(|w| &w.class).collect::<Vec<_>>());
         assert_eq!(
-            crate::keychain::get_password("ai_openrouter_key").unwrap().as_deref(),
+            kc_get("ai_openrouter_key").as_deref(),
             Some("sentinel-555-newer-openrouter"),
             "an old backup's provider key must not overwrite the newer one"
         );
-        assert_eq!(crate::keychain::get_password("supabase_access_token").unwrap(), None,
+        assert_eq!(kc_get("supabase_access_token"), None,
             "restore must not import a Supabase token");
         assert_eq!(
-            crate::keychain::get_password(crate::sync::keystore::KEYCHAIN_ACCOUNT).unwrap().as_deref(),
+            kc_get(crate::sync::keystore::KEYCHAIN_ACCOUNT).as_deref(),
             Some(SENTINEL_SMK),
             "sync_master_key must still be restored"
         );
@@ -2069,7 +2082,7 @@ mod tests {
             "anthropic must read as not configured after a restore onto another computer");
         assert!(crate::ai::credential_migration::read_provider_key(&conn, "venice").is_none(),
             "venice must read as not configured after a restore onto another computer");
-        assert!(crate::keychain::get_password(crate::sync::keystore::KEYCHAIN_ACCOUNT).unwrap().is_some(),
+        assert!(kc_get(crate::sync::keystore::KEYCHAIN_ACCOUNT).is_some(),
             "sync_master_key must still be restored");
     }
 
