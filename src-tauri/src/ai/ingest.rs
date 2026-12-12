@@ -25,6 +25,11 @@ use tauri::State;
 // dispatch. This module performs `chat_messages_local` writes only — it must never
 // call `ai_chat_stream` or any streaming code path.
 
+/// #810: every value `chat_messages_local.job_run_outcome` may hold (§36.8.1).
+/// `could_not_start` is written by a later PR (#810 PR 1b); the set is four
+/// values now so the writer never has to change when it lands.
+pub(crate) const JOB_RUN_OUTCOMES: [&str; 4] = ["finished", "failed", "stopped", "could_not_start"];
+
 /// A single externally-sourced message to ingest into a Pane session's transcript.
 /// Provider-neutral by construction — nothing here references OpenClaw, `chat.history`,
 /// or any transport (§30.11.1). The OC transcript pull adapter is the first caller that
@@ -65,6 +70,14 @@ pub struct ExternalMessage {
     /// passes `None` explicitly (compiler-forced: this is NOT `#[serde(default)]`,
     /// so a caller that omits it is a compile error, not a silent default).
     pub job_id: Option<String>,
+    /// #810: the run that wrote this row, set on job report-back rows only
+    /// (`ClaimedJob.run_id`). `None` for every other caller. Stored as
+    /// `chat_messages_local.job_run_id`.
+    pub job_run_id: Option<String>,
+    /// #810: how that run ended, one of `JOB_RUN_OUTCOMES`. Set together
+    /// with `job_run_id`, never alone. Stored as
+    /// `chat_messages_local.job_run_outcome`.
+    pub job_run_outcome: Option<String>,
 }
 
 
@@ -1610,6 +1623,8 @@ fn map_oc_message_to_external(
         // §5.4 (#3050 PR 5): the OC transcript pull adapter never carries a
         // Pane job id — report-back (`ai::scheduler`) is the only producer.
         job_id: None,
+        job_run_id: None,
+        job_run_outcome: None,
     })
 }
 
@@ -1660,6 +1675,8 @@ mod ingest_external_messages_tests {
             model: None,
             token_count: None,
             job_id: None,
+            job_run_id: None,
+            job_run_outcome: None,
         }
     }
 
@@ -2149,6 +2166,8 @@ mod ingest_external_messages_tests {
             model: None,
             token_count: None,
             job_id: None,
+            job_run_id: None,
+            job_run_outcome: None,
         }
     }
 
