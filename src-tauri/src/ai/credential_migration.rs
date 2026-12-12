@@ -84,19 +84,6 @@ pub const KEYCHAIN_ACCOUNT_BRAVE_KEY: &str = "ai_brave_key";
 /// plaintext fallback (same posture as `KEYCHAIN_ACCOUNT_BRAVE_KEY` / `read_brave_key`).
 pub const KEYCHAIN_ACCOUNT_VENICE_KEY: &str = "ai_venice_key";
 
-/// All AI credential account names — used by backup exporter (Decision 4).
-/// The legacy account remains included because v82 deliberately preserves an
-/// ambiguous value rather than risking destructive provider inference.
-pub const ALL_AI_KEYCHAIN_ACCOUNTS: &[&str] = &[
-    KEYCHAIN_ACCOUNT_PROVIDER_KEY,
-    KEYCHAIN_ACCOUNT_ANTHROPIC_KEY,
-    KEYCHAIN_ACCOUNT_OPENROUTER_KEY,
-    KEYCHAIN_ACCOUNT_GATEWAY_TOKEN,
-    KEYCHAIN_ACCOUNT_INTERNAL_KEY,
-    KEYCHAIN_ACCOUNT_BRAVE_KEY,
-    KEYCHAIN_ACCOUNT_VENICE_KEY,
-];
-
 /// B3 (#2565): map a key-based `runtime_type` to its dedicated keychain
 /// account. Returns `None` for runtime types that don't use a keychain API
 /// key (`ollama`, `openclaw` — the latter uses `KEYCHAIN_ACCOUNT_GATEWAY_TOKEN`
@@ -1106,16 +1093,11 @@ mod tests {
     // Test serialization mutex — prevents keychain mock state leaking between tests
     static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
-    #[test]
-    fn backup_accounts_include_preserved_legacy_provider_slot() {
-        assert!(ALL_AI_KEYCHAIN_ACCOUNTS.contains(&KEYCHAIN_ACCOUNT_PROVIDER_KEY));
-    }
-
-    // ── Test 16 (§4.6.10, Part 2): Brave key keychain round-trip + backup inclusion ─
+    // ── Test 16 (§4.6.10, Part 2): Brave key keychain round-trip ─
+    // The backup-membership half was removed by #555 (ADR-0044 Addendum C).
 
     #[test]
-    fn test_ai_brave_key_is_in_all_ai_keychain_accounts() {
-        assert!(ALL_AI_KEYCHAIN_ACCOUNTS.contains(&KEYCHAIN_ACCOUNT_BRAVE_KEY));
+    fn test_ai_brave_key_account_name() {
         assert_eq!(KEYCHAIN_ACCOUNT_BRAVE_KEY, "ai_brave_key");
     }
 
@@ -1704,14 +1686,11 @@ mod tests {
         assert_eq!(read_venice_key(&conn), None, "read_venice_key must be None after delete_venice_key");
     }
 
-    /// ADR-0065 D4: Venice key is in ALL_AI_KEYCHAIN_ACCOUNTS for backup.
+    /// ADR-0065 D4: the Venice keychain account name. Backups no longer carry
+    /// it (#555, ADR-0044 Addendum C).
     #[test]
-    fn test_ai_venice_key_is_in_all_ai_keychain_accounts() {
+    fn test_ai_venice_key_account_name() {
         assert_eq!(KEYCHAIN_ACCOUNT_VENICE_KEY, "ai_venice_key");
-        assert!(
-            ALL_AI_KEYCHAIN_ACCOUNTS.contains(&"ai_venice_key"),
-            "ai_venice_key must be in ALL_AI_KEYCHAIN_ACCOUNTS for backup export"
-        );
     }
 
     /// ADR-0065 D4: `read_venice_key_from_snapshot` must NOT fall back to plaintext

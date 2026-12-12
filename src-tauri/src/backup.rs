@@ -293,60 +293,29 @@ fn get_account_email(db_path: &Path) -> Option<String> {
     email
 }
 
-/// Get known keychain accounts for backup export (ADR-0026, ADR-0044).
-///
-/// Returns a statically enumerated list of all known keychain account labels:
-/// - Supabase auth tokens (email-keyed, queried from DB)
-/// - AI credentials (fixed constants, ADR-0044 Decision 4)
-///
-/// The AI credential accounts are fixed string constants so the exporter
-/// can enumerate them without runtime derivation.
-///
-/// **Deliberate, not accidental (§41.1, ADR-0071 Decision 8, build PR 1,
-/// #553): no account beginning `secret_` is ever added here.** The
-/// `secret_<uuid>` family (the general secrets store, `secrets.rs`) is
-/// excluded from every backup export by construction — this function
-/// enumerates only `ALL_AI_KEYCHAIN_ACCOUNTS` (a fixed constant array with
-/// zero `secret_*` entries), two fixed sync/Supabase literals, and an
-/// email-keyed DB query, none of which can ever produce a `secret_`-prefixed
-/// string. `test_no_secret_account_in_known_keychain_accounts` (below)
-/// mechanically pins this, with a real mutation that reddens it — this
-/// comment and that test are the "deliberate" half of §41.11's Backup test.
-fn get_known_keychain_accounts(db_path: &Path) -> Vec<String> {
-    let mut accounts = Vec::new();
-    
-    // ADR-0044 Decision 4: always include the three AI credential accounts
-    // These are fixed string constants — no runtime derivation required.
-    for account in crate::ai::credential_migration::ALL_AI_KEYCHAIN_ACCOUNTS {
-        accounts.push(account.to_string());
-    }
+/// The one keychain account a backup exports and a restore imports (#555,
+/// ADR-0044 Addendum C). Without it a restored database holds synced data it
+/// cannot read (Addendum A, #1498); every other credential (provider keys,
+/// the Pane account session and password) can be entered again in Settings.
+const BACKUP_KEYCHAIN_ACCOUNT: &str = crate::sync::keystore::KEYCHAIN_ACCOUNT;
 
-    // ADR-0044 Addendum A (#1498): sync master key account — single fixed label,
-    // not email-scoped. Must be included so keychain export carries the encryption root.
-    // Without it, a restored machine holds synced ciphertext it cannot decrypt.
-    accounts.push(crate::sync::keystore::KEYCHAIN_ACCOUNT.to_string());
-
-    // Supabase session tokens (#1008) — re-login-recoverable, but included for backup
-    // completeness so a restored machine retains an active session without forcing
-    // immediate re-authentication. Fixed labels, not email-scoped.
-    accounts.push("supabase_access_token".to_string());
-    accounts.push("supabase_refresh_token".to_string());
-
-    // Also include Supabase email-keyed entries (existing behavior)
-    if let Ok(conn) = Connection::open(db_path) {
-        if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT email FROM users WHERE email IS NOT NULL") {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(row)) = rows.next() {
-                    if let Ok(email) = row.get::<_, String>(0) {
-                        accounts.push(email);
-                    }
-                }
-            }
-        }
-    }
-    
-    accounts
+/// Keychain accounts for the backup export (ADR-0044 Addendum C, #555):
+/// `BACKUP_KEYCHAIN_ACCOUNT` only. `_db_path` is unused since #555 (no
+/// `users` query); the parameter stays so callers and tests are unchanged.
+///
+/// **Deliberate, not accidental (§41.1, ADR-0071 Decision 8, #553): no
+/// account beginning `secret_` is ever added here.**
+/// `test_no_secret_account_in_known_keychain_accounts` (below) pins this.
+fn get_known_keychain_accounts(_db_path: &Path) -> Vec<String> {
+    vec![BACKUP_KEYCHAIN_ACCOUNT.to_string()]
 }
+
+/// Suffix of the keychain file written beside each backup `.db`.
+const KEYCHAIN_SIDECAR_SUFFIX: &str = "_keychain.json";
+
+/// A keychain file is a handful of short strings; anything larger is not one
+/// of ours and is left alone. Bounds the clean-up's per-file read at launch.
+const MAX_KEYCHAIN_SIDECAR_BYTES: u64 = 1024 * 1024;
 
 /// What one run of `scrub_keychain_sidecars` did, by count (#555).
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -356,10 +325,114 @@ pub struct KeychainScrubSummary {
     pub left_alone: usize,
 }
 
-/// #555: rewrite each keychain file in the backups folder so it holds only
-/// `sync_master_key`. Stub until the fix lands.
+/// Write `contents` to `path` through a temp file in the same directory and a
+/// rename, so `path` is always either the old file or the whole new one (#555).
+/// On Unix the temp file is created 0600 (owner read and write only) and the
+/// rename keeps that mode. On Windows there is no mode: the file takes the
+/// permissions (ACL) of the backups folder, as every other Pane file does.
+fn write_owner_only_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    // A temp file left by a run that was closed mid-write holds nothing the
+    // final file does not need; remove it so `create_new` can succeed.
+    let _ = fs::remove_file(&tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = options.open(&tmp).and_then(|mut file| {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// True when no one but the owner can read the file. Windows has no mode
+/// bits; there the folder's ACL decides, so this is always true.
+fn is_owner_only(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+/// #555 (ADR-0044 Addendum C): rewrite each `*_keychain.json` in the backups
+/// folder so it holds only `sync_master_key`. Runs once per launch on the
+/// daily-backup thread. Safe to repeat: a file that already holds only that
+/// account and is owner-only is not written. Never follows a symlink, never
+/// touches a `.db` or any other sidecar, and leaves a file that will not
+/// parse as it is. Logs file names and error classes, never a value.
 pub fn scrub_keychain_sidecars() -> KeychainScrubSummary {
-    KeychainScrubSummary::default()
+    let dir = get_backups_dir();
+    let mut summary = KeychainScrubSummary::default();
+    eprintln!("[BACKUP] Keychain clean-up: start");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("[BACKUP] Keychain clean-up: no backups folder, nothing to do");
+            return summary;
+        }
+        Err(e) => {
+            eprintln!("[BACKUP] Keychain clean-up: cannot read the backups folder ({:?}), skipped", e.kind());
+            return summary;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(KEYCHAIN_SIDECAR_SUFFIX) {
+            continue;
+        }
+        match scrub_one_keychain_sidecar(&entry.path()) {
+            Ok(true) => summary.rewritten += 1,
+            Ok(false) => summary.already_clean += 1,
+            Err(class) => {
+                summary.left_alone += 1;
+                eprintln!("[BACKUP] Keychain clean-up: left {} as it is ({})", name, class);
+            }
+        }
+    }
+    eprintln!(
+        "[BACKUP] Keychain clean-up: {} rewritten, {} already clean, {} left as they are",
+        summary.rewritten, summary.already_clean, summary.left_alone
+    );
+    summary
+}
+
+/// `Ok(true)` rewritten, `Ok(false)` already clean, `Err(class)` left alone.
+fn scrub_one_keychain_sidecar(path: &Path) -> Result<bool, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("metadata: {:?}", e.kind()))?;
+    if !meta.file_type().is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > MAX_KEYCHAIN_SIDECAR_BYTES {
+        return Err("too large".to_string());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("read: {:?}", e.kind()))?;
+    let items: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&text).map_err(|_| "unparseable".to_string())?;
+    if items.keys().all(|k| k == BACKUP_KEYCHAIN_ACCOUNT) && is_owner_only(&meta) {
+        return Ok(false);
+    }
+    let kept: serde_json::Map<String, serde_json::Value> =
+        items.into_iter().filter(|(k, _)| k == BACKUP_KEYCHAIN_ACCOUNT).collect();
+    let json = serde_json::to_string_pretty(&kept).map_err(|_| "serialize".to_string())?;
+    write_owner_only_atomic(path, &json).map_err(|e| format!("write: {:?}", e.kind()))?;
+    Ok(true)
 }
 
 /// Ensure backups directory exists
@@ -583,10 +656,11 @@ pub fn create_backup(
             HashMap::new()
         });
     
-    let keychain_filename = format!("{}_keychain.json", filename.trim_end_matches(".db"));
+    let keychain_filename = format!("{}{}", filename.trim_end_matches(".db"), KEYCHAIN_SIDECAR_SUFFIX);
     let keychain_path = get_backups_dir().join(&keychain_filename);
     if let Ok(keychain_json) = serde_json::to_string_pretty(&keychain_export) {
-        if let Err(e) = fs::write(&keychain_path, keychain_json) {
+        // #555: owner-only, written by temp file and rename.
+        if let Err(e) = write_owner_only_atomic(&keychain_path, &keychain_json) {
             eprintln!("[BACKUP] Failed to write keychain export: {}", e);
         } else {
             eprintln!("[BACKUP] Exported {} keychain items", keychain_export.len());
@@ -1356,6 +1430,19 @@ fn restore_backup_internal(
             Ok(contents) => {
                 match serde_json::from_str::<HashMap<String, String>>(&contents) {
                     Ok(keychain_items) => {
+                        // #555 (ADR-0044 Addendum C): import only sync_master_key,
+                        // from any backup old or new, so a stale key in an old
+                        // backup never overwrites a newer one. Counts only.
+                        let total = keychain_items.len();
+                        let keychain_items: HashMap<String, String> = keychain_items
+                            .into_iter()
+                            .filter(|(account, _)| account == BACKUP_KEYCHAIN_ACCOUNT)
+                            .collect();
+                        eprintln!(
+                            "[RESTORE] Keychain backup: importing {} item(s), skipped {} other account(s)",
+                            keychain_items.len(),
+                            total - keychain_items.len()
+                        );
                         match crate::keychain::import_keychain_items(&keychain_items) {
                             Ok(_) => {
                                 eprintln!("[RESTORE] Restored {} keychain items", keychain_items.len());
