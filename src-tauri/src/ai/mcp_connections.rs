@@ -1431,8 +1431,7 @@ where
     let cancel_rx = pending.install();
     let result = match token_client_override {
         Some(client) => {
-            let five_minutes = std::time::Duration::from_secs(300);
-            mcp_oauth::continue_pasted_oauth_sign_in_via(db, connection_id, &name, &origin, &url, &oauth_meta, client_id, client_secret, Some(client), open_browser, cancel_rx, five_minutes)
+            mcp_oauth::continue_pasted_oauth_sign_in_via(db, connection_id, &name, &origin, &url, &oauth_meta, client_id, client_secret, Some(client), open_browser, cancel_rx, mcp_oauth::FIVE_MINUTES)
                 .await
         }
         None => mcp_oauth::continue_pasted_oauth_sign_in(db, connection_id, &name, &origin, &url, &oauth_meta, client_id, client_secret, open_browser, cancel_rx).await,

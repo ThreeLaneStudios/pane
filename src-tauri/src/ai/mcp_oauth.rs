@@ -792,6 +792,10 @@ fn sign_in_step_failed(error: SignInError, step: &str, class: &str) -> SignInErr
     error
 }
 
+/// The cap on one sign-in attempt's wait for the browser (ruling 14). One
+/// value for every sign-in route.
+pub(crate) const FIVE_MINUTES: Duration = Duration::from_secs(300);
+
 /// The log line for a sign-in the service refused (#817 item 4, §41.5): a
 /// class label only. The service's `error` is outside text, so it is never
 /// logged; it stays in `Refused` for the retry rule.
@@ -1165,7 +1169,6 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    const FIVE_MINUTES: Duration = Duration::from_secs(300);
     let (_, token_client) = mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
         .await
         .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "token_client", "refused_by_guard"))?;
@@ -1392,7 +1395,6 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    const FIVE_MINUTES: Duration = Duration::from_secs(300);
     let listener = LoopbackListener::bind().await?;
     let redirect_uri = listener.redirect_uri();
     let outcome = register_client(oauth_meta, &redirect_uri).await;
@@ -1524,7 +1526,6 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    const FIVE_MINUTES: Duration = Duration::from_secs(300);
     continue_pasted_oauth_sign_in_via(
         db,
         connection_id,
@@ -1637,7 +1638,6 @@ where
             .await
         }
         Some(token_client) => {
-            const FIVE_MINUTES: Duration = Duration::from_secs(300);
             run_authorization_code_sign_in_via(
                 db,
                 connection_id,
