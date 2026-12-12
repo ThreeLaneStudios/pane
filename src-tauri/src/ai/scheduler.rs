@@ -15092,6 +15092,301 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert!(parse_stored_datetime(&next_run_at).unwrap() > Utc::now(), "the claim moved next_run_at: {}", next_run_at);
     }
 
+    // ─── #834: "Concurrent jobs" is a real limit ──────────────────────────
+
+    /// A job of `kind` with `status`, due at `next_run_at`.
+    fn seed_job_834(conn: &Connection, job_id: &str, kind: &str, status: &str, next_run_at: &str) {
+        let sid = seed_job_session(conn, "agent-834", "schedule");
+        seed_job_row(conn, job_id, kind, "agent-834", &sid, None, next_run_at, 0);
+        conn.execute("UPDATE agent_jobs SET status = ?1 WHERE id = ?2", params![status, job_id]).unwrap();
+    }
+
+    fn running_count_834(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM agent_jobs WHERE status = 'running'", [], |r| r.get(0)).unwrap()
+    }
+
+    fn status_834(conn: &Connection, job_id: &str) -> String {
+        conn.query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap()
+    }
+
+    const DUE_834: &str = "2020-01-01 00:00:00";
+
+    /// Limit 2 with one job already running leaves one free place. Red on
+    /// the old claim, which used the limit only as a per-claim `LIMIT`.
+    #[test]
+    fn claim_due_jobs_counts_running_rows() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        seed_job_834(&conn, "job-running-834", "once", "running", DUE_834);
+        for i in 0..3 {
+            seed_job_834(&conn, &format!("job-due-834-{}", i), "once", "pending", DUE_834);
+        }
+        assert_eq!(claim_due_jobs(&conn, 2).unwrap().len(), 1, "one job running under a limit of 2 leaves one place");
+        assert_eq!(running_count_834(&conn), 2);
+    }
+
+    /// Four claims in a row with no finish between them start two jobs in
+    /// total, never more than two at once.
+    #[test]
+    fn limit_holds_across_several_ticks() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        for i in 0..5 {
+            seed_job_834(&conn, &format!("job-834-{}", i), "once", "pending", DUE_834);
+        }
+        let mut total = 0;
+        for tick in 1..=4 {
+            total += claim_due_jobs(&conn, 2).unwrap().len();
+            assert!(running_count_834(&conn) <= 2, "tick {}: more than 2 jobs running", tick);
+        }
+        assert_eq!(total, 2, "exactly 2 jobs start while none finishes");
+        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM agent_jobs WHERE status = 'pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 3, "the other 3 stay pending and due");
+    }
+
+    /// Run now on five jobs through the real command, then three claims:
+    /// two run, three wait. Run now makes a job due; it never starts one.
+    #[test]
+    fn quick_run_now_clicks_cannot_exceed_the_limit() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        let ids: Vec<String> = (0..5).map(|i| format!("job-click-834-{}", i)).collect();
+        for id in &ids {
+            seed_job_834(&conn, id, "once", "pending", "2099-01-01 09:00:00");
+        }
+        let app = wake_test_app(conn);
+        let wake = app.state::<SchedulerWake>().inner().clone();
+        for id in &ids {
+            run_job_now(id.clone(), app.state::<DbState>(), app.state::<SchedulerWake>()).expect("run_job_now succeeds");
+        }
+        assert!(wake.take_pending_signal(), "the clicks wake the tick");
+        let db = app.state::<DbState>().0.clone();
+        let conn = db.lock().unwrap();
+        for _ in 0..3 {
+            claim_due_jobs(&conn, 2).unwrap();
+        }
+        assert_eq!(running_count_834(&conn), 2, "five quick clicks under a limit of 2 run 2 jobs");
+    }
+
+    /// A run that ends wakes the tick when a due job waits, whether the run
+    /// settled itself or panicked, and only then. Through the real
+    /// supervisor. Red when the supervisor sends no wake.
+    #[tokio::test]
+    async fn finish_frees_a_slot_and_wakes() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        seed_job_834(&conn, "job-settles-834", "once", "running", DUE_834);
+        seed_job_834(&conn, "job-panics-834", "once", "running", DUE_834);
+        seed_job_834(&conn, "job-queued-834", "once", "pending", DUE_834);
+        let app = wake_test_app(conn);
+        let db = app.state::<DbState>().0.clone();
+        let wake = app.state::<SchedulerWake>().inner().clone();
+        let mark_done = |id: &'static str| {
+            let db = db.clone();
+            tauri::async_runtime::spawn(async move {
+                db.lock().unwrap().execute("UPDATE agent_jobs SET status = 'done' WHERE id = ?1", params![id]).unwrap();
+            })
+        };
+
+        let run = mark_done("job-settles-834");
+        supervise_job_run(
+            db.clone(), app.handle().clone(), "job-settles-834".to_string(), "once".to_string(), "chip-834".to_string(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)), run,
+        )
+        .await;
+        assert!(wake.take_pending_signal(), "a run that settled must wake the tick while a due job waits");
+
+        let run = tauri::async_runtime::spawn(async { panic!("#834 test: the run panics") });
+        supervise_job_run(
+            db.clone(), app.handle().clone(), "job-panics-834".to_string(), "once".to_string(), "chip-834".to_string(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), run,
+        )
+        .await;
+        assert!(wake.take_pending_signal(), "a run that panicked must wake the tick while a due job waits");
+        assert_eq!(status_834(&db.lock().unwrap(), "job-panics-834"), "failed");
+
+        db.lock().unwrap().execute("UPDATE agent_jobs SET status = 'running' WHERE id = 'job-queued-834'", []).unwrap();
+        let run = mark_done("job-queued-834");
+        supervise_job_run(
+            db.clone(), app.handle().clone(), "job-queued-834".to_string(), "once".to_string(), "chip-834".to_string(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)), run,
+        )
+        .await;
+        assert!(!wake.take_pending_signal(), "no due job waits, so a finish sends no wake");
+    }
+
+    /// A run that could not start (its agent has no connection) ends at
+    /// once in the tick, and wakes the tick for the job that waited behind
+    /// it. Red when the dispatch failure sends no wake.
+    #[tokio::test]
+    async fn run_that_could_not_start_wakes_for_the_next() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "ollama", None);
+        seed_job_834(&conn, "job-cannot-start-834", "once", "pending", DUE_834);
+        seed_job_834(&conn, "job-behind-834", "once", "pending", "2020-01-02 00:00:00");
+        crate::database::set_ai_setting(&conn, "job_concurrency", "1").unwrap();
+        let app = wake_test_app(conn);
+        let db = app.state::<DbState>().0.clone();
+        let wake = app.state::<SchedulerWake>().inner().clone();
+
+        scheduler_tick(db.clone(), app.handle().clone()).await;
+        assert_eq!(status_834(&db.lock().unwrap(), "job-cannot-start-834"), "failed");
+        assert_eq!(status_834(&db.lock().unwrap(), "job-behind-834"), "pending", "limit 1: the second job waits");
+        assert!(wake.take_pending_signal(), "the run that could not start must wake the tick for the waiting job");
+    }
+
+    /// A repeating job holds its place for its whole run (#833), and frees
+    /// it when the run ends.
+    #[test]
+    fn repeating_running_job_holds_a_slot() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        let cron = format!("0 {} * * *", (Local::now() + chrono::Duration::hours(12)).hour());
+        let one_minute_ago = format_stored_datetime(&(Utc::now() - chrono::Duration::minutes(1)));
+        for (id, kind) in [("job-rec-834", "recurring"), ("job-hb-834", "heartbeat")] {
+            let sid = seed_job_session(&conn, "agent-834", "schedule");
+            seed_job_row(&conn, id, kind, "agent-834", &sid, Some(&cron), &one_minute_ago, 0);
+        }
+        assert_eq!(claim_due_jobs(&conn, 2).unwrap().len(), 2, "both repeating jobs start");
+        seed_job_834(&conn, "job-once-834", "once", "pending", DUE_834);
+        assert_eq!(claim_due_jobs(&conn, 2).unwrap().len(), 0, "two repeating runs hold both places");
+
+        settle_recurring_job_outcome(&conn, "job-rec-834", JobOutcome::Done);
+        let claimed = claim_due_jobs(&conn, 2).unwrap();
+        assert_eq!(claimed.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec!["job-once-834"], "the finished run freed one place");
+    }
+
+    /// Paused, finished, stopped, cancelled, and not-yet-due rows hold no
+    /// place; only the one `running` row does.
+    #[test]
+    fn paused_and_finished_rows_do_not_hold_a_slot() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        seed_job_834(&conn, "job-running-834", "once", "running", DUE_834);
+        for status in ["paused", "done", "failed", "stopped", "cancelled"] {
+            seed_job_834(&conn, &format!("job-{}-834", status), "once", status, DUE_834);
+        }
+        seed_job_834(&conn, "job-later-834", "once", "pending", "2099-01-01 09:00:00");
+        for i in 0..3 {
+            seed_job_834(&conn, &format!("job-due-834-{}", i), "once", "pending", DUE_834);
+        }
+        assert_eq!(claim_due_jobs(&conn, 2).unwrap().len(), 1, "only the running row holds a place");
+    }
+
+    /// A running reminder holds no place, and a due reminder starts even
+    /// when every place is taken.
+    #[test]
+    fn reminder_is_not_counted() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        seed_job_834(&conn, "job-reminder-running-834", "reminder", "running", DUE_834);
+        seed_job_834(&conn, "job-running-834", "once", "running", DUE_834);
+        for i in 0..3 {
+            seed_job_834(&conn, &format!("job-due-834-{}", i), "once", "pending", DUE_834);
+        }
+        assert_eq!(claim_due_jobs(&conn, 2).unwrap().len(), 1, "a running reminder does not hold a place");
+
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        seed_job_834(&conn, "job-running-834", "once", "running", DUE_834);
+        seed_job_834(&conn, "job-waits-834", "once", "pending", DUE_834);
+        seed_job_834(&conn, "job-reminder-834", "reminder", "pending", "2020-01-02 00:00:00");
+        let claimed = claim_due_jobs(&conn, 1).unwrap();
+        assert_eq!(claimed.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec!["job-reminder-834"], "the reminder starts with the limit reached");
+        assert_eq!(status_834(&conn, "job-waits-834"), "pending", "the older job still waits");
+    }
+
+    /// Limit 1, end to end through the real tick and a mock model that holds
+    /// each run until the test lets it go. A second tick while the first job
+    /// runs starts nothing; the finish wakes the tick, and the woken tick
+    /// starts the second job. No timing luck: the gate orders every step.
+    #[tokio::test]
+    async fn limit_one_runs_one_at_a_time_end_to_end() {
+        use std::io::Write as _;
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "ollama", None);
+        seed_job_834(&conn, "job-first-834", "once", "pending", DUE_834);
+        seed_job_834(&conn, "job-second-834", "once", "pending", "2020-01-02 00:00:00");
+        crate::database::set_ai_setting(&conn, "job_concurrency", "1").unwrap();
+
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let mut server = mockito::Server::new_async().await;
+        let chat_mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| {
+                let _ = gate.lock().unwrap().recv();
+                w.write_all(b"{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}\n")
+            })
+            .expect(2)
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+        let app = wake_test_app(conn);
+        let db = app.state::<DbState>().0.clone();
+        let wake = app.state::<SchedulerWake>().inner().clone();
+
+        scheduler_tick(db.clone(), app.handle().clone()).await;
+        scheduler_tick(db.clone(), app.handle().clone()).await;
+        assert_eq!(status_834(&db.lock().unwrap(), "job-first-834"), "running");
+        assert_eq!(status_834(&db.lock().unwrap(), "job-second-834"), "pending", "a second tick starts nothing while the first job runs");
+        assert!(!wake.take_pending_signal(), "nothing has finished, so nothing woke the tick");
+
+        release.send(()).unwrap();
+        wait_for_job_to_settle_833(&db, "job-first-834").await;
+        let woken = tokio::time::timeout(WAKE_TEST_DEADLINE, wake.woken()).await;
+        assert!(woken.is_ok(), "the finish must wake the tick while the second job waits");
+        scheduler_tick(db.clone(), app.handle().clone()).await;
+        assert_ne!(status_834(&db.lock().unwrap(), "job-second-834"), "pending", "the woken tick starts the second job");
+
+        release.send(()).unwrap();
+        wait_for_job_to_settle_833(&db, "job-second-834").await;
+        assert_eq!(status_834(&db.lock().unwrap(), "job-first-834"), "done");
+        assert_eq!(status_834(&db.lock().unwrap(), "job-second-834"), "done");
+        chat_mock.assert_async().await;
+    }
+
+    /// `list_scheduled_jobs` marks a due job `queued` while the limit is
+    /// reached, through the real command. Not a running row, not a job that
+    /// is not due yet, not a reminder, and not once the limit is raised.
+    #[test]
+    fn list_scheduled_jobs_marks_queued() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        seed_job_834(&conn, "job-running-834", "once", "running", DUE_834);
+        seed_job_834(&conn, "job-queued-834", "once", "pending", DUE_834);
+        seed_job_834(&conn, "job-later-834", "once", "pending", "2099-01-01 09:00:00");
+        seed_job_834(&conn, "job-reminder-834", "reminder", "pending", DUE_834);
+        seed_job_834(&conn, "job-paused-834", "once", "paused", DUE_834);
+        crate::database::set_ai_setting(&conn, "job_concurrency", "1").unwrap();
+        let app = wake_test_app(conn);
+
+        let queued_flags = |app: &tauri::App<tauri::test::MockRuntime>| -> Vec<(String, serde_json::Value)> {
+            let mut rows: Vec<(String, serde_json::Value)> = list_scheduled_jobs(app.state::<DbState>())
+                .expect("list_scheduled_jobs succeeds")
+                .into_iter()
+                .map(|r| (r["id"].as_str().unwrap().to_string(), r["queued"].clone()))
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
+        };
+        let expected = |queued: bool| -> Vec<(String, serde_json::Value)> {
+            vec![
+                ("job-later-834".to_string(), serde_json::json!(false)),
+                ("job-paused-834".to_string(), serde_json::json!(false)),
+                ("job-queued-834".to_string(), serde_json::json!(queued)),
+                ("job-reminder-834".to_string(), serde_json::json!(false)),
+                ("job-running-834".to_string(), serde_json::json!(false)),
+            ]
+        };
+        assert_eq!(queued_flags(&app), expected(true), "only the due job behind the reached limit is queued");
+
+        crate::database::set_ai_setting(&app.state::<DbState>().0.lock().unwrap(), "job_concurrency", "2").unwrap();
+        assert_eq!(queued_flags(&app), expected(false), "with a free place, nothing is queued");
+    }
+
 
 }
 
