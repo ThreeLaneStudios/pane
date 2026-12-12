@@ -48,6 +48,8 @@ function summary(overrides: Partial<ConnectionSummary> = {}): ConnectionSummary 
     oauth_signed_in_at: '2026-12-07 10:00:00',
     oauth_expires_at: null,
     tool_list_unreadable: false,
+    tool_list_not_saved: false,
+    saved_sign_in_unreadable: false,
     jobs_may_act: false,
     ...overrides,
   };
@@ -111,7 +113,7 @@ const SIGN_IN_UNREADABLE_REASON = "Linear signed you in, but Pane couldn't read 
 
 describe('add flow, last screen, a failed local save (#811 PR B2)', () => {
   it('shows the approved short line and no counters when the tool list could not be saved', async () => {
-    const view = await signInThroughAddFlow(summary({ status: 'error', tool_list_unreadable: false, last_error: NOT_SAVED_REASON }));
+    const view = await signInThroughAddFlow(summary({ status: 'error', tool_list_unreadable: false, tool_list_not_saved: true, last_error: NOT_SAVED_REASON }));
     const dialog = view.getByTestId('add-connection-done-dialog');
     expect(dialog.textContent).toContain('Linear is signed in');
     expect(dialog.textContent).toContain(NOT_SAVED_ADD_FLOW);
@@ -154,7 +156,7 @@ describe('connection detail, a re-sign-in that fails (#811 PR B2)', () => {
 // again", so the error banner has a Sign in again button for that reason.
 describe('connection detail, error banner, saved sign-in unreadable (#811 PR B2)', () => {
   it('shows Sign in again for the saved-sign-in reason, runs the re-sign-in, and shows its error', async () => {
-    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', last_error: SIGN_IN_UNREADABLE_REASON })));
+    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', saved_sign_in_unreadable: true, last_error: SIGN_IN_UNREADABLE_REASON })));
     mocks.connectionReauthOauth.mockRejectedValue(new Error('Linear refused the sign-in. Nothing was saved.'));
     const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
     const banner = await view.findByTestId('error-banner');
@@ -172,6 +174,57 @@ describe('connection detail, error banner, saved sign-in unreadable (#811 PR B2)
     const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
     await view.findByTestId('error-banner');
     expect(view.queryByTestId('error-sign-in-again-btn')).toBeNull();
+  });
+});
+
+// #817 items 12 and 13: the screens follow the backend's flags and never
+// compare the stored text.
+describe('the screens follow the flags, not the stored text (#817)', () => {
+  const LEGACY_REASON = "Linear signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
+
+  it('shows Sign in again when the flag is true, whatever the stored text says', async () => {
+    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', saved_sign_in_unreadable: true, last_error: 'Linear needs another look.' })));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    await view.findByTestId('error-banner');
+    expect(view.getByTestId('error-sign-in-again-btn')).toBeTruthy();
+  });
+
+  it('shows no Sign in again button when the flag is false, even if the text is the saved-sign-in line', async () => {
+    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', saved_sign_in_unreadable: false, last_error: SIGN_IN_UNREADABLE_REASON })));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    await view.findByTestId('error-banner');
+    expect(view.queryByTestId('error-sign-in-again-btn')).toBeNull();
+  });
+
+  // #841: a row saved by 1.0.96 holds the old wording. The backend flags it
+  // (Rust test `the_summary_flags_follow_the_stored_reason_and_not_the_screen`),
+  // so the button shows because of the flag alone.
+  it('shows Sign in again for a row holding the 1.0.96 text once the backend flags it', async () => {
+    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', saved_sign_in_unreadable: true, last_error: LEGACY_REASON })));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    await view.findByTestId('error-banner');
+    expect(view.getByTestId('error-sign-in-again-btn')).toBeTruthy();
+  });
+
+  it('shows no Sign in again button for the 1.0.96 text when the backend does not flag it', async () => {
+    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', saved_sign_in_unreadable: false, last_error: LEGACY_REASON })));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    await view.findByTestId('error-banner');
+    expect(view.queryByTestId('error-sign-in-again-btn')).toBeNull();
+  });
+
+  it('add flow: the short not-saved line follows the flag, whatever the stored text says', async () => {
+    const view = await signInThroughAddFlow(summary({ status: 'error', tool_list_not_saved: true, last_error: 'Linear stored some other words.' }));
+    const dialog = view.getByTestId('add-connection-done-dialog');
+    expect(dialog.textContent).toContain(NOT_SAVED_ADD_FLOW);
+    expect(dialog.textContent).not.toContain('Linear stored some other words.');
+  });
+
+  it('add flow: with the flag false the stored reason shows, even if it is the not-saved text', async () => {
+    const view = await signInThroughAddFlow(summary({ status: 'error', tool_list_not_saved: false, last_error: NOT_SAVED_REASON }));
+    const dialog = view.getByTestId('add-connection-done-dialog');
+    expect(dialog.textContent).toContain(NOT_SAVED_REASON);
+    expect(dialog.textContent).not.toContain(NOT_SAVED_ADD_FLOW);
   });
 });
 

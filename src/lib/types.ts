@@ -144,6 +144,12 @@ export interface ConnectionSummary {
    *  its tool list could not be read. Screens branch on this flag, never
    *  on the text of `last_error`. */
   tool_list_unreadable: boolean;
+  /** #817: the connection is in `error` because the tool list could not be
+   *  saved on this computer. The backend derives it from the stored reason. */
+  tool_list_not_saved?: boolean;
+  /** #817: the connection is in `error` because the saved sign-in could not
+   *  be read back, so the banner offers Sign in again. */
+  saved_sign_in_unreadable?: boolean;
   /** Build PR 4b (#553, spec 41.8): the "Background jobs may act here" switch. Off by default. */
   jobs_may_act: boolean;
 }
