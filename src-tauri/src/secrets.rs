@@ -918,10 +918,21 @@ pub(crate) fn value_for_connection(conn: &Connection, connection_id: &str) -> Re
     let Some(raw_value) = raw_value else { return Ok(None) };
 
     if kind == "oauth" {
+        // #817 item 16: the parse error's own text can quote part of the
+        // stored value, so only its class, line, and column are kept.
         let blob: OAuthSecretBlob = serde_json::from_str(&raw_value).map_err(|e| {
+            let class = match e.classify() {
+                serde_json::error::Category::Io => "io",
+                serde_json::error::Category::Syntax => "syntax",
+                serde_json::error::Category::Data => "data",
+                serde_json::error::Category::Eof => "eof",
+            };
             format!(
-                "value_for_connection: connection {}'s stored oauth secret is not a valid oauth blob ({}) — refusing to send it as a bearer value",
-                connection_id, e
+                "value_for_connection: connection {}'s stored oauth secret is not a valid oauth blob (class={}, line={}, column={}), refusing to send it as a bearer value",
+                connection_id,
+                class,
+                e.line(),
+                e.column()
             )
         })?;
         let access_token = blob.access_token.ok_or_else(|| {
