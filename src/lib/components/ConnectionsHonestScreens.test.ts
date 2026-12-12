@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import AddConnectionFlow from './AddConnectionFlow.svelte';
 import ConnectionDetail from './ConnectionDetail.svelte';
+import detailSource from './ConnectionDetail.svelte?raw';
 import type { ConnectionSummary, ConnectionDetail as ConnectionDetailType } from '$lib/types';
 
 const mocks = vi.hoisted(() => ({
@@ -101,9 +102,9 @@ describe('add flow, last screen', () => {
 });
 
 // Spec v21 §41.5 (#811 PR B2, Matt's ruling 5): the three approved wordings.
-const NOT_SAVED_REASON = "Linear signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.";
+const NOT_SAVED_REASON = "Linear signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.";
 const NOT_SAVED_ADD_FLOW = "Linear is signed in, but Pane couldn't save its tool list. Press Test again.";
-const SIGN_IN_UNREADABLE_REASON = "Linear signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
+const SIGN_IN_UNREADABLE_REASON = "Linear signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.";
 
 describe('add flow, last screen, a failed local save (#811 PR B2)', () => {
   it('shows the approved short line and no counters when the tool list could not be saved', async () => {
@@ -229,5 +230,15 @@ describe('connection detail, Tools help text', () => {
     expect(help.textContent).toContain('remove or overwrite things');
     expect(help.textContent).toContain('some services mark every change this way');
     expect(help.textContent).not.toContain('Deletes remove things.');
+  });
+});
+
+// #817: pin the four banner lines in the detail screen that say "still saved".
+describe('connection detail, banner wording (#817)', () => {
+  it('says "still saved" and never "kept" in the banner lines', () => {
+    expect(detailSource).toContain("Agents can't use {detail.summary.name} until you add it again. Your tool choices are still saved.");
+    expect(detailSource.match(/Agents can't use it until a test succeeds\. Your key and tool choices are still saved\./g)?.length).toBe(3);
+    expect(detailSource).toContain("The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are still saved.");
+    expect(detailSource).not.toMatch(/(is|are) kept/);
   });
 });
