@@ -7571,4 +7571,154 @@ mod tests {
             assert_eq!(result, Err(W1.to_string()), "{}", error);
         }
     }
+
+    // ── #817 PR 6 (items 1, 5, 6, and 7). Q10 and Q11 are Matt's lines. ──
+
+    const TEST_UNREADABLE: &str = "Pane couldn't read this connection on this computer. Press Test again to try once more.";
+    const REKEY_UNREADABLE: &str = "Pane couldn't read this connection on this computer. Nothing was saved. Try again.";
+
+    /// Item 1. Red on 2e9f5ad: the command logged nothing at its start.
+    #[test]
+    fn connection_rebind_key_logs_its_start_with_the_id_and_never_the_key() {
+        let src = production_text_collapsed(include_str!("mcp_connections.rs"));
+        let start = src.find("pub async fn connection_rebind_key(").expect("connection_rebind_key not found");
+        let body = &src[start..];
+        let body = &body[..body[3..].find(" fn ").map(|e| e + 3).unwrap_or(body.len())];
+        assert!(
+            body.contains("eprintln!(\"[CONNECTIONS] connection_rebind_key called with: connection_id={}\", connection_id);"),
+            "connection_rebind_key must log its start with the id"
+        );
+        for args in body.split("eprintln!(").skip(1).map(|rest| rest.split(");").next().unwrap_or("")) {
+            assert!(!args.contains("value"), "a log line in connection_rebind_key must not carry the key: {}", args);
+        }
+    }
+
+    async fn test_c1<F>(db: &DbState, discover: F) -> Result<ConnectionSummary, String>
+    where
+        F: FnOnce(String, Option<String>) -> std::future::Ready<Result<mcp_transport::DiscoveryResult, ConnectError>>,
+    {
+        connection_test_via(db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", discover).await
+    }
+
+    /// Item 6 (Matt's Q10). Red on 2e9f5ad: discovery ran with no credential.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_test_a_sign_in_connection_with_no_sign_in_sends_no_request_and_needs_reauth() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.example.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        let db = DbState::new(conn);
+
+        let summary = test_c1(&db, |_addr: String, _bearer: Option<String>| panic!("no request may be sent without a sign-in"))
+            .await
+            .expect("a missing sign-in is reported on the row");
+
+        let line = "Riverside has no sign-in on this computer. Press Sign in again.";
+        assert_eq!(summary.status, "needs_reauth");
+        assert_eq!(summary.last_error.as_deref(), Some(line));
+        assert_eq!(status_and_reason(&db, "c1"), ("needs_reauth".to_string(), Some(line.to_string())));
+    }
+
+    /// Item 7 (Matt's Q11), the first lookup. Red on 2e9f5ad: "DB lock error: ...".
+    #[tokio::test]
+    async fn connection_test_and_rekey_with_an_unreadable_connection_return_only_the_q11_lines() {
+        let db = DbState::new(linear_row("api_key", None));
+        poison_db(&db);
+        let test = test_c1(&db, |_addr: String, _bearer: Option<String>| panic!("no request before the connection is read")).await;
+        assert_eq!(test.map(|s| s.status), Err(TEST_UNREADABLE.to_string()));
+        let rekey = connection_rebind_key_via(&db, &ConnectionRuntimeState::default(), "c1", "lin_api_new_key_456", |_addr: String, _bearer: Option<String>| async {
+            panic!("no request before the connection is read")
+        })
+        .await;
+        assert_eq!(rekey.map(|s| s.status), Err(REKEY_UNREADABLE.to_string()));
+    }
+
+    /// Item 7 (Matt's Q11), the lock after a good discovery reuses the
+    /// tool-list line. Red on 2e9f5ad: "DB lock error: ...".
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_test_a_lock_failure_after_a_good_discovery_returns_the_tool_list_line() {
+        let _kc = KeychainGuard::set();
+        let db = DbState::new(linear_row("api_key", Some("lin_api_exampleexample")));
+        let result = test_c1(&db, |_addr: String, _bearer: Option<String>| {
+            poison_db(&db);
+            std::future::ready(Ok(linear_discovery()))
+        })
+        .await;
+        assert_eq!(result.map(|s| s.status), Err(KEY_TOOL_LIST_NOT_SAVED_LINEAR.to_string()));
+    }
+
+    /// Item 7 (Matt's ruling on the PR 0b gap): the request failed, then its
+    /// result could not be saved. Red on 2e9f5ad: "DB lock error: ..." for
+    /// the lock, and the service's line (status not saved) for the write.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_test_a_failed_request_whose_result_cannot_be_saved_returns_the_q11_test_line() {
+        let _kc = KeychainGuard::set();
+        let db = DbState::new(linear_row("api_key", Some("lin_api_exampleexample")));
+        let locked = test_c1(&db, |_addr: String, _bearer: Option<String>| {
+            poison_db(&db);
+            std::future::ready(Err(ConnectError::Unreachable))
+        })
+        .await;
+        assert_eq!(locked.map(|s| s.status), Err(TEST_UNREADABLE.to_string()));
+
+        let conn = linear_row("api_key", Some("lin_api_exampleexample"));
+        conn.execute_batch("CREATE TRIGGER abort_status BEFORE UPDATE OF status ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let db = DbState::new(conn);
+        let unsaved = test_c1(&db, |_addr: String, _bearer: Option<String>| std::future::ready(Err(ConnectError::Unreachable))).await;
+        assert_eq!(unsaved.map(|s| s.status), Err(TEST_UNREADABLE.to_string()));
+        assert_eq!(status_and_reason(&db, "c1"), ("connected".to_string(), None));
+    }
+
+    /// Item 5 (Matt's Q12). The new key is in the keychain, the `secrets`
+    /// row touch fails, and the key cannot be read back. Red on 2e9f5ad:
+    /// "Nothing was saved", read off a failed read-back.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_rebind_key_a_saved_key_whose_row_touch_fails_says_the_key_is_still_saved() {
+        let _kc = KeychainGuard::set_with(Box::new(UnreadableAfterStoreKeychain(std::sync::Mutex::new(HashMap::new()))));
+        let conn = linear_row("api_key", Some("lin_api_old_key_123"));
+        conn.execute_batch("CREATE TRIGGER abort_secret_touch BEFORE UPDATE ON secrets BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let db = DbState::new(conn);
+
+        let summary = connection_rebind_key_via(&db, &ConnectionRuntimeState::default(), "c1", "lin_api_new_key_456", |_addr: String, _bearer: Option<String>| async {
+            Ok(linear_discovery())
+        })
+        .await
+        .expect("the new key is in the keychain, so the failure is reported on the row");
+
+        assert_eq!(summary.status, "error");
+        assert_eq!(summary.last_error.as_deref(), Some(KEY_TOOL_LIST_NOT_SAVED_LINEAR));
+        assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(KEY_TOOL_LIST_NOT_SAVED_LINEAR.to_string())));
+    }
+
+    /// Item 7 (Matt's Q11), reconcile. Red on 2e9f5ad: the failed update
+    /// failed the whole list with its raw text.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn connections_list_loads_when_the_reconcile_update_fails() {
+        use tauri::Manager;
+        let _kc = KeychainGuard::set();
+        let conn = linear_row("api_key", Some("lin_api_exampleexample"));
+        crate::secrets::test_delete_keychain_entry_for("sec-1");
+        conn.execute_batch("CREATE TRIGGER abort_status BEFORE UPDATE OF status ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app.manage(ConnectionRuntimeState::default());
+
+        let rows = connections_list(app.state::<DbState>(), app.state::<ConnectionRuntimeState>()).expect("a failed reconcile step must not fail the list");
+
+        assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.status.as_str())).collect::<Vec<_>>(), vec![("c1", "connected")]);
+    }
+
+    /// Item 7 (Matt's Q11), reconcile's query. Red on 2e9f5ad:
+    /// `Err("reconcile_missing_keychain_entries: prepare failed: ...")`.
+    #[test]
+    fn reconcile_a_failed_query_does_not_fail() {
+        let conn = setup_db();
+        conn.execute_batch("DROP TABLE secrets;").unwrap();
+        assert_eq!(reconcile_missing_keychain_entries(&conn), Ok(()));
+    }
 }
