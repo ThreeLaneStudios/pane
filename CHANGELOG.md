@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Connections: opening Settings, Connections while a new sign-in is still reading the service's tool list no longer removes the new connection and shows an error. This applies to the normal sign-in and to a sign-in with a pasted client ID. Pane's log no longer records the service's own text when a service refuses a sign-in, only that it refused. (#817)
 - Jobs: a repeating job now shows Running for its whole run, and it cannot be started a second time while it runs. Run now does nothing on it, and Run job again says it is still running. If the schedule comes due during a long run, the job runs once more after the run ends. If Pane closes while a job is running, the next launch puts a repeating job back to Active and marks a one-time job Failed with "Pane closed while this job was running." A run that ends unexpectedly no longer leaves its job stuck as Running. (#833)
 - Jobs: Concurrent jobs in Settings now limits how many scheduled jobs run at the same time. A job that comes due while the limit is reached waits, and starts as soon as another job finishes. Run now on a job while the limit is reached makes it wait its turn too. Reminders are never held back and do not count toward the limit. (#834)
 - Jobs: a job waiting because the Concurrent jobs limit is reached now shows "Queued" with the line "Starts when another job finishes.", in place of "Starting…". The line under Concurrent jobs in Settings now says what the limit does. (#834)
