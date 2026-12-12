@@ -7672,6 +7672,30 @@ mod tests {
         assert_eq!(status_and_reason(&db, "c1"), ("connected".to_string(), None));
     }
 
+    /// Proof only: the second half of each combined test above, on its own,
+    /// so its red shows (the first half fails first in the combined test).
+    #[tokio::test]
+    async fn proof_only_rekey_with_an_unreadable_connection_returns_the_q11_line() {
+        let db = DbState::new(linear_row("api_key", None));
+        poison_db(&db);
+        let rekey = connection_rebind_key_via(&db, &ConnectionRuntimeState::default(), "c1", "lin_api_new_key_456", |_addr: String, _bearer: Option<String>| async {
+            panic!("no request before the connection is read")
+        })
+        .await;
+        assert_eq!(rekey.map(|s| s.status), Err(REKEY_UNREADABLE.to_string()));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn proof_only_a_failed_request_whose_status_write_fails_returns_the_q11_test_line() {
+        let _kc = KeychainGuard::set();
+        let conn = linear_row("api_key", Some("lin_api_exampleexample"));
+        conn.execute_batch("CREATE TRIGGER abort_status BEFORE UPDATE OF status ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let db = DbState::new(conn);
+        let unsaved = test_c1(&db, |_addr: String, _bearer: Option<String>| std::future::ready(Err(ConnectError::Unreachable))).await;
+        assert_eq!(unsaved.map(|s| s.status), Err(TEST_UNREADABLE.to_string()));
+    }
+
     /// Item 5 (Matt's Q12). The new key is in the keychain, the `secrets`
     /// row touch fails, and the key cannot be read back. Red on 2e9f5ad:
     /// "Nothing was saved", read off a failed read-back.
