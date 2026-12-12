@@ -285,6 +285,9 @@ pub fn connections_list(
     connections_list_impl(&conn, Some(&changed_counts), &in_progress)
 }
 
+/// The line for an `api_key` connection with no saved key (reconcile and Test).
+const NO_SAVED_KEY_LINE: &str = "This computer has no saved key for this connection. Re-enter the key.";
+
 /// §41.11 "Backup," second half — deferred by the PR 1 session (see
 /// `backup.rs`'s own doc comment on `test_no_secret_account_in_known_
 /// keychain_accounts`: "needs a `connections` row to exist, which no PR 1
@@ -306,9 +309,6 @@ pub fn connections_list(
 /// codebase (`resolve_callable_tool`'s dispatch-time query included) sees
 /// the same corrected truth, not a value only the list screen happens to
 /// override in memory.
-/// The line for an `api_key` connection with no saved key (reconcile and Test).
-const NO_SAVED_KEY_LINE: &str = "This computer has no saved key for this connection. Re-enter the key.";
-
 fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
     let candidates: Vec<String> = conn
         .prepare(
@@ -1104,20 +1104,23 @@ where
     let resource = url.to_string();
 
     let connection_id = Uuid::new_v4().to_string();
+    // #817 items 14 and 15a: a failure on this computer shows W1 until the
+    // sign-in and its tools are stored, and W2 after.
+    let w1 = |step: &str| sign_in_not_started_line("connection_oauth_sign_in_start", &name, step);
     {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        let conn = db.0.lock().map_err(|_| w1("db_lock"))?;
         // Ruling 3: clear an abandoned same-name row BEFORE the
         // name-taken check below — otherwise an abandoned attempt
         // (screen 7 -> Back -> retry here, same name) would still be
         // "taken" and block this fresh attempt with "already exists."
-        let cleared = clear_abandoned_oauth_sign_in_by_name(&conn, &name, pending)?;
+        let cleared = clear_abandoned_oauth_sign_in_by_name(&conn, &name, pending).map_err(|_| w1("clear_abandoned"))?;
         for cleared_id in &cleared {
-            clear_oauth_sign_in_in_progress(runtime, cleared_id)?;
+            clear_oauth_sign_in_in_progress(runtime, cleared_id).map_err(|_| w1("runtime_lock"))?;
         }
-        if name_taken(&conn, &name, None)? {
+        if name_taken(&conn, &name, None).map_err(|_| w1("name_lookup"))? {
             return Err(format!("A connection named \"{}\" already exists.", name));
         }
-        let slug = unique_slug(&conn, &name)?;
+        let slug = unique_slug(&conn, &name).map_err(|_| w1("slug_lookup"))?;
         conn.execute(
             "INSERT INTO connections
                 (id, name, slug, kind, url, origin, auth_type, enabled, status,
@@ -1126,13 +1129,13 @@ where
                      datetime('now'), datetime('now'), NULL)",
             params![connection_id, name, slug, resource, origin],
         )
-        .map_err(|e| format!("connection_oauth_sign_in_start: insert failed: {}", e))?;
+        .map_err(|_| w1("insert"))?;
     }
     // Ruling 2: this provisional row is hidden from `connections_list`
     // from the moment it exists — marked BEFORE the first await below,
     // so no caller can ever observe it unmarked while it's actually
     // in flight.
-    mark_oauth_sign_in_in_progress(runtime, &connection_id)?;
+    mark_oauth_sign_in_in_progress(runtime, &connection_id).map_err(|_| w1("runtime_lock"))?;
 
     // Discovery (piece 2): this address was already probed as
     // `OAuthRequired` (design screen 9, `connection_probe_address`), which
@@ -1142,15 +1145,15 @@ where
     // now, so this re-discovers and pins for real.
     let oauth_meta = match discover(resource.clone()).await {
         Ok(meta) => {
-            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            write_oauth_meta(&conn, &connection_id, &meta)?;
+            let conn = db.0.lock().map_err(|_| w1("db_lock"))?;
+            write_oauth_meta(&conn, &connection_id, &meta).map_err(|_| w1("write_oauth_meta"))?;
             meta
         }
         Err(e) => {
             eprintln!("{}", oauth_discovery_failure_log_line(&name, &e));
             let msg = e.user_message(&name);
-            clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
-            connection_delete_impl(db, &connection_id).await?;
+            clear_oauth_sign_in_in_progress(runtime, &connection_id).map_err(|_| w1("runtime_lock"))?;
+            connection_delete_impl(db, &connection_id).await.map_err(|_| w1("rollback"))?;
             return Err(msg);
         }
     };
@@ -1172,7 +1175,9 @@ where
 
     match outcome {
         Ok(mcp_oauth::NewOAuthSignInOutcome::Signed) => {
-            clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
+            // A first sign-in with no tools stored is swept as provisional,
+            // so a failure before discovery stores them is still W1.
+            clear_oauth_sign_in_in_progress(runtime, &connection_id).map_err(|_| w1("runtime_lock"))?;
             // Ruling 3: screen 8 shows the tool count, so discovery runs
             // BEFORE the summary below is built — never after, and
             // never a second discovery path. Calls `_via` directly with
@@ -1183,9 +1188,8 @@ where
             // A successful discovery has already promoted the row to
             // connected in the same write as its tools (§41.6 Refresh, v21).
             let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
-            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            let summary = signed_in_summary(db, "connection_oauth_sign_in_start", &connection_id, &name, &HashSet::new())?;
             eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: returning Signed for {}, discovered={}", connection_id, discovered);
-            let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
             Ok(OAuthSignInOutcome::Signed { connection: summary })
         }
         // Ruling 12's named next step, not a failure, and ruling 2: still
@@ -1195,8 +1199,8 @@ where
         Err(e) => {
             eprintln!("{}", sign_in_failure_log_line("connection_oauth_sign_in_start", &name, &e));
             let msg = e.user_message(&name);
-            clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
-            connection_delete_impl(db, &connection_id).await?;
+            clear_oauth_sign_in_in_progress(runtime, &connection_id).map_err(|_| w1("runtime_lock"))?;
+            connection_delete_impl(db, &connection_id).await.map_err(|_| w1("rollback"))?;
             Err(msg)
         }
     }
@@ -1315,8 +1319,10 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    // #817 item 15c: W1 until the sign-in and its tools are stored, W2 after.
+    let w1 = |step: &str| sign_in_not_started_line("connection_oauth_sign_in_submit_pasted_client_id", connection_id, step);
     let lookup = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        let conn = db.0.lock().map_err(|_| w1("db_lock"))?;
         conn.query_row(
             "SELECT name, url, origin, auth_type FROM connections WHERE id = ?1",
             params![connection_id],
@@ -1352,8 +1358,14 @@ where
         });
     }
     let oauth_meta = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        match read_oauth_meta(&conn, connection_id)? {
+        let conn = db.0.lock().map_err(|_| w1("db_lock"))?;
+        // Details that cannot be read get the same line as none pinned, as
+        // on re-sign-in; the class goes to the log.
+        let read = read_oauth_meta(&conn, connection_id).unwrap_or_else(|_| {
+            eprintln!("[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: could not read the pinned sign-in details for {}, class=local_read_failed", connection_id);
+            None
+        });
+        match read {
             Some(meta) => meta,
             None => {
                 // Defensive-only, same reasoning as the auth_type check
@@ -1411,16 +1423,16 @@ where
             // marked in progress — screen 7 retries against the same
             // row, hidden the whole time, exactly like the brand-new
             // flow's own `RequiresPastedClientId` pause.
-            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-            crate::secrets::delete_secret_for_connection(&conn, connection_id)?;
+            let conn = db.0.lock().map_err(|_| w1("db_lock"))?;
+            crate::secrets::delete_secret_for_connection(&conn, connection_id).map_err(|_| w1("clear_pasted_client"))?;
             // Ruling 2: retryable, and the row (connection + pinned
             // oauth_meta) is exactly what the comment above says it
             // leaves untouched — reported as two explicit facts, not
             // left for the screen to infer from this message's text.
             return Ok(OAuthSubmitOutcome::Failed { message: msg, retryable: true, connection_survived: true });
         }
-        clear_oauth_sign_in_in_progress(runtime, connection_id)?;
-        connection_delete_impl(db, connection_id).await?;
+        clear_oauth_sign_in_in_progress(runtime, connection_id).map_err(|_| w1("runtime_lock"))?;
+        connection_delete_impl(db, connection_id).await.map_err(|_| w1("rollback"))?;
         // Ruling 2: not retryable (ruling 1's own dividing line said so),
         // and the row is gone — `connection_delete_impl` just ran. Both
         // flags faithfully report the rollback this branch already
@@ -1429,7 +1441,7 @@ where
         return Ok(OAuthSubmitOutcome::Failed { message: msg, retryable: false, connection_survived: false });
     }
 
-    clear_oauth_sign_in_in_progress(runtime, connection_id)?;
+    clear_oauth_sign_in_in_progress(runtime, connection_id).map_err(|_| w1("runtime_lock"))?;
     // Ruling 3: screen 8 shows the tool count here too — the pasted-
     // client-id route is the OTHER way a sign-in completes, same
     // requirement, same shared function, never a second discovery path.
@@ -1437,8 +1449,7 @@ where
     // the same write as its tools (§41.6 Refresh, v21).
     let discovered = discover_tools_after_sign_in(db, connection_id, &url).await?;
     eprintln!("[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: signed in {}, discovered={}", connection_id, discovered);
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    let summary = connection_detail_impl(&conn, connection_id, &HashSet::new())?.summary;
+    let summary = signed_in_summary(db, "connection_oauth_sign_in_submit_pasted_client_id", connection_id, &name, &HashSet::new())?;
     Ok(OAuthSubmitOutcome::Signed { connection: summary })
 }
 
@@ -1503,9 +1514,12 @@ where
     D: FnOnce(String, Option<String>) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
-    discover_tools_after_sign_in_with(db, connection_id, resource, true, false, discover)
-        .await
-        .map(|outcome| matches!(outcome, SignInDiscovery::Found(_)))
+    match discover_tools_after_sign_in_with(db, connection_id, resource, true, false, discover).await? {
+        // #817 item 14: nothing was sent and no tools are stored, so the
+        // provisional row is swept: W1.
+        SignInDiscovery::NotRun => Err(sign_in_not_started_line("discover_tools_after_sign_in", connection_id, "db_lock")),
+        outcome => Ok(matches!(outcome, SignInDiscovery::Found(_))),
+    }
 }
 
 /// §41.5 v21 (#811 PR B2): a failure on this computer right after a good
@@ -1681,12 +1695,28 @@ fn local_failure_summary(db: &DbState, connection_id: &str, name: &str, failure:
     connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
 }
 
-/// The row after a stored sign-in, for the screen (#817 item 14).
-#[allow(dead_code)]
+/// W1 (§41.5, Matt's Q7, #817 items 14, 15a, 15c): a sign-in path failed on
+/// this computer before it left anything the user keeps. Logs the step and
+/// a class, never the error's text. Same words as `SignInError::SetupFailed`.
+fn sign_in_not_started_line(context: &str, subject: &str, step: &str) -> String {
+    eprintln!("[CONNECTIONS] {}: the sign-in could not go on for {}, step={}, class=local_failure, nothing kept", context, subject, step);
+    mcp_oauth::SignInError::SetupFailed.user_message("") // W1 names no connection
+}
+
+/// W2 (§41.5, Matt's Q7, #817 item 14): the sign-in and what discovery
+/// found are stored; only reading them back to show them failed.
+fn signed_in_not_shown_line(context: &str, connection_id: &str, name: &str, step: &str) -> String {
+    eprintln!("[CONNECTIONS] {}: the sign-in is stored for {} but could not be read back, step={}, class=local_failure", context, connection_id, step);
+    format!("{} is signed in, but Pane couldn't refresh what it shows on this computer. Open Settings, Connections to check it.", name)
+}
+
+/// The row after a stored sign-in, for the screen (#817 item 14). A failure
+/// returns W2 and leaves the stored status as it is.
 fn signed_in_summary(db: &DbState, context: &str, connection_id: &str, name: &str, changed: &HashSet<String>) -> Result<ConnectionSummary, String> {
-    let _ = (context, name);
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    connection_detail_impl(&conn, connection_id, changed).map(|d| d.summary)
+    let conn = db.0.lock().map_err(|_| signed_in_not_shown_line(context, connection_id, name, "db_lock"))?;
+    connection_detail_impl(&conn, connection_id, changed)
+        .map(|d| d.summary)
+        .map_err(|_| signed_in_not_shown_line(context, connection_id, name, "read_back"))
 }
 
 /// §41.5 (Matt's Q3, #817): a create or rekey that saved nothing. Logs the
@@ -1706,6 +1736,9 @@ enum SignInDiscovery {
     /// No bearer could be read back, so no request was sent and the row
     /// was left alone (re-sign-in only, Matt's ruling 7, #811).
     BearerMissing,
+    /// The database could not be read, so nothing was sent or changed
+    /// (#817 item 14). The caller picks W1 or W2.
+    NotRun,
 }
 
 /// The shared body. `is_first_connect` is passed straight to
@@ -1730,7 +1763,7 @@ where
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
     let (name, bearer_read) = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        let Ok(conn) = db.0.lock() else { return Ok(SignInDiscovery::NotRun) };
         let name: String = conn
             .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
             .map_err(|_| "Connection not found.".to_string())?;
@@ -2627,7 +2660,8 @@ where
     DTFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
     let (name, url, origin, auth_type) = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        // #817 item 15a: W1 before the sign-in starts.
+        let conn = db.0.lock().map_err(|_| sign_in_not_started_line("connection_reauth_oauth", connection_id, "db_lock"))?;
         conn.query_row(
             "SELECT name, url, origin, auth_type FROM connections WHERE id = ?1",
             params![connection_id],
@@ -2691,19 +2725,22 @@ where
         eprintln!("[CONNECTIONS] connection_reauth_oauth: tool discovery could not run for {} after sign-in: {}", connection_id, e);
         e
     })?;
+    // #817 item 14: from here the new sign-in is stored, so a failure on
+    // this computer is W2 and leaves the stored status as it is.
+    let w2 = |step: &str| signed_in_not_shown_line("connection_reauth_oauth", connection_id, &name, step);
     let discovered = matches!(outcome, SignInDiscovery::Found(_));
     let status_label = match outcome {
         SignInDiscovery::Found(_) => "connected",
         SignInDiscovery::Failed => "error",
-        SignInDiscovery::BearerMissing => "unchanged",
+        SignInDiscovery::BearerMissing | SignInDiscovery::NotRun => "unchanged",
     };
     let all_changed = match outcome {
-        SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
+        SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed).map_err(|_| w2("runtime_lock"))?,
+        SignInDiscovery::NotRun => return Err(w2("db_lock")),
         SignInDiscovery::Failed | SignInDiscovery::BearerMissing => HashSet::new(),
     };
     // A successful discovery has already promoted the row to connected in
     // the same write as its tools (§41.6 Refresh, v21).
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
     eprintln!(
         "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
         connection_id,
@@ -2711,7 +2748,7 @@ where
         status_label,
         all_changed.len()
     );
-    connection_detail_impl(&conn, connection_id, &all_changed).map(|d| d.summary)
+    signed_in_summary(db, "connection_reauth_oauth", connection_id, &name, &all_changed)
 }
 
 // ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────
