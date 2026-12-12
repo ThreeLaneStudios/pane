@@ -101,9 +101,9 @@ describe('add flow, last screen', () => {
 });
 
 // Spec v21 §41.5 (#811 PR B2, Matt's ruling 5): the three approved wordings.
-const NOT_SAVED_REASON = "Linear signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.";
+const NOT_SAVED_REASON = "Linear signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.";
 const NOT_SAVED_ADD_FLOW = "Linear is signed in, but Pane couldn't save its tool list. Press Test again.";
-const SIGN_IN_UNREADABLE_REASON = "Linear signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
+const SIGN_IN_UNREADABLE_REASON = "Linear signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.";
 
 describe('add flow, last screen, a failed local save (#811 PR B2)', () => {
   it('shows the approved short line and no counters when the tool list could not be saved', async () => {

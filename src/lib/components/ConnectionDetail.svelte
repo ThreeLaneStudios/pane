@@ -478,7 +478,7 @@
         <div class="status-banner amber" data-testid="needs-reauth-banner">
           <div class="min0">
             <div class="banner-title amber-text">Re-enter the key</div>
-            <div class="banner-desc amber-sub">Pane has no key for this connection on this computer. That happens after restoring a backup, because keys are never in backups. Agents can't use {detail.summary.name} until you add it again. Your tool choices are kept.</div>
+            <div class="banner-desc amber-sub">Pane has no key for this connection on this computer. That happens after restoring a backup, because keys are never in backups. Agents can't use {detail.summary.name} until you add it again. Your tool choices are still saved.</div>
           </div>
           <button class="primary-btn" onclick={openReenterKey} data-testid="reenter-key-btn">Re-enter key</button>
         </div>
@@ -488,14 +488,14 @@
             {#if detail.summary.tool_list_unreadable}
               <!-- #719: the service answered; only the tool list failed. -->
               <div class="banner-title red-text">{toolListUnreadableBannerTitle(detail.summary.name)}</div>
-              <div class="banner-desc red-sub">Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
+              <div class="banner-desc red-sub">Agents can't use it until a test succeeds. Your key and tool choices are still saved.</div>
             {:else if detail.summary.last_error?.trim()}
               <!-- Spec v20 §41.5 (#811): show the stored reason, never a guess. -->
               <div class="banner-title red-text" data-testid="error-banner-reason">{detail.summary.last_error.trim()}</div>
-              <div class="banner-desc red-sub">Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
+              <div class="banner-desc red-sub">Agents can't use it until a test succeeds. Your key and tool choices are still saved.</div>
             {:else}
               <div class="banner-title red-text">Pane couldn't reach {detail.summary.name}</div>
-              <div class="banner-desc red-sub">The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
+              <div class="banner-desc red-sub">The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are still saved.</div>
             {/if}
             {#if savedSignInUnreadable(detail.summary) && reauthError}<div class="field-error" role="alert" data-testid="reauth-error">{reauthError}</div>{/if}
           </div>
