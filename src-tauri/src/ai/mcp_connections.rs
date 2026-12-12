@@ -696,7 +696,7 @@ fn connection_detail_impl(
     let mut stmt = conn
         .prepare(
             "SELECT remote_name, pane_name, description, label, label_source, enabled
-             FROM connection_tools WHERE connection_id = ?1 ORDER BY remote_name",
+             FROM connection_tools WHERE connection_id = ?1 ORDER BY remote_name COLLATE NOCASE, remote_name",
         )
         .map_err(|e| format!("connection_detail: prepare tools failed: {}", e))?;
     let tools = stmt
@@ -1527,7 +1527,6 @@ fn refused_after_sign_in_message(name: &str) -> String {
     )
 }
 
-
 /// Test seam for the function above — same shape every other injectable
 /// `_via` function in this module already uses, since the production
 /// entry point's own `mcp_transport::discover_with_rmcp` call is
@@ -1789,10 +1788,19 @@ enum NamedReason {
     RefreshEndpointsChanged,
     RefreshTokenSaveFailed,
     RefreshStoppedAccepting,
+    /// Stored by `connection_reauth_oauth_via` for a failed re-sign-in: the
+    /// text is `SignInError::user_message`. `TokenSaveFailed` is the refresh
+    /// line above; `BrowserCouldNotOpen`, `SetupFailed`, and `ClientIdRejected`
+    /// name nothing.
+    SignInTimedOut,
+    SignInCancelled,
+    SignInRefused,
+    SignInReplyMismatch,
+    SignInFinishFailed,
 }
 
 impl NamedReason {
-    const ALL: [NamedReason; 12] = [
+    const ALL: [NamedReason; 17] = [
         NamedReason::KeyRejected,
         NamedReason::ToolListUnreadable,
         NamedReason::RefusedAfterSignIn,
@@ -1805,6 +1813,11 @@ impl NamedReason {
         NamedReason::RefreshEndpointsChanged,
         NamedReason::RefreshTokenSaveFailed,
         NamedReason::RefreshStoppedAccepting,
+        NamedReason::SignInTimedOut,
+        NamedReason::SignInCancelled,
+        NamedReason::SignInRefused,
+        NamedReason::SignInReplyMismatch,
+        NamedReason::SignInFinishFailed,
     ];
 
     /// The current wording, built by the function that stores it.
@@ -1826,6 +1839,11 @@ impl NamedReason {
                 format!("{} accepted your sign-in, but Pane couldn't save it to your system keychain. Sign in again.", name)
             }
             NamedReason::RefreshStoppedAccepting => format!("{} stopped accepting your sign-in.", name),
+            NamedReason::SignInTimedOut => mcp_oauth::SignInError::TimedOut.user_message(name),
+            NamedReason::SignInCancelled => mcp_oauth::SignInError::Cancelled.user_message(name),
+            NamedReason::SignInRefused => mcp_oauth::SignInError::Refused(String::new()).user_message(name),
+            NamedReason::SignInReplyMismatch => mcp_oauth::SignInError::ReplyMismatch.user_message(name),
+            NamedReason::SignInFinishFailed => mcp_oauth::SignInError::FinishFailed.user_message(name),
         }
     }
 
