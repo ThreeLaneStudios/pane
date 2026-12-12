@@ -4220,12 +4220,12 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
         };
 
         // Ruling 1 (Matt, 2026-10-27), generalized: for recurring/heartbeat
-        // jobs, recompute next_run_at and return status to 'pending' NOW,
-        // under this same lock — not after the dispatched turn finishes (this
-        // PR carries no `job_id` field on `AgentLoopInputs` yet, so there is
-        // no completion signal to wait on for the API path either; §36.2's
-        // auto-continue PR is what wires that). The schedule's own recurrence
-        // depends only on Pane's clock, never on this firing's outcome.
+        // jobs, recompute next_run_at NOW, under this same lock. The
+        // schedule's own recurrence depends only on Pane's clock, never on
+        // this firing's outcome. #833: the row stays `running` until the run
+        // ends; the finish (`settle_recurring_job_outcome_with_reason`, or
+        // `supervise_job_run` for a run that ended without settling) returns
+        // it to `pending`, so a running repeating job is never claimed twice.
         let ran_late = if row.kind == "recurring" || row.kind == "heartbeat" {
             match recompute_recurrence(conn, &row) {
                 Ok(missed) => missed,
@@ -4395,13 +4395,13 @@ fn is_missed(cron: &str, old_next: DateTime<Local>, now: DateTime<Local>) -> boo
     }
 }
 
-/// §36.3.5 + Ruling 1: recompute `next_run_at` and flip `status` back to
-/// `'pending'`, incrementing `missed_count` by exactly one PER COLLAPSE EVENT
+/// §36.3.5 + Ruling 1: recompute `next_run_at`, incrementing `missed_count` by exactly one PER COLLAPSE EVENT
 /// (never per missed interval — §36.3.5's own wording: "a schedule that
 /// missed 40 firings... runs one catch-up, not 40"). "Missed" is determined
 /// by asking: if we'd recomputed from the OLD `next_run_at` instead of now,
 /// would that recomputed time ALSO already be due? If yes, at least one
 /// scheduled firing was skipped entirely — a collapse, not an on-time tick.
+/// #833: `status` is left `running`; the run's finish returns it to `pending`.
 fn recompute_recurrence(conn: &rusqlite::Connection, row: &ClaimedJobRow) -> Result<bool, String> {
     let cron = row
         .cron
@@ -4422,8 +4422,7 @@ fn recompute_recurrence(conn: &rusqlite::Connection, row: &ClaimedJobRow) -> Res
     let new_missed_count = if missed { row.missed_count + 1 } else { row.missed_count };
 
     conn.execute(
-        "UPDATE agent_jobs SET status = 'pending', next_run_at = ?1, missed_count = ?2, \
-         finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ?3",
+        "UPDATE agent_jobs SET next_run_at = ?1, missed_count = ?2, updated_at = datetime('now') WHERE id = ?3",
         params![next_stored, new_missed_count, row.id],
     )
     .map_err(|e| format!("recompute_recurrence UPDATE failed for {}: {}", row.id, e))?;
@@ -5474,6 +5473,8 @@ pub(crate) fn write_job_terminal_status_with_reason(
 /// - `Stopped`: not part of the ladder (a user-initiated Stop is not a
 ///   transport failure) — passed straight through to
 ///   `write_job_terminal_status`, unchanged.
+/// - #833: the row is `running` for the whole run, so `Done` and a strike
+///   below the third also return it to `pending` (`END_REPEATING_RUN_SQL`).
 ///
 /// Returns `(status_word, Option<(attempt, max_attempts, terminal,
 /// streak_started_at)>)`. The second element is `Some` only on a `Failed`
@@ -5495,6 +5496,13 @@ pub(crate) fn settle_recurring_job_outcome(
     settle_recurring_job_outcome_with_reason(conn, job_id, outcome, None)
 }
 
+/// #833: the end of one run of a repeating job. A row still `running` goes
+/// back to `pending` (shown as Active); any other status (a job paused or
+/// stopped meanwhile) is kept. Part of the one finish UPDATE, never a
+/// second write.
+const END_REPEATING_RUN_SQL: &str =
+    "status = CASE WHEN status = 'running' THEN 'pending' ELSE status END, finished_at = datetime('now')";
+
 /// #772: `settle_recurring_job_outcome`, with the reason stored in
 /// `last_error` if this failure is the terminal strike. `None` stores
 /// `JOB_FAILED_ERROR_TEXT`.
@@ -5508,7 +5516,7 @@ pub(crate) fn settle_recurring_job_outcome_with_reason(
         JobOutcome::Stopped => (write_job_terminal_status(conn, job_id, outcome), None),
         JobOutcome::Done => {
             if let Err(e) = conn.execute(
-                "UPDATE agent_jobs SET consecutive_failures = 0, last_failed_at = NULL, updated_at = datetime('now') WHERE id = ?1",
+                &format!("UPDATE agent_jobs SET {}, consecutive_failures = 0, last_failed_at = NULL, updated_at = datetime('now') WHERE id = ?1", END_REPEATING_RUN_SQL),
                 params![job_id],
             ) {
                 eprintln!(
@@ -5548,14 +5556,14 @@ pub(crate) fn settle_recurring_job_outcome_with_reason(
             } else if prior_count == 0 {
                 // First failure of a new streak — set last_failed_at too.
                 conn.execute(
-                    "UPDATE agent_jobs SET consecutive_failures = ?1, last_failed_at = ?2, updated_at = datetime('now') WHERE id = ?3",
+                    &format!("UPDATE agent_jobs SET {}, consecutive_failures = ?1, last_failed_at = ?2, updated_at = datetime('now') WHERE id = ?3", END_REPEATING_RUN_SQL),
                     params![new_count, streak_started_at, job_id],
                 )
             } else {
                 // 2nd/3rd-of-3 failure of an ONGOING streak — count only,
                 // last_failed_at deliberately untouched (see above).
                 conn.execute(
-                    "UPDATE agent_jobs SET consecutive_failures = ?1, updated_at = datetime('now') WHERE id = ?2",
+                    &format!("UPDATE agent_jobs SET {}, consecutive_failures = ?1, updated_at = datetime('now') WHERE id = ?2", END_REPEATING_RUN_SQL),
                     params![new_count, job_id],
                 )
             };
@@ -6101,10 +6109,10 @@ mod settle_recurring_job_outcome_tests_3133 {
     }
 
     /// A recurring/heartbeat job's row the moment `scheduler_tick`'s
-    /// post-completion bookkeeping reaches it — `status = 'pending'`
-    /// already (set by `recompute_recurrence` AT CLAIM TIME, §36.3.5,
-    /// before this job ever dispatched), `next_run_at` already in the
-    /// future. `settle_recurring_job_outcome` must never need to touch
+    /// post-completion bookkeeping reaches it: `status = 'running'` (the
+    /// row stays `running` for the whole run, #833; the finish returns it
+    /// to `pending`), `next_run_at` already in the future (moved by
+    /// `recompute_recurrence` AT CLAIM TIME, §36.3.5). `settle_recurring_job_outcome` must never need to touch
     /// `next_run_at` — this fixture pins it to a FUTURE timestamp
     /// specifically so a bug that re-advanced it would be invisible
     /// without this value fixed as a sentinel to compare against.
@@ -6115,7 +6123,7 @@ mod settle_recurring_job_outcome_tests_3133 {
         let future_next_run_at = format_stored_datetime(&(Utc::now() + chrono::Duration::hours(1)));
         conn.execute(
             "INSERT INTO agent_jobs (id, kind, title, brief, agent_id, project_id, session_id, cron, next_run_at, status, created_at, updated_at) \
-             VALUES (?1, ?2, 'Test', 'brief', ?3, 'workspace', ?4, '0 * * * *', ?5, 'pending', datetime('now'), datetime('now'))",
+             VALUES (?1, ?2, 'Test', 'brief', ?3, 'workspace', ?4, '0 * * * *', ?5, 'running', datetime('now'), datetime('now'))",
             params![job_id, kind, agent_id, sid, future_next_run_at],
         )
         .expect("seed claimed recurring/heartbeat job");
@@ -7953,7 +7961,12 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                 let job_chain_depth = job.chain_depth;
                 let db_for_bookkeeping = db.clone();
                 let app_for_report = app.clone();
-                tauri::async_runtime::spawn(async move {
+                // #833: set once this run's status write is done. The
+                // supervisor below releases the row if the run ended (a
+                // panic, or an early return) before it was set.
+                let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let settled_by_run = settled.clone();
+                let run = tauri::async_runtime::spawn(async move {
                     let result = run_agent_loop(loop_inputs).await;
                     let tool_calls_used = result.tool_calls_used;
 
@@ -8019,6 +8032,7 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                         } else {
                             (write_job_terminal_status(&conn, &job_id_for_bookkeeping, result.outcome), None)
                         };
+                    settled_by_run.store(true, std::sync::atomic::Ordering::SeqCst);
 
                     // #772: which bell this run raises, if any. Decided once,
                     // here; the emits below only act on the answer.
@@ -8551,6 +8565,16 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                         );
                     }
                 });
+                let chip_target_supervisor = job.origin_session_id.clone().unwrap_or_else(|| job.session_id.clone());
+                tauri::async_runtime::spawn(supervise_job_run(
+                    db.clone(),
+                    app.clone(),
+                    job.id.clone(),
+                    job.kind.clone(),
+                    chip_target_supervisor,
+                    settled,
+                    run,
+                ));
             }
             Err(e) => {
                 // #772: this used to log and leave the job `running` forever
@@ -8939,6 +8963,105 @@ impl SchedulerWake {
     }
 }
 
+/// #833 (Matt's ruling 2): the reason a job left `running` by a closed app
+/// ends with, for a kind that is not run again.
+const JOB_LEFT_RUNNING_AT_CLOSE_TEXT: &str = "Pane closed while this job was running.";
+
+/// #833: recover the jobs a closed app left `running` (§36.3.3). A
+/// `recurring` or `heartbeat` job returns to `pending`, shown as Active; any
+/// other kind ends `failed` with `JOB_LEFT_RUNNING_AT_CLOSE_TEXT` and is not
+/// run again. Rows that are not `running` are untouched, so a second call
+/// changes nothing. Both writes are one transaction. Called once, by
+/// `scheduler_launch_pass`, before the first tick and before any run of this
+/// process can exist. Returns `(returned_to_pending, failed)`.
+pub(crate) fn recover_jobs_left_running(conn: &rusqlite::Connection) -> Result<(usize, usize), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("recover_jobs_left_running: could not begin: {}", e))?;
+    let returned = tx
+        .execute(
+            "UPDATE agent_jobs SET status = 'pending', finished_at = datetime('now'), updated_at = datetime('now') \
+             WHERE status = 'running' AND kind IN ('recurring', 'heartbeat')",
+            [],
+        )
+        .map_err(|e| format!("recover_jobs_left_running: repeating jobs: {}", e))?;
+    let failed = tx
+        .execute(
+            "UPDATE agent_jobs SET status = 'failed', last_error = ?1, finished_at = datetime('now'), updated_at = datetime('now') \
+             WHERE status = 'running' AND kind NOT IN ('recurring', 'heartbeat')",
+            params![JOB_LEFT_RUNNING_AT_CLOSE_TEXT],
+        )
+        .map_err(|e| format!("recover_jobs_left_running: other jobs: {}", e))?;
+    tx.commit().map_err(|e| format!("recover_jobs_left_running: could not commit: {}", e))?;
+    eprintln!(
+        "[SCHEDULER] Startup sweep: {} repeating job(s) back to pending, {} job(s) failed (left running by a closed app)",
+        returned, failed
+    );
+    Ok((returned, failed))
+}
+
+/// #833: the launch pass. The startup sweep runs once, here, before the
+/// first tick, so a job a closed app left `running` is recovered before
+/// anything is claimed. Then the same `scheduler_tick` every later pass runs.
+async fn scheduler_launch_pass<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: tauri::AppHandle<R>) {
+    match db.lock() {
+        Ok(conn) => {
+            if let Err(e) = recover_jobs_left_running(&conn) {
+                eprintln!("[SCHEDULER] Startup sweep failed: {}", e);
+            }
+        }
+        Err(e) => eprintln!("[SCHEDULER] Startup sweep: failed to acquire db lock: {}", e),
+    }
+    scheduler_tick(db, app).await;
+}
+
+/// The reason kept on a job whose run ended before it wrote its own status.
+const RUN_ENDED_UNEXPECTEDLY_TEXT: &str = "The run ended unexpectedly before it finished.";
+
+/// #833: the end of one dispatched run. Awaits the run's task, and if the
+/// run ended without writing its own status (it panicked, or returned
+/// early), settles it as a failed run: one strike for a repeating job,
+/// `failed` for any other kind. Only a row still `running` is touched, so a
+/// run that settled itself is never settled twice. Holds no lock across an
+/// `.await`. A poisoned lock (a panic while it was held) is still used for
+/// this one guarded write, so the row is released.
+async fn supervise_job_run<R: tauri::Runtime>(
+    db: Arc<Mutex<DbConn>>,
+    app: tauri::AppHandle<R>,
+    job_id: String,
+    kind: String,
+    chip_target: String,
+    settled: Arc<std::sync::atomic::AtomicBool>,
+    run: tauri::async_runtime::JoinHandle<()>,
+) {
+    if let Err(e) = run.await {
+        eprintln!("[SCHEDULER] job {} ({}): its run ended abnormally: {}", job_id, kind, e);
+    }
+    if settled.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let status = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        let current: Option<String> = conn
+            .query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0))
+            .optional()
+            .unwrap_or_else(|e| {
+                eprintln!("[SCHEDULER] job {}: could not read its status after the run: {}", job_id, e);
+                None
+            });
+        if current.as_deref() != Some("running") {
+            return;
+        }
+        if kind == "recurring" || kind == "heartbeat" {
+            settle_recurring_job_outcome_with_reason(&conn, &job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT)).0
+        } else {
+            write_job_terminal_status_with_reason(&conn, &job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT))
+        }
+    };
+    eprintln!("[SCHEDULER] job {} ({}): run ended without settling, released as {}", job_id, kind, status);
+    emit_chip_changed(&app, &job_id, &chip_target, status);
+}
+
 /// Spawned once from `lib.rs`'s `.setup()` closure, same shape as
 /// `ai::extraction_worker::start_extraction_worker` — a free-standing async
 /// task via `tauri::async_runtime::spawn`, never a Tauri command, never on
@@ -8952,7 +9075,8 @@ pub async fn start_scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app
     // triggered from two call sites — this launch pass calls the exact same
     // `scheduler_tick` the periodic loop calls below, never a second,
     // differently-shaped "run due jobs on launch" function.
-    scheduler_tick(db.clone(), app.clone()).await;
+    // #833: the launch pass runs the startup sweep once, first.
+    scheduler_launch_pass(db.clone(), app.clone()).await;
 
     // #820: the third call site. Each pass waits for whichever comes first,
     // the interval or a wake from Run now / Run job again, then runs the same
@@ -9041,6 +9165,25 @@ mod scheduler_v2_tests {
             }
             tokio::time::sleep(INTERVAL).await;
         }
+    }
+
+    /// #833: wait until a dispatched job's row has left `running`, so its
+    /// detached run has made its requests before the test returns and its
+    /// pooled mockito server is handed to another test. Reads through a
+    /// poisoned lock too.
+    async fn wait_for_job_to_settle_833(db: &Arc<Mutex<DbConn>>, job_id: &str) {
+        poll_until(
+            || async {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                let status: Option<String> = conn
+                    .query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0))
+                    .optional()
+                    .unwrap();
+                status.is_some_and(|s| s != "running")
+            },
+            "the dispatched job must leave 'running' before the test ends",
+        )
+        .await;
     }
 
     /// #3050 PR 6: `dispatch_oc_job` gained an `app: AppHandle<R>` parameter
@@ -9408,7 +9551,7 @@ mod scheduler_v2_tests {
             )
             .unwrap();
 
-        assert_eq!(status, "pending", "recurring job must return to pending, not stay running");
+        assert_eq!(status, "running", "#833: the claimed recurring job stays running until its run ends");
         assert_eq!(missed_count, 1, "missed_count must increment by ONE collapse event, not by 72 missed hours");
         let next_parsed = parse_stored_datetime(&next_run_at).unwrap();
         assert!(next_parsed > Utc::now(), "next_run_at must be recomputed strictly into the future: {}", next_run_at);
@@ -9798,11 +9941,14 @@ mod scheduler_v2_tests {
             .expect(1)
             .create_async()
             .await;
-        let _chat_mock = server
+        // #833: the run's POST must land on this test's own mock before the
+        // test returns (see `test_claim_job_pending_to_running_fires_chip_changed_running`).
+        let chat_mock = server
             .mock("POST", "/v1/chat/completions")
             .with_status(200)
             .with_header("content-type", "text/event-stream")
             .with_body("data: {\"choices\":[{\"delta\":{\"content\":\"Job done.\"}}]}\n\ndata: [DONE]\n\n")
+            .expect(1)
             .create_async()
             .await;
 
@@ -9830,7 +9976,8 @@ mod scheduler_v2_tests {
         .await;
 
         baseline_mock.assert_async().await;
-        let _ = job_id;
+        wait_for_job_to_settle_833(&db, &job_id).await;
+        chat_mock.assert_async().await;
     }
 
     // --- C9 (#3120 PR 2) --- unique OC session label per job firing
@@ -9884,17 +10031,17 @@ mod scheduler_v2_tests {
     async fn test_claim_job_pending_to_running_fires_chip_changed_running() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
-        // Not asserted/awaited — the claim's own chip event fires
-        // synchronously before this job's dispatch (through
-        // prepare_job_dispatch/run_agent_loop, #3129 C28(b)) is even
-        // spawned, so this mock only exists to give the detached
-        // background task somewhere harmless to land rather than a hard
-        // connection-refused.
-        let _mock = server
+        // #833: the detached run's one request must land here, on this
+        // test's own mock, before the test returns. A mockito server goes
+        // back to a shared pool when the test ends, so a run still in
+        // flight then hits the next test's server (and, on the 501, retries
+        // there through the OC reconnect loop).
+        let chat_mock = server
             .mock("POST", "/v1/chat/completions")
             .with_status(200)
             .with_header("content-type", "text/event-stream")
             .with_body("data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n")
+            .expect(1)
             .create_async()
             .await;
 
@@ -9919,6 +10066,9 @@ mod scheduler_v2_tests {
         let hit = events.iter().find(|e| e["job_id"] == "job-claim-running" && e["status"] == "running");
         assert!(hit.is_some(), "a claimed (pending→running) job must fire pane-chip-changed with status=running — got: {:?}", events);
         assert_eq!(hit.unwrap()["session_id"], origin_sid, "the chip target must be the originating chat (origin_session_id), same fallback every other emit site uses");
+
+        wait_for_job_to_settle_833(&db, "job-claim-running").await;
+        chat_mock.assert_async().await;
     }
 
 
@@ -11218,8 +11368,10 @@ mod scheduler_v2_tests {
         let first = claim_due_jobs(&conn, 10).unwrap();
         assert_eq!(first.len(), 1, "the due recurring job is claimed once");
 
-        // The claim returned it to pending with a future next_run_at; make it
-        // due again, as the next hour's tick would.
+        // #833: the run stays `running` until it ends. End it (Done returns
+        // the row to pending), then make it due again, as the next hour's
+        // tick would.
+        settle_recurring_job_outcome(&conn, "job-recurring-4c1", JobOutcome::Done);
         conn.execute(
             "UPDATE agent_jobs SET next_run_at = ?1 WHERE id = 'job-recurring-4c1'",
             params![one_minute_ago],
@@ -14607,6 +14759,337 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
 
         run_job_now(pending, app.state::<DbState>(), app.state::<SchedulerWake>()).expect("run_job_now succeeds");
         assert!(wake.take_pending_signal(), "a successful Run now must wake the tick");
+    }
+
+    // ─── #833: a repeating job stays running for its whole run ────────────
+
+    /// A recurring or heartbeat job due one minute ago, on a cron whose next
+    /// firing is hours away, so a claim never counts as missed.
+    fn seed_due_repeating_833(conn: &Connection, job_id: &str, kind: &str) {
+        let sid = seed_job_session(conn, "agent-833", "schedule");
+        let one_minute_ago = format_stored_datetime(&(Utc::now() - chrono::Duration::minutes(1)));
+        let cron = format!("0 {} * * *", (Local::now() + chrono::Duration::hours(12)).hour());
+        seed_job_row(conn, job_id, kind, "agent-833", &sid, Some(&cron), &one_minute_ago, 0);
+    }
+
+    fn make_due_again_833(conn: &Connection, job_id: &str) {
+        conn.execute(
+            "UPDATE agent_jobs SET next_run_at = datetime('now', '-1 minute') WHERE id = ?1",
+            params![job_id],
+        )
+        .unwrap();
+    }
+
+    /// (status, next_run_at, updated_at, missed_count, consecutive_failures)
+    fn job_state_833(conn: &Connection, job_id: &str) -> (String, String, String, i64, i64) {
+        conn.query_row(
+            "SELECT status, next_run_at, updated_at, missed_count, consecutive_failures FROM agent_jobs WHERE id = ?1",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    }
+
+    /// The claim of a repeating job leaves the row `running`, with
+    /// `next_run_at` already moved to the next firing. Red on the old claim,
+    /// which put the row back to `pending` at once.
+    #[test]
+    fn repeating_claim_leaves_row_running_with_next_run_advanced() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "anthropic", None);
+        seed_due_repeating_833(&conn, "job-rec-833", "recurring");
+        seed_due_repeating_833(&conn, "job-hb-833", "heartbeat");
+
+        let claimed = claim_due_jobs(&conn, 10).unwrap();
+        assert_eq!(claimed.len(), 2, "both due repeating jobs are claimed");
+        for id in ["job-rec-833", "job-hb-833"] {
+            let (status, next_run_at, ..) = job_state_833(&conn, id);
+            assert_eq!(status, "running", "{} must stay running for its whole run", id);
+            let next = parse_stored_datetime(&next_run_at).unwrap();
+            assert!(next > Utc::now(), "{}: next_run_at is still moved at claim: {}", id, next_run_at);
+        }
+    }
+
+    /// Two claims with no finish between them start the job once. The second
+    /// claim finds nothing, even when the next firing is already due. Red on
+    /// the old claim, where the second, due claim started a second copy.
+    #[test]
+    fn two_overlapping_claims_cannot_both_start_one_repeating_job() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "anthropic", None);
+        seed_due_repeating_833(&conn, "job-overlap-833", "recurring");
+
+        assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 1, "the first claim starts the run");
+        assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 0, "a second claim during the run starts nothing");
+        make_due_again_833(&conn, "job-overlap-833");
+        assert_eq!(
+            claim_due_jobs(&conn, 10).unwrap().len(),
+            0,
+            "a firing that comes due during the run is not claimed until the run ends"
+        );
+    }
+
+    /// Run now on a repeating job that is running is refused, changes
+    /// nothing, and sends no wake. Through the real command, after the real
+    /// claim. Red on the old claim: the row read `pending`, so Run now made
+    /// it due and woke the tick, which started a second copy.
+    #[test]
+    fn run_job_now_on_running_repeating_job_is_refused_and_changes_nothing() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "anthropic", None);
+        seed_due_repeating_833(&conn, "job-runnow-833", "recurring");
+        assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 1);
+        let before = job_state_833(&conn, "job-runnow-833");
+
+        let app = wake_test_app(conn);
+        let wake = app.state::<SchedulerWake>().inner().clone();
+        let result = run_job_now("job-runnow-833".to_string(), app.state::<DbState>(), app.state::<SchedulerWake>());
+        assert!(result.is_err(), "Run now on a running repeating job must be refused: {:?}", result);
+        assert!(!wake.take_pending_signal(), "a refused Run now must not wake the tick");
+        let after = job_state_833(&app.state::<DbState>().0.lock().unwrap(), "job-runnow-833");
+        assert_eq!(after, before, "the row must be unchanged");
+    }
+
+    /// Run job again on a repeating job that is running answers
+    /// `StillRunning` and changes nothing. `consent_run_job_again` wakes the
+    /// tick only on `Started` (#820's test in `ai::mcp_consent`), so this is
+    /// also no wake. Red on the old claim: the row read `pending`, so the
+    /// answer was `Started` and the job was made due.
+    #[test]
+    fn run_job_once_more_running_repeating_returns_still_running() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "anthropic", None);
+        seed_due_repeating_833(&conn, "job-again-833", "heartbeat");
+        assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 1);
+        let before = job_state_833(&conn, "job-again-833");
+
+        let outcome = run_job_once_more(&conn, "job-again-833").unwrap();
+        assert_eq!(outcome, RunOnceMoreOutcome::StillRunning);
+        assert_eq!(job_state_833(&conn, "job-again-833"), before, "the row must be unchanged");
+    }
+
+    /// Every finish of a claimed repeating run releases the row: Done and a
+    /// Failed strike below the third return it to `pending`, Stop ends the
+    /// whole job as `stopped` (Matt's ruling 3). Each run is a real claim.
+    /// Red on the old finish, which wrote nothing for Done or a strike.
+    #[test]
+    fn finish_returns_repeating_job_to_pending() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "anthropic", None);
+        seed_due_repeating_833(&conn, "job-finish-833", "recurring");
+
+        for (outcome, strikes) in [(JobOutcome::Done, 0), (JobOutcome::Failed, 1), (JobOutcome::Failed, 2)] {
+            make_due_again_833(&conn, "job-finish-833");
+            assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 1, "the job is claimed again after its run ended");
+            assert_eq!(job_state_833(&conn, "job-finish-833").0, "running");
+            let (word, _) = settle_recurring_job_outcome(&conn, "job-finish-833", outcome);
+            assert_eq!(word, "pending");
+            let (status, _, _, _, count) = job_state_833(&conn, "job-finish-833");
+            assert_eq!(status, "pending", "{:?} must return the job to pending", outcome);
+            assert_eq!(count, strikes);
+        }
+
+        make_due_again_833(&conn, "job-finish-833");
+        assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 1);
+        settle_recurring_job_outcome(&conn, "job-finish-833", JobOutcome::Stopped);
+        assert_eq!(job_state_833(&conn, "job-finish-833").0, "stopped", "Stop ends the whole job");
+    }
+
+    /// The third Failed strike still ends the job `failed`, from a row that
+    /// reads `running` during each run. Red on the old claim, where the row
+    /// read `pending` during the run.
+    #[test]
+    fn third_strike_still_ends_failed() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "anthropic", None);
+        seed_due_repeating_833(&conn, "job-strikes-833", "heartbeat");
+
+        for strike in 1..=RUNTIME_MAX_CONSECUTIVE_FAILURES {
+            make_due_again_833(&conn, "job-strikes-833");
+            assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 1);
+            assert_eq!(job_state_833(&conn, "job-strikes-833").0, "running", "strike {}: the run reads running", strike);
+            settle_recurring_job_outcome(&conn, "job-strikes-833", JobOutcome::Failed);
+        }
+        let (status, _, _, _, count) = job_state_833(&conn, "job-strikes-833");
+        assert_eq!(status, "failed", "the third strike ends the job");
+        assert_eq!(count, RUNTIME_MAX_CONSECUTIVE_FAILURES);
+    }
+
+    /// A run that panics releases its row: a repeating job takes one strike
+    /// and returns to `pending`, a one-time job ends `failed` with a reason.
+    /// A run that already settled is left alone. No polling: the test awaits
+    /// the supervisor itself. Red on a supervisor that only awaits the run.
+    #[tokio::test]
+    async fn panicking_run_releases_the_row() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "anthropic", None);
+        seed_due_repeating_833(&conn, "job-panic-rec-833", "recurring");
+        seed_due_repeating_833(&conn, "job-settled-833", "recurring");
+        let sid = seed_job_session(&conn, "agent-833", "schedule");
+        seed_job_row(&conn, "job-panic-once-833", "once", "agent-833", &sid, None, "2020-01-01 00:00:00", 0);
+        assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 3);
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let app = test_app_handle();
+
+        for (id, kind) in [("job-panic-rec-833", "recurring"), ("job-panic-once-833", "once")] {
+            let run = tauri::async_runtime::spawn(async { panic!("#833 test: the run panics") });
+            supervise_job_run(
+                db.clone(), app.clone(), id.to_string(), kind.to_string(), sid.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)), run,
+            )
+            .await;
+        }
+        let settled_run = tauri::async_runtime::spawn(async {});
+        supervise_job_run(
+            db.clone(), app.clone(), "job-settled-833".to_string(), "recurring".to_string(), sid.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)), settled_run,
+        )
+        .await;
+
+        let conn = db.lock().unwrap();
+        let (status, _, _, _, strikes) = job_state_833(&conn, "job-panic-rec-833");
+        assert_eq!(status, "pending", "a repeating run that panicked must not stay running");
+        assert_eq!(strikes, 1, "a panicked run counts as one failed strike");
+        let (status, last_error): (String, Option<String>) = conn
+            .query_row("SELECT status, last_error FROM agent_jobs WHERE id = 'job-panic-once-833'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "failed", "a one-time run that panicked ends failed");
+        assert!(last_error.is_some_and(|e| !e.is_empty()), "with a reason");
+        let (status, _, _, _, strikes) = job_state_833(&conn, "job-settled-833");
+        assert_eq!((status.as_str(), strikes), ("running", 0), "a run that settled itself is not touched again");
+    }
+
+    /// The startup sweep: a repeating job left `running` returns to
+    /// `pending`; any other kind left `running` ends `failed` with Matt's
+    /// text; `pending` and `paused` rows are untouched; a second call
+    /// changes nothing. Red on a sweep that does nothing.
+    #[test]
+    fn startup_sweep_recovers_running_rows() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "anthropic", None);
+        let sid = seed_job_session(&conn, "agent-833", "schedule");
+        let rows = [
+            ("sweep-rec", "recurring", "running"),
+            ("sweep-hb", "heartbeat", "running"),
+            ("sweep-once", "once", "running"),
+            ("sweep-spawn", "spawn", "running"),
+            ("sweep-wake", "wake", "running"),
+            ("sweep-pending", "recurring", "pending"),
+            ("sweep-paused", "recurring", "paused"),
+        ];
+        for (id, kind, status) in rows {
+            let cron = if kind == "recurring" || kind == "heartbeat" { Some("0 9 * * *") } else { None };
+            seed_job_row(&conn, id, kind, "agent-833", &sid, cron, "2099-01-01 09:00:00", 0);
+            conn.execute(
+                "UPDATE agent_jobs SET status = ?1, updated_at = '2020-01-01 00:00:00' WHERE id = ?2",
+                params![status, id],
+            )
+            .unwrap();
+        }
+        let status_and_error = |conn: &Connection, id: &str| -> (String, Option<String>, String) {
+            conn.query_row(
+                "SELECT status, last_error, updated_at FROM agent_jobs WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let untouched_before = (status_and_error(&conn, "sweep-pending"), status_and_error(&conn, "sweep-paused"));
+
+        assert_eq!(recover_jobs_left_running(&conn).unwrap(), (2, 3), "two repeating rows recovered, three failed");
+        for id in ["sweep-rec", "sweep-hb"] {
+            let (status, last_error, _) = status_and_error(&conn, id);
+            assert_eq!(status, "pending", "{} returns to Active", id);
+            assert_eq!(last_error, None, "{} gets no error", id);
+        }
+        for id in ["sweep-once", "sweep-spawn", "sweep-wake"] {
+            let (status, last_error, _) = status_and_error(&conn, id);
+            assert_eq!(status, "failed", "{} is not run again", id);
+            assert_eq!(last_error.as_deref(), Some("Pane closed while this job was running."));
+        }
+        assert_eq!(
+            (status_and_error(&conn, "sweep-pending"), status_and_error(&conn, "sweep-paused")),
+            untouched_before,
+            "rows that were not running are untouched"
+        );
+
+        let snapshot: Vec<_> = rows.iter().map(|(id, ..)| status_and_error(&conn, id)).collect();
+        assert_eq!(recover_jobs_left_running(&conn).unwrap(), (0, 0), "a second call recovers nothing");
+        let again: Vec<_> = rows.iter().map(|(id, ..)| status_and_error(&conn, id)).collect();
+        assert_eq!(again, snapshot, "a second call changes nothing");
+    }
+
+    /// The tick wires the supervisor to every run it starts. A repeating
+    /// run is held inside its model request by the mock, the db lock is
+    /// poisoned while the run holds no lock, then the run is let go: its
+    /// own bookkeeping cannot take the lock and returns without settling.
+    /// The supervisor the tick spawned releases the row: one strike, back
+    /// to `pending`. No timing luck: the mock gate orders every step. Red
+    /// when the tick does not spawn `supervise_job_run`: the row stays
+    /// `running`.
+    #[tokio::test]
+    async fn tick_supervises_its_runs_and_releases_an_unsettled_one() {
+        use std::io::Write as _;
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "ollama", None);
+        seed_due_repeating_833(&conn, "job-tick-supervised-833", "recurring");
+
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let mut server = mockito::Server::new_async().await;
+        let chat_mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| {
+                let _ = gate.lock().unwrap().recv();
+                w.write_all(b"{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}\n")
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        poll_until(|| async { chat_mock.matched_async().await }, "the run must reach its model request").await;
+
+        let poison = db.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poison.lock().unwrap();
+            panic!("#833 test: poison the db lock while the run waits on the model");
+        })
+        .join();
+        assert!(db.is_poisoned(), "the db lock must be poisoned before the run continues");
+        release.send(()).unwrap();
+
+        wait_for_job_to_settle_833(&db, "job-tick-supervised-833").await;
+        let (status, _, _, _, strikes) = job_state_833(&db.lock().unwrap_or_else(|e| e.into_inner()), "job-tick-supervised-833");
+        assert_eq!(status, "pending", "the supervisor returns the unsettled repeating run to pending");
+        assert_eq!(strikes, 1, "the unsettled run counts as one failed strike");
+        chat_mock.assert_async().await;
+    }
+
+    /// The launch pass runs the sweep before its first tick: a repeating job
+    /// left `running` and due is recovered first, so that same first tick
+    /// claims it (its agent has no connection, so the run could not start:
+    /// one strike, no spawned task). Red when the sweep is missing or runs
+    /// after the tick: the tick skips the `running` row.
+    #[tokio::test]
+    async fn startup_sweep_runs_before_the_first_tick() {
+        let conn = make_conn();
+        seed_agent(&conn, "no-endpoint-agent-833", "ollama", None);
+        let sid = seed_job_session(&conn, "no-endpoint-agent-833", "schedule");
+        seed_job_row(&conn, "job-launch-833", "recurring", "no-endpoint-agent-833", &sid, Some("0 9 * * *"), "2020-01-01 00:00:00", 0);
+        conn.execute("UPDATE agent_jobs SET status = 'running' WHERE id = 'job-launch-833'", []).unwrap();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+
+        scheduler_launch_pass(db.clone(), test_app_handle()).await;
+
+        let (status, next_run_at, _, _, strikes) = job_state_833(&db.lock().unwrap(), "job-launch-833");
+        assert_eq!(strikes, 1, "the first tick claimed the recovered job (its run could not start)");
+        assert_eq!(status, "pending");
+        assert!(parse_stored_datetime(&next_run_at).unwrap() > Utc::now(), "the claim moved next_run_at: {}", next_run_at);
     }
 
 
