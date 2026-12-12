@@ -587,8 +587,8 @@ fn connections_list_impl(
         .into_iter()
         .filter(|r| !in_progress.contains(&r.id)) // Ruling 2: hidden while a live sign-in is in progress
         .map(|mut r| {
-            r.tool_list_unreadable = r.status == "error"
-                && r.last_error.as_deref() == Some(mcp_transport::ConnectError::ToolListUnreadable.user_message(&r.name).as_str());
+            (r.saved_sign_in_unreadable, r.tool_list_not_saved, r.tool_list_unreadable) =
+                reason_flags(&r.name, &r.auth_type, &r.status, r.last_error.as_deref());
             if let Some(counts) = changed_counts {
                 r.changed_tool_count = *counts.get(&r.id).unwrap_or(&0) as i64;
             }
@@ -697,7 +697,7 @@ fn connection_detail_impl(
     let mut stmt = conn
         .prepare(
             "SELECT remote_name, pane_name, description, label, label_source, enabled
-             FROM connection_tools WHERE connection_id = ?1 ORDER BY pane_name",
+             FROM connection_tools WHERE connection_id = ?1 ORDER BY remote_name",
         )
         .map_err(|e| format!("connection_detail: prepare tools failed: {}", e))?;
     let tools = stmt
@@ -1522,10 +1522,7 @@ async fn discover_tools_after_sign_in(db: &DbState, connection_id: &str, resourc
 /// service answers Pane's first request with 401 or 403 right after a good
 /// sign-in.
 fn refused_after_sign_in_message(name: &str) -> String {
-    format!(
-        "{} signed you in, but then refused Pane's first request. Some services need an account owner or administrator to approve a new app before it can connect. Ask the owner, then try again.",
-        name
-    )
+    NamedReason::RefusedAfterSignIn.text(name)
 }
 
 /// Test seam for the function above — same shape every other injectable
@@ -1594,28 +1591,21 @@ impl LocalFailure {
         }
     }
 
+    /// The `NamedReason` this failure stores. No wildcard arm: a new
+    /// failure must name its reason here.
+    fn named(&self) -> NamedReason {
+        match self {
+            LocalFailure::ToolListNotSaved => NamedReason::ToolListNotSaved,
+            LocalFailure::SavedSignInUnreadable => NamedReason::SavedSignInUnreadable,
+            LocalFailure::KeyToolListNotSaved => NamedReason::KeyToolListNotSaved,
+            LocalFailure::KeylessToolListNotSaved => NamedReason::KeylessToolListNotSaved,
+            LocalFailure::SavedKeyUnreadable => NamedReason::SavedKeyUnreadable,
+        }
+    }
+
     /// §41.5 v21 (Matt's ruling 5 on #811 PR B), verbatim.
     fn user_message(&self, name: &str) -> String {
-        match self {
-            LocalFailure::ToolListNotSaved => format!(
-                "{} signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.",
-                name
-            ),
-            LocalFailure::SavedSignInUnreadable => format!(
-                "{} signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.",
-                name
-            ),
-            LocalFailure::KeyToolListNotSaved => format!(
-                "Pane couldn't save {}'s tool list on this computer. Your key is still saved. Press Test again to try once more.",
-                name
-            ),
-            LocalFailure::KeylessToolListNotSaved => {
-                format!("Pane couldn't save {}'s tool list on this computer. Press Test again to try once more.", name)
-            }
-            LocalFailure::SavedKeyUnreadable => {
-                format!("Pane couldn't read {}'s saved key on this computer. Press Test again to try once more.", name)
-            }
-        }
+        self.named().text(name)
     }
 }
 
@@ -1771,19 +1761,156 @@ fn connection_unreadable_line(context: &str, connection_id: &str, line: &str) ->
     line.to_string()
 }
 
-/// Stub for the red commit: no reason is listed yet.
+/// Every reason Pane stores in `last_error` that names the connection
+/// (#817 items 12 and 13). `named_reasons` is the one list: rename moves
+/// whichever of these a row holds to the new name, and the summary's flags
+/// are read from it, so neither can drift from what is stored. The matches
+/// below have no wildcard arm, so a new variant must be given its words and
+/// its old wordings here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NamedReason {
-    Stub,
+    KeyRejected,
+    ToolListUnreadable,
+    RefusedAfterSignIn,
+    ToolListNotSaved,
+    KeyToolListNotSaved,
+    KeylessToolListNotSaved,
+    SavedSignInUnreadable,
+    SavedKeyUnreadable,
+    NoSignIn,
+    /// The three below are stored by `apply_refresh_failure` and
+    /// `recheck_endpoints_at_test` (`mcp_oauth.rs`). A test runs those
+    /// functions and compares what they store with these words.
+    RefreshEndpointsChanged,
+    RefreshTokenSaveFailed,
+    RefreshStoppedAccepting,
 }
 
-fn named_reasons(_name: &str) -> Vec<(NamedReason, String)> {
-    Vec::new()
+impl NamedReason {
+    const ALL: [NamedReason; 12] = [
+        NamedReason::KeyRejected,
+        NamedReason::ToolListUnreadable,
+        NamedReason::RefusedAfterSignIn,
+        NamedReason::ToolListNotSaved,
+        NamedReason::KeyToolListNotSaved,
+        NamedReason::KeylessToolListNotSaved,
+        NamedReason::SavedSignInUnreadable,
+        NamedReason::SavedKeyUnreadable,
+        NamedReason::NoSignIn,
+        NamedReason::RefreshEndpointsChanged,
+        NamedReason::RefreshTokenSaveFailed,
+        NamedReason::RefreshStoppedAccepting,
+    ];
+
+    /// The current wording, the one a new failure stores.
+    fn text(self, name: &str) -> String {
+        match self {
+            NamedReason::KeyRejected => mcp_transport::ConnectError::KeyRejected.user_message(name),
+            NamedReason::ToolListUnreadable => mcp_transport::ConnectError::ToolListUnreadable.user_message(name),
+            // §41.5 v20 (Matt's ruling 2, #811), verbatim: the reason stored
+            // when a service answers Pane's first request with 401 or 403
+            // right after a good sign-in.
+            NamedReason::RefusedAfterSignIn => format!(
+                "{} signed you in, but then refused Pane's first request. Some services need an account owner or administrator to approve a new app before it can connect. Ask the owner, then try again.",
+                name
+            ),
+            NamedReason::ToolListNotSaved => format!(
+                "{} signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.",
+                name
+            ),
+            NamedReason::KeyToolListNotSaved => format!(
+                "Pane couldn't save {}'s tool list on this computer. Your key is still saved. Press Test again to try once more.",
+                name
+            ),
+            NamedReason::KeylessToolListNotSaved => {
+                format!("Pane couldn't save {}'s tool list on this computer. Press Test again to try once more.", name)
+            }
+            NamedReason::SavedSignInUnreadable => format!(
+                "{} signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.",
+                name
+            ),
+            NamedReason::SavedKeyUnreadable => {
+                format!("Pane couldn't read {}'s saved key on this computer. Press Test again to try once more.", name)
+            }
+            // §41.5 (Matt's Q10, #817).
+            NamedReason::NoSignIn => format!("{} has no sign-in on this computer. Press Sign in again.", name),
+            NamedReason::RefreshEndpointsChanged => {
+                format!("{}'s sign-in pages changed since you connected. Sign in again to confirm.", name)
+            }
+            NamedReason::RefreshTokenSaveFailed => {
+                format!("{} accepted your sign-in, but Pane couldn't save it to your system keychain. Sign in again.", name)
+            }
+            NamedReason::RefreshStoppedAccepting => format!("{} stopped accepting your sign-in.", name),
+        }
+    }
+
+    /// Wordings a build before #817 stored. A row that holds one is still
+    /// recognised (it gets the flag, and rename moves it to `text`).
+    fn old_texts(self, name: &str) -> Vec<String> {
+        match self {
+            // 1.0.96 (#830).
+            NamedReason::SavedSignInUnreadable => vec![format!(
+                "{} signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.",
+                name
+            )],
+            NamedReason::ToolListNotSaved => vec![format!(
+                "{} signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.",
+                name
+            )],
+            NamedReason::KeyRejected
+            | NamedReason::ToolListUnreadable
+            | NamedReason::RefusedAfterSignIn
+            | NamedReason::KeyToolListNotSaved
+            | NamedReason::KeylessToolListNotSaved
+            | NamedReason::SavedKeyUnreadable
+            | NamedReason::NoSignIn
+            | NamedReason::RefreshEndpointsChanged
+            | NamedReason::RefreshTokenSaveFailed
+            | NamedReason::RefreshStoppedAccepting => Vec::new(),
+        }
+    }
+}
+
+/// The one function that returns every stored reason that names the
+/// connection `name`, current wording and old wording, each with what it is.
+fn named_reasons(name: &str) -> Vec<(NamedReason, String)> {
+    let mut out = Vec::new();
+    for reason in NamedReason::ALL {
+        out.push((reason, reason.text(name)));
+        for old in reason.old_texts(name) {
+            out.push((reason, old));
+        }
+    }
+    out
+}
+
+/// What `last_error` is, when it is exactly one of the connection's
+/// name-bearing reasons.
+fn reason_kind(name: &str, last_error: Option<&str>) -> Option<NamedReason> {
+    let stored = last_error?;
+    named_reasons(name).into_iter().find(|(_, text)| text == stored).map(|(kind, _)| kind)
+}
+
+/// The three summary flags that come from the stored reason (#817 item 12):
+/// saved sign-in unreadable, tool list not saved, tool list unreadable.
+/// The screens read these and never compare the text.
+fn reason_flags(name: &str, auth_type: &str, status: &str, last_error: Option<&str>) -> (bool, bool, bool) {
+    if status != "error" {
+        return (false, false, false);
+    }
+    match reason_kind(name, last_error) {
+        Some(NamedReason::SavedSignInUnreadable) => (auth_type == "oauth", false, false),
+        Some(NamedReason::ToolListNotSaved) | Some(NamedReason::KeyToolListNotSaved) | Some(NamedReason::KeylessToolListNotSaved) => {
+            (false, true, false)
+        }
+        Some(NamedReason::ToolListUnreadable) => (false, false, true),
+        _ => (false, false, false),
+    }
 }
 
 /// §41.5 (Matt's Q10, #817): Test on a sign-in connection with no saved sign-in.
 fn no_sign_in_line(name: &str) -> String {
-    format!("{} has no sign-in on this computer. Press Sign in again.", name)
+    NamedReason::NoSignIn.text(name)
 }
 
 /// What tool discovery right after a sign-in came to.
@@ -2002,12 +2129,20 @@ const PANE_NAME_MAX_CHARS: usize = 64;
 /// §41.2 v21, rule 2: the first hash length tried.
 const PANE_NAME_FIRST_HASH_CHARS: usize = 6;
 
-/// §41.2 v21, rule 1: `<slug>__<remote_name>`, each character outside
-/// `A-Za-z0-9_-` replaced by `_`, cut to 64 characters. The result is
-/// ASCII, so its length in bytes and in characters is the same.
+/// §41.2 (Matt's Q6, #817), rule 1: only this many characters of the slug
+/// go into a tool's name, so a long connection name never uses up the room
+/// for the tool's own name. The slug itself is unchanged.
+const SLUG_CHARS_IN_TOOL_NAME: usize = 40;
+
+/// §41.2 rule 1: `<first 40 characters of the slug>__<remote_name>`, each
+/// character outside `A-Za-z0-9_-` replaced by `_`, cut to 64 characters.
+/// The result is ASCII, so its length in bytes and in characters is the
+/// same. Only a tool with no stored name gets this (rule 4).
 fn base_pane_name(slug: &str, remote_name: &str) -> String {
-    format!("{}__{}", slug, remote_name)
-        .chars()
+    slug.chars()
+        .take(SLUG_CHARS_IN_TOOL_NAME)
+        .chain("__".chars())
+        .chain(remote_name.chars())
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .take(PANE_NAME_MAX_CHARS)
         .collect()
@@ -2163,20 +2298,18 @@ fn connection_rename_impl(conn: &Connection, connection_id: &str, name: &str) ->
     if name_taken(conn, &name, Some(connection_id))? {
         return Err(format!("A connection named \"{}\" already exists.", name));
     }
-    // #719: the "tool list unreadable" reason names the connection. Carry
-    // it to the new name so the flag, which is derived from that text,
-    // does not silently turn false after a rename. Any other stored
-    // reason is left exactly as it is.
-    let old_name: String = conn
-        .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+    // #719, #817 item 13: a stored reason that names the connection moves to
+    // the new name, whichever one it is (`named_reasons` is the one list).
+    // Any other stored reason is left exactly as it is.
+    let (old_name, old_reason): (String, Option<String>) = conn
+        .query_row("SELECT name, last_error FROM connections WHERE id = ?1", params![connection_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|_| "Connection not found.".to_string())?;
-    let old_reason = mcp_transport::ConnectError::ToolListUnreadable.user_message(&old_name);
-    let new_reason = mcp_transport::ConnectError::ToolListUnreadable.user_message(&name);
+    let new_reason = reason_kind(&old_name, old_reason.as_deref()).map(|kind| kind.text(&name));
     conn.execute(
         "UPDATE connections SET name = ?1,
-             last_error = CASE WHEN last_error = ?2 THEN ?3 ELSE last_error END,
-             updated_at = datetime('now') WHERE id = ?4",
-        params![name, old_reason, new_reason, connection_id],
+             last_error = COALESCE(?2, last_error),
+             updated_at = datetime('now') WHERE id = ?3",
+        params![name, new_reason, connection_id],
     )
     .map_err(|e| format!("connection_rename: update failed: {}", e))?;
     Ok(())
@@ -6876,7 +7009,7 @@ mod tests {
                 let after = &rest[i + needle.len()..];
                 let stmt_end = after.find('"').unwrap_or(after.len());
                 let stmt = &after[..stmt_end];
-                if stmt.contains("last_error = ?") || stmt.contains("last_error = CASE") || stmt.contains("last_error = '") {
+                if stmt.contains("last_error = ?") || stmt.contains("last_error = CASE") || stmt.contains("last_error = COALESCE") || stmt.contains("last_error = '") {
                     // The nearest `fn name(` or `fn name<` before the statement.
                     let before = &prod[..prod.len() - rest.len() + i];
                     let enclosing_fn = before
