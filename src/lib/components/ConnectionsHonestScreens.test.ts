@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   connectionProbeAddress: vi.fn(),
   connectionOauthSignInStart: vi.fn(),
   connectionDetail: vi.fn(),
+  connectionReauthOauth: vi.fn(),
 }));
 
 vi.mock('$lib/api', async (importOriginal) => {
@@ -96,6 +97,77 @@ describe('add flow, last screen', () => {
     const dialog = view.getByTestId('add-connection-done-dialog');
     expect(dialog.textContent).toContain("You're signed in. Pane found 0 tools.");
     expect(dialog.textContent).not.toContain("couldn't read its tool list");
+  });
+});
+
+// Spec v21 §41.5 (#811 PR B2, Matt's ruling 5): the three approved wordings.
+const NOT_SAVED_REASON = "Linear signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.";
+const NOT_SAVED_ADD_FLOW = "Linear is signed in, but Pane couldn't save its tool list. Press Test again.";
+const SIGN_IN_UNREADABLE_REASON = "Linear signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
+
+describe('add flow, last screen, a failed local save (#811 PR B2)', () => {
+  it('shows the approved short line and no counters when the tool list could not be saved', async () => {
+    const view = await signInThroughAddFlow(summary({ status: 'error', tool_list_unreadable: false, last_error: NOT_SAVED_REASON }));
+    const dialog = view.getByTestId('add-connection-done-dialog');
+    expect(dialog.textContent).toContain('Linear is signed in');
+    expect(dialog.textContent).toContain(NOT_SAVED_ADD_FLOW);
+    expect(dialog.textContent).not.toContain('Pane found');
+    expect(dialog.textContent).not.toContain('Linear is connected');
+    expect(dialog.textContent).not.toContain('Reads');
+    expect(dialog.textContent).not.toContain("couldn't read its tool list");
+  });
+
+  it('shows the stored reason, never "Pane found N tools", for any other error with the flag false', async () => {
+    const view = await signInThroughAddFlow(summary({ status: 'error', tool_list_unreadable: false, last_error: SIGN_IN_UNREADABLE_REASON }));
+    const dialog = view.getByTestId('add-connection-done-dialog');
+    expect(dialog.textContent).toContain(SIGN_IN_UNREADABLE_REASON);
+    expect(dialog.textContent).not.toContain('Pane found');
+    expect(dialog.textContent).not.toContain('Linear is connected');
+    expect(dialog.textContent).not.toContain('Reads');
+  });
+});
+
+describe('connection detail, a re-sign-in that fails (#811 PR B2)', () => {
+  it('reloads the connection, so the banner shows the stored status and reason, not the one loaded before', async () => {
+    const before = summary({ status: 'needs_reauth', last_error: null, oauth_expires_at: '2026-12-11 08:00:00' });
+    const after = summary({ status: 'error', last_error: NOT_SAVED_REASON });
+    mocks.connectionDetail.mockResolvedValueOnce(detailOf(before)).mockResolvedValue(detailOf(after));
+    mocks.connectionReauthOauth.mockRejectedValue(new Error('Linear refused the sign-in. Nothing was saved.'));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    expect((await view.findByTestId('needs-reauth-banner')).textContent).toContain('sign-in ended on');
+
+    await fireEvent.click(view.getByTestId('sign-in-again-btn'));
+
+    const banner = await view.findByTestId('error-banner');
+    expect(mocks.connectionDetail).toHaveBeenCalledTimes(2);
+    expect(banner.textContent).toContain(NOT_SAVED_REASON);
+    expect(view.queryByTestId('needs-reauth-banner')).toBeNull();
+    expect(view.container.textContent).not.toContain('sign-in ended on');
+  });
+});
+
+// Matt's ruling 12 on #830: the saved-sign-in reason says "Press Sign in
+// again", so the error banner has a Sign in again button for that reason.
+describe('connection detail, error banner, saved sign-in unreadable (#811 PR B2)', () => {
+  it('shows Sign in again for the saved-sign-in reason, runs the re-sign-in, and shows its error', async () => {
+    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', last_error: SIGN_IN_UNREADABLE_REASON })));
+    mocks.connectionReauthOauth.mockRejectedValue(new Error('Linear refused the sign-in. Nothing was saved.'));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    const banner = await view.findByTestId('error-banner');
+    expect(banner.textContent).toContain(SIGN_IN_UNREADABLE_REASON);
+    expect(view.getByTestId('test-again-btn')).toBeTruthy();
+
+    await fireEvent.click(view.getByTestId('error-sign-in-again-btn'));
+
+    expect(mocks.connectionReauthOauth).toHaveBeenCalledWith('c1');
+    expect((await view.findByTestId('reauth-error')).textContent).toBe('Linear refused the sign-in. Nothing was saved.');
+  });
+
+  it('shows no Sign in again button for the tool-list reason', async () => {
+    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', last_error: NOT_SAVED_REASON })));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    await view.findByTestId('error-banner');
+    expect(view.queryByTestId('error-sign-in-again-btn')).toBeNull();
   });
 });
 
