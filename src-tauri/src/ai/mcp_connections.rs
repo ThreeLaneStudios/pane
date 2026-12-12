@@ -1138,7 +1138,7 @@ where
 
     match outcome {
         Ok(mcp_oauth::NewOAuthSignInOutcome::Signed) => {
-            clear_oauth_sign_in_in_progress(runtime, &connection_id)?;
+            clear_oauth_sign_in_in_progress(runtime, &connection_id).map_err(|internal| plain_after_sign_in(&connection_id, &name, internal))?;
             // Ruling 3: screen 8 shows the tool count, so discovery runs
             // BEFORE the summary below is built — never after, and
             // never a second discovery path. Calls `_via` directly with
@@ -1149,9 +1149,14 @@ where
             // A successful discovery has already promoted the row to
             // connected in the same write as its tools (§41.6 Refresh, v21).
             let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
-            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: returning Signed for {}, discovered={}", connection_id, discovered);
-            let summary = connection_detail_impl(&conn, &connection_id, &HashSet::new())?.summary;
+            let summary = db
+                .0
+                .lock()
+                .map_err(|e| format!("DB lock error: {}", e))
+                .and_then(|conn| connection_detail_impl(&conn, &connection_id, &HashSet::new()))
+                .map_err(|internal| plain_after_sign_in(&connection_id, &name, internal))?
+                .summary;
             Ok(OAuthSignInOutcome::Signed { connection: summary })
         }
         // Ruling 12's named next step, not a failure, and ruling 2: still
@@ -1480,7 +1485,8 @@ where
 /// §41.5 v21 (#811 PR B2): a failure on this computer right after a good
 /// sign-in or during Test, told apart from a failed request. The
 /// connection is set to `error` with one of these reasons and keeps its
-/// tokens. No database or keychain text is stored, returned, or logged.
+/// tokens. No database or keychain text is stored or returned. The log may
+/// carry the database's own error text (Matt's ruling 15 on #830).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum LocalFailure {
     /// The tool list could not be written locally.
@@ -1513,12 +1519,15 @@ impl LocalFailure {
     }
 }
 
-/// The one log line for a `LocalFailure`: class label and connection id only.
-fn local_failure_log_line(failure: LocalFailure, connection_id: &str) -> String {
+/// The one log line for a `LocalFailure`: class label, connection id, and
+/// the local database's own error text when there is one (ruling 15). The
+/// caller passes database text only, never service text or a token.
+fn local_failure_log_line(failure: LocalFailure, connection_id: &str, detail: Option<&str>) -> String {
     format!(
-        "[CONNECTIONS] discovery could not finish on this computer for {}, class={}, setting status=error with the sign-in kept",
+        "[CONNECTIONS] discovery could not finish on this computer for {}, class={}, setting status=error with the sign-in kept{}",
         connection_id,
-        failure.log_class()
+        failure.log_class(),
+        detail.map(|d| format!(": {}", d)).unwrap_or_default()
     )
 }
 
@@ -1543,9 +1552,17 @@ fn set_error_reason(db: &DbState, connection_id: &str, reason: &str, class: &str
 }
 
 /// Logs `failure`, then stores it as `error` with its plain reason.
-fn record_local_failure(db: &DbState, connection_id: &str, name: &str, failure: LocalFailure) -> Result<(), String> {
-    eprintln!("{}", local_failure_log_line(failure, connection_id));
+fn record_local_failure(db: &DbState, connection_id: &str, name: &str, failure: LocalFailure, detail: Option<&str>) -> Result<(), String> {
+    eprintln!("{}", local_failure_log_line(failure, connection_id, detail));
     set_error_reason(db, connection_id, &failure.user_message(name), failure.log_class())
+}
+
+/// After a sign-in, a local read or lock failure on the way back to the
+/// screen: the internal text goes to the log only (ruling 15), and the
+/// screen gets the plain tool-list reason (finding 8 of Kitteh's audit of #830).
+fn plain_after_sign_in(connection_id: &str, name: &str, internal: String) -> String {
+    eprintln!("[CONNECTIONS] could not finish on this computer for {} after sign-in, class=local_read_failed: {}", connection_id, internal);
+    LocalFailure::ToolListNotSaved.user_message(name)
 }
 
 /// What tool discovery right after a sign-in came to.
@@ -1581,18 +1598,29 @@ where
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
     let (name, bearer_read) = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        // A poisoned lock (finding 8 of Kitteh's audit of #830): the guard is
+        // taken back only to read the name for the plain reason. No request.
+        let (conn, lock_failed) = match db.0.lock() {
+            Ok(conn) => (conn, None),
+            Err(poisoned) => (poisoned.into_inner(), Some("DB lock poisoned")),
+        };
         let name: String = conn
             .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
             .map_err(|_| "Connection not found.".to_string())?;
+        if lock_failed.is_some() {
+            drop(conn);
+            record_local_failure(db, connection_id, &name, LocalFailure::ToolListNotSaved, lock_failed)?;
+            return Ok(SignInDiscovery::Failed);
+        }
         (name, crate::secrets::value_for_connection(&conn, connection_id))
     };
     // §41.5 v21: a keychain read that fails with an error (not "no token")
     // is its own class, first sign-in and re-sign-in alike. No request.
+    // Its text is not logged: a parse error there can quote the stored value.
     let bearer_key = match bearer_read {
         Ok(bearer_key) => bearer_key,
         Err(_) => {
-            record_local_failure(db, connection_id, &name, LocalFailure::SavedSignInUnreadable)?;
+            record_local_failure(db, connection_id, &name, LocalFailure::SavedSignInUnreadable, None)?;
             return Ok(SignInDiscovery::Failed);
         }
     };
@@ -1637,11 +1665,14 @@ where
             bearer_key.as_deref(),
             AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
         ),
-        Err(_) => Err(String::new()),
+        Err(lock_err) => Err(format!("DB lock error: {}", lock_err)),
     };
-    let Ok(changed) = stored else {
-        record_local_failure(db, connection_id, &name, LocalFailure::ToolListNotSaved)?;
-        return Ok(SignInDiscovery::Failed);
+    let changed = match stored {
+        Ok(changed) => changed,
+        Err(internal) => {
+            record_local_failure(db, connection_id, &name, LocalFailure::ToolListNotSaved, Some(&internal))?;
+            return Ok(SignInDiscovery::Failed);
+        }
     };
     eprintln!(
         "[CONNECTIONS] discover_tools_after_sign_in: discovered {} tool(s) for {}, protocol_version={:?}, first_connect={}, changed={}",
@@ -2252,9 +2283,9 @@ where
                     // a sign-in, so it covers only an oauth connection; any
                     // other kind returns its error as before.
                     Err(e) if auth_type != "oauth" => return Err(e),
-                    Err(_) => {
+                    Err(internal) => {
                         drop(conn);
-                        record_local_failure(db, &connection_id, &name, LocalFailure::ToolListNotSaved)?;
+                        record_local_failure(db, &connection_id, &name, LocalFailure::ToolListNotSaved, Some(&internal))?;
                         let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
                         return connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary);
                     }
@@ -2425,10 +2456,19 @@ where
     if auth_type != "oauth" {
         return Err("This connection doesn't use sign-in.".to_string());
     }
-    let oauth_meta = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        read_oauth_meta(&conn, connection_id)?
-            .ok_or_else(|| "Pane has no pinned sign-in details for this connection yet.".to_string())?
+    // Finding 1 of Kitteh's audit of #830: details that cannot be read get
+    // the same plain line as none pinned; the internal text is logged only.
+    let read = match db.0.lock() {
+        Ok(conn) => read_oauth_meta(&conn, connection_id),
+        Err(lock_err) => Err(format!("DB lock error: {}", lock_err)),
+    };
+    let oauth_meta = match read {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Err("Pane has no pinned sign-in details for this connection yet.".to_string()),
+        Err(internal) => {
+            eprintln!("[CONNECTIONS] connection_reauth_oauth: could not read the pinned sign-in details for {}, class=local_read_failed: {}", connection_id, internal);
+            return Err("Pane has no pinned sign-in details for this connection yet.".to_string());
+        }
     };
 
     let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -2441,12 +2481,21 @@ where
 
     if let Err(e) = result {
         eprintln!("[CONNECTIONS] connection_reauth_oauth: sign-in failed for {}: {:?}", connection_id, e);
-        let conn = db.0.lock().map_err(|lock_err| format!("DB lock error: {}", lock_err))?;
-        conn.execute(
-            "UPDATE connections SET status = 'needs_reauth', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
-            params![e.user_message(&name), connection_id],
-        )
-        .map_err(|db_err| format!("connection_reauth_oauth: update failed: {}", db_err))?;
+        // Finding 1 of Kitteh's audit of #830: if the status cannot be
+        // stored, the plain sign-in reason still goes back, as in
+        // `set_error_reason`; the database text is logged only.
+        let written = match db.0.lock() {
+            Ok(conn) => conn
+                .execute(
+                    "UPDATE connections SET status = 'needs_reauth', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
+                    params![e.user_message(&name), connection_id],
+                )
+                .map_err(|db_err| db_err.to_string()),
+            Err(lock_err) => Err(format!("DB lock error: {}", lock_err)),
+        };
+        if let Err(internal) = written {
+            eprintln!("[CONNECTIONS] connection_reauth_oauth: could not store status=needs_reauth for {}, class=local_save_failed, returning the sign-in reason: {}", connection_id, internal);
+        }
         return Err(e.user_message(&name));
     }
 
@@ -2466,21 +2515,25 @@ where
         SignInDiscovery::Failed => "error",
         SignInDiscovery::BearerMissing => "unchanged",
     };
-    let all_changed = match outcome {
-        SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
-        SignInDiscovery::Failed | SignInDiscovery::BearerMissing => HashSet::new(),
-    };
     // A successful discovery has already promoted the row to connected in
-    // the same write as its tools (§41.6 Refresh, v21).
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    eprintln!(
-        "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
-        connection_id,
-        discovered,
-        status_label,
-        all_changed.len()
-    );
-    connection_detail_impl(&conn, connection_id, &all_changed).map(|d| d.summary)
+    // the same write as its tools (§41.6 Refresh, v21). A lock or read
+    // failure from here on is logged and shown as the plain reason.
+    let summary = (|| {
+        let all_changed = match outcome {
+            SignInDiscovery::Found(newly_changed) => accumulate_changed_tools(runtime, connection_id, newly_changed)?,
+            SignInDiscovery::Failed | SignInDiscovery::BearerMissing => HashSet::new(),
+        };
+        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        eprintln!(
+            "[CONNECTIONS] connection_reauth_oauth: sign-in stored for {}, discovered={}, status={}, changed_tools={}",
+            connection_id,
+            discovered,
+            status_label,
+            all_changed.len()
+        );
+        connection_detail_impl(&conn, connection_id, &all_changed).map(|d| d.summary)
+    })();
+    summary.map_err(|internal| plain_after_sign_in(connection_id, &name, internal))
 }
 
 // ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────

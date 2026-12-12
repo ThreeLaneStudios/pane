@@ -56,7 +56,7 @@
     connectionReauthOauth,
   } from '$lib/api';
   import type { ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
-  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, toolDisplayName, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, toolListUnreadableBannerTitle, type QuickFilter } from '$lib/connectionsHelpers';
+  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, toolDisplayName, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, toolListUnreadableBannerTitle, savedSignInUnreadable, type QuickFilter } from '$lib/connectionsHelpers';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
@@ -497,7 +497,12 @@
               <div class="banner-title red-text">Pane couldn't reach {detail.summary.name}</div>
               <div class="banner-desc red-sub">The service didn't answer the last time Pane tried. Agents can't use it until a test succeeds. Your key and tool choices are kept.</div>
             {/if}
+            {#if savedSignInUnreadable(detail.summary) && reauthError}<div class="field-error" role="alert" data-testid="reauth-error">{reauthError}</div>{/if}
           </div>
+          {#if savedSignInUnreadable(detail.summary)}
+            <!-- §41.5 v21 (Matt's ruling 12 on #830): the reason says "Press Sign in again". -->
+            <button class="primary-btn" onclick={runReauth} disabled={reauthing} data-testid="error-sign-in-again-btn">{reauthing ? 'Signing in…' : 'Sign in again'}</button>
+          {/if}
           <button class="primary-btn" onclick={runTest} disabled={testing} data-testid="test-again-btn">{testing ? 'Testing…' : 'Test again'}</button>
         </div>
       {/if}

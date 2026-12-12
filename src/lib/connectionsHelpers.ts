@@ -278,6 +278,16 @@ export function signedInToolListNotSavedNotice(name: string): string {
   return `${name} is signed in, but Pane couldn't save its tool list. Press Test again.`;
 }
 
+/** §41.5 v21 (Matt's ruling 12 on #830): true when the stored reason is the
+ *  saved-sign-in-unreadable one, so the error banner offers Sign in again.
+ *  Told apart the same way as `signedInErrorNotice` below. */
+export function savedSignInUnreadable(summary: ConnectionSummary): boolean {
+  return (
+    summary.auth_type === 'oauth' &&
+    summary.last_error?.trim() === `${summary.name} signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.`
+  );
+}
+
 /** §41.5 v21: the add flow's last screen for a signed-in connection left in
  *  `error` with `tool_list_unreadable` false. A tool list that could not be
  *  saved gets the approved short line; any other case shows the stored
