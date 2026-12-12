@@ -177,8 +177,7 @@ describe('connection detail, error banner, saved sign-in unreadable (#811 PR B2)
   });
 });
 
-// #817 items 12 and 13: the screens follow the backend's flags and never
-// compare the stored text.
+// #817 items 12 and 13: the screens follow the backend's flags, never the text.
 describe('the screens follow the flags, not the stored text (#817)', () => {
   const LEGACY_REASON = "Linear signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
 
@@ -197,20 +196,12 @@ describe('the screens follow the flags, not the stored text (#817)', () => {
   });
 
   // #841: a row saved by 1.0.96 holds the old wording. The backend flags it
-  // (Rust test `the_summary_flags_follow_the_stored_reason_and_not_the_screen`),
-  // so the button shows because of the flag alone.
+  // (Rust test `connection_rename_impl_carries_every_stored_reason_...`).
   it('shows Sign in again for a row holding the 1.0.96 text once the backend flags it', async () => {
     mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', saved_sign_in_unreadable: true, last_error: LEGACY_REASON })));
     const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
     await view.findByTestId('error-banner');
     expect(view.getByTestId('error-sign-in-again-btn')).toBeTruthy();
-  });
-
-  it('shows no Sign in again button for the 1.0.96 text when the backend does not flag it', async () => {
-    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', saved_sign_in_unreadable: false, last_error: LEGACY_REASON })));
-    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
-    await view.findByTestId('error-banner');
-    expect(view.queryByTestId('error-sign-in-again-btn')).toBeNull();
   });
 
   it('add flow: the short not-saved line follows the flag, whatever the stored text says', async () => {

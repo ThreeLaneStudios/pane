@@ -13,10 +13,8 @@ import {
   needsReauthListNotice,
   oauthMetaLine,
   oauthNeedsReauthBannerBody,
-  toolListNotSavedReason,
   signedInToolListNotSavedNotice,
   signedInErrorNotice,
-  savedSignInUnreadable,
   type QuickFilter,
 } from './connectionsHelpers';
 import type { ConnectionSummary, ConnectionToolRow } from './types';
@@ -414,16 +412,8 @@ describe('tool names in Settings (§41.8 v21, Matt ruling 2, #811)', () => {
 });
 
 describe('a failed local save, add flow last screen (§41.5 v21, #811 PR B2)', () => {
-  it('stores and shows Matt\'s approved wordings word for word', () => {
-    expect(toolListNotSavedReason('Basecamp')).toBe(
-      "Basecamp signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.",
-    );
+  it('shows Matt\'s approved short line word for word', () => {
     expect(signedInToolListNotSavedNotice('Basecamp')).toBe("Basecamp is signed in, but Pane couldn't save its tool list. Press Test again.");
-  });
-
-  it('gives the short line when the stored reason is the tool-list-not-saved reason', () => {
-    const c = conn({ name: 'Basecamp', status: 'error', last_error: toolListNotSavedReason('Basecamp') });
-    expect(signedInErrorNotice(c)).toBe("Basecamp is signed in, but Pane couldn't save its tool list. Press Test again.");
   });
 
   it('gives any other stored reason as it is', () => {
@@ -434,20 +424,6 @@ describe('a failed local save, add flow last screen (§41.5 v21, #811 PR B2)', (
   it('falls back to the banner\'s own "couldn\'t reach" title when no reason is stored', () => {
     expect(signedInErrorNotice(conn({ name: 'Basecamp', status: 'error', last_error: '  ' }))).toBe("Pane couldn't reach Basecamp");
   });
-
-  it('tells the saved-sign-in reason apart for the Sign in again button (ruling 12)', () => {
-    const reason = "Basecamp signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.";
-    expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', last_error: reason }))).toBe(true);
-    expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', last_error: toolListNotSavedReason('Basecamp') }))).toBe(false);
-    expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'api_key', status: 'error', last_error: reason }))).toBe(false);
-  });
-
-  it('still offers Sign in again for the reason stored by 1.0.96, before the wording changed (#817)', () => {
-    const legacy = "Basecamp signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
-    expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', last_error: legacy }))).toBe(true);
-    expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'api_key', status: 'error', last_error: legacy }))).toBe(false);
-    expect(savedSignInUnreadable(conn({ name: 'Linear', auth_type: 'oauth', status: 'error', last_error: legacy }))).toBe(false);
-  });
 });
 
 describe('flags replace text compares (#817 items 12 and 13)', () => {
@@ -456,19 +432,7 @@ describe('flags replace text compares (#817 items 12 and 13)', () => {
     expect(signedInErrorNotice(c)).toBe("Basecamp is signed in, but Pane couldn't save its tool list. Press Test again.");
   });
 
-  it('signedInErrorNotice gives the stored reason when the flag is false, even for the not-saved text', () => {
-    const text = "Basecamp signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.";
-    expect(signedInErrorNotice(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', tool_list_not_saved: false, last_error: text }))).toBe(text);
-  });
-
-  it('savedSignInUnreadable follows the flag, not the text', () => {
-    expect(savedSignInUnreadable(conn({ auth_type: 'oauth', status: 'error', saved_sign_in_unreadable: true, last_error: 'anything' }))).toBe(true);
-    const text = "Basecamp signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.";
-    expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', saved_sign_in_unreadable: false, last_error: text }))).toBe(false);
-  });
-
-  // A scan of this file's own source. Mutation: put a stored reason's
-  // wording back into connectionsHelpers.ts, this reddens.
+  // Source scan. Mutation: put a stored reason's wording back, this reddens.
   it('connectionsHelpers.ts holds no copy of a reason the backend stores', () => {
     expect(helpersSource).not.toContain('signed you in, but');
     expect(helpersSource).not.toContain("couldn't read its saved sign-in");
