@@ -544,6 +544,9 @@
     formBrief = preset?.brief ?? '';
     formFrequency = preset ? (preset.frequency === 'hourly' ? 'hourly' : preset.frequency) : 'daily';
     formTime = preset?.time ?? '09:00';
+    // #822: never inherit the Once date/time from the last job edited.
+    formOnceDate = '';
+    formOnceTime = '';
     formProjectId = 'workspace';
     formAgentId = agentsList[0]?.id ?? '';
     formError = null;
@@ -569,7 +572,12 @@
       formFrequency = 'once';
       [formOnceDate = '', formOnceTime = ''] = toDatetimeLocalValue(row.run_at, editDatetimeTz).split('T');
       formRawCron = null;
+      // #822: a once edit must not leave a stale recurring time behind.
+      formTime = '09:00';
     } else {
+      // #822: a recurring edit must not show the last once job's values.
+      formOnceDate = '';
+      formOnceTime = '';
       const parsed = row.cron ? cronToFrequency(row.cron) : null;
       if (parsed) {
         formFrequency = parsed.frequency;
