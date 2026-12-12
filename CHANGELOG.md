@@ -12,6 +12,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 - Connections: when a sign-in fails, Pane now shows one plain line instead of internal text such as "os error", the service's reply, or "DB lock error". If the sign-in cannot start, it says Pane couldn't start the sign-in. If the service accepted you but the last step failed, it says Pane couldn't finish it. If Pane cannot save the sign-in to your system keychain, it says so and asks you to sign in again. Pane's log records only the kind of failure, and for the service's reply only its status code. (#817)
 
+- Connections: connections that use a key, or no key, now show one plain line instead of internal text when Pane cannot save on this computer. If Test or Re-enter key cannot save the tool list, the connection shows an error that says so, and that your key is still saved. If Pane cannot read a saved key, Test says so and contacts nothing. If adding a connection fails, nothing is saved and Pane says so. One unreadable key no longer stops the whole Connections list from loading. After a Test that fails, the connection screen shows its current status. (#817)
+
 ## [1.0.97] - 2026-12-12
 
 - Connections: some messages now read more clearly. "Your sign-in is kept" and "Your tool choices are kept" now say "still saved", and the message for a sign-in Pane cannot read back now says it could not read it from your system keychain and asks you to press Sign in again. (#817)
