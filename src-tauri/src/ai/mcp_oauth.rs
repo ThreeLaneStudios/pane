@@ -792,9 +792,11 @@ fn sign_in_step_failed(error: SignInError, step: &str, class: &str) -> SignInErr
     error
 }
 
-/// The log line for a sign-in the service refused (#817 item 4).
-fn refused_sign_in_log_line(connection_name: &str, service_error: &str) -> String {
-    format!("[OAUTH] run_authorization_code_sign_in: {} refused the sign-in: {}", connection_name, service_error)
+/// The log line for a sign-in the service refused (#817 item 4, §41.5): a
+/// class label only. The service's `error` is outside text, so it is never
+/// logged; it stays in `Refused` for the retry rule.
+fn refused_sign_in_log_line(connection_name: &str, _service_error: &str) -> String {
+    format!("[OAUTH] run_authorization_code_sign_in: {} refused the sign-in, class=refused", connection_name)
 }
 
 /// Refresh line 6 (§41.5): the service accepted the sign-in but Pane

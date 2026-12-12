@@ -50,8 +50,9 @@ pub struct ConnectionRuntimeState {
     /// Ruling 2 (#553, Matt, 2026-12-03), the "hidden while in progress"
     /// half: connection ids of a brand-new oauth sign-in THIS process is
     /// actively running (`connection_oauth_sign_in_start_via` inserts the
-    /// id here right after its own provisional row insert; cleared on
-    /// `Signed` or on a non-retryable failure's rollback — left marked
+    /// id here right after its own provisional row insert; cleared after a
+    /// `Signed` attempt's tool discovery (#817 item 1), or on a
+    /// non-retryable failure's rollback — left marked
     /// across ruling 12's `RequiresPastedClientId` pause and ruling 1's
     /// retryable-at-screen-7 failures, since neither of those means the
     /// sign-in is over). Per-process/in-memory on purpose, same as
@@ -81,6 +82,15 @@ fn clear_oauth_sign_in_in_progress(runtime: &ConnectionRuntimeState, connection_
     let mut set = runtime.oauth_sign_ins_in_progress.lock().map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?;
     set.remove(connection_id);
     Ok(())
+}
+
+/// #817 item 1: clears the mark once discovery after a sign-in is over,
+/// whatever its result. A failed clear is logged by class and changes
+/// nothing returned: after a stored sign-in that is never W1.
+fn clear_oauth_sign_in_after_discovery(runtime: &ConnectionRuntimeState, context: &str, connection_id: &str) {
+    if clear_oauth_sign_in_in_progress(runtime, connection_id).is_err() {
+        eprintln!("[CONNECTIONS] {}: could not clear the sign-in mark for {}, class=runtime_lock, the result is returned as it is", context, connection_id);
+    }
 }
 
 // ─── Row shapes ────────────────────────────────────────────────────────────
@@ -1198,9 +1208,10 @@ where
 
     match outcome {
         Ok(mcp_oauth::NewOAuthSignInOutcome::Signed) => {
-            // A first sign-in with no tools stored is swept as provisional,
-            // so a failure before discovery stores them is still W1.
-            clear_oauth_sign_in_in_progress(runtime, &connection_id).map_err(|_| w1("runtime_lock"))?;
+            // #817 item 1: the mark stays set while discovery runs, so a
+            // list or detail read in that window cannot sweep the row. It
+            // is cleared once discovery has stored the tools or its reason,
+            // whatever the result. A failure before then is still W1.
             // Ruling 3: screen 8 shows the tool count, so discovery runs
             // BEFORE the summary below is built — never after, and
             // never a second discovery path. Calls `_via` directly with
@@ -1210,7 +1221,9 @@ where
             // identical to calling that thin wrapper.
             // A successful discovery has already promoted the row to
             // connected in the same write as its tools (§41.6 Refresh, v21).
-            let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
+            let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await;
+            clear_oauth_sign_in_after_discovery(runtime, "connection_oauth_sign_in_start", &connection_id);
+            let discovered = discovered?;
             let summary = signed_in_summary(db, "connection_oauth_sign_in_start", &connection_id, &name, &HashSet::new())?;
             eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: returning Signed for {}, discovered={}", connection_id, discovered);
             Ok(OAuthSignInOutcome::Signed { connection: summary })
@@ -1469,13 +1482,15 @@ where
         return Ok(OAuthSubmitOutcome::Failed { message: msg, retryable: false, connection_survived: false });
     }
 
-    clear_oauth_sign_in_in_progress(runtime, connection_id).map_err(|_| w1("runtime_lock"))?;
     // Ruling 3: screen 8 shows the tool count here too — the pasted-
     // client-id route is the OTHER way a sign-in completes, same
     // requirement, same shared function, never a second discovery path.
     // A successful discovery has already promoted the row to connected in
     // the same write as its tools (§41.6 Refresh, v21).
-    let discovered = discover_tools_after_sign_in_via(db, connection_id, &url, discover_tools).await?;
+    // #817 item 1: the mark is cleared after discovery, as on the start route.
+    let discovered = discover_tools_after_sign_in_via(db, connection_id, &url, discover_tools).await;
+    clear_oauth_sign_in_after_discovery(runtime, "connection_oauth_sign_in_submit_pasted_client_id", connection_id);
+    let discovered = discovered?;
     eprintln!("[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: signed in {}, discovered={}", connection_id, discovered);
     let summary = signed_in_summary(db, "connection_oauth_sign_in_submit_pasted_client_id", connection_id, &name, &HashSet::new())?;
     Ok(OAuthSubmitOutcome::Signed { connection: summary })
