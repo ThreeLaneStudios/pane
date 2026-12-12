@@ -605,6 +605,18 @@ pub(crate) struct OAuthSecretBlob {
     pub expiry: TokenExpiry,
 }
 
+/// The one length rule for an oauth client secret (#817 PR 7, Matt's
+/// ruling): trimmed, at least `MIN_SECRET_LENGTH` characters. The bind
+/// below calls it, and `persist_registration_outcome` (`mcp_oauth.rs`)
+/// calls it before any write, so a refusal is told apart from a failed
+/// local write by where it came from, never by its text.
+pub(crate) fn check_oauth_client_secret(client_secret: &str) -> Result<(), String> {
+    if trim_value(client_secret).chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
+    Ok(())
+}
+
 /// Ruling 3 (#553, Matt, 2026-12-02): "A client secret issued by
 /// registration is stored the same way as a pasted one — inside that
 /// connection's one sign-in entry. It gets no separate row in the Secrets
@@ -622,18 +634,6 @@ pub(crate) struct OAuthSecretBlob {
 /// rollback-on-DB-failure shape as `bind_secret_to_connection` — one
 /// function per operation, this is that operation's `oauth`-kind sibling,
 /// not a second ad hoc write path.
-/// The one length rule for an oauth client secret (#817 PR 7, Matt's
-/// ruling): trimmed, at least `MIN_SECRET_LENGTH` characters. The bind
-/// below calls it, and `persist_registration_outcome` (`mcp_oauth.rs`)
-/// calls it before any write, so a refusal is told apart from a failed
-/// local write by where it came from, never by its text.
-pub(crate) fn check_oauth_client_secret(client_secret: &str) -> Result<(), String> {
-    if trim_value(client_secret).chars().count() < MIN_SECRET_LENGTH {
-        return Err(SHORT_VALUE_ERROR.to_string());
-    }
-    Ok(())
-}
-
 #[allow(dead_code)] // no production caller until mcp_oauth.rs's registration flow is wired into a Tauri command (piece 4); exercised directly by this file's and mcp_oauth.rs's own tests
 pub(crate) fn bind_oauth_secret_to_connection(
     conn: &Connection,

@@ -282,10 +282,11 @@ fn register_via_cimd() -> ClientRegistration {
 
 /// Ruling 12's pasted route: a client id (and optionally a secret) the
 /// user typed in, from a screen piece 7 builds — no network call at all.
-/// The only validation this piece owns is non-emptiness; §41.1's 8-
-/// character minimum for a pasted SECRET is enforced where it's actually
-/// stored (`secrets::bind_oauth_secret_to_connection`), not duplicated
-/// here.
+/// The only validation this function owns is non-emptiness. §41.1's 8-
+/// character minimum for a pasted SECRET has one copy, in
+/// `secrets::check_oauth_client_secret`; `persist_registration_outcome`
+/// runs it before any write and the bind calls it again, so it is not
+/// duplicated here.
 #[allow(dead_code)] // no production caller until piece 7 builds screen 7's submit; exercised by this module's own tests
 fn register_with_pasted_client_id(client_id: String, client_secret: Option<String>) -> Result<ClientRegistration, String> {
     let client_id = client_id.trim().to_string();
@@ -681,9 +682,11 @@ pub(crate) enum SignInError {
     TokenSaveFailed,
     /// Ruling 1 (#553, Matt, 2026-12-03), screen 7's pasted-client-id
     /// submit only: Pane's OWN local validation rejected the pasted
-    /// value before any network call at all (exactly
-    /// `register_with_pasted_client_id`'s empty-after-trim check —
-    /// "Paste the client ID the service gave you."). Named apart from
+    /// value before any network call at all: either
+    /// `register_with_pasted_client_id`'s empty-after-trim check
+    /// ("Paste the client ID the service gave you.") or the shared
+    /// client secret length check (`secrets::check_oauth_client_secret`,
+    /// run first by `persist_registration_outcome`). Named apart from
     /// `SetupFailed` on purpose: this is the one failure mode screen 7's
     /// own caller must treat as retryable-in-place rather than rolling
     /// the connection back (see `is_retryable_client_id_rejection`
