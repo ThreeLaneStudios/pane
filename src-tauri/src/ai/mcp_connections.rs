@@ -2137,14 +2137,21 @@ fn store_discovered_tools(
 
 /// §41.2 v21, rule 1's 64-character limit on `pane_name`.
 const PANE_NAME_MAX_CHARS: usize = 64;
+/// §41.2 rule 1 (Matt's Q6, #817): the most characters of the connection's
+/// slug that go into a tool's name.
+const PANE_NAME_SLUG_MAX_CHARS: usize = 40;
 /// §41.2 v21, rule 2: the first hash length tried.
 const PANE_NAME_FIRST_HASH_CHARS: usize = 6;
 
 /// §41.2 v21, rule 1: `<slug>__<remote_name>`, each character outside
 /// `A-Za-z0-9_-` replaced by `_`, cut to 64 characters. The result is
-/// ASCII, so its length in bytes and in characters is the same.
+/// ASCII, so its length in bytes and in characters is the same. Only the
+/// first 40 characters of the slug go in, so a long connection name leaves
+/// room for the tool's own name (Matt's Q6, #817). The slug itself is not
+/// changed.
 fn base_pane_name(slug: &str, remote_name: &str) -> String {
-    format!("{}__{}", slug, remote_name)
+    let slug_part: String = slug.chars().take(PANE_NAME_SLUG_MAX_CHARS).collect();
+    format!("{}__{}", slug_part, remote_name)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .take(PANE_NAME_MAX_CHARS)
@@ -7182,6 +7189,85 @@ mod tests {
         let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
         let order: Vec<&str> = detail.tools.iter().map(|t| t.remote_name.as_str()).collect();
         assert_eq!(order, vec!["alpha_tool", "beta_tool", "charlie_tool", "Zeta_tool"], "ordered as you read them, not by letter case");
+    }
+
+    /// Item 8 (§41.2 rule 1, Matt's Q6): only the first 40 characters of
+    /// the slug go into a tool's name. Red on the old code: the whole slug went
+    /// in and the cut at 64 ate the tool's own name.
+    #[test]
+    fn a_long_slug_leaves_room_for_the_tool_name() {
+        let slug = "a".repeat(70);
+        let a = base_pane_name(&slug, "list_projects");
+        let b = base_pane_name(&slug, "create_project");
+        assert_eq!(a, format!("{}__list_projects", "a".repeat(40)));
+        assert_eq!(b, format!("{}__create_project", "a".repeat(40)));
+        assert_ne!(a, b);
+        assert!(a.chars().count() <= PANE_NAME_MAX_CHARS);
+    }
+
+    /// Item 8: a slug of 40 characters or fewer, and the 64-character cut
+    /// on the whole name, behave as before.
+    #[test]
+    fn a_short_slug_and_a_long_tool_name_are_named_as_before() {
+        assert_eq!(base_pane_name("linear", "save_issue"), "linear__save_issue");
+        assert_eq!(base_pane_name(&"b".repeat(40), "t"), format!("{}__t", "b".repeat(40)));
+        let long_tool = "t".repeat(80);
+        let name = base_pane_name(&"b".repeat(40), &long_tool);
+        assert_eq!(name.chars().count(), PANE_NAME_MAX_CHARS);
+        assert!(name.starts_with(&format!("{}__", "b".repeat(40))));
+    }
+
+    /// Item 8: characters outside `A-Za-z0-9_-` become `_`, a slug letter
+    /// that is not ASCII counts as one of the 40 characters.
+    #[test]
+    fn a_slug_with_letters_outside_ascii_counts_characters_not_bytes() {
+        let slug = "é".repeat(50);
+        let name = base_pane_name(&slug, "x");
+        assert_eq!(name, format!("{}__x", "_".repeat(40)));
+    }
+
+    /// Item 8 and rule 4: a new tool on a long-slug connection gets the
+    /// capped name, and a name already stored is never changed.
+    #[test]
+    fn a_stored_name_is_never_changed_and_a_new_tool_gets_the_capped_name() {
+        let conn = setup_db();
+        let long_name = "x".repeat(70);
+        insert_connection(&conn, "c1", &long_name, "https://long.test", "connected");
+        let slug = slug_for(&long_name);
+        let old_style: String = format!("{}__list_projects", slug).chars().take(64).collect();
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, content_hash)
+             VALUES ('c1', 'list_projects', ?1, 'A tool', '{}', 'reads', 'service', 'h')",
+            params![old_style],
+        )
+        .unwrap();
+        write_discovered_tools(&conn, "c1", &[sample_tool("list_projects", Label::Reads), sample_tool("create_project", Label::Acts)], false, None).unwrap();
+        let stored = |remote: &str| -> String { conn.query_row("SELECT pane_name FROM connection_tools WHERE remote_name = ?1", params![remote], |r| r.get(0)).unwrap() };
+        assert_eq!(stored("list_projects"), old_style, "an existing stored name must not change");
+        assert_eq!(stored("create_project"), format!("{}__create_project", "x".repeat(40)));
+    }
+
+    /// Item 8 and rule 5: a legacy bare row is renamed to the capped name,
+    /// and a row stored under the old uncapped rule keeps its name.
+    #[test]
+    fn a_legacy_bare_row_gets_the_capped_name_and_an_old_uncapped_row_keeps_its_own() {
+        let conn = setup_db();
+        let long_name = "y".repeat(70);
+        insert_connection(&conn, "c1", &long_name, "https://long2.test", "connected");
+        let slug = slug_for(&long_name);
+        let old_style: String = format!("{}__create_project", slug).chars().take(64).collect();
+        for (remote, stored) in [("list_projects", "list_projects"), ("create_project", old_style.as_str())] {
+            conn.execute(
+                "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, content_hash)
+                 VALUES ('c1', ?1, ?2, 'A tool', '{}', 'reads', 'service', 'h')",
+                params![remote, stored],
+            )
+            .unwrap();
+        }
+        write_discovered_tools(&conn, "c1", &[sample_tool("list_projects", Label::Reads), sample_tool("create_project", Label::Reads)], false, None).unwrap();
+        let stored = |remote: &str| -> String { conn.query_row("SELECT pane_name FROM connection_tools WHERE remote_name = ?1", params![remote], |r| r.get(0)).unwrap() };
+        assert_eq!(stored("list_projects"), format!("{}__list_projects", "y".repeat(40)));
+        assert_eq!(stored("create_project"), old_style);
     }
 
     // ── §41.5 v21, #811 PR B2: a failed local save keeps its own class ──────
