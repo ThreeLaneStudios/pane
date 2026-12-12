@@ -309,17 +309,35 @@ const NO_SAVED_KEY_LINE: &str = "This computer has no saved key for this connect
 /// codebase (`resolve_callable_tool`'s dispatch-time query included) sees
 /// the same corrected truth, not a value only the list screen happens to
 /// override in memory.
+///
+/// §41.5 (Matt's Q11, #817): no step here ever fails the list. A failed
+/// step is logged by class and the list still loads, so this returns
+/// `Ok(())` in every case.
 fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
-    let candidates: Vec<String> = conn
-        .prepare(
-            "SELECT c.id FROM connections c JOIN secrets s ON s.connection_id = c.id
-             WHERE c.auth_type = 'api_key' AND c.status = 'connected'",
-        )
-        .map_err(|e| format!("reconcile_missing_keychain_entries: prepare failed: {}", e))?
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| format!("reconcile_missing_keychain_entries: query failed: {}", e))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("reconcile_missing_keychain_entries: collect failed: {}", e))?;
+    let skipped = |class: &str| eprintln!("[CONNECTIONS] reconcile_missing_keychain_entries: could not check saved keys, class={}, statuses left as they are", class);
+    let mut stmt = match conn.prepare(
+        "SELECT c.id FROM connections c JOIN secrets s ON s.connection_id = c.id
+         WHERE c.auth_type = 'api_key' AND c.status = 'connected'",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => {
+            skipped("prepare_failed");
+            return Ok(());
+        }
+    };
+    let candidates: Vec<String> = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+        Ok(rows) => match rows.collect::<Result<Vec<_>, _>>() {
+            Ok(ids) => ids,
+            Err(_) => {
+                skipped("collect_failed");
+                return Ok(());
+            }
+        },
+        Err(_) => {
+            skipped("query_failed");
+            return Ok(());
+        }
+    };
     for connection_id in candidates {
         let keychain_entry_present = match crate::secrets::value_for_connection(conn, &connection_id) {
             Ok(value) => value.is_some(),
@@ -331,11 +349,16 @@ fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
             }
         };
         if !keychain_entry_present {
-            conn.execute(
-                "UPDATE connections SET status = 'needs_reauth', last_error = ?2, updated_at = datetime('now') WHERE id = ?1",
-                params![connection_id, NO_SAVED_KEY_LINE],
-            )
-            .map_err(|e| format!("reconcile_missing_keychain_entries: update failed: {}", e))?;
+            eprintln!("[CONNECTIONS] reconcile_missing_keychain_entries: no saved key for {}, setting status=needs_reauth", connection_id);
+            if conn
+                .execute(
+                    "UPDATE connections SET status = 'needs_reauth', last_error = ?2, updated_at = datetime('now') WHERE id = ?1",
+                    params![connection_id, NO_SAVED_KEY_LINE],
+                )
+                .is_err()
+            {
+                eprintln!("[CONNECTIONS] reconcile_missing_keychain_entries: could not store status=needs_reauth for {}, class=update_failed, status left as it is", connection_id);
+            }
         }
     }
     Ok(())
@@ -1691,7 +1714,10 @@ fn record_local_failure(db: &DbState, connection_id: &str, name: &str, failure: 
 /// rekey. The caller must not hold the database lock.
 fn local_failure_summary(db: &DbState, connection_id: &str, name: &str, failure: LocalFailure, detail: Option<&str>) -> Result<ConnectionSummary, String> {
     record_local_failure(db, connection_id, name, failure, detail)?;
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    let conn = db.0.lock().map_err(|_| {
+        eprintln!("[CONNECTIONS] local_failure_summary: status=error is stored for {} but the row could not be read back, class=db_lock", connection_id);
+        failure.user_message(name)
+    })?;
     connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
 }
 
@@ -1724,6 +1750,24 @@ fn signed_in_summary(db: &DbState, context: &str, connection_id: &str, name: &st
 fn nothing_saved_line(context: &str, name: &str, detail: &str) -> String {
     eprintln!("[CONNECTIONS] {}: could not save {} on this computer, class=local_save_failed, nothing kept: {}", context, name, detail);
     format!("Pane couldn't save {} on this computer. Nothing was saved. Try again.", name)
+}
+
+/// §41.5 (Matt's Q11, #817): Test could not read the connection before its
+/// name was known, or could not save a failed request's result.
+const TEST_UNREADABLE_LINE: &str = "Pane couldn't read this connection on this computer. Press Test again to try once more.";
+/// §41.5 (Matt's Q11, #817): a new key, before the connection's name was known.
+const REKEY_UNREADABLE_LINE: &str = "Pane couldn't read this connection on this computer. Nothing was saved. Try again.";
+
+/// Logs a class (never the error's text) and returns `line`, one of the
+/// two Q11 lines. Nothing is written.
+fn connection_unreadable_line(context: &str, connection_id: &str, line: &str) -> String {
+    eprintln!("[CONNECTIONS] {}: could not read the database for {}, class=db_lock, nothing changed", context, connection_id);
+    line.to_string()
+}
+
+/// §41.5 (Matt's Q10, #817): Test on a sign-in connection with no saved sign-in.
+fn no_sign_in_line(name: &str) -> String {
+    format!("{} has no sign-in on this computer. Press Sign in again.", name)
 }
 
 /// What tool discovery right after a sign-in came to.
@@ -2410,7 +2454,7 @@ where
 {
     let connection_id = connection_id.to_string();
     let (url, name, auth_type, bearer_key) = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        let conn = db.0.lock().map_err(|_| connection_unreadable_line("connection_test", &connection_id, TEST_UNREADABLE_LINE))?;
         let (url, name, auth_type): (String, String, String) = conn
             .query_row("SELECT url, name, auth_type FROM connections WHERE id = ?1", params![connection_id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -2421,17 +2465,19 @@ where
         // `secret_<id>` account string itself.
         // §41.5 (#817 item 11): an `api_key` connection sends no request when
         // its key is absent (the re-enter line, `needs_reauth`) or cannot be
-        // read (the Q5 line, `error`). No error text is logged.
+        // read (the Q5 line, `error`). No error text is logged. A sign-in
+        // connection with no saved sign-in sends none either (Matt's Q10).
         let bearer_key = match crate::secrets::value_for_connection(&conn, &connection_id) {
-            Ok(None) if auth_type == "api_key" => {
-                eprintln!("[CONNECTIONS] connection_test: no saved key for {}, no request sent, setting status=needs_reauth", connection_id);
+            Ok(None) if auth_type == "api_key" || auth_type == "oauth" => {
+                let (missing, line) = if auth_type == "oauth" { ("sign-in", no_sign_in_line(&name)) } else { ("key", NO_SAVED_KEY_LINE.to_string()) };
+                eprintln!("[CONNECTIONS] connection_test: no saved {} for {}, no request sent, setting status=needs_reauth", missing, connection_id);
                 conn.execute(
                     "UPDATE connections SET status = 'needs_reauth', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
-                    params![NO_SAVED_KEY_LINE, connection_id],
+                    params![line, connection_id],
                 )
                 .map_err(|e| {
                     eprintln!("[CONNECTIONS] connection_test: could not store status=needs_reauth for {}, class=local_save_failed: {}", connection_id, e);
-                    NO_SAVED_KEY_LINE.to_string()
+                    line.clone()
                 })?;
                 return connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary);
             }
@@ -2447,8 +2493,14 @@ where
 
     match discover(url.clone(), bearer_key.clone()).await {
         Ok(discovery) => {
+            // §41.5 (Matt's Q11, #817): a lock that fails after a good
+            // discovery reuses the tool-list line. Nothing can be written.
+            let lock_failed = |step: &str| {
+                eprintln!("[CONNECTIONS] connection_test: could not reach the database for {} after a good discovery, step={}, class=db_lock", connection_id, step);
+                LocalFailure::tool_list_not_saved_for(&auth_type).user_message(&name)
+            };
             let all_changed = {
-                let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+                let conn = db.0.lock().map_err(|_| lock_failed("store"))?;
                 // One write (§41.6 Refresh, v21): tools, protocol_version,
                 // and the promote commit together or not at all.
                 let stored = store_discovered_tools(
@@ -2490,20 +2542,22 @@ where
             if let Err(e) = mcp_oauth::recheck_endpoints_at_test(db, oauth_refresh, &connection_id, &name, &url).await {
                 eprintln!("[CONNECTIONS] connection_test: ruling 9 re-discovery check failed for {}: {}", connection_id, e);
             }
-            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            let conn = db.0.lock().map_err(|_| lock_failed("read_back"))?;
             connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
         }
         Err(e) => {
-            let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
             let status = if matches!(e, ConnectError::KeyRejected) { "needs_reauth" } else { "error" };
             eprintln!("[CONNECTIONS] connection_test: test failed for {}, class={}, setting status={}", connection_id, e.log_class(), status);
+            // §41.5 (Matt's ruling on the PR 0b gap, #817): a result that
+            // cannot be saved locally shows the Q11 Test line.
+            let conn = db.0.lock().map_err(|_| connection_unreadable_line("connection_test", &connection_id, TEST_UNREADABLE_LINE))?;
             conn.execute(
                 "UPDATE connections SET status = ?1, last_error = ?2, updated_at = datetime('now') WHERE id = ?3",
                 params![status, e.user_message(&name), connection_id],
             )
             .map_err(|db_err| {
                 eprintln!("[CONNECTIONS] connection_test: could not store status={} for {}, class=local_save_failed: {}", status, connection_id, db_err);
-                e.user_message(&name)
+                TEST_UNREADABLE_LINE.to_string()
             })?;
             connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary)
         }
@@ -2527,7 +2581,7 @@ where
         return Err("A key must be at least 8 characters.".to_string());
     }
     let (url, name, origin) = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        let conn = db.0.lock().map_err(|_| connection_unreadable_line("connection_rebind_key", &connection_id, REKEY_UNREADABLE_LINE))?;
         conn.query_row(
             "SELECT url, name, origin FROM connections WHERE id = ?1",
             params![connection_id],
@@ -2540,14 +2594,15 @@ where
     let discovery = discover(url, Some(trimmed.clone())).await.map_err(|e| e.user_message(&name))?;
 
     let conn = db.0.lock().map_err(|e| nothing_saved_line("connection_rebind_key", &name, &e.to_string()))?;
-    if let Err(e) = crate::secrets::rebind_key_for_connection(&conn, &connection_id, &name, &origin, &trimmed) {
-        // §41.5 (#817): "Your key is still saved" only when the new key is.
-        let new_key_saved = matches!(crate::secrets::value_for_connection(&conn, &connection_id), Ok(Some(saved)) if saved == trimmed);
-        if !new_key_saved {
-            return Err(nothing_saved_line("connection_rebind_key", &name, &e));
+    // §41.5 (Matt's Q12, #817): "Your key is still saved" only when the
+    // typed result says the new key is in the keychain.
+    match crate::secrets::rebind_key_for_connection(&conn, &connection_id, &name, &origin, &trimmed) {
+        Ok(()) => {}
+        Err(crate::secrets::RebindKeyError::NotSaved(detail)) => return Err(nothing_saved_line("connection_rebind_key", &name, &detail)),
+        Err(crate::secrets::RebindKeyError::KeySaved(detail)) => {
+            drop(conn);
+            return local_failure_summary(db, &connection_id, &name, LocalFailure::KeyToolListNotSaved, Some(&detail));
         }
-        drop(conn);
-        return local_failure_summary(db, &connection_id, &name, LocalFailure::KeyToolListNotSaved, Some(&e));
     }
     // One write (§41.6 Refresh, v21): tools, protocol_version, and the
     // promote commit together or not at all.
@@ -2589,6 +2644,7 @@ pub async fn connection_rebind_key(
     db: State<'_, DbState>,
     runtime: State<'_, ConnectionRuntimeState>,
 ) -> Result<ConnectionSummary, String> {
+    eprintln!("[CONNECTIONS] connection_rebind_key called with: connection_id={}", connection_id);
     connection_rebind_key_via(db.inner(), runtime.inner(), &connection_id, &value, |addr: String, bearer: Option<String>| async move {
         mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await
     })
@@ -7570,5 +7626,159 @@ mod tests {
             .await;
             assert_eq!(result, Err(W1.to_string()), "{}", error);
         }
+    }
+
+    // ── #817 PR 6 (items 1, 5, 6, and 7). Q10 and Q11 are Matt's lines. ──
+
+    const TEST_UNREADABLE: &str = "Pane couldn't read this connection on this computer. Press Test again to try once more.";
+    const REKEY_UNREADABLE: &str = "Pane couldn't read this connection on this computer. Nothing was saved. Try again.";
+
+    /// Item 1. Red on 2e9f5ad: the command logged nothing at its start.
+    #[test]
+    fn connection_rebind_key_logs_its_start_with_the_id_and_never_the_key() {
+        let src = production_text_collapsed(include_str!("mcp_connections.rs"));
+        // The body runs from past this header to the next item's ` fn `, so
+        // the search cannot stop on the ` fn ` inside `pub async fn` itself.
+        let header = "pub async fn connection_rebind_key(";
+        let start = src.find(header).expect("connection_rebind_key not found") + header.len();
+        let body = &src[start..];
+        let body = &body[..body.find(" fn ").unwrap_or(body.len())];
+        assert!(body.contains("connection_rebind_key_via("), "the scan must cover the command's body: {}", body);
+        assert!(
+            body.contains("eprintln!(\"[CONNECTIONS] connection_rebind_key called with: connection_id={}\", connection_id);"),
+            "connection_rebind_key must log its start with the id"
+        );
+        for args in body.split("eprintln!(").skip(1).map(|rest| rest.split(");").next().unwrap_or("")) {
+            assert!(!args.contains("value"), "a log line in connection_rebind_key must not carry the key: {}", args);
+        }
+    }
+
+    async fn test_c1<F>(db: &DbState, discover: F) -> Result<ConnectionSummary, String>
+    where
+        F: FnOnce(String, Option<String>) -> std::future::Ready<Result<mcp_transport::DiscoveryResult, ConnectError>>,
+    {
+        connection_test_via(db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", discover).await
+    }
+
+    /// Item 6 (Matt's Q10). Red on 2e9f5ad: discovery ran with no credential.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_test_a_sign_in_connection_with_no_sign_in_sends_no_request_and_needs_reauth() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.example.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        let db = DbState::new(conn);
+
+        let summary = test_c1(&db, |_addr: String, _bearer: Option<String>| panic!("no request may be sent without a sign-in"))
+            .await
+            .expect("a missing sign-in is reported on the row");
+
+        let line = "Riverside has no sign-in on this computer. Press Sign in again.";
+        assert_eq!(summary.status, "needs_reauth");
+        assert_eq!(summary.last_error.as_deref(), Some(line));
+        assert_eq!(status_and_reason(&db, "c1"), ("needs_reauth".to_string(), Some(line.to_string())));
+    }
+
+    /// Item 7 (Matt's Q11), the first lookup. Red on 2e9f5ad: "DB lock error: ...".
+    #[tokio::test]
+    async fn connection_test_and_rekey_with_an_unreadable_connection_return_only_the_q11_lines() {
+        let db = DbState::new(linear_row("api_key", None));
+        poison_db(&db);
+        let test = test_c1(&db, |_addr: String, _bearer: Option<String>| panic!("no request before the connection is read")).await;
+        assert_eq!(test.map(|s| s.status), Err(TEST_UNREADABLE.to_string()));
+        let rekey = connection_rebind_key_via(&db, &ConnectionRuntimeState::default(), "c1", "lin_api_new_key_456", |_addr: String, _bearer: Option<String>| async {
+            panic!("no request before the connection is read")
+        })
+        .await;
+        assert_eq!(rekey.map(|s| s.status), Err(REKEY_UNREADABLE.to_string()));
+    }
+
+    /// Item 7 (Matt's Q11), the lock after a good discovery reuses the
+    /// tool-list line. Red on 2e9f5ad: "DB lock error: ...".
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_test_a_lock_failure_after_a_good_discovery_returns_the_tool_list_line() {
+        let _kc = KeychainGuard::set();
+        let db = DbState::new(linear_row("api_key", Some("lin_api_exampleexample")));
+        let result = test_c1(&db, |_addr: String, _bearer: Option<String>| {
+            poison_db(&db);
+            std::future::ready(Ok(linear_discovery()))
+        })
+        .await;
+        assert_eq!(result.map(|s| s.status), Err(KEY_TOOL_LIST_NOT_SAVED_LINEAR.to_string()));
+    }
+
+    /// Item 7 (Matt's ruling on the PR 0b gap): the request failed, then its
+    /// result could not be saved. Red on 2e9f5ad: "DB lock error: ..." for
+    /// the lock, and the service's line (status not saved) for the write.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_test_a_failed_request_whose_result_cannot_be_saved_returns_the_q11_test_line() {
+        let _kc = KeychainGuard::set();
+        let db = DbState::new(linear_row("api_key", Some("lin_api_exampleexample")));
+        let locked = test_c1(&db, |_addr: String, _bearer: Option<String>| {
+            poison_db(&db);
+            std::future::ready(Err(ConnectError::Unreachable))
+        })
+        .await;
+        assert_eq!(locked.map(|s| s.status), Err(TEST_UNREADABLE.to_string()));
+
+        let conn = linear_row("api_key", Some("lin_api_exampleexample"));
+        conn.execute_batch("CREATE TRIGGER abort_status BEFORE UPDATE OF status ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let db = DbState::new(conn);
+        let unsaved = test_c1(&db, |_addr: String, _bearer: Option<String>| std::future::ready(Err(ConnectError::Unreachable))).await;
+        assert_eq!(unsaved.map(|s| s.status), Err(TEST_UNREADABLE.to_string()));
+        assert_eq!(status_and_reason(&db, "c1"), ("connected".to_string(), None));
+    }
+
+    /// Item 5 (Matt's Q12). The new key is in the keychain, the `secrets`
+    /// row touch fails, and the key cannot be read back. Red on 2e9f5ad:
+    /// "Nothing was saved", read off a failed read-back.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_rebind_key_a_saved_key_whose_row_touch_fails_says_the_key_is_still_saved() {
+        let _kc = KeychainGuard::set_with(Box::new(UnreadableAfterStoreKeychain(std::sync::Mutex::new(HashMap::new()))));
+        let conn = linear_row("api_key", Some("lin_api_old_key_123"));
+        conn.execute_batch("CREATE TRIGGER abort_secret_touch BEFORE UPDATE ON secrets BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let db = DbState::new(conn);
+
+        let summary = connection_rebind_key_via(&db, &ConnectionRuntimeState::default(), "c1", "lin_api_new_key_456", |_addr: String, _bearer: Option<String>| async {
+            Ok(linear_discovery())
+        })
+        .await
+        .expect("the new key is in the keychain, so the failure is reported on the row");
+
+        assert_eq!(summary.status, "error");
+        assert_eq!(summary.last_error.as_deref(), Some(KEY_TOOL_LIST_NOT_SAVED_LINEAR));
+        assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(KEY_TOOL_LIST_NOT_SAVED_LINEAR.to_string())));
+    }
+
+    /// Item 7 (Matt's Q11), reconcile. Red on 2e9f5ad: the failed update
+    /// failed the whole list with its raw text.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn connections_list_loads_when_the_reconcile_update_fails() {
+        use tauri::Manager;
+        let _kc = KeychainGuard::set();
+        let conn = linear_row("api_key", Some("lin_api_exampleexample"));
+        crate::secrets::test_delete_keychain_entry_for("sec-1");
+        conn.execute_batch("CREATE TRIGGER abort_status BEFORE UPDATE OF status ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app.manage(ConnectionRuntimeState::default());
+
+        let rows = connections_list(app.state::<DbState>(), app.state::<ConnectionRuntimeState>()).expect("a failed reconcile step must not fail the list");
+
+        assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.status.as_str())).collect::<Vec<_>>(), vec![("c1", "connected")]);
+    }
+
+    /// Item 7 (Matt's Q11), reconcile's query. Red on 2e9f5ad:
+    /// `Err("reconcile_missing_keychain_entries: prepare failed: ...")`.
+    #[test]
+    fn reconcile_a_failed_prepare_does_not_fail() {
+        let conn = setup_db();
+        conn.execute_batch("DROP TABLE secrets;").unwrap();
+        assert_eq!(reconcile_missing_keychain_entries(&conn), Ok(()));
     }
 }
