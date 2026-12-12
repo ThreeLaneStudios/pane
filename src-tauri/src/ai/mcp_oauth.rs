@@ -4466,6 +4466,14 @@ mod tests {
         let db = sign_in_db();
         db.0.lock().unwrap().execute_batch("DROP TABLE secrets; DROP TABLE connections").unwrap();
         rows.push(("registration save, new connection", finish_new_with(&db, cimd_outcome()).await, W1_START));
+        let db = sign_in_db();
+        let garble = format!(
+            "CREATE TRIGGER garble_oauth_meta AFTER UPDATE OF oauth_meta ON connections \
+             BEGIN UPDATE connections SET oauth_meta = 'not json {}' WHERE id = NEW.id; END;",
+            SIGN_IN_SENTINEL
+        );
+        db.0.lock().unwrap().execute_batch(&garble).unwrap();
+        rows.push(("oauth_meta read-back, new connection", finish_new_with(&db, cimd_outcome()).await, W1_START));
         let pasted = ClientRegistrationOutcome::Pasted(ClientRegistration { client_id: "pane-client-1".to_string(), client_secret: None });
         rows.push(("unexpected pasted outcome", finish_new_with(&sign_in_db(), pasted).await, W1_START));
 
