@@ -139,6 +139,9 @@ pub struct ConnectionSummary {
     /// answered but its tool list could not be read. The screens branch on
     /// this, never on the text of `last_error`.
     pub tool_list_unreadable: bool,
+    /// #817 item 12: flags read from the stored reason, never from text on screen.
+    pub saved_sign_in_unreadable: bool,
+    pub tool_list_not_saved: bool,
     /// §41.8, build PR 4b (#553): the "Background jobs may act here" switch.
     /// Off by default; only `set_jobs_may_act` ever changes it.
     pub jobs_may_act: bool,
@@ -581,6 +584,8 @@ fn connections_list_impl(
                 oauth_signed_in_at: row.get(13)?,
                 oauth_expires_at: None,
                 tool_list_unreadable: false,
+                saved_sign_in_unreadable: false,
+                tool_list_not_saved: false,
                 jobs_may_act: row.get::<_, i64>(14)? == 1,
             })
         })
@@ -591,8 +596,8 @@ fn connections_list_impl(
         .into_iter()
         .filter(|r| !in_progress.contains(&r.id)) // Ruling 2: hidden while a live sign-in is in progress
         .map(|mut r| {
-            r.tool_list_unreadable = r.status == "error"
-                && r.last_error.as_deref() == Some(mcp_transport::ConnectError::ToolListUnreadable.user_message(&r.name).as_str());
+            (r.saved_sign_in_unreadable, r.tool_list_not_saved, r.tool_list_unreadable) =
+                reason_flags(&r.name, &r.auth_type, &r.status, r.last_error.as_deref());
             if let Some(counts) = changed_counts {
                 r.changed_tool_count = *counts.get(&r.id).unwrap_or(&0) as i64;
             }
@@ -701,7 +706,7 @@ fn connection_detail_impl(
     let mut stmt = conn
         .prepare(
             "SELECT remote_name, pane_name, description, label, label_source, enabled
-             FROM connection_tools WHERE connection_id = ?1 ORDER BY pane_name",
+             FROM connection_tools WHERE connection_id = ?1 ORDER BY remote_name COLLATE NOCASE, remote_name",
         )
         .map_err(|e| format!("connection_detail: prepare tools failed: {}", e))?;
     let tools = stmt
@@ -1787,6 +1792,133 @@ fn connection_unreadable_line(context: &str, connection_id: &str, line: &str) ->
     line.to_string()
 }
 
+/// Every reason Pane stores in `last_error` that names the connection
+/// (#817 items 12 and 13). `named_reasons` is the one list: rename and the
+/// summary's flags both read it, so neither can drift from what is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedReason {
+    KeyRejected,
+    ToolListUnreadable,
+    RefusedAfterSignIn,
+    ToolListNotSaved,
+    KeyToolListNotSaved,
+    KeylessToolListNotSaved,
+    SavedSignInUnreadable,
+    SavedKeyUnreadable,
+    NoSignIn,
+    /// Stored by `apply_refresh_failure` (`mcp_oauth.rs`); a test compares.
+    RefreshEndpointsChanged,
+    RefreshTokenSaveFailed,
+    RefreshStoppedAccepting,
+    /// Stored by `connection_reauth_oauth_via` for a failed re-sign-in: the
+    /// text is `SignInError::user_message`. `TokenSaveFailed` is the refresh
+    /// line above; `BrowserCouldNotOpen`, `SetupFailed`, and `ClientIdRejected`
+    /// name nothing.
+    SignInTimedOut,
+    SignInCancelled,
+    SignInRefused,
+    SignInReplyMismatch,
+    SignInFinishFailed,
+}
+
+impl NamedReason {
+    const ALL: [NamedReason; 17] = [
+        NamedReason::KeyRejected,
+        NamedReason::ToolListUnreadable,
+        NamedReason::RefusedAfterSignIn,
+        NamedReason::ToolListNotSaved,
+        NamedReason::KeyToolListNotSaved,
+        NamedReason::KeylessToolListNotSaved,
+        NamedReason::SavedSignInUnreadable,
+        NamedReason::SavedKeyUnreadable,
+        NamedReason::NoSignIn,
+        NamedReason::RefreshEndpointsChanged,
+        NamedReason::RefreshTokenSaveFailed,
+        NamedReason::RefreshStoppedAccepting,
+        NamedReason::SignInTimedOut,
+        NamedReason::SignInCancelled,
+        NamedReason::SignInRefused,
+        NamedReason::SignInReplyMismatch,
+        NamedReason::SignInFinishFailed,
+    ];
+
+    /// The current wording, built by the function that stores it.
+    fn text(self, name: &str) -> String {
+        match self {
+            NamedReason::KeyRejected => mcp_transport::ConnectError::KeyRejected.user_message(name),
+            NamedReason::ToolListUnreadable => mcp_transport::ConnectError::ToolListUnreadable.user_message(name),
+            NamedReason::RefusedAfterSignIn => refused_after_sign_in_message(name),
+            NamedReason::ToolListNotSaved => LocalFailure::ToolListNotSaved.user_message(name),
+            NamedReason::KeyToolListNotSaved => LocalFailure::KeyToolListNotSaved.user_message(name),
+            NamedReason::KeylessToolListNotSaved => LocalFailure::KeylessToolListNotSaved.user_message(name),
+            NamedReason::SavedSignInUnreadable => LocalFailure::SavedSignInUnreadable.user_message(name),
+            NamedReason::SavedKeyUnreadable => LocalFailure::SavedKeyUnreadable.user_message(name),
+            NamedReason::NoSignIn => no_sign_in_line(name),
+            NamedReason::RefreshEndpointsChanged => {
+                format!("{}'s sign-in pages changed since you connected. Sign in again to confirm.", name)
+            }
+            NamedReason::RefreshTokenSaveFailed => {
+                format!("{} accepted your sign-in, but Pane couldn't save it to your system keychain. Sign in again.", name)
+            }
+            NamedReason::RefreshStoppedAccepting => format!("{} stopped accepting your sign-in.", name),
+            NamedReason::SignInTimedOut => mcp_oauth::SignInError::TimedOut.user_message(name),
+            NamedReason::SignInCancelled => mcp_oauth::SignInError::Cancelled.user_message(name),
+            NamedReason::SignInRefused => mcp_oauth::SignInError::Refused(String::new()).user_message(name),
+            NamedReason::SignInReplyMismatch => mcp_oauth::SignInError::ReplyMismatch.user_message(name),
+            NamedReason::SignInFinishFailed => mcp_oauth::SignInError::FinishFailed.user_message(name),
+        }
+    }
+
+    /// Wordings older builds stored; rename moves them to `text`.
+    fn old_texts(self, name: &str) -> Vec<String> {
+        match self {
+            NamedReason::SavedSignInUnreadable => vec![format!(
+                "{} signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.",
+                name
+            )],
+            NamedReason::ToolListNotSaved => vec![format!(
+                "{} signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.",
+                name
+            )],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Every stored reason that names the connection `name`, current and old wordings.
+fn named_reasons(name: &str) -> Vec<(NamedReason, String)> {
+    let mut out = Vec::new();
+    for reason in NamedReason::ALL {
+        out.push((reason, reason.text(name)));
+        for old in reason.old_texts(name) {
+            out.push((reason, old));
+        }
+    }
+    out
+}
+
+/// Which name-bearing reason `last_error` is, if any.
+fn reason_kind(name: &str, last_error: Option<&str>) -> Option<NamedReason> {
+    let stored = last_error?;
+    named_reasons(name).into_iter().find(|(_, text)| text == stored).map(|(kind, _)| kind)
+}
+
+/// The summary flags read from the stored reason (#817 item 12): saved sign-in
+/// unreadable, tool list not saved, tool list unreadable. Screens never compare text.
+fn reason_flags(name: &str, auth_type: &str, status: &str, last_error: Option<&str>) -> (bool, bool, bool) {
+    if status != "error" {
+        return (false, false, false);
+    }
+    match reason_kind(name, last_error) {
+        Some(NamedReason::SavedSignInUnreadable) => (auth_type == "oauth", false, false),
+        Some(NamedReason::ToolListNotSaved) | Some(NamedReason::KeyToolListNotSaved) | Some(NamedReason::KeylessToolListNotSaved) => {
+            (false, true, false)
+        }
+        Some(NamedReason::ToolListUnreadable) => (false, false, true),
+        _ => (false, false, false),
+    }
+}
+
 /// §41.5 (Matt's Q10, #817): Test on a sign-in connection with no saved sign-in.
 fn no_sign_in_line(name: &str) -> String {
     format!("{} has no sign-in on this computer. Press Sign in again.", name)
@@ -2169,20 +2301,17 @@ fn connection_rename_impl(conn: &Connection, connection_id: &str, name: &str) ->
     if name_taken(conn, &name, Some(connection_id))? {
         return Err(format!("A connection named \"{}\" already exists.", name));
     }
-    // #719: the "tool list unreadable" reason names the connection. Carry
-    // it to the new name so the flag, which is derived from that text,
-    // does not silently turn false after a rename. Any other stored
-    // reason is left exactly as it is.
-    let old_name: String = conn
-        .query_row("SELECT name FROM connections WHERE id = ?1", params![connection_id], |r| r.get(0))
+    // #719, #817 item 13: any stored reason that names the connection moves to
+    // the new name (`named_reasons`); every other reason is left as it is.
+    let (old_name, old_reason): (String, Option<String>) = conn
+        .query_row("SELECT name, last_error FROM connections WHERE id = ?1", params![connection_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|_| "Connection not found.".to_string())?;
-    let old_reason = mcp_transport::ConnectError::ToolListUnreadable.user_message(&old_name);
-    let new_reason = mcp_transport::ConnectError::ToolListUnreadable.user_message(&name);
+    let new_reason = reason_kind(&old_name, old_reason.as_deref()).map(|kind| kind.text(&name));
     conn.execute(
         "UPDATE connections SET name = ?1,
-             last_error = CASE WHEN last_error = ?2 THEN ?3 ELSE last_error END,
-             updated_at = datetime('now') WHERE id = ?4",
-        params![name, old_reason, new_reason, connection_id],
+             last_error = COALESCE(?2, last_error),
+             updated_at = datetime('now') WHERE id = ?3",
+        params![name, new_reason, connection_id],
     )
     .map_err(|e| format!("connection_rename: update failed: {}", e))?;
     Ok(())
@@ -6745,6 +6874,314 @@ mod tests {
         let rows = connections_list_impl(&conn, None, &HashSet::new()).unwrap();
         assert_eq!(rows[0].last_error.as_deref(), Some("Pane couldn't reach this address."));
         assert!(!rows[0].tool_list_unreadable);
+    }
+
+    // ── #817 PR 5: reason flags, rename, tool naming, tool order ────────────
+
+    /// A stored reason that names a connection, `text` built by the code that
+    /// stores it. `current` is what rename leaves (old wording becomes current).
+    /// `flags` is (saved_sign_in_unreadable, tool_list_not_saved, tool_list_unreadable).
+    struct Stored {
+        label: &'static str,
+        auth: &'static str,
+        status: &'static str,
+        text: String,
+        current: String,
+        flags: (bool, bool, bool),
+    }
+
+    fn stored_by_refresh(name: &str, reason: crate::ai::mcp_oauth::RefreshFailureReason) -> String {
+        let db = DbState::new({
+            let conn = Connection::open_in_memory().unwrap();
+            crate::migrations::run_migrations(&conn).unwrap();
+            conn
+        });
+        db.0.lock().unwrap().execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status, created_at, updated_at)
+             VALUES ('r1', ?1, 'r1', 'mcp_http', 'https://x.test', 'https://x.test', 'oauth', 'connected', datetime('now'), datetime('now'))",
+            params![name],
+        )
+        .unwrap();
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let failure = crate::ai::mcp_oauth::RefreshFailure { reason, detail: String::new() };
+        crate::ai::mcp_oauth::apply_refresh_failure(app.handle(), &db, "r1", name, &failure);
+        let stored: String = db.0.lock().unwrap().query_row("SELECT last_error FROM connections WHERE id = 'r1'", [], |r| r.get(0)).unwrap();
+        stored
+    }
+
+    /// Every reason the code stores that names the connection. Needs the
+    /// keychain override (the refresh code reads it).
+    fn stored_reasons_naming(name: &str) -> Vec<Stored> {
+        use crate::ai::mcp_oauth::{RefreshFailureReason as R, SignInError};
+        use mcp_transport::ConnectError as E;
+        let st = |label, auth, status, text: String, flags| Stored { label, auth, status, current: text.clone(), text, flags };
+        let none = (false, false, false);
+        let mut out = vec![
+            st("key_rejected", "api_key", "error", E::KeyRejected.user_message(name), none),
+            st("tool_list_unreadable", "oauth", "error", E::ToolListUnreadable.user_message(name), (false, false, true)),
+            st("refused_after_sign_in", "oauth", "error", refused_after_sign_in_message(name), none),
+            st("tool_list_not_saved", "oauth", "error", LocalFailure::ToolListNotSaved.user_message(name), (false, true, false)),
+            st("key_tool_list_not_saved", "api_key", "error", LocalFailure::KeyToolListNotSaved.user_message(name), (false, true, false)),
+            st("keyless_tool_list_not_saved", "none", "error", LocalFailure::KeylessToolListNotSaved.user_message(name), (false, true, false)),
+            st("saved_sign_in_unreadable", "oauth", "error", LocalFailure::SavedSignInUnreadable.user_message(name), (true, false, false)),
+            st("saved_key_unreadable", "api_key", "error", LocalFailure::SavedKeyUnreadable.user_message(name), none),
+            st("no_sign_in", "oauth", "needs_reauth", no_sign_in_line(name), none),
+            st("refresh_endpoints_changed", "oauth", "needs_reauth", stored_by_refresh(name, R::EndpointsChanged), none),
+            st("refresh_storage_failed", "oauth", "needs_reauth", stored_by_refresh(name, R::StorageFailed), none),
+            st("refresh_rejected", "oauth", "needs_reauth", stored_by_refresh(name, R::Rejected), none),
+        ];
+        // `connection_reauth_oauth_via` stores `SignInError::user_message` for a failed re-sign-in.
+        for (label, e) in [
+            ("sign_in_timed_out", SignInError::TimedOut),
+            ("sign_in_cancelled", SignInError::Cancelled),
+            ("sign_in_refused", SignInError::Refused("access_denied".to_string())),
+            ("sign_in_reply_mismatch", SignInError::ReplyMismatch),
+            ("sign_in_finish_failed", SignInError::FinishFailed),
+        ] {
+            out.push(st(label, "oauth", "needs_reauth", e.user_message(name), none));
+        }
+        // What 1.0.96 stored before the wording changed (#817, #841).
+        let mut old = st(
+            "old_saved_sign_in_unreadable",
+            "oauth",
+            "error",
+            format!("{} signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.", name),
+            (true, false, false),
+        );
+        old.current = LocalFailure::SavedSignInUnreadable.user_message(name);
+        out.push(old);
+        let mut old = st(
+            "old_tool_list_not_saved",
+            "oauth",
+            "error",
+            format!("{} signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.", name),
+            (false, true, false),
+        );
+        old.current = LocalFailure::ToolListNotSaved.user_message(name);
+        out.push(old);
+        out
+    }
+
+    fn stored_reasons_not_naming() -> Vec<String> {
+        vec![
+            "Pane couldn't reach this address.".to_string(),
+            NO_SAVED_KEY_LINE.to_string(),
+            TEST_UNREADABLE_LINE.to_string(),
+            mcp_oauth::SignInError::SetupFailed.user_message(""),
+            "Your sign-in ended on Dec 1, 2026.".to_string(),
+            LocalFailure::SavedSignInUnreadable.user_message("Linear"), // names another connection
+        ]
+    }
+
+    /// Each function that stores a reason in `last_error`, with the table
+    /// labels (`stored_reasons_naming`) of the name-bearing reasons it
+    /// stores. The scan below pins the functions; the enforcement test pins
+    /// the labels, so a counted writer cannot be left out of the table.
+    const WRITER_REASON_GROUPS: &[(&str, &[&str])] = &[
+        ("apply_refresh_failure", &["refresh_endpoints_changed", "refresh_storage_failed", "refresh_rejected"]),
+        ("connection_reauth_oauth_via", &["sign_in_timed_out", "sign_in_cancelled", "sign_in_refused", "sign_in_reply_mismatch", "sign_in_finish_failed"]),
+        ("connection_rename_impl", &[]), // carries the reasons above
+        ("connection_test_via", &["no_sign_in", "key_rejected"]),
+        ("reconcile_missing_keychain_entries", &[]), // the no-key line names nothing
+        (
+            "set_error_reason",
+            &[
+                "refused_after_sign_in",
+                "tool_list_unreadable",
+                "tool_list_not_saved",
+                "key_tool_list_not_saved",
+                "keyless_tool_list_not_saved",
+                "saved_sign_in_unreadable",
+                "saved_key_unreadable",
+            ],
+        ),
+        ("recheck_endpoints_at_test", &["refresh_endpoints_changed"]),
+        ("secrets_delete_impl", &[]), // the no-key line names nothing
+    ];
+
+    fn seed_reason(conn: &Connection, name: &str, auth_type: &str, status: &str, reason: &str) {
+        insert_connection(conn, "c1", name, "https://riverside.com", status);
+        conn.execute("UPDATE connections SET auth_type = ?1, last_error = ?2 WHERE id = 'c1'", params![auth_type, reason]).unwrap();
+    }
+
+    /// Items 12 and 13: the flags come from the stored reason on the Rust
+    /// side (current wording and the 1.0.96 wording), and rename moves EVERY
+    /// stored reason that names the connection to the new name, flags
+    /// following. Red on 41eefc2: the two flags did not exist and only
+    /// tool-list-unreadable moved.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn connection_rename_impl_carries_every_stored_reason_that_names_the_connection() {
+        let _kc = KeychainGuard::set();
+        let new_names = stored_reasons_naming("Riverside Studio");
+        let state = |conn: &Connection| {
+            let r = connections_list_impl(conn, None, &HashSet::new()).unwrap().remove(0);
+            (r.last_error.clone(), (r.saved_sign_in_unreadable, r.tool_list_not_saved, r.tool_list_unreadable))
+        };
+        let mut failures = Vec::new();
+        for old in stored_reasons_naming("Riverside") {
+            let new = new_names.iter().find(|n| n.label == old.label).unwrap();
+            let conn = setup_db();
+            seed_reason(&conn, "Riverside", old.auth, old.status, &old.text);
+            if state(&conn).1 != old.flags {
+                failures.push(format!("{}: flags before the rename are wrong", old.label));
+            }
+            connection_rename_impl(&conn, "c1", "Riverside Studio").unwrap();
+            if state(&conn) != (Some(new.current.clone()), new.flags) {
+                failures.push(format!("{}: after the rename {:?}, wanted {:?}", old.label, state(&conn), (&new.current, new.flags)));
+            }
+        }
+        assert!(failures.is_empty(), "rename did not carry: {:#?}", failures);
+    }
+
+    /// Items 12 and 13: a reason that does not name the connection is left
+    /// alone by rename and sets no flag.
+    #[test]
+    fn a_reason_that_does_not_name_the_connection_is_left_alone_and_sets_no_flag() {
+        for text in stored_reasons_not_naming() {
+            let conn = setup_db();
+            seed_reason(&conn, "Riverside", "oauth", "error", &text);
+            let row = &connections_list_impl(&conn, None, &HashSet::new()).unwrap()[0];
+            assert!(!row.saved_sign_in_unreadable && !row.tool_list_not_saved && !row.tool_list_unreadable, "flag set for: {}", text);
+            connection_rename_impl(&conn, "c1", "Riverside Studio").unwrap();
+            let stored: String = conn.query_row("SELECT last_error FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(stored, text, "rename changed a reason that does not name this connection");
+        }
+        // The right text in the wrong state or kind sets no flag.
+        let own = LocalFailure::SavedSignInUnreadable.user_message("Riverside");
+        for (auth, status) in [("oauth", "connected"), ("api_key", "error")] {
+            let conn = setup_db();
+            seed_reason(&conn, "Riverside", auth, status, &own);
+            assert!(!connections_list_impl(&conn, None, &HashSet::new()).unwrap()[0].saved_sign_in_unreadable, "{} {}", auth, status);
+        }
+    }
+
+    /// Item 13, the enforcement: a stored text holds the name "Zed" exactly
+    /// when `named_reasons` lists it, so a name-bearing reason rename would
+    /// not carry fails here. The matches have no wildcard arm: a new
+    /// `LocalFailure`, `ConnectError`, or `RefreshFailureReason` variant
+    /// stops this file compiling until handled. Mutation: drop an entry from
+    /// `NamedReason::ALL`, this reddens.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn rename_carries_exactly_the_stored_reasons_that_name_the_connection() {
+        use crate::ai::mcp_oauth::{RefreshFailureReason as R, SignInError};
+        use mcp_transport::ConnectError as E;
+        let _kc = KeychainGuard::set();
+        let _ = |f: &LocalFailure| match f {
+            LocalFailure::ToolListNotSaved
+            | LocalFailure::SavedSignInUnreadable
+            | LocalFailure::KeyToolListNotSaved
+            | LocalFailure::KeylessToolListNotSaved
+            | LocalFailure::SavedKeyUnreadable => (),
+        };
+        let _ = |e: &E| match e {
+            E::Unreachable | E::TimedOut | E::KeyRejected | E::NotMcp | E::Moved { .. } | E::ToolListUnreadable | E::Other(_) => (),
+        };
+        let _ = |r: &R| match r {
+            R::EndpointsChanged | R::StorageFailed | R::Rejected => (),
+        };
+        let _ = |e: &SignInError| match e {
+            SignInError::TimedOut
+            | SignInError::Cancelled
+            | SignInError::Refused(_)
+            | SignInError::BrowserCouldNotOpen
+            | SignInError::ReplyMismatch
+            | SignInError::SetupFailed
+            | SignInError::FinishFailed
+            | SignInError::TokenSaveFailed
+            | SignInError::ClientIdRejected(_) => (),
+        };
+        let name = "Zed";
+        let mut every: Vec<(String, String)> = stored_reasons_naming(name).into_iter().map(|r| (r.label.to_string(), r.text)).collect();
+        for e in [E::Unreachable, E::TimedOut, E::NotMcp, E::Moved { location: None }, E::Other("other".to_string())] {
+            every.push(("connect_error".to_string(), e.user_message(name)));
+        }
+        // The other `SignInError`s: two name nothing, one is the refresh line already in the table.
+        for e in [SignInError::BrowserCouldNotOpen, SignInError::SetupFailed, SignInError::ClientIdRejected("Paste the client ID.".to_string()), SignInError::TokenSaveFailed] {
+            every.push(("sign_in_other".to_string(), e.user_message(name)));
+        }
+        every.extend(stored_reasons_not_naming().into_iter().map(|t| ("not_naming".to_string(), t)));
+        let listed: Vec<String> = named_reasons(name).into_iter().map(|(_, t)| t).collect();
+        let mut problems = Vec::new();
+        for (label, text) in &every {
+            if text.contains(name) != listed.contains(text) {
+                problems.push(format!("{}: names the connection = {}, listed = {}: {}", label, text.contains(name), listed.contains(text), text));
+            }
+        }
+        for text in listed.iter().filter(|t| !every.iter().any(|(_, e)| e == *t)) {
+            problems.push(format!("listed but nothing stores it: {}", text));
+        }
+        // Every writer's group is in the table, and every table row belongs to a writer.
+        let labels: Vec<&str> = stored_reasons_naming(name).iter().map(|r| r.label).collect();
+        let grouped: Vec<&str> = WRITER_REASON_GROUPS.iter().flat_map(|(_, ls)| ls.iter().copied()).collect();
+        for l in &grouped {
+            if !labels.contains(l) {
+                problems.push(format!("a writer group names a row the table does not have: {}", l));
+            }
+        }
+        for l in labels.iter().filter(|l| !l.starts_with("old_")) {
+            if !grouped.contains(l) {
+                problems.push(format!("table row stored by no counted writer: {}", l));
+            }
+        }
+        assert!(problems.is_empty(), "{:#?}", problems);
+    }
+
+    /// Item 13, the tripwire: the functions that store a reason in
+    /// `last_error` are exactly the ones in `WRITER_REASON_GROUPS` (nine
+    /// statements), and the enforcement test above ties each group to table
+    /// rows. Mutation: add another writer, this reddens.
+    #[test]
+    fn only_the_listed_functions_store_a_reason_in_last_error() {
+        let mut statements = 0;
+        let mut writers: Vec<String> = Vec::new();
+        for src in [include_str!("mcp_connections.rs"), include_str!("mcp_oauth.rs"), include_str!("../secrets.rs")] {
+            let prod = production_text_collapsed(src);
+            let mut at = 0;
+            while let Some(i) = prod[at..].find("UPDATE connections SET ") {
+                let start = at + i;
+                let end = prod[start + 1..].find('"').map_or(prod.len(), |e| start + 1 + e);
+                let stmt = &prod[start..end];
+                if stmt.contains("last_error = ") && !stmt.contains("last_error = NULL") {
+                    statements += 1;
+                    let before = &prod[..start];
+                    let f = before.match_indices("fn ").filter_map(|(f, _)| {
+                        let n: String = before[f + 3..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                        matches!(before[f + 3 + n.len()..].chars().next(), Some('(') | Some('<')).then_some(n)
+                    });
+                    writers.push(f.last().unwrap_or_default());
+                }
+                at = end;
+            }
+        }
+        writers.sort();
+        writers.dedup();
+        let mut listed: Vec<String> = WRITER_REASON_GROUPS.iter().map(|(f, _)| f.to_string()).collect();
+        listed.sort();
+        assert_eq!((statements, writers), (9, listed), "a statement that stores a reason was added or removed: add the function and its table rows to `WRITER_REASON_GROUPS`");
+    }
+
+    /// Item 9b: the detail lists tools by plain name, as the screen shows
+    /// them, ignoring letter case. Red on 41eefc2: ordered by `pane_name`.
+    #[test]
+    fn connection_detail_lists_tools_by_their_plain_names() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Linear", "https://linear.test", "connected");
+        for (remote, pane) in [("alpha_tool", "zz__alpha_tool"), ("beta_tool", "linear__beta_tool"), ("charlie_tool", "linear__charlie_tool"), ("Zeta_tool", "linear__Zeta_tool")] {
+            conn.execute(
+                "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, content_hash)
+                 VALUES ('c1', ?1, ?2, '', '{}', 'reads', 'service', 'h')",
+                params![remote, pane],
+            )
+            .unwrap();
+        }
+        let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
+        let order: Vec<&str> = detail.tools.iter().map(|t| t.remote_name.as_str()).collect();
+        assert_eq!(order, vec!["alpha_tool", "beta_tool", "charlie_tool", "Zeta_tool"], "ordered as you read them, not by letter case");
     }
 
     // ── §41.5 v21, #811 PR B2: a failed local save keeps its own class ──────

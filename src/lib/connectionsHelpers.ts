@@ -266,43 +266,25 @@ export function signedInToolListUnreadableNotice(name: string): string {
   return `${name} is signed in, but Pane couldn't read its tool list. Press Review tools, then Test again.`;
 }
 
-/** §41.5 v21 (#811 PR B2, Matt's ruling 5), verbatim: the reason the
- *  backend stores when the tool list could not be saved on this computer. */
-export function toolListNotSavedReason(name: string): string {
-  return `${name} signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.`;
-}
-
 /** §41.5 v21 (#811 PR B2, Matt's ruling 5), verbatim: the add flow's last
  *  screen when the tool list could not be saved. */
 export function signedInToolListNotSavedNotice(name: string): string {
   return `${name} is signed in, but Pane couldn't save its tool list. Press Test again.`;
 }
 
-/** §41.5 v21 (Matt's ruling 12 on #830): true when the stored reason is the
- *  saved-sign-in-unreadable one, so the error banner offers Sign in again.
- *  Told apart the same way as `signedInErrorNotice` below. */
+/** §41.5 (#830 ruling 12, #817 item 12): the backend flags a saved sign-in that
+ *  could not be read back (for old and new wording alike), so the banner offers
+ *  Sign in again. This never reads text. */
 export function savedSignInUnreadable(summary: ConnectionSummary): boolean {
-  // Legacy text: 1.0.96 (#830) stored "couldn't read its saved sign-in on this
-  // computer. Press Sign in again to try once more." A row saved before the
-  // wording change (#817) keeps that reason, so it is still accepted here and
-  // the Sign in again button keeps showing for it.
-  const stored = summary.last_error?.trim();
-  return (
-    summary.auth_type === 'oauth' &&
-    (stored === `${summary.name} signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.` ||
-      stored === `${summary.name} signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.`)
-  );
+  return summary.saved_sign_in_unreadable === true;
 }
 
 /** §41.5 v21: the add flow's last screen for a signed-in connection left in
- *  `error` with `tool_list_unreadable` false. A tool list that could not be
- *  saved gets the approved short line; any other case shows the stored
- *  reason, and never "Pane found N tools". With no stored reason, the
- *  detail banner's own fallback title. */
+ *  `error`. The backend's `tool_list_not_saved` flag gets the approved short
+ *  line; any other case shows the stored reason, never "Pane found N tools". */
 export function signedInErrorNotice(summary: ConnectionSummary): string {
-  const stored = summary.last_error?.trim() ?? '';
-  if (stored === toolListNotSavedReason(summary.name)) return signedInToolListNotSavedNotice(summary.name);
-  return stored || `Pane couldn't reach ${summary.name}`;
+  if (summary.tool_list_not_saved === true && summary.auth_type === 'oauth') return signedInToolListNotSavedNotice(summary.name);
+  return summary.last_error?.trim() || `Pane couldn't reach ${summary.name}`;
 }
 
 /** #719: the Test banner title when the service was reached and only the
