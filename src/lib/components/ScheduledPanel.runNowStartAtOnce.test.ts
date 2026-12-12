@@ -116,15 +116,17 @@ describe('ScheduledPanel: Run now on a job the tick already claimed (#820)', () 
     listScheduledJobsMock.mockResolvedValue([activeRow({ next_run_at: nextCron })]);
     runJobNowMock.mockResolvedValue(undefined);
     const utils = render(ScheduledPanel, {});
-    const btn = await clickRunNow(utils);
+    await clickRunNow(utils);
 
     await waitFor(() => expect(runJobNowMock).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(listScheduledJobsMock.mock.calls.length).toBeGreaterThanOrEqual(2));
-    await waitFor(() => expect(btn.disabled).toBe(false));
+    // The row re-renders after the reload, so read the button afresh.
+    const runNow = () => utils.getAllByTitle('Run now')[0] as HTMLButtonElement;
+    await waitFor(() => expect(runNow().disabled).toBe(false));
     expect(pillText(utils.container)).toBe('Active');
     expect(utils.container.querySelector('.st-starting')).toBeNull();
 
-    await fireEvent.click(btn);
+    await fireEvent.click(runNow());
     expect(runJobNowMock).toHaveBeenCalledTimes(2);
   });
 
