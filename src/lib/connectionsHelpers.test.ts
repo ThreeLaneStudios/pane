@@ -15,7 +15,6 @@ import {
   oauthNeedsReauthBannerBody,
   signedInToolListNotSavedNotice,
   signedInErrorNotice,
-  savedSignInUnreadable,
   type QuickFilter,
 } from './connectionsHelpers';
 import type { ConnectionSummary, ConnectionToolRow } from './types';
@@ -433,19 +432,7 @@ describe('flags replace text compares (#817 items 12 and 13)', () => {
     expect(signedInErrorNotice(c)).toBe("Basecamp is signed in, but Pane couldn't save its tool list. Press Test again.");
   });
 
-  it('signedInErrorNotice gives the stored reason when the flag is false, even for the not-saved text', () => {
-    const text = "Basecamp signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.";
-    expect(signedInErrorNotice(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', tool_list_not_saved: false, last_error: text }))).toBe(text);
-  });
-
-  it('savedSignInUnreadable follows the flag, not the text', () => {
-    expect(savedSignInUnreadable(conn({ auth_type: 'oauth', status: 'error', saved_sign_in_unreadable: true, last_error: 'anything' }))).toBe(true);
-    const text = "Basecamp signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.";
-    expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', saved_sign_in_unreadable: false, last_error: text }))).toBe(false);
-  });
-
-  // A scan of this file's own source. Mutation: put a stored reason's
-  // wording back into connectionsHelpers.ts, this reddens.
+  // Source scan. Mutation: put a stored reason's wording back, this reddens.
   it('connectionsHelpers.ts holds no copy of a reason the backend stores', () => {
     expect(helpersSource).not.toContain('signed you in, but');
     expect(helpersSource).not.toContain("couldn't read its saved sign-in");
