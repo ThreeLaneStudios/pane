@@ -3118,6 +3118,10 @@ mod tests {
         crate::migrations::run_migrations(&fresh).expect("fresh install should succeed");
         let migrated = make_v99_chat_db();
         crate::migrations::run_migrations(&migrated).expect("v99→v100 migration should succeed");
+        assert!(
+            chat_columns_810(&fresh).iter().any(|c| c.0 == "job_run_id") && chat_columns_810(&fresh).iter().any(|c| c.0 == "job_run_outcome"),
+            "both paths must have the two columns, not just agree with each other"
+        );
         assert_eq!(chat_columns_810(&migrated), chat_columns_810(&fresh), "column list must match, in order");
     }
 
