@@ -976,37 +976,51 @@ pub(crate) fn rebind_key_for_connection(
     connection_name: &str,
     origin: &str,
     value: &str,
-) -> Result<(), String> {
+) -> Result<(), RebindKeyError> {
     let value = trim_value(value);
     if value.chars().count() < MIN_SECRET_LENGTH {
-        return Err(SHORT_VALUE_ERROR.to_string());
+        return Err(RebindKeyError::NotSaved(SHORT_VALUE_ERROR.to_string()));
     }
 
     let existing_secret_id: Option<String> = conn
         .query_row("SELECT id FROM secrets WHERE connection_id = ?1", params![connection_id], |row| row.get(0))
         .optional()
-        .map_err(|e| format!("rebind_key_for_connection: lookup failed: {}", e))?;
+        .map_err(|e| RebindKeyError::NotSaved(format!("rebind_key_for_connection: lookup failed: {}", e)))?;
 
     match existing_secret_id {
         Some(secret_id) => {
             let account = keychain_account(&secret_id);
             crate::keychain::store_password(&account, value).map_err(|e| {
                 eprintln!("[SECRETS] rebind_key_for_connection: keychain store failed for {}: {}", account, e);
-                SAVE_FAILED_ERROR.to_string()
+                RebindKeyError::NotSaved(SAVE_FAILED_ERROR.to_string())
             })?;
+            // The new key is in the keychain from here on.
             conn.execute(
                 "UPDATE secrets SET bound_origin = ?1, updated_at = datetime('now') WHERE id = ?2",
                 params![origin, secret_id],
             )
-            .map_err(|e| format!("rebind_key_for_connection: row touch failed: {}", e))?;
+            .map_err(|e| RebindKeyError::KeySaved(format!("rebind_key_for_connection: row touch failed: {}", e)))?;
             Ok(())
         }
         None => {
-            let secret_name = generate_unique_secret_name(conn, connection_name)?;
+            let secret_name = generate_unique_secret_name(conn, connection_name).map_err(RebindKeyError::NotSaved)?;
             let secret_id = Uuid::new_v4().to_string();
-            bind_secret_to_connection(conn, &secret_id, &secret_name, connection_id, origin, value)
+            // A failed insert rolls the keychain entry back.
+            bind_secret_to_connection(conn, &secret_id, &secret_name, connection_id, origin, value).map_err(RebindKeyError::NotSaved)
         }
     }
+}
+
+/// What a failed `rebind_key_for_connection` left behind (§41.5, Matt's
+/// Q12, #817), so the caller picks a true line without reading the text.
+/// The text is for the log only and never carries the key.
+#[derive(Debug, PartialEq)]
+pub(crate) enum RebindKeyError {
+    /// The new key was not stored for this connection.
+    NotSaved(String),
+    /// The new key is in the keychain under the connection's secret; a
+    /// later local step failed.
+    KeySaved(String),
 }
 
 /// Build PR 2 addition: the raw value of a STANDALONE secret (ruling 5's
@@ -2203,7 +2217,7 @@ mod tests {
         let _kc = KeychainGuard::set();
         let conn = setup_db();
         let err = rebind_key_for_connection(&conn, "conn-1", "GitHub", "https://api.github.com", "short").unwrap_err();
-        assert_eq!(err, SHORT_VALUE_ERROR);
+        assert_eq!(err, RebindKeyError::NotSaved(SHORT_VALUE_ERROR.to_string()));
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0, "nothing is stored on a rejected value");
     }
