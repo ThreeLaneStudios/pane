@@ -3264,6 +3264,110 @@ mod tests {
         assert_eq!(consent_counts(&conn, "c3"), (0, 0));
     }
 
+    /// A keychain whose removals fail while `fail_delete` is set, so a delete
+    /// can be shown to stop at the keychain and to complete on a retry.
+    struct FlakyDeleteKeychain {
+        entries: std::sync::Arc<Mutex<HashMap<String, String>>>,
+        fail_delete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::keychain::KeychainProvider for FlakyDeleteKeychain {
+        fn store_password(&self, account: &str, password: &str) -> Result<(), String> {
+            self.entries.lock().unwrap().insert(account.to_string(), password.to_string());
+            Ok(())
+        }
+        fn get_password(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.entries.lock().unwrap().get(account).cloned())
+        }
+        fn delete_password(&self, account: &str) -> Result<(), String> {
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("induced keychain failure".to_string());
+            }
+            self.entries.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
+    /// One connection with a bound key, one discovered tool, one request, and
+    /// its card, plus another connection's request and card.
+    fn connection_with_key_tool_request_and_card(conn: &Connection, id: &str, name: &str, status: &str) {
+        insert_connection(conn, id, name, "https://mcp.example.com", status);
+        crate::secrets::bind_secret_to_connection(conn, &format!("sec-{}", id), &format!("{} key", name), id, "https://mcp.example.com", "lin_api_exampleexample").unwrap();
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, content_hash)
+             VALUES (?1, 'save_issue', ?2, 'A tool', '{}', 'acts', 'hint', 'h')",
+            params![id, format!("{}__save_issue", slug_for(name))],
+        )
+        .unwrap();
+        let request = consent_request(conn, "run-1", "job-1", id, "jobs_may_act_off");
+        card_row(conn, &request);
+    }
+
+    fn everything_of(conn: &Connection, id: &str) -> (i64, i64, i64, (i64, i64)) {
+        let one = |sql: &str| conn.query_row(sql, params![id], |r| r.get::<_, i64>(0)).unwrap();
+        (
+            one("SELECT COUNT(*) FROM connections WHERE id = ?1"),
+            one("SELECT COUNT(*) FROM connection_tools WHERE connection_id = ?1"),
+            one("SELECT COUNT(*) FROM secrets WHERE connection_id = ?1"),
+            consent_counts(conn, id),
+        )
+    }
+
+    /// #782 item 8, Matt's ruling 2: the keychain entry goes first, so a
+    /// failed removal leaves the connection whole (row, tools, secret row,
+    /// requests, and cards), and a later retry completes the delete. Red on
+    /// the old order: the requests and cards were already deleted.
+    /// Mutation: delete the requests before the keychain entry again, this
+    /// reddens.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_failed_keychain_removal_leaves_the_connections_requests_and_cards() {
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let entries = std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let _kc = KeychainGuard::set_with(Box::new(FlakyDeleteKeychain { entries: entries.clone(), fail_delete: fail.clone() }));
+        let conn = setup_db();
+        connection_with_key_tool_request_and_card(&conn, "c1", "Linear", "connected");
+        connection_with_key_tool_request_and_card(&conn, "c2", "Notion", "connected");
+        let db = DbState::new(conn);
+
+        let err = connection_delete_impl(&db, "c1").await.expect_err("the keychain removal fails");
+        assert!(err.contains("system keychain"), "{}", err);
+        assert!(!err.contains("lin_api_exampleexample"), "the error must not carry the key");
+        {
+            let conn = db.0.lock().unwrap();
+            assert_eq!(everything_of(&conn, "c1"), (1, 1, 1, (1, 1)), "nothing of the connection is gone");
+            assert_eq!(everything_of(&conn, "c2"), (1, 1, 1, (1, 1)));
+            assert_eq!(entries.lock().unwrap().len(), 2, "both keychain entries are still there");
+        }
+
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        connection_delete_impl(&db, "c1").await.expect("a retry completes the delete");
+        let conn = db.0.lock().unwrap();
+        assert_eq!(everything_of(&conn, "c1"), (0, 0, 0, (0, 0)));
+        assert_eq!(everything_of(&conn, "c2"), (1, 1, 1, (1, 1)), "another connection is untouched");
+        assert_eq!(entries.lock().unwrap().len(), 1);
+    }
+
+    /// The same order for the provisional sign-in clean-up.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn a_failed_keychain_removal_leaves_a_provisional_rows_requests_and_cards() {
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let entries = std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let _kc = KeychainGuard::set_with(Box::new(FlakyDeleteKeychain { entries: entries.clone(), fail_delete: fail.clone() }));
+        let conn = setup_db();
+        connection_with_key_tool_request_and_card(&conn, "c3", "Riverside", "needs_reauth");
+
+        let err = delete_provisional_oauth_row(&conn, "c3").expect_err("the keychain removal fails");
+        assert!(err.contains("system keychain"), "{}", err);
+        assert_eq!(everything_of(&conn, "c3"), (1, 1, 1, (1, 1)), "nothing of the row is gone");
+
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        delete_provisional_oauth_row(&conn, "c3").expect("a retry completes the delete");
+        assert_eq!(everything_of(&conn, "c3"), (0, 0, 0, (0, 0)));
+        assert!(entries.lock().unwrap().is_empty());
+    }
+
     /// Proves the schema default only: the row here is inserted with raw SQL
     /// that omits `jobs_may_act`, so only the column's `DEFAULT` can set it.
     /// Mutation: change the column default to 1, this reddens. The creation
@@ -3528,31 +3632,71 @@ mod tests {
         production_code(content).split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// The production statements that can change `connections.jobs_may_act`,
+    /// as (file, enclosing fn), found in one file's collapsed production text
+    /// (#782). Case-insensitive. Counted: an `UPDATE` of `connections` that
+    /// names `jobs_may_act` (any `OR` clause, any alias), and any
+    /// `REPLACE INTO`, `INSERT OR REPLACE INTO`, or `INSERT ... DO UPDATE`
+    /// on `connections`, since each rewrites an existing row's value. A plain
+    /// `INSERT` is not counted here: the creation paths are pinned by
+    /// `every_production_connection_insert_writes_jobs_may_act_zero`.
+    fn jobs_may_act_writers(file: &str, prod: &str) -> Vec<(String, String)> {
+        // Stub for the red commit: the old case-sensitive, UPDATE-only scan.
+        let needle = ["UPDATE connections", " SET "].concat();
+        let mut writers = Vec::new();
+        let mut rest = prod;
+        while let Some(i) = rest.find(&needle) {
+            let after = &rest[i + needle.len()..];
+            let stmt_end = after.find('"').unwrap_or(after.len());
+            if after[..stmt_end].contains("jobs_may_act") {
+                let before = &rest[..i];
+                let enclosing_fn = before.rfind("fn ").map(|f| before[f + 3..].split('(').next().unwrap_or("").trim().to_string()).unwrap_or_default();
+                writers.push((file.to_string(), enclosing_fn));
+            }
+            rest = &after[stmt_end..];
+        }
+        writers
+    }
+
+    /// #782: the scan sees a writer in any of the forms SQLite allows, not
+    /// only the exact upper-case text. Mutation: make `jobs_may_act_writers`
+    /// match case-sensitively again, or only `UPDATE connections SET`, and
+    /// this reddens.
+    #[test]
+    fn the_jobs_may_act_writer_scan_finds_lower_case_aliased_and_replace_writes() {
+        let cases = [
+            ("lower case", r#"fn w() { c.execute("update connections set jobs_may_act = 1 where id = ?1", []); }"#),
+            ("aliased", r#"fn w() { c.execute("UPDATE connections AS c SET jobs_may_act = 1", []); }"#),
+            ("or clause", r#"fn w() { c.execute("UPDATE OR REPLACE connections SET jobs_may_act = 1", []); }"#),
+            ("insert or replace", r#"fn w() { c.execute("INSERT OR REPLACE INTO connections (id, jobs_may_act) VALUES (?1, 1)", []); }"#),
+            ("replace into", r#"fn w() { c.execute("REPLACE INTO connections (id, jobs_may_act) VALUES (?1, 1)", []); }"#),
+            ("upsert", r#"fn w() { c.execute("INSERT INTO connections (id) VALUES (?1) ON CONFLICT (id) DO UPDATE SET jobs_may_act = 1", []); }"#),
+        ];
+        for (label, text) in cases {
+            assert_eq!(jobs_may_act_writers("x.rs", text), vec![("x.rs".to_string(), "w".to_string())], "{} must be found", label);
+        }
+        let harmless = [
+            ("another column", r#"fn w() { c.execute("UPDATE connections SET status = 'x' WHERE id = ?1", []); }"#),
+            ("another table", r#"fn w() { c.execute("UPDATE secrets SET jobs_may_act = 1", []); }"#),
+            ("plain insert", r#"fn w() { c.execute("INSERT INTO connections (id, jobs_may_act) VALUES (?1, 0)", []); }"#),
+            ("insert or ignore", r#"fn w() { c.execute("INSERT OR IGNORE INTO connections (id, jobs_may_act) VALUES (?1, 0)", []); }"#),
+            ("message text", r#"fn w() { return Err("update failed: connections".to_string()); }"#),
+        ];
+        for (label, text) in harmless {
+            assert!(jobs_may_act_writers("x.rs", text).is_empty(), "{} must not be counted", label);
+        }
+    }
+
     /// Spec 41.10, "only the user changes the switch": exactly one statement
     /// in production code writes `jobs_may_act`, and it is inside
     /// `set_jobs_may_act`. Mutation: add a second `UPDATE connections SET
-    /// jobs_may_act` anywhere in `src-tauri/src`, this reddens.
+    /// jobs_may_act` (in any case or alias) anywhere in `src-tauri/src`,
+    /// this reddens.
     #[test]
     fn only_one_statement_writes_jobs_may_act() {
-        let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
-        let mut files = Vec::new();
-        rs_files_under(&src_dir, &mut files);
-        let needle = ["UPDATE connections", " SET "].concat();
         let mut writers: Vec<(String, String)> = Vec::new();
-        for path in &files {
-            let Ok(content) = std::fs::read_to_string(path) else { continue };
-            let prod = production_text_collapsed(&content);
-            let mut rest = prod.as_str();
-            while let Some(i) = rest.find(&needle) {
-                let after = &rest[i + needle.len()..];
-                let stmt_end = after.find('"').unwrap_or(after.len());
-                if after[..stmt_end].contains("jobs_may_act") {
-                    let before = &rest[..i];
-                    let enclosing_fn = before.rfind("fn ").map(|f| before[f + 3..].split('(').next().unwrap_or("").trim().to_string()).unwrap_or_default();
-                    writers.push((path.file_name().unwrap().to_string_lossy().to_string(), enclosing_fn));
-                }
-                rest = &after[stmt_end..];
-            }
+        for (file, prod) in production_files() {
+            writers.extend(jobs_may_act_writers(&file, &prod));
         }
         assert_eq!(
             writers,
@@ -3561,29 +3705,31 @@ mod tests {
         );
     }
 
+    /// The switch's writer and the commands that resolve a consent request,
+    /// with the function behind each one. `connection_set_jobs_may_act`
+    /// contains `set_jobs_may_act`, so one needle covers both. The 4c-3
+    /// entry is the statement Allow and the Settings switch close change
+    /// requests with.
+    const SWITCH_WRITER_NAMES: [&str; 10] = [
+        "set_jobs_may_act",
+        "consent_card_get",
+        "consent_request_allow",
+        "consent_request_dismiss",
+        "consent_run_job_again",
+        "consent_card_for",
+        "allow_consent_request",
+        "dismiss_consent_request",
+        "run_job_again_for_request",
+        "close_pending_change_requests",
+    ];
+
     /// Spec 41.10: no tool-dispatch or tool-registry file names the switch's
     /// writer or the commands that resolve a consent request. Mutation: add a
     /// call to `set_jobs_may_act` in `tools.rs`, this reddens.
     #[test]
     fn no_tool_dispatch_file_or_tool_names_a_jobs_may_act_writer() {
         let src_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
-        // `connection_set_jobs_may_act` contains `set_jobs_may_act`, so one
-        // needle covers both. Then the card's four commands (build PR 4c-2)
-        // and the function behind each one.
-        let forbidden = [
-            "set_jobs_may_act",
-            "consent_card_get",
-            "consent_request_allow",
-            "consent_request_dismiss",
-            "consent_run_job_again",
-            "consent_card_for",
-            "allow_consent_request",
-            "dismiss_consent_request",
-            "run_job_again_for_request",
-            // 4c-3: the statement Allow and the Settings switch close
-            // change requests with.
-            "close_pending_change_requests",
-        ];
+        let forbidden = SWITCH_WRITER_NAMES;
         let dispatch_files = ["tools.rs", "chat.rs", "scheduler.rs", "mcp_transport.rs", "mcp_oauth.rs"];
         let mut violations: Vec<String> = Vec::new();
         let mut checked = 0;
@@ -3619,6 +3765,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The production files outside `allowed` whose text names one of
+    /// `SWITCH_WRITER_NAMES`, as "file: name" (#782). Checking every file
+    /// except an allowlist, rather than five named files, also covers a
+    /// helper added in a new module. It cannot see a helper inside an
+    /// allowed file (`mcp_connections.rs`, `mcp_consent.rs`, `lib.rs`) that
+    /// dispatch calls: that one is pinned by
+    /// `set_jobs_may_act_has_only_the_allowed_callers`.
+    fn files_naming_a_switch_writer(files: &[(String, String)], allowed: &[&str]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (file, prod) in files {
+            if allowed.contains(&file.as_str()) {
+                continue;
+            }
+            for name in SWITCH_WRITER_NAMES {
+                if prod.contains(name) {
+                    out.push(format!("{}: {}", file, name));
+                }
+            }
+        }
+        out
+    }
+
+    const SWITCH_WRITER_ALLOWED_FILES: [&str; 3] = ["mcp_connections.rs", "mcp_consent.rs", "lib.rs"];
+
+    /// Spec 41.10 (#782): no production file outside the three that own the
+    /// switch and the card names a writer. Mutation: call `set_jobs_may_act`
+    /// from any other production file, new or old, this reddens.
+    #[test]
+    fn no_production_file_outside_the_allowlist_names_a_jobs_may_act_or_consent_writer() {
+        let files = production_files();
+        assert!(files.len() > 20, "the scan must see the whole crate, saw {} files", files.len());
+        for allowed in SWITCH_WRITER_ALLOWED_FILES {
+            assert!(files.iter().any(|(f, _)| f == allowed), "allowlisted file {} must exist, or the list is stale", allowed);
+        }
+        assert_eq!(files_naming_a_switch_writer(&files, &SWITCH_WRITER_ALLOWED_FILES), Vec::<String>::new());
+    }
+
+    /// The scan above can fail: a new module that names a writer is found,
+    /// and an allowlisted file is not.
+    #[test]
+    fn the_writer_name_scan_flags_a_new_module_and_skips_an_allowed_one() {
+        let files = vec![
+            ("helper_for_jobs.rs".to_string(), "fn go() { set_jobs_may_act(&c, id, true); }".to_string()),
+            ("mcp_consent.rs".to_string(), "fn allow_consent_request() {}".to_string()),
+            ("clean.rs".to_string(), "fn go() {}".to_string()),
+        ];
+        assert_eq!(
+            files_naming_a_switch_writer(&files, &SWITCH_WRITER_ALLOWED_FILES),
+            vec!["helper_for_jobs.rs: set_jobs_may_act".to_string()]
+        );
     }
 
     /// The production files the crate compiles only under `cfg(test)`

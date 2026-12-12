@@ -8472,6 +8472,49 @@ mod connection_job_gate_tests_553_4a {
         assert_refused_before_network(&out, &expected);
     }
 
+    /// #782 item 5: a service can name a tool with no allowed character, so
+    /// the stored name is empty. The refusal then calls it "a tool" (the
+    /// card does too), not "Needs your OK:  deletes on Linear." with a double
+    /// space. Through the real agent loop. Mutation: drop the fallback from
+    /// `check_connection_job_gate`, this reddens.
+    #[tokio::test]
+    async fn the_deletes_refusal_says_a_tool_when_the_name_has_no_allowed_characters() {
+        let out = jg_run_with(
+            JgSetup {
+                label: "deletes",
+                jobs_may_act: 0,
+                seed_connection_row: true,
+                turn_origin: TurnOrigin::Job,
+                context: jg_job_context(),
+                openclaw: false,
+            },
+            move |conn| {
+                conn.execute(
+                    "UPDATE connection_tools SET remote_name = ?1 WHERE pane_name = ?2",
+                    rusqlite::params!["<>\u{202E}\u{0007}!", JG_PANE_NAME],
+                )
+                .expect("set a remote name with no allowed character");
+            },
+        )
+        .await;
+        assert_refused_before_network(&out, "Needs your OK: a tool deletes on Linear.");
+    }
+
+    /// The same fallback, pure: an empty name only. A name with characters
+    /// is unchanged.
+    #[test]
+    fn job_gate_pure_empty_tool_name_reads_a_tool() {
+        let job = ToolPolicy::from_turn_origin(TurnOrigin::Job);
+        assert_eq!(
+            check_connection_job_gate(job, "deletes", false, "Linear", ""),
+            Err(("deletes_in_job", "Needs your OK: a tool deletes on Linear.".to_string()))
+        );
+        assert_eq!(
+            check_connection_job_gate(job, "deletes", false, "Linear", "x"),
+            Err(("deletes_in_job", "Needs your OK: x deletes on Linear.".to_string()))
+        );
+    }
+
     // ── check_connection_job_gate (pure) ─────────────────────────────────
 
     #[test]
