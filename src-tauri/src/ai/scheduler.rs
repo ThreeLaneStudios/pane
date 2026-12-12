@@ -4945,6 +4945,87 @@ pub fn get_job_status(job_id: String, db: State<DbState>) -> Result<Option<serde
     .map_err(|e| format!("get_job_status failed for {}: {}", job_id, e))
 }
 
+/// #810: the `chat_messages_local.job_run_outcome` word for how a run ended
+/// in its turn. `JobOutcome` itself is not changed.
+pub(crate) fn job_run_outcome_for(_outcome: JobOutcome) -> &'static str {
+    "finished"
+}
+
+/// #810: the one report row a finished run writes into its origin chat.
+/// The full reply stays in `content`, headed by the attribution line; the
+/// run id and how the run ended go in their own columns so the chat can draw
+/// a receipt from the row without reading the text. `model` is set (unlike
+/// the confirmation chip's NULL) so the chip-or-bubble check in
+/// `ChatPanel.svelte` still sees a reply.
+fn build_report_back_message(
+    origin_session_id: &str,
+    source_message_id: &str,
+    origin_agent_id: String,
+    agent_name: &str,
+    job_id: &str,
+    _run_id: &str,
+    _outcome: JobOutcome,
+    report_body: &str,
+    model: &str,
+) -> crate::ai::ingest::ExternalMessage {
+    crate::ai::ingest::ExternalMessage {
+        target_session_id: origin_session_id.to_string(),
+        source_message_id: source_message_id.to_string(),
+        role: "assistant".to_string(),
+        content: format!("**{}** (job {}) reported:\n\n{}", agent_name, job_id, report_body),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        source_agent_id: origin_agent_id,
+        attachment_ids: None,
+        tool_calls: None,
+        tool_results: None,
+        model: Some(model.to_string()),
+        token_count: None,
+        job_id: Some(job_id.to_string()),
+        job_run_id: None,
+        job_run_outcome: None,
+    }
+}
+
+/// #810: one report row of a thread, with what the receipt needs. Every
+/// field is read live, so a deleted job or session shows as missing here and
+/// the receipt (PR 2) never has to guess.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct JobReceiptFields {
+    /// `chat_messages_local.id` of the report row.
+    pub message_id: String,
+    pub job_run_id: String,
+    /// One of `ingest::JOB_RUN_OUTCOMES`.
+    pub job_run_outcome: String,
+    pub job_id: Option<String>,
+    /// The job's row still exists. `false` means "A deleted job".
+    pub job_exists: bool,
+    /// The job's title now (not as it was at the run). `None` when the job is
+    /// gone or its title is blank.
+    pub job_name: Option<String>,
+    /// The job's own session, for Open session. `None` when the job or its
+    /// session is gone.
+    pub job_session_id: Option<String>,
+    /// The id of the run's own-session message to scroll to
+    /// (`chat_messages_local.oc_message_id` of the report row).
+    pub anchor_message_id: Option<String>,
+    /// That message exists in the job's own session. `false` means Open
+    /// session opens the session at its end.
+    pub anchor_exists: bool,
+    /// A consent request for THIS run is still pending (§41.9), not the job.
+    pub needs_ok: bool,
+}
+
+/// #810: the receipt fields for every report row of a thread.
+pub(crate) fn read_job_receipts(_conn: &Connection, _thread_id: &str) -> Result<Vec<JobReceiptFields>, String> {
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+pub fn get_job_receipts(thread_id: String, db: State<DbState>) -> Result<Vec<JobReceiptFields>, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    read_job_receipts(&conn, &thread_id)
+}
+
 /// §36.3.8 (#3050 PR 8): the Home Scheduled panel's one query — every job
 /// except spawns, across every project, for a Svelte component to
 /// `invoke()` directly. Deliberately NOT a reuse of `list_jobs`
@@ -8395,29 +8476,17 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                             match origin_agent_id {
                                 Some(origin_agent_id) => {
                                     origin_agent_id_resolved = Some(origin_agent_id.clone());
-                                    let report_text = format!(
-                                        "**{}** (job {}) reported:\n\n{}",
-                                        finished_agent_name, job_id_for_bookkeeping, report_body
+                                    let report_msg = build_report_back_message(
+                                        origin_sid,
+                                        &report_message_key,
+                                        origin_agent_id,
+                                        &finished_agent_name,
+                                        &job_id_for_bookkeeping,
+                                        &job_run_id_for_report,
+                                        result.outcome,
+                                        &report_body,
+                                        &model_for_report,
                                     );
-                                    let report_msg = crate::ai::ingest::ExternalMessage {
-                                        target_session_id: origin_sid.clone(),
-                                        source_message_id: report_message_key.clone(),
-                                        role: "assistant".to_string(),
-                                        content: report_text,
-                                        timestamp: chrono::Utc::now().to_rfc3339(),
-                                        source_agent_id: origin_agent_id,
-                                        attachment_ids: None,
-                                        tool_calls: None,
-                                        tool_results: None,
-                                        // §7.2 — populated (unlike the Pane-
-                                        // templated confirmation chip's NULL)
-                                        // so `ChatPanel.svelte`'s discriminator
-                                        // renders this as a normal attributed
-                                        // bubble, not a chip.
-                                        model: Some(model_for_report.clone()),
-                                        token_count: None,
-                                        job_id: Some(job_id_for_bookkeeping.clone()),
-                                    };
                                     let ingest_result = crate::ai::ingest::ingest_external_messages_impl(&[report_msg], &conn);
                                     eprintln!(
                                         "[REPORT-BACK] job {} -> session {}: {:?}",
@@ -15467,6 +15536,520 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     }
 
 
+    // ─── #810 PR 1a: the job receipt's row and its read command ──────────────
+
+    /// A reply with markdown, two paragraphs, and markup that must survive
+    /// untouched in the stored row.
+    const REPLY_810: &str = "Found 3 overdue tasks. **Bold** and `code`.\n\nSecond paragraph <img src=x onerror=alert(1)>.";
+
+    fn ollama_reply_810(content: &str) -> Vec<u8> {
+        format!(
+            "{{\"model\":\"test-model\",\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"done\":true}}\n",
+            serde_json::to_string(content).unwrap()
+        )
+        .into_bytes()
+    }
+
+    /// A captain with an origin chat, a crew agent for the jobs, and the
+    /// origin session id.
+    fn seed_captain_and_origin_810(conn: &Connection) -> String {
+        seed_agent(conn, "captain-810", "anthropic", None);
+        seed_agent(conn, "crew-810", "ollama", None);
+        create_session_internal(conn, "workspace", "captain-810", "user", true, None)
+            .expect("seed origin session")
+            .id
+    }
+
+    fn create_job_810(conn: &Connection, kind: &str, title: &str, cron: Option<&str>, origin: Option<&str>) -> String {
+        let next_run_at = format_stored_datetime(&Utc::now());
+        create_job(
+            conn,
+            NewJobParams {
+                kind, title, brief: "Do the thing", agent_id: "crew-810", project_id: "workspace",
+                cron, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: origin, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        )
+        .unwrap()
+    }
+
+    /// `(job_run_id, job_run_outcome, content, oc_message_id)` of every
+    /// receipt row in a chat, oldest first.
+    fn receipt_rows_810(db: &Arc<Mutex<DbConn>>, thread: &str) -> Vec<(String, String, String, String)> {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT job_run_id, job_run_outcome, content, oc_message_id FROM chat_messages_local \
+                 WHERE thread_id = ?1 AND job_run_id IS NOT NULL ORDER BY created_at, rowid",
+            )
+            .expect("the receipt columns must exist on chat_messages_local");
+        stmt.query_map(params![thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    /// Waits until the origin chat holds `count` receipt rows.
+    async fn wait_for_receipt_rows_810(db: &Arc<Mutex<DbConn>>, thread: &str, count: usize) {
+        poll_until(
+            || async { receipt_rows_810(db, thread).len() == count },
+            "the report-back row must be written to the origin chat",
+        )
+        .await;
+    }
+
+    /// A finished once job leaves one report row carrying the run id and
+    /// `finished`; a once job whose provider call fails leaves one carrying
+    /// `failed`. Each test waits for its run to settle and checks its own
+    /// mock. Mutation: write NULL for the two columns, or map every outcome
+    /// to `finished`, and this reddens.
+    #[tokio::test]
+    async fn report_back_row_carries_run_id_and_outcome() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+
+        let mut done_server = mockito::Server::new_async().await;
+        let done_mock = done_server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_body(ollama_reply_810("All done."))
+            .expect(1)
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &done_server.url()).unwrap();
+        let done_job = create_job_810(&conn, "once", "Finishes", None, Some(&origin));
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        wait_for_receipt_rows_810(&db, &origin, 1).await;
+        wait_for_job_to_settle_833(&db, &done_job).await;
+        done_mock.assert_async().await;
+
+        let mut fail_server = mockito::Server::new_async().await;
+        let fail_mock = fail_server
+            .mock("POST", "/api/chat")
+            .with_status(500)
+            .with_body("provider is down")
+            .expect(1)
+            .create_async()
+            .await;
+        let fail_job = {
+            let conn = db.lock().unwrap();
+            crate::database::set_ai_setting(&conn, "ollama_endpoint", &fail_server.url()).unwrap();
+            create_job_810(&conn, "once", "Breaks", None, Some(&origin))
+        };
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        wait_for_receipt_rows_810(&db, &origin, 2).await;
+        wait_for_job_to_settle_833(&db, &fail_job).await;
+        fail_mock.assert_async().await;
+
+        let rows = receipt_rows_810(&db, &origin);
+        assert_eq!(rows[0].1, "finished");
+        assert_eq!(rows[1].1, "failed");
+        for (run_id, ..) in &rows {
+            uuid::Uuid::parse_str(run_id).expect("the run id is the one minted at claim, a UUID");
+        }
+        assert_ne!(rows[0].0, rows[1].0, "each run has its own run id");
+        let conn = db.lock().unwrap();
+        let done_status: String = conn.query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![done_job], |r| r.get(0)).unwrap();
+        let fail_status: String = conn.query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![fail_job], |r| r.get(0)).unwrap();
+        assert_eq!((done_status.as_str(), fail_status.as_str()), ("done", "failed"), "the rows match how the jobs ended");
+    }
+
+    /// A stopped run's row carries `stopped`. A Stop cannot be timed
+    /// through a real tick without a sleep, so this drives the one function
+    /// the report-back block builds its row with, through the real ingest
+    /// writer, for every outcome the block can produce. Mutation: map
+    /// `Stopped` to `finished` in `job_run_outcome_for` and this reddens.
+    #[test]
+    fn report_back_row_carries_run_id_and_outcome_for_stopped() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        for (i, (outcome, word)) in [(JobOutcome::Done, "finished"), (JobOutcome::Failed, "failed"), (JobOutcome::Stopped, "stopped")]
+            .into_iter()
+            .enumerate()
+        {
+            let msg = build_report_back_message(
+                &origin, &format!("own-msg-{}", i), "captain-810".to_string(), "crew-810", "job-x",
+                &format!("run-{}", i), outcome, "(no output)", "test-model",
+            );
+            let result = crate::ai::ingest::ingest_external_messages_impl(&[msg], &conn);
+            assert_eq!(result.inserted_count, 1, "{:?}", result);
+            let (run_id, got): (String, String) = conn
+                .query_row(
+                    "SELECT job_run_id, job_run_outcome FROM chat_messages_local WHERE oc_message_id = ?1",
+                    params![format!("own-msg-{}", i)],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((run_id, got.as_str()), (format!("run-{}", i), word));
+        }
+    }
+
+    /// The row keeps the job's whole reply, headed by the attribution line,
+    /// untouched (the agent keeps the full result in its context). Through a
+    /// real tick, so the stored content is what the scheduler wrote.
+    /// Mutation: cut or rewrite `report_body` in the row and this reddens.
+    #[tokio::test]
+    async fn report_back_row_content_is_still_the_full_reply() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_body(ollama_reply_810(REPLY_810))
+            .expect(1)
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+        let job_id = create_job_810(&conn, "once", "Full reply", None, Some(&origin));
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        wait_for_receipt_rows_810(&db, &origin, 1).await;
+        wait_for_job_to_settle_833(&db, &job_id).await;
+        mock.assert_async().await;
+
+        let rows = receipt_rows_810(&db, &origin);
+        assert_eq!(
+            rows[0].2,
+            format!("**crew-810** (job {}) reported:\n\n{}", job_id, REPLY_810),
+            "the row's content is the attribution line and the whole reply"
+        );
+        // The same reply is in the job's own session, and the row's key is that message.
+        let conn = db.lock().unwrap();
+        let own: String = conn
+            .query_row("SELECT content FROM chat_messages_local WHERE id = ?1", params![rows[0].3], |r| r.get(0))
+            .expect("the row's anchor is the job's own-session message");
+        assert_eq!(own, REPLY_810);
+    }
+
+    /// A repeating job writes a receipt for each firing, each with its own
+    /// run id and its own outcome: firing 1 finishes, firing 2 fails.
+    #[tokio::test]
+    async fn second_firing_of_a_recurring_job_writes_its_own_receipt_with_its_own_outcome() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let mut ok_server = mockito::Server::new_async().await;
+        let ok_mock = ok_server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_body(ollama_reply_810("First firing."))
+            .expect(1)
+            .create_async()
+            .await;
+        let mut bad_server = mockito::Server::new_async().await;
+        let bad_mock = bad_server
+            .mock("POST", "/api/chat")
+            .with_status(500)
+            .with_body("provider is down")
+            .expect(1)
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &ok_server.url()).unwrap();
+        let job_id = create_job_810(&conn, "recurring", "Every four hours", Some("0 */4 * * *"), Some(&origin));
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        wait_for_receipt_rows_810(&db, &origin, 1).await;
+        wait_for_job_to_settle_833(&db, &job_id).await;
+        ok_mock.assert_async().await;
+
+        {
+            let conn = db.lock().unwrap();
+            crate::database::set_ai_setting(&conn, "ollama_endpoint", &bad_server.url()).unwrap();
+            conn.execute("UPDATE agent_jobs SET next_run_at = datetime('now') WHERE id = ?1", params![job_id]).unwrap();
+        }
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        wait_for_receipt_rows_810(&db, &origin, 2).await;
+        wait_for_job_to_settle_833(&db, &job_id).await;
+        bad_mock.assert_async().await;
+
+        let rows = receipt_rows_810(&db, &origin);
+        assert_eq!((rows[0].1.as_str(), rows[1].1.as_str()), ("finished", "failed"));
+        assert_ne!(rows[0].0, rows[1].0, "each firing has its own run id");
+    }
+
+    /// A job with no origin chat writes no report row, so no receipt exists
+    /// anywhere; its reply is in its own session. The run's bell is the last
+    /// thing the block does, so waiting for it proves the run is over.
+    #[tokio::test]
+    async fn job_without_origin_writes_no_receipt() {
+        let conn = make_conn();
+        let _origin = seed_captain_and_origin_810(&conn);
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_body(ollama_reply_810("Quiet result."))
+            .expect(1)
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+        let job_id = create_job_810(&conn, "once", "No origin", None, None);
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        poll_until(
+            || async {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_done'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 1
+            },
+            "the run's bell is raised after its last write",
+        )
+        .await;
+        wait_for_job_to_settle_833(&db, &job_id).await;
+        mock.assert_async().await;
+
+        let conn = db.lock().unwrap();
+        let receipts: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local WHERE job_run_id IS NOT NULL", [], |r| r.get(0)).unwrap();
+        let own_reply: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE job_id = ?1 AND content = 'Quiet result.'", params![job_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!((receipts, own_reply), (0, 1), "the run happened and wrote only its own-session reply");
+    }
+
+    /// A wake job runs in the chat itself: its reply is an ordinary message
+    /// and no receipt row exists.
+    #[tokio::test]
+    async fn wake_job_writes_no_receipt_row() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let parent = create_job_810(&conn, "once", "Parent", None, Some(&origin));
+        conn.execute("UPDATE agent_jobs SET next_run_at = datetime('now', '+1 day'), status = 'done' WHERE id = ?1", params![parent]).unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_body(ollama_reply_810("Woke up."))
+            .expect(1)
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+        let wake_job = create_wake_job(&conn, &origin, "workspace", "crew-810", "[a job finished]", &parent, &parent, 1).unwrap();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        wait_for_job_to_settle_833(&db, &wake_job).await;
+        poll_until(
+            || async {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                conn.query_row(
+                    "SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1 AND job_id = ?2 AND content = 'Woke up.'",
+                    params![origin, wake_job],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                    == 1
+            },
+            "the wake turn's reply is an ordinary message in the chat",
+        )
+        .await;
+        mock.assert_async().await;
+        assert!(receipt_rows_810(&db, &origin).is_empty(), "a wake job writes no receipt row");
+    }
+
+    /// The column holds exactly four values. The writer accepts each, rejects
+    /// any other, rejects an outcome with no run id and a run id with no
+    /// outcome, and every `JobOutcome` the scheduler maps lands in the set.
+    /// Mutation: add a fifth word to `JOB_RUN_OUTCOMES`, or drop the check in
+    /// the writer, and this reddens.
+    #[test]
+    fn job_run_outcome_values_are_exactly_the_four() {
+        use crate::ai::ingest::JOB_RUN_OUTCOMES;
+        assert_eq!(JOB_RUN_OUTCOMES, ["finished", "failed", "stopped", "could_not_start"]);
+        for outcome in [JobOutcome::Done, JobOutcome::Failed, JobOutcome::Stopped] {
+            assert!(JOB_RUN_OUTCOMES.contains(&job_run_outcome_for(outcome)), "{:?} maps outside the set", outcome);
+        }
+        assert_eq!(
+            [job_run_outcome_for(JobOutcome::Done), job_run_outcome_for(JobOutcome::Failed), job_run_outcome_for(JobOutcome::Stopped)],
+            ["finished", "failed", "stopped"]
+        );
+
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let write = |key: &str, run: Option<&str>, outcome: Option<&str>| {
+            let mut msg = build_report_back_message(&origin, key, "captain-810".to_string(), "crew-810", "job-x", "run-x", JobOutcome::Done, "r", "m");
+            msg.job_run_id = run.map(str::to_string);
+            msg.job_run_outcome = outcome.map(str::to_string);
+            crate::ai::ingest::ingest_external_messages_impl(&[msg], &conn)
+        };
+        for word in JOB_RUN_OUTCOMES {
+            assert_eq!(write(&format!("k-{}", word), Some("run-1"), Some(word)).inserted_count, 1, "{} must be accepted", word);
+        }
+        for (key, run, outcome) in [
+            ("k-bogus", Some("run-1"), Some("done")),
+            ("k-empty", Some("run-1"), Some("")),
+            ("k-no-run", None, Some("finished")),
+            ("k-no-outcome", Some("run-1"), None),
+            ("k-blank-run", Some(" "), Some("finished")),
+        ] {
+            let result = write(key, run, outcome);
+            assert_eq!(result.inserted_count, 0, "{:?} must be refused", (run, outcome));
+            assert_eq!(result.errors.len(), 1, "{:?}", result);
+        }
+        let stored: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local WHERE job_run_id IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 4, "only the four valid rows were stored");
+    }
+
+    // ── #810 PR 1a: the read command ─────────────────────────────────────────
+
+    /// A job with its own session and one own-session message, plus a report
+    /// row in `origin` for `run_id`. Returns `(job_id, job_session_id)`.
+    fn seed_receipt_810(
+        conn: &Connection,
+        origin: &str,
+        title: &str,
+        run_id: &str,
+        outcome: &str,
+        own_message_id: &str,
+        own_message_exists: bool,
+    ) -> (String, String) {
+        let job_id = create_job_810(conn, "once", title, None, Some(origin));
+        conn.execute("UPDATE agent_jobs SET next_run_at = datetime('now', '+1 day') WHERE id = ?1", params![job_id]).unwrap();
+        let job_session: String = conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+        if own_message_exists {
+            conn.execute(
+                "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, job_id) VALUES (?1, 'workspace', ?2, 'assistant', 'own reply', ?3)",
+                params![own_message_id, job_session, job_id],
+            )
+            .unwrap();
+        }
+        let mut msg = build_report_back_message(origin, own_message_id, "captain-810".to_string(), "crew-810", &job_id, run_id, JobOutcome::Done, "reply", "test-model");
+        msg.job_run_id = Some(run_id.to_string());
+        msg.job_run_outcome = Some(outcome.to_string());
+        let result = crate::ai::ingest::ingest_external_messages_impl(&[msg], conn);
+        assert_eq!(result.inserted_count, 1, "{:?}", result);
+        (job_id, job_session)
+    }
+
+    fn receipts_via_command_810(app: &tauri::App<tauri::test::MockRuntime>, thread: &str) -> Result<Vec<JobReceiptFields>, String> {
+        get_job_receipts(thread.to_string(), app.state::<DbState>())
+    }
+
+    fn receipt_app_810(conn: Connection) -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app
+    }
+
+    /// The command returns one entry per report row of the thread and
+    /// nothing else: not an old plain row, not another thread's report. The
+    /// name is the job's title now, not at the run. Mutation: drop the
+    /// `job_run_id IS NOT NULL` filter, or read the name from the row, and
+    /// this reddens.
+    #[test]
+    fn receipt_command_returns_the_fields_for_a_thread() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let other = create_session_internal(&conn, "workspace", "captain-810", "user", true, None).unwrap().id;
+        let (job_id, job_session) = seed_receipt_810(&conn, &origin, "Weekly digest", "run-a", "finished", "own-a", true);
+        seed_receipt_810(&conn, &other, "Other chat", "run-z", "finished", "own-z", true);
+        // An old report bubble and an ordinary message: no run id, no receipt.
+        conn.execute("INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, job_id) VALUES ('old-bubble', 'workspace', ?1, 'assistant', 'old report', ?2)", params![origin, job_id]).unwrap();
+        conn.execute("INSERT INTO chat_messages_local (id, project_id, thread_id, role, content) VALUES ('plain', 'workspace', ?1, 'user', 'hi')", params![origin]).unwrap();
+        conn.execute("UPDATE agent_jobs SET title = 'Renamed digest' WHERE id = ?1", params![job_id]).unwrap();
+
+        let app = receipt_app_810(conn);
+        let receipts = receipts_via_command_810(&app, &origin).unwrap();
+        assert_eq!(receipts.len(), 1, "{:?}", receipts);
+        let r = &receipts[0];
+        assert_eq!(r.job_run_id, "run-a");
+        assert_eq!(r.job_run_outcome, "finished");
+        assert_eq!(r.job_id.as_deref(), Some(job_id.as_str()));
+        assert!(r.job_exists);
+        assert_eq!(r.job_name.as_deref(), Some("Renamed digest"), "the name is read live");
+        assert_eq!(r.job_session_id.as_deref(), Some(job_session.as_str()));
+        assert_eq!(r.anchor_message_id.as_deref(), Some("own-a"));
+        assert!(r.anchor_exists);
+        assert!(!r.needs_ok);
+        assert!(!r.message_id.is_empty());
+        assert!(receipts_via_command_810(&app, "no-such-thread").unwrap().is_empty());
+    }
+
+    /// Needs your OK follows the run, not the job: run 1 has a pending
+    /// request, run 2 of the same job does not; closing the request clears
+    /// run 1. Mutation: match on `job_id` instead of `run_id` and run 2 reads
+    /// true.
+    #[test]
+    fn receipt_needs_ok_follows_the_run_not_the_job() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let (job_id, _) = seed_receipt_810(&conn, &origin, "Blocked then fine", "run-1", "finished", "own-1", true);
+        let mut second = build_report_back_message(&origin, "own-2", "captain-810".to_string(), "crew-810", &job_id, "run-2", JobOutcome::Done, "ok", "test-model");
+        second.job_run_id = Some("run-2".to_string());
+        second.job_run_outcome = Some("finished".to_string());
+        assert_eq!(crate::ai::ingest::ingest_external_messages_impl(&[second], &conn).inserted_count, 1);
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act)
+             VALUES ('conn-810', 'Linear', 'linear', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            [],
+        )
+        .unwrap();
+        let request_id = crate::ai::mcp_consent::insert_consent_request(
+            &conn, Some("run-1"), &job_id, "conn-810", None, "save_issue", "save_issue", crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+        )
+        .unwrap()
+        .expect("request written");
+
+        let app = receipt_app_810(conn);
+        let needs = |app: &tauri::App<tauri::test::MockRuntime>| -> Vec<(String, bool)> {
+            receipts_via_command_810(app, &origin).unwrap().into_iter().map(|r| (r.job_run_id, r.needs_ok)).collect()
+        };
+        assert_eq!(needs(&app), vec![("run-1".to_string(), true), ("run-2".to_string(), false)]);
+        app.state::<DbState>()
+            .0
+            .lock()
+            .unwrap()
+            .execute("UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'allowed' WHERE id = ?1", params![request_id])
+            .unwrap();
+        assert_eq!(needs(&app), vec![("run-1".to_string(), false), ("run-2".to_string(), false)], "closing the request clears it");
+    }
+
+    /// A deleted job leaves its report row; the command says the job is gone
+    /// (so the receipt can say "A deleted job" and hide Open session) and
+    /// gives no name or session. A job that exists whose own-session message
+    /// is gone keeps its session id and reports the anchor missing, so Open
+    /// session opens the session at its end.
+    #[test]
+    fn receipt_command_reports_a_deleted_job_and_a_missing_anchor() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let (gone_job, _) = seed_receipt_810(&conn, &origin, "Will be deleted", "run-gone", "finished", "own-gone", true);
+        let (_kept_job, kept_session) = seed_receipt_810(&conn, &origin, "Kept", "run-kept", "failed", "own-kept", false);
+        conn.execute("DELETE FROM agent_jobs WHERE id = ?1", params![gone_job]).unwrap();
+
+        let app = receipt_app_810(conn);
+        let receipts = receipts_via_command_810(&app, &origin).unwrap();
+        assert_eq!(receipts.len(), 2, "a deleted job leaves its report row: {:?}", receipts);
+        let gone = receipts.iter().find(|r| r.job_run_id == "run-gone").unwrap();
+        assert!(!gone.job_exists);
+        assert_eq!(gone.job_name, None);
+        assert_eq!(gone.job_session_id, None);
+        assert!(!gone.anchor_exists);
+        assert_eq!(gone.job_id.as_deref(), Some(gone_job.as_str()), "the row still names the job it came from");
+        let kept = receipts.iter().find(|r| r.job_run_id == "run-kept").unwrap();
+        assert!(kept.job_exists);
+        assert_eq!(kept.job_run_outcome, "failed");
+        assert_eq!(kept.job_session_id.as_deref(), Some(kept_session.as_str()));
+        assert_eq!(kept.anchor_message_id.as_deref(), Some("own-kept"));
+        assert!(!kept.anchor_exists, "the stored message is not found, so Open session opens at the end");
+    }
+
+    /// A read that fails returns one fixed sentence: no table, column, or
+    /// driver text reaches the caller. The real cause goes to stderr.
+    #[test]
+    fn receipt_command_error_carries_no_internal_text() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        conn.execute_batch("DROP TABLE connection_consent_requests").unwrap();
+        let app = receipt_app_810(conn);
+        let err = receipts_via_command_810(&app, &origin).expect_err("a missing table must fail the read");
+        assert_eq!(err, "Pane could not read the job receipts.");
+    }
 }
 
 

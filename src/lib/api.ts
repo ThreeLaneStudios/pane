@@ -2719,6 +2719,28 @@ export async function getJobStatus(jobId: string): Promise<JobStatusInfo | null>
   return invoke('get_job_status', { jobId }) as Promise<JobStatusInfo | null>;
 }
 
+/** #810 (spec 36.8.1): what the receipt in a chat needs for one job report
+ *  row, read live (`ai::scheduler::get_job_receipts`). `job_exists: false`
+ *  means "A deleted job" and no Open session. `anchor_exists: false` means
+ *  Open session opens the session at its end. */
+export interface JobReceiptFields {
+  message_id: string;
+  job_run_id: string;
+  job_run_outcome: 'finished' | 'failed' | 'stopped' | 'could_not_start';
+  job_id: string | null;
+  job_exists: boolean;
+  job_name: string | null;
+  job_session_id: string | null;
+  anchor_message_id: string | null;
+  anchor_exists: boolean;
+  needs_ok: boolean;
+}
+
+/** The receipt fields for every job report row of a chat. */
+export async function getJobReceipts(threadId: string): Promise<JobReceiptFields[]> {
+  return invoke('get_job_receipts', { threadId }) as Promise<JobReceiptFields[]>;
+}
+
 // ─── Home → Scheduled panel (§36.3.8, #3050 PR 8) ─────────────────────────
 
 /** Every `agent_jobs` row except `kind = 'spawn'`, across every project —

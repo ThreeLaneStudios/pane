@@ -536,9 +536,13 @@ mod tests {
         // `connection_consent_requests` rebuilt with `run_id`, `tool_name`,
         // and `UNIQUE (run_id, connection_id, reason)`) is that new
         // migration arm.
+        // #810 (job receipt, PR 1a): bumped 99 → 100. The new
+        // `Some(ref old_version) if old_version == "99"` arm (migrate_v100,
+        // `chat_messages_local.job_run_id` and `job_run_outcome`, both
+        // nullable TEXT, no backfill) is that new migration arm.
 
         const LOWEST_SUPPORTED_VERSION: u32 = 62;
-        const CURRENT_VERSION: u32 = 99;
+        const CURRENT_VERSION: u32 = 100;
         
         // Parse SCHEMA_VERSION from migrations.rs
         let schema_version: u32 = crate::migrations::SCHEMA_VERSION.parse().expect("SCHEMA_VERSION should parse as u32");
@@ -3018,6 +3022,165 @@ mod tests {
         );
         let notes_after: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
         assert_eq!(notes_after, notes_before, "pre-existing notes must survive the v98→v99 migration untouched");
+
+        unsafe {
+            std::env::remove_var("PANE_TEST_MODE");
+            std::env::remove_var("PANE_TEST_DB");
+        }
+    }
+
+    // ─── #810 (job receipt, PR 1a) v100: the run id and outcome on chat rows ──
+    //
+    // v100 adds two nullable TEXT columns to `chat_messages_local`,
+    // `job_run_id` and `job_run_outcome`, written only by job report-back.
+    // No backfill: every old row keeps NULL in both, so it stays a plain
+    // bubble. The table is per-device (not in `CRR_TABLES`).
+
+    /// A real v99 database: a fresh install with the two v100 columns taken
+    /// off `chat_messages_local`, stamped "99", holding one old report row.
+    fn make_v99_chat_db() -> Connection {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        for col in ["job_run_outcome", "job_run_id"] {
+            if column_exists(&conn, "chat_messages_local", col) {
+                conn.execute_batch(&format!("ALTER TABLE chat_messages_local DROP COLUMN {};", col))
+                    .expect("take the v100 column off to make a v99 table");
+            }
+        }
+        conn.execute("UPDATE ai_settings SET value = '99' WHERE key = 'schema_version'", [])
+            .expect("stamp v99");
+        assert!(!column_exists(&conn, "chat_messages_local", "job_run_id"), "the v99 table has no job_run_id");
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, role, content, thread_id, job_id, oc_message_id, model)
+             VALUES ('old-report', 'assistant', '**a** (job j) reported:\n\nold text', 'sess-origin', 'job-old', 'job-report-job-old', 'm')",
+            [],
+        )
+        .expect("seed an old report row");
+        conn
+    }
+
+    fn chat_columns_810(conn: &Connection) -> Vec<(String, String, i64, i64)> {
+        conn.prepare("SELECT name, type, \"notnull\", pk FROM pragma_table_info('chat_messages_local') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_fresh_install_v100_has_job_run_columns() {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        assert_eq!(get_schema_version(&conn), Some(crate::migrations::SCHEMA_VERSION.to_string()));
+        let cols = chat_columns_810(&conn);
+        for name in ["job_run_id", "job_run_outcome"] {
+            let col = cols.iter().find(|c| c.0 == name).unwrap_or_else(|| panic!("fresh install must have {}", name));
+            assert_eq!((col.1.as_str(), col.2), ("TEXT", 0), "{} is nullable TEXT", name);
+        }
+    }
+
+    /// The acceptance test for v100: the columns appear, the old row keeps
+    /// every value and gets NULL in both, the version is stamped, a second
+    /// run changes nothing, and the table is still per-device.
+    #[test]
+    fn test_v99_to_v100_adds_job_run_columns_and_leaves_old_rows_null() {
+        let conn = make_v99_chat_db();
+        crate::migrations::run_migrations(&conn).expect("v99→v100 migration should succeed");
+
+        assert_eq!(get_schema_version(&conn), Some(crate::migrations::SCHEMA_VERSION.to_string()));
+        assert!(column_exists(&conn, "chat_messages_local", "job_run_id"), "v100 must add job_run_id");
+        assert!(column_exists(&conn, "chat_messages_local", "job_run_outcome"), "v100 must add job_run_outcome");
+        let (content, run_id, outcome, job_id, key): (String, Option<String>, Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT content, job_run_id, job_run_outcome, job_id, oc_message_id FROM chat_messages_local WHERE id = 'old-report'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("the old row must survive");
+        assert_eq!(content, "**a** (job j) reported:\n\nold text");
+        assert_eq!((run_id, outcome), (None, None), "an old row is not backfilled");
+        assert_eq!((job_id.as_deref(), key.as_deref()), (Some("job-old"), Some("job-report-job-old")));
+
+        assert!(!crate::migrations::CRR_TABLES.contains(&"chat_messages_local"), "chat_messages_local is per-device");
+        assert!(!table_exists(&conn, "chat_messages_local__crsql_clock"), "no CRR clock table for a per-device table");
+
+        crate::migrations::run_migrations(&conn).expect("second run at v100 should be idempotent");
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    /// The v99→v100 arm and a fresh install give the same column list for
+    /// `chat_messages_local`, so the two paths cannot drift.
+    #[test]
+    fn test_v100_chat_messages_fresh_install_parity() {
+        let fresh = setup_test_db();
+        crate::migrations::run_migrations(&fresh).expect("fresh install should succeed");
+        let migrated = make_v99_chat_db();
+        crate::migrations::run_migrations(&migrated).expect("v99→v100 migration should succeed");
+        assert_eq!(chat_columns_810(&migrated), chat_columns_810(&fresh), "column list must match, in order");
+    }
+
+    /// The arm runs its step and only then stamps the version. Sabotage the
+    /// step (no `chat_messages_local` to alter) and assert the error surfaces
+    /// and the stamp stays "99".
+    #[test]
+    fn test_migrate_v100_stamp_happens_after_step_not_before() {
+        let conn = make_v99_chat_db();
+        conn.execute_batch("DROP TABLE chat_messages_local;").expect("sabotage");
+        let result = crate::migrations::run_migrations(&conn);
+        assert!(result.is_err(), "run_migrations must surface migrate_v100's failure, not swallow it");
+        assert_eq!(get_schema_version(&conn), Some("99".to_string()), "the stamp must not advance when the step failed");
+    }
+
+    /// The REAL `tests/fixtures/upgrade-from-v99.db` fixture (built by
+    /// `scripts/build-v99-fixture.sh`, verified by
+    /// `scripts/verify-upgrade-fixture.sh`), not an in-memory downgrade.
+    #[test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    fn test_upgrade_from_v99_fixture_migrates_cleanly_to_v100() {
+        use std::path::PathBuf;
+        use tempfile::TempDir;
+
+        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/upgrade-from-v99.db");
+        assert!(fixture_path.exists(), "upgrade-from-v99.db fixture not found at {:?}; see scripts/build-v99-fixture.sh", fixture_path);
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let scratch_path = temp_dir.path().join("scratch-upgrade-v99.db");
+        std::fs::copy(&fixture_path, &scratch_path).expect("copy fixture to scratch path");
+        unsafe {
+            std::env::set_var("PANE_TEST_MODE", "1");
+            std::env::set_var("PANE_TEST_DB", scratch_path.to_str().unwrap());
+            std::env::set_var("PANE_TEST_ROOT", temp_dir.path());
+        }
+        // The arm calls `create_migration_backup`, which touches the real
+        // macOS Keychain unless a MockKeychain is installed.
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+
+        let conn = rusqlite::Connection::open(&scratch_path).expect("open fixture db");
+        let version_before: String = conn
+            .query_row("SELECT value FROM ai_settings WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_before, "99", "fixture must be stamped at v99 before migration");
+        assert!(!column_exists(&conn, "chat_messages_local", "job_run_id"), "a v99 fixture has no job_run_id");
+        let notes_before: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        let chat_before: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local", [], |r| r.get(0)).unwrap();
+
+        let result = crate::migrations::run_migrations(&conn);
+        assert!(result.is_ok(), "v99→{} migration on the real fixture must succeed: {:?}", crate::migrations::SCHEMA_VERSION, result);
+
+        let version_after: String = conn
+            .query_row("SELECT value FROM ai_settings WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_after, crate::migrations::SCHEMA_VERSION);
+        assert!(column_exists(&conn, "chat_messages_local", "job_run_id"));
+        assert!(column_exists(&conn, "chat_messages_local", "job_run_outcome"));
+        let with_run: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local WHERE job_run_id IS NOT NULL OR job_run_outcome IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(with_run, 0, "no existing row is given a run id or outcome");
+        let chat_after: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local", [], |r| r.get(0)).unwrap();
+        assert_eq!(chat_after, chat_before, "no chat row is lost");
+        let notes_after: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes_after, notes_before, "pre-existing notes must survive the v99→v100 migration untouched");
 
         unsafe {
             std::env::remove_var("PANE_TEST_MODE");
