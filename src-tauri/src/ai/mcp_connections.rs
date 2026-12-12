@@ -1530,24 +1530,54 @@ fn status_change_log_line(connection_id: &str, status: &str) -> String {
 }
 
 /// The log line for a tool discovery that failed right after a sign-in.
+/// §41.5 (#817 item 7): the class only. The error's own text can carry the
+/// service's reply.
 fn sign_in_discovery_failure_log_line(connection_id: &str, e: &ConnectError) -> String {
     format!(
-        "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, class={}, marking it error with tokens kept: {:?}",
+        "[CONNECTIONS] discover_tools_after_sign_in: tool discovery failed for {} right after sign-in, class={}, marking it error with tokens kept",
         connection_id,
-        e.log_class(),
-        e
+        e.log_class()
     )
+}
+
+/// The class label of a failed sign-in, for the log. No variant's text is
+/// used: `Refused` carries the service's callback text.
+fn sign_in_error_log_class(e: &mcp_oauth::SignInError) -> &'static str {
+    use mcp_oauth::SignInError;
+    match e {
+        SignInError::TimedOut => "timed_out",
+        SignInError::Cancelled => "cancelled",
+        SignInError::Refused(_) => "refused",
+        SignInError::BrowserCouldNotOpen => "browser_could_not_open",
+        SignInError::ReplyMismatch => "reply_mismatch",
+        SignInError::Other(_) => "other",
+        SignInError::ClientIdRejected(_) => "client_id_rejected",
+    }
 }
 
 /// The log line for a sign-in that failed. `context` names the caller.
 fn sign_in_failure_log_line(context: &str, subject: &str, e: &mcp_oauth::SignInError) -> String {
-    format!("[CONNECTIONS] {}: sign-in failed for {}: {:?}", context, subject, e)
+    format!("[CONNECTIONS] {}: sign-in failed for {}, class={}", context, subject, sign_in_error_log_class(e))
 }
 
-/// The log line for a sign-in discovery (the service's sign-in details)
-/// that failed before a sign-in started.
+/// The class label of a failed sign-in details discovery, for the log.
+fn oauth_discovery_error_log_class(e: &mcp_transport::OAuthDiscoveryError) -> &'static str {
+    use mcp_transport::OAuthDiscoveryError as E;
+    match e {
+        E::Blocked(_) => "blocked",
+        E::PrmUnreachable(_) => "prm_unreachable",
+        E::PrmMalformed(_) => "prm_malformed",
+        E::PrmNoAuthorizationServers => "prm_no_authorization_servers",
+        E::AsMetadataUnreachable(_) => "as_metadata_unreachable",
+        E::AsMetadataMalformed(_) => "as_metadata_malformed",
+        E::AsMetadataMissingPkceSupport => "as_metadata_missing_pkce_support",
+    }
+}
+
+/// The log line for a sign-in details discovery (the service's sign-in
+/// metadata) that failed before a sign-in started.
 fn oauth_discovery_failure_log_line(name: &str, e: &mcp_transport::OAuthDiscoveryError) -> String {
-    format!("[CONNECTIONS] connection_oauth_sign_in_start: discovery failed for {}: {:?}", name, e)
+    format!("[CONNECTIONS] connection_oauth_sign_in_start: discovery failed for {}, class={}", name, oauth_discovery_error_log_class(e))
 }
 
 /// Sets `error` with `reason`. If that write fails too, the reason is
@@ -2298,6 +2328,7 @@ where
                         return connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary);
                     }
                 };
+                eprintln!("{}", status_change_log_line(&connection_id, "connected"));
                 // Design screens 1 & 3's "N tools changed since you connected"
                 // banner: accumulate across refreshes until "Mark as reviewed"
                 // explicitly clears it (ruling 6's in-memory, per-process state).
@@ -2384,6 +2415,7 @@ pub async fn connection_rebind_key(
         Some(&trimmed),
         AlsoCommit::Connected { protocol_version: discovery.protocol_version.as_deref() },
     )?;
+    eprintln!("{}", status_change_log_line(&connection_id, "connected"));
     let all_changed = accumulate_changed_tools(&runtime, &connection_id, newly_changed)?;
     connection_detail_impl(&conn, &connection_id, &all_changed).map(|d| d.summary)
 }
