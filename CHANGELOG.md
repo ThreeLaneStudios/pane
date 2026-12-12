@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: Run now, and Run job again on the Allow card, now start the job right away instead of waiting up to a minute for the next check. (#820)
+
 ## [1.0.96] - 2026-12-11
 
 - Jobs: the number in the Jobs header now matches what the Active and Done tabs show, instead of also counting deleted jobs. (#773)

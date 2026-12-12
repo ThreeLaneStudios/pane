@@ -5231,7 +5231,8 @@ pub(crate) const RUN_ONCE_MORE_KINDS: [&str; 3] = ["once", "recurring", "heartbe
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunOnceMoreOutcome {
-    /// The job will be claimed on the next scheduler tick.
+    /// The job is due now; the command wakes the scheduler tick, which
+    /// claims it at once (#820).
     Started,
     /// The job is running now, so nothing was changed (it never starts twice).
     StillRunning,
@@ -7692,8 +7693,10 @@ fn build_job_context_clone(job: &ClaimedJob) -> serde_json::Value {
 /// `openclaw` (there is no longer a separate OC dispatch branch here;
 /// `prepare_job_dispatch` resolves `AiProvider::OpenClaw` credentials the
 /// same way an interactive OC chat turn does). Called from
-/// `start_scheduler_tick` as both the one-shot launch pass and every
-/// `RUNTIME_TICK_SECS` thereafter — the SAME function, two call sites.
+/// `start_scheduler_tick` as the one-shot launch pass, every
+/// `RUNTIME_TICK_SECS` thereafter, and (#820) at once when Run now or Run
+/// job again wakes the loop through `SchedulerWake`. The SAME function for
+/// all three triggers; a wake adds no second claim or dispatch path.
 pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: tauri::AppHandle<R>) {
     // §36.6.2 (#3050 PR 7): the background OC pickup is its own independent
     // step, not folded into the job-claim loop below — called unconditionally,
@@ -8901,8 +8904,13 @@ pub(crate) async fn run_oc_background_pickup<R: tauri::Runtime>(
 
 /// #820: the scheduler tick's wake signal. Managed once in `lib.rs` and
 /// handed to `start_scheduler_tick`; Run now and Run job again call
-/// `signal` after their update succeeds. RED-FIRST STUB: `signal` does
-/// nothing yet, so the loop still waits the full interval.
+/// `signal` after their update succeeds, and the loop runs the normal
+/// `scheduler_tick` at once. It is only a nudge: the tick's one claim
+/// (`claim_due_jobs`/`claim_job`) still decides what runs, so a click and a
+/// tick can never both start one job. `Notify::notify_one` keeps one permit
+/// when the loop is not waiting (a tick is running, or the loop has not
+/// reached its first wait at launch), so a signal is never lost, and many
+/// signals collapse to one extra tick.
 #[derive(Clone, Default)]
 pub struct SchedulerWake(Arc<tokio::sync::Notify>);
 
@@ -8913,11 +8921,11 @@ impl SchedulerWake {
 
     /// Ask the tick loop to run one tick now.
     pub(crate) fn signal(&self, reason: &str) {
-        let _ = reason;
+        eprintln!("[SCHEDULER] Wake requested: {}", reason);
+        self.0.notify_one();
     }
 
     /// Resolves when a signal is waiting, consuming it.
-    #[cfg_attr(not(test), allow(dead_code))]
     async fn woken(&self) {
         self.0.notified().await;
     }
@@ -8934,10 +8942,10 @@ impl SchedulerWake {
 /// Spawned once from `lib.rs`'s `.setup()` closure, same shape as
 /// `ai::extraction_worker::start_extraction_worker` — a free-standing async
 /// task via `tauri::async_runtime::spawn`, never a Tauri command, never on
-/// the main thread.
+/// the main thread. #820: `wake` lets Run now and Run job again run the next
+/// tick at once instead of waiting out the interval.
 pub async fn start_scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: tauri::AppHandle<R>, wake: SchedulerWake) {
     eprintln!("[SCHEDULER] Tick started (interval={}s)", RUNTIME_TICK_SECS);
-    let _ = &wake;
 
     // §36.3.5's own wording: "on launch, and whenever the tick finds
     // next_run_at more than one interval in the past" is ONE piece of logic
@@ -8946,8 +8954,16 @@ pub async fn start_scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app
     // differently-shaped "run due jobs on launch" function.
     scheduler_tick(db.clone(), app.clone()).await;
 
+    // #820: the third call site. Each pass waits for whichever comes first,
+    // the interval or a wake from Run now / Run job again, then runs the same
+    // `scheduler_tick`. The interval stays the safety net; it is not shortened.
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(RUNTIME_TICK_SECS)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(RUNTIME_TICK_SECS)) => {}
+            _ = wake.woken() => {
+                eprintln!("[SCHEDULER] Tick woken early");
+            }
+        }
         scheduler_tick(db.clone(), app.clone()).await;
     }
 }
