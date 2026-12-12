@@ -6289,9 +6289,9 @@ mod tests {
     // ── §41.5 v21, #811 PR B2: a failed local save keeps its own class ──────
 
     const TOOL_LIST_NOT_SAVED_BASECAMP: &str =
-        "Basecamp signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.";
+        "Basecamp signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.";
     const SAVED_SIGN_IN_UNREADABLE_RIVERSIDE: &str =
-        "Riverside signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
+        "Riverside signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.";
 
     /// Text that must never reach a stored reason, a returned summary, or a
     /// screen (scope "Audit fails on"), plus the triggers' own message.
