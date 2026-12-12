@@ -6503,21 +6503,100 @@ mod tests {
         }
     }
 
-    /// Scope B2 test 6. The log line itself is not captured by the test
-    /// harness, so this checks the one function that builds it: a fixed
-    /// `[CONNECTIONS]` line with the class label, the connection id, and no
-    /// internal text. Red on f98a8fd: no such class or line existed.
+    /// Kitteh's audit of #830, finding 1. Red on b369b3b: when the
+    /// `needs_reauth` write after a failed sign-in failed, the call returned
+    /// "connection_reauth_oauth: update failed: induced" to the screen.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_reauth_oauth_via_a_failed_status_write_after_a_failed_sign_in_returns_only_the_plain_reason() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::bind_oauth_secret_to_connection(&conn, "sec-1", "Riverside sign-in", "c1", "https://riverside.com", "dcr-secret-abc").unwrap();
+        write_oauth_meta(&conn, "c1", &oauth_meta_for_test()).unwrap();
+        conn.execute_batch("CREATE TRIGGER abort_status BEFORE UPDATE OF status ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let db = DbState::new(conn);
+
+        let refuse = |auth_url: String| async move {
+            let state = query_param(&auth_url, "state").unwrap();
+            let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+            spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
+            Ok(())
+        };
+        let result = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", refuse, Some(reqwest::Client::new()), discovery_never_runs).await;
+
+        assert_eq!(result, Err("Riverside refused the sign-in. Nothing was saved.".to_string()));
+    }
+
+    /// Kitteh's audit of #830, finding 1. Red on b369b3b: pinned sign-in
+    /// details that cannot be read returned "read_oauth_meta: malformed
+    /// oauth_meta JSON: ..." to the screen.
+    #[tokio::test]
+    async fn connection_reauth_oauth_via_unreadable_pinned_sign_in_details_return_only_the_plain_reason() {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth', oauth_meta = '{not json' WHERE id = 'c1'", []).unwrap();
+        let db = DbState::new(conn);
+
+        let result = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", |_: String| async { panic!("must never open the browser when the pinned details cannot be read") }, None, discovery_never_runs).await;
+
+        assert_eq!(result, Err("Pane has no pinned sign-in details for this connection yet.".to_string()));
+    }
+
+    /// Makes `db`'s lock poisoned the way production would: a thread panics
+    /// while holding it.
+    fn poison_the_database_lock(db: &DbState) {
+        let joined = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = db.0.lock().unwrap();
+                panic!("induced panic while holding the database lock");
+            })
+            .join()
+        });
+        assert!(joined.is_err() && db.0.is_poisoned());
+    }
+
+    /// Kitteh's audit of #830, finding 8. Red on b369b3b: a poisoned lock
+    /// returned "DB lock error: ..." to the screen.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn discover_tools_after_sign_in_with_a_poisoned_database_lock_returns_only_the_plain_reason() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        let db = DbState::new(conn);
+        poison_the_database_lock(&db);
+
+        let outcome = discover_tools_after_sign_in_with(&db, "c1", "https://riverside.com/mcp", false, true, discovery_never_runs).await;
+
+        match outcome {
+            Err(text) => assert_eq!(text, TOOL_LIST_NOT_SAVED_BASECAMP.replace("Basecamp", "Riverside")),
+            Ok(_) => panic!("the status could not be stored, so the reason must come back as the error text"),
+        }
+    }
+
+    /// Scope B2 test 6, with Matt's ruling 15 on #830. The log line itself
+    /// is not captured by the test harness, so this checks the one function
+    /// that builds it: the class label, the connection id, and the
+    /// database's own error text, while the screen-facing reason stays plain.
+    /// Red on b369b3b: the line carried the class only.
     #[test]
-    fn a_failed_local_write_is_logged_with_a_class_and_no_internal_text() {
-        let saved = local_failure_log_line(LocalFailure::ToolListNotSaved, "conn-1");
-        let unreadable = local_failure_log_line(LocalFailure::SavedSignInUnreadable, "conn-1");
+    fn a_failed_local_write_logs_its_class_and_the_database_text_but_shows_only_the_plain_reason() {
+        let internal = "store_discovered_tools: commit failed: induced";
+        let saved = local_failure_log_line(LocalFailure::ToolListNotSaved, "conn-1", Some(internal));
+        let unreadable = local_failure_log_line(LocalFailure::SavedSignInUnreadable, "conn-1", None);
         assert!(saved.starts_with("[CONNECTIONS] "), "{}", saved);
         assert!(saved.contains("class=local_save_failed"), "{}", saved);
+        assert!(saved.contains(internal), "ruling 15: the log carries the database text: {}", saved);
         assert!(unreadable.contains("class=saved_sign_in_unreadable"), "{}", unreadable);
+        assert_no_internal_text("the keychain class's log line", &unreadable);
         for line in [&saved, &unreadable] {
             assert!(line.contains("conn-1"), "{}", line);
             assert!(line.contains("status=error"), "{}", line);
-            assert_no_internal_text("the log line", line);
+        }
+        for failure in [LocalFailure::ToolListNotSaved, LocalFailure::SavedSignInUnreadable] {
+            assert_no_internal_text("the screen-facing reason", &failure.user_message("Basecamp"));
         }
         assert_eq!(LocalFailure::ToolListNotSaved.user_message("Basecamp"), TOOL_LIST_NOT_SAVED_BASECAMP);
         assert_eq!(LocalFailure::SavedSignInUnreadable.user_message("Riverside"), SAVED_SIGN_IN_UNREADABLE_RIVERSIDE);

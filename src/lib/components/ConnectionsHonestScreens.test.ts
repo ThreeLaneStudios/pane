@@ -146,6 +146,31 @@ describe('connection detail, a re-sign-in that fails (#811 PR B2)', () => {
   });
 });
 
+// Matt's ruling 12 on #830: the saved-sign-in reason says "Press Sign in
+// again", so the error banner has a Sign in again button for that reason.
+describe('connection detail, error banner, saved sign-in unreadable (#811 PR B2)', () => {
+  it('shows Sign in again for the saved-sign-in reason, runs the re-sign-in, and shows its error', async () => {
+    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', last_error: SIGN_IN_UNREADABLE_REASON })));
+    mocks.connectionReauthOauth.mockRejectedValue(new Error('Linear refused the sign-in. Nothing was saved.'));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    const banner = await view.findByTestId('error-banner');
+    expect(banner.textContent).toContain(SIGN_IN_UNREADABLE_REASON);
+    expect(view.getByTestId('test-again-btn')).toBeTruthy();
+
+    await fireEvent.click(view.getByTestId('error-sign-in-again-btn'));
+
+    expect(mocks.connectionReauthOauth).toHaveBeenCalledWith('c1');
+    expect((await view.findByTestId('reauth-error')).textContent).toBe('Linear refused the sign-in. Nothing was saved.');
+  });
+
+  it('shows no Sign in again button for the tool-list reason', async () => {
+    mocks.connectionDetail.mockResolvedValue(detailOf(summary({ status: 'error', last_error: NOT_SAVED_REASON })));
+    const view = render(ConnectionDetail, { props: { connectionId: 'c1', onBack: vi.fn() } });
+    await view.findByTestId('error-banner');
+    expect(view.queryByTestId('error-sign-in-again-btn')).toBeNull();
+  });
+});
+
 describe('connection detail, Test banner', () => {
   async function renderDetail(s: ConnectionSummary) {
     mocks.connectionDetail.mockResolvedValue(detailOf(s));
