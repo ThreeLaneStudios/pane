@@ -4482,6 +4482,75 @@ mod tests {
         assert!(wrong.is_empty(), "these sign-in failures do not show their fixed plain line: {:?}", wrong);
     }
 
+    /// Screen 7's pasted submit on `db`, up to the browser step, which it
+    /// must never reach.
+    async fn submit_pasted(db: &crate::database::DbState, client_id: &str, client_secret: Option<&str>) -> SignInError {
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        continue_pasted_oauth_sign_in_via(
+            db,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta_with(None, false),
+            client_id.to_string(),
+            client_secret.map(|s| s.to_string()),
+            Some(reqwest::Client::new()),
+            |_auth_url: String| async move { panic!("must never open the browser") },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// #817 item 2 (Matt's Q9): a failed local write while saving a pasted
+    /// client id shows W1 and ends that attempt, never database or keychain
+    /// text.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_failed_local_write_while_saving_a_pasted_client_id_shows_w1_and_ends_the_attempt() {
+        let _kc = KeychainGuard::set();
+        let db = sign_in_db();
+        let abort = format!(
+            "CREATE TRIGGER abort_oauth_meta BEFORE UPDATE OF oauth_meta ON connections BEGIN SELECT RAISE(ABORT, 'refused {}'); END;",
+            SIGN_IN_SENTINEL
+        );
+        db.0.lock().unwrap().execute_batch(&abort).unwrap();
+        let meta_write = submit_pasted(&db, "pane-client-1", None).await;
+        let keychain_write = {
+            let _failing = KeychainGuard::set_with(Box::new(FailingStoreKeychain));
+            submit_pasted(&sign_in_db(), "pane-client-1", Some("pasted-client-secret")).await
+        };
+        for (label, err) in [("oauth_meta write", meta_write), ("keychain write", keychain_write)] {
+            let shown = err.user_message("Riverside");
+            assert_eq!(err, SignInError::SetupFailed, "{}", label);
+            assert_eq!(shown, W1_START, "{}", label);
+            assert!(!err.is_retryable_client_id_rejection(), "{}: the attempt ends", label);
+            assert!(!SIGN_IN_NEEDLES.iter().any(|needle| shown.contains(needle)), "{}", label);
+        }
+    }
+
+    /// #817 item 2: Pane's own refusal of an empty client id or a short
+    /// secret stays retryable on screen 7, and nothing is written first.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_refused_pasted_client_id_or_short_secret_stays_retryable_and_writes_nothing() {
+        let _kc = KeychainGuard::set();
+        for (label, client_id, client_secret, expected) in [
+            ("empty client id", "   ", None, "Paste the client ID the service gave you."),
+            ("short secret", "pane-client-1", Some("short"), "A secret must be at least 8 characters."),
+        ] {
+            let db = sign_in_db();
+            let err = submit_pasted(&db, client_id, client_secret).await;
+            assert_eq!(err, SignInError::ClientIdRejected(expected.to_string()), "{}", label);
+            assert!(err.is_retryable_client_id_rejection(), "{}", label);
+            let meta = mcp_connections::read_oauth_meta(&db.0.lock().unwrap(), "c1").unwrap();
+            assert!(meta.is_none(), "{}: nothing is written before the check", label);
+            assert_eq!(secrets_count(&db), 0, "{}", label);
+        }
+    }
+
     /// #817 item 15b: the log line for a failed token exchange carries a
     /// class and, for a refused exchange, only the HTTP status code, never
     /// the service's reply or a serde error that quotes it.
