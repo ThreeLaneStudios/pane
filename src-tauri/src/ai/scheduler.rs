@@ -4220,12 +4220,12 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
         };
 
         // Ruling 1 (Matt, 2026-10-27), generalized: for recurring/heartbeat
-        // jobs, recompute next_run_at and return status to 'pending' NOW,
-        // under this same lock — not after the dispatched turn finishes (this
-        // PR carries no `job_id` field on `AgentLoopInputs` yet, so there is
-        // no completion signal to wait on for the API path either; §36.2's
-        // auto-continue PR is what wires that). The schedule's own recurrence
-        // depends only on Pane's clock, never on this firing's outcome.
+        // jobs, recompute next_run_at NOW, under this same lock. The
+        // schedule's own recurrence depends only on Pane's clock, never on
+        // this firing's outcome. #833: the row stays `running` until the run
+        // ends; the finish (`settle_recurring_job_outcome_with_reason`, or
+        // `supervise_job_run` for a run that ended without settling) returns
+        // it to `pending`, so a running repeating job is never claimed twice.
         let ran_late = if row.kind == "recurring" || row.kind == "heartbeat" {
             match recompute_recurrence(conn, &row) {
                 Ok(missed) => missed,
@@ -4395,13 +4395,13 @@ fn is_missed(cron: &str, old_next: DateTime<Local>, now: DateTime<Local>) -> boo
     }
 }
 
-/// §36.3.5 + Ruling 1: recompute `next_run_at` and flip `status` back to
-/// `'pending'`, incrementing `missed_count` by exactly one PER COLLAPSE EVENT
+/// §36.3.5 + Ruling 1: recompute `next_run_at`, incrementing `missed_count` by exactly one PER COLLAPSE EVENT
 /// (never per missed interval — §36.3.5's own wording: "a schedule that
 /// missed 40 firings... runs one catch-up, not 40"). "Missed" is determined
 /// by asking: if we'd recomputed from the OLD `next_run_at` instead of now,
 /// would that recomputed time ALSO already be due? If yes, at least one
 /// scheduled firing was skipped entirely — a collapse, not an on-time tick.
+/// #833: `status` is left `running`; the run's finish returns it to `pending`.
 fn recompute_recurrence(conn: &rusqlite::Connection, row: &ClaimedJobRow) -> Result<bool, String> {
     let cron = row
         .cron
@@ -4422,8 +4422,7 @@ fn recompute_recurrence(conn: &rusqlite::Connection, row: &ClaimedJobRow) -> Res
     let new_missed_count = if missed { row.missed_count + 1 } else { row.missed_count };
 
     conn.execute(
-        "UPDATE agent_jobs SET status = 'pending', next_run_at = ?1, missed_count = ?2, \
-         finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ?3",
+        "UPDATE agent_jobs SET next_run_at = ?1, missed_count = ?2, updated_at = datetime('now') WHERE id = ?3",
         params![next_stored, new_missed_count, row.id],
     )
     .map_err(|e| format!("recompute_recurrence UPDATE failed for {}: {}", row.id, e))?;
@@ -5474,6 +5473,8 @@ pub(crate) fn write_job_terminal_status_with_reason(
 /// - `Stopped`: not part of the ladder (a user-initiated Stop is not a
 ///   transport failure) — passed straight through to
 ///   `write_job_terminal_status`, unchanged.
+/// - #833: the row is `running` for the whole run, so `Done` and a strike
+///   below the third also return it to `pending` (`END_REPEATING_RUN_SQL`).
 ///
 /// Returns `(status_word, Option<(attempt, max_attempts, terminal,
 /// streak_started_at)>)`. The second element is `Some` only on a `Failed`
@@ -5495,6 +5496,13 @@ pub(crate) fn settle_recurring_job_outcome(
     settle_recurring_job_outcome_with_reason(conn, job_id, outcome, None)
 }
 
+/// #833: the end of one run of a repeating job. A row still `running` goes
+/// back to `pending` (shown as Active); any other status (a job paused or
+/// stopped meanwhile) is kept. Part of the one finish UPDATE, never a
+/// second write.
+const END_REPEATING_RUN_SQL: &str =
+    "status = CASE WHEN status = 'running' THEN 'pending' ELSE status END, finished_at = datetime('now')";
+
 /// #772: `settle_recurring_job_outcome`, with the reason stored in
 /// `last_error` if this failure is the terminal strike. `None` stores
 /// `JOB_FAILED_ERROR_TEXT`.
@@ -5508,7 +5516,7 @@ pub(crate) fn settle_recurring_job_outcome_with_reason(
         JobOutcome::Stopped => (write_job_terminal_status(conn, job_id, outcome), None),
         JobOutcome::Done => {
             if let Err(e) = conn.execute(
-                "UPDATE agent_jobs SET consecutive_failures = 0, last_failed_at = NULL, updated_at = datetime('now') WHERE id = ?1",
+                &format!("UPDATE agent_jobs SET {}, consecutive_failures = 0, last_failed_at = NULL, updated_at = datetime('now') WHERE id = ?1", END_REPEATING_RUN_SQL),
                 params![job_id],
             ) {
                 eprintln!(
@@ -5548,14 +5556,14 @@ pub(crate) fn settle_recurring_job_outcome_with_reason(
             } else if prior_count == 0 {
                 // First failure of a new streak — set last_failed_at too.
                 conn.execute(
-                    "UPDATE agent_jobs SET consecutive_failures = ?1, last_failed_at = ?2, updated_at = datetime('now') WHERE id = ?3",
+                    &format!("UPDATE agent_jobs SET {}, consecutive_failures = ?1, last_failed_at = ?2, updated_at = datetime('now') WHERE id = ?3", END_REPEATING_RUN_SQL),
                     params![new_count, streak_started_at, job_id],
                 )
             } else {
                 // 2nd/3rd-of-3 failure of an ONGOING streak — count only,
                 // last_failed_at deliberately untouched (see above).
                 conn.execute(
-                    "UPDATE agent_jobs SET consecutive_failures = ?1, updated_at = datetime('now') WHERE id = ?2",
+                    &format!("UPDATE agent_jobs SET {}, consecutive_failures = ?1, updated_at = datetime('now') WHERE id = ?2", END_REPEATING_RUN_SQL),
                     params![new_count, job_id],
                 )
             };
@@ -7953,7 +7961,12 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                 let job_chain_depth = job.chain_depth;
                 let db_for_bookkeeping = db.clone();
                 let app_for_report = app.clone();
-                tauri::async_runtime::spawn(async move {
+                // #833: set once this run's status write is done. The
+                // supervisor below releases the row if the run ended (a
+                // panic, or an early return) before it was set.
+                let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let settled_by_run = settled.clone();
+                let run = tauri::async_runtime::spawn(async move {
                     let result = run_agent_loop(loop_inputs).await;
                     let tool_calls_used = result.tool_calls_used;
 
@@ -8019,6 +8032,7 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                         } else {
                             (write_job_terminal_status(&conn, &job_id_for_bookkeeping, result.outcome), None)
                         };
+                    settled_by_run.store(true, std::sync::atomic::Ordering::SeqCst);
 
                     // #772: which bell this run raises, if any. Decided once,
                     // here; the emits below only act on the answer.
@@ -8551,6 +8565,16 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                         );
                     }
                 });
+                let chip_target_supervisor = job.origin_session_id.clone().unwrap_or_else(|| job.session_id.clone());
+                tauri::async_runtime::spawn(supervise_job_run(
+                    db.clone(),
+                    app.clone(),
+                    job.id.clone(),
+                    job.kind.clone(),
+                    chip_target_supervisor,
+                    settled,
+                    run,
+                ));
             }
             Err(e) => {
                 // #772: this used to log and leave the job `running` forever
@@ -8939,27 +8963,103 @@ impl SchedulerWake {
     }
 }
 
-/// #833: recover jobs a closed app left `running`. Stub (red-first commit).
-pub(crate) fn recover_jobs_left_running(_conn: &rusqlite::Connection) -> Result<(usize, usize), String> {
-    Ok((0, 0))
+/// #833 (Matt's ruling 2): the reason a job left `running` by a closed app
+/// ends with, for a kind that is not run again.
+const JOB_LEFT_RUNNING_AT_CLOSE_TEXT: &str = "Pane closed while this job was running.";
+
+/// #833: recover the jobs a closed app left `running` (§36.3.3). A
+/// `recurring` or `heartbeat` job returns to `pending`, shown as Active; any
+/// other kind ends `failed` with `JOB_LEFT_RUNNING_AT_CLOSE_TEXT` and is not
+/// run again. Rows that are not `running` are untouched, so a second call
+/// changes nothing. Both writes are one transaction. Called once, by
+/// `scheduler_launch_pass`, before the first tick and before any run of this
+/// process can exist. Returns `(returned_to_pending, failed)`.
+pub(crate) fn recover_jobs_left_running(conn: &rusqlite::Connection) -> Result<(usize, usize), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("recover_jobs_left_running: could not begin: {}", e))?;
+    let returned = tx
+        .execute(
+            "UPDATE agent_jobs SET status = 'pending', finished_at = datetime('now'), updated_at = datetime('now') \
+             WHERE status = 'running' AND kind IN ('recurring', 'heartbeat')",
+            [],
+        )
+        .map_err(|e| format!("recover_jobs_left_running: repeating jobs: {}", e))?;
+    let failed = tx
+        .execute(
+            "UPDATE agent_jobs SET status = 'failed', last_error = ?1, finished_at = datetime('now'), updated_at = datetime('now') \
+             WHERE status = 'running' AND kind NOT IN ('recurring', 'heartbeat')",
+            params![JOB_LEFT_RUNNING_AT_CLOSE_TEXT],
+        )
+        .map_err(|e| format!("recover_jobs_left_running: other jobs: {}", e))?;
+    tx.commit().map_err(|e| format!("recover_jobs_left_running: could not commit: {}", e))?;
+    eprintln!(
+        "[SCHEDULER] Startup sweep: {} repeating job(s) back to pending, {} job(s) failed (left running by a closed app)",
+        returned, failed
+    );
+    Ok((returned, failed))
 }
 
-/// #833: the launch pass. Stub (red-first commit): the tick only.
+/// #833: the launch pass. The startup sweep runs once, here, before the
+/// first tick, so a job a closed app left `running` is recovered before
+/// anything is claimed. Then the same `scheduler_tick` every later pass runs.
 async fn scheduler_launch_pass<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: tauri::AppHandle<R>) {
+    match db.lock() {
+        Ok(conn) => {
+            if let Err(e) = recover_jobs_left_running(&conn) {
+                eprintln!("[SCHEDULER] Startup sweep failed: {}", e);
+            }
+        }
+        Err(e) => eprintln!("[SCHEDULER] Startup sweep: failed to acquire db lock: {}", e),
+    }
     scheduler_tick(db, app).await;
 }
 
-/// #833: waits for one run and releases its row. Stub (red-first commit).
+/// The reason kept on a job whose run ended before it wrote its own status.
+const RUN_ENDED_UNEXPECTEDLY_TEXT: &str = "The run ended unexpectedly before it finished.";
+
+/// #833: the end of one dispatched run. Awaits the run's task, and if the
+/// run ended without writing its own status (it panicked, or returned
+/// early), settles it as a failed run: one strike for a repeating job,
+/// `failed` for any other kind. Only a row still `running` is touched, so a
+/// run that settled itself is never settled twice. Holds no lock across an
+/// `.await`. A poisoned lock (a panic while it was held) is still used for
+/// this one guarded write, so the row is released.
 async fn supervise_job_run<R: tauri::Runtime>(
-    _db: Arc<Mutex<DbConn>>,
-    _app: tauri::AppHandle<R>,
-    _job_id: String,
-    _kind: String,
-    _chip_target: String,
-    _settled: Arc<std::sync::atomic::AtomicBool>,
+    db: Arc<Mutex<DbConn>>,
+    app: tauri::AppHandle<R>,
+    job_id: String,
+    kind: String,
+    chip_target: String,
+    settled: Arc<std::sync::atomic::AtomicBool>,
     run: tauri::async_runtime::JoinHandle<()>,
 ) {
-    let _ = run.await;
+    if let Err(e) = run.await {
+        eprintln!("[SCHEDULER] job {} ({}): its run ended abnormally: {}", job_id, kind, e);
+    }
+    if settled.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let status = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        let current: Option<String> = conn
+            .query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0))
+            .optional()
+            .unwrap_or_else(|e| {
+                eprintln!("[SCHEDULER] job {}: could not read its status after the run: {}", job_id, e);
+                None
+            });
+        if current.as_deref() != Some("running") {
+            return;
+        }
+        if kind == "recurring" || kind == "heartbeat" {
+            settle_recurring_job_outcome_with_reason(&conn, &job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT)).0
+        } else {
+            write_job_terminal_status_with_reason(&conn, &job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT))
+        }
+    };
+    eprintln!("[SCHEDULER] job {} ({}): run ended without settling, released as {}", job_id, kind, status);
+    emit_chip_changed(&app, &job_id, &chip_target, status);
 }
 
 /// Spawned once from `lib.rs`'s `.setup()` closure, same shape as
@@ -8975,7 +9075,8 @@ pub async fn start_scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app
     // triggered from two call sites — this launch pass calls the exact same
     // `scheduler_tick` the periodic loop calls below, never a second,
     // differently-shaped "run due jobs on launch" function.
-    scheduler_tick(db.clone(), app.clone()).await;
+    // #833: the launch pass runs the startup sweep once, first.
+    scheduler_launch_pass(db.clone(), app.clone()).await;
 
     // #820: the third call site. Each pass waits for whichever comes first,
     // the interval or a wake from Run now / Run job again, then runs the same
