@@ -7637,9 +7637,13 @@ mod tests {
     #[test]
     fn connection_rebind_key_logs_its_start_with_the_id_and_never_the_key() {
         let src = production_text_collapsed(include_str!("mcp_connections.rs"));
-        let start = src.find("pub async fn connection_rebind_key(").expect("connection_rebind_key not found");
+        // The body runs from past this header to the next item's ` fn `, so
+        // the search cannot stop on the ` fn ` inside `pub async fn` itself.
+        let header = "pub async fn connection_rebind_key(";
+        let start = src.find(header).expect("connection_rebind_key not found") + header.len();
         let body = &src[start..];
-        let body = &body[..body[3..].find(" fn ").map(|e| e + 3).unwrap_or(body.len())];
+        let body = &body[..body.find(" fn ").unwrap_or(body.len())];
+        assert!(body.contains("connection_rebind_key_via("), "the scan must cover the command's body: {}", body);
         assert!(
             body.contains("eprintln!(\"[CONNECTIONS] connection_rebind_key called with: connection_id={}\", connection_id);"),
             "connection_rebind_key must log its start with the id"
@@ -7772,7 +7776,7 @@ mod tests {
     /// Item 7 (Matt's Q11), reconcile's query. Red on 2e9f5ad:
     /// `Err("reconcile_missing_keychain_entries: prepare failed: ...")`.
     #[test]
-    fn reconcile_a_failed_query_does_not_fail() {
+    fn reconcile_a_failed_prepare_does_not_fail() {
         let conn = setup_db();
         conn.execute_batch("DROP TABLE secrets;").unwrap();
         assert_eq!(reconcile_missing_keychain_entries(&conn), Ok(()));
