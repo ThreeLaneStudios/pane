@@ -605,6 +605,18 @@ pub(crate) struct OAuthSecretBlob {
     pub expiry: TokenExpiry,
 }
 
+/// The one length rule for an oauth client secret (#817 PR 7, Matt's
+/// ruling): trimmed, at least `MIN_SECRET_LENGTH` characters. The bind
+/// below calls it, and `persist_registration_outcome` (`mcp_oauth.rs`)
+/// calls it before any write, so a refusal is told apart from a failed
+/// local write by where it came from, never by its text.
+pub(crate) fn check_oauth_client_secret(client_secret: &str) -> Result<(), String> {
+    if trim_value(client_secret).chars().count() < MIN_SECRET_LENGTH {
+        return Err(SHORT_VALUE_ERROR.to_string());
+    }
+    Ok(())
+}
+
 /// Ruling 3 (#553, Matt, 2026-12-02): "A client secret issued by
 /// registration is stored the same way as a pasted one — inside that
 /// connection's one sign-in entry. It gets no separate row in the Secrets
@@ -631,10 +643,8 @@ pub(crate) fn bind_oauth_secret_to_connection(
     bound_origin: &str,
     client_secret: &str,
 ) -> Result<(), String> {
+    check_oauth_client_secret(client_secret)?;
     let client_secret = trim_value(client_secret);
-    if client_secret.chars().count() < MIN_SECRET_LENGTH {
-        return Err(SHORT_VALUE_ERROR.to_string());
-    }
 
     let blob = OAuthSecretBlob { client_secret: Some(client_secret.to_string()), ..Default::default() };
     let serialized =
@@ -1675,6 +1685,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, SAVE_FAILED_ERROR);
         assert!(test_oauth_secret_blob_for("sec-1").is_none(), "the keychain write must be rolled back when the DB insert fails");
+    }
+
+    /// #817 PR 7 (Matt's ruling): `check_oauth_client_secret` is the one
+    /// length rule for an oauth client secret. The bind refuses exactly what
+    /// it refuses, with the same text, so the rule cannot drift.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn check_oauth_client_secret_and_the_bind_refuse_the_same_values() {
+        let _kc = KeychainGuard::set();
+        for (i, value) in ["", "short", "1234567", "  1234567  ", "12345678", "  12345678  "].into_iter().enumerate() {
+            let conn = setup_db();
+            let checked = check_oauth_client_secret(value);
+            let bound = bind_oauth_secret_to_connection(&conn, &format!("sec-{}", i), "x", "conn-1", "https://x.com", value);
+            assert_eq!(checked, bound, "case {}", i);
+        }
+        assert_eq!(check_oauth_client_secret("short"), Err(SHORT_VALUE_ERROR.to_string()));
     }
 
     // ── store_oauth_tokens (ruling 5, PR 3 piece 4) ───────────────────────

@@ -282,10 +282,11 @@ fn register_via_cimd() -> ClientRegistration {
 
 /// Ruling 12's pasted route: a client id (and optionally a secret) the
 /// user typed in, from a screen piece 7 builds — no network call at all.
-/// The only validation this piece owns is non-emptiness; §41.1's 8-
-/// character minimum for a pasted SECRET is enforced where it's actually
-/// stored (`secrets::bind_oauth_secret_to_connection`), not duplicated
-/// here.
+/// The only validation this function owns is non-emptiness. §41.1's 8-
+/// character minimum for a pasted SECRET has one copy, in
+/// `secrets::check_oauth_client_secret`; `persist_registration_outcome`
+/// runs it before any write and the bind calls it again, so it is not
+/// duplicated here.
 #[allow(dead_code)] // no production caller until piece 7 builds screen 7's submit; exercised by this module's own tests
 fn register_with_pasted_client_id(client_id: String, client_secret: Option<String>) -> Result<ClientRegistration, String> {
     let client_id = client_id.trim().to_string();
@@ -419,21 +420,28 @@ async fn register_client_via(
 /// goes into the connection's ONE sign-in entry via
 /// `secrets::bind_oauth_secret_to_connection` — ruling 3, never a second
 /// row, never a bespoke write path per registration path.
+///
+/// #817 item 2 (Matt's Q9): the error is typed, so a caller never tells a
+/// refusal from a failed local write by its text.
 #[allow(dead_code)] // no production caller until piece 4 wires the sign-in flow; exercised directly by this module's own tests
 fn persist_registration_outcome(
     conn: &rusqlite::Connection,
     connection_id: &str,
     oauth_meta: &OAuthMeta,
     outcome: &ClientRegistrationOutcome,
-) -> Result<(), String> {
+) -> Result<(), PersistRegistrationError> {
     let registration = match outcome {
         ClientRegistrationOutcome::Dcr(r) | ClientRegistrationOutcome::Cimd(r) | ClientRegistrationOutcome::Pasted(r) => r,
         ClientRegistrationOutcome::RequiresPastedClientId => return Ok(()),
     };
+    if let Some(client_secret) = &registration.client_secret {
+        crate::secrets::check_oauth_client_secret(client_secret).map_err(PersistRegistrationError::Refused)?;
+    }
 
     let mut fresh = oauth_meta.clone();
     fresh.client_id = Some(registration.client_id.clone());
-    mcp_connections::write_oauth_meta(conn, connection_id, &fresh)?;
+    mcp_connections::write_oauth_meta(conn, connection_id, &fresh)
+        .map_err(|_| PersistRegistrationError::LocalWrite("write_oauth_meta"))?;
 
     if let Some(client_secret) = &registration.client_secret {
         let (connection_name, bound_origin): (String, String) = conn
@@ -442,13 +450,26 @@ fn persist_registration_outcome(
                 rusqlite::params![connection_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(|_| "Connection not found.".to_string())?;
-        let secret_name = crate::secrets::generate_unique_oauth_secret_name(conn, &connection_name)?;
+            .map_err(|_| PersistRegistrationError::LocalWrite("connection_lookup"))?;
+        let secret_name = crate::secrets::generate_unique_oauth_secret_name(conn, &connection_name)
+            .map_err(|_| PersistRegistrationError::LocalWrite("secret_name"))?;
         let secret_id = Uuid::new_v4().to_string();
-        crate::secrets::bind_oauth_secret_to_connection(conn, &secret_id, &secret_name, connection_id, &bound_origin, client_secret)?;
+        crate::secrets::bind_oauth_secret_to_connection(conn, &secret_id, &secret_name, connection_id, &bound_origin, client_secret)
+            .map_err(|_| PersistRegistrationError::LocalWrite("bind_secret"))?;
     }
 
     Ok(())
+}
+
+/// Why saving a registration failed (#817 item 2, Matt's Q9).
+#[derive(Debug, PartialEq)]
+pub enum PersistRegistrationError {
+    /// Pane's own check refused a pasted value before anything was
+    /// written. Carries Pane's own line; screen 7 lets the user retry.
+    Refused(String),
+    /// A local read or write failed. Carries only the step, for the log,
+    /// never the error's text. Shows W1 and ends the attempt.
+    LocalWrite(&'static str),
 }
 
 /// Piece 4's entry point for the DCR/CIMD half of registration: register,
@@ -486,7 +507,7 @@ pub async fn register_and_persist_client(
 ) -> Result<ClientRegistrationOutcome, String> {
     let outcome = register_client(oauth_meta, loopback_redirect_uri).await;
     let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    persist_registration_outcome(&conn, connection_id, oauth_meta, &outcome)?;
+    persist_registration_outcome(&conn, connection_id, oauth_meta, &outcome).map_err(|e| format!("{:?}", e))?;
     Ok(outcome)
 }
 
@@ -501,8 +522,8 @@ pub fn register_and_persist_pasted_client(
     oauth_meta: &OAuthMeta,
     client_id: String,
     client_secret: Option<String>,
-) -> Result<ClientRegistrationOutcome, String> {
-    let registration = register_with_pasted_client_id(client_id, client_secret)?;
+) -> Result<ClientRegistrationOutcome, PersistRegistrationError> {
+    let registration = register_with_pasted_client_id(client_id, client_secret).map_err(PersistRegistrationError::Refused)?;
     let outcome = ClientRegistrationOutcome::Pasted(registration);
     persist_registration_outcome(conn, connection_id, oauth_meta, &outcome)?;
     Ok(outcome)
@@ -661,9 +682,11 @@ pub(crate) enum SignInError {
     TokenSaveFailed,
     /// Ruling 1 (#553, Matt, 2026-12-03), screen 7's pasted-client-id
     /// submit only: Pane's OWN local validation rejected the pasted
-    /// value before any network call at all (exactly
-    /// `register_with_pasted_client_id`'s empty-after-trim check —
-    /// "Paste the client ID the service gave you."). Named apart from
+    /// value before any network call at all: either
+    /// `register_with_pasted_client_id`'s empty-after-trim check
+    /// ("Paste the client ID the service gave you.") or the shared
+    /// client secret length check (`secrets::check_oauth_client_secret`,
+    /// run first by `persist_registration_outcome`). Named apart from
     /// `SetupFailed` on purpose: this is the one failure mode screen 7's
     /// own caller must treat as retryable-in-place rather than rolling
     /// the connection back (see `is_retryable_client_id_rejection`
@@ -1445,12 +1468,18 @@ where
     };
     {
         let conn = db.0.lock().map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "save_pasted_client", "db_lock"))?;
-        // Ruling 1 (#553, Matt, 2026-12-03): this specific failure — Pane's
-        // own local validation, before any network call — is the "mistyped
-        // client id" case the caller must treat as retryable-in-place, so
-        // it gets its own variant rather than `SetupFailed`.
-        register_and_persist_pasted_client(&conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone())
-            .map_err(SignInError::ClientIdRejected)?;
+        // Ruling 1 (#553, Matt, 2026-12-03): Pane's own refusal, before any
+        // network call, is the "mistyped client id" case the caller treats
+        // as retryable-in-place. A failed local write is W1 and ends the
+        // attempt (Matt's Q9, #817). Told apart by type, never by text.
+        register_and_persist_pasted_client(&conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone()).map_err(
+            |e| match e {
+                PersistRegistrationError::Refused(line) => SignInError::ClientIdRejected(line),
+                PersistRegistrationError::LocalWrite(step) => {
+                    sign_in_step_failed(SignInError::SetupFailed, "save_pasted_client", step)
+                }
+            },
+        )?;
     }
     let listener = LoopbackListener::bind().await?;
     run_authorization_code_sign_in_via(
@@ -4440,6 +4469,14 @@ mod tests {
         let db = sign_in_db();
         db.0.lock().unwrap().execute_batch("DROP TABLE secrets; DROP TABLE connections").unwrap();
         rows.push(("registration save, new connection", finish_new_with(&db, cimd_outcome()).await, W1_START));
+        let db = sign_in_db();
+        let garble = format!(
+            "CREATE TRIGGER garble_oauth_meta AFTER UPDATE OF oauth_meta ON connections \
+             BEGIN UPDATE connections SET oauth_meta = 'not json {}' WHERE id = NEW.id; END;",
+            SIGN_IN_SENTINEL
+        );
+        db.0.lock().unwrap().execute_batch(&garble).unwrap();
+        rows.push(("oauth_meta read-back, new connection", finish_new_with(&db, cimd_outcome()).await, W1_START));
         let pasted = ClientRegistrationOutcome::Pasted(ClientRegistration { client_id: "pane-client-1".to_string(), client_secret: None });
         rows.push(("unexpected pasted outcome", finish_new_with(&sign_in_db(), pasted).await, W1_START));
 
@@ -4480,6 +4517,75 @@ mod tests {
             .map(|(label, _, _)| label.to_string())
             .collect();
         assert!(wrong.is_empty(), "these sign-in failures do not show their fixed plain line: {:?}", wrong);
+    }
+
+    /// Screen 7's pasted submit on `db`, up to the browser step, which it
+    /// must never reach.
+    async fn submit_pasted(db: &crate::database::DbState, client_id: &str, client_secret: Option<&str>) -> SignInError {
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        continue_pasted_oauth_sign_in_via(
+            db,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta_with(None, false),
+            client_id.to_string(),
+            client_secret.map(|s| s.to_string()),
+            Some(reqwest::Client::new()),
+            |_auth_url: String| async move { panic!("must never open the browser") },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// #817 item 2 (Matt's Q9): a failed local write while saving a pasted
+    /// client id shows W1 and ends that attempt, never database or keychain
+    /// text.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_failed_local_write_while_saving_a_pasted_client_id_shows_w1_and_ends_the_attempt() {
+        let _kc = KeychainGuard::set();
+        let db = sign_in_db();
+        let abort = format!(
+            "CREATE TRIGGER abort_oauth_meta BEFORE UPDATE OF oauth_meta ON connections BEGIN SELECT RAISE(ABORT, 'refused {}'); END;",
+            SIGN_IN_SENTINEL
+        );
+        db.0.lock().unwrap().execute_batch(&abort).unwrap();
+        let meta_write = submit_pasted(&db, "pane-client-1", None).await;
+        let keychain_write = {
+            let _failing = KeychainGuard::set_with(Box::new(FailingStoreKeychain));
+            submit_pasted(&sign_in_db(), "pane-client-1", Some("pasted-client-secret")).await
+        };
+        for (label, err) in [("oauth_meta write", meta_write), ("keychain write", keychain_write)] {
+            let shown = err.user_message("Riverside");
+            assert_eq!(err, SignInError::SetupFailed, "{}", label);
+            assert_eq!(shown, W1_START, "{}", label);
+            assert!(!err.is_retryable_client_id_rejection(), "{}: the attempt ends", label);
+            assert!(!SIGN_IN_NEEDLES.iter().any(|needle| shown.contains(needle)), "{}", label);
+        }
+    }
+
+    /// #817 item 2: Pane's own refusal of an empty client id or a short
+    /// secret stays retryable on screen 7, and nothing is written first.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_refused_pasted_client_id_or_short_secret_stays_retryable_and_writes_nothing() {
+        let _kc = KeychainGuard::set();
+        for (label, client_id, client_secret, expected) in [
+            ("empty client id", "   ", None, "Paste the client ID the service gave you."),
+            ("short secret", "pane-client-1", Some("short"), "A secret must be at least 8 characters."),
+        ] {
+            let db = sign_in_db();
+            let err = submit_pasted(&db, client_id, client_secret).await;
+            assert_eq!(err, SignInError::ClientIdRejected(expected.to_string()), "{}", label);
+            assert!(err.is_retryable_client_id_rejection(), "{}", label);
+            let meta = mcp_connections::read_oauth_meta(&db.0.lock().unwrap(), "c1").unwrap();
+            assert!(meta.is_none(), "{}: nothing is written before the check", label);
+            assert_eq!(secrets_count(&db), 0, "{}", label);
+        }
     }
 
     /// #817 item 15b: the log line for a failed token exchange carries a
