@@ -4153,6 +4153,47 @@ fn load_claimed_job_row(conn: &rusqlite::Connection, job_id: &str) -> Result<Cla
     .map_err(|e| format!("load_claimed_job_row failed for {}: {}", job_id, e))
 }
 
+/// #834: the jobs that hold a place under "Concurrent jobs": every `running`
+/// row except a reminder (§36.3.3, Concurrency). The claim and the panel's
+/// `queued` flag read this one count.
+const RUNNING_JOBS_COUNT_SQL: &str = "SELECT COUNT(*) FROM agent_jobs WHERE status = 'running' AND kind != 'reminder'";
+
+/// #834: `ai_settings.job_concurrency`, or `RUNTIME_DEFAULT_CONCURRENCY`.
+fn read_job_concurrency(conn: &rusqlite::Connection) -> u32 {
+    crate::database::get_ai_setting(conn, "job_concurrency")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(RUNTIME_DEFAULT_CONCURRENCY)
+}
+
+/// #834: true when a `pending` job is due now (the claim's own predicate).
+fn a_due_job_is_waiting(conn: &rusqlite::Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_jobs \
+         WHERE status = 'pending' AND next_run_at IS NOT NULL AND next_run_at <= datetime('now'))",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("due job check failed: {}", e))
+}
+
+/// #834: a run has ended, so a place may be free. Wake the tick when a due
+/// job waits, so it starts at once (§36.3.1). Takes the lock only to read,
+/// and signals after releasing it. No wake when nothing waits.
+fn wake_tick_if_a_job_waits<R: tauri::Runtime>(db: &Arc<Mutex<DbConn>>, app: &tauri::AppHandle<R>, job_id: &str) {
+    let waiting = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        a_due_job_is_waiting(&conn)
+    };
+    match waiting {
+        Ok(false) => {}
+        Ok(true) => match app.try_state::<SchedulerWake>() {
+            Some(wake) => wake.signal(&format!("job {} ended, a due job waits", job_id)),
+            None => eprintln!("[SCHEDULER] job {} ended, a due job waits, no wake registered: the next tick starts it", job_id),
+        },
+        Err(e) => eprintln!("[SCHEDULER] job {} ended: {}; the next tick starts any waiting job", job_id, e),
+    }
+}
+
 /// §36.3.3/§36.11: "scheduler claims before it runs." A single conditional
 /// `UPDATE ... WHERE status='pending'`, checked via the affected-row count —
 /// never a `SELECT` followed by a separate `UPDATE` (that shape would be
@@ -4178,17 +4219,34 @@ pub(crate) fn claim_job(conn: &rusqlite::Connection, job_id: &str) -> Result<boo
 /// architecture doesn't have), only the SQL inside `claim_job`'s single
 /// transaction needs to be correct, which the claim-before-run test proves
 /// directly against that function.
+///
+/// #834: `limit` is the most jobs running at once. The `running` rows
+/// (reminders excepted) are counted here, on the caller's connection, in the
+/// same lock hold as the claim, and only `limit` minus that count are
+/// claimed. A due reminder is always claimed. Due jobs left over stay
+/// `pending` and due.
 pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<Vec<ClaimedJob>, String> {
+    let running: i64 = conn
+        .query_row(RUNNING_JOBS_COUNT_SQL, [], |row| row.get(0))
+        .map_err(|e| format!("claim_due_jobs running count failed: {}", e))?;
+    let free = (i64::from(limit) - running).max(0);
+    if free == 0 && matches!(a_due_job_is_waiting(conn), Ok(true)) {
+        eprintln!("[SCHEDULER] Concurrency: {} job(s) running, limit {}; due jobs stay queued", running, limit);
+    }
     let candidate_ids: Vec<String> = {
         let mut stmt = conn
             .prepare(
                 "SELECT id FROM agent_jobs \
                  WHERE status = 'pending' AND next_run_at IS NOT NULL AND next_run_at <= datetime('now') \
-                 ORDER BY next_run_at LIMIT ?1",
+                 AND (kind = 'reminder' OR id IN ( \
+                     SELECT id FROM agent_jobs \
+                     WHERE status = 'pending' AND next_run_at IS NOT NULL AND next_run_at <= datetime('now') \
+                     AND kind != 'reminder' ORDER BY next_run_at LIMIT ?1)) \
+                 ORDER BY next_run_at",
             )
             .map_err(|e| format!("claim_due_jobs SELECT prepare failed: {}", e))?;
         let rows = stmt
-            .query_map(params![limit], |row| row.get::<_, String>(0))
+            .query_map(params![free], |row| row.get::<_, String>(0))
             .map_err(|e| format!("claim_due_jobs SELECT query failed: {}", e))?;
         rows.filter_map(|r| r.ok()).collect()
     };
@@ -4975,18 +5033,24 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
             &format!(
                 "SELECT j.id, j.title, j.kind, a.name, COALESCE(p.name, 'Home') as project_name, j.project_id, \
                         j.next_run_at, j.status, j.missed_count, j.started_at, j.finished_at, j.last_error, j.session_id, \
-                        j.brief, j.cron, j.run_at, j.agent_id, {} \
+                        j.brief, j.cron, j.run_at, j.agent_id, {}, \
+                        (j.status = 'pending' AND j.kind != 'reminder' AND j.next_run_at IS NOT NULL \
+                         AND j.next_run_at <= datetime('now') AND ({}) >= ?1) \
                  FROM agent_jobs j \
                  JOIN ai_agents a ON a.id = j.agent_id \
                  LEFT JOIN projects p ON p.id = j.project_id \
                  WHERE j.kind NOT IN ('spawn', 'wake') AND j.archived_at IS NULL \
                  ORDER BY j.next_run_at",
-                needs_ok_sql("j.id")
+                needs_ok_sql("j.id"),
+                RUNNING_JOBS_COUNT_SQL
             ),
         )
         .map_err(|e| format!("list_scheduled_jobs prepare: {}", e))?;
+    // #834 (§36.3.8): `queued` is a due job waiting while the limit is
+    // reached, from the same count as the claim.
+    let limit = read_job_concurrency(&conn);
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![limit], |row| {
             Ok(serde_json::json!({
                 "id": row.get::<_, String>(0)?,
                 "title": row.get::<_, String>(1)?,
@@ -5007,6 +5071,7 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
                 "agent_id": row.get::<_, String>(16)?,
                 // #553 build PR 4d (§41.9): a request for this job is pending.
                 "needs_ok": row.get::<_, bool>(17)?,
+                "queued": row.get::<_, bool>(18)?,
             }))
         })
         .map_err(|e| format!("list_scheduled_jobs query_map: {}", e))?
@@ -7736,9 +7801,7 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                 return;
             }
         };
-        crate::database::get_ai_setting(&conn, "job_concurrency")
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(RUNTIME_DEFAULT_CONCURRENCY)
+        read_job_concurrency(&conn)
     };
 
     // Claim ALL due rows up to `concurrency` in ONE lock acquisition, then
@@ -8582,6 +8645,8 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                 // strike for a repeating job) and raises the failure bell.
                 // `record_dispatch_failure` logs the reason once.
                 record_dispatch_failure(&db, &app, &job, &e);
+                // #834: this run ended without starting; its place is free.
+                wake_tick_if_a_job_waits(&db, &app, &job.id);
             }
         }
     }
@@ -9024,7 +9089,8 @@ const RUN_ENDED_UNEXPECTEDLY_TEXT: &str = "The run ended unexpectedly before it 
 /// `failed` for any other kind. Only a row still `running` is touched, so a
 /// run that settled itself is never settled twice. Holds no lock across an
 /// `.await`. A poisoned lock (a panic while it was held) is still used for
-/// this one guarded write, so the row is released.
+/// this one guarded write, so the row is released. #834: then, with no lock
+/// held, it wakes the tick when a due job waits for the freed place.
 async fn supervise_job_run<R: tauri::Runtime>(
     db: Arc<Mutex<DbConn>>,
     app: tauri::AppHandle<R>,
@@ -9037,6 +9103,20 @@ async fn supervise_job_run<R: tauri::Runtime>(
     if let Err(e) = run.await {
         eprintln!("[SCHEDULER] job {} ({}): its run ended abnormally: {}", job_id, kind, e);
     }
+    release_unsettled_run(&db, &app, &job_id, &kind, &chip_target, &settled);
+    wake_tick_if_a_job_waits(&db, &app, &job_id);
+}
+
+/// #833: the release step of `supervise_job_run`, for a run that ended
+/// without writing its own status.
+fn release_unsettled_run<R: tauri::Runtime>(
+    db: &Arc<Mutex<DbConn>>,
+    app: &tauri::AppHandle<R>,
+    job_id: &str,
+    kind: &str,
+    chip_target: &str,
+    settled: &std::sync::atomic::AtomicBool,
+) {
     if settled.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
@@ -9053,13 +9133,13 @@ async fn supervise_job_run<R: tauri::Runtime>(
             return;
         }
         if kind == "recurring" || kind == "heartbeat" {
-            settle_recurring_job_outcome_with_reason(&conn, &job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT)).0
+            settle_recurring_job_outcome_with_reason(&conn, job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT)).0
         } else {
-            write_job_terminal_status_with_reason(&conn, &job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT))
+            write_job_terminal_status_with_reason(&conn, job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT))
         }
     };
     eprintln!("[SCHEDULER] job {} ({}): run ended without settling, released as {}", job_id, kind, status);
-    emit_chip_changed(&app, &job_id, &chip_target, status);
+    emit_chip_changed(app, job_id, chip_target, status);
 }
 
 /// Spawned once from `lib.rs`'s `.setup()` closure, same shape as
@@ -15302,7 +15382,6 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     /// starts the second job. No timing luck: the gate orders every step.
     #[tokio::test]
     async fn limit_one_runs_one_at_a_time_end_to_end() {
-        use std::io::Write as _;
         let conn = make_conn();
         seed_agent(&conn, "agent-834", "ollama", None);
         seed_job_834(&conn, "job-first-834", "once", "pending", DUE_834);
