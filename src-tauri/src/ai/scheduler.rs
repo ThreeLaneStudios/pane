@@ -5016,7 +5016,7 @@ pub struct JobReceiptFields {
 }
 
 /// #810: the receipt fields for every report row of a thread.
-pub(crate) fn read_job_receipts(_conn: &Connection, _thread_id: &str) -> Result<Vec<JobReceiptFields>, String> {
+pub(crate) fn read_job_receipts(_conn: &rusqlite::Connection, _thread_id: &str) -> Result<Vec<JobReceiptFields>, String> {
     Ok(Vec::new())
 }
 
@@ -15553,7 +15553,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     /// A captain with an origin chat, a crew agent for the jobs, and the
     /// origin session id.
     fn seed_captain_and_origin_810(conn: &Connection) -> String {
-        seed_agent(conn, "captain-810", "anthropic", None);
+        seed_agent(conn, "captain-810", "ollama", None);
         seed_agent(conn, "crew-810", "ollama", None);
         create_session_internal(conn, "workspace", "captain-810", "user", true, None)
             .expect("seed origin session")
@@ -15830,7 +15830,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             .create_async()
             .await;
         crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
-        let wake_job = create_wake_job(&conn, &origin, "workspace", "crew-810", "[a job finished]", &parent, &parent, 1).unwrap();
+        let wake_job = create_wake_job(&conn, &origin, "workspace", "captain-810", "[a job finished]", &parent, &parent, 1).unwrap();
         let db = Arc::new(Mutex::new(DbConn::new(conn)));
         scheduler_tick(db.clone(), test_app_handle()).await;
         wait_for_job_to_settle_833(&db, &wake_job).await;
