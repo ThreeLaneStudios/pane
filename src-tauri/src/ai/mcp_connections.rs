@@ -306,6 +306,9 @@ pub fn connections_list(
 /// codebase (`resolve_callable_tool`'s dispatch-time query included) sees
 /// the same corrected truth, not a value only the list screen happens to
 /// override in memory.
+/// The line for an `api_key` connection with no saved key (reconcile and Test).
+const NO_SAVED_KEY_LINE: &str = "This computer has no saved key for this connection. Re-enter the key.";
+
 fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
     let candidates: Vec<String> = conn
         .prepare(
@@ -329,10 +332,8 @@ fn reconcile_missing_keychain_entries(conn: &Connection) -> Result<(), String> {
         };
         if !keychain_entry_present {
             conn.execute(
-                "UPDATE connections SET status = 'needs_reauth',
-                 last_error = 'This computer has no saved key for this connection. Re-enter the key.',
-                 updated_at = datetime('now') WHERE id = ?1",
-                params![connection_id],
+                "UPDATE connections SET status = 'needs_reauth', last_error = ?2, updated_at = datetime('now') WHERE id = ?1",
+                params![connection_id, NO_SAVED_KEY_LINE],
             )
             .map_err(|e| format!("reconcile_missing_keychain_entries: update failed: {}", e))?;
         }
@@ -2377,9 +2378,23 @@ where
         // §5.2 of Reed's PR 2 scope audit — calls INTO secrets.rs's
         // sanctioned surface; never constructs or receives the raw
         // `secret_<id>` account string itself.
+        // §41.5 (#817 item 11): an `api_key` connection sends no request when
+        // its key is absent (the re-enter line, `needs_reauth`) or cannot be
+        // read (the Q5 line, `error`). No error text is logged.
         let bearer_key = match crate::secrets::value_for_connection(&conn, &connection_id) {
+            Ok(None) if auth_type == "api_key" => {
+                eprintln!("[CONNECTIONS] connection_test: no saved key for {}, no request sent, setting status=needs_reauth", connection_id);
+                conn.execute(
+                    "UPDATE connections SET status = 'needs_reauth', last_error = ?1, updated_at = datetime('now') WHERE id = ?2",
+                    params![NO_SAVED_KEY_LINE, connection_id],
+                )
+                .map_err(|e| {
+                    eprintln!("[CONNECTIONS] connection_test: could not store status=needs_reauth for {}, class=local_save_failed: {}", connection_id, e);
+                    NO_SAVED_KEY_LINE.to_string()
+                })?;
+                return connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary);
+            }
             Ok(bearer_key) => bearer_key,
-            // §41.5 (#817 item 11): no request without the key; no error text logged.
             Err(_) => {
                 drop(conn);
                 let failure = if auth_type == "oauth" { LocalFailure::SavedSignInUnreadable } else { LocalFailure::SavedKeyUnreadable };
