@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: opening New job now starts with an empty date and time under Once, instead of showing the ones from the last job you edited. (#822)
+
 ## [1.0.96] - 2026-12-11
 
 - Jobs: the number in the Jobs header now matches what the Active and Done tabs show, instead of also counting deleted jobs. (#773)
