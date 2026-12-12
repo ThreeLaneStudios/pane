@@ -645,22 +645,30 @@ pub(crate) enum SignInError {
     /// `code` at all without an explicit `error` either — every case
     /// where "this isn't a well-formed reply to the request we sent."
     ReplyMismatch,
-    /// Anything else named along the way (a malformed authorization
-    /// endpoint, a token-exchange transport/parse failure, a failed
-    /// token-storage write) — surfaced as-is, not one of the five
-    /// ruling-14 copy strings because it isn't one of ruling 14's five
-    /// named cases.
-    Other(String),
+    /// #817 item 15b: the sign-in could not start on this computer
+    /// (the loopback listener, the authorization address, the token
+    /// client, a lock, or a local read or write before the browser step).
+    /// Nothing changed. Shows W1; the cause goes to the log as a class.
+    SetupFailed,
+    /// #817 item 15b: the service took part, but the token step failed
+    /// (the exchange request, its status, an unreadable or empty reply,
+    /// or a lock before the tokens are stored). Nothing was saved. Shows
+    /// W3; the log carries a class and, for a refused exchange, only the
+    /// HTTP status code.
+    FinishFailed,
+    /// #817 item 15b: the service issued tokens but `store_oauth_tokens`
+    /// failed. Shows refresh line 6 (`token_save_failed_line`).
+    TokenSaveFailed,
     /// Ruling 1 (#553, Matt, 2026-12-03), screen 7's pasted-client-id
     /// submit only: Pane's OWN local validation rejected the pasted
-    /// value before any network call at all (today, exactly
+    /// value before any network call at all (exactly
     /// `register_with_pasted_client_id`'s empty-after-trim check —
     /// "Paste the client ID the service gave you."). Named apart from
-    /// `Other` on purpose: this is the one failure mode screen 7's own
-    /// caller must treat as retryable-in-place rather than rolling the
-    /// connection back (see `is_retryable_client_id_rejection` below),
-    /// and folding it into `Other` would have made that caller unable
-    /// to tell "you typed nothing" apart from "the DB lock failed."
+    /// `SetupFailed` on purpose: this is the one failure mode screen 7's
+    /// own caller must treat as retryable-in-place rather than rolling
+    /// the connection back (see `is_retryable_client_id_rejection`
+    /// below), so it must not be told apart from "the DB lock failed"
+    /// by text.
     ClientIdRejected(String),
 }
 
@@ -685,7 +693,11 @@ impl SignInError {
             SignInError::ReplyMismatch => {
                 format!("The reply from {} didn't match this sign-in, so Pane ignored it. Try again.", name)
             }
-            SignInError::Other(msg) => msg.clone(),
+            SignInError::SetupFailed => "Pane couldn't start the sign-in on this computer. Nothing was saved. Try again.".to_string(),
+            SignInError::FinishFailed => {
+                format!("{} accepted your sign-in, but Pane couldn't finish it. Nothing was saved. Try again.", name)
+            }
+            SignInError::TokenSaveFailed => token_save_failed_line(name),
             SignInError::ClientIdRejected(msg) => msg.clone(),
         }
     }
@@ -704,18 +716,15 @@ impl SignInError {
     /// `invalid_scope`, `server_error`, anything else a service sends —
     /// is NOT about the client id and stays genuinely fatal, same as
     /// `TimedOut`, `Cancelled`, `BrowserCouldNotOpen`, `ReplyMismatch`,
-    /// and `Other`: none of those are the service telling us the
-    /// client id specifically was the problem, so retrying the same
-    /// submit with a different id would not address whatever actually
-    /// went wrong. Deliberately NOT string-sniffing `Other`'s payload
-    /// to widen this further — `Other` also carries unrelated Pane-side
-    /// failures (a DB lock error, a failed token-storage write after
-    /// the service already accepted the client id), and matching on
-    /// message text would be fragile and could misclassify one of
-    /// those as a client-id problem. If real-world testing shows a
-    /// client id rejection landing in `Other` more often than in
-    /// `Refused`, that is Matt's call to widen this, not a guess made
-    /// here — flagged in this piece's own handoff.
+    /// `SetupFailed`, `FinishFailed`, and `TokenSaveFailed`: none of
+    /// those are the service telling us the client id specifically was
+    /// the problem, so retrying the same submit with a different id
+    /// would not address whatever actually went wrong. Those three carry
+    /// unrelated Pane-side failures (a DB lock error, a failed token
+    /// exchange or token-storage write after the service already
+    /// accepted the client id). If real-world testing shows a client id
+    /// rejection landing in `FinishFailed` more often than in `Refused`,
+    /// that is Matt's call to widen this, not a guess made here.
     ///
     /// `connection_oauth_sign_in_submit_pasted_client_id_via`
     /// (`mcp_connections.rs`, screen 7's submit) is this method's one
@@ -729,7 +738,9 @@ impl SignInError {
             | SignInError::Cancelled
             | SignInError::BrowserCouldNotOpen
             | SignInError::ReplyMismatch
-            | SignInError::Other(_) => false,
+            | SignInError::SetupFailed
+            | SignInError::FinishFailed
+            | SignInError::TokenSaveFailed => false,
         }
     }
 }
@@ -743,15 +754,25 @@ enum ListenerStep {
     ReadReply,
 }
 
-/// Maps a loopback listener failure to its `SignInError`.
+/// Maps a loopback listener failure to its `SignInError`. The log gets
+/// the step and the error's kind, never its text.
 fn listener_failure(step: ListenerStep, e: &std::io::Error) -> SignInError {
-    let what = match step {
-        ListenerStep::Bind => "Pane couldn't open a local port to receive the sign-in reply",
-        ListenerStep::ReadPort => "Pane couldn't read back the local port it just bound",
-        ListenerStep::Accept => "the loopback listener failed to accept a connection",
-        ListenerStep::ReadReply => "reading the sign-in reply failed",
-    };
-    SignInError::Other(format!("{}: {}", what, e))
+    let class = format!("{:?}", e.kind());
+    sign_in_step_failed(SignInError::SetupFailed, &format!("listener_{:?}", step), &class)
+}
+
+/// Logs a failed sign-in step by its class only and returns `error`
+/// (#817 item 15b). No error text: it can carry OS, database, or service
+/// text.
+fn sign_in_step_failed(error: SignInError, step: &str, class: &str) -> SignInError {
+    eprintln!("[OAUTH] sign-in step failed: step={}, class={}", step, class);
+    error
+}
+
+/// Refresh line 6 (§41.5): the service accepted the sign-in but Pane
+/// could not store it. Shared by the refresh and the sign-in.
+fn token_save_failed_line(name: &str) -> String {
+    format!("{} accepted your sign-in, but Pane couldn't save it to your system keychain. Sign in again.", name)
 }
 
 /// Ruling 2 step 1: binds the ephemeral port FIRST, `127.0.0.1` (IPv4
@@ -871,13 +892,24 @@ enum TokenExchangeError {
     Parse(serde_json::Error),
 }
 
-/// The log line for a failed token exchange.
+/// The log line for a failed token exchange: a class, and for a refused
+/// exchange only the HTTP status code. Never the reply, the status text,
+/// or a serde error's text (it can quote the reply).
 fn token_exchange_log_line(e: &TokenExchangeError) -> String {
-    match e {
-        TokenExchangeError::Transport(err) => format!("the token exchange request failed: {}", err),
-        TokenExchangeError::Status(status) => format!("the token endpoint responded {}", status),
-        TokenExchangeError::Parse(err) => format!("couldn't parse the token response: {}", err),
-    }
+    let class = match e {
+        TokenExchangeError::Transport(err) if err.is_timeout() => "transport_timeout".to_string(),
+        TokenExchangeError::Transport(err) if err.is_connect() => "transport_connect".to_string(),
+        TokenExchangeError::Transport(_) => "transport".to_string(),
+        TokenExchangeError::Status(status) => format!("status, status={}", status.as_u16()),
+        TokenExchangeError::Parse(err) => format!("parse, kind={:?}", err.classify()),
+    };
+    format!("[OAUTH] exchange_code_for_tokens: token exchange failed, class={}", class)
+}
+
+/// Logs a failed token exchange and returns `SignInError::FinishFailed`.
+fn token_exchange_failed(e: TokenExchangeError) -> SignInError {
+    eprintln!("{}", token_exchange_log_line(&e));
+    SignInError::FinishFailed
 }
 
 /// The token exchange itself — `client` is ALREADY net-guarded (the
@@ -896,7 +928,7 @@ async fn exchange_code_for_tokens(
     code_verifier: &str,
     redirect_uri: &str,
     resource: &str,
-) -> Result<TokenResponse, String> {
+) -> Result<TokenResponse, SignInError> {
     let body =
         TokenRequest { grant_type: "authorization_code", code, redirect_uri, client_id, client_secret, code_verifier, resource };
 
@@ -905,14 +937,14 @@ async fn exchange_code_for_tokens(
         .form(&body)
         .send()
         .await
-        .map_err(|e| format!("the token exchange request failed: {}", e))?;
+        .map_err(|e| token_exchange_failed(TokenExchangeError::Transport(e)))?;
 
     if !response.status().is_success() {
-        return Err(format!("the token endpoint responded {}", response.status()));
+        return Err(token_exchange_failed(TokenExchangeError::Status(response.status())));
     }
 
     let text = response.text().await.unwrap_or_default();
-    serde_json::from_str(&text).map_err(|e| format!("couldn't parse the token response: {}", e))
+    serde_json::from_str(&text).map_err(|e| token_exchange_failed(TokenExchangeError::Parse(e)))
 }
 
 /// Piece 4's whole interactive half, shared by the production entry
@@ -998,7 +1030,7 @@ where
         resource,
         &oauth_meta.scopes,
     )
-    .map_err(SignInError::Other)?;
+    .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "authorization_url", "malformed"))?;
 
     // Step 5: open the browser. A failure here means the listener (bound
     // in step 1, never yet awaited) is simply dropped — nothing was ever
@@ -1048,13 +1080,18 @@ where
         &redirect_uri,
         resource,
     )
-    .await
-    .map_err(SignInError::Other)?;
+    .await?;
+
+    // A reply with no usable token is a failed token step, not a failed
+    // save: the service did not hand one over.
+    if tokens.access_token.trim().is_empty() {
+        return Err(sign_in_step_failed(SignInError::FinishFailed, "token_exchange", "empty_access_token"));
+    }
 
     let expiry = crate::secrets::TokenExpiry::from_expires_in(tokens.expires_in);
 
     {
-        let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
+        let conn = db.0.lock().map_err(|_| sign_in_step_failed(SignInError::FinishFailed, "store_tokens", "db_lock"))?;
         crate::secrets::store_oauth_tokens(
             &conn,
             connection_id,
@@ -1064,7 +1101,7 @@ where
             tokens.refresh_token.as_deref(),
             expiry,
         )
-        .map_err(SignInError::Other)?;
+        .map_err(|_| sign_in_step_failed(SignInError::TokenSaveFailed, "store_tokens", "local_write"))?;
     }
 
     eprintln!("[OAUTH] run_authorization_code_sign_in: {} signed in successfully; tokens stored", connection_name);
@@ -1101,7 +1138,7 @@ where
     const FIVE_MINUTES: Duration = Duration::from_secs(300);
     let (_, token_client) = mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
         .await
-        .map_err(SignInError::Other)?;
+        .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "token_client", "refused_by_guard"))?;
     run_authorization_code_sign_in_via(
         db,
         connection_id,
@@ -1163,9 +1200,12 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let fresh_oauth_meta = {
-        let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
-        persist_registration_outcome(&conn, connection_id, oauth_meta, &outcome).map_err(SignInError::Other)?;
-        mcp_connections::read_oauth_meta(&conn, connection_id).map_err(SignInError::Other)?.unwrap_or_else(|| oauth_meta.clone())
+        let conn = db.0.lock().map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "save_registration", "db_lock"))?;
+        persist_registration_outcome(&conn, connection_id, oauth_meta, &outcome)
+            .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "save_registration", "local_write"))?;
+        mcp_connections::read_oauth_meta(&conn, connection_id)
+            .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "read_oauth_meta", "local_read"))?
+            .unwrap_or_else(|| oauth_meta.clone())
     };
     let registration = match &outcome {
         ClientRegistrationOutcome::Dcr(r) | ClientRegistrationOutcome::Cimd(r) => r.clone(),
@@ -1180,7 +1220,7 @@ where
             // Never produced by `register_client`/`register_client_via`'s
             // own match — named defensively rather than silently matched
             // away, per the build standard's "no silent failures" rule.
-            return Err(SignInError::Other("registration unexpectedly returned a pasted outcome".to_string()));
+            return Err(sign_in_step_failed(SignInError::SetupFailed, "registration", "unexpected_pasted_outcome"));
         }
     };
 
@@ -1331,7 +1371,7 @@ where
         None => {
             mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
                 .await
-                .map_err(SignInError::Other)?
+                .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "token_client", "refused_by_guard"))?
                 .1
         }
     };
@@ -1399,16 +1439,16 @@ where
         None => {
             mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
                 .await
-                .map_err(SignInError::Other)?
+                .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "token_client", "refused_by_guard"))?
                 .1
         }
     };
     {
-        let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
+        let conn = db.0.lock().map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "save_pasted_client", "db_lock"))?;
         // Ruling 1 (#553, Matt, 2026-12-03): this specific failure — Pane's
         // own local validation, before any network call — is the "mistyped
         // client id" case the caller must treat as retryable-in-place, so
-        // it gets its own variant rather than folding into `Other` below.
+        // it gets its own variant rather than `SetupFailed`.
         register_and_persist_pasted_client(&conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone())
             .map_err(SignInError::ClientIdRejected)?;
     }
@@ -1534,11 +1574,13 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let Some(client_id) = oauth_meta.client_id.clone() else {
-        return Err(SignInError::Other("Pane has no registered sign-in client for this connection yet.".to_string()));
+        return Err(sign_in_step_failed(SignInError::SetupFailed, "reauth", "no_client_id"));
     };
     let client_secret = {
-        let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
-        crate::secrets::oauth_tokens_for_connection(&conn, connection_id).map_err(SignInError::Other)?.and_then(|b| b.client_secret)
+        let conn = db.0.lock().map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "read_client_secret", "db_lock"))?;
+        crate::secrets::oauth_tokens_for_connection(&conn, connection_id)
+            .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "read_client_secret", "local_read"))?
+            .and_then(|b| b.client_secret)
     };
     let listener = LoopbackListener::bind().await?;
     match token_client_override {
@@ -2134,9 +2176,7 @@ pub(crate) fn apply_refresh_failure<R: tauri::Runtime>(
         RefreshFailureReason::EndpointsChanged => {
             format!("{}'s sign-in pages changed since you connected. Sign in again to confirm.", connection_name)
         }
-        RefreshFailureReason::StorageFailed => {
-            format!("{} accepted your sign-in, but Pane couldn't save it to your system keychain. Sign in again.", connection_name)
-        }
+        RefreshFailureReason::StorageFailed => token_save_failed_line(connection_name),
         RefreshFailureReason::Rejected => match last_known_expiry_in_the_past(db, connection_id) {
             Some(date) => format!("Your sign-in ended on {}.", format_sign_in_date(&date)),
             None => format!("{} stopped accepting your sign-in.", connection_name),
@@ -3287,7 +3327,7 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(err.contains("responded"), "a wrong verifier must fail the exchange, not silently succeed: {}", err);
+        assert_eq!(err, SignInError::FinishFailed, "a wrong verifier must fail the exchange, not silently succeed");
     }
 
     #[tokio::test]
@@ -4041,7 +4081,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(result, Err(SignInError::Other("Pane has no registered sign-in client for this connection yet.".to_string())));
+        assert_eq!(result, Err(SignInError::SetupFailed));
     }
 
     // ── ensure_oauth_meta_pinned_via: consuming OAuthRequired's payload ───

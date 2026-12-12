@@ -1550,7 +1550,9 @@ fn sign_in_error_log_class(e: &mcp_oauth::SignInError) -> &'static str {
         SignInError::Refused(_) => "refused",
         SignInError::BrowserCouldNotOpen => "browser_could_not_open",
         SignInError::ReplyMismatch => "reply_mismatch",
-        SignInError::Other(_) => "other",
+        SignInError::SetupFailed => "setup_failed",
+        SignInError::FinishFailed => "finish_failed",
+        SignInError::TokenSaveFailed => "token_save_failed",
         SignInError::ClientIdRejected(_) => "client_id_rejected",
     }
 }
@@ -6916,7 +6918,9 @@ mod tests {
             (SignInError::Refused(LOG_SENTINEL.to_string()), "refused"),
             (SignInError::BrowserCouldNotOpen, "browser_could_not_open"),
             (SignInError::ReplyMismatch, "reply_mismatch"),
-            (SignInError::Other(LOG_SENTINEL.to_string()), "other"),
+            (SignInError::SetupFailed, "setup_failed"),
+            (SignInError::FinishFailed, "finish_failed"),
+            (SignInError::TokenSaveFailed, "token_save_failed"),
             (SignInError::ClientIdRejected(LOG_SENTINEL.to_string()), "client_id_rejected"),
         ];
         for (e, class) in cases {
