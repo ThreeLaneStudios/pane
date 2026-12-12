@@ -91,7 +91,7 @@ beforeEach(() => {
 });
 
 
-const SAME_RUN_AT = '2026-12-12T10:00:00.000Z';
+const SAME_RUN_AT = '2026-12-11T10:00:00.000Z';
 
 function pillText(container: HTMLElement) {
   return container.querySelector('[data-testid="scheduled-row"] .st')?.textContent?.replace(/\s+/g, ' ').trim();
