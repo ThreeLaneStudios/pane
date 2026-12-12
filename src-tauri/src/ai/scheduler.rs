@@ -4947,8 +4947,12 @@ pub fn get_job_status(job_id: String, db: State<DbState>) -> Result<Option<serde
 
 /// #810: the `chat_messages_local.job_run_outcome` word for how a run ended
 /// in its turn. `JobOutcome` itself is not changed.
-pub(crate) fn job_run_outcome_for(_outcome: JobOutcome) -> &'static str {
-    "finished"
+pub(crate) fn job_run_outcome_for(outcome: JobOutcome) -> &'static str {
+    match outcome {
+        JobOutcome::Done => "finished",
+        JobOutcome::Failed => "failed",
+        JobOutcome::Stopped => "stopped",
+    }
 }
 
 /// #810: the one report row a finished run writes into its origin chat.
@@ -4963,8 +4967,8 @@ fn build_report_back_message(
     origin_agent_id: String,
     agent_name: &str,
     job_id: &str,
-    _run_id: &str,
-    _outcome: JobOutcome,
+    run_id: &str,
+    outcome: JobOutcome,
     report_body: &str,
     model: &str,
 ) -> crate::ai::ingest::ExternalMessage {
@@ -4981,8 +4985,8 @@ fn build_report_back_message(
         model: Some(model.to_string()),
         token_count: None,
         job_id: Some(job_id.to_string()),
-        job_run_id: None,
-        job_run_outcome: None,
+        job_run_id: Some(run_id.to_string()),
+        job_run_outcome: Some(job_run_outcome_for(outcome).to_string()),
     }
 }
 
@@ -5015,15 +5019,61 @@ pub struct JobReceiptFields {
     pub needs_ok: bool,
 }
 
-/// #810: the receipt fields for every report row of a thread.
-pub(crate) fn read_job_receipts(_conn: &rusqlite::Connection, _thread_id: &str) -> Result<Vec<JobReceiptFields>, String> {
-    Ok(Vec::new())
+/// #810: the receipt fields for every report row of a thread, oldest first.
+/// One read, all live: the job's name and session come from `agent_jobs` and
+/// `chat_sessions` as they are now, `anchor_exists` looks for the run's own
+/// message in the job's own session, and `needs_ok` asks for a pending
+/// consent request for THIS run (`run_id`), not for the job. A deleted job
+/// leaves its report row, so every job field is a LEFT JOIN and reads as
+/// missing. Only rows with a run id count; an old report bubble has none.
+pub(crate) fn read_job_receipts(conn: &rusqlite::Connection, thread_id: &str) -> Result<Vec<JobReceiptFields>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.job_run_id, m.job_run_outcome, m.job_id, j.id, j.title, s.id, m.oc_message_id, \
+                    (s.id IS NOT NULL AND EXISTS(SELECT 1 FROM chat_messages_local a WHERE a.thread_id = j.session_id AND a.id = m.oc_message_id)), \
+                    EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.run_id = m.job_run_id AND cr.resolved_at IS NULL) \
+             FROM chat_messages_local m \
+             LEFT JOIN agent_jobs j ON j.id = m.job_id \
+             LEFT JOIN chat_sessions s ON s.id = j.session_id \
+             WHERE m.thread_id = ?1 AND m.job_run_id IS NOT NULL \
+             ORDER BY m.created_at, m.rowid",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![thread_id], |r| {
+            let job_row_id: Option<String> = r.get(4)?;
+            let title: Option<String> = r.get(5)?;
+            Ok(JobReceiptFields {
+                message_id: r.get(0)?,
+                job_run_id: r.get(1)?,
+                job_run_outcome: r.get(2)?,
+                job_id: r.get(3)?,
+                job_exists: job_row_id.is_some(),
+                job_name: title.filter(|t| !t.trim().is_empty()),
+                job_session_id: r.get(6)?,
+                anchor_message_id: r.get(7)?,
+                anchor_exists: r.get(8)?,
+                needs_ok: r.get(9)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn get_job_receipts(thread_id: String, db: State<DbState>) -> Result<Vec<JobReceiptFields>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    read_job_receipts(&conn, &thread_id)
+    eprintln!("[JOB-RECEIPT] get_job_receipts: thread={}", thread_id);
+    // The real cause goes to stderr; the caller gets one fixed sentence, never
+    // a table, column, or driver message.
+    let fixed = || "Pane could not read the job receipts.".to_string();
+    let conn = db.0.lock().map_err(|e| {
+        eprintln!("[JOB-RECEIPT] db lock failed for thread {}: {}", thread_id, e);
+        fixed()
+    })?;
+    read_job_receipts(&conn, &thread_id).map_err(|e| {
+        eprintln!("[JOB-RECEIPT] read failed for thread {}: {}", thread_id, e);
+        fixed()
+    })
 }
 
 /// §36.3.8 (#3050 PR 8): the Home Scheduled panel's one query — every job
@@ -10635,9 +10685,12 @@ mod scheduler_v2_tests {
         );
 
         assert_ne!(job_session_id, origin_session.id, "sanity: the job's own session and the origin session must be two different rows");
+        // `synthetic = 0` picks the reply, not the job's synthetic brief row
+        // (which also carries `job_id`): without it the row returned depends
+        // on the query plan, which #810's two new columns changed.
         let own_session_content: String = conn
             .query_row(
-                "SELECT content FROM chat_messages_local WHERE thread_id = ?1 AND job_id = ?2",
+                "SELECT content FROM chat_messages_local WHERE thread_id = ?1 AND job_id = ?2 AND synthetic = 0",
                 params![job_session_id, job_id],
                 |r| r.get(0),
             )
