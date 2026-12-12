@@ -1942,6 +1942,37 @@ mod tests {
         assert!(!err.contains("LOOKS-LIKE-A-TOKEN-ABC123"), "the error must never echo any fragment of the stored bytes, got: {}", err);
     }
 
+    /// #817 item 16. A stored value of the wrong shape: a parse error's own
+    /// text can quote part of it, so the error carries only the class,
+    /// line, and column. Red on 31b5800: the JSON string case quoted it.
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn value_for_connection_error_never_quotes_a_stored_value_of_the_wrong_shape() {
+        let payloads = [
+            "\"LOOKS-LIKE-A-TOKEN-ABC123\"",
+            "{\"access_token\": 5, \"x\": \"LOOKS-LIKE-A-TOKEN-ABC123\"}",
+            "{\"access_token\": \"a\", \"expiry\": \"LOOKS-LIKE-A-TOKEN-ABC123\"}",
+        ];
+        for (i, stored) in payloads.iter().enumerate() {
+            let _kc = KeychainGuard::set();
+            let conn = setup_db();
+            insert_connection_row(&conn, "conn-1", "Riverside");
+            conn.execute(
+                "INSERT INTO secrets (id, name, kind, connection_id, bound_origin, created_at, updated_at, last_used_at)
+                 VALUES ('sec-1', 'Riverside sign-in', 'oauth', 'conn-1', 'https://riverside.com', datetime('now'), datetime('now'), NULL)",
+                [],
+            )
+            .unwrap();
+            crate::keychain::store_password(&keychain_account("sec-1"), stored).unwrap();
+
+            let err = value_for_connection(&conn, "conn-1").unwrap_err();
+            assert!(!err.contains("LOOKS-LIKE-A-TOKEN-ABC123"), "payload {}: the error must never quote the stored value", i);
+            assert!(err.contains("conn-1"), "payload {}: the error must name the connection", i);
+            assert!(err.contains("class=data"), "payload {}: the error must carry the parse error's class", i);
+            assert!(err.contains("line=1") && err.contains("column="), "payload {}: the error must carry the line and column", i);
+        }
+    }
+
     /// Loud-failure path 2/2: a `kind = 'oauth'` row that parses as
     /// valid `OAuthSecretBlob` JSON but has no `access_token` yet — the
     /// real window between `bind_oauth_secret_to_connection` persisting
