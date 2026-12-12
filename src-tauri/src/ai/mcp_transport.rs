@@ -907,6 +907,19 @@ fn discovered_tool_from_redacted_value(redacted: &serde_json::Value) -> Discover
     }
 }
 
+// PROOF STUB (proof/584-red, never merged): compiles the tests, redacts nothing.
+mod tool_redaction {
+    pub(super) struct RedactedTool(serde_json::Value);
+    impl RedactedTool {
+        pub(super) fn as_value(&self) -> &serde_json::Value {
+            &self.0
+        }
+    }
+    pub(super) fn redact_tool(t: rmcp::model::Tool, _secret: Option<&str>) -> RedactedTool {
+        RedactedTool(serde_json::to_value(&t).unwrap_or(serde_json::Value::Null))
+    }
+}
+
 pub(crate) async fn discover_with_rmcp_via(
     url: String,
     client: reqwest::Client,
