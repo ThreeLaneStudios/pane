@@ -50,8 +50,9 @@ pub struct ConnectionRuntimeState {
     /// Ruling 2 (#553, Matt, 2026-12-03), the "hidden while in progress"
     /// half: connection ids of a brand-new oauth sign-in THIS process is
     /// actively running (`connection_oauth_sign_in_start_via` inserts the
-    /// id here right after its own provisional row insert; cleared on
-    /// `Signed` or on a non-retryable failure's rollback — left marked
+    /// id here right after its own provisional row insert; cleared after a
+    /// `Signed` attempt's tool discovery (#817 item 1), or on a
+    /// non-retryable failure's rollback — left marked
     /// across ruling 12's `RequiresPastedClientId` pause and ruling 1's
     /// retryable-at-screen-7 failures, since neither of those means the
     /// sign-in is over). Per-process/in-memory on purpose, same as
@@ -81,6 +82,15 @@ fn clear_oauth_sign_in_in_progress(runtime: &ConnectionRuntimeState, connection_
     let mut set = runtime.oauth_sign_ins_in_progress.lock().map_err(|e| format!("ConnectionRuntimeState lock error: {}", e))?;
     set.remove(connection_id);
     Ok(())
+}
+
+/// #817 item 1: clears the mark once discovery after a sign-in is over,
+/// whatever its result. A failed clear is logged by class and changes
+/// nothing returned: after a stored sign-in that is never W1.
+fn clear_oauth_sign_in_after_discovery(runtime: &ConnectionRuntimeState, context: &str, connection_id: &str) {
+    if clear_oauth_sign_in_in_progress(runtime, connection_id).is_err() {
+        eprintln!("[CONNECTIONS] {}: could not clear the sign-in mark for {}, class=runtime_lock, the result is returned as it is", context, connection_id);
+    }
 }
 
 // ─── Row shapes ────────────────────────────────────────────────────────────
@@ -1198,9 +1208,10 @@ where
 
     match outcome {
         Ok(mcp_oauth::NewOAuthSignInOutcome::Signed) => {
-            // A first sign-in with no tools stored is swept as provisional,
-            // so a failure before discovery stores them is still W1.
-            clear_oauth_sign_in_in_progress(runtime, &connection_id).map_err(|_| w1("runtime_lock"))?;
+            // #817 item 1: the mark stays set while discovery runs, so a
+            // list or detail read in that window cannot sweep the row. It
+            // is cleared once discovery has stored the tools or its reason,
+            // whatever the result. A failure before then is still W1.
             // Ruling 3: screen 8 shows the tool count, so discovery runs
             // BEFORE the summary below is built — never after, and
             // never a second discovery path. Calls `_via` directly with
@@ -1210,7 +1221,9 @@ where
             // identical to calling that thin wrapper.
             // A successful discovery has already promoted the row to
             // connected in the same write as its tools (§41.6 Refresh, v21).
-            let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await?;
+            let discovered = discover_tools_after_sign_in_via(db, &connection_id, &resource, discover_tools).await;
+            clear_oauth_sign_in_after_discovery(runtime, "connection_oauth_sign_in_start", &connection_id);
+            let discovered = discovered?;
             let summary = signed_in_summary(db, "connection_oauth_sign_in_start", &connection_id, &name, &HashSet::new())?;
             eprintln!("[CONNECTIONS] connection_oauth_sign_in_start: returning Signed for {}, discovered={}", connection_id, discovered);
             Ok(OAuthSignInOutcome::Signed { connection: summary })
@@ -1324,12 +1337,18 @@ pub async fn connection_oauth_sign_in_submit_pasted_client_id(
                 app.shell().open(auth_url, None).map_err(|e| format!("couldn't open the browser: {}", e))
             }
         },
+        None,
+        |addr: String, bearer: Option<String>| async move { mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await },
     )
     .await
 }
 
+/// `token_client_override` and `discover_tools` (#817 item 1): the same two
+/// seams `connection_oauth_sign_in_start_via` has. Production passes `None`,
+/// which is `mcp_oauth::continue_pasted_oauth_sign_in` itself, and the same
+/// discovery closure the start route passes.
 #[allow(clippy::too_many_arguments)]
-async fn connection_oauth_sign_in_submit_pasted_client_id_via<F, Fut>(
+async fn connection_oauth_sign_in_submit_pasted_client_id_via<F, Fut, DT, DTFut>(
     db: &DbState,
     connection_id: &str,
     client_id: String,
@@ -1337,10 +1356,14 @@ async fn connection_oauth_sign_in_submit_pasted_client_id_via<F, Fut>(
     pending: &mcp_oauth::PendingOAuthSignIn,
     runtime: &ConnectionRuntimeState,
     open_browser: F,
+    token_client_override: Option<reqwest::Client>,
+    discover_tools: DT,
 ) -> Result<OAuthSubmitOutcome, String>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
+    DT: FnOnce(String, Option<String>) -> DTFut,
+    DTFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
     // #817 item 15c: W1 until the sign-in and its tools are stored, W2 after.
     let w1 = |step: &str| sign_in_not_started_line("connection_oauth_sign_in_submit_pasted_client_id", connection_id, step);
@@ -1406,19 +1429,13 @@ where
     };
 
     let cancel_rx = pending.install();
-    let result = mcp_oauth::continue_pasted_oauth_sign_in(
-        db,
-        connection_id,
-        &name,
-        &origin,
-        &url,
-        &oauth_meta,
-        client_id,
-        client_secret,
-        open_browser,
-        cancel_rx,
-    )
-    .await;
+    let result = match token_client_override {
+        Some(client) => {
+            mcp_oauth::continue_pasted_oauth_sign_in_via(db, connection_id, &name, &origin, &url, &oauth_meta, client_id, client_secret, Some(client), open_browser, cancel_rx, mcp_oauth::FIVE_MINUTES)
+                .await
+        }
+        None => mcp_oauth::continue_pasted_oauth_sign_in(db, connection_id, &name, &origin, &url, &oauth_meta, client_id, client_secret, open_browser, cancel_rx).await,
+    };
     pending.clear();
 
     if let Err(e) = result {
@@ -1464,13 +1481,15 @@ where
         return Ok(OAuthSubmitOutcome::Failed { message: msg, retryable: false, connection_survived: false });
     }
 
-    clear_oauth_sign_in_in_progress(runtime, connection_id).map_err(|_| w1("runtime_lock"))?;
     // Ruling 3: screen 8 shows the tool count here too — the pasted-
     // client-id route is the OTHER way a sign-in completes, same
     // requirement, same shared function, never a second discovery path.
     // A successful discovery has already promoted the row to connected in
     // the same write as its tools (§41.6 Refresh, v21).
-    let discovered = discover_tools_after_sign_in(db, connection_id, &url).await?;
+    // #817 item 1: the mark is cleared after discovery, as on the start route.
+    let discovered = discover_tools_after_sign_in_via(db, connection_id, &url, discover_tools).await;
+    clear_oauth_sign_in_after_discovery(runtime, "connection_oauth_sign_in_submit_pasted_client_id", connection_id);
+    let discovered = discovered?;
     eprintln!("[CONNECTIONS] connection_oauth_sign_in_submit_pasted_client_id: signed in {}, discovered={}", connection_id, discovered);
     let summary = signed_in_summary(db, "connection_oauth_sign_in_submit_pasted_client_id", connection_id, &name, &HashSet::new())?;
     Ok(OAuthSubmitOutcome::Signed { connection: summary })
@@ -1505,6 +1524,9 @@ where
 /// function returns `Ok(false)`, and the callers leave that status
 /// alone. Screen 3 then says so, and Test (or the next refresh, §41.6)
 /// recovers it. A real zero-tool success is `Ok(true)` and unchanged.
+/// Both routes now pass this closure to `_via` themselves (#817 item 1), so
+/// only a test calls this wrapper.
+#[cfg(test)]
 async fn discover_tools_after_sign_in(db: &DbState, connection_id: &str, resource: &str) -> Result<bool, String> {
     discover_tools_after_sign_in_via(db, connection_id, resource, |addr: String, bearer: Option<String>| async move {
         mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await
@@ -5648,6 +5670,108 @@ mod tests {
         assert_eq!(connection.tool_count, 0);
     }
 
+    // ── #817 item 1: a first sign-in is not swept while its tools are found ──
+
+    /// The two steps `connections_list` and `connection_detail` run before
+    /// they read: snapshot the runtime mark set, then sweep.
+    fn sweep_as_a_list_read_does(db: &DbState, runtime: &ConnectionRuntimeState) {
+        let in_progress = runtime.oauth_sign_ins_in_progress.lock().unwrap().clone();
+        sweep_orphaned_oauth_sign_ins(&db.0.lock().unwrap(), &in_progress).unwrap();
+    }
+
+    type Discovered = std::future::Ready<Result<mcp_transport::DiscoveryResult, ConnectError>>;
+
+    /// Discovery that runs a list read's sweep inside its own window, then
+    /// finds one tool. No timing: the sweep runs exactly mid-discovery.
+    fn discovery_with_a_sweep_inside<'a>(db: &'a DbState, runtime: &'a ConnectionRuntimeState) -> impl FnOnce(String, Option<String>) -> Discovered + 'a {
+        move |_addr: String, _bearer: Option<String>| {
+            sweep_as_a_list_read_does(db, runtime);
+            std::future::ready(Ok(oauth_discovery_result("2026-07-28", &["cut_clip"])))
+        }
+    }
+
+    fn failed_discovery(_addr: String, _bearer: Option<String>) -> Discovered {
+        std::future::ready(Err(ConnectError::ToolListUnreadable))
+    }
+
+    async fn mock_token_endpoint(server: &mut mockito::ServerGuard) -> mcp_transport::OAuthMeta {
+        server.mock("POST", "/token").with_status(200).with_header("content-type", "application/json").with_body(r#"{"access_token":"tok-1"}"#).expect(1).create_async().await;
+        let mut meta = oauth_meta_cimd();
+        meta.endpoints.token_endpoint = format!("{}/token", server.url());
+        meta
+    }
+
+    async fn first_sign_in<DT: FnOnce(String, Option<String>) -> Discovered>(db: &DbState, runtime: &ConnectionRuntimeState, server: &mut mockito::ServerGuard, discover_tools: DT) -> String {
+        let (pending, meta) = (mcp_oauth::PendingOAuthSignIn::default(), mock_token_endpoint(server).await);
+        let discover = move |_addr: String| async move { Ok(meta) };
+        match connection_oauth_sign_in_start_via(db, "Riverside", "https://riverside.com/mcp", &pending, runtime, discover, complete_the_sign_in, Some(reqwest::Client::new()), discover_tools).await {
+            Ok(OAuthSignInOutcome::Signed { connection }) => connection.id,
+            other => panic!("expected Signed, got {:?}", other),
+        }
+    }
+
+    /// A screen 7 row (`RequiresPastedClientId`, still marked), signed in
+    /// through the pasted route against `server`'s token endpoint.
+    async fn pasted_sign_in<DT: FnOnce(String, Option<String>) -> Discovered>(db: &DbState, runtime: &ConnectionRuntimeState, server: &mut mockito::ServerGuard, discover_tools: DT) {
+        let mut meta = mock_token_endpoint(server).await;
+        meta.cimd_supported = false;
+        write_oauth_meta(&db.0.lock().unwrap(), "c1", &meta).unwrap();
+        mark_oauth_sign_in_in_progress(runtime, "c1").unwrap();
+        let pending = mcp_oauth::PendingOAuthSignIn::default();
+        let result = connection_oauth_sign_in_submit_pasted_client_id_via(db, "c1", "id-1".to_string(), None, &pending, runtime, complete_the_sign_in, Some(reqwest::Client::new()), discover_tools).await;
+        assert!(matches!(result, Ok(OAuthSubmitOutcome::Signed { .. })), "expected Signed, got {:?}", result);
+    }
+
+    fn tool_count_of(db: &DbState, id: &str) -> i64 {
+        db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM connection_tools WHERE connection_id = ?1", params![id], |r| r.get(0)).unwrap()
+    }
+
+    fn assert_kept(db: &DbState, runtime: &ConnectionRuntimeState, id: &str, status: (&str, Option<String>), tools: i64) {
+        assert_eq!(status_and_reason(db, id), (status.0.to_string(), status.1));
+        assert_eq!(tool_count_of(db, id), tools);
+        assert!(runtime.oauth_sign_ins_in_progress.lock().unwrap().is_empty(), "the mark is cleared after discovery");
+        sweep_as_a_list_read_does(db, runtime);
+        assert_eq!(connection_count(db), 1, "a later sweep leaves the row");
+    }
+
+    /// Red on the old order: the mark was cleared before discovery, so the
+    /// sweep deleted the row and its tokens and the sign-in ended in an error.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_first_sign_in_is_not_swept_while_its_tools_are_being_discovered() {
+        let _kc = KeychainGuard::set();
+        let (db, runtime, mut server) = (DbState::new(setup_db()), ConnectionRuntimeState::default(), mockito::Server::new_async().await);
+        let id = first_sign_in(&db, &runtime, &mut server, discovery_with_a_sweep_inside(&db, &runtime)).await;
+        assert_kept(&db, &runtime, &id, ("connected", None), 1);
+    }
+
+    /// The same race on the pasted-client-id route. Red on the old order.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_pasted_client_id_sign_in_is_not_swept_while_its_tools_are_being_discovered() {
+        let _kc = KeychainGuard::set();
+        let (db, runtime, mut server) = (pasted_row(|_| {}), ConnectionRuntimeState::default(), mockito::Server::new_async().await);
+        pasted_sign_in(&db, &runtime, &mut server, discovery_with_a_sweep_inside(&db, &runtime)).await;
+        assert_kept(&db, &runtime, "c1", ("connected", None), 1);
+    }
+
+    /// Guard, green before and after the fix: a failed discovery stores its
+    /// reason and the mark is still cleared on both routes, so the row is
+    /// shown and never hidden for good.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn the_mark_is_cleared_after_a_failed_discovery_too() {
+        let _kc = KeychainGuard::set();
+        let unreadable = Some(ConnectError::ToolListUnreadable.user_message("Riverside"));
+        let (db, runtime, mut server) = (DbState::new(setup_db()), ConnectionRuntimeState::default(), mockito::Server::new_async().await);
+        let id = first_sign_in(&db, &runtime, &mut server, failed_discovery).await;
+        assert_kept(&db, &runtime, &id, ("error", unreadable.clone()), 0);
+
+        let (db, runtime, mut server) = (pasted_row(|_| {}), ConnectionRuntimeState::default(), mockito::Server::new_async().await);
+        pasted_sign_in(&db, &runtime, &mut server, failed_discovery).await;
+        assert_kept(&db, &runtime, "c1", ("error", unreadable), 0);
+    }
+
     // ── connection_oauth_sign_in_cancel (design screen 5's Cancel) ──────────
 
     /// Red reason: `PendingOAuthSignIn` had no caller at all before this
@@ -5811,6 +5935,8 @@ mod tests {
             &pending,
             &runtime,
             |_: String| async { panic!("must never open the browser for a connection that doesn't exist") },
+            None,
+            discovery_never_runs,
         )
         .await;
         assert_eq!(
@@ -5838,6 +5964,8 @@ mod tests {
             &pending,
             &runtime,
             |_: String| async { panic!("must never open the browser for a non-oauth connection") },
+            None,
+            discovery_never_runs,
         )
         .await;
         assert_eq!(
@@ -5866,6 +5994,8 @@ mod tests {
             &pending,
             &runtime,
             |_: String| async { panic!("must never open the browser with nothing pinned") },
+            None,
+            discovery_never_runs,
         )
         .await;
         assert_eq!(
@@ -5903,6 +6033,8 @@ mod tests {
             &pending,
             &runtime,
             |_: String| async { panic!("must never open the browser") },
+            None,
+            discovery_never_runs,
         )
         .await
         .unwrap();
@@ -5922,6 +6054,8 @@ mod tests {
             &pending,
             &runtime2,
             |_: String| async { panic!("must never open the browser") },
+            None,
+            discovery_never_runs,
         )
         .await
         .unwrap();
@@ -5965,6 +6099,8 @@ mod tests {
                 spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "access_denied"), ("state", &state)]));
                 Ok(())
             },
+            None,
+            discovery_never_runs,
         )
         .await;
 
@@ -6012,6 +6148,8 @@ mod tests {
             &pending,
             &runtime,
             |_: String| async { panic!("must never open the browser for an empty pasted client id") },
+            None,
+            discovery_never_runs,
         )
         .await;
 
@@ -6061,6 +6199,8 @@ mod tests {
                 spawn_fake_callback(redirect_uri, build_callback_query(&[("error", "invalid_client"), ("state", &state)]));
                 Ok(())
             },
+            None,
+            discovery_never_runs,
         )
         .await;
 
@@ -6106,6 +6246,8 @@ mod tests {
             &pending,
             &runtime,
             |_: String| async { Err("couldn't open the browser: no default handler".to_string()) },
+            None,
+            discovery_never_runs,
         )
         .await;
 
@@ -7086,9 +7228,8 @@ mod tests {
         assert_eq!(connection_count(&db), 1, "the row is kept, not deleted");
     }
 
-    /// The pasted-client-id route reaches discovery only through
-    /// `discover_tools_after_sign_in` (its `_via` has no token-client seam),
-    /// so this drives that wrapper. The `.internal` address is refused by
+    /// This drives `discover_tools_after_sign_in`, the production discovery
+    /// closure both sign-in routes pass. The `.internal` address is refused by
     /// the address guard before any network use. Red on 31b5800: the
     /// request was attempted and the tool-list reason stored.
     #[tokio::test]
@@ -7595,11 +7736,11 @@ mod tests {
         let (pending, runtime) = (mcp_oauth::PendingOAuthSignIn::default(), ConnectionRuntimeState::default());
         let db = pasted_row(|_| {});
         poison_db(&db);
-        let poisoned = connection_oauth_sign_in_submit_pasted_client_id_via(&db, "c1", "id-1".to_string(), None, &pending, &runtime, no_browser).await;
+        let poisoned = connection_oauth_sign_in_submit_pasted_client_id_via(&db, "c1", "id-1".to_string(), None, &pending, &runtime, no_browser, None, discovery_never_runs).await;
         assert_eq!(poisoned, Err(W1.to_string()));
 
         let db = pasted_row(|conn| conn.execute_batch("UPDATE connections SET oauth_meta = '{not json' WHERE id = 'c1';").unwrap());
-        let unreadable = connection_oauth_sign_in_submit_pasted_client_id_via(&db, "c1", "id-1".to_string(), None, &pending, &runtime, no_browser).await;
+        let unreadable = connection_oauth_sign_in_submit_pasted_client_id_via(&db, "c1", "id-1".to_string(), None, &pending, &runtime, no_browser, None, discovery_never_runs).await;
         assert_eq!(
             unreadable,
             Ok(OAuthSubmitOutcome::Failed {
@@ -7622,7 +7763,7 @@ mod tests {
             let result = connection_oauth_sign_in_submit_pasted_client_id_via(&db, "c1", "id-1".to_string(), None, &pending, &runtime, |auth_url: String| {
                 poison_db(&db);
                 answer_with_error(auth_url, error)
-            })
+            }, None, discovery_never_runs)
             .await;
             assert_eq!(result, Err(W1.to_string()), "{}", error);
         }
