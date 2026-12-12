@@ -734,6 +734,26 @@ impl SignInError {
     }
 }
 
+/// The loopback listener step that failed (#817 item 15b).
+#[derive(Debug, Clone, Copy)]
+enum ListenerStep {
+    Bind,
+    ReadPort,
+    Accept,
+    ReadReply,
+}
+
+/// Maps a loopback listener failure to its `SignInError`.
+fn listener_failure(step: ListenerStep, e: &std::io::Error) -> SignInError {
+    let what = match step {
+        ListenerStep::Bind => "Pane couldn't open a local port to receive the sign-in reply",
+        ListenerStep::ReadPort => "Pane couldn't read back the local port it just bound",
+        ListenerStep::Accept => "the loopback listener failed to accept a connection",
+        ListenerStep::ReadReply => "reading the sign-in reply failed",
+    };
+    SignInError::Other(format!("{}: {}", what, e))
+}
+
 /// Ruling 2 step 1: binds the ephemeral port FIRST, `127.0.0.1` (IPv4
 /// loopback) ONLY — never `0.0.0.0`. An inbound-only local server; see
 /// this section's own header comment for why this is never routed
@@ -744,14 +764,9 @@ pub(crate) struct LoopbackListener {
 }
 
 impl LoopbackListener {
-    pub(crate) async fn bind() -> Result<Self, String> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("Pane couldn't open a local port to receive the sign-in reply: {}", e))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| format!("Pane couldn't read back the local port it just bound: {}", e))?
-            .port();
+    pub(crate) async fn bind() -> Result<Self, SignInError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| listener_failure(ListenerStep::Bind, &e))?;
+        let port = listener.local_addr().map_err(|e| listener_failure(ListenerStep::ReadPort, &e))?.port();
         eprintln!("[OAUTH] LoopbackListener::bind: bound 127.0.0.1:{}", port);
         Ok(Self { listener, port })
     }
@@ -777,7 +792,7 @@ impl LoopbackListener {
     async fn await_callback(self, timeout: Duration, cancel_rx: oneshot::Receiver<()>) -> Result<CallbackParams, SignInError> {
         tokio::select! {
             accepted = self.listener.accept() => {
-                let (stream, _) = accepted.map_err(|e| SignInError::Other(format!("the loopback listener failed to accept a connection: {}", e)))?;
+                let (stream, _) = accepted.map_err(|e| listener_failure(ListenerStep::Accept, &e))?;
                 read_one_callback_request(stream).await
             }
             _ = tokio::time::sleep(timeout) => {
@@ -803,7 +818,7 @@ async fn read_one_callback_request(mut stream: tokio::net::TcpStream) -> Result<
     let n = stream
         .read(&mut buf)
         .await
-        .map_err(|e| SignInError::Other(format!("reading the sign-in reply failed: {}", e)))?;
+        .map_err(|e| listener_failure(ListenerStep::ReadReply, &e))?;
     let request_text = String::from_utf8_lossy(&buf[..n]);
     let request_line = request_text.lines().next().unwrap_or("");
     let path_and_query = request_line.split_whitespace().nth(1).ok_or(SignInError::ReplyMismatch)?;
@@ -846,6 +861,23 @@ struct TokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
+}
+
+/// Why the token exchange failed, for the log only (#817 item 15b).
+#[derive(Debug)]
+enum TokenExchangeError {
+    Transport(reqwest::Error),
+    Status(reqwest::StatusCode),
+    Parse(serde_json::Error),
+}
+
+/// The log line for a failed token exchange.
+fn token_exchange_log_line(e: &TokenExchangeError) -> String {
+    match e {
+        TokenExchangeError::Transport(err) => format!("the token exchange request failed: {}", err),
+        TokenExchangeError::Status(status) => format!("the token endpoint responded {}", status),
+        TokenExchangeError::Parse(err) => format!("couldn't parse the token response: {}", err),
+    }
 }
 
 /// The token exchange itself — `client` is ALREADY net-guarded (the
@@ -1198,7 +1230,7 @@ where
     // Ruling 2, step 1: bind the ephemeral port BEFORE anything else in
     // the attempt, so registration (when it needs to, i.e. DCR) can name
     // this exact address.
-    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    let listener = LoopbackListener::bind().await?;
     let redirect_uri = listener.redirect_uri();
     let outcome = register_client_via(oauth_meta, &redirect_uri, registration_client).await;
     finish_new_oauth_connection(
@@ -1291,7 +1323,7 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     const FIVE_MINUTES: Duration = Duration::from_secs(300);
-    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    let listener = LoopbackListener::bind().await?;
     let redirect_uri = listener.redirect_uri();
     let outcome = register_client(oauth_meta, &redirect_uri).await;
     let token_client = match token_client_override {
@@ -1380,7 +1412,7 @@ where
         register_and_persist_pasted_client(&conn, connection_id, oauth_meta, client_id.clone(), client_secret.clone())
             .map_err(SignInError::ClientIdRejected)?;
     }
-    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    let listener = LoopbackListener::bind().await?;
     run_authorization_code_sign_in_via(
         db,
         connection_id,
@@ -1508,7 +1540,7 @@ where
         let conn = db.0.lock().map_err(|e| SignInError::Other(format!("DB lock error: {}", e)))?;
         crate::secrets::oauth_tokens_for_connection(&conn, connection_id).map_err(SignInError::Other)?.and_then(|b| b.client_secret)
     };
-    let listener = LoopbackListener::bind().await.map_err(SignInError::Other)?;
+    let listener = LoopbackListener::bind().await?;
     match token_client_override {
         None => {
             run_authorization_code_sign_in(
@@ -4086,6 +4118,344 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(err, "Pane only connects to https addresses on the public internet.");
+    }
+
+    // ── #817 item 15b: no raw text from the sign-in itself ─────────────────
+
+    const W1_START: &str = "Pane couldn't start the sign-in on this computer. Nothing was saved. Try again.";
+    const W3_FINISH: &str = "Riverside accepted your sign-in, but Pane couldn't finish it. Nothing was saved. Try again.";
+    const LINE6_SAVE: &str = "Riverside accepted your sign-in, but Pane couldn't save it to your system keychain. Sign in again.";
+    const SIGN_IN_SENTINEL: &str = "SENTINEL-817-15B";
+    const SIGN_IN_NEEDLES: [&str; 7] =
+        ["os error", "endpoint responded", "parse the token", "DB lock", "request failed", "127.0.0.1", SIGN_IN_SENTINEL];
+
+    /// A keychain whose every write fails.
+    struct FailingStoreKeychain;
+
+    impl crate::keychain::KeychainProvider for FailingStoreKeychain {
+        fn store_password(&self, _account: &str, _password: &str) -> Result<(), String> {
+            Err(format!("simulated keychain write failure {}", SIGN_IN_SENTINEL))
+        }
+        fn get_password(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn delete_password(&self, _account: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Poisons the database lock: a thread panics while it holds it.
+    fn poison_db_lock(db: &crate::database::DbState) {
+        let lock = db.0.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = lock.lock().unwrap();
+            panic!("poisoning the database lock on purpose (#817 item 15b)");
+        })
+        .join();
+        assert!(db.0.lock().is_err(), "the lock must be poisoned");
+    }
+
+    fn sign_in_db() -> crate::database::DbState {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com");
+        crate::database::DbState::new(conn)
+    }
+
+    fn secrets_count(db: &crate::database::DbState) -> i64 {
+        db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0)).unwrap()
+    }
+
+    /// The whole sign-in with a fake browser that sends a valid callback.
+    /// With `poison`, the database lock is poisoned before the callback.
+    async fn run_sign_in(db: &crate::database::DbState, oauth_meta: &OAuthMeta, poison: bool) -> Result<(), SignInError> {
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        run_authorization_code_sign_in_via(
+            db,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            oauth_meta,
+            "pane-client-1",
+            None,
+            reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
+            |auth_url: String| async move {
+                if poison {
+                    poison_db_lock(db);
+                }
+                let state = query_param(&auth_url, "state").unwrap();
+                let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+                spawn_fake_callback(redirect_uri, build_callback_query(&[("code", "real-code-1"), ("state", &state)]));
+                Ok(())
+            },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    /// The whole sign-in against a token endpoint that replies with
+    /// `status` and `body`. Nothing may be saved.
+    async fn sign_in_against_token_reply(status: usize, body: &str) -> SignInError {
+        let db = sign_in_db();
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/token")
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .create_async()
+            .await;
+        let mut oauth_meta = oauth_meta_with(None, false);
+        oauth_meta.endpoints.token_endpoint = format!("{}/token", server.url());
+        let err = run_sign_in(&db, &oauth_meta, false).await.unwrap_err();
+        assert_eq!(secrets_count(&db), 0, "nothing was saved");
+        err
+    }
+
+    fn meta_with_plain_http_token_endpoint(client_id: Option<&str>) -> OAuthMeta {
+        let mut oauth_meta = oauth_meta_with(None, true);
+        oauth_meta.endpoints.token_endpoint = "http://127.0.0.1:1/token".to_string();
+        oauth_meta.client_id = client_id.map(|s| s.to_string());
+        oauth_meta
+    }
+
+    async fn finish_new_with(db: &crate::database::DbState, outcome: ClientRegistrationOutcome) -> SignInError {
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        finish_new_oauth_connection(
+            db,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta_with(None, true),
+            outcome,
+            reqwest::Client::new(),
+            LoopbackListener::bind().await.unwrap(),
+            |_auth_url: String| async move { panic!("must never open the browser") },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("must fail")
+    }
+
+    fn cimd_outcome() -> ClientRegistrationOutcome {
+        ClientRegistrationOutcome::Cimd(ClientRegistration { client_id: "pane-client-1".to_string(), client_secret: None })
+    }
+
+    /// #817 item 15b: every place that builds a sign-in failure, driven for
+    /// real where it can be, shows one fixed plain line and never the
+    /// internal text (OS errors, the token endpoint's status text or body,
+    /// a serde error quoting the token response, or a lock error).
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn every_sign_in_failure_shows_a_fixed_plain_line_and_never_internal_text() {
+        let _kc = KeychainGuard::set();
+        let mut rows: Vec<(&str, SignInError, &str)> = Vec::new();
+
+        let os_error = || std::io::Error::new(std::io::ErrorKind::AddrInUse, format!("Address in use (os error 48) {}", SIGN_IN_SENTINEL));
+        rows.push(("listener bind", listener_failure(ListenerStep::Bind, &os_error()), W1_START));
+        rows.push(("listener port", listener_failure(ListenerStep::ReadPort, &os_error()), W1_START));
+        rows.push(("listener accept", listener_failure(ListenerStep::Accept, &os_error()), W1_START));
+        rows.push(("listener read", listener_failure(ListenerStep::ReadReply, &os_error()), W1_START));
+
+        let db = sign_in_db();
+        let mut bad_auth = oauth_meta_with(None, false);
+        bad_auth.endpoints.authorization_endpoint = "not a url".to_string();
+        rows.push(("authorization url", run_sign_in(&db, &bad_auth, false).await.unwrap_err(), W1_START));
+
+        let db = sign_in_db();
+        let mut unreachable = oauth_meta_with(None, false);
+        unreachable.endpoints.token_endpoint = "http://127.0.0.1:1/token".to_string();
+        rows.push(("token exchange transport", run_sign_in(&db, &unreachable, false).await.unwrap_err(), W3_FINISH));
+        assert_eq!(secrets_count(&db), 0, "nothing was saved");
+
+        let refused_body = format!(r#"{{"error":"invalid_grant","error_description":"{}"}}"#, SIGN_IN_SENTINEL);
+        rows.push(("token exchange status", sign_in_against_token_reply(400, &refused_body).await, W3_FINISH));
+        let unreadable_body = format!(r#"{{"access_token":"{0}-AT","expires_in":"{0}-EXP"}}"#, SIGN_IN_SENTINEL);
+        rows.push(("token exchange parse", sign_in_against_token_reply(200, &unreadable_body).await, W3_FINISH));
+        rows.push(("token exchange empty token", sign_in_against_token_reply(200, r#"{"access_token":""}"#).await, W3_FINISH));
+
+        let db = sign_in_db();
+        let mut server = mockito::Server::new_async().await;
+        let _ok = server.mock("POST", "/token").with_status(200).with_body(r#"{"access_token":"tok-1"}"#).create_async().await;
+        let mut good_token = oauth_meta_with(None, false);
+        good_token.endpoints.token_endpoint = format!("{}/token", server.url());
+        rows.push(("lock before storing tokens", run_sign_in(&db, &good_token, true).await.unwrap_err(), W3_FINISH));
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let err = run_authorization_code_sign_in(
+            &sign_in_db(),
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &meta_with_plain_http_token_endpoint(None),
+            "pane-client-1",
+            None,
+            LoopbackListener::bind().await.unwrap(),
+            |_auth_url: String| async move { panic!("must never open the browser") },
+            cancel_rx,
+        )
+        .await
+        .unwrap_err();
+        rows.push(("guarded token client, first sign-in", err, W1_START));
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let err = register_new_oauth_connection_token_via(
+            &sign_in_db(),
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &meta_with_plain_http_token_endpoint(None),
+            None,
+            |_auth_url: String| async move { panic!("must never open the browser") },
+            cancel_rx,
+        )
+        .await
+        .err()
+        .expect("must fail");
+        rows.push(("guarded token client, new connection", err, W1_START));
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let err = continue_pasted_oauth_sign_in(
+            &sign_in_db(),
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &meta_with_plain_http_token_endpoint(None),
+            "pane-client-1".to_string(),
+            None,
+            |_auth_url: String| async move { panic!("must never open the browser") },
+            cancel_rx,
+        )
+        .await
+        .unwrap_err();
+        rows.push(("guarded token client, pasted client id", err, W1_START));
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let err = reauth_oauth_connection(
+            &sign_in_db(),
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &meta_with_plain_http_token_endpoint(Some("pane-client-1")),
+            |_auth_url: String| async move { panic!("must never open the browser") },
+            cancel_rx,
+        )
+        .await
+        .unwrap_err();
+        rows.push(("guarded token client, re-sign-in", err, W1_START));
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let err = reauth_oauth_connection(
+            &sign_in_db(),
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta_with(None, false),
+            |_auth_url: String| async move { panic!("must never open the browser") },
+            cancel_rx,
+        )
+        .await
+        .unwrap_err();
+        rows.push(("re-sign-in with no client id", err, W1_START));
+
+        for (label, break_db) in [("lock, re-sign-in", true), ("client secret read, re-sign-in", false)] {
+            let db = sign_in_db();
+            if break_db {
+                poison_db_lock(&db);
+            } else {
+                db.0.lock().unwrap().execute_batch("DROP TABLE secrets").unwrap();
+            }
+            let mut meta = oauth_meta_with(None, false);
+            meta.client_id = Some("pane-client-1".to_string());
+            let (_cancel_tx, cancel_rx) = oneshot::channel();
+            let err = reauth_oauth_connection_via(
+                &db,
+                "c1",
+                "Riverside",
+                "https://riverside.com",
+                "https://riverside.com/mcp",
+                &meta,
+                Some(reqwest::Client::new()),
+                |_auth_url: String| async move { panic!("must never open the browser") },
+                cancel_rx,
+            )
+            .await
+            .unwrap_err();
+            rows.push((label, err, W1_START));
+        }
+
+        let db = sign_in_db();
+        poison_db_lock(&db);
+        rows.push(("lock, new connection", finish_new_with(&db, cimd_outcome()).await, W1_START));
+        let db = sign_in_db();
+        db.0.lock().unwrap().execute_batch("DROP TABLE secrets; DROP TABLE connections").unwrap();
+        rows.push(("registration save, new connection", finish_new_with(&db, cimd_outcome()).await, W1_START));
+        let pasted = ClientRegistrationOutcome::Pasted(ClientRegistration { client_id: "pane-client-1".to_string(), client_secret: None });
+        rows.push(("unexpected pasted outcome", finish_new_with(&sign_in_db(), pasted).await, W1_START));
+
+        let db = sign_in_db();
+        poison_db_lock(&db);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let err = continue_pasted_oauth_sign_in_via(
+            &db,
+            "c1",
+            "Riverside",
+            "https://riverside.com",
+            "https://riverside.com/mcp",
+            &oauth_meta_with(None, false),
+            "pane-client-1".to_string(),
+            None,
+            Some(reqwest::Client::new()),
+            |_auth_url: String| async move { panic!("must never open the browser") },
+            cancel_rx,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        rows.push(("lock, pasted client id", err, W1_START));
+
+        {
+            let _failing = KeychainGuard::set_with(Box::new(FailingStoreKeychain));
+            let db = sign_in_db();
+            rows.push(("keychain save", run_sign_in(&db, &good_token, false).await.unwrap_err(), LINE6_SAVE));
+            assert_eq!(secrets_count(&db), 0, "nothing was saved");
+        }
+
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter(|(_, e, expected)| {
+                let shown = e.user_message("Riverside");
+                shown != *expected || SIGN_IN_NEEDLES.iter().any(|needle| shown.contains(needle))
+            })
+            .map(|(label, _, _)| label.to_string())
+            .collect();
+        assert!(wrong.is_empty(), "these sign-in failures do not show their fixed plain line: {:?}", wrong);
+    }
+
+    /// #817 item 15b: the log line for a failed token exchange carries a
+    /// class and, for a refused exchange, only the HTTP status code, never
+    /// the service's reply or a serde error that quotes it.
+    #[test]
+    fn the_token_exchange_log_line_carries_the_class_and_never_the_reply() {
+        let body = format!(r#"{{"access_token":"{0}-AT","expires_in":"{0}-EXP"}}"#, SIGN_IN_SENTINEL);
+        let parse = serde_json::from_str::<TokenResponse>(&body).unwrap_err();
+        let line = token_exchange_log_line(&TokenExchangeError::Parse(parse));
+        assert!(!line.contains(SIGN_IN_SENTINEL), "the log line must not carry the token response");
+        assert!(line.contains("class=parse"), "{}", line);
+
+        let line = token_exchange_log_line(&TokenExchangeError::Status(reqwest::StatusCode::BAD_REQUEST));
+        assert!(line.contains("class=status") && line.contains("status=400"), "{}", line);
+        assert!(!line.contains("Bad Request"), "only the status code, never its text: {}", line);
     }
 }
 
