@@ -803,6 +803,11 @@ fn refused_sign_in_log_line(connection_name: &str, _service_error: &str) -> Stri
     format!("[OAUTH] run_authorization_code_sign_in: {} refused the sign-in, class=refused", connection_name)
 }
 
+/// The log line for a reply whose `iss` is not the pinned issuer.
+fn issuer_mismatch_log_line(connection_name: &str, got: &str, expected: &str) -> String {
+    format!("[OAUTH] run_authorization_code_sign_in: iss mismatch for {} (got {}, expected {}) — the reply was ignored", connection_name, got, expected)
+}
+
 /// Refresh line 6 (§41.5): the service accepted the sign-in but Pane
 /// could not store it. Shared by the refresh and the sign-in.
 fn token_save_failed_line(name: &str) -> String {
@@ -4617,6 +4622,26 @@ mod tests {
         let line = refused_sign_in_log_line("Riverside", SIGN_IN_SENTINEL);
         assert!(line.contains("class="), "{}", line);
         assert!(!line.contains(SIGN_IN_SENTINEL), "the log line must not carry the service's text: {}", line);
+    }
+
+    /// #782 item 10. Red on the old line: it carried the reply's `iss` and
+    /// the pinned issuer, both text a service chose. Also checks the sign-in
+    /// code itself logs through the function and no longer formats them in
+    /// place. Mutation: put `got {}, expected {}` back at the call site, or
+    /// print `got` in the line, this reddens.
+    #[test]
+    fn an_issuer_mismatch_logs_a_class_and_not_the_services_text() {
+        let line = issuer_mismatch_log_line("Riverside", SIGN_IN_SENTINEL, "https://expected-issuer.example");
+        assert!(line.contains("class=issuer_mismatch"), "{}", line);
+        assert!(!line.contains(SIGN_IN_SENTINEL), "the log line must not carry the reply's iss: {}", line);
+        assert!(!line.contains("expected-issuer.example"), "the log line must not carry the pinned issuer: {}", line);
+
+        let src = include_str!("mcp_oauth.rs");
+        let start = src.find("fn run_authorization_code_sign_in").expect("the sign-in function");
+        let end = start + src[start..].find("let Some(code) = callback.code").expect("the code check");
+        let body = &src[start..end];
+        assert!(body.contains("issuer_mismatch_log_line("), "the sign-in must log the mismatch through the function");
+        assert!(!body.contains("got {}"), "the sign-in must not format the reply's iss itself");
     }
 }
 
