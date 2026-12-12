@@ -203,12 +203,21 @@
     markingReviewed = true;
     try {
       await connectionMarkToolsReviewed(connectionId);
+      if (toolFilter === 'changed') toolFilter = 'all';
       await load();
     } catch (e) {
       console.error('[ConnectionDetail] connectionMarkToolsReviewed failed:', e);
     } finally {
       markingReviewed = false;
     }
+  }
+
+  // #838: the banner link opens the Changed filter and brings the list into view.
+  function showChangedTools() {
+    toolFilter = 'changed';
+    toolQuery = '';
+    showAllTools = true;
+    document.querySelector('[data-testid="tools-list"]')?.scrollIntoView({ block: 'nearest' });
   }
 
   // ── Rename ───────────────────────────────────────────────────────────
@@ -511,7 +520,8 @@
     {:else}
       {#if detail.summary.changed_tool_count > 0}
         <div class="changed-banner" data-testid="tools-changed-banner">
-          {detail.summary.changed_tool_count} {detail.summary.changed_tool_count === 1 ? 'tool' : 'tools'} changed since you connected. They are marked below.
+          {detail.summary.changed_tool_count} {detail.summary.changed_tool_count === 1 ? 'tool' : 'tools'} changed since you connected.
+          <button class="link-btn" onclick={showChangedTools} data-testid="show-changed-tools-btn">Show changed tools</button>
           <button class="link-btn" onclick={markReviewed} disabled={markingReviewed} data-testid="mark-reviewed-btn">Mark as reviewed</button>
         </div>
       {/if}
