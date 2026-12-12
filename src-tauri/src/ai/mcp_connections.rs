@@ -1681,6 +1681,14 @@ fn local_failure_summary(db: &DbState, connection_id: &str, name: &str, failure:
     connection_detail_impl(&conn, connection_id, &HashSet::new()).map(|d| d.summary)
 }
 
+/// The row after a stored sign-in, for the screen (#817 item 14).
+#[allow(dead_code)]
+fn signed_in_summary(db: &DbState, context: &str, connection_id: &str, name: &str, changed: &HashSet<String>) -> Result<ConnectionSummary, String> {
+    let _ = (context, name);
+    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    connection_detail_impl(&conn, connection_id, changed).map(|d| d.summary)
+}
+
 /// §41.5 (Matt's Q3, #817): a create or rekey that saved nothing. Logs the
 /// class and the local error text (never a key); returns the plain line.
 fn nothing_saved_line(context: &str, name: &str, detail: &str) -> String {
@@ -7327,5 +7335,203 @@ mod tests {
         let status = |id: &str| conn.query_row("SELECT status FROM connections WHERE id = ?1", params![id], |r| r.get::<_, String>(0)).unwrap();
         assert_eq!(status("c1"), "connected", "the unreadable row keeps its status");
         assert_eq!(status("c2"), "needs_reauth", "a missing key is still found on the other row");
+    }
+
+    // ── #817 items 14, 15a, 15c: no raw text before a sign-in starts or
+    // after it finished. W1 and W2 are Matt's Q7 lines, verbatim.
+
+    const W1: &str = "Pane couldn't start the sign-in on this computer. Nothing was saved. Try again.";
+
+    fn w2(name: &str) -> String {
+        format!("{} is signed in, but Pane couldn't refresh what it shows on this computer. Open Settings, Connections to check it.", name)
+    }
+
+    /// Poisons the database lock the way a panic inside a held lock does.
+    fn poison_db(db: &DbState) {
+        let held = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = db.0.lock().unwrap();
+            panic!("poisoning the database lock for a test");
+        }));
+        assert!(held.is_err() && db.0.is_poisoned());
+    }
+
+    /// The service answers the sign-in with `error`.
+    fn answer_with_error(auth_url: String, error: &str) -> std::future::Ready<Result<(), String>> {
+        let state = query_param(&auth_url, "state").unwrap();
+        let redirect_uri = query_param(&auth_url, "redirect_uri").unwrap();
+        spawn_fake_callback(redirect_uri, build_callback_query(&[("error", error), ("state", &state)]));
+        std::future::ready(Ok(()))
+    }
+
+    /// Discovery that works, after which reading the row back fails (the
+    /// usage-log table the read-back needs is gone; the tool write does not
+    /// use it).
+    fn discovery_then_read_back_fails(db: &DbState) -> std::future::Ready<Result<mcp_transport::DiscoveryResult, ConnectError>> {
+        db.0.lock().unwrap().execute_batch("ALTER TABLE connection_usage_log RENAME TO induced_gone;").unwrap();
+        std::future::ready(Ok(oauth_discovery_result("2026-07-28", &["cut_clip"])))
+    }
+
+    async fn start_sign_in<F, Fut, DT, DTFut>(db: &DbState, discover_meta: Result<mcp_transport::OAuthMeta, mcp_transport::OAuthDiscoveryError>, open_browser: F, token: Option<reqwest::Client>, discover_tools: DT) -> Result<OAuthSignInOutcome, String>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+        DT: FnOnce(String, Option<String>) -> DTFut,
+        DTFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, ConnectError>>,
+    {
+        let (pending, runtime) = (mcp_oauth::PendingOAuthSignIn::default(), ConnectionRuntimeState::default());
+        connection_oauth_sign_in_start_via(db, "Riverside", "https://riverside.com/mcp", &pending, &runtime, move |_addr: String| async move { discover_meta }, open_browser, token, discover_tools).await
+    }
+
+    fn no_browser(_auth_url: String) -> std::future::Ready<Result<(), String>> {
+        panic!("the browser must not open on this path")
+    }
+
+    /// Item 15a. Red on d051aeb: each returned its raw text ("DB lock
+    /// error: ...", "...: insert failed: induced", "write_oauth_meta: update
+    /// failed: induced").
+    #[tokio::test]
+    async fn sign_in_start_a_failure_before_the_sign_in_returns_only_w1() {
+        let poisoned = DbState::new(setup_db());
+        poison_db(&poisoned);
+        let insert_fails = setup_db();
+        insert_fails.execute_batch("CREATE TRIGGER abort_insert BEFORE INSERT ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let pin_fails = setup_db();
+        pin_fails.execute_batch("CREATE TRIGGER abort_pin BEFORE UPDATE OF oauth_meta ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        for (what, db) in [("poisoned lock", poisoned), ("failed insert", DbState::new(insert_fails)), ("failed pin", DbState::new(pin_fails))] {
+            let result = start_sign_in(&db, Ok(oauth_meta_cimd()), no_browser, None, discovery_never_runs).await;
+            assert_eq!(result, Err(W1.to_string()), "{}", what);
+        }
+    }
+
+    /// Item 15a, the rollback after a failure. Red on d051aeb: "connection_
+    /// delete: connection delete failed: induced" and "DB lock error: ...".
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn sign_in_start_a_failed_rollback_returns_only_w1() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        conn.execute_batch("CREATE TRIGGER abort_delete BEFORE DELETE ON connections BEGIN SELECT RAISE(ABORT, 'induced'); END;").unwrap();
+        let db = DbState::new(conn);
+        let after_failed_discovery = start_sign_in(&db, Err(mcp_transport::OAuthDiscoveryError::PrmNoAuthorizationServers), no_browser, None, discovery_never_runs).await;
+        assert_eq!(after_failed_discovery, Err(W1.to_string()));
+
+        let db = DbState::new(setup_db());
+        let after_refusal = start_sign_in(&db, Ok(oauth_meta_cimd()), |auth_url: String| {
+            poison_db(&db);
+            answer_with_error(auth_url, "access_denied")
+        }, None, discovery_never_runs)
+        .await;
+        assert_eq!(after_refusal, Err(W1.to_string()));
+    }
+
+    /// Item 14, the read-back after a good discovery. Red on d051aeb: the
+    /// raw "connection_detail: ..." text. W2, and `connected` stays stored.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn sign_in_start_a_failed_read_back_after_a_good_discovery_returns_w2_and_keeps_connected() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let db = DbState::new(setup_db());
+        let mut server = mockito::Server::new_async().await;
+        let _token = server.mock("POST", "/token").with_status(200).with_header("content-type", "application/json").with_body(serde_json::json!({"access_token": "tok-1"}).to_string()).create_async().await;
+        let mut meta = oauth_meta_cimd();
+        meta.endpoints.token_endpoint = format!("{}/token", server.url());
+
+        let result = start_sign_in(&db, Ok(meta), complete_the_sign_in, Some(reqwest::Client::new()), |_addr: String, _bearer: Option<String>| discovery_then_read_back_fails(&db)).await;
+
+        assert_eq!(result, Err(w2("Riverside")));
+        let guard = db.0.lock().unwrap();
+        let (status, tools): (String, i64) = guard
+            .query_row("SELECT status, (SELECT COUNT(*) FROM connection_tools) FROM connections", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((status.as_str(), tools), ("connected", 1), "the stored sign-in and tools stay as they are");
+    }
+
+    /// Item 14, first sign-in. Red on d051aeb: "DB lock error: ...".
+    #[tokio::test]
+    async fn discover_tools_after_sign_in_via_a_poisoned_lock_sends_nothing_and_returns_w1() {
+        let db = DbState::new(setup_db());
+        poison_db(&db);
+        let result = discover_tools_after_sign_in_via(&db, "c1", "https://riverside.com/mcp", discovery_never_runs).await;
+        assert_eq!(result, Err(W1.to_string()));
+    }
+
+    /// Item 14, the read-back after a stored sign-in. Red on d051aeb:
+    /// "DB lock error: ...".
+    #[test]
+    fn signed_in_summary_with_a_poisoned_lock_returns_w2() {
+        let db = DbState::new(setup_db());
+        poison_db(&db);
+        assert_eq!(signed_in_summary(&db, "test", "c1", "Riverside", &HashSet::new()), Err(w2("Riverside")));
+    }
+
+    /// Items 14 and 15a, re-sign-in. Red on d051aeb: "DB lock error: ..."
+    /// and the raw "connection_detail: ..." text.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn reauth_returns_w1_before_the_sign_in_and_w2_after_it_was_stored() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let db = DbState::new(setup_db());
+        poison_db(&db);
+        let before = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", no_browser, None, discovery_never_runs).await;
+        assert_eq!(before, Err(W1.to_string()));
+
+        let mut server = mockito::Server::new_async().await;
+        let (db, _token) = stuck_oauth_row_with_mock_token_endpoint(&mut server).await;
+        let after = connection_reauth_oauth_via(&db, &ConnectionRuntimeState::default(), "c1", complete_the_sign_in, Some(reqwest::Client::new()), |_addr: String, _bearer: Option<String>| {
+            discovery_then_read_back_fails(&db)
+        })
+        .await;
+        assert_eq!(after, Err(w2("Basecamp")));
+        assert_eq!(status_and_reason(&db, "c1"), ("connected".to_string(), None), "the stored status is not undone");
+    }
+
+    fn pasted_row(db_setup: impl FnOnce(&Connection)) -> DbState {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "needs_reauth");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        write_oauth_meta(&conn, "c1", &oauth_meta_pasted_only()).unwrap();
+        db_setup(&conn);
+        DbState::new(conn)
+    }
+
+    /// Item 15c. Red on d051aeb: "DB lock error: ..." on the lookup, and
+    /// "read_oauth_meta: malformed ..." for details that cannot be read
+    /// (now the same line as none pinned, as on re-sign-in).
+    #[tokio::test]
+    async fn pasted_client_id_a_failure_before_the_sign_in_returns_only_a_plain_line() {
+        let (pending, runtime) = (mcp_oauth::PendingOAuthSignIn::default(), ConnectionRuntimeState::default());
+        let db = pasted_row(|_| {});
+        poison_db(&db);
+        let poisoned = connection_oauth_sign_in_submit_pasted_client_id_via(&db, "c1", "id-1".to_string(), None, &pending, &runtime, no_browser).await;
+        assert_eq!(poisoned, Err(W1.to_string()));
+
+        let db = pasted_row(|conn| conn.execute_batch("UPDATE connections SET oauth_meta = '{not json' WHERE id = 'c1';").unwrap());
+        let unreadable = connection_oauth_sign_in_submit_pasted_client_id_via(&db, "c1", "id-1".to_string(), None, &pending, &runtime, no_browser).await;
+        assert_eq!(
+            unreadable,
+            Ok(OAuthSubmitOutcome::Failed {
+                message: "Pane has no pinned sign-in details for this connection yet.".to_string(),
+                retryable: false,
+                connection_survived: true,
+            })
+        );
+    }
+
+    /// Item 15c, the cleanup after a failed sign-in, retryable or not. Red
+    /// on d051aeb: "DB lock error: ...".
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn pasted_client_id_a_failed_cleanup_after_a_failed_sign_in_returns_only_w1() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        for error in ["invalid_client", "access_denied"] {
+            let (pending, runtime) = (mcp_oauth::PendingOAuthSignIn::default(), ConnectionRuntimeState::default());
+            let db = pasted_row(|_| {});
+            let result = connection_oauth_sign_in_submit_pasted_client_id_via(&db, "c1", "id-1".to_string(), None, &pending, &runtime, |auth_url: String| {
+                poison_db(&db);
+                answer_with_error(auth_url, error)
+            })
+            .await;
+            assert_eq!(result, Err(W1.to_string()), "{}", error);
+        }
     }
 }
