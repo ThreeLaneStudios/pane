@@ -126,7 +126,8 @@ describe('ScheduledPanel: Queued pill (#834)', () => {
     await fireEvent.click(utils.getAllByTitle('Run now')[0]);
     await waitFor(() => expect(runJobNowMock).toHaveBeenCalledTimes(1));
     expect(pillText(utils.container)).toBe('Queued');
-    expect((utils.getAllByTitle('Run now')[0] as HTMLButtonElement).disabled).toBe(false);
+    await waitFor(() => expect((utils.getAllByTitle('Run now')[0] as HTMLButtonElement).disabled).toBe(false));
+    expect(pillText(utils.container)).toBe('Queued');
   });
 
   it('a running row is Running even if the flag is stale', async () => {
