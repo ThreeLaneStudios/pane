@@ -282,9 +282,15 @@ export function signedInToolListNotSavedNotice(name: string): string {
  *  saved-sign-in-unreadable one, so the error banner offers Sign in again.
  *  Told apart the same way as `signedInErrorNotice` below. */
 export function savedSignInUnreadable(summary: ConnectionSummary): boolean {
+  // Legacy text: 1.0.96 (#830) stored "couldn't read its saved sign-in on this
+  // computer. Press Sign in again to try once more." A row saved before the
+  // wording change (#817) keeps that reason, so it is still accepted here and
+  // the Sign in again button keeps showing for it.
+  const stored = summary.last_error?.trim();
   return (
     summary.auth_type === 'oauth' &&
-    summary.last_error?.trim() === `${summary.name} signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.`
+    (stored === `${summary.name} signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.` ||
+      stored === `${summary.name} signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.`)
   );
 }
 
