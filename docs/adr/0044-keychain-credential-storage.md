@@ -136,7 +136,7 @@ The `apiKeyRef` misnomer is evidence that a non-normative intent gets lost: the 
 - Three bearer-equivalent secrets leave plaintext on-disk storage entirely (SQLite + config.json), aligning AI credentials with the Supabase-token precedent and ADR-0024's trust model.
 - The shared-`api_key` conflation is resolved — read sites fetch credentials by unambiguous name.
 - The `apiKeyRef` field name finally matches its content (a reference/sentinel, not the secret).
-- Backups correctly carry AI credentials for machine migration.
+- Backups correctly carry AI credentials for machine migration. *(Amended 2026-12-12 by Addendum C, #555: backups now carry `sync_master_key` only; after a restore on another computer the user enters AI credentials again.)*
 - A keychain failure surfaces as "re-authenticate" rather than silently degrading or reviving plaintext.
 
 ### Negative
