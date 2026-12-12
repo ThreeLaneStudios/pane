@@ -413,8 +413,13 @@
       }
     } catch (e) {
       console.error('[ScheduledPanel] runJobNow failed:', e);
+      // #833: the click may have been on a stale row. Reload and decide from
+      // the row's own status, not from the error text: a running job gets the
+      // plain line the consent card uses; any other refusal keeps its message.
+      await loadJobs();
+      const stillRunning = jobs.find((j) => j.id === row.id)?.status === 'running';
       const next = new Map(runNowError);
-      next.set(row.id, e instanceof Error ? e.message : String(e));
+      next.set(row.id, stillRunning ? 'This job is still running.' : e instanceof Error ? e.message : String(e));
       runNowError = next;
     } finally {
       const next = new Set(runNowInFlight);

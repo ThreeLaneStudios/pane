@@ -170,11 +170,12 @@ function parseStored(raw: string | null): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-/** #820: Run now starts the job at once, so a row is still waiting to
- *  start only while it is `pending` and its next run time is already due.
- *  A repeating job the tick already claimed is `pending` again with its
- *  next run time in the future, and is not waiting to start. Reads the
- *  stored format (UTC, no zone) and an ISO time with a zone. */
+/** #820, #833: a row is still waiting to start only while it is `pending`
+ *  and its next run time is already due. A repeating job the tick claimed
+ *  stays `running` for its whole run, and its next run time moves to the
+ *  future; neither state is waiting to start. When the run ends it returns
+ *  to `pending` with that future time. Reads the stored format (UTC, no
+ *  zone) and an ISO time with a zone. */
 export function isDueToStart(row: ScheduledJobRow, now: Date = new Date()): boolean {
   if (row.status !== 'pending' || !row.next_run_at) return false;
   const raw = row.next_run_at;
