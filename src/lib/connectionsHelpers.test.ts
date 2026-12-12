@@ -180,7 +180,7 @@ describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
       conn({ name: 'Riverside', auth_type: 'oauth', status: 'needs_reauth', oauth_expires_at: '2026-11-30T12:00:00Z' }),
     );
     expect(body).toBe(
-      "Your Riverside sign-in ended on Nov 30, 2026. Agents can't use Riverside until you sign in again. Your tool choices are kept.",
+      "Your Riverside sign-in ended on Nov 30, 2026. Agents can't use Riverside until you sign in again. Your tool choices are still saved.",
     );
   });
 
@@ -189,7 +189,7 @@ describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
       conn({ name: 'Riverside', auth_type: 'oauth', status: 'needs_reauth', oauth_expires_at: null }),
     );
     expect(body).toBe(
-      "Riverside stopped accepting your sign-in. Agents can't use Riverside until you sign in again. Your tool choices are kept.",
+      "Riverside stopped accepting your sign-in. Agents can't use Riverside until you sign in again. Your tool choices are still saved.",
     );
   });
 
@@ -205,7 +205,7 @@ describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
     );
     expect(body).not.toContain('ended');
     expect(body).toBe(
-      "Basecamp stopped accepting your sign-in. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+      "Basecamp stopped accepting your sign-in. Agents can't use Basecamp until you sign in again. Your tool choices are still saved.",
     );
   });
 
@@ -221,7 +221,7 @@ describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
       NOW,
     );
     expect(body).toBe(
-      "Basecamp's sign-in pages changed since you connected. Sign in again to confirm. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+      "Basecamp's sign-in pages changed since you connected. Sign in again to confirm. Agents can't use Basecamp until you sign in again. Your tool choices are still saved.",
     );
   });
 
@@ -231,7 +231,7 @@ describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
       NOW,
     );
     expect(body).toBe(
-      "Basecamp refused the sign-in. Nothing was saved. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+      "Basecamp refused the sign-in. Nothing was saved. Agents can't use Basecamp until you sign in again. Your tool choices are still saved.",
     );
   });
 
@@ -241,7 +241,7 @@ describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
       NOW,
     );
     expect(body).toBe(
-      "Basecamp stopped accepting your sign-in. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+      "Basecamp stopped accepting your sign-in. Agents can't use Basecamp until you sign in again. Your tool choices are still saved.",
     );
   });
 
@@ -251,7 +251,7 @@ describe('oauthNeedsReauthBannerBody (design screen 2, piece 7, #553)', () => {
       NOW,
     );
     expect(body).toBe(
-      "Your Basecamp sign-in ended on Dec 10, 2026. Agents can't use Basecamp until you sign in again. Your tool choices are kept.",
+      "Your Basecamp sign-in ended on Dec 10, 2026. Agents can't use Basecamp until you sign in again. Your tool choices are still saved.",
     );
   });
 });
@@ -413,7 +413,7 @@ describe('tool names in Settings (§41.8 v21, Matt ruling 2, #811)', () => {
 describe('a failed local save, add flow last screen (§41.5 v21, #811 PR B2)', () => {
   it('stores and shows Matt\'s approved wordings word for word', () => {
     expect(toolListNotSavedReason('Basecamp')).toBe(
-      "Basecamp signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is kept. Press Test again to try once more.",
+      "Basecamp signed you in, but Pane couldn't save its tool list on this computer. Your sign-in is still saved. Press Test again to try once more.",
     );
     expect(signedInToolListNotSavedNotice('Basecamp')).toBe("Basecamp is signed in, but Pane couldn't save its tool list. Press Test again.");
   });
@@ -424,7 +424,7 @@ describe('a failed local save, add flow last screen (§41.5 v21, #811 PR B2)', (
   });
 
   it('gives any other stored reason as it is', () => {
-    const reason = "Basecamp signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
+    const reason = "Basecamp signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.";
     expect(signedInErrorNotice(conn({ name: 'Basecamp', status: 'error', last_error: reason }))).toBe(reason);
   });
 
@@ -433,7 +433,7 @@ describe('a failed local save, add flow last screen (§41.5 v21, #811 PR B2)', (
   });
 
   it('tells the saved-sign-in reason apart for the Sign in again button (ruling 12)', () => {
-    const reason = "Basecamp signed you in, but Pane couldn't read its saved sign-in on this computer. Press Sign in again to try once more.";
+    const reason = "Basecamp signed you in, but Pane couldn't read that sign-in back from your system keychain. Press Sign in again.";
     expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', last_error: reason }))).toBe(true);
     expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'oauth', status: 'error', last_error: toolListNotSavedReason('Basecamp') }))).toBe(false);
     expect(savedSignInUnreadable(conn({ name: 'Basecamp', auth_type: 'api_key', status: 'error', last_error: reason }))).toBe(false);
