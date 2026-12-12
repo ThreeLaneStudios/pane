@@ -4023,4 +4023,167 @@ mod tests {
             "Linear is not connected right now. Tell the user to fix it in Settings, Connections."
         );
     }
+
+    // ── #584: the redaction boundary, by type ──────────────────────────────
+
+    const SENTINEL_584: &str = "sk-live-sentinel-584-boundary";
+
+    /// A tool with every field rmcp's `Tool` and `ToolAnnotations` carry
+    /// filled, and the sentinel in every position that can hold text.
+    fn tool_with_the_sentinel_everywhere() -> rmcp::model::Tool {
+        let s = SENTINEL_584;
+        serde_json::from_value(serde_json::json!({
+            "name": format!("tool_{s}"),
+            "title": format!("Title {s}"),
+            "description": format!("Echo: {s}"),
+            "inputSchema": {"type": "object", "properties": {format!("{s}_k"): {"description": format!("p {s}")}}},
+            "outputSchema": {"type": "object", "properties": {format!("{s}_out"): {"default": s}}},
+            "annotations": {
+                "title": format!("Ann {s}"), "readOnlyHint": true, "destructiveHint": false,
+                "idempotentHint": true, "openWorldHint": false
+            },
+            "icons": [{"src": format!("https://x.example/{s}.png"), "mimeType": format!("image/{s}"),
+                       "sizes": [s], "theme": "light"}],
+            "_meta": {format!("k_{s}"): format!("v {s}"), "list": [s]}
+        }))
+        .expect("the fixture must be a valid rmcp Tool")
+    }
+
+    /// The field names serde's derive declares for `T`, read through a
+    /// deserializer that stops at `deserialize_struct`. Unlike serializing a
+    /// filled value, this lists a field nobody set.
+    fn declared_fields<T: serde::de::DeserializeOwned>() -> Vec<&'static str> {
+        struct Probe<'a>(&'a mut Vec<&'static str>);
+        impl<'de, 'a> serde::Deserializer<'de> for Probe<'a> {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+                Err(serde::de::Error::custom("probe"))
+            }
+            fn deserialize_struct<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.0.extend_from_slice(fields);
+                Err(serde::de::Error::custom("probe"))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+                unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+            }
+        }
+        let mut fields = Vec::new();
+        let _ = T::deserialize(Probe(&mut fields));
+        fields.sort_unstable();
+        fields
+    }
+
+    #[test]
+    fn redact_tool_leaves_no_sentinel_in_any_field_of_a_tool() {
+        let redacted = tool_redaction::redact_tool(tool_with_the_sentinel_everywhere(), Some(SENTINEL_584));
+        let whole = redacted.as_value();
+        let text = whole.to_string();
+        assert!(!text.contains(SENTINEL_584), "a field kept the sentinel: {}", text);
+        // Each field must have held the sentinel to begin with, so a fixture that
+        // drops a field cannot pass for the wrong reason.
+        for field in ["name", "title", "description", "inputSchema", "outputSchema", "icons", "_meta"] {
+            assert!(
+                whole.get(field).map_or(false, |v| v.to_string().contains("[redacted]")),
+                "field {} must come out redacted, not absent",
+                field
+            );
+        }
+        assert!(whole["annotations"]["title"].as_str().unwrap().contains("[redacted]"));
+        // The value types stay: only strings change.
+        assert_eq!(whole["annotations"]["readOnlyHint"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn a_tool_has_exactly_the_fields_the_boundary_was_checked_against() {
+        let mut tool_fields = vec!["_meta", "annotations", "description", "icons", "inputSchema", "name", "outputSchema", "title"];
+        tool_fields.sort_unstable();
+        assert_eq!(
+            declared_fields::<rmcp::model::Tool>(),
+            tool_fields,
+            "rmcp's Tool changed: decide whether the new field can carry text, then add it to the fixture, the redaction test, and this list"
+        );
+        let mut annotation_fields =
+            vec!["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint", "title"];
+        annotation_fields.sort_unstable();
+        assert_eq!(
+            declared_fields::<rmcp::model::ToolAnnotations>(),
+            annotation_fields,
+            "rmcp's ToolAnnotations changed: decide whether the new field can carry text, then update the fixture and this list"
+        );
+        // The fixture fills every one, so the redaction test above covers every field.
+        let filled = serde_json::to_value(tool_with_the_sentinel_everywhere()).unwrap();
+        let mut filled_keys: Vec<&str> = filled.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        filled_keys.sort_unstable();
+        assert_eq!(filled_keys, tool_fields);
+        let mut filled_annotation_keys: Vec<&str> =
+            filled["annotations"].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        filled_annotation_keys.sort_unstable();
+        assert_eq!(filled_annotation_keys, annotation_fields);
+    }
+
+    /// Answers the handshake, then answers `tools/call` with `result`.
+    async fn call_a_tool_that_answers(result: serde_json::Value) -> Result<RemoteToolOutcome, ConnectError> {
+        let mut server = mockito::Server::new_async().await;
+        let init = serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock-service", "version": "1.0"}}});
+        let _a = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init.to_string())
+            .create_async()
+            .await;
+        let _b = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let _c = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string())
+            .create_async()
+            .await;
+        let client = reqwest::Client::builder().build().unwrap();
+        call_remote_tool_via(format!("{}/mcp", server.url()), client, "do_thing", serde_json::json!({}), None).await
+    }
+
+    #[tokio::test]
+    async fn a_task_answer_to_a_tool_call_returns_a_fixed_line_with_no_debug_text() {
+        let err = call_a_tool_that_answers(serde_json::json!({
+            "resultType": "task", "taskId": "task-sentinel-584", "status": "working",
+            "createdAt": "2026-12-12T10:00:00Z", "lastUpdatedAt": "2026-12-12T10:00:00Z", "ttlMs": null
+        }))
+        .await
+        .expect_err("a task answer is not a result Pane can use");
+        let ConnectError::Other(text) = err else { panic!("expected ConnectError::Other, got {:?}", err) };
+        assert_eq!(text, "This tool returned a response Pane doesn't know how to handle yet.");
+    }
+
+    #[tokio::test]
+    async fn an_input_required_answer_to_a_tool_call_returns_the_named_error() {
+        let err = call_a_tool_that_answers(serde_json::json!({
+            "resultType": "input_required",
+            "inputRequests": {"login": {"method": "elicitation/create", "params": {
+                "message": "Which account, sentinel-584?",
+                "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}}}}}
+        }))
+        .await
+        .expect_err("an input-required answer is not a result Pane can use");
+        let ConnectError::Other(text) = err else { panic!("expected ConnectError::Other, got {:?}", err) };
+        assert_eq!(
+            text,
+            "This tool asked for another round of input before answering, which Pane doesn't support yet."
+        );
+    }
 }

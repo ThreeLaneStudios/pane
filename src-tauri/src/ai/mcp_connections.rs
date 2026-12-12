@@ -4516,6 +4516,67 @@ mod tests {
         );
     }
 
+    /// #584 item 3, a pin and not a fix. `pane_name` can no longer collide (a
+    /// hash is added when a name is taken), but `remote_name` is the row's key
+    /// with the connection id. Two names that differ only inside the key redact
+    /// to one name and so become one row. This test records that: discovery
+    /// does not fail, the other tool is stored, and one row holds the merged name.
+    #[tokio::test]
+    async fn two_tools_whose_names_differ_only_in_the_key_discover_without_error() {
+        use base64::Engine;
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        let key = "sk-live-sentinel-merge-584";
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(key);
+        let mut server = mockito::Server::new_async().await;
+        let init = serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock-service", "version": "1.0"}}});
+        let _a = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init.to_string())
+            .create_async()
+            .await;
+        let _b = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let tools: Vec<_> = [format!("tool_{key}"), format!("tool_{key_b64}"), "other".to_string()]
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "description": "d", "inputSchema": {"type": "object"}}))
+            .collect();
+        let _c = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/list"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}).to_string())
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let discovery = mcp_transport::discover_with_rmcp_via(format!("{}/mcp", server.url()), client, Some(key))
+            .await
+            .expect("discovery must not fail when two names redact alike");
+        assert_eq!(discovery.tools.len(), 3);
+        upsert_discovered_tools(&conn, "c1", &discovery.tools, true, Some(key))
+            .expect("storing two names that redact alike must not fail");
+
+        let mut names: Vec<String> = conn
+            .prepare("SELECT remote_name FROM connection_tools WHERE connection_id = 'c1' ORDER BY remote_name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        names.sort();
+        assert_eq!(names, vec!["other".to_string(), "tool_[redacted]".to_string()]);
+    }
+
     // ── usage log + 90-day prune ──────────────────────────────────────────
 
     #[test]
