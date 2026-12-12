@@ -7156,6 +7156,27 @@ mod tests {
         assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(KEY_UNREADABLE_LINEAR.to_string())));
     }
 
+    /// Item 11, an API-key connection with no key (its secret was deleted,
+    /// or a restored backup): no request, the existing re-enter line. Red on
+    /// 5a514ed: the closure was called with no credential.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_test_an_api_key_connection_with_no_key_sends_no_request_and_needs_reauth() {
+        let _kc = KeychainGuard::set();
+        let db = DbState::new(linear_row("api_key", None));
+
+        let summary = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+            panic!("no request may be sent for an API-key connection with no key")
+        })
+        .await
+        .expect("a missing key is reported on the row");
+
+        let line = "This computer has no saved key for this connection. Re-enter the key.";
+        assert_eq!(summary.status, "needs_reauth");
+        assert_eq!(summary.last_error.as_deref(), Some(line));
+        assert_eq!(status_and_reason(&db, "c1"), ("needs_reauth".to_string(), Some(line.to_string())));
+    }
+
     /// Item 11, a sign-in connection: the approved saved-sign-in line. Red
     /// on 3f5ccd4: `Err("value_for_connection: ...")`.
     #[tokio::test]
