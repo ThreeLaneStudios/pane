@@ -3,7 +3,7 @@
  * not carry over from the last job edited.
  */
 
-import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
 
@@ -87,6 +87,14 @@ vi.mock('$lib/api', () => ({
   switchSession: vi.fn(),
 }));
 
+// #846: pin the clock (Date only, so waitFor keeps working). 2026-12-12 14:20 UTC.
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-12T14:20:00Z') });
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 beforeEach(() => {
   listScheduledJobsMock.mockReset().mockResolvedValue([activeRow()]);
   getAgentsMock.mockReset().mockResolvedValue([{ id: 'agent-brit', name: 'Brit Freed' }]);
@@ -140,7 +148,7 @@ const dailyRow = () =>
   activeRow({ id: 'job-daily', kind: 'recurring', run_at: null, cron: '0 7 * * *' });
 
 describe('#822 - Once date and time reset', () => {
-  it('New job after editing a once job shows empty Once date and time', async () => {
+  it('New job after editing a once job shows the default Once date and time, not that job\'s', async () => {
     const utils = await setup([onceRow()]);
     await editRow(utils, 'job-once');
     expect(onceInputs(utils.container).date.value).toBe('2026-06-15');
@@ -150,11 +158,13 @@ describe('#822 - Once date and time reset', () => {
     await waitFor(() => expect(modal(utils.container)).toBeTruthy());
     await pickFrequency(utils.container, 'once');
     const { date, time } = onceInputs(utils.container);
-    expect(date.value).toBe('');
-    expect(time.value).toBe('');
+    expect(date.value).toBe('2026-12-12');
+    expect(time.value).toBe('15:00');
+    expect(date.value).not.toBe('2026-06-15');
+    expect(time.value).not.toBe('18:00');
   });
 
-  it('editing a daily job after a once job shows empty Once date and time', async () => {
+  it('editing a daily job after a once job shows the default Once date and time, not the once job\'s', async () => {
     const utils = await setup([onceRow(), dailyRow()]);
     await editRow(utils, 'job-once');
     await closeAndWait(utils);
@@ -162,8 +172,10 @@ describe('#822 - Once date and time reset', () => {
     await editRow(utils, 'job-daily');
     await pickFrequency(utils.container, 'once');
     const { date, time } = onceInputs(utils.container);
-    expect(date.value).toBe('');
-    expect(time.value).toBe('');
+    expect(date.value).toBe('2026-12-12');
+    expect(time.value).toBe('15:00');
+    expect(date.value).not.toBe('2026-06-15');
+    expect(time.value).not.toBe('18:00');
   });
 
   it('switching an edited once job to Daily shows the 09:00 default time', async () => {
@@ -184,5 +196,25 @@ describe('#822 - Once date and time reset', () => {
     const { date, time } = onceInputs(utils.container);
     expect(date.value).toBe('2026-06-15');
     expect(time.value).toBe('18:00');
+  });
+
+  it('New job set to Once creates a job at the next full hour without touching the fields', async () => {
+    const utils = await setup([]);
+    await fireEvent.click(utils.getByText('New job'));
+    await waitFor(() => expect(modal(utils.container)).toBeTruthy());
+    await pickFrequency(utils.container, 'once');
+    await fireEvent.input(utils.container.querySelector('textarea') as HTMLTextAreaElement, { target: { value: 'Do the thing' } });
+    await fireEvent.click(utils.getByText('Create job'));
+    await waitFor(() => expect(createScheduledJobMock).toHaveBeenCalled());
+    expect(createScheduledJobMock.mock.calls[0][0].runAt).toBe('2026-12-12T15:00');
+  });
+
+  it('switching a daily job edit to Once saves at the next full hour without touching the fields', async () => {
+    const utils = await setup([dailyRow()]);
+    await editRow(utils, 'job-daily');
+    await pickFrequency(utils.container, 'once');
+    await fireEvent.click(utils.getByText('Save changes'));
+    await waitFor(() => expect(updateScheduledJobMock).toHaveBeenCalled());
+    expect(JSON.stringify(updateScheduledJobMock.mock.calls[0])).toContain('2026-12-12T15:00');
   });
 });
