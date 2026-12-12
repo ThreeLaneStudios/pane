@@ -100,10 +100,10 @@ Before the picker, Pane checks: is this a fresh-install of the app on a machine 
 > "We've detected this is a new install. Do you have a Pane backup to restore?"
 > [Restore from file →] | [Start fresh →]
 
-- **Restore** → file picker. Selected backup is unpacked into local DB + settings + `.pane/system/`. Skips the picker entirely; lands directly in Home with restored data. Backup format includes a plaintext keychain export (`_keychain.json`) and the install UUID (`_install-uuid.json`) per ADR-0024 Amendment 2026-05-07. Sub-task #5 / PR #1006 (#972) implemented this. Backup file confidentiality at rest is the user's responsibility per the amendment's trust boundary.
+- **Restore** → file picker. Selected backup is unpacked into local DB + settings + `.pane/system/`. Skips the picker entirely; lands directly in Home with restored data. Backup format includes a plaintext keychain export (`_keychain.json`, `sync_master_key` only since #555, ADR-0044 Addendum C) and the install UUID (`_install-uuid.json`) per ADR-0024 Amendment 2026-05-07. Sub-task #5 / PR #1006 (#972) implemented this. Backup file confidentiality at rest is the user's responsibility per the amendment's trust boundary.
   - **BUILT (v0.18.0, #972):** Backup format now includes:
     - Install UUID (from `~/Library/Application Support/Pane/install-uuid.json`)
-    - Keychain items (account passwords exported to `_keychain.json`)
+    - Keychain items exported to `_keychain.json` (`sync_master_key` only since #555; provider keys and account passwords are not exported)
     - Backup metadata (`_metadata.json`: app version, timestamp, type, email, UUID, schema version)
     - Round-trip restore verified via integration tests
   - **NOT BUILT:** UI prompt, file picker integration, onboarding flow integration

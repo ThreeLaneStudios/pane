@@ -1880,6 +1880,10 @@ export includes it. The key is never written to `ai_settings` or `config.json`. 
 pre-migration plaintext fallback for this key (it postdates ADR-0044), so
 `read_brave_key` is keychain-only: miss means not configured.
 
+> **Amended 2026-12-12 (#555, ADR-0044 Addendum C):** the backup half of this paragraph is
+> removed. `ALL_AI_KEYCHAIN_ACCOUNTS` is gone and a backup exports `sync_master_key` only, so
+> `ai_brave_key` is not in any backup.
+
 **Settings states** (Settings → AI → Web Search card; layout is a Claude Design pass):
 
 | State | Condition | Status line |
@@ -1995,7 +1999,9 @@ stub.
 15. Brave 401 and 429 (Part 2) return their exact 4.6.7 texts.
 16. Keychain (Part 2): `write_brave_key` then `read_brave_key` round-trips via
     `MockKeychain`; `delete_brave_key` clears it; `ai_brave_key` is in
-    `ALL_AI_KEYCHAIN_ACCOUNTS`.
+    `ALL_AI_KEYCHAIN_ACCOUNTS`. *Amended 2026-12-12 (#555, ADR-0044 Addendum C): the
+    membership check is removed with the constant; the test now checks only that the
+    account name is exactly `ai_brave_key` (`test_ai_brave_key_account_name`).*
 
 #### 4.6.11 Part boundaries
 
@@ -2010,6 +2016,9 @@ only one web tool exists.
 `tools.rs` (`web_search` def), `credential_migration.rs` (`ai_brave_key` helpers,
 `ALL_AI_KEYCHAIN_ACCOUNTS`), `ai_settings.searxng_endpoint` writer, Settings card states
 and copy per 4.6.8, tests 13 through 16.
+
+> **Amended 2026-12-12 (#555, ADR-0044 Addendum C):** `ALL_AI_KEYCHAIN_ACCOUNTS`, named above
+> as a Part 2 file, is removed; the backup half of Part 2 no longer applies.
 
 **Part 3 (forward pointer only):** rendering fallback for JS-heavy pages via an opt-in
 hosted renderer key. Not designed here.
