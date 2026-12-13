@@ -233,13 +233,11 @@ describe('ScheduledPanel: failed row actions show a fixed line (#941)', () => {
     m.resume.mockRejectedValue('failed');
     const utils = render(ScheduledPanel, {});
     await waitFor(() => expect(utils.getAllByTestId('scheduled-row').length).toBe(2));
-    const btns = utils.getAllByTestId('pause-resume-btn');
-    await fireEvent.click(btns[0]);
-    await fireEvent.click(btns[1]);
-    await waitFor(() => {
-      expect(lineFor(utils, 'job-1')?.textContent?.trim()).toBe(PAUSE_LINE);
-      expect(lineFor(utils, 'job-2')?.textContent?.trim()).toBe(RESUME_LINE);
-    });
+    await fireEvent.click(utils.getAllByTestId('pause-resume-btn')[0]);
+    await waitFor(() => expect(lineFor(utils, 'job-1')?.textContent?.trim()).toBe(PAUSE_LINE));
+    await fireEvent.click(await waitFor(() => utils.getAllByTestId('pause-resume-btn')[1]));
+    await waitFor(() => expect(lineFor(utils, 'job-2')?.textContent?.trim()).toBe(RESUME_LINE));
+    expect(lineFor(utils, 'job-1')?.textContent?.trim()).toBe(PAUSE_LINE);
   });
 
   it('a good action shows no line', async () => {
