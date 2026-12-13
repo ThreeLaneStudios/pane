@@ -2256,6 +2256,21 @@ mod tests {
         assert!(result.is_err(), "a .local hostname must be refused by hostname_precheck");
     }
 
+    /// #938: a name that cannot be looked up (offline, mistyped) is
+    /// "unreachable", not the blocked-address line. `.invalid` is reserved
+    /// by RFC 6761 to never resolve, and the lookup fails before any
+    /// connection is made.
+    #[tokio::test]
+    async fn a_failed_lookup_is_unreachable_not_the_blocked_address_line() {
+        let discovered = discover_with_rmcp("https://pane-938-red.invalid/mcp", None).await;
+        match discovered {
+            Err(ConnectError::Unreachable) => {}
+            other => panic!("a failed lookup must be Unreachable, got {:?}", other.map(|_| "Ok(..)")),
+        }
+        let probed = probe_capability("https://pane-938-red.invalid/mcp").await;
+        assert_eq!(probed, Ok(CapabilityProbe::Unreachable), "Add connection: a failed lookup is Unreachable, not an address error");
+    }
+
     // ── discover_with_rmcp — real wire round trip against a mock server ──
     // (`discover_with_rmcp_via`, the test-only unguarded entry point — see
     // its own doc comment for why this is a deliberate, precedented
