@@ -323,11 +323,11 @@ describe('ConsentCard: the buttons call the commands with the request id', () =>
   });
 
   it('a card that cannot be read says so, with no buttons', async () => {
-    mocks.consentCardGet.mockRejectedValue('consent request not found: req-x');
+    mocks.consentCardGet.mockRejectedValue("This request is no longer available.");
     const view = render(ConsentCard, { props: { requestId: 'req-x' } });
     await waitFor(() =>
       expect(norm(view.container.querySelector('[data-testid="consent-card-load-error"]')?.textContent)).toBe(
-        "Couldn't load this request: consent request not found: req-x"
+        "This request is no longer available."
       ),
       { container: view.container }
     );
@@ -344,11 +344,11 @@ describe('ConsentCard: the buttons call the commands with the request id', () =>
     const { view, el } = await mount(card());
     expect(parts(el).buttons).toEqual(['Allow for Linear', 'Not now']);
     const listener = mocks.listeners.find((l) => l.event === 'pane-consent-changed');
-    mocks.consentCardGet.mockRejectedValue('consent request not found: req-1');
+    mocks.consentCardGet.mockRejectedValue("This request is no longer available.");
     listener!.handler();
     await waitFor(() =>
       expect(norm(view.container.querySelector('[data-testid="consent-card-load-error"]')?.textContent)).toBe(
-        "Couldn't load this request: consent request not found: req-1"
+        "This request is no longer available."
       ),
       { container: view.container }
     );
@@ -359,11 +359,11 @@ describe('ConsentCard: the buttons call the commands with the request id', () =>
   it('a re-read that fails after a button click also leaves no buttons', async () => {
     const { view, el } = await mount(card());
     mocks.consentRequestAllow.mockResolvedValue(undefined);
-    mocks.consentCardGet.mockRejectedValue('database is locked');
+    mocks.consentCardGet.mockRejectedValue("Pane couldn't load this request. Try again in a moment.");
     await fireEvent.click(el.querySelectorAll('button')[0]);
     await waitFor(() =>
       expect(norm(view.container.querySelector('[data-testid="consent-card-load-error"]')?.textContent)).toBe(
-        "Couldn't load this request: database is locked"
+        "Pane couldn't load this request. Try again in a moment."
       ),
       { container: view.container }
     );
