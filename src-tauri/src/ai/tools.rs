@@ -12736,10 +12736,93 @@ mod delete_archived_job_tests_3151_pr2_c24 {
         }
     }
 
-    /// The command hands back one of two fixed codes, with no job id and no
-    /// database text. The log label is a class only.
+    /// A job row made through `create_job` with exactly the given links, set to `status`.
+    fn seed_linked_row(db: &DbState, parent: Option<&str>, root: Option<&str>, origin: Option<&str>, status: &str) -> String {
+        let id = crate::ai::scheduler::create_job(
+            &db.0.lock().unwrap(),
+            crate::ai::scheduler::NewJobParams {
+                kind: "spawn", title: "Linked", brief: "brief", agent_id: "test-agent",
+                project_id: "workspace", cron: None, run_at: None,
+                next_run_at: "2026-12-01 09:00:00", origin_session_id: origin,
+                origin_message_id: None, parent_job_id: parent, root_job_id: root, chain_depth: 1, wake_origin: false,
+            },
+        )
+        .expect("linked row");
+        db.0.lock().unwrap().execute("UPDATE agent_jobs SET status = ?1 WHERE id = ?2", rusqlite::params![status, id]).unwrap();
+        id
+    }
+
+    /// A finished row that lives in the job's own session is deleted with the
+    /// job. Rows that point at it are relinked, and its consent rows go.
+    /// Mutation: disable the `doomed` handling and this goes red.
     #[test]
-    fn delete_failure_logs_class_and_returns_fixed_code() {
+    fn delete_job_removes_finished_row_in_its_own_session() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let (job_id, session_id) = seed_job(&db, "done");
+        // The doomed row: finished, session_id is the job's own session.
+        let doomed = seed_wake(&db, &session_id, &job_id, "done");
+        assert_eq!(
+            db.0.lock().unwrap().query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", rusqlite::params![doomed], |r| r.get::<_, String>(0)).unwrap(),
+            session_id
+        );
+        // A finished row that points at the doomed row.
+        let pointer = seed_linked_row(&db, Some(&doomed), Some(&doomed), None, "done");
+        // A consent request that belongs to the doomed row.
+        db.0.lock().unwrap().execute(
+            "INSERT INTO connection_consent_requests (id, job_id, run_id, reason) VALUES ('consent-doomed', ?1, 'run-doomed', 'deletes_in_job')",
+            rusqlite::params![doomed],
+        ).unwrap();
+
+        delete_archived_job_command(job_id.clone(), db.clone()).expect("the delete must succeed");
+
+        assert_eq!(count(&db, "agent_jobs", "id = ?1", &job_id), 0);
+        assert_eq!(count(&db, "agent_jobs", "id = ?1", &doomed), 0, "the finished row in the job's session goes with it");
+        assert_eq!(count(&db, "agent_jobs", "id = ?1", &pointer), 1, "the row that pointed at it is kept");
+        assert_eq!(links(&db, &pointer), (None, Some(pointer.clone()), None), "relinked: parent cleared, root is its own id");
+        assert_eq!(count(&db, "connection_consent_requests", "job_id = ?1", &doomed), 0, "its consent rows are gone");
+        assert_eq!(count(&db, "chat_sessions", "id = ?1", &session_id), 0);
+    }
+
+    /// A live row reached by any one of the four links blocks the delete, and
+    /// nothing changes. Mutation: drop one condition from the referrer query
+    /// and the matching case goes red.
+    #[test]
+    fn delete_job_refused_when_live_row_reached_by_each_link() {
+        for link in ["parent_job_id", "root_job_id", "origin_session_id", "session_id"] {
+            let app = setup();
+            let db = app.state::<DbState>();
+            let (job_id, session_id) = seed_job(&db, "done");
+            db.0.lock().unwrap().execute(
+                "INSERT INTO chat_messages_local (id, project_id, role, content, thread_id) VALUES ('job-msg', 'workspace', 'assistant', 'x', ?1)",
+                rusqlite::params![session_id],
+            ).unwrap();
+            let live = match link {
+                "parent_job_id" => seed_linked_row(&db, Some(&job_id), None, None, "running"),
+                "root_job_id" => seed_linked_row(&db, None, Some(&job_id), None, "running"),
+                "origin_session_id" => seed_linked_row(&db, None, None, Some(&session_id), "running"),
+                _ => {
+                    let id = seed_linked_row(&db, None, None, None, "running");
+                    db.0.lock().unwrap().execute("UPDATE agent_jobs SET session_id = ?1 WHERE id = ?2", rusqlite::params![session_id, id]).unwrap();
+                    id
+                }
+            };
+
+            assert_eq!(delete_archived_job_command(job_id.clone(), db.clone()), Err("busy".to_string()), "link {}", link);
+
+            assert_eq!(count(&db, "agent_jobs", "id = ?1", &job_id), 1, "{}", link);
+            assert_eq!(count(&db, "agent_jobs", "id = ?1", &live), 1, "{}", link);
+            assert_eq!(count(&db, "chat_sessions", "id = ?1", &session_id), 1, "{}", link);
+            assert_eq!(count(&db, "chat_messages_local", "thread_id = ?1", &session_id), 1, "{}", link);
+        }
+    }
+
+    /// The command hands back one of two fixed codes, with no job id and no
+    /// database text. The log label is a class only (`class_label` is checked
+    /// here; the `eprintln!` line itself is not captured, the suite has no
+    /// stderr capture).
+    #[test]
+    fn delete_failure_maps_class_and_returns_fixed_code() {
         let app = setup();
         let db = app.state::<DbState>();
         let (running, _) = seed_job(&db, "running");
