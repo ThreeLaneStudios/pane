@@ -11548,6 +11548,192 @@ pub fn cancel_job_command(job_id: String, db: State<DbState>) -> Result<(), Stri
     execute_cancel_job(&params, &db).map(|_| ())
 }
 
+/// The statuses a job can end in. The delete guard and the "is anything that
+/// came from this job still live" check both read this one list, so the two
+/// can never drift apart.
+const TERMINAL_JOB_STATUSES: [&str; 3] = ["done", "failed", "cancelled"];
+
+fn is_terminal_job_status(status: &str) -> bool {
+    TERMINAL_JOB_STATUSES.contains(&status)
+}
+
+/// #936: how a database error is grouped for the log. Taken from the
+/// driver's error code, never from its message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DbErrorClass {
+    Constraint,
+    Busy,
+    Other,
+}
+
+impl DbErrorClass {
+    fn of(e: &rusqlite::Error) -> Self {
+        match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::ConstraintViolation) => DbErrorClass::Constraint,
+            Some(rusqlite::ErrorCode::DatabaseBusy) | Some(rusqlite::ErrorCode::DatabaseLocked) => DbErrorClass::Busy,
+            _ => DbErrorClass::Other,
+        }
+    }
+}
+
+/// #936: why a delete of a finished job did not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeleteJobFailure {
+    NotFound,
+    NotTerminal(String),
+    /// Work that came from the job has not finished.
+    Busy,
+    Database(DbErrorClass),
+    Lock,
+}
+
+impl DeleteJobFailure {
+    /// The one word the log gets. No ids, no driver text.
+    fn class_label(&self) -> &'static str {
+        match self {
+            DeleteJobFailure::NotFound => "not_found",
+            DeleteJobFailure::NotTerminal(_) => "not_terminal",
+            DeleteJobFailure::Busy => "busy",
+            DeleteJobFailure::Database(DbErrorClass::Constraint) => "constraint",
+            DeleteJobFailure::Database(_) => "database",
+            DeleteJobFailure::Lock => "lock",
+        }
+    }
+
+    /// The fixed code the command hands the panel (#936).
+    fn command_code(&self) -> &'static str {
+        match self {
+            DeleteJobFailure::Busy => "busy",
+            _ => "failed",
+        }
+    }
+}
+
+fn db_failure(e: rusqlite::Error) -> DeleteJobFailure {
+    DeleteJobFailure::Database(DbErrorClass::of(&e))
+}
+
+/// #936: before the job row goes, settle every row that points at it, in the
+/// caller's transaction. Returns `Busy` (and changes nothing) if any of them
+/// is not finished. A finished row that lives in the job's own session goes
+/// with it. Every other finished row keeps its history and loses only the
+/// link: `parent_job_id` becomes NULL, `root_job_id` becomes the row's own id
+/// (the shape `create_job` gives a fresh job), and `origin_session_id`
+/// becomes NULL. The origin chat (a wake row's own session) is never touched.
+/// Rows that point at a to-be-deleted row of the same session are relinked
+/// first, so no statement meets a live reference.
+fn settle_rows_referencing_job(conn: &rusqlite::Connection, job_id: &str, session_id: &str) -> Result<(), DeleteJobFailure> {
+    // red scaffold: old behaviour, nothing settled
+    if !job_id.is_empty() {
+        return Ok(());
+    }
+    use rusqlite::params;
+    use std::collections::BTreeMap;
+
+    const REFERRERS: &str = "SELECT id, status, session_id FROM agent_jobs \
+         WHERE id != ?1 AND (parent_job_id = ?1 OR root_job_id = ?1 OR origin_session_id = ?2 OR session_id = ?2)";
+    let referrers_of = |target: &str| -> Result<Vec<(String, String, String)>, DeleteJobFailure> {
+        let mut stmt = conn.prepare(REFERRERS).map_err(db_failure)?;
+        let rows = stmt
+            .query_map(params![target, session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(db_failure)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_failure)
+    };
+
+    // Rows in the job's own session go with it; collect them first.
+    let direct = referrers_of(job_id)?;
+    let doomed: Vec<String> = direct.iter().filter(|(_, _, sid)| sid == session_id).map(|(id, _, _)| id.clone()).collect();
+    let mut targets: Vec<String> = vec![job_id.to_string()];
+    targets.extend(doomed.iter().cloned());
+
+    let mut all: BTreeMap<String, String> = direct.into_iter().map(|(id, status, _)| (id, status)).collect();
+    for d in &doomed {
+        for (id, status, _) in referrers_of(d)? {
+            all.entry(id).or_insert(status);
+        }
+    }
+    all.retain(|id, _| id != job_id);
+    if all.values().any(|status| !is_terminal_job_status(status)) {
+        return Err(DeleteJobFailure::Busy);
+    }
+
+    for t in &targets {
+        conn.execute("UPDATE agent_jobs SET parent_job_id = NULL WHERE parent_job_id = ?1 AND id != ?1", params![t]).map_err(db_failure)?;
+        conn.execute("UPDATE agent_jobs SET root_job_id = id WHERE root_job_id = ?1 AND id != ?1", params![t]).map_err(db_failure)?;
+    }
+    conn.execute("UPDATE agent_jobs SET origin_session_id = NULL WHERE origin_session_id = ?1", params![session_id]).map_err(db_failure)?;
+    for d in &doomed {
+        crate::ai::mcp_consent::delete_consent_for_job(conn, d).map_err(|_| DeleteJobFailure::Database(DbErrorClass::Other))?;
+        conn.execute("DELETE FROM agent_jobs WHERE id = ?1", params![d]).map_err(db_failure)?;
+    }
+    Ok(())
+}
+
+fn delete_archived_job_work(job_id: &str, db: &DbState) -> Result<(), DeleteJobFailure> {
+    use rusqlite::params;
+    let conn = db.0.lock().map_err(|_| DeleteJobFailure::Lock)?;
+
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT session_id, status FROM agent_jobs WHERE id = ?1",
+            params![job_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(db_failure)?;
+
+    let (session_id, status) = match row {
+        Some(r) => r,
+        None => return Err(DeleteJobFailure::NotFound),
+    };
+
+    if !is_terminal_job_status(&status) {
+        return Err(DeleteJobFailure::NotTerminal(status));
+    }
+
+    conn.execute("BEGIN", []).map_err(db_failure)?;
+
+    let result: Result<(), DeleteJobFailure> = (|| {
+        let other = |_: String| DeleteJobFailure::Database(DbErrorClass::Other);
+        conn.execute("DELETE FROM chat_oc_tombstones WHERE thread_id = ?1", params![session_id]).map_err(db_failure)?;
+        conn.execute("DELETE FROM extraction_queue WHERE thread_id = ?1", params![session_id]).map_err(db_failure)?;
+        conn.execute("DELETE FROM compaction_summaries WHERE thread_id = ?1", params![session_id]).map_err(db_failure)?;
+        // §41.2, build PR 4c-3 (#553): the job's consent requests and their
+        // card rows, wherever the cards are, so none is left behind.
+        crate::ai::mcp_consent::delete_consent_for_job(&conn, job_id).map_err(other)?;
+        settle_rows_referencing_job(&conn, job_id, &session_id)?;
+        conn.execute("DELETE FROM chat_messages_local WHERE thread_id = ?1", params![session_id]).map_err(db_failure)?;
+        conn.execute("DELETE FROM agent_jobs WHERE id = ?1", params![job_id]).map_err(db_failure)?;
+        conn.execute("DELETE FROM chat_sessions WHERE id = ?1", params![session_id]).map_err(db_failure)?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => match conn.execute("COMMIT", []) {
+            Ok(_) => {
+                eprintln!("[delete_archived_job] deleted job={} session={}", job_id, session_id);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(db_failure(e))
+            }
+        },
+        Err(f) => {
+            let _ = conn.execute("ROLLBACK", []);
+            Err(f)
+        }
+    }
+}
+
+/// Runs the delete and logs a failure as a class label only (#936).
+fn delete_archived_job_logged(job_id: &str, db: &DbState) -> Result<(), DeleteJobFailure> {
+    delete_archived_job_work(job_id, db).map_err(|f| {
+        eprintln!("[delete_archived_job] failed class={}", f.class_label());
+        f
+    })
+}
+
 /// §3151 PR2/C24 — "Delete" on a Done-tab card: a hard delete of the job
 /// row AND its own session (never shared since PR1 — every job gets its
 /// own titled session), closing the orphan-session risk PR1 introduced
@@ -11578,68 +11764,26 @@ pub fn cancel_job_command(job_id: String, db: State<DbState>) -> Result<(), Stri
 /// unconditionally) rather than a job row pointing at a session that no
 /// longer exists.
 pub(crate) fn execute_delete_archived_job(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
-    use rusqlite::params;
     let job_id = params.get("job_id").and_then(|v| v.as_str()).ok_or_else(|| "job_id required".to_string())?;
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT session_id, status FROM agent_jobs WHERE id = ?1",
-            params![job_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()
-        .map_err(|e| format!("delete_archived_job lookup failed: {}", e))?;
-
-    let (session_id, status) = match row {
-        Some(r) => r,
-        None => return Err(format!("Job not found: {}", job_id)),
-    };
-
-    if !matches!(status.as_str(), "done" | "failed" | "cancelled") {
-        return Err(format!(
+    delete_archived_job_logged(job_id, db).map(|_| "ok".to_string()).map_err(|f| match f {
+        DeleteJobFailure::NotFound => format!("Job not found: {}", job_id),
+        DeleteJobFailure::NotTerminal(status) => format!(
             "Job {} is '{}' — delete is only available for done, failed, or cancelled jobs.",
             job_id, status
-        ));
-    }
-
-    conn.execute("BEGIN", []).map_err(|e| format!("delete_archived_job BEGIN: {}", e))?;
-
-    let result: Result<(), String> = (|| {
-        conn.execute("DELETE FROM chat_oc_tombstones WHERE thread_id = ?1", params![session_id])
-            .map_err(|e| format!("delete chat_oc_tombstones: {}", e))?;
-        conn.execute("DELETE FROM extraction_queue WHERE thread_id = ?1", params![session_id])
-            .map_err(|e| format!("delete extraction_queue: {}", e))?;
-        conn.execute("DELETE FROM compaction_summaries WHERE thread_id = ?1", params![session_id])
-            .map_err(|e| format!("delete compaction_summaries: {}", e))?;
-        // §41.2, build PR 4c-3 (#553): the job's consent requests and their
-        // card rows, wherever the cards are, so none is left behind.
-        crate::ai::mcp_consent::delete_consent_for_job(&conn, job_id)?;
-        conn.execute("DELETE FROM chat_messages_local WHERE thread_id = ?1", params![session_id])
-            .map_err(|e| format!("delete chat_messages_local: {}", e))?;
-        conn.execute("DELETE FROM agent_jobs WHERE id = ?1", params![job_id])
-            .map_err(|e| format!("delete agent_jobs: {}", e))?;
-        conn.execute("DELETE FROM chat_sessions WHERE id = ?1", params![session_id])
-            .map_err(|e| format!("delete chat_sessions: {}", e))?;
-        Ok(())
-    })();
-
-    match result {
-        Ok(()) => {
-            conn.execute("COMMIT", []).map_err(|e| format!("delete_archived_job COMMIT: {}", e))?;
-            eprintln!("[delete_archived_job] deleted job={} session={}", job_id, session_id);
-            Ok("ok".to_string())
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", []);
-            Err(format!("delete_archived_job failed: {}", e))
-        }
-    }
+        ),
+        DeleteJobFailure::Busy => "delete_archived_job refused: work that came from this job is still running".to_string(),
+        DeleteJobFailure::Database(_) => "delete_archived_job failed: database error".to_string(),
+        DeleteJobFailure::Lock => "delete_archived_job failed: database unavailable".to_string(),
+    })
 }
 
 /// §3151 PR2/C24 — bare command wrapper, same "thin pass-through" shape
 /// `cancel_job_command` above uses, so the Done tab's Delete button and
 /// any future AI-tool-facing equivalent can never diverge.
+///
+/// #936: the `Err` is one of two fixed codes, `busy` (work that came from
+/// the job is still running) or `failed` (anything else). The panel maps
+/// them to its own wording; nothing here carries a job id or database text.
 #[tauri::command]
 pub fn delete_archived_job_command(job_id: String, db: State<DbState>) -> Result<(), String> {
     eprintln!("[delete_archived_job_command] called with job_id={}", job_id);
@@ -12453,9 +12597,190 @@ mod delete_archived_job_tests_3151_pr2_c24 {
     fn test_delete_archived_job_unknown_id_errors() {
         let app = setup();
         let db = app.state::<DbState>();
-        let result = delete_archived_job_command("no-such-job".to_string(), db.clone());
+        // #936: the command now returns a fixed code; the readable text is
+        // still produced by `execute_delete_archived_job`, which this checks.
+        let result = execute_delete_archived_job(&serde_json::json!({ "job_id": "no-such-job" }), &db);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("not found"));
+    }
+
+    // ─── #936: a finished job that reported back can be deleted ───
+
+    /// A chat the user talks in (the origin chat a wake row lives in).
+    fn origin_chat(db: &DbState) -> String {
+        let conn = db.0.lock().unwrap();
+        crate::ai::chat::create_session_internal(&conn, "workspace", "test-agent", "user", true, None).expect("origin chat").id
+    }
+
+    fn count(db: &DbState, table: &str, where_sql: &str, id: &str) -> i64 {
+        db.0.lock().unwrap()
+            .query_row(&format!("SELECT COUNT(*) FROM {} WHERE {}", table, where_sql), rusqlite::params![id], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// A wake row for `job_id` in the origin chat, set to `status`.
+    fn seed_wake(db: &DbState, origin: &str, job_id: &str, status: &str) -> String {
+        let conn = db.0.lock().unwrap();
+        let wake = crate::ai::scheduler::create_wake_job(&conn, origin, "workspace", "test-agent", "wake", job_id, job_id, 1).expect("wake");
+        conn.execute("UPDATE agent_jobs SET status = ?1 WHERE id = ?2", rusqlite::params![status, wake]).unwrap();
+        wake
+    }
+
+    /// A spawn row made inside `job_id`'s own turn: its origin is the job's session.
+    fn seed_spawn_child(db: &DbState, job_id: &str, job_session: &str, status: &str) -> (String, String) {
+        let child = crate::ai::scheduler::create_job(
+            &db.0.lock().unwrap(),
+            crate::ai::scheduler::NewJobParams {
+                kind: "spawn", title: "Child", brief: "brief", agent_id: "test-agent",
+                project_id: "workspace", cron: None, run_at: None,
+                next_run_at: "2026-12-01 09:00:00", origin_session_id: Some(job_session),
+                origin_message_id: None, parent_job_id: Some(job_id), root_job_id: Some(job_id), chain_depth: 1, wake_origin: false,
+            },
+        )
+        .expect("spawn child");
+        let conn = db.0.lock().unwrap();
+        conn.execute("UPDATE agent_jobs SET status = ?1 WHERE id = ?2", rusqlite::params![status, child]).unwrap();
+        let session: String = conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", rusqlite::params![child], |r| r.get(0)).unwrap();
+        (child, session)
+    }
+
+    fn links(db: &DbState, id: &str) -> (Option<String>, Option<String>, Option<String>) {
+        db.0.lock().unwrap()
+            .query_row("SELECT parent_job_id, root_job_id, origin_session_id FROM agent_jobs WHERE id = ?1", rusqlite::params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+    }
+
+    /// The job that reported back to a chat leaves a wake row pointing at it.
+    /// The delete relinks that row (parent cleared, root is its own id), keeps
+    /// it, and never touches the origin chat or its messages. Mutation: drop
+    /// the relink statements and the delete fails on the foreign key.
+    #[test]
+    fn delete_job_with_wake_child_succeeds() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let fk: i64 = db.0.lock().unwrap().query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1, "the test must run with the same foreign key setting as the app");
+        let (job_id, session_id) = seed_job(&db, "done");
+        let origin = origin_chat(&db);
+        db.0.lock().unwrap().execute(
+            "INSERT INTO chat_messages_local (id, project_id, role, content, thread_id) VALUES ('origin-msg', 'workspace', 'assistant', 'hello', ?1)",
+            rusqlite::params![origin],
+        ).unwrap();
+        let wake = seed_wake(&db, &origin, &job_id, "done");
+
+        delete_archived_job_command(job_id.clone(), db.clone()).expect("the delete must succeed");
+
+        assert_eq!(count(&db, "agent_jobs", "id = ?1", &job_id), 0);
+        assert_eq!(count(&db, "chat_sessions", "id = ?1", &session_id), 0);
+        assert_eq!(links(&db, &wake), (None, Some(wake.clone()), None), "the wake row is kept and relinked");
+        assert_eq!(count(&db, "chat_sessions", "id = ?1", &origin), 1, "the origin chat is never removed");
+        assert_eq!(count(&db, "chat_messages_local", "thread_id = ?1", &origin), 1, "the origin chat keeps its messages");
+    }
+
+    /// The report row in the origin chat stays after the delete, and its
+    /// receipt reads as a deleted job. Goes through the real delete.
+    #[test]
+    fn delete_job_keeps_report_row_and_receipt_reads_deleted() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let (job_id, _session) = seed_job(&db, "done");
+        let origin = origin_chat(&db);
+        db.0.lock().unwrap().execute(
+            "INSERT INTO chat_messages_local (id, project_id, role, content, thread_id, job_id, job_run_id, job_run_outcome) \
+             VALUES ('report-1', 'workspace', 'assistant', 'done', ?1, ?2, 'run-1', 'finished')",
+            rusqlite::params![origin, job_id],
+        ).unwrap();
+        seed_wake(&db, &origin, &job_id, "done");
+
+        delete_archived_job_command(job_id.clone(), db.clone()).expect("the delete must succeed");
+
+        let receipts = crate::ai::scheduler::read_job_receipts(&db.0.lock().unwrap(), &origin).unwrap();
+        assert_eq!(receipts.len(), 1, "the report row stays: {:?}", receipts);
+        assert!(!receipts[0].job_exists);
+        assert_eq!(receipts[0].job_session_id, None);
+    }
+
+    /// A finished spawn row made inside the job's turn points at the job and
+    /// at its session. Both links are cleared and the delete goes through.
+    #[test]
+    fn delete_job_with_spawned_child_clears_origin_link() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let (job_id, session_id) = seed_job(&db, "done");
+        let (child, child_session) = seed_spawn_child(&db, &job_id, &session_id, "done");
+
+        delete_archived_job_command(job_id.clone(), db.clone()).expect("the delete must succeed");
+
+        assert_eq!(count(&db, "agent_jobs", "id = ?1", &job_id), 0);
+        assert_eq!(links(&db, &child), (None, Some(child.clone()), None));
+        assert_eq!(count(&db, "chat_sessions", "id = ?1", &child_session), 1, "the child keeps its own session");
+    }
+
+    /// Unfinished work that came from the job blocks the delete, and nothing
+    /// changes. The failure is `Busy`, not a database error.
+    #[test]
+    fn delete_job_refused_when_dependent_is_live() {
+        for status in ["pending", "running", "paused", "stopped", "sent"] {
+            let app = setup();
+            let db = app.state::<DbState>();
+            let (job_id, session_id) = seed_job(&db, "done");
+            let origin = origin_chat(&db);
+            db.0.lock().unwrap().execute(
+                "INSERT INTO chat_messages_local (id, project_id, role, content, thread_id) VALUES ('job-msg', 'workspace', 'assistant', 'x', ?1)",
+                rusqlite::params![session_id],
+            ).unwrap();
+            let wake = seed_wake(&db, &origin, &job_id, status);
+
+            assert_eq!(delete_archived_job_work(&job_id, &db), Err(DeleteJobFailure::Busy), "status {}", status);
+            assert_eq!(delete_archived_job_command(job_id.clone(), db.clone()), Err("busy".to_string()));
+
+            assert_eq!(count(&db, "agent_jobs", "id = ?1", &job_id), 1, "{}", status);
+            assert_eq!(count(&db, "chat_sessions", "id = ?1", &session_id), 1, "{}", status);
+            assert_eq!(count(&db, "chat_messages_local", "thread_id = ?1", &session_id), 1, "{}", status);
+            assert_eq!(links(&db, &wake).0.as_deref(), Some(job_id.as_str()), "a refused delete relinks nothing: {}", status);
+        }
+    }
+
+    /// The command hands back one of two fixed codes, with no job id and no
+    /// database text. The log label is a class only.
+    #[test]
+    fn delete_failure_logs_class_and_returns_fixed_code() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let (running, _) = seed_job(&db, "running");
+        let (busy_job, _) = seed_job(&db, "done");
+        let origin = origin_chat(&db);
+        seed_wake(&db, &origin, &busy_job, "pending");
+
+        let missing = delete_archived_job_command("no-such-job".to_string(), db.clone()).unwrap_err();
+        let not_terminal = delete_archived_job_command(running.clone(), db.clone()).unwrap_err();
+        let busy = delete_archived_job_command(busy_job.clone(), db.clone()).unwrap_err();
+        assert_eq!((missing.as_str(), not_terminal.as_str(), busy.as_str()), ("failed", "failed", "busy"));
+
+        assert_eq!(DeleteJobFailure::NotFound.class_label(), "not_found");
+        assert_eq!(DeleteJobFailure::NotTerminal("running".into()).class_label(), "not_terminal");
+        assert_eq!(DeleteJobFailure::Busy.class_label(), "busy");
+        assert_eq!(DeleteJobFailure::Database(DbErrorClass::Constraint).class_label(), "constraint");
+        assert_eq!(DeleteJobFailure::Database(DbErrorClass::Other).class_label(), "database");
+        assert_eq!(DeleteJobFailure::Lock.class_label(), "lock");
+        let from_driver = rusqlite::Connection::open_in_memory().unwrap()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1); INSERT INTO t VALUES (1);")
+            .unwrap_err();
+        assert_eq!(DbErrorClass::of(&from_driver), DbErrorClass::Constraint, "classified by error code, not message text");
+    }
+
+    /// The command reports `failed` when the database lock cannot be taken.
+    #[test]
+    fn delete_failure_on_poisoned_lock_returns_failed() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        std::thread::scope(|s| {
+            let _ = s.spawn(|| {
+                let _guard = db.0.lock().unwrap();
+                panic!("poison the lock");
+            }).join();
+        });
+        assert_eq!(delete_archived_job_command("any".to_string(), db.clone()), Err("failed".to_string()));
     }
 }
 
