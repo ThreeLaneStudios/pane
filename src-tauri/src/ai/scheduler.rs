@@ -16203,7 +16203,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         conn.execute_batch("DROP TABLE connection_consent_requests").unwrap();
         let app = receipt_app_810(conn);
         let err = receipts_via_command_810(&app, &origin).expect_err("a missing table must fail the read");
-        assert_eq!(err, "Pane could not read the job receipts.");
+        assert_eq!(err, "Pane couldn't load this job's result. Try again in a moment.");
     }
 
     /// A lock that cannot be taken returns the same fixed sentence, with no
@@ -16219,7 +16219,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             }).join();
         });
         let err = receipts_via_command_810(&app, "any-thread").expect_err("a poisoned lock must fail the read");
-        assert_eq!(err, "Pane could not read the job receipts.");
+        assert_eq!(err, "Pane couldn't load this job's result. Try again in a moment.");
     }
 
     // ── #810 PR 1b: a run that could not start, a run that ended unsettled ───

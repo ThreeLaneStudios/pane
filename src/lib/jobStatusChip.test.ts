@@ -233,3 +233,28 @@ describe('chipStatusSuffix: needs_ok (#553 4d)', () => {
     ).toBe('Scheduled: Morning brief · needs your OK');
   });
 });
+
+describe('chip suffix when the job has a receipt (#810 PR 2)', () => {
+  const done = { status: 'done', started_at: '2026-10-28 09:00:00', finished_at: '2026-10-28 09:00:48', needs_ok: true };
+
+  it('chip_drops_done_and_needs_ok_suffix_when_a_receipt_exists', () => {
+    expect(chipStatusSuffix(done, true)).toBe('');
+    expect(chipStatusSuffix({ ...done, needs_ok: false }, true)).toBe('');
+    expect(chipStatusSuffix({ status: 'failed', started_at: null, finished_at: null }, true)).toBe('');
+    expect(chipStatusSuffix({ status: 'pending', started_at: null, finished_at: null, last_error: 'x' }, true)).toBe('');
+    expect(chipDisplayText('Scheduled: Morning brief', done, true)).toBe('Scheduled: Morning brief');
+  });
+
+  it('keeps running, paused, cancelled, sent, and next when a receipt exists', () => {
+    for (const [status, word] of [['running', ' · running'], ['paused', ' · paused'], ['cancelled', ' · cancelled'], ['sent', ' · sent']]) {
+      expect(chipStatusSuffix({ status, started_at: null, finished_at: null }, true)).toBe(word);
+    }
+    expect(chipDisplayText('Scheduled: A', { status: 'pending', started_at: null, finished_at: null, next_run_at: '2099-01-01 09:00:00' }, true)).toContain(' · next ');
+  });
+
+  it('chip_keeps_failed_word_when_the_job_has_no_receipt', () => {
+    expect(chipStatusSuffix({ status: 'failed', started_at: null, finished_at: null })).toBe(' · failed');
+    expect(chipStatusSuffix({ status: 'failed', started_at: null, finished_at: null }, false)).toBe(' · failed');
+    expect(chipStatusSuffix({ status: 'pending', started_at: null, finished_at: null, last_error: 'x' }, false)).toBe(' · last run failed');
+  });
+});
