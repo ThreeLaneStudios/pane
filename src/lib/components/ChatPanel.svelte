@@ -667,9 +667,20 @@
     } catch { return null; }
   }
 
+  // One pending scroll at a time: a new call replaces the pending one, so the
+  // scroll to a receipt's anchored message (`anchorScrollId`) and the scroll to
+  // the end can never both run, whichever was asked for last.
+  let endScrollTimer: ReturnType<typeof setTimeout> | null = null;
+  let anchorScrollId: string | null = null;
   export function scrollToBottom() {
-    setTimeout(() => {
-      if (messagesContainer) {
+    if (endScrollTimer) clearTimeout(endScrollTimer);
+    endScrollTimer = setTimeout(() => {
+      endScrollTimer = null;
+      const anchorId = anchorScrollId;
+      anchorScrollId = null;
+      if (anchorId) {
+        scrollToMessage(anchorId);
+      } else if (messagesContainer) {
         messagesContainer.scrollTop = messagesContainer.scrollHeight;
       }
     }, 50);
@@ -824,16 +835,32 @@
   });
 
   // Open session (JobReceipt) records where the job's session should land.
-  // Once that session's messages are on screen, scroll to the stored message;
-  // the existing scroll-to-end effect covers "not found". The delay lets that
-  // effect's own 50ms scroll finish first.
+  // The anchor is kept until that session's messages are on screen (the
+  // `messages` prop holds a message of that thread), then used once: scroll to
+  // the stored message if it is there, else to the end. It is cleared when
+  // used, and when the user moves to a session that is neither the one it was
+  // set from nor the one it is for. The scroll goes through `scrollToBottom`'s
+  // one pending timeout, so it replaces the scroll-to-end rather than racing it.
+  let anchorSeen: object | null = null;
+  let anchorFrom: string | null = null;
+  let anchorSawTarget = false;
   $effect(() => {
     const anchor = $receiptAnchor;
-    if (!anchor || activeThreadId !== anchor.sessionId) return;
-    if (messages.length > 0 && !messages.some(m => m.thread_id === anchor.sessionId)) return;
-    receiptAnchor.set(null);
+    const active = activeThreadId;
+    if (!anchor) { anchorSeen = null; return; }
+    if (anchorSeen !== anchor) { anchorSeen = anchor; anchorFrom = active; anchorSawTarget = false; }
+    if (active !== anchor.sessionId) {
+      if (active && (anchorSawTarget || active !== anchorFrom)) receiptAnchor.set(null);
+      return;
+    }
+    anchorSawTarget = true;
     const id = anchor.messageId;
-    if (id && messages.some(m => m.id === id)) setTimeout(() => scrollToMessage(id), 100);
+    if (id && !messages.some(m => m.thread_id === anchor.sessionId)) return;
+    receiptAnchor.set(null);
+    if (id && messages.some(m => m.id === id)) {
+      anchorScrollId = id;
+      scrollToBottom();
+    }
   });
 
   // Every chip's own job_id currently in view, whose last-known status
