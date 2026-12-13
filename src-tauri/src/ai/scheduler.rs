@@ -5132,12 +5132,40 @@ pub fn get_job_receipts(thread_id: String, db: State<DbState>) -> Result<Vec<Job
     })
 }
 
-/// #934 (spec 36.8.1): the ids of a chat's wake brief rows.
+/// #934 (spec 36.8.1): the ids of a chat's wake brief rows, so the chat does
+/// not draw them. A wake job's brief is the finished job's whole reply, and
+/// the chat it ran in already shows that reply. The decision is the job's
+/// kind (`agent_jobs.kind = 'wake'`), never the row's text. Only ids are
+/// read, nothing is changed, and the row stays in the chat's history. A brief
+/// row whose job is gone is not returned (the inner join), so it is drawn as
+/// before.
+pub(crate) fn read_wake_brief_rows(conn: &rusqlite::Connection, thread_id: &str) -> Result<Vec<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id FROM chat_messages_local m \
+         JOIN agent_jobs j ON j.id = m.job_id \
+         WHERE m.thread_id = ?1 AND m.synthetic = 1 AND j.kind = 'wake' \
+         ORDER BY m.created_at, m.rowid",
+    )?;
+    let rows = stmt.query_map(params![thread_id], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// The one line a failed wake brief read returns. It is not drawn: the chat
+/// draws every brief row as before when the read fails.
 const WAKE_BRIEF_ROWS_READ_FAILED_TEXT: &str = "Pane couldn't load this chat. Try again in a moment.";
 
 #[tauri::command]
-pub fn get_wake_brief_rows(_thread_id: String, _db: State<DbState>) -> Result<Vec<String>, String> {
-    Ok(Vec::new())
+pub fn get_wake_brief_rows(thread_id: String, db: State<DbState>) -> Result<Vec<String>, String> {
+    eprintln!("[WAKE-BRIEF] get_wake_brief_rows called");
+    // The caller gets one fixed sentence. The log gets a class label only.
+    let conn = db.0.lock().map_err(|_| {
+        eprintln!("[WAKE-BRIEF] read failed: database lock unavailable");
+        WAKE_BRIEF_ROWS_READ_FAILED_TEXT.to_string()
+    })?;
+    read_wake_brief_rows(&conn, &thread_id).map_err(|_| {
+        eprintln!("[WAKE-BRIEF] read failed: database query error");
+        WAKE_BRIEF_ROWS_READ_FAILED_TEXT.to_string()
+    })
 }
 
 /// §36.3.8 (#3050 PR 8): the Home Scheduled panel's one query — every job

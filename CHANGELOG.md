@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: the chat a job was created from no longer repeats the job's whole reply in a grey Job brief strip under the receipt. Open session on a receipt now has the same teal look as in the Jobs panel, and the arrow in a job's own session now reads Back in teal. (#934)
 - internal: pressing Open session, or changing Concurrent jobs and the other AI behaviour numbers, now sends one request instead of two. A chat no longer re-reads a job's receipts on every streamed chunk of a reply. (#938)
 - Connections: when Pane cannot look up a connection's address, for example while you are offline, Test now says it couldn't reach the address, instead of saying Pane only connects to https addresses. (#938)
 - Jobs: Run job again now carries out the job after you allow a connection. The job is told that you gave the OK, so it makes the change instead of repeating the old refusal. (#937)

@@ -2742,6 +2742,13 @@ export async function getJobReceipts(threadId: string): Promise<JobReceiptFields
   return invoke('get_job_receipts', { threadId }) as Promise<JobReceiptFields[]>;
 }
 
+/** #934 (spec 36.8.1): the ids of a chat's wake brief rows, decided from the
+ *  job's kind in the database (`ai::scheduler::get_wake_brief_rows`). The chat
+ *  does not draw those rows. The rows stay in the loaded list. */
+export async function getWakeBriefRows(threadId: string): Promise<string[]> {
+  return invoke('get_wake_brief_rows', { threadId }) as Promise<string[]>;
+}
+
 // ─── Home → Scheduled panel (§36.3.8, #3050 PR 8) ─────────────────────────
 
 /** Every `agent_jobs` row except `kind = 'spawn'`, across every project —
