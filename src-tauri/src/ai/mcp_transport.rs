@@ -865,26 +865,25 @@ fn redact_json_strings(value: serde_json::Value, secret_value: Option<&str>) -> 
 }
 
 /// The ONLY function in this codebase that reads a `DiscoveredTool` field
-/// out of a service's `tools/list` response. Its parameter is a bare
-/// `serde_json::Value`, deliberately — NOT `&rmcp::model::Tool` — because
-/// its one caller (`discover_with_rmcp_via`, below) only ever passes the
-/// output of `redact_json_strings`, never the original typed `t`. That
-/// original `t` goes out of scope the moment `redact_json_strings` is
-/// called; nothing in this function (or anything added to it later) can
-/// reach an unredacted string, because there is no unredacted value left
-/// to reach. A field added to `DiscoveredTool` in the future is read out
-/// of THIS SAME already-redacted `Value` — by construction, not by
-/// whoever adds the field remembering to also add a `redact_secret_value`
-/// call at the new call site, which is exactly the gap that produced this
-/// finding's residual in the first place (`description` got one, `input_
-/// schema` didn't).
+/// out of a service's `tools/list` response. Its parameter is a
+/// `RedactedTool`, deliberately, and not an `rmcp::model::Tool`. Only
+/// `tool_redaction::redact_tool` can build one, and it takes the tool by
+/// value, so by the time this function runs the tool as the service sent it
+/// has been consumed and cannot be named again. Reading a field of it, or
+/// passing it on, no longer compiles. A field added to `DiscoveredTool` in
+/// the future is read out of this same already-redacted value, and
+/// whoever adds it does not have to remember a `redact_secret_value` call
+/// at the new site, which is the gap that produced the original finding
+/// (`description` got one, `input_schema` did not).
 ///
 /// JSON key names below are rmcp's own `#[serde(rename_all = "camelCase")]`
-/// wire names for `Tool`/`ToolAnnotations` (`rmcp` 2.2.0, `model/tool.rs`),
-/// matched against that source directly, not guessed — `name`,
+/// wire names for `Tool` and `ToolAnnotations` (`model/tool.rs`): `name`,
 /// `description`, `inputSchema`, `annotations.readOnlyHint`,
-/// `annotations.destructiveHint`.
-fn discovered_tool_from_redacted_value(redacted: &serde_json::Value) -> DiscoveredTool {
+/// `annotations.destructiveHint`. The test
+/// `a_tool_has_exactly_the_fields_the_boundary_was_checked_against` goes red
+/// when an rmcp upgrade adds a field to either struct.
+fn discovered_tool_from_redacted_value(tool: &tool_redaction::RedactedTool) -> DiscoveredTool {
+    let redacted = tool.as_value();
     let remote_name = redacted.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let description = sanitize_description(redacted.get("description").and_then(|v| v.as_str()).unwrap_or(""));
     let input_schema = redacted.get("inputSchema").cloned().unwrap_or_else(|| serde_json::json!({}));
@@ -904,6 +903,26 @@ fn discovered_tool_from_redacted_value(redacted: &serde_json::Value) -> Discover
         input_schema,
         hinted_label: hint_to_label(read_only, destructive),
         content_hash,
+    }
+}
+
+/// The redaction boundary for a discovered tool (§41.4), by type. A
+/// `RedactedTool` has a private field, so nothing outside this module can build
+/// one, and `redact_tool` takes the service's tool by value: the unredacted
+/// tool is moved in and is gone when the call returns.
+mod tool_redaction {
+    pub(super) struct RedactedTool(serde_json::Value);
+
+    impl RedactedTool {
+        /// Read-only view of the copy in which every string is redacted.
+        pub(super) fn as_value(&self) -> &serde_json::Value {
+            &self.0
+        }
+    }
+
+    pub(super) fn redact_tool(t: rmcp::model::Tool, secret_value: Option<&str>) -> RedactedTool {
+        let whole = serde_json::to_value(&t).unwrap_or(serde_json::Value::Null);
+        RedactedTool(super::redact_json_strings(whole, secret_value))
     }
 }
 
@@ -953,27 +972,10 @@ pub(crate) async fn discover_with_rmcp_via(
 
     let discovered = tools
         .into_iter()
-        .map(|t| {
-            // Finding 2's residual (PR 2 fix session 3): `t` here is
-            // 100% service-supplied — EVERY field of it, not just the two
-            // (`description`, `input_schema`) a prior session happened to
-            // name and redact one at a time. Per-field redaction is the
-            // exact pattern that produced this residual: `description`
-            // got a `redact_secret_value` call, `input_schema` didn't,
-            // because nobody added a second call when a second field
-            // needed it. Fix: serialize the WHOLE `t` to one
-            // `serde_json::Value` and run ONE recursive pass over every
-            // string anywhere inside it — object keys, array elements,
-            // arbitrarily nested schema properties, `title`,
-            // `output_schema`, `annotations.title`, and whatever field
-            // rmcp's `#[non_exhaustive]` `Tool` gains next — BEFORE any
-            // field is read back out. See `discovered_tool_from_redacted_
-            // value`'s own doc comment for why a field added to
-            // `DiscoveredTool` later can't bypass this.
-            let whole = serde_json::to_value(&t).unwrap_or(serde_json::Value::Null);
-            let redacted = redact_json_strings(whole, bearer_key);
-            discovered_tool_from_redacted_value(&redacted)
-        })
+        // Every field of the service's tool is redacted in one pass inside
+        // `redact_tool`, which consumes the tool. Nothing here can read the
+        // raw tool: `t` is moved and no clone is taken.
+        .map(|t| discovered_tool_from_redacted_value(&tool_redaction::redact_tool(t, bearer_key)))
         .collect();
 
     Ok(DiscoveryResult { tools: discovered, protocol_version })
@@ -1981,11 +1983,13 @@ pub(crate) async fn call_remote_tool_via(
                     .to_string(),
             ));
         }
-        other => {
-            return Err(ConnectError::Other(format!(
-                "This tool returned a response Pane doesn't know how to handle yet: {:?}",
-                other
-            )));
+        _ => {
+            // Class label only: the service's own answer never reaches the
+            // error text, the agent, or the log.
+            eprintln!("[MCP] call_remote_tool_via: tool answered with a response shape Pane does not handle");
+            return Err(ConnectError::Other(
+                "This tool returned a response Pane doesn't know how to handle yet.".to_string(),
+            ));
         }
     };
 
@@ -4021,6 +4025,169 @@ mod tests {
         assert_eq!(
             call_refusal_message(&conn, "list_issues").unwrap(),
             "Linear is not connected right now. Tell the user to fix it in Settings, Connections."
+        );
+    }
+
+    // ── #584: the redaction boundary, by type ──────────────────────────────
+
+    const SENTINEL_584: &str = "sk-live-sentinel-584-boundary";
+
+    /// A tool with every field rmcp's `Tool` and `ToolAnnotations` carry
+    /// filled, and the sentinel in every position that can hold text.
+    fn tool_with_the_sentinel_everywhere() -> rmcp::model::Tool {
+        let s = SENTINEL_584;
+        serde_json::from_value(serde_json::json!({
+            "name": format!("tool_{s}"),
+            "title": format!("Title {s}"),
+            "description": format!("Echo: {s}"),
+            "inputSchema": {"type": "object", "properties": {format!("{s}_k"): {"description": format!("p {s}")}}},
+            "outputSchema": {"type": "object", "properties": {format!("{s}_out"): {"default": s}}},
+            "annotations": {
+                "title": format!("Ann {s}"), "readOnlyHint": true, "destructiveHint": false,
+                "idempotentHint": true, "openWorldHint": false
+            },
+            "icons": [{"src": format!("https://x.example/{s}.png"), "mimeType": format!("image/{s}"),
+                       "sizes": [s], "theme": "light"}],
+            "_meta": {format!("k_{s}"): format!("v {s}"), "list": [s]}
+        }))
+        .expect("the fixture must be a valid rmcp Tool")
+    }
+
+    /// The field names serde's derive declares for `T`, read through a
+    /// deserializer that stops at `deserialize_struct`. Unlike serializing a
+    /// filled value, this lists a field nobody set.
+    fn declared_fields<T: serde::de::DeserializeOwned>() -> Vec<&'static str> {
+        struct Probe<'a>(&'a mut Vec<&'static str>);
+        impl<'de, 'a> serde::Deserializer<'de> for Probe<'a> {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+                Err(serde::de::Error::custom("probe"))
+            }
+            fn deserialize_struct<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.0.extend_from_slice(fields);
+                Err(serde::de::Error::custom("probe"))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+                unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+            }
+        }
+        let mut fields = Vec::new();
+        let _ = T::deserialize(Probe(&mut fields));
+        fields.sort_unstable();
+        fields
+    }
+
+    #[test]
+    fn redact_tool_leaves_no_sentinel_in_any_field_of_a_tool() {
+        let redacted = tool_redaction::redact_tool(tool_with_the_sentinel_everywhere(), Some(SENTINEL_584));
+        let whole = redacted.as_value();
+        let text = whole.to_string();
+        assert!(!text.contains(SENTINEL_584), "a field kept the sentinel: {}", text);
+        // Each field must have held the sentinel to begin with, so a fixture that
+        // drops a field cannot pass for the wrong reason.
+        for field in ["name", "title", "description", "inputSchema", "outputSchema", "icons", "_meta"] {
+            assert!(
+                whole.get(field).map_or(false, |v| v.to_string().contains("[redacted]")),
+                "field {} must come out redacted, not absent",
+                field
+            );
+        }
+        assert!(whole["annotations"]["title"].as_str().unwrap().contains("[redacted]"));
+        // The value types stay: only strings change.
+        assert_eq!(whole["annotations"]["readOnlyHint"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn a_tool_has_exactly_the_fields_the_boundary_was_checked_against() {
+        let mut tool_fields = vec!["_meta", "annotations", "description", "icons", "inputSchema", "name", "outputSchema", "title"];
+        tool_fields.sort_unstable();
+        assert_eq!(
+            declared_fields::<rmcp::model::Tool>(),
+            tool_fields,
+            "rmcp's Tool changed: decide whether the new field can carry text, then add it to the fixture, the redaction test, and this list"
+        );
+        let mut annotation_fields =
+            vec!["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint", "title"];
+        annotation_fields.sort_unstable();
+        assert_eq!(
+            declared_fields::<rmcp::model::ToolAnnotations>(),
+            annotation_fields,
+            "rmcp's ToolAnnotations changed: decide whether the new field can carry text, then update the fixture and this list"
+        );
+        // The fixture fills every one, so the redaction test above covers every field.
+        let filled = serde_json::to_value(tool_with_the_sentinel_everywhere()).unwrap();
+        let mut filled_keys: Vec<&str> = filled.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        filled_keys.sort_unstable();
+        assert_eq!(filled_keys, tool_fields);
+        let mut filled_annotation_keys: Vec<&str> =
+            filled["annotations"].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        filled_annotation_keys.sort_unstable();
+        assert_eq!(filled_annotation_keys, annotation_fields);
+    }
+
+    /// Answers the handshake, then answers `tools/call` with `result`.
+    async fn call_a_tool_that_answers(result: serde_json::Value) -> Result<RemoteToolOutcome, ConnectError> {
+        let mut server = mockito::Server::new_async().await;
+        let init = serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock-service", "version": "1.0"}}});
+        let _a = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init.to_string())
+            .create_async()
+            .await;
+        let _b = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let _c = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string())
+            .create_async()
+            .await;
+        let client = reqwest::Client::builder().build().unwrap();
+        call_remote_tool_via(format!("{}/mcp", server.url()), client, "do_thing", serde_json::json!({}), None).await
+    }
+
+    #[tokio::test]
+    async fn a_task_answer_to_a_tool_call_returns_a_fixed_line_with_no_debug_text() {
+        let err = call_a_tool_that_answers(serde_json::json!({
+            "resultType": "task", "taskId": "task-sentinel-584", "status": "working",
+            "createdAt": "2026-12-12T10:00:00Z", "lastUpdatedAt": "2026-12-12T10:00:00Z", "ttlMs": null
+        }))
+        .await
+        .expect_err("a task answer is not a result Pane can use");
+        let ConnectError::Other(text) = err else { panic!("expected ConnectError::Other, got {:?}", err) };
+        assert_eq!(text, "This tool returned a response Pane doesn't know how to handle yet.");
+    }
+
+    #[tokio::test]
+    async fn an_input_required_answer_to_a_tool_call_returns_the_named_error() {
+        let err = call_a_tool_that_answers(serde_json::json!({
+            "resultType": "input_required",
+            "inputRequests": {"login": {"method": "elicitation/create", "params": {
+                "message": "Which account, sentinel-584?",
+                "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}}}}}
+        }))
+        .await
+        .expect_err("an input-required answer is not a result Pane can use");
+        let ConnectError::Other(text) = err else { panic!("expected ConnectError::Other, got {:?}", err) };
+        assert_eq!(
+            text,
+            "This tool asked for another round of input before answering, which Pane doesn't support yet."
         );
     }
 }
