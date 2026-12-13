@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: when you open a job's session, the Jobs panel now shows the tab that job is on and marks its row. A one-time job that is waiting for your OK now stays in Active, with its Needs your OK label, until you answer. Clear done no longer hides a job that is waiting for your OK. (#939)
 - internal: pressing Open session, or changing Concurrent jobs and the other AI behaviour numbers, now sends one request instead of two. A chat no longer re-reads a job's receipts on every streamed chunk of a reply. (#938)
 - Connections: when Pane cannot look up a connection's address, for example while you are offline, Test now says it couldn't reach the address, instead of saying Pane only connects to https addresses. (#938)
 - Jobs: Run job again now carries out the job after you allow a connection. The job is told that you gave the OK, so it makes the change instead of repeating the old refusal. (#937)

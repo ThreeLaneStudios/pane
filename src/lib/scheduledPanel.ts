@@ -91,8 +91,13 @@ export function visibleDoneRows(doneRows: ScheduledJobRow[], showDeleted: boolea
 export function partitionScheduledJobs(
   rows: ScheduledJobRow[]
 ): { active: ScheduledJobRow[]; done: ScheduledJobRow[] } {
-  const active = rows.filter((r) => isActiveStatus(r.status));
-  const done = rows.filter((r) => isDoneStatus(r.status));
+  // #939 (spec runtime.md 36.3.8): the one exception to "driven by status".
+  // A `done` job waiting on an Allow or Not now answer is listed under
+  // Active until it is answered. The backend decides it (`waiting_on_you`),
+  // never this function by guessing from the request's wording.
+  const waiting = (r: ScheduledJobRow) => r.status === 'done' && r.waiting_on_you === true;
+  const active = rows.filter((r) => isActiveStatus(r.status) || waiting(r));
+  const done = rows.filter((r) => isDoneStatus(r.status) && !waiting(r));
   return { active, done };
 }
 
