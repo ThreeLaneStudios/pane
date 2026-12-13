@@ -9,6 +9,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 ## [Unreleased]
 
 - Jobs: Run job again now carries out the job after you allow a connection. The job is told that you gave the OK, so it makes the change instead of repeating the old refusal. (#937)
+- Jobs: Deleting a finished job from the Jobs panel now works when the job reported back to a chat. If a delete cannot happen, the panel now says so instead of doing nothing. A job with unfinished work that came from it cannot be deleted until that work ends. (#936)
 
 ## [1.0.98] - 2026-12-13
 
