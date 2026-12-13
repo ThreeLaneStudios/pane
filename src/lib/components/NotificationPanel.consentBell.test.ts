@@ -48,7 +48,7 @@ const changeBell = {
 const deleteBell = {
   ...changeBell,
   id: 'notif-consent-2',
-  title: 'Morning brief wants to delete on Linear',
+  title: 'Morning brief needs your OK',
   body: 'Open the session to ask your agent for it',
 };
 
@@ -69,7 +69,7 @@ describe('NotificationPanel: the consent bell (#553 4d)', () => {
     const { container } = render(NotificationPanel, { panelOpen: true, onRefreshBadge: vi.fn() });
     await waitFor(() => expect(container.textContent).toContain('Morning brief needs your OK'));
     expect(container.textContent).toContain('Allow background actions on Linear');
-    expect(container.textContent).toContain('Morning brief wants to delete on Linear');
+    expect(container.textContent).not.toContain('wants to delete');
     expect(container.textContent).toContain('Open the session to ask your agent for it');
     const controls = Array.from(container.querySelectorAll('button, a'))
       .map((el) => (el.textContent ?? '') + ' ' + (el.getAttribute('title') ?? '') + ' ' + (el.getAttribute('aria-label') ?? ''))

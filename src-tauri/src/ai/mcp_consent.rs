@@ -468,6 +468,10 @@ pub struct ConsentCard {
     /// is once, recurring, or heartbeat). The card shows the button only
     /// after Allow.
     pub can_run_again: bool,
+    /// Whether the job runs again on its own (#939 Part 3): true for a
+    /// recurring or heartbeat job only. Decided here from the job kind, in one
+    /// place, never from text; the card only picks its Not now sentence from it.
+    pub repeats: bool,
     /// `None` when the connection was removed.
     pub connection_id: Option<String>,
     /// The connection's name, read live; `None` when it was removed.
@@ -518,6 +522,10 @@ fn request_gone() -> String {
 fn job_not_rerunnable_line(status: &str) -> String {
     format!("{}{}{}", JOB_NOT_RERUNNABLE_LINE_START, status, JOB_NOT_RERUNNABLE_LINE_END)
 }
+
+/// The job kinds that run again on their own, so "Not now" can say the job
+/// will ask again (#939 Part 3).
+pub(crate) const REPEATING_KINDS: [&str; 2] = ["recurring", "heartbeat"];
 
 /// Read one request as the card draws it.
 pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCard, String> {
@@ -573,6 +581,7 @@ pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCa
         (Some(_), None) => return Err(load_failed("card_closed_without_resolution")),
     };
     let can_run_again = job_kind.as_deref().is_some_and(|k| RUN_ONCE_MORE_KINDS.contains(&k));
+    let repeats = job_kind.as_deref().is_some_and(|k| REPEATING_KINDS.contains(&k));
     Ok(ConsentCard {
         request_id: id,
         reason,
@@ -581,6 +590,7 @@ pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCa
         job_title: job_title.filter(|t| !t.trim().is_empty()),
         job_kind,
         can_run_again,
+        repeats,
         connection_id,
         connection_name: connection_name.filter(|n| !n.trim().is_empty()),
         tool_name: sanitize_tool_name(tool_name.as_deref().unwrap_or("")),
@@ -1063,6 +1073,7 @@ mod tests {
                 job_title: Some("Morning brief".to_string()),
                 job_kind: Some("once".to_string()),
                 can_run_again: true,
+                repeats: false,
                 connection_id: Some("conn-linear".to_string()),
                 connection_name: Some("Linear".to_string()),
                 tool_name: "save_issue".to_string(),
@@ -1133,6 +1144,28 @@ mod tests {
         let card = consent_card_for(&conn, &orphan).unwrap();
         assert_eq!((card.job_title, card.job_kind, card.can_run_again), (None, None, false));
         assert_eq!((card.connection_id, card.connection_name), (None, None));
+    }
+
+    /// #939 Part 3: `repeats` is decided in Rust from the job's kind, true
+    /// for recurring and heartbeat only; a missing job never repeats.
+    /// Mutation: flip it for a `once` job and this reddens.
+    #[test]
+    fn consent_card_repeats_is_true_only_for_recurring_and_heartbeat_jobs() {
+        let conn = setup_db();
+        for (job, kind, want) in [
+            ("job-r", "recurring", true),
+            ("job-h", "heartbeat", true),
+            ("job-o", "once", false),
+            ("job-s", "spawn", false),
+            ("job-w", "wake", false),
+            ("job-m", "reminder", false),
+        ] {
+            seed_job(&conn, job, kind, "done", "A job");
+            let id = request(&conn, &format!("run-{}", job), job, "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+            assert_eq!(consent_card_for(&conn, &id).unwrap().repeats, want, "repeats for a {} job", kind);
+        }
+        let orphan = request(&conn, "run-gone", "job-gone", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        assert!(!consent_card_for(&conn, &orphan).unwrap().repeats, "a job that is gone never repeats");
     }
 
     /// Through the real command. Matt's ruling 2: Allow turns the switch on
@@ -1715,7 +1748,7 @@ mod tests {
         with_conn(&app, |c| {
             let bells = consent_bells(c);
             assert_eq!(bells.len(), 1);
-            assert_eq!(bells[0].1, "Morning brief wants to delete on Linear");
+            assert_eq!(bells[0].1, "Morning brief needs your OK");
             assert_eq!(bells[0].2, "Open the session to ask your agent for it");
             assert!(!bells[0].1.contains("delete_issue") && !bells[0].2.contains("delete_issue"));
         });
