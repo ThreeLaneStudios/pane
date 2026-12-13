@@ -44,7 +44,7 @@ vi.mock('$lib/services/navigation', () => ({
 
 vi.mock('$lib/stores/app', () => {
   const { writable } = require('svelte/store');
-  return { projects: writable([]) };
+  return { projects: writable([]), activeChatThreadId: writable(null) };
 });
 
 function activeRow(overrides: Partial<any> = {}) {

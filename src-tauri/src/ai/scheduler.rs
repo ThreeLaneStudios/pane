@@ -4940,6 +4940,23 @@ fn needs_ok_sql(job_id_expr: &str) -> String {
     )
 }
 
+/// #939 (spec runtime.md 36.3.8, mcp-and-secrets.md 41.9): the SQL for "this
+/// finished job is waiting on the user": the job is `done` and has an
+/// unresolved request the user can answer, which is a `jobs_may_act_off`
+/// request (Allow or Not now). A delete request has no buttons and is
+/// closed only by the job's next run, which a one-time job never has, so it
+/// never counts. `job_id_expr` and `status_expr` are literal column names as
+/// the query spells them, never user input. One definition for the panel's
+/// `waiting_on_you` field.
+fn waiting_on_you_sql(job_id_expr: &str, status_expr: &str) -> String {
+    format!(
+        "({} = 'done' AND EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.job_id = {} AND cr.resolved_at IS NULL AND cr.reason = '{}'))",
+        status_expr,
+        job_id_expr,
+        crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF
+    )
+}
+
 /// Matt's addition (not in Reed's scope — a direct ask, PR 5): "chips show
 /// live status." The spawn chip AND PR 4's schedule chip read
 /// `agent_jobs.status`/`finished_at`/`started_at` by the `job_id` already
@@ -5258,14 +5275,16 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
                         j.next_run_at, j.status, j.missed_count, j.started_at, j.finished_at, j.last_error, j.session_id, \
                         j.brief, j.cron, j.run_at, j.agent_id, {}, \
                         (j.status = 'pending' AND j.kind != 'reminder' AND j.next_run_at IS NOT NULL \
-                         AND j.next_run_at <= datetime('now') AND ({}) >= ?1) \
+                         AND j.next_run_at <= datetime('now') AND ({}) >= ?1), \
+                        {} \
                  FROM agent_jobs j \
                  JOIN ai_agents a ON a.id = j.agent_id \
                  LEFT JOIN projects p ON p.id = j.project_id \
                  WHERE j.kind NOT IN ('spawn', 'wake') AND j.archived_at IS NULL \
                  ORDER BY j.next_run_at",
                 needs_ok_sql("j.id"),
-                RUNNING_JOBS_COUNT_SQL
+                RUNNING_JOBS_COUNT_SQL,
+                waiting_on_you_sql("j.id", "j.status")
             ),
         )
         .map_err(|e| format!("list_scheduled_jobs prepare: {}", e))?;
@@ -5295,6 +5314,8 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
                 // #553 build PR 4d (§41.9): a request for this job is pending.
                 "needs_ok": row.get::<_, bool>(17)?,
                 "queued": row.get::<_, bool>(18)?,
+                // #939: a finished job with an open Allow or Not now request.
+                "waiting_on_you": row.get::<_, bool>(19)?,
             }))
         })
         .map_err(|e| format!("list_scheduled_jobs query_map: {}", e))?
@@ -5341,15 +5362,23 @@ fn archive_terminal_jobs(conn: &rusqlite::Connection, max_age_days: Option<u32>)
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string();
             conn.execute(
-                "UPDATE agent_jobs SET archived_at = datetime('now') \
-                 WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL \
-                 AND finished_at IS NOT NULL AND finished_at <= ?1",
+                &format!(
+                    "UPDATE agent_jobs SET archived_at = datetime('now') \
+                     WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL \
+                     AND finished_at IS NOT NULL AND finished_at <= ?1 AND NOT {}",
+                    waiting_on_you_sql("agent_jobs.id", "agent_jobs.status")
+                ),
                 params![cutoff],
             )
         }
+        // #939: a finished job waiting on the user (an open Allow or Not now
+        // request) stays in Active, so neither arm archives it.
         None => conn.execute(
-            "UPDATE agent_jobs SET archived_at = datetime('now') \
-             WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL",
+            &format!(
+                "UPDATE agent_jobs SET archived_at = datetime('now') \
+                 WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL AND NOT {}",
+                waiting_on_you_sql("agent_jobs.id", "agent_jobs.status")
+            ),
             [],
         ),
     }
@@ -14667,6 +14696,104 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             assert_eq!(needs_ok("job-needs-ok").0, yes, "pending again before {}", label);
             db.0.lock().unwrap().execute(close_sql, params![request_id]).unwrap();
             assert_eq!(needs_ok("job-needs-ok"), (no.clone(), no.clone()), "{} clears it", label);
+        }
+    }
+
+    /// A done job with a request (#939): `done` with a request that has
+    /// the given reason. Returns the request id.
+    fn seed_done_job_with_request_939(conn: &Connection, job_id: &str, kind: &str, reason: &str) -> String {
+        let session_id = seed_job_session(conn, "consent-agent-553", "schedule");
+        seed_job_row(conn, job_id, kind, "consent-agent-553", &session_id, None, "2020-01-01 00:00:00", 0);
+        conn.execute(
+            "UPDATE agent_jobs SET status = 'done', finished_at = datetime('now', '-40 days') WHERE id = ?1",
+            params![job_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act)
+             VALUES ('conn-772', 'Linear', 'linear', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            [],
+        )
+        .unwrap();
+        crate::ai::mcp_consent::insert_consent_request(
+            conn,
+            Some(&format!("run-{}", job_id)),
+            job_id,
+            "conn-772",
+            Some(&session_id),
+            "save_issue",
+            "save_issue",
+            reason,
+        )
+        .unwrap()
+        .expect("the request must be written for the test to mean anything")
+    }
+
+    /// `waiting_on_you` on the Jobs panel's query (#939): true only for a
+    /// `done` job with an unresolved Allow or Not now request. False for a
+    /// delete-only request, a resolved request, a job that is not `done`,
+    /// and a job with no request. Mutation: count a delete request as
+    /// waiting, or ignore `resolved_at`, or ignore `status`, and this reddens.
+    #[test]
+    fn test_waiting_on_you_is_a_done_job_with_an_open_change_request_939() {
+        let conn = make_conn();
+        seed_agent(&conn, "consent-agent-553", "ollama", None);
+        let change = seed_done_job_with_request_939(&conn, "job-change", "once", crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF);
+        seed_done_job_with_request_939(&conn, "job-delete", "once", crate::ai::mcp_consent::REASON_DELETES_IN_JOB);
+        seed_done_job_with_request_939(&conn, "job-recurring-pending", "recurring", crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF);
+        conn.execute("UPDATE agent_jobs SET status = 'pending' WHERE id = 'job-recurring-pending'", []).unwrap();
+        let other_session = seed_job_session(&conn, "consent-agent-553", "schedule");
+        seed_job_row(&conn, "job-quiet", "once", "consent-agent-553", &other_session, None, "2020-01-01 00:00:00", 0);
+        conn.execute("UPDATE agent_jobs SET status = 'done' WHERE id = 'job-quiet'", []).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db = app.state::<DbState>();
+        let waiting = |job: &str| -> serde_json::Value {
+            let rows = list_scheduled_jobs(db.clone()).unwrap();
+            rows.iter().find(|r| r["id"] == job).expect("row")["waiting_on_you"].clone()
+        };
+        let yes = serde_json::json!(true);
+        let no = serde_json::json!(false);
+        assert_eq!(waiting("job-change"), yes, "a done job with an open change request waits");
+        assert_eq!(waiting("job-delete"), no, "a delete-only request never makes a job wait");
+        assert_eq!(waiting("job-recurring-pending"), no, "a job that is not done is not waiting");
+        assert_eq!(waiting("job-quiet"), no, "no request, no waiting");
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'dismissed' WHERE id = ?1",
+                params![change],
+            )
+            .unwrap();
+        assert_eq!(waiting("job-change"), no, "answering the request ends the wait");
+    }
+
+    /// Clear done and the aged sweep leave a job with an open request alone
+    /// (#939), and still archive a done job with none or with only a delete
+    /// request (Matt's ruling 3: that case stays as it is). Mutation: drop the
+    /// `NOT EXISTS` guard from either arm and the matching assertion reddens.
+    #[test]
+    fn test_archive_terminal_jobs_skips_a_job_with_an_open_request_939() {
+        for max_age in [None, Some(30)] {
+            let conn = make_conn();
+            seed_agent(&conn, "consent-agent-553", "ollama", None);
+            seed_done_job_with_request_939(&conn, "job-waiting", "once", crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF);
+            let sid = seed_job_session(&conn, "consent-agent-553", "schedule");
+            conn.execute(
+                "INSERT INTO agent_jobs (id, kind, title, brief, agent_id, project_id, session_id, status, finished_at, created_at, updated_at) \
+                 VALUES ('job-plain', 'once', 'T', 'b', 'consent-agent-553', 'workspace', ?1, 'done', datetime('now', '-40 days'), datetime('now'), datetime('now'))",
+                params![sid],
+            )
+            .unwrap();
+            seed_done_job_with_request_939(&conn, "job-delete-only", "once", crate::ai::mcp_consent::REASON_DELETES_IN_JOB);
+            let archived = archive_terminal_jobs(&conn, max_age).unwrap();
+            let at = |id: &str| -> Option<String> {
+                conn.query_row("SELECT archived_at FROM agent_jobs WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+            };
+            assert!(at("job-waiting").is_none(), "{:?}: a waiting job must not be archived", max_age);
+            assert!(at("job-plain").is_some(), "{:?}: a done job with no request is archived", max_age);
+            assert!(at("job-delete-only").is_some(), "{:?}: a delete-only request is not waiting, so it is archived as before", max_age);
+            assert_eq!(archived, 2, "{:?}", max_age);
         }
     }
 

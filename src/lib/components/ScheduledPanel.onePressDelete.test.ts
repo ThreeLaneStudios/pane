@@ -29,7 +29,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() =
 vi.mock('$lib/services/navigation', () => ({ navigateTo: vi.fn() }));
 vi.mock('$lib/stores/app', () => {
   const { writable } = require('svelte/store');
-  return { projects: writable([]) };
+  return { projects: writable([]), activeChatThreadId: writable(null) };
 });
 
 const DONE_ROW = {
