@@ -4990,6 +4990,30 @@ fn build_report_back_message(
     }
 }
 
+/// #810: one report row of a thread, with what the receipt needs.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct JobReceiptFields {
+    pub message_id: String,
+    pub job_run_id: String,
+    pub job_run_outcome: String,
+    pub job_id: Option<String>,
+    pub job_exists: bool,
+    pub job_name: Option<String>,
+    pub job_session_id: Option<String>,
+    pub anchor_message_id: Option<String>,
+    pub anchor_exists: bool,
+    pub needs_ok: bool,
+}
+
+pub(crate) fn read_job_receipts(_conn: &rusqlite::Connection, _thread_id: &str) -> Result<Vec<JobReceiptFields>, String> {
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+pub fn get_job_receipts(_thread_id: String, _db: State<DbState>) -> Result<Vec<JobReceiptFields>, String> {
+    Ok(Vec::new())
+}
+
 /// §36.3.8 (#3050 PR 8): the Home Scheduled panel's one query — every job
 /// except spawns, across every project, for a Svelte component to
 /// `invoke()` directly. Deliberately NOT a reuse of `list_jobs`
@@ -15860,6 +15884,178 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         }
         let stored: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local WHERE job_run_id IS NOT NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(stored, 4, "only the four valid rows were stored");
+    }
+
+    // ── #810 PR B2: the read command ─────────────────────────────────────────
+
+    /// A job with its own session and one own-session message, plus a report
+    /// row in `origin` for `run_id`. Returns `(job_id, job_session_id)`.
+    fn seed_receipt_810(
+        conn: &Connection,
+        origin: &str,
+        title: &str,
+        run_id: &str,
+        outcome: &str,
+        own_message_id: &str,
+        own_message_exists: bool,
+    ) -> (String, String) {
+        let job_id = create_job_810(conn, "once", title, None, Some(origin));
+        conn.execute("UPDATE agent_jobs SET next_run_at = datetime('now', '+1 day') WHERE id = ?1", params![job_id]).unwrap();
+        let job_session: String = conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).unwrap();
+        if own_message_exists {
+            conn.execute(
+                "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, job_id) VALUES (?1, 'workspace', ?2, 'assistant', 'own reply', ?3)",
+                params![own_message_id, job_session, job_id],
+            )
+            .unwrap();
+        }
+        let mut msg = build_report_back_message(origin, own_message_id, "captain-810".to_string(), "crew-810", &job_id, run_id, JobOutcome::Done, "reply", "test-model");
+        msg.job_run_id = Some(run_id.to_string());
+        msg.job_run_outcome = Some(outcome.to_string());
+        let result = crate::ai::ingest::ingest_external_messages_impl(&[msg], conn);
+        assert_eq!(result.inserted_count, 1, "{:?}", result);
+        (job_id, job_session)
+    }
+
+    fn receipts_via_command_810(app: &tauri::App<tauri::test::MockRuntime>, thread: &str) -> Result<Vec<JobReceiptFields>, String> {
+        get_job_receipts(thread.to_string(), app.state::<DbState>())
+    }
+
+    fn receipt_app_810(conn: Connection) -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app
+    }
+
+    /// The command returns one entry per report row of the thread and
+    /// nothing else: not an old plain row, not another thread's report. The
+    /// name is the job's title now, not at the run. Mutation: drop the
+    /// `job_run_id IS NOT NULL` filter, or read the name from the row, and
+    /// this reddens.
+    #[test]
+    fn receipt_command_returns_the_fields_for_a_thread() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let other = create_session_internal(&conn, "workspace", "captain-810", "user", true, None).unwrap().id;
+        let (job_id, job_session) = seed_receipt_810(&conn, &origin, "Weekly digest", "run-a", "finished", "own-a", true);
+        seed_receipt_810(&conn, &other, "Other chat", "run-z", "finished", "own-z", true);
+        // An old report bubble and an ordinary message: no run id, no receipt.
+        conn.execute("INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, job_id) VALUES ('old-bubble', 'workspace', ?1, 'assistant', 'old report', ?2)", params![origin, job_id]).unwrap();
+        conn.execute("INSERT INTO chat_messages_local (id, project_id, thread_id, role, content) VALUES ('plain', 'workspace', ?1, 'user', 'hi')", params![origin]).unwrap();
+        conn.execute("UPDATE agent_jobs SET title = 'Renamed digest' WHERE id = ?1", params![job_id]).unwrap();
+
+        let app = receipt_app_810(conn);
+        let receipts = receipts_via_command_810(&app, &origin).unwrap();
+        assert_eq!(receipts.len(), 1, "{:?}", receipts);
+        let r = &receipts[0];
+        assert_eq!(r.job_run_id, "run-a");
+        assert_eq!(r.job_run_outcome, "finished");
+        assert_eq!(r.job_id.as_deref(), Some(job_id.as_str()));
+        assert!(r.job_exists);
+        assert_eq!(r.job_name.as_deref(), Some("Renamed digest"), "the name is read live");
+        assert_eq!(r.job_session_id.as_deref(), Some(job_session.as_str()));
+        assert_eq!(r.anchor_message_id.as_deref(), Some("own-a"));
+        assert!(r.anchor_exists);
+        assert!(!r.needs_ok);
+        assert!(!r.message_id.is_empty());
+        assert!(receipts_via_command_810(&app, "no-such-thread").unwrap().is_empty());
+    }
+
+    /// Needs your OK follows the run, not the job: run 1 has a pending
+    /// request, run 2 of the same job does not; closing the request clears
+    /// run 1. Mutation: match on `job_id` instead of `run_id` and run 2 reads
+    /// true.
+    #[test]
+    fn receipt_needs_ok_follows_the_run_not_the_job() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let (job_id, _) = seed_receipt_810(&conn, &origin, "Blocked then fine", "run-1", "finished", "own-1", true);
+        let mut second = build_report_back_message(&origin, "own-2", "captain-810".to_string(), "crew-810", &job_id, "run-2", JobOutcome::Done, "ok", "test-model");
+        second.job_run_id = Some("run-2".to_string());
+        second.job_run_outcome = Some("finished".to_string());
+        assert_eq!(crate::ai::ingest::ingest_external_messages_impl(&[second], &conn).inserted_count, 1);
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act)
+             VALUES ('conn-810', 'Linear', 'linear', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            [],
+        )
+        .unwrap();
+        let request_id = crate::ai::mcp_consent::insert_consent_request(
+            &conn, Some("run-1"), &job_id, "conn-810", None, "save_issue", "save_issue", crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+        )
+        .unwrap()
+        .expect("request written");
+
+        let app = receipt_app_810(conn);
+        let needs = |app: &tauri::App<tauri::test::MockRuntime>| -> Vec<(String, bool)> {
+            receipts_via_command_810(app, &origin).unwrap().into_iter().map(|r| (r.job_run_id, r.needs_ok)).collect()
+        };
+        assert_eq!(needs(&app), vec![("run-1".to_string(), true), ("run-2".to_string(), false)]);
+        app.state::<DbState>()
+            .0
+            .lock()
+            .unwrap()
+            .execute("UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'allowed' WHERE id = ?1", params![request_id])
+            .unwrap();
+        assert_eq!(needs(&app), vec![("run-1".to_string(), false), ("run-2".to_string(), false)], "closing the request clears it");
+    }
+
+    /// A deleted job leaves its report row; the command says the job is gone
+    /// (so the receipt can say "A deleted job" and hide Open session) and
+    /// gives no name or session. A job that exists whose own-session message
+    /// is gone keeps its session id and reports the anchor missing, so Open
+    /// session opens the session at its end.
+    #[test]
+    fn receipt_command_reports_a_deleted_job_and_a_missing_anchor() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let (gone_job, _) = seed_receipt_810(&conn, &origin, "Will be deleted", "run-gone", "finished", "own-gone", true);
+        let (_kept_job, kept_session) = seed_receipt_810(&conn, &origin, "Kept", "run-kept", "failed", "own-kept", false);
+        conn.execute("DELETE FROM agent_jobs WHERE id = ?1", params![gone_job]).unwrap();
+
+        let app = receipt_app_810(conn);
+        let receipts = receipts_via_command_810(&app, &origin).unwrap();
+        assert_eq!(receipts.len(), 2, "a deleted job leaves its report row: {:?}", receipts);
+        let gone = receipts.iter().find(|r| r.job_run_id == "run-gone").unwrap();
+        assert!(!gone.job_exists);
+        assert_eq!(gone.job_name, None);
+        assert_eq!(gone.job_session_id, None);
+        assert!(!gone.anchor_exists);
+        assert_eq!(gone.job_id.as_deref(), Some(gone_job.as_str()), "the row still names the job it came from");
+        let kept = receipts.iter().find(|r| r.job_run_id == "run-kept").unwrap();
+        assert!(kept.job_exists);
+        assert_eq!(kept.job_run_outcome, "failed");
+        assert_eq!(kept.job_session_id.as_deref(), Some(kept_session.as_str()));
+        assert_eq!(kept.anchor_message_id.as_deref(), Some("own-kept"));
+        assert!(!kept.anchor_exists, "the stored message is not found, so Open session opens at the end");
+    }
+
+    /// A read that fails returns one fixed sentence: no table, column, or
+    /// driver text reaches the caller. The real cause goes to stderr.
+    #[test]
+    fn receipt_command_error_carries_no_internal_text() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        conn.execute_batch("DROP TABLE connection_consent_requests").unwrap();
+        let app = receipt_app_810(conn);
+        let err = receipts_via_command_810(&app, &origin).expect_err("a missing table must fail the read");
+        assert_eq!(err, "Pane could not read the job receipts.");
+    }
+
+    /// A lock that cannot be taken returns the same fixed sentence, with no
+    /// lock text. Mutation: return the lock error's own text and this reddens.
+    #[test]
+    fn receipt_command_lock_failure_carries_no_internal_text() {
+        let app = receipt_app_810(make_conn());
+        let state = app.state::<DbState>();
+        std::thread::scope(|s| {
+            let _ = s.spawn(|| {
+                let _guard = state.0.lock().unwrap();
+                panic!("poison the lock");
+            }).join();
+        });
+        let err = receipts_via_command_810(&app, "any-thread").expect_err("a poisoned lock must fail the read");
+        assert_eq!(err, "Pane could not read the job receipts.");
     }
 }
 
