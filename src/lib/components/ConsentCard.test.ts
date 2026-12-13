@@ -335,7 +335,7 @@ describe('ConsentCard: the buttons call the commands with the request id', () =>
   });
 
   /**
-   * Carried item (c) of Kitteh's audit of #784, fixed in build PR 4c-3:
+   * Carried item (b) of Kitteh's audit of #784, fixed in build PR 4c-3:
    * when a re-read after pane-consent-changed fails, the old card must not
    * stay on screen with live buttons. Mutation: keep the last card when
    * the re-read fails, and this reddens.
