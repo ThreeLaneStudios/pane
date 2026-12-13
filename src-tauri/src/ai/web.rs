@@ -100,11 +100,12 @@ async fn validate_url_full(raw_url: &str) -> Result<(url::Url, String, u16, Vec<
         .port_or_known_default()
         .ok_or_else(|| "Could not fetch: the hostname could not be resolved.".to_string())?;
 
-    let addrs = net_guard::resolve_and_pin(&host, port).await.map_err(|reason| {
-        if reason == "dns_failure" || reason.starts_with("dns_failure") {
+    let addrs = net_guard::resolve_and_pin(&host, port).await.map_err(|reason| match reason {
+        net_guard::GuardError::DnsFailure => {
             eprintln!("[WEB-SSRF] blocked url={}://{} class=dns_failure", parsed.scheme(), host);
             "Could not fetch: the hostname could not be resolved.".to_string()
-        } else {
+        }
+        net_guard::GuardError::BlockedIp => {
             eprintln!("[WEB-SSRF] blocked url={}://{} class=blocked_ip", parsed.scheme(), host);
             "Blocked: this URL resolves to a private or local network address, which Pane will not fetch.".to_string()
         }
@@ -805,6 +806,16 @@ mod tests {
     // web.rs's own USER_AGENT/timeouts; importing net_guard's version too
     // would make the name ambiguous.
     use net_guard::{hostname_precheck, is_blocked_ip, parse_and_check_scheme, resolve_and_pin};
+
+    /// #938: `validate_url_full` tells a failed lookup from a blocked address
+    /// by the `GuardError` variant, with the same text as before.
+    #[tokio::test]
+    async fn validate_url_full_tells_a_failed_lookup_from_a_blocked_address_by_variant() {
+        let dns = validate_url_full("https://pane-938.invalid/").await.unwrap_err();
+        assert_eq!(dns, "Could not fetch: the hostname could not be resolved.");
+        let blocked = validate_url_full("https://127.0.0.2/").await.unwrap_err();
+        assert_eq!(blocked, "Blocked: this URL resolves to a private or local network address, which Pane will not fetch.");
+    }
     use std::net::IpAddr;
 
     // ── Test 1: SSRF guard blocks private IPs ────────────────────────────────

@@ -161,16 +161,27 @@ fn is_blocked_v6(ip: &Ipv6Addr) -> bool {
 
 // ─── Steps 3+4 — resolve + pin ───────────────────────────────────────────────
 
+/// Why `resolve_and_pin` returned no addresses (#938). `DnsFailure`: the name
+/// could not be looked up (offline, mistyped, no records); no address was
+/// seen, so nothing was judged. `BlockedIp`: the name resolved to an address
+/// the blocklist refuses. Both mean no connection is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardError {
+    DnsFailure,
+    BlockedIp,
+}
+
 /// Steps 3+4 — resolve the host (tokio `lookup_host`) and check every resolved
 /// address against the blocklist. Returns the checked addresses on success —
 /// these are the exact addresses `build_pinned_client` connects to (step 5),
 /// which is what defeats DNS rebinding: the check and the connection use the
 /// same resolved addresses.
 ///
-/// Error strings are classified by prefix so callers can distinguish DNS
-/// failure from a blocked address for their own §4.6.7-style user-facing text:
-/// `"dns_failure"` / `"dns_failure: <e>"` vs `"blocked_ip"`.
-pub async fn resolve_and_pin(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+/// Failures are a typed [`GuardError`] so callers can distinguish a failed
+/// lookup from a blocked address for their own §4.6.7-style user-facing text
+/// by matching the variant, never wording (#938). The resolver's own error
+/// text is dropped: nothing reads it, and it must never reach a screen.
+pub async fn resolve_and_pin(host: &str, port: u16) -> Result<Vec<SocketAddr>, GuardError> {
     // Test-only: allow the mockito loopback address so integration tests can
     // exercise the fetch path. The SSRF blocklist itself is covered independently
     // by the `is_blocked_ip` unit tests below, which always run — this bypass
@@ -187,26 +198,26 @@ pub async fn resolve_and_pin(host: &str, port: u16) -> Result<Vec<SocketAddr>, S
     if host == "127.0.0.1" || host == "localhost" {
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&lookup_target)
             .await
-            .map_err(|e| format!("dns_failure: {}", e))?
+            .map_err(|_| GuardError::DnsFailure)?
             .collect();
         if addrs.is_empty() {
-            return Err("dns_failure".to_string());
+            return Err(GuardError::DnsFailure);
         }
         return Ok(addrs);
     }
 
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&lookup_target)
         .await
-        .map_err(|e| format!("dns_failure: {}", e))?
+        .map_err(|_| GuardError::DnsFailure)?
         .collect();
 
     if addrs.is_empty() {
-        return Err("dns_failure".to_string());
+        return Err(GuardError::DnsFailure);
     }
 
     for socket_addr in &addrs {
         if is_blocked_ip(&socket_addr.ip()) {
-            return Err("blocked_ip".to_string());
+            return Err(GuardError::BlockedIp);
         }
     }
 
@@ -443,7 +454,14 @@ mod tests {
         // resolution fails before any connection is attempted.
         let result = resolve_and_pin("this-host-does-not-exist.invalid", 80).await;
         assert!(result.is_err(), "unresolvable hostname must error");
-        let err = result.unwrap_err();
-        assert!(err.starts_with("dns_failure"), "expected dns_failure classification, got: {}", err);
+        assert_eq!(result.unwrap_err(), GuardError::DnsFailure, "expected the DnsFailure variant");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_and_pin_blocked_ip_is_its_own_variant() {
+        // A literal blocked address resolves without a lookup, then the
+        // blocklist refuses it. Not the test loopback bypass host.
+        assert_eq!(resolve_and_pin("127.0.0.2", 443).await.unwrap_err(), GuardError::BlockedIp);
+        assert_eq!(resolve_and_pin("10.0.0.1", 443).await.unwrap_err(), GuardError::BlockedIp);
     }
 }

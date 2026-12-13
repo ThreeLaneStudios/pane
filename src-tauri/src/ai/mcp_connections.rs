@@ -8687,6 +8687,23 @@ mod tests {
         assert_eq!(status_and_reason(&db, "c1"), ("connected".to_string(), None));
     }
 
+    /// #938: Test on a name that could not be looked up (offline) stores the
+    /// unreachable line, not the blocked-address line.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn connection_test_a_failed_lookup_stores_the_unreachable_line_not_the_blocked_address_line() {
+        let _kc = KeychainGuard::set();
+        let db = DbState::new(linear_row("api_key", Some("lin_api_exampleexample")));
+        let summary = test_c1(&db, |_addr: String, _bearer: Option<String>| std::future::ready(Err(ConnectError::from(mcp_transport::GuardedConnectError::LookupFailed))))
+            .await
+            .expect("a failed test is saved on the row, not returned as an error");
+        assert_eq!(summary.status, "error");
+        let stored = summary.last_error.expect("the reason is stored");
+        assert_eq!(stored, "Pane couldn't reach this address.");
+        assert_ne!(stored, "Pane only connects to https addresses on the public internet.");
+        assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(stored)));
+    }
+
     /// Item 5 (Matt's Q12). The new key is in the keychain, the `secrets`
     /// row touch fails, and the key cannot be read back. Red on 2e9f5ad:
     /// "Nothing was saved", read off a failed read-back.

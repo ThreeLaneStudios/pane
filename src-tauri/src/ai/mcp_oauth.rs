@@ -367,8 +367,9 @@ pub async fn register_client(oauth_meta: &OAuthMeta, loopback_redirect_uri: &str
                 },
                 Err(e) => {
                     eprintln!(
-                        "[OAUTH] register_client: registration_endpoint {} refused by the net guard ({}); a pasted client id is required",
-                        registration_endpoint, e
+                        "[OAUTH] register_client: registration_endpoint {} not usable (class={}); a pasted client id is required",
+                        registration_endpoint,
+                        e.log_class()
                     );
                     ClientRegistrationOutcome::RequiresPastedClientId
                 }
@@ -1176,7 +1177,7 @@ where
 {
     let (_, token_client) = mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
         .await
-        .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "token_client", "refused_by_guard"))?;
+        .map_err(|e| sign_in_step_failed(SignInError::SetupFailed, "token_client", e.log_class()))?;
     run_authorization_code_sign_in_via(
         db,
         connection_id,
@@ -1408,7 +1409,7 @@ where
         None => {
             mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
                 .await
-                .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "token_client", "refused_by_guard"))?
+                .map_err(|e| sign_in_step_failed(SignInError::SetupFailed, "token_client", e.log_class()))?
                 .1
         }
     };
@@ -1476,7 +1477,7 @@ where
         None => {
             mcp_transport::open_guarded_connection(&oauth_meta.endpoints.token_endpoint, "Pane/oauth-token-exchange")
                 .await
-                .map_err(|_| sign_in_step_failed(SignInError::SetupFailed, "token_client", "refused_by_guard"))?
+                .map_err(|e| sign_in_step_failed(SignInError::SetupFailed, "token_client", e.log_class()))?
                 .1
         }
     };
@@ -2152,7 +2153,7 @@ pub(crate) async fn refresh_tokens(
         .map_err(|e| RefreshFailure::rejected(format!("couldn't read the connection's own address: {}", e)))?;
     let (_, token_client) = mcp_transport::open_guarded_connection(&pinned.endpoints.token_endpoint, "Pane/oauth-token-refresh")
         .await
-        .map_err(RefreshFailure::rejected)?;
+        .map_err(|e| RefreshFailure::rejected(e.legacy_text()))?;
 
     refresh_tokens_via(conn, refresh_state, connection_id, connection_name, bound_origin, &pinned, &client_id, token_client, move || async move {
         mcp_transport::discover_oauth_metadata(&resource_url, None).await.map_err(|e| e.user_message(connection_name))
@@ -2481,8 +2482,9 @@ pub(crate) async fn revoke_tokens_best_effort(db: &crate::database::DbState, con
         Ok(pair) => pair,
         Err(e) => {
             eprintln!(
-                "[OAUTH] revoke_tokens_best_effort: couldn't build a guarded client for {}'s revocation endpoint: {}",
-                connection_name, e
+                "[OAUTH] revoke_tokens_best_effort: couldn't build a guarded client for {}'s revocation endpoint (class={})",
+                connection_name,
+                e.log_class()
             );
             return;
         }
@@ -2640,7 +2642,7 @@ pub(crate) async fn refresh_tokens_for_dispatch_via(
         None => {
             mcp_transport::open_guarded_connection(&pinned.endpoints.token_endpoint, "Pane/oauth-token-refresh")
                 .await
-                .map_err(RefreshFailure::rejected)?
+                .map_err(|e| RefreshFailure::rejected(e.legacy_text()))?
                 .1
         }
     };
@@ -3275,7 +3277,7 @@ mod tests {
         let err = mcp_transport::open_guarded_connection(&redirect_uri, "test").await.unwrap_err();
         assert_eq!(
             err,
-            "Pane only connects to https addresses on the public internet.",
+            mcp_transport::GuardedConnectError::NotAllowed,
             "the outbound guard refuses the loopback redirect address — proving it would never pass through it, even by accident"
         );
     }

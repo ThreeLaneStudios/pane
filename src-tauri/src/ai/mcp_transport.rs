@@ -570,20 +570,75 @@ const ADDRESS_NOT_ALLOWED: &str = "Pane only connects to https addresses on the 
 // change: the function's own body, and every existing call site
 // (`probe_capability`/`discover_with_rmcp`/the discovery legs above), is
 // unchanged.
-pub(crate) async fn open_guarded_connection(raw_url: &str, user_agent: &str) -> Result<(url::Url, reqwest::Client), String> {
-    let parsed = net_guard::parse_and_check_scheme(raw_url).map_err(|_| ADDRESS_NOT_ALLOWED.to_string())?;
+pub(crate) async fn open_guarded_connection(
+    raw_url: &str,
+    user_agent: &str,
+) -> Result<(url::Url, reqwest::Client), GuardedConnectError> {
+    let parsed = net_guard::parse_and_check_scheme(raw_url).map_err(|_| GuardedConnectError::NotAllowed)?;
     if parsed.scheme() != "https" {
-        return Err(ADDRESS_NOT_ALLOWED.to_string());
+        return Err(GuardedConnectError::NotAllowed);
     }
-    let host = parsed.host_str().ok_or_else(|| ADDRESS_NOT_ALLOWED.to_string())?.to_string();
-    net_guard::hostname_precheck(&host).map_err(|_| ADDRESS_NOT_ALLOWED.to_string())?;
+    let host = parsed.host_str().ok_or(GuardedConnectError::NotAllowed)?.to_string();
+    net_guard::hostname_precheck(&host).map_err(|_| GuardedConnectError::NotAllowed)?;
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs = net_guard::resolve_and_pin(&host, port)
-        .await
-        .map_err(|_| ADDRESS_NOT_ALLOWED.to_string())?;
+    // A failed lookup returns here, before `build_pinned_client`: no client
+    // and no connection exists for a name that could not be looked up (#938).
+    let addrs = net_guard::resolve_and_pin(&host, port).await.map_err(GuardedConnectError::from)?;
     let client = net_guard::build_pinned_client(&host, &addrs, user_agent, CONNECT_TIMEOUT, CONNECT_TIMEOUT)
-        .map_err(|e| format!("Couldn't build the connection client: {}", e))?;
+        .map_err(|e| GuardedConnectError::ClientBuild(e.to_string()))?;
     Ok((parsed, client))
+}
+
+/// Why `open_guarded_connection` gave no client (#938). Callers match the
+/// variant, never wording. `NotAllowed`: Pane refused the address (scheme,
+/// host name, or a blocked IP). `LookupFailed`: the name could not be looked
+/// up (offline, mistyped), so nothing was judged and no connection was made.
+/// `ClientBuild`: the pinned client could not be built.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum GuardedConnectError {
+    NotAllowed,
+    LookupFailed,
+    ClientBuild(String),
+}
+
+impl From<net_guard::GuardError> for GuardedConnectError {
+    fn from(e: net_guard::GuardError) -> Self {
+        match e {
+            net_guard::GuardError::DnsFailure => GuardedConnectError::LookupFailed,
+            net_guard::GuardError::BlockedIp => GuardedConnectError::NotAllowed,
+        }
+    }
+}
+
+impl GuardedConnectError {
+    /// A fixed label for log lines: the class only, never any text.
+    pub(crate) fn log_class(&self) -> &'static str {
+        match self {
+            GuardedConnectError::NotAllowed => "refused_by_guard",
+            GuardedConnectError::LookupFailed => "lookup_failed",
+            GuardedConnectError::ClientBuild(_) => "client_build_failed",
+        }
+    }
+
+    /// The old single-string form, kept for callers whose behaviour #938
+    /// leaves unchanged: the token-refresh path in `mcp_oauth` (#946 tracks
+    /// it) and the address error of `probe_capability` for a refused address.
+    pub(crate) fn legacy_text(&self) -> String {
+        match self {
+            GuardedConnectError::NotAllowed | GuardedConnectError::LookupFailed => ADDRESS_NOT_ALLOWED.to_string(),
+            GuardedConnectError::ClientBuild(e) => format!("Couldn't build the connection client: {}", e),
+        }
+    }
+}
+
+impl From<GuardedConnectError> for ConnectError {
+    fn from(e: GuardedConnectError) -> Self {
+        match e {
+            GuardedConnectError::LookupFailed => ConnectError::Unreachable,
+            GuardedConnectError::NotAllowed => ConnectError::Other(ADDRESS_NOT_ALLOWED.to_string()),
+            GuardedConnectError::ClientBuild(e) => ConnectError::Other(format!("Couldn't build the connection client: {}", e)),
+        }
+    }
 }
 
 /// The minimal, correctly-shaped MCP `initialize` JSON-RPC request. Real
@@ -645,7 +700,12 @@ fn classify_probe_response(status: u16, www_authenticate: Option<&str>, body: &s
 /// response rather than being followed transparently, so we can report it
 /// as "moved" instead of silently chasing it).
 pub async fn probe_capability(raw_url: &str) -> Result<CapabilityProbe, String> {
-    let (url, client) = open_guarded_connection(raw_url, "Pane/connections-probe").await?;
+    let (url, client) = match open_guarded_connection(raw_url, "Pane/connections-probe").await {
+        Ok(pair) => pair,
+        // A name that cannot be looked up is "unreachable", not a refused address (#938).
+        Err(GuardedConnectError::LookupFailed) => return Ok(CapabilityProbe::Unreachable),
+        Err(other) => return Err(other.legacy_text()),
+    };
     probe_capability_via(url, client).await
 }
 
@@ -821,7 +881,7 @@ impl ConnectError {
 pub async fn discover_with_rmcp(raw_url: &str, bearer_key: Option<&str>) -> Result<DiscoveryResult, ConnectError> {
     let (url, client) = open_guarded_connection(raw_url, "Pane/connections")
         .await
-        .map_err(ConnectError::Other)?;
+        .map_err(ConnectError::from)?;
     discover_with_rmcp_via(url.to_string(), client, bearer_key).await
 }
 
@@ -1447,6 +1507,16 @@ async fn fetch_authorization_server_metadata_via(
     Err(OAuthDiscoveryError::AsMetadataUnreachable(attempted))
 }
 
+/// #938: a discovery leg's guard failure. A name that could not be looked up
+/// is that leg's "unreachable" error (ruling 4, #553's text); a refused
+/// address stays `Blocked`. Matches the variant, never wording.
+fn discovery_error_from_guard(e: GuardedConnectError, unreachable: impl FnOnce() -> OAuthDiscoveryError) -> OAuthDiscoveryError {
+    match e {
+        GuardedConnectError::LookupFailed => unreachable(),
+        other => OAuthDiscoveryError::Blocked(other.legacy_text()),
+    }
+}
+
 /// The whole discovery round trip: 401 (already classified as
 /// `CapabilityProbe::OAuthRequired` upstream) → PRM → AS metadata →
 /// `OAuthMeta`. `resource_url` is the connection's own MCP address (used
@@ -1469,7 +1539,7 @@ pub async fn discover_oauth_metadata(
     let prm_candidates = protected_resource_metadata_candidate_urls(&parsed_resource, www_authenticate)?;
     let (_, prm_client) = open_guarded_connection(prm_candidates[0].as_str(), "Pane/oauth-discovery")
         .await
-        .map_err(OAuthDiscoveryError::Blocked)?;
+        .map_err(|e| discovery_error_from_guard(e, || OAuthDiscoveryError::PrmUnreachable(vec![prm_candidates[0].to_string()])))?;
     let prm = fetch_protected_resource_metadata_via(prm_candidates, prm_client).await?;
 
     let issuer = prm
@@ -1481,7 +1551,7 @@ pub async fn discover_oauth_metadata(
     let as_candidates = authorization_server_metadata_candidate_urls(&issuer)?;
     let (_, as_client) = open_guarded_connection(as_candidates[0].as_str(), "Pane/oauth-discovery")
         .await
-        .map_err(OAuthDiscoveryError::Blocked)?;
+        .map_err(|e| discovery_error_from_guard(e, || OAuthDiscoveryError::AsMetadataUnreachable(vec![as_candidates[0].to_string()])))?;
     let as_meta = fetch_authorization_server_metadata_via(as_candidates, as_client).await?;
 
     if !as_meta.code_challenge_methods_supported.iter().any(|m| m == "S256") {
@@ -1840,7 +1910,7 @@ pub async fn call_remote_tool(
     refuse_before_any_network_io_if_credential_missing(credential_required, bearer_key, remote_name)?;
     let (url, client) = open_guarded_connection(raw_url, "Pane/connections")
         .await
-        .map_err(ConnectError::Other)?;
+        .map_err(ConnectError::from)?;
     call_remote_tool_via(url.to_string(), client, remote_name, arguments, bearer_key).await
 }
 
@@ -2269,6 +2339,72 @@ mod tests {
         }
         let probed = probe_capability("https://pane-938-red.invalid/mcp").await;
         assert_eq!(probed, Ok(CapabilityProbe::Unreachable), "Add connection: a failed lookup is Unreachable, not an address error");
+    }
+
+    /// #938: each guard reason keeps its own stored reason. A blocked IP
+    /// cannot be reached from `open_guarded_connection` here (the test
+    /// loopback bypass), so the `NotAllowed` side is proved at the mapping.
+    #[test]
+    fn guarded_connect_error_maps_each_reason_to_its_own_stored_reason() {
+        let lookup = ConnectError::from(GuardedConnectError::LookupFailed);
+        let refused = ConnectError::from(GuardedConnectError::NotAllowed);
+        assert_eq!(lookup, ConnectError::Unreachable);
+        assert_eq!(refused, ConnectError::Other(ADDRESS_NOT_ALLOWED.to_string()));
+        assert_ne!(lookup.user_message("Riverside"), ADDRESS_NOT_ALLOWED);
+        assert_eq!(lookup.user_message("Riverside"), "Pane couldn't reach this address.");
+        assert_ne!(lookup.user_message("Riverside"), refused.user_message("Riverside"));
+        assert_eq!(
+            ConnectError::from(GuardedConnectError::ClientBuild("x".to_string())),
+            ConnectError::Other("Couldn't build the connection client: x".to_string())
+        );
+    }
+
+    /// #938: the guard's own result is typed. A failed lookup is
+    /// `LookupFailed`; a refused scheme, host name, or blocked IP literal
+    /// is `NotAllowed`. A blocked IP is reached through the real resolver
+    /// step because `127.0.0.2` is not the test bypass host.
+    #[tokio::test]
+    async fn open_guarded_connection_tells_a_failed_lookup_from_a_refusal_by_variant() {
+        assert_eq!(open_guarded_connection("https://pane-938.invalid/mcp", "t").await.unwrap_err(), GuardedConnectError::LookupFailed);
+        assert_eq!(open_guarded_connection("https://127.0.0.2/mcp", "t").await.unwrap_err(), GuardedConnectError::NotAllowed);
+        assert_eq!(open_guarded_connection("https://10.0.0.1/mcp", "t").await.unwrap_err(), GuardedConnectError::NotAllowed);
+        assert_eq!(open_guarded_connection("http://pane-938.invalid/mcp", "t").await.unwrap_err(), GuardedConnectError::NotAllowed);
+        assert_eq!(open_guarded_connection("https://printer.local/mcp", "t").await.unwrap_err(), GuardedConnectError::NotAllowed);
+    }
+
+    /// #938 guard not weaker: a failed lookup returns no client at all (an
+    /// `Err`, not an `Ok` with an unpinned or empty-address client), so no
+    /// connection can be made from it; a blocked address is still refused.
+    #[tokio::test]
+    async fn a_failed_lookup_returns_no_client() {
+        let lookup = open_guarded_connection("https://pane-938-nonet.invalid/mcp", "t").await;
+        assert!(lookup.is_err(), "a failed lookup must not yield a client");
+        assert_eq!(lookup.err(), Some(GuardedConnectError::LookupFailed));
+        let refused = open_guarded_connection("https://127.0.0.2/mcp", "t").await;
+        assert_eq!(refused.err(), Some(GuardedConnectError::NotAllowed), "a blocked address is still refused");
+    }
+
+    /// #938: a sign-in discovery leg that cannot look its name up is that
+    /// leg's unreachable error (ruling 4's text); a refused address stays
+    /// `Blocked`.
+    #[test]
+    fn discovery_maps_a_failed_lookup_to_its_leg_unreachable_error_and_a_refusal_to_blocked() {
+        let prm = discovery_error_from_guard(GuardedConnectError::LookupFailed, || OAuthDiscoveryError::PrmUnreachable(vec!["u".to_string()]));
+        assert_eq!(prm, OAuthDiscoveryError::PrmUnreachable(vec!["u".to_string()]));
+        assert_eq!(prm.user_message("X"), "Pane couldn't reach this address. Check it and try again.");
+        let refused = discovery_error_from_guard(GuardedConnectError::NotAllowed, || OAuthDiscoveryError::PrmUnreachable(vec![]));
+        assert_eq!(refused, OAuthDiscoveryError::Blocked(ADDRESS_NOT_ALLOWED.to_string()));
+    }
+
+    /// #938: the real discovery legs. A `.invalid` resource gives the PRM
+    /// leg's unreachable error naming the URL tried.
+    #[tokio::test]
+    async fn discover_oauth_metadata_on_an_unresolvable_name_is_unreachable_not_blocked() {
+        let r = discover_oauth_metadata("https://pane-938.invalid/mcp", None).await;
+        match r {
+            Err(OAuthDiscoveryError::PrmUnreachable(urls)) => assert_eq!(urls.len(), 1),
+            other => panic!("expected PrmUnreachable, got {:?}", other.map(|_| "Ok(..)")),
+        }
     }
 
     // ── discover_with_rmcp — real wire round trip against a mock server ──
