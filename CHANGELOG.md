@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: Run job again now carries out the job after you allow a connection. The job is told that you gave the OK, so it makes the change instead of repeating the old refusal. (#937)
+
 ## [1.0.98] - 2026-12-13
 
 - Jobs: a failed run that is waiting for your OK now shows only "Needs your OK" on its receipt, not the failed line as well. Open session on a receipt now lands on that run's reply even when the session takes a moment to load. (#810)

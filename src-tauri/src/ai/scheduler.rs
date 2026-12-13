@@ -4090,6 +4090,13 @@ pub(crate) struct ClaimedJob {
     /// false for `once` jobs and for a run that is merely late inside its
     /// own window. Only the bell's title reads it.
     pub ran_late: bool,
+    /// #937: the display names of the connections the user allowed for this
+    /// job since its previous run started, whose switch is still on. Read at
+    /// claim time from Pane's tables only (`claim_due_jobs`). Empty on a
+    /// first run and on any run with no new Allow. `prepare_job_dispatch`
+    /// turns a non-empty list into the model-only note
+    /// (`allowed_since_last_run_note`).
+    pub allowed_since_last_run: Vec<String>,
 }
 
 /// Full row shape needed only transiently, inside `claim_due_jobs`'s lock, to
@@ -4211,6 +4218,26 @@ pub(crate) fn claim_job(conn: &rusqlite::Connection, job_id: &str) -> Result<boo
     Ok(affected == 1)
 }
 
+/// #937: display names of the connections the user allowed for this job
+/// (a consent request closed as `allowed`) at or after `since` (the job's
+/// previous `started_at`, SQLite `datetime('now')` text), whose switch is
+/// still on. Table values only. Distinct, sorted by name. Never reads the
+/// brief's or the agent's text.
+fn allowed_connection_names_since(conn: &rusqlite::Connection, job_id: &str, since: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT c.name FROM connection_consent_requests r \
+             JOIN connections c ON c.id = r.connection_id \
+             WHERE r.job_id = ?1 AND r.resolution = 'allowed' AND r.resolved_at >= ?2 AND c.jobs_may_act = 1 \
+             ORDER BY c.name",
+        )
+        .map_err(|_| "allowed_names_prepare".to_string())?;
+    let rows = stmt
+        .query_map(params![job_id, since], |row| row.get::<_, String>(0))
+        .map_err(|_| "allowed_names_query".to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|_| "allowed_names_row".to_string())
+}
+
 /// Select due job ids (`status='pending' AND next_run_at <= now`, oldest
 /// first) and attempt to claim up to `limit` of them. §5 of Reed's scope
 /// audit: this app shares ONE `rusqlite::Connection` behind one
@@ -4253,6 +4280,21 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
 
     let mut claimed = Vec::new();
     for id in candidate_ids {
+        // #937: read the job's earlier start time BEFORE `claim_job` replaces
+        // it, so "allowed since the last run" has a fixed edge. A read that
+        // fails is logged as a class label and means "no earlier run": the
+        // claim goes on.
+        let previous_started_at: Option<String> = match conn.query_row(
+            "SELECT started_at FROM agent_jobs WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("[SCHEDULER] Job {}: could not read its earlier start time (class=started_at_read)", id);
+                None
+            }
+        };
         match claim_job(conn, &id) {
             Ok(true) => {}
             Ok(false) => {
@@ -4314,6 +4356,19 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
                 0
             }
         };
+        // #937: the connections the user allowed for this job since its
+        // previous run started. A failure is logged as a class label and
+        // gives an empty list; it never stops the claim.
+        let allowed_since_last_run = match previous_started_at.as_deref() {
+            Some(previous) => match allowed_connection_names_since(conn, &row.id, previous) {
+                Ok(names) => names,
+                Err(_) => {
+                    eprintln!("[SCHEDULER] Job {}: could not read its allowed connections (class=allowed_names_read)", row.id);
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
         claimed.push(ClaimedJob {
             id: row.id,
             kind: row.kind,
@@ -4331,6 +4386,7 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
             run_id,
             superseded_delete_requests,
             ran_late,
+            allowed_since_last_run,
         });
     }
 
@@ -7520,6 +7576,21 @@ struct JobDispatchPrep<R: tauri::Runtime> {
     own_turn_session_id: String,
 }
 
+/// #937: the model-only line added to a re-run's last message after the user
+/// allowed a connection. Pure: built from connection display names only.
+pub(crate) fn allowed_since_last_run_note(names: &[String]) -> Option<String> {
+    let joined = match names {
+        [] => return None,
+        [only] => only.clone(),
+        [a, b] => format!("{} and {}", a, b),
+        [rest @ .., last] => format!("{}, and {}", rest.join(", "), last),
+    };
+    Some(format!(
+        "Note from Pane: This is a background job run, not a message typed in chat. The user has now given the OK for background jobs to make changes on {names}. Carry out the request above now. If an earlier message in this conversation says a change on {names} was refused, that refusal is out of date.",
+        names = joined
+    ))
+}
+
 /// Resolves dispatch config, records the brief into the job session, and
 /// builds the minimal message/tool set a job turn needs. Deliberately
 /// simpler than `ai_chat_stream`'s own context assembly — no daily-log
@@ -7625,9 +7696,15 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
     }
     let offered_tool_names: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
 
+    // #937: the in-memory brief carries the allow note after a blank line;
+    // the stored brief row and the model-routing input stay `job.brief`.
+    let brief_content = match allowed_since_last_run_note(&job.allowed_since_last_run) {
+        Some(note) => format!("{}\n\n{}", job.brief, note),
+        None => job.brief.clone(),
+    };
     let brief_message = ChatMessage {
         role: "user".to_string(),
-        content: job.brief.clone(),
+        content: brief_content,
         tool_calls: None,
         tool_call_id: None,
         content_blocks: None,
@@ -11508,7 +11585,7 @@ mod scheduler_v2_tests {
             session_id: chained_claimed.session_id, runtime_type: chained_claimed.runtime_type,
             origin_session_id: chained_claimed.origin_session_id, parent_job_id: chained_claimed.parent_job_id,
             root_job_id: chained_claimed.root_job_id, chain_depth: chained_claimed.chain_depth,
-            wake_origin: chained_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0, ran_late: false,
+            wake_origin: chained_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0, ran_late: false, allowed_since_last_run: Vec::new(),
         };
 
         let app = tauri::test::mock_app();
@@ -11537,7 +11614,7 @@ mod scheduler_v2_tests {
             session_id: standalone_claimed.session_id, runtime_type: standalone_claimed.runtime_type,
             origin_session_id: standalone_claimed.origin_session_id, parent_job_id: standalone_claimed.parent_job_id,
             root_job_id: standalone_claimed.root_job_id, chain_depth: standalone_claimed.chain_depth,
-            wake_origin: standalone_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0, ran_late: false,
+            wake_origin: standalone_claimed.wake_origin, run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0, ran_late: false, allowed_since_last_run: Vec::new(),
         };
         drop(conn2);
         let prep2 = prepare_job_dispatch(&db, &app.handle(), &standalone_claimed).await.expect("prepare_job_dispatch must succeed");
@@ -11558,7 +11635,7 @@ mod scheduler_v2_tests {
             project_id: row.project_id, session_id: row.session_id, runtime_type: row.runtime_type,
             origin_session_id: row.origin_session_id, parent_job_id: row.parent_job_id,
             root_job_id: row.root_job_id, chain_depth: row.chain_depth, wake_origin: row.wake_origin,
-            run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0, ran_late: false,
+            run_id: uuid::Uuid::new_v4().to_string(), superseded_delete_requests: 0, ran_late: false, allowed_since_last_run: Vec::new(),
         }
     }
 
@@ -16221,6 +16298,287 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         });
         let err = receipts_via_command_810(&app, "any-thread").expect_err("a poisoned lock must fail the read");
         assert_eq!(err, "Pane couldn't load this job's result. Try again in a moment.");
+    }
+
+    // ─── #937: a re-run after Allow tells the model the OK was given ───
+
+    /// The approved wording (Matt, 2026-12-13), spelled out here so changing
+    /// the production sentence fails these tests. `{names}` is "Linear".
+    const NOTE_937: &str = "Note from Pane: This is a background job run, not a message typed in chat. The user has now given the OK for background jobs to make changes on Linear. Carry out the request above now. If an earlier message in this conversation says a change on Linear was refused, that refusal is out of date.";
+    const REFUSAL_937: &str = "REFUSAL_REPORT_TEXT_937";
+    const FIRST_START_937: &str = "2026-01-01 00:00:00";
+    const RESOLVED_937: &str = "2026-01-02 00:00:00";
+
+    fn seed_connection_937(conn: &Connection, id: &str, name: &str) {
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act)
+             VALUES (?1, ?2, ?3, 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            params![id, name, id],
+        )
+        .expect("seed connection");
+    }
+
+    struct Scenario937 {
+        origin: String,
+        job_id: String,
+        job_session: String,
+        request_id: String,
+    }
+
+    /// A once job made from a chat whose first run was refused on the
+    /// connection "Linear": the origin chat holds the first run's report
+    /// row (the refusal), the request is written through the real writer,
+    /// and the run's start time is set before the request's resolution.
+    fn refused_first_run_937(conn: &Connection, endpoint: &str) -> Scenario937 {
+        seed_agent(conn, "crew-member", "ollama", None);
+        crate::database::set_ai_setting(conn, "ollama_endpoint", endpoint).unwrap();
+        seed_connection_937(conn, "conn-937", "Linear");
+        let origin = create_session_internal(conn, "workspace", "crew-member", "user", true, None).unwrap().id;
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at) VALUES ('rep-937', 'workspace', ?1, 'assistant', ?2, '2026-01-01 00:00:01')",
+            params![origin, REFUSAL_937],
+        )
+        .unwrap();
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            conn,
+            NewJobParams {
+                kind: "once", title: "Linear update", brief: "Do the thing", agent_id: "crew-member",
+                project_id: "workspace", cron: None, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: Some(&origin), origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        )
+        .unwrap();
+        let first = claim_810(conn, &job_id);
+        assert!(first.allowed_since_last_run.is_empty(), "a first run never carries allowed connections");
+        let request_id = crate::ai::mcp_consent::write_consent_request_and_card(
+            conn,
+            &crate::ai::mcp_consent::RefusedJobCall {
+                run_id: Some(&first.run_id),
+                job_id: &job_id,
+                connection_id: "conn-937",
+                session_id: &first.session_id,
+                pane_name: "linear__save_issue",
+                tool_name: "save_issue",
+                reason: crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+            },
+        )
+        .unwrap()
+        .expect("the request is written");
+        conn.execute("UPDATE agent_jobs SET started_at = ?1 WHERE id = ?2", params![FIRST_START_937, job_id]).unwrap();
+        Scenario937 { origin, job_id, job_session: first.session_id, request_id }
+    }
+
+    /// The run ended, then the user pressed Run job again.
+    fn finish_and_rerun_937(conn: &Connection, job_id: &str) {
+        conn.execute("UPDATE agent_jobs SET status = 'done' WHERE id = ?1", params![job_id]).unwrap();
+        run_job_once_more(conn, job_id).unwrap();
+    }
+
+    fn resolve_time_937(conn: &Connection, request_id: &str) {
+        conn.execute(
+            "UPDATE connection_consent_requests SET resolved_at = ?1 WHERE id = ?2",
+            params![RESOLVED_937, request_id],
+        )
+        .unwrap();
+    }
+
+    fn last_text_937(prep: &JobDispatchPrep<tauri::test::MockRuntime>) -> String {
+        prep.full_messages.last().expect("a last message").content.clone()
+    }
+
+    async fn prepare_937(conn: Connection, job: &ClaimedJob) -> (JobDispatchPrep<tauri::test::MockRuntime>, Arc<Mutex<DbConn>>) {
+        let app = tauri::test::mock_app();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let prep = prepare_job_dispatch(&db, &app.handle(), job).await.expect("prepare_job_dispatch must succeed");
+        (prep, db)
+    }
+
+    /// The bug at the level Pane controls: after Allow and Run job again,
+    /// the run's last message is the brief, a blank line, then the note,
+    /// while the refused first run's report is still replayed as history.
+    /// Mutation: have `allowed_since_last_run_note` return `None`.
+    #[tokio::test]
+    async fn rerun_after_allow_adds_the_note_to_the_last_message() {
+        let conn = make_conn();
+        let s = refused_first_run_937(&conn, "http://127.0.0.1:1");
+        crate::ai::mcp_consent::allow_consent_request(&conn, &s.request_id).unwrap();
+        resolve_time_937(&conn, &s.request_id);
+        finish_and_rerun_937(&conn, &s.job_id);
+        let second = claim_810(&conn, &s.job_id);
+        let (prep, _db) = prepare_937(conn, &second).await;
+
+        assert_eq!(last_text_937(&prep), format!("Do the thing\n\n{}", NOTE_937));
+        let texts: Vec<&str> = prep.full_messages.iter().map(|m| m.content.as_str()).collect();
+        assert!(texts.iter().any(|c| c.contains(REFUSAL_937)), "the refused run's report is still replayed: {:?}", texts);
+        assert_eq!(texts.iter().filter(|c| c.contains("Note from Pane")).count(), 1, "the note is in the last message only");
+    }
+
+    /// A job that was never refused gets exactly the brief.
+    #[tokio::test]
+    async fn first_run_has_no_note() {
+        let conn = make_conn();
+        seed_agent(&conn, "crew-member", "ollama", None);
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", "http://127.0.0.1:1").unwrap();
+        seed_connection_937(&conn, "conn-937", "Linear");
+        conn.execute("UPDATE connections SET jobs_may_act = 1 WHERE id = 'conn-937'", []).unwrap();
+        seed_agent(&conn, "crew-810", "ollama", None);
+        let job_id = create_job_810(&conn, "once", "Fresh", None, None);
+        let first = claim_810(&conn, &job_id);
+        assert!(first.allowed_since_last_run.is_empty());
+        let (prep, _db) = prepare_937(conn, &first).await;
+        assert_eq!(last_text_937(&prep), "Do the thing");
+    }
+
+    /// The run after the re-run, with no new Allow, has no note. Mutation:
+    /// drop the `r.resolved_at >= ?2` clause in `allowed_connection_names_since`.
+    #[tokio::test]
+    async fn note_is_not_repeated_on_the_run_after() {
+        let conn = make_conn();
+        let s = refused_first_run_937(&conn, "http://127.0.0.1:1");
+        crate::ai::mcp_consent::allow_consent_request(&conn, &s.request_id).unwrap();
+        resolve_time_937(&conn, &s.request_id);
+        finish_and_rerun_937(&conn, &s.job_id);
+        let second = claim_810(&conn, &s.job_id);
+        assert_eq!(second.allowed_since_last_run, vec!["Linear".to_string()], "the re-run does carry it");
+        finish_and_rerun_937(&conn, &s.job_id);
+        let third = claim_810(&conn, &s.job_id);
+        assert!(third.allowed_since_last_run.is_empty());
+        let (prep, _db) = prepare_937(conn, &third).await;
+        assert_eq!(last_text_937(&prep), "Do the thing");
+    }
+
+    /// If the switch is turned off again after Allow, the gate refuses again
+    /// and the note would be false, so it is not added. Mutation: drop the
+    /// `c.jobs_may_act = 1` clause.
+    #[tokio::test]
+    async fn no_note_when_the_switch_is_off_again() {
+        let conn = make_conn();
+        let s = refused_first_run_937(&conn, "http://127.0.0.1:1");
+        crate::ai::mcp_consent::allow_consent_request(&conn, &s.request_id).unwrap();
+        resolve_time_937(&conn, &s.request_id);
+        crate::ai::mcp_connections::set_jobs_may_act(&conn, "conn-937", false).unwrap();
+        finish_and_rerun_937(&conn, &s.job_id);
+        let second = claim_810(&conn, &s.job_id);
+        assert!(second.allowed_since_last_run.is_empty());
+        let (prep, _db) = prepare_937(conn, &second).await;
+        assert_eq!(last_text_937(&prep), "Do the thing");
+    }
+
+    /// Not now is not an OK. Mutation: drop the `r.resolution = 'allowed'` clause.
+    #[tokio::test]
+    async fn dismissed_request_adds_no_note() {
+        let conn = make_conn();
+        let s = refused_first_run_937(&conn, "http://127.0.0.1:1");
+        crate::ai::mcp_consent::dismiss_consent_request(&conn, &s.request_id).unwrap();
+        resolve_time_937(&conn, &s.request_id);
+        // The switch is on for another reason, so only the resolution word separates this case.
+        conn.execute("UPDATE connections SET jobs_may_act = 1 WHERE id = 'conn-937'", []).unwrap();
+        finish_and_rerun_937(&conn, &s.job_id);
+        let second = claim_810(&conn, &s.job_id);
+        assert!(second.allowed_since_last_run.is_empty());
+        let (prep, _db) = prepare_937(conn, &second).await;
+        assert_eq!(last_text_937(&prep), "Do the thing");
+    }
+
+    /// The note is model-only: the stored brief row is exactly the brief,
+    /// no stored row holds the note, and a consent card row in the origin
+    /// chat stays out of the model's input (#553).
+    #[tokio::test]
+    async fn stored_brief_row_is_unchanged_and_card_rows_stay_out() {
+        let conn = make_conn();
+        let s = refused_first_run_937(&conn, "http://127.0.0.1:1");
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, synthetic, job_id, consent_request_id)
+             VALUES ('card-937', 'workspace', ?1, 'assistant', 'CARD_ROW_TEXT_937', '2026-01-01 00:00:02', 1, ?2, ?3)",
+            params![s.origin, s.job_id, s.request_id],
+        )
+        .unwrap();
+        crate::ai::mcp_consent::allow_consent_request(&conn, &s.request_id).unwrap();
+        resolve_time_937(&conn, &s.request_id);
+        finish_and_rerun_937(&conn, &s.job_id);
+        let second = claim_810(&conn, &s.job_id);
+        let (prep, db) = prepare_937(conn, &second).await;
+
+        assert!(last_text_937(&prep).contains("Note from Pane"), "the run did get the note");
+        assert!(
+            !prep.full_messages.iter().any(|m| m.content.contains("CARD_ROW_TEXT_937")),
+            "a consent card row never reaches the model"
+        );
+        let conn = db.lock().unwrap();
+        let briefs: Vec<String> = conn
+            .prepare("SELECT content FROM chat_messages_local WHERE thread_id = ?1 AND role = 'user' AND synthetic = 1")
+            .unwrap()
+            .query_map(params![s.job_session], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(briefs, vec!["Do the thing".to_string()], "the stored brief row is exactly the brief");
+        let stored_notes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE content LIKE '%Note from Pane%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored_notes, 0, "the note is never stored");
+    }
+
+    /// The previous start time is read before the claim overwrites it. The
+    /// old start is set before the Allow; the claim sets the new one to now,
+    /// after it. Mutation: read `started_at` after `claim_job`.
+    #[test]
+    fn allowed_since_last_run_is_read_before_the_claim_overwrites_started_at() {
+        let conn = make_conn();
+        let s = refused_first_run_937(&conn, "http://127.0.0.1:1");
+        crate::ai::mcp_consent::allow_consent_request(&conn, &s.request_id).unwrap();
+        resolve_time_937(&conn, &s.request_id);
+        finish_and_rerun_937(&conn, &s.job_id);
+        let second = claim_810(&conn, &s.job_id);
+        assert_eq!(second.allowed_since_last_run, vec!["Linear".to_string()]);
+    }
+
+    /// The builder: one, two, and three names, the approved wording, no em
+    /// dash, and nothing for an empty list.
+    #[test]
+    fn allowed_since_last_run_note_builder() {
+        let n = |names: &[&str]| allowed_since_last_run_note(&names.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(n(&["Linear"]).as_deref(), Some(NOTE_937));
+        let two = n(&["Linear", "GitHub"]).unwrap();
+        assert!(two.contains("make changes on Linear and GitHub. Carry out"), "{}", two);
+        assert!(two.contains("a change on Linear and GitHub was refused"), "{}", two);
+        let three = n(&["Linear", "GitHub", "Notion"]).unwrap();
+        assert!(three.contains("make changes on Linear, GitHub, and Notion. Carry out"), "{}", three);
+        assert!(three.contains("a change on Linear, GitHub, and Notion was refused"), "{}", three);
+        for text in [two, three] {
+            assert!(!text.contains('\u{2014}'), "no em dash");
+        }
+        assert_eq!(n(&[]), None);
+    }
+
+    /// The line reaches the wire: the request a re-run sends to the provider
+    /// ends its last message with the note. This does NOT prove the model
+    /// obeys it; that needs a live run.
+    #[tokio::test]
+    async fn rerun_after_allow_sends_the_note_to_the_provider() {
+        let conn = make_conn();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .match_body(mockito::Matcher::Regex(
+                r"Do the thing\\n\\nNote from Pane: This is a background job run, not a message typed in chat\. The user has now given the OK for background jobs to make changes on Linear\. Carry out the request above now\. If an earlier message in this conversation says a change on Linear was refused, that refusal is out of date\.\x22".to_string(),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_body(ollama_reply_810("Done."))
+            .expect(1)
+            .create_async()
+            .await;
+        let s = refused_first_run_937(&conn, &server.url());
+        crate::ai::mcp_consent::allow_consent_request(&conn, &s.request_id).unwrap();
+        resolve_time_937(&conn, &s.request_id);
+        finish_and_rerun_937(&conn, &s.job_id);
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        scheduler_tick(db.clone(), test_app_handle()).await;
+        wait_for_job_to_settle_833(&db, &s.job_id).await;
+        mock.assert_async().await;
     }
 
     // ── #810 PR 1b: a run that could not start, a run that ended unsettled ───
