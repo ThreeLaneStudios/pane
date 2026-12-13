@@ -1746,6 +1746,7 @@ mod ingest_external_messages_tests {
         let result = command_810(&app, vec![receipt_message_810("forged", Some("run-1"), Some("finished"))]);
         assert_eq!(result.inserted_count, 0, "{:?}", result);
         assert_eq!(result.errors.len(), 1, "the refusal is reported: {:?}", result);
+        assert!(result.errors[0].contains("only the scheduler"), "the refusal names why: {:?}", result);
         assert!(stored_rows_810(&app).is_empty(), "nothing is stored for a refused row");
     }
 
@@ -1763,6 +1764,7 @@ mod ingest_external_messages_tests {
         let result = command_810(&app, batch);
         assert_eq!(result.inserted_count, 0, "{:?}", result);
         assert_eq!(result.errors.len(), 3, "{:?}", result);
+        assert!(result.errors.iter().all(|e| e.contains("only the scheduler")), "each refusal names why, not the writer's own check: {:?}", result);
         assert!(stored_rows_810(&app).is_empty());
     }
 
