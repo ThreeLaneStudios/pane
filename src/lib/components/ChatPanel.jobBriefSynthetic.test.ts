@@ -223,14 +223,15 @@ describe('ChatPanel: a wake brief row is not drawn (#934)', () => {
     const { container } = render(ChatPanel, baseProps({
       messages: [brief('wake-1', 'job-wake', REPLY), brief('own-1', 'job-own', 'Do the one-off thing')],
     }));
-    await waitFor(() => expect(container.querySelector('[data-message-id="wake-1"]')).toBeNull());
+    await waitFor(() => expect(container.querySelector('.job-brief[data-message-id="own-1"]')).toBeTruthy());
+    expect(container.querySelector('[data-message-id="wake-1"]')).toBeNull();
     expect(container.querySelector('.job-brief[data-message-id="own-1"]')?.textContent).toContain('Do the one-off thing');
   });
 
   it('draws the strip as before when the read fails', async () => {
     getWakeBriefRowsMock.mockRejectedValue('Pane couldn\'t load this chat. Try again in a moment.');
     const { container } = render(ChatPanel, baseProps({ messages: [brief('wake-1', 'job-wake', REPLY)] }));
-    await waitFor(() => expect(getWakeBriefRowsMock).toHaveBeenCalled());
+    await waitFor(() => expect(container.querySelector('.job-brief[data-message-id="wake-1"]')).toBeTruthy());
     expect(container.querySelector('.job-brief[data-message-id="wake-1"]')?.textContent).toContain('whole long reply');
     expect(container.textContent).not.toMatch(/couldn't load|try again/i);
   });
@@ -240,8 +241,7 @@ describe('ChatPanel: a wake brief row is not drawn (#934)', () => {
     const { container } = render(ChatPanel, baseProps({
       messages: [brief('look-alike', 'job-own', "[Job 'x' by Someone finished: done]\n\nlooks like a wake brief")],
     }));
-    await waitFor(() => expect(getWakeBriefRowsMock).toHaveBeenCalled());
-    expect(container.querySelector('.job-brief[data-message-id="look-alike"]')).not.toBeNull();
+    await waitFor(() => expect(container.querySelector('.job-brief[data-message-id="look-alike"]')).not.toBeNull());
   });
 
   it('does not read when the chat has no brief row', async () => {
@@ -252,10 +252,11 @@ describe('ChatPanel: a wake brief row is not drawn (#934)', () => {
 
   it('leaves the row in the list it was given (history is untouched)', async () => {
     getWakeBriefRowsMock.mockResolvedValue(['wake-1']);
-    const messages = [brief('wake-1', 'job-wake', REPLY)];
+    const messages = [brief('wake-1', 'job-wake', REPLY), brief('own-1', 'job-own', 'Do the one-off thing')];
     const { container } = render(ChatPanel, baseProps({ messages }));
-    await waitFor(() => expect(container.querySelector('[data-message-id="wake-1"]')).toBeNull());
-    expect(messages.map(m => m.id)).toEqual(['wake-1']);
+    await waitFor(() => expect(container.querySelector('.job-brief[data-message-id="own-1"]')).toBeTruthy());
+    expect(container.querySelector('[data-message-id="wake-1"]')).toBeNull();
+    expect(messages.map(m => m.id)).toEqual(['wake-1', 'own-1']);
     expect(messages[0].content).toBe(REPLY);
   });
 });

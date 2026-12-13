@@ -843,8 +843,10 @@
   // (`get_wake_brief_rows`); nothing here reads a row's text. The row is never
   // removed from `messages`, so history is untouched, and a failed read draws
   // every brief row as before. The next change in the chat's brief rows reads
-  // again.
+  // again. A brief row is not drawn until a read that covered it has settled
+  // (`wakeBriefChecked`), so a wake row never flashes before it is hidden.
   let wakeBriefIds: Set<string> = $state(new Set());
+  let wakeBriefChecked: Set<string> = $state(new Set());
   let wakeBriefReadSeq = 0;
   let briefRows = $derived(visibleMessages.filter(m => m.job_id && m.synthetic && m.role === 'user'));
   let wakeBriefReadKey = $derived(
@@ -855,13 +857,17 @@
     const threadId = briefRows[0]?.thread_id;
     if (!threadId) return;
     const seq = ++wakeBriefReadSeq;
+    const covered = briefRows.map(m => m.id);
     let next: Set<string> = new Set();
     try {
       next = new Set(await api.getWakeBriefRows(threadId));
     } catch {
       console.warn('[WAKE-BRIEF] read failed: drawing brief rows as before');
     }
-    if (seq === wakeBriefReadSeq) wakeBriefIds = next;
+    if (seq === wakeBriefReadSeq) {
+      wakeBriefIds = next;
+      wakeBriefChecked = new Set([...wakeBriefChecked, ...covered]);
+    }
   }
 
   $effect(() => {
@@ -1193,9 +1199,10 @@
             <span class="schedule-chip-icon">⏱</span>
             <span class="schedule-chip-text">{chipDisplayText(message.content, jobStatuses[message.job_id as string], receiptJobIds.has(message.job_id as string))}</span>
           </div>
-        {:else if message.job_id && message.synthetic && message.role === 'user' && wakeBriefIds.has(message.id)}
+        {:else if message.job_id && message.synthetic && message.role === 'user' && (wakeBriefIds.has(message.id) || !wakeBriefChecked.has(message.id))}
           <!-- #934: a wake job's brief row is not drawn (spec 36.8.1). It stays
-               in `messages`. -->
+               in `messages`. A brief row is also not drawn until the read that
+               tells wake rows apart has settled, so none flashes first. -->
         {:else if message.job_id && message.synthetic && message.role === 'user'}
           <!-- C32 (#3128): the job/wake dispatch BRIEF — written by
                `insert_job_brief_message` with role='user', synthetic=1,
