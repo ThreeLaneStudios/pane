@@ -2701,7 +2701,13 @@ pub(crate) fn check_connection_job_gate(
             // A name with no allowed character is stored as "", and the
             // card calls it "a tool" (#782).
             let tool_name = if tool_name.is_empty() { "a tool" } else { tool_name };
-            Err(("deletes_in_job", format!("Needs your OK: {} deletes on {}.", tool_name, connection_name)))
+            Err((
+                "deletes_in_job",
+                format!(
+                    "Needs your OK: {} can remove or overwrite things on {}, so background jobs can't use it.",
+                    tool_name, connection_name
+                ),
+            ))
         }
         None => Err(("unknown_label", acts_refusal())),
     }

@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Connections: when a background job is stopped at a tool the service marked as able to change or remove things, Pane no longer says the tool deletes. It now says the tool can remove or overwrite things, that background jobs can't use it, and, on the card, where to change its label if you know it only adds or changes things. The card and the bell are now titled "<Job> needs your OK". Jobs still can't run a tool labelled Deletes. (#935)
+- Jobs: after you choose Not now on a request for a job that won't run again, the card now says the job has already run and will not run again on its own, instead of saying it will ask again. Repeating jobs keep "will ask again the next time it runs". (#939)
 - internal: pressing Open session, or changing Concurrent jobs and the other AI behaviour numbers, now sends one request instead of two. A chat no longer re-reads a job's receipts on every streamed chunk of a reply. (#938)
 - Connections: when Pane cannot look up a connection's address, for example while you are offline, Test now says it couldn't reach the address, instead of saying Pane only connects to https addresses. (#938)
 - Jobs: Run job again now carries out the job after you allow a connection. The job is told that you gave the OK, so it makes the change instead of repeating the old refusal. (#937)

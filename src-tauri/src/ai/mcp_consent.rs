@@ -468,7 +468,9 @@ pub struct ConsentCard {
     /// is once, recurring, or heartbeat). The card shows the button only
     /// after Allow.
     pub can_run_again: bool,
-    /// Whether the job runs again on its own (#939 Part 3). Stub: always false.
+    /// Whether the job runs again on its own (#939 Part 3): true for a
+    /// recurring or heartbeat job only. Decided here from the job kind, in one
+    /// place, never from text; the card only picks its Not now sentence from it.
     pub repeats: bool,
     /// `None` when the connection was removed.
     pub connection_id: Option<String>,
@@ -520,6 +522,10 @@ fn request_gone() -> String {
 fn job_not_rerunnable_line(status: &str) -> String {
     format!("{}{}{}", JOB_NOT_RERUNNABLE_LINE_START, status, JOB_NOT_RERUNNABLE_LINE_END)
 }
+
+/// The job kinds that run again on their own, so "Not now" can say the job
+/// will ask again (#939 Part 3).
+pub(crate) const REPEATING_KINDS: [&str; 2] = ["recurring", "heartbeat"];
 
 /// Read one request as the card draws it.
 pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCard, String> {
@@ -575,6 +581,7 @@ pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCa
         (Some(_), None) => return Err(load_failed("card_closed_without_resolution")),
     };
     let can_run_again = job_kind.as_deref().is_some_and(|k| RUN_ONCE_MORE_KINDS.contains(&k));
+    let repeats = job_kind.as_deref().is_some_and(|k| REPEATING_KINDS.contains(&k));
     Ok(ConsentCard {
         request_id: id,
         reason,
@@ -583,7 +590,7 @@ pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCa
         job_title: job_title.filter(|t| !t.trim().is_empty()),
         job_kind,
         can_run_again,
-        repeats: false,
+        repeats,
         connection_id,
         connection_name: connection_name.filter(|n| !n.trim().is_empty()),
         tool_name: sanitize_tool_name(tool_name.as_deref().unwrap_or("")),
