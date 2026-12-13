@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: a one-time job that was stopped at a tool that can remove or overwrite things no longer keeps a Needs your OK label that nothing can clear. Its request now closes when the job ends, which also stops these requests from using up the limit on waiting requests for a connection. (#948)
 - Jobs: the chat a job was created from no longer repeats the job's whole reply in a grey Job brief strip under the receipt. Open session on a receipt now has the same teal look as in the Jobs panel, and the arrow in a job's own session now reads Back in teal. (#934)
 - Connections: when a background job is stopped at a tool the service marked as able to change or remove things, Pane no longer says the tool deletes. It now says the tool can remove or overwrite things, that background jobs can't use it, and, on the card, where to change its label if you know it only adds or changes things. The card and the bell are now titled "<Job> needs your OK". Jobs still can't run a tool labelled Deletes. (#935)
 - Jobs: after you choose Not now on a request for a job that won't run again, the card now says the job has already run and will not run again on its own, instead of saying it will ask again. Repeating jobs keep "will ask again the next time it runs". (#939)

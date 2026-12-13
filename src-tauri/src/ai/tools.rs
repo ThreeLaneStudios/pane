@@ -11445,6 +11445,8 @@ pub(crate) fn execute_cancel_job(params: &serde_json::Value, db: &DbState) -> Re
             _ => format!("Job not found: {}", job_id),
         });
     }
+    // #948: the job has ended, so its delete requests close.
+    crate::ai::mcp_consent::close_delete_requests_of_ended_jobs_logged(&conn, Some(job_id));
     Ok("ok".to_string())
 }
 
@@ -11551,7 +11553,7 @@ pub fn cancel_job_command(job_id: String, db: State<DbState>) -> Result<(), Stri
 /// The statuses a job can end in. The delete guard and the "is anything that
 /// came from this job still live" check both read this one list, so the two
 /// can never drift apart.
-const TERMINAL_JOB_STATUSES: [&str; 3] = ["done", "failed", "cancelled"];
+pub(crate) const TERMINAL_JOB_STATUSES: [&str; 3] = ["done", "failed", "cancelled"];
 
 fn is_terminal_job_status(status: &str) -> bool {
     TERMINAL_JOB_STATUSES.contains(&status)

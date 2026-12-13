@@ -393,8 +393,32 @@ pub fn supersede_pending_delete_requests(conn: &Connection, job_id: &str) -> Res
 /// and a job that can still run (including `stopped`, which can resume) are
 /// never touched. `job_id` of `None` is the startup sweep over every job.
 /// On failure the error is a class label only (no job id, no driver text).
-pub fn close_delete_requests_of_ended_jobs(_conn: &Connection, _job_id: Option<&str>) -> Result<usize, &'static str> {
-    Ok(0)
+pub fn close_delete_requests_of_ended_jobs(conn: &Connection, job_id: Option<&str>) -> Result<usize, &'static str> {
+    // The status list is the one list the delete guard uses; both are
+    // literals from a constant, never user input. The job id is a bound
+    // parameter.
+    let statuses = crate::ai::tools::TERMINAL_JOB_STATUSES
+        .iter()
+        .map(|s| format!("'{}'", s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+         WHERE reason = ?2 AND resolved_at IS NULL
+           AND job_id IN (SELECT id FROM agent_jobs WHERE status IN ({}) AND (?3 IS NULL OR id = ?3))",
+        statuses
+    );
+    let closed = conn
+        .execute(&sql, params![RESOLUTION_SUPERSEDED, REASON_DELETES_IN_JOB, job_id])
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::ConstraintViolation) => "constraint",
+            Some(rusqlite::ErrorCode::DatabaseBusy) | Some(rusqlite::ErrorCode::DatabaseLocked) => "busy",
+            _ => "other",
+        })?;
+    if closed > 0 {
+        eprintln!("[CONSENT] Closed {} pending delete request(s) of ended job(s) as superseded", closed);
+    }
+    Ok(closed)
 }
 
 /// #948: the one log line for a failed close. Class label only.
