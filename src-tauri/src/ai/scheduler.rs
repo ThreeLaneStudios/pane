@@ -4945,22 +4945,30 @@ pub fn get_job_status(job_id: String, db: State<DbState>) -> Result<Option<serde
     .map_err(|e| format!("get_job_status failed for {}: {}", job_id, e))
 }
 
-/// #810 stub (red commit): no-op, replaced by the code commit.
-#[allow(dead_code)]
-pub(crate) fn job_run_outcome_for(_outcome: JobOutcome) -> &'static str {
-    "finished"
+/// #810: the `chat_messages_local.job_run_outcome` word for how a run ended
+/// in its turn. `JobOutcome` itself is not changed.
+pub(crate) fn job_run_outcome_for(outcome: JobOutcome) -> &'static str {
+    match outcome {
+        JobOutcome::Done => "finished",
+        JobOutcome::Failed => "failed",
+        JobOutcome::Stopped => "stopped",
+    }
 }
 
-/// #810 stub (red commit): builds a row with no run id or outcome.
-#[allow(dead_code, clippy::too_many_arguments)]
+/// #810: the one report row a finished run writes into its origin chat.
+/// The full reply stays in `content`, headed by the attribution line; the
+/// run id and how the run ended go in their own columns so the chat can draw
+/// a receipt from the row without reading the text. `model` is set (unlike
+/// the confirmation chip's NULL) so the chip-or-bubble check in
+/// `ChatPanel.svelte` still sees a reply.
 fn build_report_back_message(
     origin_session_id: &str,
     source_message_id: &str,
     origin_agent_id: String,
     agent_name: &str,
     job_id: &str,
-    _run_id: &str,
-    _outcome: JobOutcome,
+    run_id: &str,
+    outcome: JobOutcome,
     report_body: &str,
     model: &str,
 ) -> crate::ai::ingest::ExternalMessage {
@@ -4977,8 +4985,8 @@ fn build_report_back_message(
         model: Some(model.to_string()),
         token_count: None,
         job_id: Some(job_id.to_string()),
-        job_run_id: None,
-        job_run_outcome: None,
+        job_run_id: Some(run_id.to_string()),
+        job_run_outcome: Some(job_run_outcome_for(outcome).to_string()),
     }
 }
 

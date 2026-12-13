@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: a job's report-back row now stores the run's id and how it ended (finished, failed, or stopped), and the ingest writer refuses an outcome outside the four allowed words. Nothing is drawn from them yet. (#810)
 - Backups no longer contain your API keys, and older backups on this computer were cleaned. A backup you copied elsewhere may still hold them: replace those keys with your provider. (#555)
 - Connections: a connection with a very long name no longer crowds out its tools' names. Only the first 40 characters of the connection's name go in front of a tool's name, so every tool keeps its own name. Tool names already saved do not change. (#817)
 - Connections: opening Settings, Connections while a new sign-in is still reading the service's tool list no longer removes the new connection and shows an error. This applies to the normal sign-in and to a sign-in with a pasted client ID. Pane's log no longer records the service's own text when a service refuses a sign-in, only that it refused. (#817)

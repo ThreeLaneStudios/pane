@@ -99,9 +99,19 @@ pub struct IngestResult {
 }
 
 
-#[allow(dead_code)]
-fn validate_job_run_fields(_msg: &ExternalMessage) -> Result<(), String> {
-    Ok(())
+/// #810: `job_run_id` and `job_run_outcome` are set together or not at all,
+/// the run id is not blank, and the outcome is one of `JOB_RUN_OUTCOMES`.
+/// The column has no SQL CHECK (the repo validates these words in Rust), so
+/// this is the one gate every writer passes through.
+fn validate_job_run_fields(msg: &ExternalMessage) -> Result<(), String> {
+    match (msg.job_run_id.as_deref(), msg.job_run_outcome.as_deref()) {
+        (None, None) => Ok(()),
+        (Some(run_id), Some(outcome)) if !run_id.trim().is_empty() && JOB_RUN_OUTCOMES.contains(&outcome) => Ok(()),
+        _ => Err(format!(
+            "Refused a report row for session {}: its run id and outcome must be set together, with an outcome from the allowed set",
+            msg.target_session_id
+        )),
+    }
 }
 
 /// Insert one externally-sourced message via the greeting pattern's `INSERT OR
@@ -247,6 +257,7 @@ fn insert_external_message(
 
     // #810: a report row names its run and how it ended, together or not at
     // all, and the outcome is one of the four words. Refused before any write.
+    validate_job_run_fields(msg)?;
 
     let local_id = format!("ext-{}", uuid::Uuid::new_v4());
 
@@ -269,8 +280,8 @@ fn insert_external_message(
     let rows = conn
         .execute(
             "INSERT OR IGNORE INTO chat_messages_local \
-             (id, project_id, thread_id, role, content, created_at, attachment_ids, tool_calls, tool_results, model, token_count, agent_id, oc_message_id, job_id) \
-             VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             (id, project_id, thread_id, role, content, created_at, attachment_ids, tool_calls, tool_results, model, token_count, agent_id, oc_message_id, job_id, job_run_id, job_run_outcome) \
+             VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             rusqlite::params![
                 local_id,
                 msg.target_session_id,
@@ -285,6 +296,8 @@ fn insert_external_message(
                 bound_agent_id,
                 msg.source_message_id,
                 msg.job_id,
+                msg.job_run_id,
+                msg.job_run_outcome,
             ],
         )
         .map_err(|e| format!("Failed to insert external message: {}", e))?;
