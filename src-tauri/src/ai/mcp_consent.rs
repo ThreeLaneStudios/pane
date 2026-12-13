@@ -480,6 +480,45 @@ pub struct ConsentCard {
 
 const STATE_PENDING: &str = "pending";
 
+/// #782: the card shows one of three fixed lines for a lock or database
+/// failure, never the error's own text. Matt's wording, word for word.
+/// An action on the card (Allow, Not now, Run job again) failed.
+pub const CARD_ACTION_FAILED_LINE: &str = "Pane couldn't make that change. Nothing was changed. Try again.";
+/// The card could not read its request.
+pub const CARD_LOAD_FAILED_LINE: &str = "Pane couldn't load this request. Try again in a moment.";
+/// The request row is gone.
+pub const REQUEST_GONE_LINE: &str = "This request is no longer available.";
+
+/// The deliberate plain refusals: Pane's own sentences, kept as they are.
+pub const REQUEST_ALREADY_CLOSED_LINE: &str = "This request is already closed.";
+/// "This job was <status>, so it can't be run again from here." Run job
+/// again leaves a job the user cancelled or stopped (or one marked sent).
+pub const JOB_NOT_RERUNNABLE_LINE_START: &str = "This job was ";
+pub const JOB_NOT_RERUNNABLE_LINE_END: &str = ", so it can't be run again from here.";
+
+/// The fixed action line. `class` is a short label for the log, never a
+/// request id, lock text, SQLite text, or any service text.
+fn action_failed(class: &str) -> String {
+    eprintln!("[CONSENT] Card action failed: class={}", class);
+    CARD_ACTION_FAILED_LINE.to_string()
+}
+
+/// The fixed load line. `class` as for `action_failed`.
+fn load_failed(class: &str) -> String {
+    eprintln!("[CONSENT] Card load failed: class={}", class);
+    CARD_LOAD_FAILED_LINE.to_string()
+}
+
+/// The fixed not-found line. Logs no id.
+fn request_gone() -> String {
+    eprintln!("[CONSENT] Request not found");
+    REQUEST_GONE_LINE.to_string()
+}
+
+fn job_not_rerunnable_line(status: &str) -> String {
+    format!("{}{}{}", JOB_NOT_RERUNNABLE_LINE_START, status, JOB_NOT_RERUNNABLE_LINE_END)
+}
+
 /// Read one request as the card draws it.
 pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCard, String> {
     type Row = (
@@ -519,19 +558,19 @@ pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCa
             },
         )
         .optional()
-        .map_err(|e| format!("consent_card_for: lookup failed: {}", e))?;
+        .map_err(|_| load_failed("card_query"))?;
     let Some((id, reason, resolved_at, resolution, job_id, tool_name, job_title, job_kind, connection_id, connection_name)) = row
     else {
-        return Err(format!("consent request not found: {}", request_id));
+        return Err(request_gone());
     };
-    validate_reason(&reason)?;
+    validate_reason(&reason).map_err(|_| load_failed("card_reason"))?;
     let state = match (resolved_at, resolution) {
         (None, _) => STATE_PENDING.to_string(),
         (Some(_), Some(res)) => {
-            validate_resolution(&res)?;
+            validate_resolution(&res).map_err(|_| load_failed("card_resolution"))?;
             res
         }
-        (Some(_), None) => return Err(format!("consent request {} is closed with no resolution", request_id)),
+        (Some(_), None) => return Err(load_failed("card_closed_without_resolution")),
     };
     let can_run_again = job_kind.as_deref().is_some_and(|k| RUN_ONCE_MORE_KINDS.contains(&k));
     Ok(ConsentCard {
@@ -556,8 +595,8 @@ fn request_basics(conn: &Connection, request_id: &str) -> Result<(String, String
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .optional()
-    .map_err(|e| format!("consent request lookup failed: {}", e))?
-    .ok_or_else(|| format!("consent request not found: {}", request_id))
+    .map_err(|_| action_failed("request_lookup"))?
+    .ok_or_else(request_gone)
 }
 
 /// What Allow did.
@@ -576,13 +615,13 @@ pub struct AllowOutcome {
 /// change request for that connection is closed as `allowed`. A delete
 /// request can never be allowed: background jobs never delete.
 pub fn allow_consent_request(conn: &Connection, request_id: &str) -> Result<AllowOutcome, String> {
-    validate_resolution(RESOLUTION_ALLOWED)?;
+    validate_resolution(RESOLUTION_ALLOWED).map_err(|_| action_failed("resolution_value"))?;
     let tx = conn
         .unchecked_transaction()
-        .map_err(|e| format!("allow: could not start a transaction: {}", e))?;
+        .map_err(|_| action_failed("allow_transaction"))?;
     let (connection_id, reason, pending) = request_basics(&tx, request_id)?;
     if !pending {
-        return Err("This request is already closed.".to_string());
+        return Err(REQUEST_ALREADY_CLOSED_LINE.to_string());
     }
     if reason != REASON_JOBS_MAY_ACT_OFF {
         return Err("A delete request cannot be allowed. Background jobs never delete.".to_string());
@@ -590,13 +629,13 @@ pub fn allow_consent_request(conn: &Connection, request_id: &str) -> Result<Allo
     let connection_exists: bool = tx
         .query_row("SELECT COUNT(*) FROM connections WHERE id = ?1", params![connection_id], |r| r.get::<_, i64>(0))
         .map(|n| n > 0)
-        .map_err(|e| format!("allow: connection lookup failed: {}", e))?;
+        .map_err(|_| action_failed("allow_connection_lookup"))?;
     if !connection_exists {
         return Err("The connection for this request was removed.".to_string());
     }
-    crate::ai::mcp_connections::set_jobs_may_act(&tx, &connection_id, true)?;
-    let closed = close_pending_change_requests(&tx, &connection_id).map_err(|e| format!("allow: {}", e))?;
-    tx.commit().map_err(|e| format!("allow: commit failed: {}", e))?;
+    crate::ai::mcp_connections::set_jobs_may_act(&tx, &connection_id, true).map_err(|_| action_failed("allow_switch_write"))?;
+    let closed = close_pending_change_requests(&tx, &connection_id).map_err(|_| action_failed("allow_close_requests"))?;
+    tx.commit().map_err(|_| action_failed("allow_commit"))?;
     eprintln!(
         "[CONSENT] Allowed: request={} connection={} switch on, {} pending change request(s) closed",
         request_id, connection_id, closed
@@ -608,10 +647,10 @@ pub fn allow_consent_request(conn: &Connection, request_id: &str) -> Result<Allo
 /// and nothing else. Returns the request's connection id. A delete request
 /// has no Not now; a closed request stays as it is.
 pub fn dismiss_consent_request(conn: &Connection, request_id: &str) -> Result<String, String> {
-    validate_resolution(RESOLUTION_DISMISSED)?;
+    validate_resolution(RESOLUTION_DISMISSED).map_err(|_| action_failed("resolution_value"))?;
     let (connection_id, reason, pending) = request_basics(conn, request_id)?;
     if !pending {
-        return Err("This request is already closed.".to_string());
+        return Err(REQUEST_ALREADY_CLOSED_LINE.to_string());
     }
     if reason != REASON_JOBS_MAY_ACT_OFF {
         return Err("A delete request has no Not now.".to_string());
@@ -622,9 +661,9 @@ pub fn dismiss_consent_request(conn: &Connection, request_id: &str) -> Result<St
              WHERE id = ?2 AND resolved_at IS NULL",
             params![RESOLUTION_DISMISSED, request_id],
         )
-        .map_err(|e| format!("not now: update failed: {}", e))?;
+        .map_err(|_| action_failed("not_now_update"))?;
     if closed != 1 {
-        return Err("This request is already closed.".to_string());
+        return Err(REQUEST_ALREADY_CLOSED_LINE.to_string());
     }
     eprintln!("[CONSENT] Not now: request={} connection={}", request_id, connection_id);
     Ok(connection_id)
@@ -641,14 +680,29 @@ pub fn run_job_again_for_request(conn: &Connection, request_id: &str) -> Result<
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
-        .map_err(|e| format!("run job again: lookup failed: {}", e))?;
+        .map_err(|_| action_failed("run_again_lookup"))?;
     let Some((job_id, connection_id, resolution)) = row else {
-        return Err(format!("consent request not found: {}", request_id));
+        return Err(request_gone());
     };
     if resolution.as_deref() != Some(RESOLUTION_ALLOWED) {
         return Err("Run job again needs this request to be allowed first.".to_string());
     }
-    let outcome = crate::ai::scheduler::run_job_once_more(conn, &job_id)?;
+    // Read the job first so the one deliberate refusal is decided by the
+    // job's kind and status, not by the wording of the scheduler's error.
+    let job: Option<(String, String)> = conn
+        .query_row("SELECT kind, status FROM agent_jobs WHERE id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(|_| action_failed("run_again_job_lookup"))?;
+    let Some((kind, status)) = job else {
+        return Err(request_gone());
+    };
+    if kind == "once"
+        && !["running", "pending", "paused"].contains(&status.as_str())
+        && !crate::ai::scheduler::RUN_ONCE_MORE_REARM_STATUSES.contains(&status.as_str())
+    {
+        return Err(job_not_rerunnable_line(&status));
+    }
+    let outcome = crate::ai::scheduler::run_job_once_more(conn, &job_id).map_err(|_| action_failed("run_again_rearm"))?;
     eprintln!("[CONSENT] Run job again: request={} job={} outcome={:?}", request_id, job_id, outcome);
     Ok((connection_id, outcome))
 }
@@ -677,11 +731,8 @@ fn emit_consent_payload<R: tauri::Runtime>(app: &tauri::AppHandle<R>, payload: s
 #[tauri::command]
 pub fn consent_card_get(request_id: String, db: State<'_, DbState>) -> Result<ConsentCard, String> {
     eprintln!("[CONSENT] consent_card_get: request={}", request_id);
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    consent_card_for(&conn, &request_id).map_err(|e| {
-        eprintln!("[CONSENT] consent_card_get failed: {}", e);
-        e
-    })
+    let conn = db.0.lock().map_err(|_| load_failed("lock"))?;
+    consent_card_for(&conn, &request_id)
 }
 
 /// "Allow for <Name>" (§41.9). Frontend-invoked only; takes a request id,
@@ -694,11 +745,8 @@ pub fn consent_request_allow<R: tauri::Runtime>(
 ) -> Result<(), String> {
     eprintln!("[CONSENT] consent_request_allow: request={}", request_id);
     let outcome = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        allow_consent_request(&conn, &request_id).map_err(|e| {
-            eprintln!("[CONSENT] consent_request_allow refused: {}", e);
-            e
-        })?
+        let conn = db.0.lock().map_err(|_| action_failed("lock"))?;
+        allow_consent_request(&conn, &request_id)?
     };
     emit_consent_changed(&app, &request_id, &outcome.connection_id);
     Ok(())
@@ -713,11 +761,8 @@ pub fn consent_request_dismiss<R: tauri::Runtime>(
 ) -> Result<(), String> {
     eprintln!("[CONSENT] consent_request_dismiss: request={}", request_id);
     let connection_id = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        dismiss_consent_request(&conn, &request_id).map_err(|e| {
-            eprintln!("[CONSENT] consent_request_dismiss refused: {}", e);
-            e
-        })?
+        let conn = db.0.lock().map_err(|_| action_failed("lock"))?;
+        dismiss_consent_request(&conn, &request_id)?
     };
     emit_consent_changed(&app, &request_id, &connection_id);
     Ok(())
@@ -737,11 +782,8 @@ pub fn consent_run_job_again<R: tauri::Runtime>(
 ) -> Result<RunOnceMoreOutcome, String> {
     eprintln!("[CONSENT] consent_run_job_again: request={}", request_id);
     let (connection_id, outcome) = {
-        let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        run_job_again_for_request(&conn, &request_id).map_err(|e| {
-            eprintln!("[CONSENT] consent_run_job_again refused: {}", e);
-            e
-        })?
+        let conn = db.0.lock().map_err(|_| action_failed("lock"))?;
+        run_job_again_for_request(&conn, &request_id)?
     };
     emit_consent_changed(&app, &request_id, &connection_id);
     if outcome == RunOnceMoreOutcome::Started {
@@ -1864,6 +1906,180 @@ mod tests {
             let err = run_job_again_for_request(&conn, &id).expect_err("not re-armed");
             assert!(err.contains(status), "the refusal says why: {}", err);
             assert_eq!(job_row(&conn, &job).0, status, "a {} job is left as it is", status);
+        }
+    }
+
+    // ── #782 PR 2: the card shows three fixed lines, never raw error text ──
+
+    const LINE_ACTION_FAILED: &str = "Pane couldn't make that change. Nothing was changed. Try again.";
+    const LINE_LOAD_FAILED: &str = "Pane couldn't load this request. Try again in a moment.";
+    const LINE_GONE: &str = "This request is no longer available.";
+
+    /// Words that only raw lock, SQLite, or prefixed errors carry.
+    const LEAK_WORDS: [&str; 10] =
+        ["lock", "poison", "failed:", "allow:", "not now:", "run job again:", "sqlite", "no such table", "sqlite-detail-xyz", "SELECT"];
+
+    fn assert_only(err: &str, line: &str) {
+        assert_eq!(err, line);
+        let lower = err.to_lowercase();
+        for word in LEAK_WORDS {
+            assert!(!lower.contains(&word.to_lowercase()), "the line must not carry {:?}: {}", word, err);
+        }
+    }
+
+    fn poison(app: &tauri::App<tauri::test::MockRuntime>) {
+        let db = app.state::<DbState>().0.clone();
+        let joined = std::thread::spawn(move || {
+            let _guard = db.lock().unwrap();
+            panic!("poisoning the database lock on purpose");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(app.state::<DbState>().0.lock().is_err(), "the lock is poisoned");
+    }
+
+    fn pending_change(conn: &Connection) -> String {
+        seed_job(conn, "job-1", "once", "done", "Morning brief");
+        request(conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF)
+    }
+
+    #[test]
+    fn a_poisoned_lock_in_consent_card_get_returns_only_the_fixed_line() {
+        let conn = setup_db();
+        let id = pending_change(&conn);
+        let app = app_with(conn);
+        poison(&app);
+        let err = consent_card_get(id, app.state::<DbState>()).expect_err("poisoned");
+        assert_only(&err, LINE_LOAD_FAILED);
+    }
+
+    #[test]
+    fn a_poisoned_lock_in_consent_request_allow_returns_only_the_fixed_line() {
+        let conn = setup_db();
+        let id = pending_change(&conn);
+        let app = app_with(conn);
+        poison(&app);
+        let err = consent_request_allow(app.handle().clone(), id, app.state::<DbState>()).expect_err("poisoned");
+        assert_only(&err, LINE_ACTION_FAILED);
+    }
+
+    #[test]
+    fn a_poisoned_lock_in_consent_request_dismiss_returns_only_the_fixed_line() {
+        let conn = setup_db();
+        let id = pending_change(&conn);
+        let app = app_with(conn);
+        poison(&app);
+        let err = consent_request_dismiss(app.handle().clone(), id, app.state::<DbState>()).expect_err("poisoned");
+        assert_only(&err, LINE_ACTION_FAILED);
+    }
+
+    #[test]
+    fn a_poisoned_lock_in_consent_run_job_again_returns_only_the_fixed_line() {
+        let conn = setup_db();
+        let id = pending_change(&conn);
+        let app = app_with(conn);
+        poison(&app);
+        let err = consent_run_job_again(app.handle().clone(), id, app.state::<DbState>(), app.state::<SchedulerWake>())
+            .expect_err("poisoned");
+        assert_only(&err, LINE_ACTION_FAILED);
+    }
+
+    #[test]
+    fn the_card_load_returns_the_fixed_line_when_the_query_fails() {
+        let conn = setup_db();
+        let id = pending_change(&conn);
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE connection_consent_requests;").unwrap();
+        let err = consent_card_for(&conn, &id).expect_err("the query fails");
+        assert_only(&err, LINE_LOAD_FAILED);
+        assert!(!err.contains(&id), "no request id");
+        let app = app_with(conn);
+        let err = consent_card_get(id, app.state::<DbState>()).expect_err("the command fails the same way");
+        assert_only(&err, LINE_LOAD_FAILED);
+    }
+
+    #[test]
+    fn a_missing_request_returns_the_not_found_line_without_its_id() {
+        let conn = setup_db();
+        let id = "req-secret-id-123";
+        for err in [
+            consent_card_for(&conn, id).expect_err("card"),
+            allow_consent_request(&conn, id).expect_err("allow"),
+            dismiss_consent_request(&conn, id).expect_err("not now"),
+            run_job_again_for_request(&conn, id).map(|_| ()).expect_err("run again"),
+        ] {
+            assert_only(&err, LINE_GONE);
+            assert!(!err.contains(id), "no request id: {}", err);
+        }
+    }
+
+    /// Mutation: map the failure to the raw text again, and this reddens.
+    #[test]
+    fn a_failed_allow_changes_nothing_and_returns_the_fixed_line() {
+        let conn = setup_db();
+        let id = pending_change(&conn);
+        let other = request(&conn, "run-2", "job-1", "conn-linear", "other_tool", REASON_JOBS_MAY_ACT_OFF);
+        conn.execute_batch(
+            "CREATE TRIGGER fail_connection_update BEFORE UPDATE ON connections BEGIN SELECT RAISE(ABORT, 'sqlite-detail-xyz'); END;",
+        )
+        .unwrap();
+        let err = allow_consent_request(&conn, &id).expect_err("the switch write fails");
+        assert_only(&err, LINE_ACTION_FAILED);
+        assert_eq!(switch(&conn, "conn-linear"), 0, "the switch stays off");
+        assert_eq!(state_of(&conn, &id), (None, None), "the request stays pending");
+        assert_eq!(state_of(&conn, &other), (None, None), "the other request stays pending");
+    }
+
+    #[test]
+    fn a_failed_not_now_changes_nothing_and_returns_the_fixed_line() {
+        let conn = setup_db();
+        let id = pending_change(&conn);
+        conn.execute_batch(
+            "CREATE TRIGGER fail_request_update BEFORE UPDATE ON connection_consent_requests BEGIN SELECT RAISE(ABORT, 'sqlite-detail-xyz'); END;",
+        )
+        .unwrap();
+        let err = dismiss_consent_request(&conn, &id).expect_err("the update fails");
+        assert_only(&err, LINE_ACTION_FAILED);
+        assert_eq!(state_of(&conn, &id), (None, None), "the request stays pending");
+        assert_eq!(switch(&conn, "conn-linear"), 0, "the switch does not move");
+    }
+
+    #[test]
+    fn a_failed_run_job_again_changes_nothing_and_returns_the_fixed_line() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "Morning brief");
+        let id = allowed(&conn, "job-1", "run-1");
+        let before = job_row(&conn, "job-1");
+        let request_before = state_of(&conn, &id);
+        conn.execute_batch(
+            "CREATE TRIGGER fail_job_update BEFORE UPDATE ON agent_jobs BEGIN SELECT RAISE(ABORT, 'sqlite-detail-xyz'); END;",
+        )
+        .unwrap();
+        let err = run_job_again_for_request(&conn, &id).map(|_| ()).expect_err("the re-arm fails");
+        assert_only(&err, LINE_ACTION_FAILED);
+        assert_eq!(job_row(&conn, "job-1"), before, "the job is as it was");
+        assert_eq!(state_of(&conn, &id), request_before, "the request is as it was");
+    }
+
+    /// Mutation: change one word in any of these sentences, and this reddens.
+    #[test]
+    fn deliberate_refusals_keep_their_exact_sentences() {
+        let conn = setup_db();
+        let closed = "This request is already closed.";
+        // Allow on a closed request.
+        let id = pending_change(&conn);
+        dismiss_consent_request(&conn, &id).unwrap();
+        assert_eq!(allow_consent_request(&conn, &id).unwrap_err(), closed);
+        // Not now on a closed request.
+        assert_eq!(dismiss_consent_request(&conn, &id).unwrap_err(), closed);
+        // The cancelled and stopped jobs.
+        for status in ["cancelled", "stopped"] {
+            let job = format!("job-{}", status);
+            seed_job(&conn, &job, "once", status, "Morning brief");
+            let id = allowed(&conn, &job, &format!("run-{}", status));
+            assert_eq!(
+                run_job_again_for_request(&conn, &id).map(|_| ()).unwrap_err(),
+                format!("This job was {}, so it can't be run again from here.", status)
+            );
         }
     }
 }
