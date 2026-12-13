@@ -7380,7 +7380,7 @@ mod tests {
             E::Unreachable | E::TimedOut | E::KeyRejected | E::NotMcp | E::Moved { .. } | E::ToolListUnreadable | E::Other(_) => (),
         };
         let _ = |r: &R| match r {
-            R::EndpointsChanged | R::StorageFailed | R::Rejected => (),
+            R::EndpointsChanged | R::StorageFailed | R::Rejected | R::NotReached => (),
         };
         let _ = |e: &SignInError| match e {
             SignInError::TimedOut

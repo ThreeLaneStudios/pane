@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Connections: if Pane cannot reach a service while renewing your sign-in, for example because you are offline, the connection now stays signed in and the next try renews it. Before, it said the service stopped accepting your sign-in and asked you to sign in again for no reason. A real refusal by the service still asks you to sign in again. (#946)
+
 ## [1.0.99] - 2026-12-13
 
 - Jobs: when you open a job's session, the Jobs panel now shows the tab that job is on and marks its row. A one-time job that is waiting for your OK now stays in Active, with its Needs your OK label, until you answer. Clear done no longer hides a job that is waiting for your OK. (#939)
