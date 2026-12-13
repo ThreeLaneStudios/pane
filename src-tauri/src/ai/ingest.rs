@@ -399,8 +399,30 @@ pub fn ingest_external_messages(
         messages.len()
     );
 
+    // #810: the webview can call this command, and a receipt row names a run
+    // Pane never records, so a row carrying either receipt field is refused
+    // here before any write. Only the scheduler writes them, through
+    // `ingest_external_messages_impl`. The test is on the fields, never on wording.
+    let (messages, refused): (Vec<ExternalMessage>, Vec<ExternalMessage>) =
+        messages.into_iter().partition(|m| m.job_run_id.is_none() && m.job_run_outcome.is_none());
+    let refusals: Vec<String> = refused.iter().map(refuse_receipt_fields_message).collect();
+    for line in &refusals {
+        eprintln!("[INGEST] {}", line);
+    }
+
     let conn = db.0.lock().map_err(|e| format!("Failed to lock database: {}", e))?;
-    Ok(ingest_external_messages_impl(&messages, &conn))
+    let mut result = ingest_external_messages_impl(&messages, &conn);
+    result.errors.extend(refusals);
+    Ok(result)
+}
+
+/// #810: the reported line for a row the command refused. Carries the ids the
+/// writer's own per-row errors carry, and no field values.
+fn refuse_receipt_fields_message(msg: &ExternalMessage) -> String {
+    format!(
+        "Refused a message with a run id or outcome: only the scheduler writes those (target_session_id={}, source_message_id={})",
+        msg.target_session_id, msg.source_message_id
+    )
 }
 
 

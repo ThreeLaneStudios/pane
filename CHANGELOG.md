@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: added the read command that returns a chat's job receipt fields, and the command the webview can call to add chat messages now refuses a message that carries a job run id or outcome. Nothing is drawn from them yet. (#810)
 - internal: a job's report-back row now stores the run's id and how it ended (finished, failed, or stopped), and the ingest writer refuses an outcome outside the four allowed words. Nothing is drawn from them yet. (#810)
 - Connections: if Pane cannot remove a connection's saved key from your system keychain, the connection now keeps its waiting requests and cards, and you can disconnect again. A job's refusal for a tool whose name has no usable characters now says "a tool" instead of leaving a gap. internal: the sign-in log no longer prints the service's own text for a reply from the wrong issuer. (#782)
 - Backups no longer contain your API keys, and older backups on this computer were cleaned. A backup you copied elsewhere may still hold them: replace those keys with your provider. (#555)

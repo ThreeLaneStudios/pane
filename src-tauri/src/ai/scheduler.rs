@@ -4990,28 +4990,89 @@ fn build_report_back_message(
     }
 }
 
-/// #810: one report row of a thread, with what the receipt needs.
+/// #810: one report row of a thread, with what the receipt needs. Every
+/// field is read live, so a deleted job or session shows as missing here and
+/// the receipt (PR 2) never has to guess.
 #[derive(Debug, Clone, serde::Serialize, PartialEq)]
 pub struct JobReceiptFields {
+    /// `chat_messages_local.id` of the report row.
     pub message_id: String,
     pub job_run_id: String,
+    /// One of `ingest::JOB_RUN_OUTCOMES`.
     pub job_run_outcome: String,
     pub job_id: Option<String>,
+    /// The job's row still exists. `false` means "A deleted job".
     pub job_exists: bool,
+    /// The job's title now (not as it was at the run). `None` when the job is
+    /// gone or its title is blank.
     pub job_name: Option<String>,
+    /// The job's own session, for Open session. `None` when the job or its
+    /// session is gone.
     pub job_session_id: Option<String>,
+    /// The id of the run's own-session message to scroll to
+    /// (`chat_messages_local.oc_message_id` of the report row).
     pub anchor_message_id: Option<String>,
+    /// That message exists in the job's own session. `false` means Open
+    /// session opens the session at its end.
     pub anchor_exists: bool,
+    /// A consent request for THIS run is still pending (§41.9), not the job.
     pub needs_ok: bool,
 }
 
-pub(crate) fn read_job_receipts(_conn: &rusqlite::Connection, _thread_id: &str) -> Result<Vec<JobReceiptFields>, String> {
-    Ok(Vec::new())
+/// #810: the receipt fields for every report row of a thread, oldest first.
+/// One read, all live: the job's name and session come from `agent_jobs` and
+/// `chat_sessions` as they are now, `anchor_exists` looks for the run's own
+/// message in the job's own session, and `needs_ok` asks for a pending
+/// consent request for THIS run (`run_id`), not for the job. A deleted job
+/// leaves its report row, so every job field is a LEFT JOIN and reads as
+/// missing. Only rows with a run id count; an old report bubble has none.
+pub(crate) fn read_job_receipts(conn: &rusqlite::Connection, thread_id: &str) -> Result<Vec<JobReceiptFields>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.job_run_id, m.job_run_outcome, m.job_id, j.id, j.title, s.id, m.oc_message_id, \
+                (s.id IS NOT NULL AND EXISTS(SELECT 1 FROM chat_messages_local a WHERE a.thread_id = j.session_id AND a.id = m.oc_message_id)), \
+                EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.run_id = m.job_run_id AND cr.resolved_at IS NULL) \
+         FROM chat_messages_local m \
+         LEFT JOIN agent_jobs j ON j.id = m.job_id \
+         LEFT JOIN chat_sessions s ON s.id = j.session_id \
+         WHERE m.thread_id = ?1 AND m.job_run_id IS NOT NULL \
+         ORDER BY m.created_at, m.rowid",
+    )?;
+    let rows = stmt.query_map(params![thread_id], |r| {
+        let job_row_id: Option<String> = r.get(4)?;
+        let title: Option<String> = r.get(5)?;
+        Ok(JobReceiptFields {
+            message_id: r.get(0)?,
+            job_run_id: r.get(1)?,
+            job_run_outcome: r.get(2)?,
+            job_id: r.get(3)?,
+            job_exists: job_row_id.is_some(),
+            job_name: title.filter(|t| !t.trim().is_empty()),
+            job_session_id: r.get(6)?,
+            anchor_message_id: r.get(7)?,
+            anchor_exists: r.get(8)?,
+            needs_ok: r.get(9)?,
+        })
+    })?;
+    rows.collect()
 }
 
+/// The one line a failed receipt read returns. NOT yet approved by Matt (#810
+/// PR B2 says so); nothing draws it until PR 2.
+const JOB_RECEIPTS_READ_FAILED_TEXT: &str = "Pane could not read the job receipts.";
+
 #[tauri::command]
-pub fn get_job_receipts(_thread_id: String, _db: State<DbState>) -> Result<Vec<JobReceiptFields>, String> {
-    Ok(Vec::new())
+pub fn get_job_receipts(thread_id: String, db: State<DbState>) -> Result<Vec<JobReceiptFields>, String> {
+    eprintln!("[JOB-RECEIPT] get_job_receipts called");
+    // The caller gets one fixed sentence. The log gets a class label only:
+    // no thread id, job id, lock text, or driver text.
+    let conn = db.0.lock().map_err(|_| {
+        eprintln!("[JOB-RECEIPT] read failed: database lock unavailable");
+        JOB_RECEIPTS_READ_FAILED_TEXT.to_string()
+    })?;
+    read_job_receipts(&conn, &thread_id).map_err(|_| {
+        eprintln!("[JOB-RECEIPT] read failed: database query error");
+        JOB_RECEIPTS_READ_FAILED_TEXT.to_string()
+    })
 }
 
 /// §36.3.8 (#3050 PR 8): the Home Scheduled panel's one query — every job
