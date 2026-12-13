@@ -123,7 +123,7 @@ The invariant both mechanisms serve: **`get_active_session(surface)` never retur
 
 Same model, different surface key. Home is `project_id='workspace'` — it gets New Chat and the session list exactly as projects do. The ChatPanel guard hiding New Thread for `'workspace'` and `'__global__'` (`ChatPanel.svelte:482`, live-verified) and `reset_chat_thread`'s project-only contract are superseded (§30.8).
 
-(#799, §42.9, DRAFT, not built: on Home the session list's control moves from the drawer into the composer as a switcher that shows each session's captain. The model, the commands, and the project surface are unchanged.)
+(#799, §42.8, DRAFT, not built: sessions become one list grouped by project, plus a group called Home, shown in a switcher inside the composer on every page. The group and the captain are chosen at creation and fixed. Navigation no longer changes the open session (§42.2). Job sessions stay out of the list.)
 
 **Settings hosts no sessions and no chat (#2536, 2026-08-16).** `'__global__'` — never a recognized spec surface — is retired as a chat surface key: ChatPanel does not mount in Settings, and no session may carry `project_id = '__global__'`. The runtime surface set is closed at two: Project (UUID) and Home (`'workspace'`). Any legacy `'__global__'` sessions/messages are handled by the #2536 build (hidden under Home per the `'__recovered__'` precedent, or confirmed-empty — implementer-verify which state exists). No per-folder sessions: folder views show the parent project's active session; folder context is prompt injection only (locked).
 

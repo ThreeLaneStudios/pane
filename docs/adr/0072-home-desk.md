@@ -1,4 +1,4 @@
-# ADR-0072: Home shows views on the Desk, a panel beside the chat; the agent picks from a declared list and Pane draws the view
+# ADR-0072: One chat and one Desk; the main region is the Desk, and the chat keeps its session while the Desk changes
 
 **Status:** Proposed (Matt, 2026-12-12)
 **Date:** 2026-12-12
@@ -8,64 +8,75 @@
 
 ## Context
 
-Matt wants Home to become the place where he works with his agents: ask for something in the chat and see it beside the chat, without leaving Home. His examples: "show me my task list for today" and "show me the X project kanban". It should also look good, with a short animation as a view arrives and leaves.
+Matt wants to work with his agents in one conversation: ask for something in the chat and see it beside the chat. His examples: "show me my task list for today" and "show me the X project kanban". It should also look good, with a short animation as a view arrives.
 
-Today an agent can only move the whole window. `navigate`, `show_view`, and the `navigate_*` family each replace the page (§4.8.3), so asking from Home takes the user off Home and the chat becomes the right-hand sidebar. There is no panel on Home, no list of views a tool can choose from, and no view of what is due today outside a block inside a note. One of those tools, `navigate_kanban`, reports success and does nothing (#800).
+Today the chat belongs to the page. Each project has its own chat sessions, Home has its own, and every navigation switches the session to the page it lands on. An agent asked from Home to show something can only move the whole window, which also swaps the conversation. One of the tools for that, `navigate_kanban`, reports success and does nothing (#800).
+
+An earlier draft of this ADR (and §42 v2) added a view panel to Home only, opened by a new tool. While reviewing it, Matt worked through what Home and project sessions are for: everything lives in projects; a project session becomes an expert through its project's memory; a Home session can work everywhere. That made the Home-only panel an interim, and he ruled that the interim is not built: "If we know where we're going, we make it happen."
 
 Two earlier rulings bound the answer. #3043: the agent can open only screens a user can open. #3044: every chat message goes to the real agent, and chat is not a second command parser.
 
-If we did not decide: each new "show me" request would add another full-page navigation tool, Home would stay a chat that sends the user away, and Extensions (the Dev board, the ledger) would each invent their own way to appear.
+If we did not decide: Home would stay a chat that sends the user away, each project would keep a separate conversation that cannot look at anything else, and Extensions would each invent their own way to appear.
 
 ## Decision
 
-1. **Home gets the Desk, a panel to the right of the chat.** The Cabinet is where things are kept; the Desk is where the thing being worked on sits. Home only. A project page already has its content beside the chat. The left menu and every existing page are unchanged.
-2. **One read-only tool opens a view.** The agent calls `show_on_desk` with the name of a view and that view's parameters. Pane draws the view from local data. The model never writes interface code, and no model is involved in drawing.
-3. **Views come from a declared list.** One list in Rust (the tool's schema) and one in TypeScript (the components), pinned to each other by a test, the same pattern as `SHOW_VIEW_SCREENS`. The first list is `due_today`, `project_cards`, and `note` (a sheet is a note of type sheet). Adding a view means adding one entry on each side and one component. Extensions add views the same way.
-4. **Only what a user can already open.** Each view names the existing user-reachable place it shows: the Due Today block, a project's board, and the note or sheet editor. A view with no such place cannot be added. This is #3043 applied to the Desk.
-5. **One view at a time.** It stays open until the user closes it or another view replaces it. If one reply asks for more than one view, the first is shown, the tool result for the others says so, and Pane tells the user in one line that only one view shows at a time.
-6. **Views are live and editable, by the user and by agents.** A view reads and writes the same data through the same commands as the place it shows. There is no copy and no second write path. Ticking an item in `due_today` marks the real task or task-list item done. Agents change things with their existing tools, and the view updates.
-7. **Nothing lives in Home.** The Desk is a window onto a note, sheet, or project that lives in a project. When the user asks from Home for something new and names no project, the agent asks which project to use or offers to create one. The existing refusal to save into Home stays.
-8. **A note the agent creates from Home opens on the Desk.** Today Pane navigates to a note an agent creates, which takes the user off Home. On Home that jump is replaced: the new note or sheet opens on the Desk and the user stays. A project chat keeps opening the new note in the project. A sheet is treated exactly as a note in both places. Edits to an existing note do not open the Desk.
-9. **The agent knows what is open.** Each Home chat message carries the Desk's current view, so "mark the second one done" or "tighten that intro" refers to what the user is looking at.
-10. **No fallback and no new buttons.** A model that cannot call tools cannot open a view. There is no typed command (#3044 stands) and no button row.
-11. **Taint and background jobs.** `show_on_desk` is a reads tool: it is allowed after a turn has read untrusted content and it is never in `MUTATE_EXISTING_TOOLS`. In a background job it does nothing and says so, like the navigation tools, and decision 8 does not apply.
-12. **History keeps a chip, not a snapshot.** Each reply that opened a view shows a chip under it. Clicking it opens the view again, live. If the note or project is gone, the chip says so. The chip is derived from the saved tool call, so no table changes.
-13. **Home's layout changes to make room.** The Sessions column leaves Home and becomes a switcher inside the composer that shows each session's captain. The Jobs panel can be collapsed to a strip and expanded again by the user. Expanded, it pushes the chat and the Desk over, like the pinned menu, and never draws over them. It collapses by itself when a view opens and returns to the user's last choice when the view closes. Project chats keep their own session control.
-14. **Motion is plain CSS.** The Desk slides in from the right and fades in, with a brief teal edge that fades. Closing reverses it. With reduced motion on, there is no animation.
+1. **One chat, in one place, on every page except Settings.** It keeps its session while what is beside it changes.
+2. **The Desk is the app's existing main region.** The Cabinet is where things are kept; the Desk is where the thing being worked on sits. No second panel is built, so the board, notes, sheets, and project settings are not re-hosted.
+3. **Clicking and asking do the same thing.** Clicking a project in the left menu opens it on the Desk, exactly as asking an agent does. Neither changes the session.
+4. **A project on the Desk is its board, and folders are tabs that narrow it.** The old two-column folder view is retired in the same sprint.
+5. **A note or sheet fills the Desk by itself**, however it was opened. Its Board control always returns to the note's own project board.
+6. **Sessions are one list grouped by project, plus Home.** The group and the captain are chosen at creation and fixed. Hide is the only tidy-up action. Job sessions stay out of the list and are opened from Jobs.
+7. **Write limits stay, and follow the session.** Any session reads and shows anything. An agent changes things only in its session's project. A Home session changes things anywhere and can create projects. The user can always edit by hand.
+8. **Context follows the session, with the Desk as a second input.** A project session gets its own project's brief, pinned notes, and memory. A Home session gets those for the project on the Desk, for that message.
+9. **There is no Home memory.** A Home session's facts are stamped with the project on the Desk when the message is sent, and otherwise go to the agent's own memory. The router is unchanged.
+10. **The agent's view tools are the existing navigation tools**, pointed at the board and the note view, plus one new reads tool for what is due today. Three tools that do nothing or point at removed screens are retired: `navigate_kanban`, `set_filter`, and `navigate_calendar`.
+11. **Only what a user can already open.** The one named exception is the due-today view, which shows what the Due Today block already shows inside a note.
+12. **No fallback and no new buttons.** A model that cannot call tools does not get the agent side of this. Clicking still works for everyone.
+13. **Layout.** Chat on the left and Desk on the right by default, with a setting to swap. One divider resizes both. Below its minimum the chat snaps shut to a strip. The chat is never drawn over the Desk.
+14. **Jobs moves into the left menu**, under Home, and opens as a column that pushes. Opening a job switches the chat and leaves the Desk alone.
+15. **The Calendar page is removed.** Due dates stay.
+16. **History keeps a chip, not a snapshot.** A reply that opened something shows a chip that opens it again, live.
+17. **Motion is plain CSS**, and off with reduced motion.
 
 ## Consequences
 
 ### Positive
-- Home becomes a working surface. The user stays in the conversation while looking at, and editing, what the conversation is about.
-- One mechanism for every future view. The Dev board, the ledger, generated images, and job results use the same Desk and the same list.
-- Showing a view costs a few dozen tokens whatever its size, because Pane draws it.
-- No new data, no migration, and no new write path.
+- One conversation can look at, and work on, anything, without losing its thread.
+- A user who likes working from Home never has to leave it, and a user who likes project sessions keeps them. Both are the same mechanism.
+- No view is re-hosted. The board and the editor stay mounted where they are today, which avoids the board's save and remount history (#2050, #2929, #2951).
+- Three dead or doomed agent tools go, and #800 is closed by removal.
+- One mechanism for future views: the Dev board, the ledger, generated images, and job results use the same Desk and the same declared list.
 
 ### Negative
-- A second way for an agent to put something on screen now exists beside full-page navigation. The agent's instructions must say which to use: the Desk on Home, navigation elsewhere.
-- Home loses the always-visible Sessions column. Switching sessions takes one more click.
-- The note view shares the editor's single active-note slot, so the Desk and a project page cannot both edit a note at once. On Home this cannot happen, which is one reason the Desk is Home only.
-- Models that cannot call tools get nothing from this feature.
+- It is a large change: 32 pull requests in Kitteh's scope, touching every message, every navigation, and every way a note opens.
+- The board loses its side-by-side editor. Reading a card and seeing the board at once now takes the Board control.
+- The always-visible Sessions column on Home goes. Switching sessions takes one more click.
+- The Calendar page goes.
+- Models that cannot call tools get the layout and the clicking, and nothing from the agent side.
 
 ### Risks
-- **Steering by untrusted content.** A turn that read untrusted content can still choose which view opens and with which parameters. It is display only: no data changes and nothing leaves the machine. Same class as the accepted reads residual in §41.
-- **A new note replacing the current view could surprise.** It happens only on a create in a Home chat turn the user started, never in a background job, and it is less of a jump than today's navigation away from Home.
-- **The Kanban refresh history.** The project's board has a record of save and remount loops (#2050, #2929, #2951). `project_cards` is a new, simpler list over the same data and does not mount the board component, to stay clear of it.
-- **Layout at small widths.** Home already has special rules below 900px and for a pinned menu (#771, C65). The Desk must hold to them. Proven by Matt's live look, since jsdom has no layout.
+- **The write limit keys off the page today.** With one chat the page and the session can differ. If navigation stopped switching sessions before the limit moved to the session, a project session looking at Home would briefly get write-anywhere. The build order puts the rekey first.
+- **A migration on the memory path.** The Desk stamp is a new nullable column on the local chat message table. It must never be written to the message's own project, or Home conversations would leak into a project's chat reads.
+- **Every note-open path moves** when the old folder view is retired. The view they move to already exists and already opens any note by id, which is why this route was chosen over opening notes in the board's panel.
+- **Steering by untrusted content.** A turn that read untrusted content can still choose what the Desk shows. It is display only: no data changes and nothing leaves the machine. Same class as the accepted reads residual in §41.
+- **Layout at small widths.** No jsdom layout, visual baselines, and the #771, C64, and C65 history. Proven by Matt's live look.
 
 ## Alternatives Considered
 
-- **Extend full-page navigation** (add a today filter to All Tasks, fix `navigate_kanban`). About a third of the work, but the user still leaves Home and nothing surfaces. Rejected: it does not deliver the ask.
-- **Mount the real Kanban board on the Desk.** Rejected for now by Matt: the board's content is what matters, a card list shows it, and the board component is tied to its page and to the refresh history above. A full board on Home can come later.
-- **Let the agent write the view** (generated HTML, as chat products do). Rejected: it runs model-written code inside Pane, costs tokens in proportion to the view, and cannot be edited as real Pane data.
-- **A typed command or a row of buttons for models without tools.** Rejected by Matt: it reopens what #3044 removed, and nothing that a user cannot already open is being built.
-- **Accept and reject for agent edits.** Dropped by Matt: the Desk and the project show the same note, and agent edits are already live.
-- **Do nothing.** Home stays a chat with a Jobs list, and each "show me" keeps sending the user away.
+- **A view panel on Home only, opened by a new tool** (this ADR's first draft, §42 v2). Rejected by Matt as an interim: it would be built and then replaced.
+- **A second panel beside the main region.** Rejected on Kitteh's source read: it would re-host the board and the folder view, which are tied to page state, and that is exactly the remount hazard. The main region already is the Desk.
+- **Keep the folder view and open notes in the board's side panel.** Rejected by Matt: he dislikes the two-column folder view, and a note should fill the Desk.
+- **A history Back on an open note.** Rejected by Matt for a Board control that always does the same thing.
+- **A Home memory.** Not a thing: only the agent's memory and project memory exist.
+- **Extend full-page navigation only** (fix `navigate_kanban`, add a today filter). Rejected: the conversation still moves with the page.
+- **Let the agent write the view** (generated HTML). Rejected: it runs model-written code inside Pane, costs tokens in proportion to the view, and is not real Pane data.
+- **A typed command or a row of buttons for models without tools.** Rejected by Matt: it reopens what #3044 removed.
+- **Accept and reject for agent edits.** Dropped by Matt: agent edits are already live.
 
 ## References
 
-- Tracking issue: #799. Kitteh's source read and scope: first comment on #799.
-- Related issues: #800 (`navigate_kanban` does nothing), #890 (Desk zoom, later), #3043, #3044, #771.
-- Spec section: §42 (`docs/spec/home-views.md`), with amendments to §4.8.3, `ui-layout.md`, §30.3, §36.5.3, and §41.
-- Design: `docs/design/home/home-views-design.html` (approved 2026-12-12).
+- Tracking issue: #799. Kitteh's source reads and scopes: the v3, v3.1, and v3.2 comments on #799.
+- Related issues: #800 (`navigate_kanban` does nothing), #890 (Desk zoom, later), #894 (list view, later), #3043, #3044, #771.
+- Spec section: §42 (`docs/spec/home-views.md`), with amendments to §4.8.3, `ui-layout.md`, §30.3, §36.3.8, §36.5.3, `memory-pipeline.md` §5, and §41.
+- Design: `docs/design/home/home-views-design.html` (frames A to K).
 - Related ADRs: ADR-0064, ADR-0068, ADR-0071.

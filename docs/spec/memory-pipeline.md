@@ -286,6 +286,8 @@ There is no fallback to `simple_tier_model`. There is no fallback to primary `mo
 
 **Why no fallback.** Phase 1 product decision (2026-05-19): extraction is core but its cost profile is sensitive (12K-token system prompt; Opus ~$0.18/call vs Haiku ~$0.01/call). Silently falling back from a misconfigured `extraction_model` to `simple_tier_model` or primary `model` masks the configuration intent and risks running extraction on whatever the primary happens to be — exactly the failure mode the amendment is closing. Customers who want extraction must opt in explicitly during onboarding or Settings; customers who don't opt in pay $0 for extraction.
 
+(#799, §42.10, DRAFT, not built: the router in §5.5 is unchanged. What changes is its input for a Home session: the project that was on the Desk when the message was sent is stored on the message row, and the worker passes it as the project when the row's own project is Home. With nothing on the Desk, facts go to the agent's memory as today. Save to Memory by hand uses the same stored value.)
+
 ### 5.5 Router, End-of-Day Agent, and Consolidator
 > **Status:** PARTIAL — Three-writer split per ADR-0010: Router (§5.5.1) BUILT v0.65.1 (#796 fix: project routing was broken since first commit, now fixed), End-of-Day Agent (§5.5.2) BUILT (narrative header; dedup pending #799), Consolidator (§5.5.3) BUILT v0.63.0 (#795 path fix in v0.65.0).
 
