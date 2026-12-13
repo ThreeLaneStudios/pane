@@ -1,6 +1,6 @@
 /** #810 PR 2: the receipt's one-line helper (spec 36.8.1). Pure, no DOM. */
 import { describe, it, expect } from 'vitest';
-import { receiptLine, firstSentence, RECEIPT_FAILED_LINE, RECEIPT_COULD_NOT_START_LINE } from './jobReceipt';
+import { receiptLine, receiptStatusWord, firstSentence, RECEIPT_FAILED_LINE, RECEIPT_COULD_NOT_START_LINE } from './jobReceipt';
 
 const HEADER = '**Agent** (job 1234) reported:\n\n';
 
@@ -27,5 +27,19 @@ describe('receipt_line_is_first_sentence_cut_to_120_plain', () => {
     expect(receiptLine('could_not_start', false, 'whatever')).toBe(RECEIPT_COULD_NOT_START_LINE);
     expect(RECEIPT_FAILED_LINE).toBe('This run failed. Open the session to see why.');
     expect(RECEIPT_COULD_NOT_START_LINE).toBe('Pane could not start this job, so it did not run.');
+  });
+
+  it('shows no line for a failed run that needs an OK, and keeps the fixed lines when it does not', () => {
+    expect(receiptLine('failed', true, HEADER + 'provider error')).toBeNull();
+    expect(receiptLine('stopped', true, HEADER + 'Partial.')).toBeNull();
+    expect(receiptLine('failed', false, HEADER + 'provider error')).toBe(RECEIPT_FAILED_LINE);
+    expect(receiptLine('finished', false, HEADER + 'Found it.')).toBe('Found it.');
+  });
+
+  it('keeps the could-not-start line even with needs_ok, because that status word never says Needs your OK', () => {
+    // A could_not_start run never ran, so no consent request can name it; the
+    // line follows the word: where the word is "Needs your OK", no line.
+    expect(receiptStatusWord('could_not_start', true)).toBe('Could not start');
+    expect(receiptLine('could_not_start', true, 'x')).toBe(RECEIPT_COULD_NOT_START_LINE);
   });
 });

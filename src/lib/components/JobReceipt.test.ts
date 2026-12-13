@@ -50,6 +50,13 @@ describe('JobReceipt', () => {
     expect(queryByRole('button', { name: 'Open session' })).not.toBeNull();
   });
 
+  it('receipt_failed_and_needs_ok_shows_needs_your_ok_and_no_line', () => {
+    const { container } = draw({ job_run_outcome: 'failed', needs_ok: true }, HEADER + 'provider error');
+    expect(container.textContent).toContain('Needs your OK');
+    expect(container.querySelector('.job-receipt-line')).toBeNull();
+    expect(container.textContent).not.toContain('This run failed');
+  });
+
   it('receipt_could_not_start_shows_fixed_line_and_no_open_session', () => {
     const { container, queryByRole } = draw({ job_run_outcome: 'could_not_start', anchor_exists: false, anchor_message_id: 'job-run-run-1' }, 'Pane could not start this job, so it did not run.');
     expect(container.textContent).toContain('Pane could not start this job, so it did not run.');
