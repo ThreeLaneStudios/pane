@@ -838,6 +838,42 @@
     if (receiptReadKey) untrack(() => { void refreshReceipts(); });
   });
 
+  // #934 (spec 36.8.1): a wake job's brief row is not drawn in the chat it ran
+  // in. Which rows those are is read from the job's kind in the database
+  // (`get_wake_brief_rows`); nothing here reads a row's text. The row is never
+  // removed from `messages`, so history is untouched, and a failed read draws
+  // every brief row as before. The next change in the chat's brief rows reads
+  // again. A brief row is not drawn until a read that covered it has settled
+  // (`wakeBriefChecked`), so a wake row never flashes before it is hidden.
+  let wakeBriefIds: Set<string> = $state(new Set());
+  let wakeBriefChecked: Set<string> = $state(new Set());
+  let wakeBriefReadSeq = 0;
+  let briefRows = $derived(visibleMessages.filter(m => m.job_id && m.synthetic && m.role === 'user'));
+  let wakeBriefReadKey = $derived(
+    briefRows.length ? `${briefRows[0].thread_id}|${briefRows.map(m => m.id).join(',')}` : ''
+  );
+
+  async function refreshWakeBriefs() {
+    const threadId = briefRows[0]?.thread_id;
+    if (!threadId) return;
+    const seq = ++wakeBriefReadSeq;
+    const covered = briefRows.map(m => m.id);
+    let next: Set<string> = new Set();
+    try {
+      next = new Set(await api.getWakeBriefRows(threadId));
+    } catch {
+      console.warn('[WAKE-BRIEF] read failed: drawing brief rows as before');
+    }
+    if (seq === wakeBriefReadSeq) {
+      wakeBriefIds = next;
+      wakeBriefChecked = new Set([...wakeBriefChecked, ...covered]);
+    }
+  }
+
+  $effect(() => {
+    if (wakeBriefReadKey) untrack(() => { void refreshWakeBriefs(); });
+  });
+
   // Open session (JobReceipt) records where the job's session should land.
   // The anchor is kept until that session's messages are on screen (the
   // `messages` prop holds a message of that thread), then used once: scroll to
@@ -1163,6 +1199,10 @@
             <span class="schedule-chip-icon">⏱</span>
             <span class="schedule-chip-text">{chipDisplayText(message.content, jobStatuses[message.job_id as string], receiptJobIds.has(message.job_id as string))}</span>
           </div>
+        {:else if message.job_id && message.synthetic && message.role === 'user' && (wakeBriefIds.has(message.id) || !wakeBriefChecked.has(message.id))}
+          <!-- #934: a wake job's brief row is not drawn (spec 36.8.1). It stays
+               in `messages`. A brief row is also not drawn until the read that
+               tells wake rows apart has settled, so none flashes first. -->
         {:else if message.job_id && message.synthetic && message.role === 'user'}
           <!-- C32 (#3128): the job/wake dispatch BRIEF — written by
                `insert_job_brief_message` with role='user', synthetic=1,
@@ -1203,7 +1243,7 @@
                   onclick={() => onBackClick?.()}
                   title="Back (⌘[)"
                   aria-label="Back to previous session"
-                >←</button>
+                ><span class="job-brief-back-arrow" aria-hidden="true">←</span><span class="job-brief-back-text">Back</span></button>
               {/if}
               Job brief
             </span>
@@ -1667,23 +1707,27 @@
 
   /* #3155 C49b: the one-deep back button, moved from its old floating
      position (`.job-session-back-button`, deleted) to the left edge of
-     the job-brief strip's own label. Deliberately NOT uppercase/
-     letter-spaced like the label text next to it — it's a glyph, not a
-     word. */
+     the job-brief strip's own label. #934: it reads "Back" next to a teal
+     arrow, the same teal link look as Open session. Deliberately NOT
+     uppercase/letter-spaced like the label text next to it. */
   .job-brief-back-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     background: none;
     border: none;
     padding: 0;
     margin: 0;
-    color: inherit;
+    color: var(--accent);
     font-size: 12px;
+    font-weight: 500;
     line-height: 1;
     cursor: pointer;
     text-transform: none;
     letter-spacing: normal;
   }
   .job-brief-back-button:hover {
-    color: var(--fg-2, #C8C8CC);
+    color: var(--accent-hover);
   }
 
   .job-brief-text {

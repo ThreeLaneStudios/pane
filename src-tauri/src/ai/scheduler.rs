@@ -5149,6 +5149,42 @@ pub fn get_job_receipts(thread_id: String, db: State<DbState>) -> Result<Vec<Job
     })
 }
 
+/// #934 (spec 36.8.1): the ids of a chat's wake brief rows, so the chat does
+/// not draw them. A wake job's brief is the finished job's whole reply, and
+/// the chat it ran in already shows that reply. The decision is the job's
+/// kind (`agent_jobs.kind = 'wake'`), never the row's text. Only ids are
+/// read, nothing is changed, and the row stays in the chat's history. A brief
+/// row whose job is gone is not returned (the inner join), so it is drawn as
+/// before.
+pub(crate) fn read_wake_brief_rows(conn: &rusqlite::Connection, thread_id: &str) -> Result<Vec<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id FROM chat_messages_local m \
+         JOIN agent_jobs j ON j.id = m.job_id \
+         WHERE m.thread_id = ?1 AND m.synthetic = 1 AND j.kind = 'wake' \
+         ORDER BY m.created_at, m.rowid",
+    )?;
+    let rows = stmt.query_map(params![thread_id], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// The one line a failed wake brief read returns. It is not drawn: the chat
+/// draws every brief row as before when the read fails.
+const WAKE_BRIEF_ROWS_READ_FAILED_TEXT: &str = "Pane couldn't load this chat. Try again in a moment.";
+
+#[tauri::command]
+pub fn get_wake_brief_rows(thread_id: String, db: State<DbState>) -> Result<Vec<String>, String> {
+    eprintln!("[WAKE-BRIEF] get_wake_brief_rows called");
+    // The caller gets one fixed sentence. The log gets a class label only.
+    let conn = db.0.lock().map_err(|_| {
+        eprintln!("[WAKE-BRIEF] read failed: database lock unavailable");
+        WAKE_BRIEF_ROWS_READ_FAILED_TEXT.to_string()
+    })?;
+    read_wake_brief_rows(&conn, &thread_id).map_err(|_| {
+        eprintln!("[WAKE-BRIEF] read failed: database query error");
+        WAKE_BRIEF_ROWS_READ_FAILED_TEXT.to_string()
+    })
+}
+
 /// §36.3.8 (#3050 PR 8): the Home Scheduled panel's one query — every job
 /// except spawns, across every project, for a Svelte component to
 /// `invoke()` directly. Deliberately NOT a reuse of `list_jobs`
@@ -16426,6 +16462,101 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         let err = receipts_via_command_810(&app, "any-thread").expect_err("a poisoned lock must fail the read");
         assert_eq!(err, "Pane couldn't load this job's result. Try again in a moment.");
     }
+
+    // ─── #934: a wake job's brief row is not drawn ───
+
+    fn wake_rows_via_command_934(app: &tauri::App<tauri::test::MockRuntime>, thread: &str) -> Result<Vec<String>, String> {
+        get_wake_brief_rows(thread.to_string(), app.state::<DbState>())
+    }
+
+    fn brief_row_id_934(conn: &Connection, job_id: &str) -> String {
+        conn.query_row("SELECT id FROM chat_messages_local WHERE job_id = ?1 AND synthetic = 1", params![job_id], |r| r.get(0)).unwrap()
+    }
+
+    /// A wake job's brief row is returned, and only that. A job's own session
+    /// brief (`once`), a plain row, a non-synthetic report row of a wake job,
+    /// and a brief row whose job is gone are not. The decision is the job's
+    /// kind: the wake brief text here does not look like a wake brief.
+    /// Mutation: drop the `kind = 'wake'` test and the once brief is returned.
+    #[test]
+    fn wake_brief_rows_returns_only_synthetic_rows_of_wake_jobs_934() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let parent = create_job_810(&conn, "once", "Parent", None, Some(&origin));
+        let wake = create_wake_job(&conn, &origin, "workspace", "captain-810", "plain words, no marker", &parent, &parent, 1).unwrap();
+        insert_job_brief_message(&conn, &origin, "workspace", "plain words, no marker", &wake).unwrap();
+        let wake_row = brief_row_id_934(&conn, &wake);
+        let job_session: String = conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", params![parent], |r| r.get(0)).unwrap();
+        insert_job_brief_message(&conn, &job_session, "workspace", "[Job 'x' finished: done]\n\nlooks like a wake brief", &parent).unwrap();
+        insert_job_brief_message(&conn, &origin, "workspace", "a once brief in the same chat", &parent).unwrap();
+        conn.execute("INSERT INTO chat_messages_local (id, project_id, thread_id, role, content) VALUES ('plain-934', 'workspace', ?1, 'user', 'hi')", params![origin]).unwrap();
+        conn.execute("INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, job_id, model) VALUES ('report-934', 'workspace', ?1, 'assistant', 'report', ?2, 'm')", params![origin, wake]).unwrap();
+
+        let app = receipt_app_810(conn);
+        assert_eq!(wake_rows_via_command_934(&app, &origin).unwrap(), vec![wake_row]);
+        assert!(wake_rows_via_command_934(&app, &job_session).unwrap().is_empty(), "a job's own session brief is not a wake brief");
+        assert!(wake_rows_via_command_934(&app, "no-such-thread").unwrap().is_empty());
+    }
+
+    /// A wake brief row whose job row is gone is not returned, so it is drawn
+    /// as before and nothing breaks.
+    #[test]
+    fn wake_brief_rows_skips_a_row_whose_job_is_gone_934() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let parent = create_job_810(&conn, "once", "Parent", None, Some(&origin));
+        let wake = create_wake_job(&conn, &origin, "workspace", "captain-810", "brief", &parent, &parent, 1).unwrap();
+        insert_job_brief_message(&conn, &origin, "workspace", "brief", &wake).unwrap();
+        conn.execute("DELETE FROM agent_jobs WHERE id = ?1", params![wake]).unwrap();
+        let app = receipt_app_810(conn);
+        assert!(wake_rows_via_command_934(&app, &origin).unwrap().is_empty());
+    }
+
+    /// The row is still in the chat and still the brief the wake job holds:
+    /// the read changes nothing in storage.
+    #[test]
+    fn wake_brief_rows_read_leaves_the_row_and_the_job_brief_untouched_934() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let parent = create_job_810(&conn, "once", "Parent", None, Some(&origin));
+        let wake = create_wake_job(&conn, &origin, "workspace", "captain-810", "the whole reply", &parent, &parent, 1).unwrap();
+        insert_job_brief_message(&conn, &origin, "workspace", "the whole reply", &wake).unwrap();
+        let app = receipt_app_810(conn);
+        assert_eq!(wake_rows_via_command_934(&app, &origin).unwrap().len(), 1);
+        let state = app.state::<DbState>();
+        let conn = state.0.lock().unwrap();
+        let (rows, content): (i64, String) = conn.query_row("SELECT COUNT(*), MAX(content) FROM chat_messages_local WHERE job_id = ?1 AND synthetic = 1", params![wake], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((rows, content.as_str()), (1, "the whole reply"));
+        let brief: String = conn.query_row("SELECT brief FROM agent_jobs WHERE id = ?1", params![wake], |r| r.get(0)).unwrap();
+        assert_eq!(brief, "the whole reply");
+    }
+
+    /// A failed query returns the one fixed sentence, with no table or driver
+    /// text.
+    #[test]
+    fn wake_brief_rows_query_failure_carries_no_internal_text_934() {
+        let conn = make_conn();
+        conn.execute_batch("DROP TABLE agent_jobs").unwrap();
+        let app = receipt_app_810(conn);
+        let err = wake_rows_via_command_934(&app, "any").expect_err("a missing table must fail the read");
+        assert_eq!(err, "Pane couldn't load this chat. Try again in a moment.");
+    }
+
+    /// A lock that cannot be taken returns the same sentence.
+    #[test]
+    fn wake_brief_rows_lock_failure_carries_no_internal_text_934() {
+        let app = receipt_app_810(make_conn());
+        let state = app.state::<DbState>();
+        std::thread::scope(|s| {
+            let _ = s.spawn(|| {
+                let _guard = state.0.lock().unwrap();
+                panic!("poison the lock");
+            }).join();
+        });
+        let err = wake_rows_via_command_934(&app, "any").expect_err("a poisoned lock must fail the read");
+        assert_eq!(err, "Pane couldn't load this chat. Try again in a moment.");
+    }
+
 
     // ─── #937: a re-run after Allow tells the model the OK was given ───
 

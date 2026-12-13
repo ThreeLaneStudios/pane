@@ -24,7 +24,9 @@
  * there is no deeper stack, matching the one-deep framing literally.
  */
 import { describe, it, expect, vi, beforeAll } from 'vitest';
-import { render } from '@testing-library/svelte/svelte5';
+import { render, waitFor } from '@testing-library/svelte/svelte5';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import ChatPanel from './ChatPanel.svelte';
 
 beforeAll(() => {
@@ -76,16 +78,18 @@ function baseProps(overrides: Record<string, any> = {}) {
 }
 
 describe('#3155 C49b — the one-deep back button, now attached to the job-brief strip', () => {
-  it('absent by default (showBackButton not supplied), even though a job-brief message is present', () => {
+  it('absent by default (showBackButton not supplied), even though a job-brief message is present', async () => {
     const { container } = render(ChatPanel, baseProps());
+    await waitFor(() => expect(container.querySelector('.job-brief')).not.toBeNull());
     expect(container.querySelector('.job-brief-back-button')).toBeNull();
     // The strip itself still renders — only the glyph is gated.
     expect(container.querySelector('.job-brief')).not.toBeNull();
   });
 
-  it('visible when showBackButton is true AND a job-brief message is present, and clicking it calls onBackClick', () => {
+  it('visible when showBackButton is true AND a job-brief message is present, and clicking it calls onBackClick', async () => {
     const onBackClick = vi.fn();
     const { container } = render(ChatPanel, baseProps({ showBackButton: true, onBackClick }));
+    await waitFor(() => expect(container.querySelector('.job-brief')).not.toBeNull());
 
     const button = container.querySelector('.job-brief-back-button') as HTMLButtonElement;
     expect(button, 'the back button must be in the DOM when showBackButton is true and a job-brief row exists').not.toBeNull();
@@ -107,5 +111,31 @@ describe('#3155 C49b — the one-deep back button, now attached to the job-brief
     const { container } = render(ChatPanel, baseProps({ showBackButton: true, messages: [] }));
     expect(container.querySelector('.job-brief-back-button')).toBeNull();
     expect(container.querySelector('.job-brief')).toBeNull();
+  });
+
+  // #934 (Matt's ruling 5): the control reads "Back" next to a teal arrow.
+  it('shows the word Back next to the arrow, with the same accessible name and hover hint', async () => {
+    const { container } = render(ChatPanel, baseProps({ showBackButton: true, onBackClick: vi.fn() }));
+    await waitFor(() => expect(container.querySelector('.job-brief')).not.toBeNull());
+    const button = container.querySelector('.job-brief-back-button') as HTMLButtonElement;
+    expect(button.tagName).toBe('BUTTON');
+    expect(button.getAttribute('type')).toBe('button');
+    expect(button.textContent).toContain('Back');
+    expect(button.querySelector('.job-brief-back-arrow')?.textContent).toBe('←');
+    expect(button.getAttribute('aria-label')).toBe('Back to previous session');
+    expect(button.getAttribute('aria-label')).toContain(button.querySelector('.job-brief-back-text')?.textContent ?? 'missing');
+    expect(button.getAttribute('title')).toBe('Back (⌘[)');
+  });
+
+  it('styles the control teal with the accent variables and no outline reset', () => {
+    const src = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
+    const rule = src.match(/\.job-brief-back-button\s*\{[^}]*\}/)?.[0] ?? '';
+    const hover = src.match(/\.job-brief-back-button:hover\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(rule).toContain('color: var(--accent)');
+    expect(rule).toMatch(/font-size:\s*12px/);
+    expect(rule).toMatch(/font-weight:\s*500/);
+    expect(rule).toContain('text-transform: none');
+    expect(hover).toContain('var(--accent-hover)');
+    expect(rule + hover).not.toMatch(/outline:\s*(none|0)/);
   });
 });
