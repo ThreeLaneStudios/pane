@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: a failed run that is waiting for your OK now shows only "Needs your OK" on its receipt, not the failed line as well. Open session on a receipt now lands on that run's reply even when the session takes a moment to load. (#810)
 - Jobs: a finished job now leaves one short receipt in the chat it was created from, with the job's name, how the run ended, one line of what it found, the time, and an Open session button, instead of the whole reply. A run waiting for your OK says so on its receipt, and the job's chip no longer repeats the done, failed, or needs-OK words. Older messages stay as they were. If a receipt cannot be loaded, the full reply shows as before and loads again later. (#810)
 - Jobs: when a scheduled job could not start, or its run ended unexpectedly, the chat it was created from now gets a short message saying so: "Pane could not start this job, so it did not run." or "The run ended unexpectedly before it finished." A job left running when Pane closed gets none. (#810)
 - internal: added the read command that returns a chat's job receipt fields, and the command the webview can call to add chat messages now refuses a message that carries a job run id or outcome. Nothing is drawn from them yet. (#810)

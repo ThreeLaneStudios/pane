@@ -54,10 +54,13 @@ describe('ChatPanel: Open session keeps its anchor until the session has loaded 
     await rerender(props([], SESS));
     await settle();
     expect(get(receiptAnchor)).not.toBeNull();
+    area(container).scrollTop = 0;
     await rerender(props(sessionMessages, SESS));
     await waitFor(() => expect(scrolled).toEqual(['own-1']));
     expect(get(receiptAnchor)).toBeNull();
-    expect(area(container).scrollTop).not.toBe(4321);
+    await settle();
+    expect(scrolled).toEqual(['own-1']);
+    expect(area(container).scrollTop).toBe(0); // no scroll to the end after it
   });
 
   it('scrolls to the anchored message when the messages are already loaded', async () => {
