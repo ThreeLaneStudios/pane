@@ -100,7 +100,7 @@ Out of this version, by ruling: All Tasks on the Desk, a full Kanban board on Ho
 - **In a project chat, nothing changes.** The new note opens in the project as it does today.
 - **Never in a proactive turn.** A background job that creates a note opens nothing on the Desk.
 - **A new note or sheet only (Matt, Dec 12).** Edits to an existing note do not open the Desk: the agent calls the tool when showing it helps.
-- UNKNOWN: whether `create_sheet` navigates anywhere today. The only auto-navigate step found in the chat loop is for `create_note`. The build's scope must confirm it, and must leave a sheet created in a project chat behaving as it does today.
+- **Notes and sheets are the same thing here (Matt, Dec 12).** Both are content containers, and a created sheet is treated exactly as a created note: on the Desk from Home, and opened in the project from a project chat. Today the chat loop's auto-navigate step exists for `create_note` only (`grep -n "Auto-navigate after" src-tauri/src/ai/chat.rs` finds one), so opening a newly created sheet from a project chat is new behavior that piece 2 adds.
 - **Where a new note goes.** Unchanged: `create_note` and `create_sheet` need a real project, and Home is refused. When the user names no project, the agent asks which project to use or offers to create one (only the Home agent can create projects). There is no Home inbox.
 - **What the agent is told.** Each message sent from a Home chat carries the Desk's current view in the request context: the view id and its parameters, and for a `note` view the same `noteId` and `noteTitle` fields a note page sends today. The context assembler names it in one line ("The user has <view> open on the Desk."). With no view open, nothing is added.
 
@@ -110,7 +110,7 @@ Out of this version, by ruling: All Tasks on the Desk, a full Kanban board on Ho
 - **Clicking a chip** opens that view again, live, through the same path as a fresh call. A chip is never a snapshot.
 - **Derived, not stored.** The chip is drawn from the reply's saved tool call (`show_on_desk` and its arguments, or the create call for an automatic open) and the view list. No column and no migration. It is drawn from Pane-controlled data, never from the reply's text, the rule the consent card set.
 - **If the target is gone** (a deleted note or project), the chip is dimmed, reads "No longer available", and does nothing.
-- OpenClaw replies: UNKNOWN whether a Pane tool call made in an OpenClaw turn is saved on the row the same way. The build's scope must confirm it from the ingest code, and if it is not, say what the chip does there.
+- **OpenClaw sessions.** Chips work there. A view can only be opened by a Pane tool call, an OpenClaw agent's Pane tool calls are dispatched in Pane's own loop, and the reply is saved with its tool calls by the same code for every provider (`ChatSidebar.svelte`'s `onDone` passes `toolCalls` to `saveAssistantMessage` with no provider condition). A message an OpenClaw agent sends by itself from its own side is ingested as text and carries no Pane tool call, so it never opened a view and has no chip. Read from the code, not run: the build's live test includes one OpenClaw session.
 
 ## 42.8 Home layout
 
