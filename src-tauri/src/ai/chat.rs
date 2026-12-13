@@ -7853,7 +7853,8 @@ mod connection_job_gate_tests_553_4a {
     const JG_ORIGIN_SESSION: &str = "test-session-job-origin";
     const ACTS_REFUSAL: &str = "Needs your OK: background jobs are not allowed to act on Linear yet.";
     // 4c-1 (#553, Matt's ruling 6): the tool's own name, not the prefixed pane name.
-    const DELETES_REFUSAL: &str = "Needs your OK: save_issue deletes on Linear.";
+    const DELETES_REFUSAL: &str =
+        "Needs your OK: save_issue can remove or overwrite things on Linear, so background jobs can't use it.";
 
     fn jg_test_message(text: &str) -> ChatMessage {
         ChatMessage {
@@ -8439,7 +8440,7 @@ mod connection_job_gate_tests_553_4a {
             openclaw: false,
         })
         .await;
-        assert_refused_before_network(&out, "Needs your OK: save_issue deletes on Linear.");
+        assert_refused_before_network(&out, DELETES_REFUSAL);
         assert!(
             !out.tool_results[0].contains(JG_PANE_NAME),
             "the refusal must not carry the prefixed pane name: {:?}",
@@ -8471,13 +8472,16 @@ mod connection_job_gate_tests_553_4a {
             },
         )
         .await;
-        let expected = format!("Needs your OK: saveb_issue{} deletes on Linear.", "z".repeat(53));
+        let expected = format!(
+            "Needs your OK: saveb_issue{} can remove or overwrite things on Linear, so background jobs can't use it.",
+            "z".repeat(53)
+        );
         assert_refused_before_network(&out, &expected);
     }
 
     /// #782 item 5: a service can name a tool with no allowed character, so
     /// the stored name is empty. The refusal then calls it "a tool" (the
-    /// card does too), not "Needs your OK:  deletes on Linear." with a double
+    /// card does too), not "Needs your OK:  can remove ..." with a double
     /// space. Through the real agent loop. Mutation: drop the fallback from
     /// `check_connection_job_gate`, this reddens.
     #[tokio::test]
@@ -8500,10 +8504,34 @@ mod connection_job_gate_tests_553_4a {
             },
         )
         .await;
-        assert_refused_before_network(&out, "Needs your OK: a tool deletes on Linear.");
+        assert_refused_before_network(
+            &out,
+            "Needs your OK: a tool can remove or overwrite things on Linear, so background jobs can't use it.",
+        );
     }
 
     // ── check_connection_job_gate (pure) ─────────────────────────────────
+
+    /// #935: nothing the model or the user reads for a `deletes` tool in a job
+    /// says the tool "deletes on" the service or "wants to delete", because a
+    /// service marks tools that only add or change things the same way. The
+    /// refusal also never tells the model to change the label (it cannot).
+    /// Mutation: restore the old refusal string and this reddens.
+    #[test]
+    fn the_deletes_job_path_never_says_deletes_on_or_wants_to_delete() {
+        let job = ToolPolicy::from_turn_origin(TurnOrigin::Job);
+        let refusal = match check_connection_job_gate(job, "deletes", false, "Linear", "save_issue") {
+            Err(("deletes_in_job", text)) => text,
+            other => panic!("a deletes tool must be refused in a job: {:?}", other),
+        };
+        let (bell_title, bell_body) =
+            crate::notifications::connection_consent_text("deletes_in_job", "Morning brief", "Linear").expect("a delete bell");
+        for text in [&refusal, &bell_title, &bell_body] {
+            let lower = text.to_lowercase();
+            assert!(!lower.contains("deletes on") && !lower.contains("wants to delete"), "old wording in {:?}", text);
+        }
+        assert!(!refusal.to_lowercase().contains("label"), "the model is not told to relabel: {:?}", refusal);
+    }
 
     #[test]
     fn job_gate_pure_job_turn_table() {
@@ -8658,7 +8686,7 @@ mod connection_job_gate_tests_553_4a {
     async fn jg_blocked_delete_call_rings_the_delete_bell() {
         let out = jg_run_with(jg_setup("deletes", 1, Some("run-4d-1")), jg_seed_job_and_sessions).await;
         assert_eq!(out.bells.len(), 1, "{:?}", out.bells);
-        assert_eq!(out.bells[0].1, "Morning brief wants to delete on Linear");
+        assert_eq!(out.bells[0].1, "Morning brief needs your OK");
         assert_eq!(out.bells[0].2, "Open the session to ask your agent for it");
         assert_eq!(out.bells[0].4.as_deref(), Some(JG_SESSION));
         assert!(!out.bells[0].2.contains(JG_TOOL_NAME));

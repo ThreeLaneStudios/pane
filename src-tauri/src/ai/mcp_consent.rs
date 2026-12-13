@@ -468,6 +468,8 @@ pub struct ConsentCard {
     /// is once, recurring, or heartbeat). The card shows the button only
     /// after Allow.
     pub can_run_again: bool,
+    /// Whether the job runs again on its own (#939 Part 3). Stub: always false.
+    pub repeats: bool,
     /// `None` when the connection was removed.
     pub connection_id: Option<String>,
     /// The connection's name, read live; `None` when it was removed.
@@ -581,6 +583,7 @@ pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCa
         job_title: job_title.filter(|t| !t.trim().is_empty()),
         job_kind,
         can_run_again,
+        repeats: false,
         connection_id,
         connection_name: connection_name.filter(|n| !n.trim().is_empty()),
         tool_name: sanitize_tool_name(tool_name.as_deref().unwrap_or("")),
@@ -1063,6 +1066,7 @@ mod tests {
                 job_title: Some("Morning brief".to_string()),
                 job_kind: Some("once".to_string()),
                 can_run_again: true,
+                repeats: false,
                 connection_id: Some("conn-linear".to_string()),
                 connection_name: Some("Linear".to_string()),
                 tool_name: "save_issue".to_string(),
@@ -1133,6 +1137,28 @@ mod tests {
         let card = consent_card_for(&conn, &orphan).unwrap();
         assert_eq!((card.job_title, card.job_kind, card.can_run_again), (None, None, false));
         assert_eq!((card.connection_id, card.connection_name), (None, None));
+    }
+
+    /// #939 Part 3: `repeats` is decided in Rust from the job's kind, true
+    /// for recurring and heartbeat only; a missing job never repeats.
+    /// Mutation: flip it for a `once` job and this reddens.
+    #[test]
+    fn consent_card_repeats_is_true_only_for_recurring_and_heartbeat_jobs() {
+        let conn = setup_db();
+        for (job, kind, want) in [
+            ("job-r", "recurring", true),
+            ("job-h", "heartbeat", true),
+            ("job-o", "once", false),
+            ("job-s", "spawn", false),
+            ("job-w", "wake", false),
+            ("job-m", "reminder", false),
+        ] {
+            seed_job(&conn, job, kind, "done", "A job");
+            let id = request(&conn, &format!("run-{}", job), job, "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+            assert_eq!(consent_card_for(&conn, &id).unwrap().repeats, want, "repeats for a {} job", kind);
+        }
+        let orphan = request(&conn, "run-gone", "job-gone", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        assert!(!consent_card_for(&conn, &orphan).unwrap().repeats, "a job that is gone never repeats");
     }
 
     /// Through the real command. Matt's ruling 2: Allow turns the switch on
@@ -1715,7 +1741,7 @@ mod tests {
         with_conn(&app, |c| {
             let bells = consent_bells(c);
             assert_eq!(bells.len(), 1);
-            assert_eq!(bells[0].1, "Morning brief wants to delete on Linear");
+            assert_eq!(bells[0].1, "Morning brief needs your OK");
             assert_eq!(bells[0].2, "Open the session to ask your agent for it");
             assert!(!bells[0].1.contains("delete_issue") && !bells[0].2.contains("delete_issue"));
         });

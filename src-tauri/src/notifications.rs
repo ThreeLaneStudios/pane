@@ -874,7 +874,8 @@ mod connection_consent_bell_tests_553_4d {
     #[test]
     fn the_delete_request_bell_has_its_own_words_and_no_allow() {
         let (title, body) = connection_consent_text("deletes_in_job", "Morning brief", "Linear").expect("a delete request has a bell");
-        assert_eq!(title, "Morning brief wants to delete on Linear");
+        assert_eq!(title, "Morning brief needs your OK");
+        assert!(!title.contains("delete") && !title.contains("Linear"), "the title names neither a delete nor the connection");
         assert_eq!(body, "Open the session to ask your agent for it");
         assert!(!title.contains("Allow") && !body.contains("Allow"), "a delete bell never says Allow");
     }
