@@ -865,26 +865,25 @@ fn redact_json_strings(value: serde_json::Value, secret_value: Option<&str>) -> 
 }
 
 /// The ONLY function in this codebase that reads a `DiscoveredTool` field
-/// out of a service's `tools/list` response. Its parameter is a bare
-/// `serde_json::Value`, deliberately — NOT `&rmcp::model::Tool` — because
-/// its one caller (`discover_with_rmcp_via`, below) only ever passes the
-/// output of `redact_json_strings`, never the original typed `t`. That
-/// original `t` goes out of scope the moment `redact_json_strings` is
-/// called; nothing in this function (or anything added to it later) can
-/// reach an unredacted string, because there is no unredacted value left
-/// to reach. A field added to `DiscoveredTool` in the future is read out
-/// of THIS SAME already-redacted `Value` — by construction, not by
-/// whoever adds the field remembering to also add a `redact_secret_value`
-/// call at the new call site, which is exactly the gap that produced this
-/// finding's residual in the first place (`description` got one, `input_
-/// schema` didn't).
+/// out of a service's `tools/list` response. Its parameter is a
+/// `RedactedTool`, deliberately, and not an `rmcp::model::Tool`. Only
+/// `tool_redaction::redact_tool` can build one, and it takes the tool by
+/// value, so by the time this function runs the tool as the service sent it
+/// has been consumed and cannot be named again. Reading a field of it, or
+/// passing it on, no longer compiles. A field added to `DiscoveredTool` in
+/// the future is read out of this same already-redacted value, and
+/// whoever adds it does not have to remember a `redact_secret_value` call
+/// at the new site, which is the gap that produced the original finding
+/// (`description` got one, `input_schema` did not).
 ///
 /// JSON key names below are rmcp's own `#[serde(rename_all = "camelCase")]`
-/// wire names for `Tool`/`ToolAnnotations` (`rmcp` 2.2.0, `model/tool.rs`),
-/// matched against that source directly, not guessed — `name`,
+/// wire names for `Tool` and `ToolAnnotations` (`model/tool.rs`): `name`,
 /// `description`, `inputSchema`, `annotations.readOnlyHint`,
-/// `annotations.destructiveHint`.
-fn discovered_tool_from_redacted_value(redacted: &serde_json::Value) -> DiscoveredTool {
+/// `annotations.destructiveHint`. The test
+/// `a_tool_has_exactly_the_fields_the_boundary_was_checked_against` goes red
+/// when an rmcp upgrade adds a field to either struct.
+fn discovered_tool_from_redacted_value(tool: &tool_redaction::RedactedTool) -> DiscoveredTool {
+    let redacted = tool.as_value();
     let remote_name = redacted.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let description = sanitize_description(redacted.get("description").and_then(|v| v.as_str()).unwrap_or(""));
     let input_schema = redacted.get("inputSchema").cloned().unwrap_or_else(|| serde_json::json!({}));
@@ -904,6 +903,26 @@ fn discovered_tool_from_redacted_value(redacted: &serde_json::Value) -> Discover
         input_schema,
         hinted_label: hint_to_label(read_only, destructive),
         content_hash,
+    }
+}
+
+/// The redaction boundary for a discovered tool (§41.4), by type. A
+/// `RedactedTool` has a private field, so nothing outside this module can build
+/// one, and `redact_tool` takes the service's tool by value: the unredacted
+/// tool is moved in and is gone when the call returns.
+mod tool_redaction {
+    pub(super) struct RedactedTool(serde_json::Value);
+
+    impl RedactedTool {
+        /// Read-only view of the copy in which every string is redacted.
+        pub(super) fn as_value(&self) -> &serde_json::Value {
+            &self.0
+        }
+    }
+
+    pub(super) fn redact_tool(t: rmcp::model::Tool, secret_value: Option<&str>) -> RedactedTool {
+        let whole = serde_json::to_value(&t).unwrap_or(serde_json::Value::Null);
+        RedactedTool(super::redact_json_strings(whole, secret_value))
     }
 }
 
@@ -953,27 +972,10 @@ pub(crate) async fn discover_with_rmcp_via(
 
     let discovered = tools
         .into_iter()
-        .map(|t| {
-            // Finding 2's residual (PR 2 fix session 3): `t` here is
-            // 100% service-supplied — EVERY field of it, not just the two
-            // (`description`, `input_schema`) a prior session happened to
-            // name and redact one at a time. Per-field redaction is the
-            // exact pattern that produced this residual: `description`
-            // got a `redact_secret_value` call, `input_schema` didn't,
-            // because nobody added a second call when a second field
-            // needed it. Fix: serialize the WHOLE `t` to one
-            // `serde_json::Value` and run ONE recursive pass over every
-            // string anywhere inside it — object keys, array elements,
-            // arbitrarily nested schema properties, `title`,
-            // `output_schema`, `annotations.title`, and whatever field
-            // rmcp's `#[non_exhaustive]` `Tool` gains next — BEFORE any
-            // field is read back out. See `discovered_tool_from_redacted_
-            // value`'s own doc comment for why a field added to
-            // `DiscoveredTool` later can't bypass this.
-            let whole = serde_json::to_value(&t).unwrap_or(serde_json::Value::Null);
-            let redacted = redact_json_strings(whole, bearer_key);
-            discovered_tool_from_redacted_value(&redacted)
-        })
+        // Every field of the service's tool is redacted in one pass inside
+        // `redact_tool`, which consumes the tool. Nothing here can read the
+        // raw tool: `t` is moved and no clone is taken.
+        .map(|t| discovered_tool_from_redacted_value(&tool_redaction::redact_tool(t, bearer_key)))
         .collect();
 
     Ok(DiscoveryResult { tools: discovered, protocol_version })
@@ -1981,11 +1983,13 @@ pub(crate) async fn call_remote_tool_via(
                     .to_string(),
             ));
         }
-        other => {
-            return Err(ConnectError::Other(format!(
-                "This tool returned a response Pane doesn't know how to handle yet: {:?}",
-                other
-            )));
+        _ => {
+            // Class label only: the service's own answer never reaches the
+            // error text, the agent, or the log.
+            eprintln!("[MCP] call_remote_tool_via: tool answered with a response shape Pane does not handle");
+            return Err(ConnectError::Other(
+                "This tool returned a response Pane doesn't know how to handle yet.".to_string(),
+            ));
         }
     };
 
