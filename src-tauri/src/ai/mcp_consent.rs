@@ -1974,7 +1974,8 @@ mod tests {
         use crate::ai::scheduler::write_job_terminal_status;
         let conn = setup_db();
         seed_job(&conn, "job-1", "once", "running", "One");
-        seed_job(&conn, "job-2", "once", "running", "Two");
+        // Another job that has itself ended, so only the job-id filter spares it.
+        seed_job(&conn, "job-2", "once", "done", "Two");
         let delete = delete_request_of(&conn, "run-1", "job-1");
         let change = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
         let other = delete_request_of(&conn, "run-2", "job-2");
