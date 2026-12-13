@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: when a scheduled job could not start, or its run ended unexpectedly, the chat it was created from now gets a short message saying so: "Pane could not start this job, so it did not run." or "The run ended unexpectedly before it finished." A job left running when Pane closed gets none. (#810)
 - internal: added the read command that returns a chat's job receipt fields, and the command the webview can call to add chat messages now refuses a message that carries a job run id or outcome. Nothing is drawn from them yet. (#810)
 - Jobs: when a request card cannot load, or Allow, Not now, or Run job again cannot save, it now shows one plain line instead of internal text such as "DB lock error" or a request id. A failed change says "Pane couldn't make that change. Nothing was changed. Try again." A card that cannot load says "Pane couldn't load this request. Try again in a moment." A removed request says "This request is no longer available." (#782)
 - internal: a job's report-back row now stores the run's id and how it ended (finished, failed, or stopped), and the ingest writer refuses an outcome outside the four allowed words. Nothing is drawn from them yet. (#810)

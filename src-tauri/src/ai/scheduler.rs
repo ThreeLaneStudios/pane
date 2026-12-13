@@ -5870,6 +5870,78 @@ pub(crate) fn bell_for_finished_run(
 /// as `last_error` and not shown in the bell.
 const DISPATCH_FAILURE_BELL_BODY: &str = "Pane could not start this job, so it did not run.";
 
+/// #810: the outcome word for a run that never started. It is not a
+/// `JobOutcome`: `JobOutcome` is what a turn returns, and a run that could not
+/// start has no turn. Always one of `ingest::JOB_RUN_OUTCOMES`.
+const JOB_RUN_COULD_NOT_START: &str = "could_not_start";
+
+/// #810: the one row a run that ended without its turn's report-back writes
+/// into its origin chat: `could_not_start` from `record_dispatch_failure`,
+/// `failed` from `release_unsettled_run`. `content` is a fixed Pane sentence,
+/// never error text or an id. The key is `job-run-{run_id}` because no
+/// own-session message exists to key on; a new run id on each firing gives a
+/// repeating job a row per firing. `model` is set (the job's agent's model, or
+/// "pane" if it has none) so the chat draws a bubble, not a chip. Writes
+/// nothing without an origin chat that has a bound agent. Goes through
+/// `ingest_external_messages_impl`, never the registered command. Returns
+/// whether a row was stored.
+fn write_run_ended_row<R: tauri::Runtime>(
+    conn: &rusqlite::Connection,
+    app: &tauri::AppHandle<R>,
+    job_id: &str,
+    origin_session_id: Option<&str>,
+    run_id: &str,
+    outcome: &str,
+    content: &str,
+) -> bool {
+    let Some(origin_sid) = origin_session_id else {
+        return false;
+    };
+    let origin_agent_id: Option<String> = conn
+        .query_row("SELECT agent_id FROM chat_sessions WHERE id = ?1", params![origin_sid], |row| row.get(0))
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    let Some(origin_agent_id) = origin_agent_id else {
+        eprintln!("[REPORT-BACK] job {}: origin session {} has no bound agent, no {} row", job_id, origin_sid, outcome);
+        return false;
+    };
+    let model: Option<String> = conn
+        .query_row(
+            "SELECT a.model FROM agent_jobs j JOIN ai_agents a ON a.id = j.agent_id WHERE j.id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    let message = crate::ai::ingest::ExternalMessage {
+        target_session_id: origin_sid.to_string(),
+        source_message_id: format!("job-run-{}", run_id),
+        role: "assistant".to_string(),
+        content: content.to_string(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        source_agent_id: origin_agent_id,
+        attachment_ids: None,
+        tool_calls: None,
+        tool_results: None,
+        model: Some(model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "pane".to_string())),
+        token_count: None,
+        job_id: Some(job_id.to_string()),
+        job_run_id: Some(run_id.to_string()),
+        job_run_outcome: Some(outcome.to_string()),
+    };
+    let result = crate::ai::ingest::ingest_external_messages_impl(&[message], conn);
+    eprintln!("[REPORT-BACK] job {} -> session {} ({}): {:?}", job_id, origin_sid, outcome, result);
+    let stored = result.inserted_count > 0;
+    if stored && crate::ai::chat::is_session_open(origin_sid) {
+        emit_chip_changed(app, job_id, origin_sid, "inserted");
+    }
+    stored
+}
+
 /// #772: the reason kept on a job that could not start: the first non-empty
 /// line of the error, or a fallback when the error has no text.
 fn dispatch_failure_reason(error: &str) -> String {
@@ -5914,6 +5986,18 @@ fn record_dispatch_failure<R: tauri::Runtime>(
     } else {
         (write_job_terminal_status_with_reason(&conn, &job.id, JobOutcome::Failed, Some(&reason)), None)
     };
+    // #810: the run never started, so no report-back will come. `Err` from
+    // `prepare_job_dispatch` is the only way here; the outcome never reads
+    // `error`.
+    write_run_ended_row(
+        &conn,
+        app,
+        &job.id,
+        job.origin_session_id.as_deref(),
+        &job.run_id,
+        JOB_RUN_COULD_NOT_START,
+        DISPATCH_FAILURE_BELL_BODY,
+    );
     drop(conn);
 
     emit_chip_changed(app, &job.id, chip_target, status);
@@ -8753,6 +8837,8 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     job.id.clone(),
                     job.kind.clone(),
                     chip_target_supervisor,
+                    job.origin_session_id.clone(),
+                    job.run_id.clone(),
                     settled,
                     run,
                 ));
@@ -9215,13 +9301,15 @@ async fn supervise_job_run<R: tauri::Runtime>(
     job_id: String,
     kind: String,
     chip_target: String,
+    origin_session_id: Option<String>,
+    run_id: String,
     settled: Arc<std::sync::atomic::AtomicBool>,
     run: tauri::async_runtime::JoinHandle<()>,
 ) {
     if let Err(e) = run.await {
         eprintln!("[SCHEDULER] job {} ({}): its run ended abnormally: {}", job_id, kind, e);
     }
-    release_unsettled_run(&db, &app, &job_id, &kind, &chip_target, &settled);
+    release_unsettled_run(&db, &app, &job_id, &kind, &chip_target, origin_session_id.as_deref(), &run_id, &settled);
     wake_tick_if_a_job_waits(&db, &app, &job_id);
 }
 
@@ -9233,6 +9321,8 @@ fn release_unsettled_run<R: tauri::Runtime>(
     job_id: &str,
     kind: &str,
     chip_target: &str,
+    origin_session_id: Option<&str>,
+    run_id: &str,
     settled: &std::sync::atomic::AtomicBool,
 ) {
     if settled.load(std::sync::atomic::Ordering::SeqCst) {
@@ -9250,11 +9340,24 @@ fn release_unsettled_run<R: tauri::Runtime>(
         if current.as_deref() != Some("running") {
             return;
         }
-        if kind == "recurring" || kind == "heartbeat" {
+        let status = if kind == "recurring" || kind == "heartbeat" {
             settle_recurring_job_outcome_with_reason(&conn, job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT)).0
         } else {
             write_job_terminal_status_with_reason(&conn, job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT))
-        }
+        };
+        // #810: the run's report-back never ran, so write its row here. Only
+        // a run this function settled gets one; a run that settled itself
+        // returned above.
+        write_run_ended_row(
+            &conn,
+            app,
+            job_id,
+            origin_session_id,
+            run_id,
+            job_run_outcome_for(JobOutcome::Failed),
+            RUN_ENDED_UNEXPECTEDLY_TEXT,
+        );
+        status
     };
     eprintln!("[SCHEDULER] job {} ({}): run ended without settling, released as {}", job_id, kind, status);
     emit_chip_changed(app, job_id, chip_target, status);
@@ -15135,14 +15238,14 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         for (id, kind) in [("job-panic-rec-833", "recurring"), ("job-panic-once-833", "once")] {
             let run = tauri::async_runtime::spawn(async { panic!("#833 test: the run panics") });
             supervise_job_run(
-                db.clone(), app.clone(), id.to_string(), kind.to_string(), sid.clone(),
+                db.clone(), app.clone(), id.to_string(), kind.to_string(), sid.clone(), None, "run-833".to_string(),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)), run,
             )
             .await;
         }
         let settled_run = tauri::async_runtime::spawn(async {});
         supervise_job_run(
-            db.clone(), app.clone(), "job-settled-833".to_string(), "recurring".to_string(), sid.clone(),
+            db.clone(), app.clone(), "job-settled-833".to_string(), "recurring".to_string(), sid.clone(), None, "run-833".to_string(),
             Arc::new(std::sync::atomic::AtomicBool::new(true)), settled_run,
         )
         .await;
@@ -15391,7 +15494,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
 
         let run = mark_done("job-settles-834");
         supervise_job_run(
-            db.clone(), app.handle().clone(), "job-settles-834".to_string(), "once".to_string(), "chip-834".to_string(),
+            db.clone(), app.handle().clone(), "job-settles-834".to_string(), "once".to_string(), "chip-834".to_string(), None, "run-834".to_string(),
             Arc::new(std::sync::atomic::AtomicBool::new(true)), run,
         )
         .await;
@@ -15399,7 +15502,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
 
         let run = tauri::async_runtime::spawn(async { panic!("#834 test: the run panics") });
         supervise_job_run(
-            db.clone(), app.handle().clone(), "job-panics-834".to_string(), "once".to_string(), "chip-834".to_string(),
+            db.clone(), app.handle().clone(), "job-panics-834".to_string(), "once".to_string(), "chip-834".to_string(), None, "run-834".to_string(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)), run,
         )
         .await;
@@ -15409,7 +15512,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         db.lock().unwrap().execute("UPDATE agent_jobs SET status = 'running' WHERE id = 'job-queued-834'", []).unwrap();
         let run = mark_done("job-queued-834");
         supervise_job_run(
-            db.clone(), app.handle().clone(), "job-queued-834".to_string(), "once".to_string(), "chip-834".to_string(),
+            db.clone(), app.handle().clone(), "job-queued-834".to_string(), "once".to_string(), "chip-834".to_string(), None, "run-834".to_string(),
             Arc::new(std::sync::atomic::AtomicBool::new(true)), run,
         )
         .await;
@@ -16117,6 +16220,214 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         });
         let err = receipts_via_command_810(&app, "any-thread").expect_err("a poisoned lock must fail the read");
         assert_eq!(err, "Pane could not read the job receipts.");
+    }
+
+    // ── #810 PR 1b: a run that could not start, a run that ended unsettled ───
+
+    /// Spelled out here so changing the production sentences fails these tests.
+    const COULD_NOT_START_810: &str = "Pane could not start this job, so it did not run.";
+    const RUN_ENDED_810: &str = "The run ended unexpectedly before it finished.";
+
+    fn claim_810(conn: &Connection, job_id: &str) -> ClaimedJob {
+        claim_due_jobs(conn, 10).unwrap().into_iter().find(|j| j.id == job_id).expect("the job is claimed")
+    }
+
+    /// Every receipt row in the database, whatever the thread.
+    fn all_receipt_rows_810(db: &Arc<Mutex<DbConn>>) -> i64 {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row("SELECT COUNT(*) FROM chat_messages_local WHERE job_run_id IS NOT NULL", [], |r| r.get(0)).unwrap()
+    }
+
+    /// The read command, over the same database the scheduler wrote to.
+    fn receipts_of_810(db: &Arc<Mutex<DbConn>>, thread: &str) -> Vec<JobReceiptFields> {
+        let app = tauri::test::mock_app();
+        app.manage(DbState(db.clone()));
+        receipts_via_command_810(&app, thread).unwrap()
+    }
+
+    /// A once job with an origin chat that cannot start gets one row in that
+    /// chat: outcome `could_not_start`, the run id, the fixed sentence as the
+    /// whole content (no job id, no agent id, no error text), the key
+    /// `job-run-{run_id}`, an assistant row with a model so the chat draws a
+    /// bubble and not a chip. The read command returns it with no own-session
+    /// message to anchor to. Mutation: write nothing in `record_dispatch_failure`.
+    #[tokio::test]
+    async fn dispatch_failure_writes_could_not_start_row_in_origin_chat() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let job_id = create_job_810(&conn, "once", "Say hello", None, Some(&origin));
+        let job = claim_810(&conn, &job_id);
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+
+        record_dispatch_failure(&db, &test_app_handle(), &job, "No provider configured for agent crew-810 (job x)");
+
+        assert_eq!(
+            receipt_rows_810(&db, &origin),
+            vec![(job.run_id.clone(), "could_not_start".to_string(), COULD_NOT_START_810.to_string(), format!("job-run-{}", job.run_id))]
+        );
+        let (role, row_job, model): (String, Option<String>, Option<String>) = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT role, job_id, model FROM chat_messages_local WHERE thread_id = ?1 AND job_run_id IS NOT NULL",
+                params![origin],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((role.as_str(), row_job.as_deref()), ("assistant", Some(job_id.as_str())));
+        assert!(model.is_some_and(|m| !m.is_empty()), "a row with no model is drawn as a chip");
+
+        let receipts = receipts_of_810(&db, &origin);
+        assert_eq!(receipts.len(), 1, "{:?}", receipts);
+        assert_eq!(receipts[0].job_run_outcome, "could_not_start");
+        assert_eq!(receipts[0].job_run_id, job.run_id);
+        assert!(receipts[0].job_exists && !receipts[0].needs_ok);
+        assert!(!receipts[0].anchor_exists, "no own-session message exists, so there is nothing to scroll to");
+    }
+
+    /// What decides the row is that `prepare_job_dispatch` returned an error,
+    /// never its wording: different strings, and an empty one, give the same
+    /// outcome and the same sentence. Mutation: choose the outcome by looking
+    /// for "provider" in the error and this reddens.
+    #[tokio::test]
+    async fn could_not_start_does_not_depend_on_error_text() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        for t in ["a", "b", "c"] {
+            create_job_810(&conn, "once", t, None, Some(&origin));
+        }
+        let jobs: Vec<ClaimedJob> = claim_due_jobs(&conn, 10).unwrap();
+        assert_eq!(jobs.len(), 3);
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let app = test_app_handle();
+        for (job, error) in jobs.iter().zip(["no provider configured", "the brief could not be saved: disk full", ""]) {
+            record_dispatch_failure(&db, &app, job, error);
+        }
+        let rows = receipt_rows_810(&db, &origin);
+        assert_eq!(rows.len(), 3, "{:?}", rows);
+        for (_, outcome, content, _) in &rows {
+            assert_eq!((outcome.as_str(), content.as_str()), ("could_not_start", COULD_NOT_START_810));
+        }
+    }
+
+    /// A repeating job whose dispatch fails on each firing writes one row per
+    /// firing, each with its own key (three firings end the job; the third
+    /// still writes). Mutation: key the row on the job id and the second
+    /// firing is dropped as a duplicate.
+    #[tokio::test]
+    async fn repeating_job_dispatch_failure_writes_a_row_per_firing() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let job_id = create_job_810(&conn, "recurring", "Tick", Some("0 9 * * *"), Some(&origin));
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let app = test_app_handle();
+        let mut run_ids = Vec::new();
+        for _ in 0..RUNTIME_MAX_CONSECUTIVE_FAILURES {
+            let job = {
+                let conn = db.lock().unwrap();
+                make_due_again_833(&conn, &job_id);
+                claim_810(&conn, &job_id)
+            };
+            run_ids.push(job.run_id.clone());
+            record_dispatch_failure(&db, &app, &job, "no provider configured");
+        }
+        let rows = receipt_rows_810(&db, &origin);
+        assert_eq!(rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), run_ids, "one row per firing, in order");
+        assert!(rows.iter().all(|r| r.1 == "could_not_start"));
+        assert_eq!(rows.iter().map(|r| r.3.clone()).collect::<std::collections::HashSet<_>>().len(), run_ids.len(), "each firing has its own key");
+    }
+
+    /// No origin chat, or an origin chat with no bound agent, writes no row
+    /// anywhere (not in the job's own session either), and the job still ends
+    /// `failed`. Passes on code with no row writing; see the pasted mutation
+    /// (fall back to the job's own session).
+    #[tokio::test]
+    async fn dispatch_failure_without_origin_writes_no_row() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        // A chat with no bound agent. Inserted without the column, because a
+        // write of it outside `agents.rs` reddens `test_r6_agent_id_has_single_sanctioned_write_path`.
+        let unbound = "unbound-origin-810".to_string();
+        conn.execute("INSERT INTO chat_sessions (id, project_id) VALUES (?1, 'workspace')", params![unbound]).unwrap();
+        let no_origin = create_job_810(&conn, "once", "No origin", None, None);
+        let unbound_origin = create_job_810(&conn, "once", "Unbound origin", None, Some(&unbound));
+        let jobs = claim_due_jobs(&conn, 10).unwrap();
+        assert_eq!(jobs.len(), 2);
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let app = test_app_handle();
+        for job in &jobs {
+            record_dispatch_failure(&db, &app, job, "no provider configured");
+        }
+        assert_eq!(all_receipt_rows_810(&db), 0, "no row without an origin chat that has a bound agent");
+        assert!(receipt_rows_810(&db, &origin).is_empty());
+        for id in [no_origin, unbound_origin] {
+            let status: String = db.lock().unwrap().query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![id], |r| r.get(0)).unwrap();
+            assert_eq!(status, "failed", "the job is still settled");
+        }
+    }
+
+    /// A run that panics before it settles leaves a `failed` row in the
+    /// origin chat: key `job-run-{run_id}`, the already-approved sentence as
+    /// content. Mutation: write nothing in `release_unsettled_run`.
+    #[tokio::test]
+    async fn unsettled_run_writes_a_failed_row() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let job_id = create_job_810(&conn, "once", "Panics", None, Some(&origin));
+        let job = claim_810(&conn, &job_id);
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let run = tauri::async_runtime::spawn(async { panic!("#810 test: the run panics") });
+        supervise_job_run(
+            db.clone(), test_app_handle(), job_id.clone(), "once".to_string(), origin.clone(),
+            Some(origin.clone()), job.run_id.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), run,
+        )
+        .await;
+        assert_eq!(
+            receipt_rows_810(&db, &origin),
+            vec![(job.run_id.clone(), "failed".to_string(), RUN_ENDED_810.to_string(), format!("job-run-{}", job.run_id))]
+        );
+        let receipts = receipts_of_810(&db, &origin);
+        assert_eq!((receipts.len(), receipts[0].job_run_outcome.as_str(), receipts[0].anchor_exists), (1, "failed", false));
+    }
+
+    /// A run that settled in its turn already wrote its report row; the
+    /// supervisor adds nothing, even when the job row still reads `running`.
+    /// Passes on code with no row writing; see the pasted mutation (drop the
+    /// `settled` early return).
+    #[tokio::test]
+    async fn settled_run_is_not_given_a_second_row() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        let job_id = create_job_810(&conn, "once", "Settled", None, Some(&origin));
+        let job = claim_810(&conn, &job_id);
+        let report = build_report_back_message(&origin, "own-msg", "captain-810".to_string(), "crew-810", &job_id, &job.run_id, JobOutcome::Done, "all done", "test-model");
+        assert_eq!(crate::ai::ingest::ingest_external_messages_impl(&[report], &conn).inserted_count, 1);
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let run = tauri::async_runtime::spawn(async {});
+        supervise_job_run(
+            db.clone(), test_app_handle(), job_id.clone(), "once".to_string(), origin.clone(),
+            Some(origin.clone()), job.run_id.clone(), Arc::new(std::sync::atomic::AtomicBool::new(true)), run,
+        )
+        .await;
+        let rows = receipt_rows_810(&db, &origin);
+        assert_eq!(rows.len(), 1, "{:?}", rows);
+        assert_eq!(rows[0].1, "finished");
+    }
+
+    /// A job a closed app left running gets no receipt row (Matt's ruling 2),
+    /// of any kind. Passes on code with no row writing; see the pasted
+    /// mutation (the sweep writes a row).
+    #[test]
+    fn startup_sweep_writes_no_row() {
+        let conn = make_conn();
+        let origin = seed_captain_and_origin_810(&conn);
+        create_job_810(&conn, "once", "sweep once", None, Some(&origin));
+        create_job_810(&conn, "recurring", "sweep rec", Some("0 9 * * *"), Some(&origin));
+        assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 2);
+        let (returned, failed) = recover_jobs_left_running(&conn).unwrap();
+        assert_eq!((returned, failed), (1, 1), "the sweep ran");
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local WHERE job_run_id IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
     }
 }
 
