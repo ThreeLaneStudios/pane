@@ -42,38 +42,6 @@ vi.mock('$lib/stores/app', () => {
   return { projects: writable([]) };
 });
 
-beforeAll(() => {
-  globalThis.ResizeObserver = class ResizeObserver {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
-
-  const win = globalThis.window as any;
-  if (!win.addEventListener) {
-    win.addEventListener = globalThis.addEventListener?.bind(globalThis) ?? (() => {});
-  }
-  if (!win.removeEventListener) {
-    win.removeEventListener = globalThis.removeEventListener?.bind(globalThis) ?? (() => {});
-  }
-  if (!win.document) {
-    win.document = globalThis.document;
-  }
-});
-
-vi.mock('@tauri-apps/api/event', () => ({
-  listen: vi.fn().mockResolvedValue(() => {}),
-}));
-
-vi.mock('$lib/services/navigation', () => ({
-  navigateTo: vi.fn(),
-}));
-
-vi.mock('$lib/stores/app', () => {
-  const { writable } = require('svelte/store');
-  return { projects: writable([]) };
-});
-
 function doneOnceRow(overrides: Partial<any> = {}) {
   return {
     id: 'job-done-1',
