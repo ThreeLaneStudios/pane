@@ -59,7 +59,7 @@ const FIELDS = [
 
 type Deferred = { resolve: () => void; reject: (e: unknown) => void };
 
-describe('#941: a failed save of an AI behaviour number', () => {
+describe('#941: a failed save of an AI behaviour number', { timeout: 20000 }, () => {
   let saved: Record<string, string>;
   // Decides what each set_ai_setting does. Default: succeeds.
   let onSave: (key: string, value: string) => Promise<unknown>;

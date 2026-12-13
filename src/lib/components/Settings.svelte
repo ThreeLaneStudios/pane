@@ -493,6 +493,8 @@
   let abLoopTimeout = $state(120);
   let abLoopTimeoutSaved = $state<number | null>(null);
   let abMaxIterSavedVisible = $state(false);
+  // #941: true for a key whose last save failed and whose box was put back.
+  let abSaveFailed = $state<Record<string, boolean>>({});
   let abLoopTimeoutSavedVisible = $state(false);
   // §36.2.2 (#3050 PR 3, Ruling 4): the overall job ceiling, shown beside
   // Max tool iterations — same `handleAbBlur`/`get_ai_setting`/`set_ai_setting`
@@ -1746,6 +1748,8 @@
       if (ceilingToSave !== null) {
         await invoke('set_ai_setting', { key: 'job_ceiling_tool_calls', value: String(ceilingToSave) });
       }
+      abSaveFailed[key] = false;
+      if (ceilingToSave !== null) abSaveFailed['job_ceiling_tool_calls'] = false;
       // Update saved ref for future reverts
       if (key === 'max_tool_iterations') {
         abMaxIterSaved = num;
@@ -1771,6 +1775,27 @@
       abSaveRecord[key] = previousRecord;
       if (ceilingToSave !== null) abSaveRecord['job_ceiling_tool_calls'] = previousCeilingRecord;
       console.warn('[AIBehavior] Failed to save', key, ':', e);
+      // #941: put each box back to its last saved number, but only if it still
+      // shows the number this save set. A different number means a newer value
+      // was typed meanwhile, and that box is left alone.
+      const restore = (k: string, failedNum: number) => {
+        if (k === 'max_tool_iterations') {
+          if (abMaxIter !== failedNum) return;
+          abMaxIter = abMaxIterSaved ?? abMaxIter;
+        } else if (k === 'loop_timeout_seconds') {
+          if (abLoopTimeout !== failedNum) return;
+          abLoopTimeout = abLoopTimeoutSaved ?? abLoopTimeout;
+        } else if (k === 'job_concurrency') {
+          if (abJobConcurrency !== failedNum) return;
+          abJobConcurrency = abJobConcurrencySaved ?? abJobConcurrency;
+        } else {
+          if (abJobCeiling !== failedNum) return;
+          abJobCeiling = abJobCeilingSaved ?? abJobCeiling;
+        }
+        abSaveFailed[k] = true;
+      };
+      restore(key, num);
+      if (ceilingToSave !== null) restore('job_ceiling_tool_calls', ceilingToSave);
     }
   }
 
@@ -3536,6 +3561,9 @@
                 {#if abMaxIterSavedVisible}
                   <span style="font-size:12px;color:#22C55E">Saved</span>
                 {/if}
+                {#if abSaveFailed['max_tool_iterations']}
+                  <span style="font-size:12px;color:#EF4444">Pane couldn't save that number. It is back to the last saved one.</span>
+                {/if}
                 <input
                   type="number"
                   class="input"
@@ -3544,7 +3572,7 @@
                   max="30"
                   step="1"
                   value={abMaxIter}
-                  oninput={(e) => { abMaxIter = parseInt((e.target as HTMLInputElement).value, 10) || abMaxIter; }}
+                  oninput={(e) => { abSaveFailed['max_tool_iterations'] = false; abMaxIter = parseInt((e.target as HTMLInputElement).value, 10) || abMaxIter; }}
                   onblur={(e) => handleAbBlur('max_tool_iterations', (e.target as HTMLInputElement).value, 1, 30, 30)}
                   onchange={(e) => {
                     const v = parseInt((e.target as HTMLInputElement).value, 10);
@@ -3566,6 +3594,9 @@
                 {#if abLoopTimeoutSavedVisible}
                   <span style="font-size:12px;color:#22C55E">Saved</span>
                 {/if}
+                {#if abSaveFailed['loop_timeout_seconds']}
+                  <span style="font-size:12px;color:#EF4444">Pane couldn't save that number. It is back to the last saved one.</span>
+                {/if}
                 <input
                   type="number"
                   class="input"
@@ -3574,7 +3605,7 @@
                   max="300"
                   step="10"
                   value={abLoopTimeout}
-                  oninput={(e) => { abLoopTimeout = parseInt((e.target as HTMLInputElement).value, 10) || abLoopTimeout; }}
+                  oninput={(e) => { abSaveFailed['loop_timeout_seconds'] = false; abLoopTimeout = parseInt((e.target as HTMLInputElement).value, 10) || abLoopTimeout; }}
                   onblur={(e) => handleAbBlur('loop_timeout_seconds', (e.target as HTMLInputElement).value, 30, 300, 120)}
                   onchange={(e) => {
                     const v = parseInt((e.target as HTMLInputElement).value, 10);
@@ -3599,6 +3630,9 @@
                 {#if abJobCeilingSavedVisible}
                   <span style="font-size:12px;color:#22C55E">Saved</span>
                 {/if}
+                {#if abSaveFailed['job_ceiling_tool_calls']}
+                  <span style="font-size:12px;color:#EF4444">Pane couldn't save that number. It is back to the last saved one.</span>
+                {/if}
                 <input
                   type="number"
                   class="input"
@@ -3607,7 +3641,7 @@
                   max="5000"
                   step="10"
                   value={abJobCeiling}
-                  oninput={(e) => { abJobCeiling = parseInt((e.target as HTMLInputElement).value, 10) || abJobCeiling; }}
+                  oninput={(e) => { abSaveFailed['job_ceiling_tool_calls'] = false; abJobCeiling = parseInt((e.target as HTMLInputElement).value, 10) || abJobCeiling; }}
                   onblur={(e) => handleAbBlur('job_ceiling_tool_calls', (e.target as HTMLInputElement).value, abMaxIter, 5000, 200)}
                   onchange={(e) => {
                     const v = parseInt((e.target as HTMLInputElement).value, 10);
@@ -3635,6 +3669,9 @@
                 {#if abJobConcurrencySavedVisible}
                   <span style="font-size:12px;color:#22C55E">Saved</span>
                 {/if}
+                {#if abSaveFailed['job_concurrency']}
+                  <span style="font-size:12px;color:#EF4444">Pane couldn't save that number. It is back to the last saved one.</span>
+                {/if}
                 <input
                   type="number"
                   class="input"
@@ -3643,7 +3680,7 @@
                   max="20"
                   step="1"
                   value={abJobConcurrency}
-                  oninput={(e) => { abJobConcurrency = parseInt((e.target as HTMLInputElement).value, 10) || abJobConcurrency; }}
+                  oninput={(e) => { abSaveFailed['job_concurrency'] = false; abJobConcurrency = parseInt((e.target as HTMLInputElement).value, 10) || abJobConcurrency; }}
                   onblur={(e) => handleAbBlur('job_concurrency', (e.target as HTMLInputElement).value, 1, 20, 2)}
                   onchange={(e) => {
                     const v = parseInt((e.target as HTMLInputElement).value, 10);
