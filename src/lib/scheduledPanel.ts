@@ -54,6 +54,10 @@ export interface ScheduledJobRow {
    *  and due and the Concurrent jobs limit is reached. Optional so older
    *  fixtures type-check; absent reads as false. */
   queued?: boolean;
+  /** #939: a finished (`done`) job with an open Allow or Not now request.
+   *  `list_scheduled_jobs` sets it; the row is listed under Active.
+   *  Optional so older fixtures type-check; absent reads as false. */
+  waiting_on_you?: boolean;
 }
 
 /** §36.3.8: "Two tabs, driven by `status`." */

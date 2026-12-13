@@ -76,6 +76,34 @@ describe('#3050 PR 8 — partitionScheduledJobs (Active vs. Done by status)', ()
   });
 });
 
+describe('#939 — partitionScheduledJobs lists a job waiting on the user under Active', () => {
+  /// Mutation: ignore `waiting_on_you` in the partition and this reddens.
+  it('puts a done job with waiting_on_you in Active and not in Done', () => {
+    const waiting = row({ id: 'w', status: 'done', needs_ok: true, waiting_on_you: true });
+    const { active, done } = partitionScheduledJobs([waiting]);
+    expect(active.map((r) => r.id)).toEqual(['w']);
+    expect(done).toEqual([]);
+  });
+
+  /// Mutation: key the rule on `needs_ok` instead (a delete-only request
+  /// also sets it) and the delete-only row leaves Done, so this reddens.
+  it('keeps a done job without waiting_on_you in Done, including a delete-only request', () => {
+    const plain = row({ id: 'p', status: 'done' });
+    const deleteOnly = row({ id: 'd', status: 'done', needs_ok: true, waiting_on_you: false });
+    const { active, done } = partitionScheduledJobs([plain, deleteOnly]);
+    expect(active).toEqual([]);
+    expect(done.map((r) => r.id).sort()).toEqual(['d', 'p']);
+  });
+
+  /// A failed job never waits, whatever the flag says.
+  it('does not move a failed job to Active', () => {
+    const failed = row({ id: 'f', status: 'failed', waiting_on_you: true });
+    const { active, done } = partitionScheduledJobs([failed]);
+    expect(active).toEqual([]);
+    expect(done.map((r) => r.id)).toEqual(['f']);
+  });
+});
+
 describe('#3151 PR2/C24 — visibleDoneRows (the Done tab\'s own "Show deleted" toggle)', () => {
   const doneRows = [
     row({ id: 'done-1', status: 'done' }),

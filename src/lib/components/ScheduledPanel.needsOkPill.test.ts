@@ -42,7 +42,7 @@ vi.mock('$lib/services/navigation', () => ({
 
 vi.mock('$lib/stores/app', () => {
   const { writable } = require('svelte/store');
-  return { projects: writable([]) };
+  return { projects: writable([]), activeChatThreadId: writable(null) };
 });
 
 const { listScheduledJobsMock, getAgentsMock } = vi.hoisted(() => ({
@@ -200,5 +200,77 @@ describe('ScheduledPanel: a finished one-time job on the Done tab (#553 4d)', ()
     const b = render(ScheduledPanel, {});
     await openDoneTab(b.container, b.getByText);
     expect(donePill(b.container)).toBe('Failed');
+  });
+});
+
+describe('ScheduledPanel: a finished one-time job waiting on the user (#939)', () => {
+  const waitingRow = (overrides: Partial<any> = {}) =>
+    row({
+      kind: 'once',
+      status: 'done',
+      finished_at: '2026-12-10 07:00:00',
+      next_run_at: null,
+      needs_ok: true,
+      waiting_on_you: true,
+      ...overrides,
+    });
+  const tabLabels = (c: HTMLElement) =>
+    Array.from(c.querySelectorAll('.sp-tabs span')).map((t) => (t.textContent ?? '').replace(/\s+/g, ' ').trim());
+  const rowEl = (c: HTMLElement) => c.querySelector('[data-testid="scheduled-row"]') as HTMLElement | null;
+
+  /// Mutation: ignore `waiting_on_you` in the partition and the row is on
+  /// the Done tab, so the Active tab is empty and this reddens.
+  it('lists the row under Active with the "Needs your OK" pill, and counts it there', async () => {
+    listScheduledJobsMock.mockResolvedValue([waitingRow()]);
+    const { container } = render(ScheduledPanel, {});
+    await waitFor(() => expect(rowEl(container)).toBeTruthy());
+    expect(tabLabels(container)).toEqual(['Active1', 'Done0']);
+    expect(rowEl(container)!.querySelector('.st')?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Needs your OK');
+    expect(rowEl(container)!.querySelector('.st')?.classList.contains('st-needs')).toBe(true);
+  });
+
+  /// Mutation: give the row the Active row's body and "Next" appears, or
+  /// "Ended" is lost, so this reddens.
+  it('uses the Done row body: Ended and Open session, no Next or Last', async () => {
+    listScheduledJobsMock.mockResolvedValue([waitingRow()]);
+    const { container } = render(ScheduledPanel, {});
+    await waitFor(() => expect(rowEl(container)).toBeTruthy());
+    const text = rowEl(container)!.textContent ?? '';
+    expect(text).toContain('Ended');
+    expect(text).toContain('Open session');
+    expect(text).not.toContain('Next');
+    expect(text).not.toContain('Last');
+  });
+
+  /// Mutation: draw the Active row's buttons on a waiting row and Run now,
+  /// Pause, or Edit appears, so this reddens. Delete stays.
+  it('has Delete and no Run now, Pause, or Edit button', async () => {
+    listScheduledJobsMock.mockResolvedValue([waitingRow()]);
+    const { container } = render(ScheduledPanel, {});
+    await waitFor(() => expect(rowEl(container)).toBeTruthy());
+    const titles = Array.from(rowEl(container)!.querySelectorAll('button')).map((b) => b.getAttribute('title') ?? '');
+    expect(titles.some((t) => /^Delete/.test(t))).toBe(true);
+    expect(titles.some((t) => /Run now|Pause|Resume|Edit|Stop/.test(t))).toBe(false);
+    expect(rowEl(container)!.querySelector('[data-testid="edit-btn"]')).toBeNull();
+    expect(rowEl(container)!.querySelector('[data-testid="pause-resume-btn"]')).toBeNull();
+  });
+
+  /// A delete-only request never makes a job wait: the row stays on Done.
+  it('keeps a delete-only one-time job on the Done tab', async () => {
+    listScheduledJobsMock.mockResolvedValue([waitingRow({ waiting_on_you: false })]);
+    const { container } = render(ScheduledPanel, {});
+    await waitFor(() => expect(tabLabels(container)).toEqual(['Active0', 'Done1']));
+    expect(container.querySelector('.sp-list [data-testid="scheduled-row"]')).toBeNull();
+  });
+
+  /// Answering the request clears `waiting_on_you`; the panel re-reads and
+  /// the row leaves Active for Done.
+  it('moves to Done once the request is answered', async () => {
+    listScheduledJobsMock.mockResolvedValue([waitingRow()]);
+    const { container } = render(ScheduledPanel, {});
+    await waitFor(() => expect(tabLabels(container)).toEqual(['Active1', 'Done0']));
+    listScheduledJobsMock.mockResolvedValue([waitingRow({ needs_ok: false, waiting_on_you: false })]);
+    listenersByEvent.get('pane-consent-changed')!();
+    await waitFor(() => expect(tabLabels(container)).toEqual(['Active0', 'Done1']));
   });
 });
