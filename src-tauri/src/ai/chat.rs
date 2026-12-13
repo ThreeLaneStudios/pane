@@ -2468,6 +2468,10 @@ pub(crate) fn finalize_connection_tool_call_outcome(
 /// `apply_refresh_failure`'s own idem key, piece 5), and returns §41.5's
 /// exact tool-call string — and the ORIGINAL tool call is never
 /// attempted (proactive trigger) or never retried (reactive trigger).
+/// #946: a refresh that could not reach the service writes nothing and
+/// returns `ConnectError::Unreachable` instead. After a 401 followed by
+/// such a refresh, the connection is marked on `refresh_state`, and every
+/// later call refreshes first and sends nothing until a refresh succeeds.
 ///
 /// Piece 5's single-flight guarantee (`OAuthRefreshState::lock_for`)
 /// holds through this exact path: every concurrent dispatch for the SAME
@@ -2563,17 +2567,23 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
     // deliberately not on the sanctioned whitelist (see that function's
     // own doc comment).
     let stored_expiry = crate::ai::mcp_oauth::stored_access_token_expiry(db, connection_id);
-    if let Some(expiry) = stored_expiry {
-        if crate::ai::mcp_oauth::access_token_needs_proactive_refresh(&expiry, chrono::Utc::now()) {
+    let due = stored_expiry.map(|expiry| crate::ai::mcp_oauth::access_token_needs_proactive_refresh(&expiry, chrono::Utc::now())).unwrap_or(false);
+    // #946: an access token the service already rejected is never sent
+    // again. Refresh first; if that cannot reach the service, send nothing.
+    let rejected_before = refresh_state.access_token_was_rejected(connection_id);
+    if due || rejected_before {
+        if rejected_before {
+            eprintln!("[OAUTH-DISPATCH] {} 's access token was rejected and not yet refreshed, refreshing before the tool call", connection_name);
+        } else {
             eprintln!("[OAUTH-DISPATCH] {} 's access token is at/near expiry — refreshing before the tool call", connection_name);
-            let refresh_result = match tool_transport_override.as_ref() {
-                Some((_, client)) => crate::ai::mcp_oauth::refresh_tokens_for_dispatch_via(db, refresh_state, connection_id, connection_name, Some(client.clone())).await,
-                None => crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await,
-            };
-            if let Err(failure) = refresh_result {
-                let msg = crate::ai::mcp_oauth::apply_refresh_failure(app_handle, db, connection_id, connection_name, &failure);
-                return Err(crate::ai::mcp_transport::ConnectError::Other(msg));
-            }
+        }
+        let refresh_result = match tool_transport_override.as_ref() {
+            Some((_, client)) => crate::ai::mcp_oauth::refresh_tokens_for_dispatch_via(db, refresh_state, connection_id, connection_name, Some(client.clone())).await,
+            None => crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await,
+        };
+        match refresh_result {
+            Ok(_) => refresh_state.clear_access_token_rejected(connection_id),
+            Err(failure) => return Err(crate::ai::mcp_oauth::refresh_failure_connect_error(app_handle, db, connection_id, connection_name, &failure)),
         }
     }
 
@@ -2592,6 +2602,7 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
             };
             match refresh_result {
                 Ok(_) => {
+                    refresh_state.clear_access_token_rejected(connection_id);
                     let bearer_key = {
                         let conn = db.0.lock().map_err(|e| crate::ai::mcp_transport::ConnectError::Other(format!("DB lock error: {}", e)))?;
                         crate::secrets::value_for_connection(&conn, connection_id).map_err(crate::ai::mcp_transport::ConnectError::Other)?
@@ -2603,8 +2614,13 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
                     do_tool_call(url, bearer_key.as_deref(), remote_name, arguments, credential_required, &tool_transport_override).await
                 }
                 Err(failure) => {
-                    let msg = crate::ai::mcp_oauth::apply_refresh_failure(app_handle, db, connection_id, connection_name, &failure);
-                    Err(crate::ai::mcp_transport::ConnectError::Other(msg))
+                    // #946: the service rejected the stored access token and
+                    // the refresh could not reach it, so the connection stays
+                    // signed in; mark the token so no later call sends it.
+                    if failure.reason == crate::ai::mcp_oauth::RefreshFailureReason::NotReached {
+                        refresh_state.mark_access_token_rejected(connection_id);
+                    }
+                    Err(crate::ai::mcp_oauth::refresh_failure_connect_error(app_handle, db, connection_id, connection_name, &failure))
                 }
             }
         }
@@ -6830,6 +6846,270 @@ mod oauth_dispatch_wiring_tests {
             Ok(result) => assert!(!result.is_error, "the tool call must succeed, not report an error"),
             Err(e) => panic!("expected the api_key tool call to succeed with the raw stored key as bearer, got {:?}", e),
         }
+    }
+
+    // ── #946: a refresh that cannot reach the service is not a rejection ──
+    //
+    // Every token value below is a made-up sentinel. The connection's own
+    // address is a `.invalid` name, so the once-per-launch endpoint
+    // re-check (ruling 9) fails its lookup and proceeds with the pinned
+    // endpoints, as it would offline.
+
+    const OLD_ACCESS_946: &str = "sentinel-access-old-946";
+    const OLD_REFRESH_946: &str = "sentinel-refresh-old-946";
+    const NEW_ACCESS_946: &str = "sentinel-access-new-946";
+    const NEW_REFRESH_946: &str = "sentinel-refresh-new-946";
+    const COULDNT_REACH_946: &str = "Pane couldn't reach this address.";
+
+    fn closed_local_url_946(path: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let port = listener.local_addr().expect("read the port").port();
+        drop(listener);
+        format!("http://127.0.0.1:{}{}", port, path)
+    }
+
+    fn status_and_bells_946(db: &DbState) -> (String, i64) {
+        let conn = db.0.lock().unwrap();
+        let status: String = conn.query_row("SELECT status FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        let bells: i64 = conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'connection_needs_reauth'", [], |r| r.get(0)).unwrap();
+        (status, bells)
+    }
+
+    async fn call_946(handle: &tauri::AppHandle<tauri::test::MockRuntime>, db: &DbState, refresh_state: &OAuthRefreshState, mcp_url: &str) -> Result<crate::ai::mcp_transport::RemoteToolOutcome, ConnectError> {
+        call_remote_tool_with_oauth_refresh_via(
+            handle,
+            db,
+            refresh_state,
+            "c1",
+            "Riverside",
+            "oauth",
+            "https://unused.invalid/mcp",
+            "whoami",
+            serde_json::json!({}),
+            false,
+            Some((mcp_url.to_string(), reqwest::Client::new())),
+        )
+        .await
+    }
+
+    /// Test 5. Proactive path: the token is due, the token endpoint cannot
+    /// be reached. The call says "couldn't reach", makes no tool request,
+    /// and the connection stays signed in with no bell. Red on the old
+    /// code: "needs you to sign in again" and `needs_reauth`.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn f_946_a_due_refresh_that_cannot_reach_the_token_endpoint_sends_nothing_and_stays_signed_in() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+        let near_expiry = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://pane-946.invalid", &closed_local_url_946("/token"), OLD_ACCESS_946, OLD_REFRESH_946, near_expiry);
+        let tool_mock = server.mock("POST", "/mcp").expect(0).create_async().await;
+
+        let app = make_mock_app();
+        let refresh_state = OAuthRefreshState::default();
+        let outcome = call_946(app.handle(), &db, &refresh_state, &format!("{}/mcp", server.url())).await;
+
+        match outcome {
+            Err(e @ ConnectError::Unreachable) => assert_eq!(e.user_message("Riverside"), COULDNT_REACH_946),
+            other => panic!("expected ConnectError::Unreachable, got {:?}", other),
+        }
+        tool_mock.assert_async().await;
+        assert_eq!(status_and_bells_946(&db), ("connected".to_string(), 0), "still signed in, no bell");
+        assert!(!refresh_state.access_token_was_rejected("c1"), "no token was rejected on the proactive path");
+    }
+
+    /// Test 6. Reactive path: the tool call gets a 401, and the refresh
+    /// after it cannot reach the token endpoint (503). Exactly one tool
+    /// request, no retry, "couldn't reach", still signed in, and the
+    /// connection is in the rejected-token set. Red on the old code.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn f_946_a_401_then_an_unreachable_refresh_stays_signed_in_and_marks_the_token_rejected() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+        let far_future = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://pane-946.invalid", &format!("{}/token", server.url()), OLD_ACCESS_946, OLD_REFRESH_946, far_future);
+        let token_mock = server.mock("POST", "/token").with_status(503).expect(1).create_async().await;
+        let tool_mock = server.mock("POST", "/mcp").with_status(401).expect(1).create_async().await;
+
+        let app = make_mock_app();
+        let refresh_state = OAuthRefreshState::default();
+        let outcome = call_946(app.handle(), &db, &refresh_state, &format!("{}/mcp", server.url())).await;
+
+        match outcome {
+            Err(e @ ConnectError::Unreachable) => assert_eq!(e.user_message("Riverside"), COULDNT_REACH_946),
+            other => panic!("expected ConnectError::Unreachable, got {:?}", other),
+        }
+        tool_mock.assert_async().await;
+        token_mock.assert_async().await;
+        assert_eq!(status_and_bells_946(&db), ("connected".to_string(), 0), "still signed in, no bell");
+        assert!(refresh_state.access_token_was_rejected("c1"), "the rejected token is remembered");
+    }
+
+    /// Test 7. The stale-token guard. After a 401 and an unreachable
+    /// refresh, the next call sends nothing while the token endpoint is
+    /// still down. Once it answers, the next call refreshes first and
+    /// sends only the NEW token. `old_bearer_mock.expect(1)` is the proof
+    /// that the rejected token is never sent again. Mutation: drop the
+    /// set check in `call_remote_tool_with_oauth_refresh_via`, the second
+    /// call re-sends the old token and this reddens.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn f_946_a_rejected_access_token_is_never_sent_again_before_a_refresh_succeeds() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+        let far_future = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://pane-946.invalid", &format!("{}/token", server.url()), OLD_ACCESS_946, OLD_REFRESH_946, far_future);
+        let mcp_url = format!("{}/mcp", server.url());
+
+        let token_down = server.mock("POST", "/token").with_status(503).expect(2).create_async().await;
+        let old_bearer_mock = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", format!("Bearer {}", OLD_ACCESS_946).as_str())
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let app = make_mock_app();
+        let refresh_state = OAuthRefreshState::default();
+
+        // First call: 401 on the old token, refresh cannot reach.
+        let first = call_946(app.handle(), &db, &refresh_state, &mcp_url).await;
+        assert!(matches!(first, Err(ConnectError::Unreachable)), "first call: {:?}", first);
+        assert!(refresh_state.access_token_was_rejected("c1"));
+
+        // Second call, token endpoint still down: no tool request at all.
+        let second = call_946(app.handle(), &db, &refresh_state, &mcp_url).await;
+        assert!(matches!(second, Err(ConnectError::Unreachable)), "second call: {:?}", second);
+        assert!(refresh_state.access_token_was_rejected("c1"), "still remembered while no refresh has succeeded");
+        token_down.assert_async().await;
+        token_down.remove_async().await;
+
+        // The token endpoint answers again.
+        let token_up = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"access_token": NEW_ACCESS_946, "refresh_token": NEW_REFRESH_946, "expires_in": 3600}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let new_bearer = format!("Bearer {}", NEW_ACCESS_946);
+        let init_response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": { "protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock-service", "version": "1.0"} }
+        });
+        let _init_new = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", new_bearer.as_str())
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init_response.to_string())
+            .create_async()
+            .await;
+        let _initialized_new = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", new_bearer.as_str())
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call_new = server
+            .mock("POST", "/mcp")
+            .match_header("authorization", new_bearer.as_str())
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "you are Riverside"}], "isError": false}}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        // Third call: refreshes first, then sends only the new token.
+        let third = call_946(app.handle(), &db, &refresh_state, &mcp_url).await;
+        match third {
+            Ok(result) => assert_eq!(result.text, "you are Riverside"),
+            Err(e) => panic!("third call: expected success with the new token, got {:?}", e),
+        }
+        token_up.assert_async().await;
+        call_new.assert_async().await;
+        old_bearer_mock.assert_async().await;
+        assert!(!refresh_state.access_token_was_rejected("c1"), "a successful refresh clears the mark");
+        assert_eq!(status_and_bells_946(&db), ("connected".to_string(), 0));
+    }
+
+    /// Test 8. Regression guard, reactive path: a token endpoint that
+    /// rejects the refresh (401) still marks the connection as needing
+    /// sign-in, with the existing line and one bell. Passes on the old
+    /// code and must keep passing.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn f_946_a_real_rejection_by_the_token_endpoint_still_needs_sign_in() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+        let far_future = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://pane-946.invalid", &format!("{}/token", server.url()), OLD_ACCESS_946, OLD_REFRESH_946, far_future);
+        let token_mock = server.mock("POST", "/token").with_status(401).expect(1).create_async().await;
+        let tool_mock = server.mock("POST", "/mcp").with_status(401).expect(1).create_async().await;
+
+        let app = make_mock_app();
+        let refresh_state = OAuthRefreshState::default();
+        let outcome = call_946(app.handle(), &db, &refresh_state, &format!("{}/mcp", server.url())).await;
+
+        match outcome {
+            Err(ConnectError::Other(msg)) => assert_eq!(msg, "Riverside needs you to sign in again. Settings, Connections."),
+            other => panic!("expected the existing sign-in-again line, got {:?}", other),
+        }
+        tool_mock.assert_async().await;
+        token_mock.assert_async().await;
+        assert_eq!(status_and_bells_946(&db), ("needs_reauth".to_string(), 1));
+    }
+
+    /// Test 11. Concurrent callers while the token endpoint cannot be
+    /// reached: every one says "couldn't reach", none makes a tool
+    /// request, raises a bell, or writes a status.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    async fn f_946_concurrent_calls_with_an_unreachable_token_endpoint_each_say_couldnt_reach() {
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        let mut server = mockito::Server::new_async().await;
+        let near_expiry = TokenExpiry::At((chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339());
+        seed_oauth_connection(&db, "c1", "Riverside", "https://pane-946.invalid", &closed_local_url_946("/token"), OLD_ACCESS_946, OLD_REFRESH_946, near_expiry);
+        let tool_mock = server.mock("POST", "/mcp").expect(0).create_async().await;
+        let mcp_url = format!("{}/mcp", server.url());
+
+        let app = make_mock_app();
+        let handle = app.handle();
+        let refresh_state = OAuthRefreshState::default();
+        let (r1, r2, r3, r4) = tokio::join!(
+            call_946(handle, &db, &refresh_state, &mcp_url),
+            call_946(handle, &db, &refresh_state, &mcp_url),
+            call_946(handle, &db, &refresh_state, &mcp_url),
+            call_946(handle, &db, &refresh_state, &mcp_url),
+        );
+
+        for (i, r) in [r1, r2, r3, r4].into_iter().enumerate() {
+            assert!(matches!(r, Err(ConnectError::Unreachable)), "call #{}: {:?}", i, r);
+        }
+        tool_mock.assert_async().await;
+        assert_eq!(status_and_bells_946(&db), ("connected".to_string(), 0));
     }
 }
 
