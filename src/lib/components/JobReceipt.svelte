@@ -72,13 +72,18 @@
   .job-receipt-name { font-weight: 600; }
   .job-receipt-status, .job-receipt-time { opacity: 0.65; }
   .job-receipt-line { opacity: 0.85; }
+  /* #934: a teal link, the same look as Open session in the Jobs panel. */
   .job-receipt-open {
     background: none;
-    border: 1px solid rgba(255, 255, 255, 0.2);
-    border-radius: 6px;
-    color: inherit;
-    padding: 2px 8px;
+    border: none;
+    padding: 0;
+    align-self: flex-start;
+    color: var(--accent);
     font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
+  }
+  .job-receipt-open:hover {
+    color: var(--accent-hover);
   }
 </style>

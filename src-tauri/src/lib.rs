@@ -1609,6 +1609,7 @@ pub fn run() {
             // the spawn/schedule chip's own job_id read, by id.
             ai::scheduler::get_job_status,
             ai::scheduler::get_job_receipts,
+            ai::scheduler::get_wake_brief_rows,
 
             // §36.3.8 (#3050 PR 8) — Home Scheduled panel: the one query
             // (every job except spawns, across projects) and "Run now".
