@@ -5870,6 +5870,78 @@ pub(crate) fn bell_for_finished_run(
 /// as `last_error` and not shown in the bell.
 const DISPATCH_FAILURE_BELL_BODY: &str = "Pane could not start this job, so it did not run.";
 
+/// #810: the outcome word for a run that never started. It is not a
+/// `JobOutcome`: `JobOutcome` is what a turn returns, and a run that could not
+/// start has no turn. Always one of `ingest::JOB_RUN_OUTCOMES`.
+const JOB_RUN_COULD_NOT_START: &str = "could_not_start";
+
+/// #810: the one row a run that ended without its turn's report-back writes
+/// into its origin chat: `could_not_start` from `record_dispatch_failure`,
+/// `failed` from `release_unsettled_run`. `content` is a fixed Pane sentence,
+/// never error text or an id. The key is `job-run-{run_id}` because no
+/// own-session message exists to key on; a new run id on each firing gives a
+/// repeating job a row per firing. `model` is set (the job's agent's model, or
+/// "pane" if it has none) so the chat draws a bubble, not a chip. Writes
+/// nothing without an origin chat that has a bound agent. Goes through
+/// `ingest_external_messages_impl`, never the registered command. Returns
+/// whether a row was stored.
+fn write_run_ended_row<R: tauri::Runtime>(
+    conn: &rusqlite::Connection,
+    app: &tauri::AppHandle<R>,
+    job_id: &str,
+    origin_session_id: Option<&str>,
+    run_id: &str,
+    outcome: &str,
+    content: &str,
+) -> bool {
+    let Some(origin_sid) = origin_session_id else {
+        return false;
+    };
+    let origin_agent_id: Option<String> = conn
+        .query_row("SELECT agent_id FROM chat_sessions WHERE id = ?1", params![origin_sid], |row| row.get(0))
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    let Some(origin_agent_id) = origin_agent_id else {
+        eprintln!("[REPORT-BACK] job {}: origin session {} has no bound agent, no {} row", job_id, origin_sid, outcome);
+        return false;
+    };
+    let model: Option<String> = conn
+        .query_row(
+            "SELECT a.model FROM agent_jobs j JOIN ai_agents a ON a.id = j.agent_id WHERE j.id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    let message = crate::ai::ingest::ExternalMessage {
+        target_session_id: origin_sid.to_string(),
+        source_message_id: format!("job-run-{}", run_id),
+        role: "assistant".to_string(),
+        content: content.to_string(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        source_agent_id: origin_agent_id,
+        attachment_ids: None,
+        tool_calls: None,
+        tool_results: None,
+        model: Some(model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "pane".to_string())),
+        token_count: None,
+        job_id: Some(job_id.to_string()),
+        job_run_id: Some(run_id.to_string()),
+        job_run_outcome: Some(outcome.to_string()),
+    };
+    let result = crate::ai::ingest::ingest_external_messages_impl(&[message], conn);
+    eprintln!("[REPORT-BACK] job {} -> session {} ({}): {:?}", job_id, origin_sid, outcome, result);
+    let stored = result.inserted_count > 0;
+    if stored && crate::ai::chat::is_session_open(origin_sid) {
+        emit_chip_changed(app, job_id, origin_sid, "inserted");
+    }
+    stored
+}
+
 /// #772: the reason kept on a job that could not start: the first non-empty
 /// line of the error, or a fallback when the error has no text.
 fn dispatch_failure_reason(error: &str) -> String {
@@ -5914,6 +5986,18 @@ fn record_dispatch_failure<R: tauri::Runtime>(
     } else {
         (write_job_terminal_status_with_reason(&conn, &job.id, JobOutcome::Failed, Some(&reason)), None)
     };
+    // #810: the run never started, so no report-back will come. `Err` from
+    // `prepare_job_dispatch` is the only way here; the outcome never reads
+    // `error`.
+    write_run_ended_row(
+        &conn,
+        app,
+        &job.id,
+        job.origin_session_id.as_deref(),
+        &job.run_id,
+        JOB_RUN_COULD_NOT_START,
+        DISPATCH_FAILURE_BELL_BODY,
+    );
     drop(conn);
 
     emit_chip_changed(app, &job.id, chip_target, status);
@@ -9217,15 +9301,15 @@ async fn supervise_job_run<R: tauri::Runtime>(
     job_id: String,
     kind: String,
     chip_target: String,
-    _origin_session_id: Option<String>,
-    _run_id: String,
+    origin_session_id: Option<String>,
+    run_id: String,
     settled: Arc<std::sync::atomic::AtomicBool>,
     run: tauri::async_runtime::JoinHandle<()>,
 ) {
     if let Err(e) = run.await {
         eprintln!("[SCHEDULER] job {} ({}): its run ended abnormally: {}", job_id, kind, e);
     }
-    release_unsettled_run(&db, &app, &job_id, &kind, &chip_target, &settled);
+    release_unsettled_run(&db, &app, &job_id, &kind, &chip_target, origin_session_id.as_deref(), &run_id, &settled);
     wake_tick_if_a_job_waits(&db, &app, &job_id);
 }
 
@@ -9237,6 +9321,8 @@ fn release_unsettled_run<R: tauri::Runtime>(
     job_id: &str,
     kind: &str,
     chip_target: &str,
+    origin_session_id: Option<&str>,
+    run_id: &str,
     settled: &std::sync::atomic::AtomicBool,
 ) {
     if settled.load(std::sync::atomic::Ordering::SeqCst) {
@@ -9254,11 +9340,24 @@ fn release_unsettled_run<R: tauri::Runtime>(
         if current.as_deref() != Some("running") {
             return;
         }
-        if kind == "recurring" || kind == "heartbeat" {
+        let status = if kind == "recurring" || kind == "heartbeat" {
             settle_recurring_job_outcome_with_reason(&conn, job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT)).0
         } else {
             write_job_terminal_status_with_reason(&conn, job_id, JobOutcome::Failed, Some(RUN_ENDED_UNEXPECTEDLY_TEXT))
-        }
+        };
+        // #810: the run's report-back never ran, so write its row here. Only
+        // a run this function settled gets one; a run that settled itself
+        // returned above.
+        write_run_ended_row(
+            &conn,
+            app,
+            job_id,
+            origin_session_id,
+            run_id,
+            job_run_outcome_for(JobOutcome::Failed),
+            RUN_ENDED_UNEXPECTEDLY_TEXT,
+        );
+        status
     };
     eprintln!("[SCHEDULER] job {} ({}): run ended without settling, released as {}", job_id, kind, status);
     emit_chip_changed(app, job_id, chip_target, status);
