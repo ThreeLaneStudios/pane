@@ -17,7 +17,47 @@
  * branches it exercises.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, fireEvent, cleanup } from '@testing-library/svelte/svelte5';
+
+// #938: the real Settings.svelte is mounted for the one-press test at the end
+// of this file. The mocks below are the same ones Settings.consentDeepLink.test.ts
+// uses. Only the Tauri `invoke` is observed; commands are counted by name.
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(() => Promise.resolve(() => {})),
+  emit: vi.fn(() => Promise.resolve()),
+}));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn(() => Promise.resolve('0.0.0-test')) }));
+vi.mock('$lib/refreshEvent', () => ({
+  REASON_CREATED: 'created',
+  ENTITY_CATEGORY: 'category',
+  subscribeDataChanged: vi.fn(() => Promise.resolve(() => {})),
+}));
+vi.mock('$lib/stores/authStore', async () => {
+  const { writable } = await import('svelte/store');
+  return {
+    isAuthenticated: writable(false),
+    userEmail: writable(null),
+    signIn: vi.fn(),
+    signUp: vi.fn(),
+    signOut: vi.fn(),
+    isAccountEnabled: vi.fn(() => Promise.resolve(false)),
+  };
+});
+vi.mock('$lib/stores/syncStore', async () => {
+  const { writable } = await import('svelte/store');
+  return { autoSyncEnabled: writable(false), startAutoSync: vi.fn(), stopAutoSync: vi.fn(), lastSyncTime: writable(null) };
+});
+vi.mock('$lib/sync', () => ({
+  subscribeSyncStatus: vi.fn(() => () => {}),
+  getSyncHistory: vi.fn(() => []),
+  syncWithPeer: vi.fn(),
+}));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
+vi.mock('@tauri-apps/plugin-updater', () => ({ check: vi.fn(() => Promise.resolve(null)) }));
+vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: vi.fn() }));
 
 function makeAbBehaviorHarness(invokeImpl: (cmd: string, args: any) => Promise<any>) {
   let abMaxIter = 30;
@@ -157,5 +197,89 @@ describe("#3050 PR 8 — adding 'Concurrent jobs' does NOT perturb PR 3's existi
     await h.handleAbBlur('job_concurrency', 8, 1, 20, 2);
     expect(h.abJobCeiling).toBe(200);
     expect(h.abMaxIter).toBe(30);
+  });
+});
+
+// ── #938: one change, one save (the real Settings.svelte) ────────────────────
+//
+// Typing a value and pressing Tab fires `change` and then `blur`. Both call
+// `handleAbBlur`, and each used to send `set_ai_setting`. Mutation (actually
+// run): removed the in-flight record from `handleAbBlur`. Failure: the
+// "same value" tests redden with a count of 2.
+
+describe('#938: the AI behaviour inputs save once per change, in the real Settings', () => {
+  const FIELDS = [
+    { label: 'Concurrent jobs', key: 'job_concurrency', value: '5' },
+    { label: 'No-progress timeout', key: 'loop_timeout_seconds', value: '60' },
+    { label: 'Overall job ceiling', key: 'job_ceiling_tool_calls', value: '250' },
+    { label: 'Checkpoint', key: 'max_tool_iterations', value: '12' },
+  ];
+  const saves = (key: string) =>
+    invokeMock.mock.calls.filter(([c, a]) => c === 'set_ai_setting' && a?.key === key).map(([, a]) => a.value);
+
+  beforeEach(() => {
+    invokeMock.mockReset().mockImplementation(async (cmd: string) => {
+      if (['get_agents', 'connections_list', 'secrets_list', 'ai_list_runtime_connections'].includes(cmd)) return [];
+      return null;
+    });
+  });
+  afterEach(() => cleanup());
+
+  async function inputFor(view: ReturnType<typeof render>, label: string, slug: string) {
+    await fireEvent.click(Array.from(view.container.querySelectorAll('button.seg-btn')).find((b) => b.textContent?.trim() === 'AI')!);
+    const rows = await vi.waitFor(() => {
+      const found = Array.from(view.container.querySelectorAll('.form-row')).filter((r) =>
+        r.querySelector('.form-row-label')?.textContent?.toLowerCase().includes(label.toLowerCase()) && r.querySelector('input[type="number"]'));
+      expect(found.length, `${slug}: a row labelled ${label}`).toBeGreaterThan(0);
+      return found;
+    });
+    return rows[0].querySelector('input[type="number"]') as HTMLInputElement;
+  }
+
+  for (const f of FIELDS) {
+    it(`${f.key}: change then blur with the same value sends one set_ai_setting`, async () => {
+      const Settings = (await import('./Settings.svelte')).default;
+      const view = render(Settings, { props: { onClose: () => {} } });
+      const input = await inputFor(view, f.label, f.key);
+      input.value = f.value;
+      await fireEvent.change(input);
+      await fireEvent.blur(input);
+      await vi.waitFor(() => expect(saves(f.key).length).toBeGreaterThan(0));
+      expect(saves(f.key)).toEqual([f.value]);
+    });
+  }
+
+  it('a new value after a save is saved again (the record is not a lock)', async () => {
+    const Settings = (await import('./Settings.svelte')).default;
+    const view = render(Settings, { props: { onClose: () => {} } });
+    const input = await inputFor(view, 'Concurrent jobs', 'job_concurrency');
+    input.value = '5';
+    await fireEvent.change(input);
+    await fireEvent.blur(input);
+    await vi.waitFor(() => expect(saves('job_concurrency')).toEqual(['5']));
+    input.value = '7';
+    await fireEvent.change(input);
+    await fireEvent.blur(input);
+    await vi.waitFor(() => expect(saves('job_concurrency')).toEqual(['5', '7']));
+  });
+
+  it('a failed save is tried again on the next change of the same value', async () => {
+    let fail = true;
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (['get_agents', 'connections_list', 'secrets_list', 'ai_list_runtime_connections'].includes(cmd)) return [];
+      if (cmd === 'set_ai_setting' && args?.key === 'job_concurrency' && fail) throw new Error('disk');
+      return null;
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const Settings = (await import('./Settings.svelte')).default;
+    const view = render(Settings, { props: { onClose: () => {} } });
+    const input = await inputFor(view, 'Concurrent jobs', 'job_concurrency');
+    input.value = '5';
+    await fireEvent.change(input);
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith('[AIBehavior] Failed to save', 'job_concurrency', ':', expect.anything()));
+    expect(saves('job_concurrency')).toEqual(['5']);
+    fail = false;
+    await fireEvent.blur(input);
+    await vi.waitFor(() => expect(saves('job_concurrency')).toEqual(['5', '5']));
   });
 });

@@ -2,6 +2,7 @@ import { get } from 'svelte/store';
 import { canvasState, type CanvasViewType } from '$lib/stores/canvas';
 import { activeProject, activeChatThreadId, activeSessionOrigin, projects } from '$lib/stores/app';
 import * as api from '$lib/api';
+import type { Session } from '$lib/types';
 import { isVisibleLoadedMessage } from '$lib/services/messageVisibility';
 
 let navigationGeneration = 0;
@@ -25,6 +26,14 @@ export interface NavigateDestination {
    * resolves and returns the session for display.
    */
   sessionId?: string;
+  /**
+   * #938: the session a caller already got back from `api.switchSession`
+   * for `sessionId`. When present, STEP 3 uses it and does not send
+   * `switch_session` a second time. Callers that read the session first
+   * (to learn its `project_id`) pass it; a caller that does not, leaves it
+   * out and STEP 3 resolves the session itself, as before.
+   */
+  resolvedSession?: { id: string; origin?: Session['origin'] | null };
 }
 
 export interface NavigateOptions {
@@ -127,7 +136,7 @@ export async function navigateTo(
   // click-to-open, #3050 PR 6) takes priority over the default "this
   // project's active session" resolution (§30.2.4 re-key).
   const session = destination.sessionId
-    ? await api.switchSession(destination.sessionId)
+    ? (destination.resolvedSession ?? await api.switchSession(destination.sessionId))
     : await api.getActiveSession(destination.projectId || 'workspace');
   const threadId = session.id;
   

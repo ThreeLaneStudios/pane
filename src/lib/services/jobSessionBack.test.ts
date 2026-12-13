@@ -66,7 +66,7 @@ describe('goToJobSessionBackTarget — one-deep, second call is a no-op', () => 
     await goToJobSessionBackTarget();
 
     expect(api.switchSession).toHaveBeenCalledWith('sess-previous');
-    expect(navigateTo).toHaveBeenCalledWith({ view: 'kanban', projectId: 'proj-x', sessionId: 'sess-previous' });
+    expect(navigateTo).toHaveBeenCalledWith({ view: 'kanban', projectId: 'proj-x', sessionId: 'sess-previous', resolvedSession: { id: 'sess-previous', project_id: 'proj-x' } });
     expect(get(jobSessionBackTarget)).toBeNull();
   });
 
@@ -76,7 +76,7 @@ describe('goToJobSessionBackTarget — one-deep, second call is a no-op', () => 
 
     await goToJobSessionBackTarget();
 
-    expect(navigateTo).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-home' });
+    expect(navigateTo).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-home', resolvedSession: { id: 'sess-home', project_id: 'workspace' } });
   });
 
   it('a second call with no target set is a safe no-op — no switchSession, no navigateTo', async () => {

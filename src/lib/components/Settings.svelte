@@ -1677,6 +1677,13 @@
   /// `max_tool_iterations` HIGHER than the current ceiling also raises the
   /// ceiling to match, for the same reason — a user raising the checkpoint
   /// without separately raising the ceiling must still get a working turn.
+  // #938: `change` and `blur` both call `handleAbBlur` (the spinner arrows fire
+  // only `change`; an empty or non-number revert needs `blur`), so Tab after a
+  // typed value used to save twice. The value last saved, or on its way, is
+  // kept per key. A call whose clamped value equals it returns early. A failed
+  // save puts the old record back, so the next change tries again.
+  const abSaveRecord: Record<string, number | undefined> = {};
+
   async function handleAbBlur(
     key: 'max_tool_iterations' | 'loop_timeout_seconds' | 'job_ceiling_tool_calls' | 'job_concurrency',
     rawValue: number | string,
@@ -1723,6 +1730,16 @@
     if (ceilingToSave !== null) {
       abJobCeiling = ceilingToSave;
     }
+    // #938: already saved, or being saved, at this value: nothing to send. The reactive state above is
+    // already updated, so an empty-input revert still redraws.
+    if (abSaveRecord[key] === num && (ceilingToSave === null || abSaveRecord['job_ceiling_tool_calls'] === ceilingToSave)) {
+      return;
+    }
+    const previousRecord = abSaveRecord[key];
+    const previousCeilingRecord = abSaveRecord['job_ceiling_tool_calls'];
+    abSaveRecord[key] = num;
+    if (ceilingToSave !== null) abSaveRecord['job_ceiling_tool_calls'] = ceilingToSave;
+
     // Save to DB
     try {
       await invoke('set_ai_setting', { key, value: String(num) });
@@ -1751,6 +1768,8 @@
         setTimeout(() => { abJobCeilingSavedVisible = false; }, 2000);
       }
     } catch (e) {
+      abSaveRecord[key] = previousRecord;
+      if (ceilingToSave !== null) abSaveRecord['job_ceiling_tool_calls'] = previousCeilingRecord;
       console.warn('[AIBehavior] Failed to save', key, ':', e);
     }
   }

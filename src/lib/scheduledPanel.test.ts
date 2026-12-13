@@ -319,7 +319,9 @@ describe('#3050 PR 8 — openScheduledJobSession (row click -> switch_session + 
     await openScheduledJobSession(row({ session_id: 'sess-1' }), { switchSession, navigateTo });
 
     expect(switchSession).toHaveBeenCalledWith('sess-1');
-    expect(navigateTo).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-1' });
+    // #938: the session `switchSession` already returned is handed on, so
+    // `navigateTo` does not send `switch_session` a second time.
+    expect(navigateTo).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-1', resolvedSession: { id: 'sess-1', project_id: 'workspace' } });
   });
 
   it('calls navigateTo({ view: "kanban", projectId }) for a project-scoped session', async () => {
@@ -328,7 +330,7 @@ describe('#3050 PR 8 — openScheduledJobSession (row click -> switch_session + 
 
     await openScheduledJobSession(row({ session_id: 'sess-2' }), { switchSession, navigateTo });
 
-    expect(navigateTo).toHaveBeenCalledWith({ view: 'kanban', projectId: 'proj-cabinet', sessionId: 'sess-2' });
+    expect(navigateTo).toHaveBeenCalledWith({ view: 'kanban', projectId: 'proj-cabinet', sessionId: 'sess-2', resolvedSession: { id: 'sess-2', project_id: 'proj-cabinet' } });
   });
 
   /** Mutation guard: a row click that navigates WITHOUT first calling
