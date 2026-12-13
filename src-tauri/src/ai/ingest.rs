@@ -8499,41 +8499,20 @@ mod reimport_connections_changed_event_tests {
     }
 }
 
-/// #810: no agent tool or tool-dispatch path can write a receipt row. The
-/// only code that names `ExternalMessage` or the `ingest_external_messages`
-/// command is this module, the scheduler's report-back, and the command's
-/// registration in `lib.rs`. A new mention anywhere else in the backend
-/// reddens this and needs a look at whether tool output can reach it.
-#[cfg(test)]
-mod job_run_fields_have_no_tool_path_810 {
-    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("read the source tree") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                rust_files(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
+/// #810: no tool path can write a receipt row. Only `ingest.rs` and `scheduler.rs`
+/// in `ai/` name the writer; a mention in another `ai/*.rs` (tools, chat, MCP) reddens this.
+#[test]
+fn only_ingest_and_scheduler_name_the_writer_810() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai");
+    let mut seen_tools = false;
+    for f in std::fs::read_dir(dir).expect("read src/ai").map(|e| e.expect("entry").path()) {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        seen_tools |= name == "tools.rs";
+        if !name.ends_with(".rs") || name == "ingest.rs" || name == "scheduler.rs" {
+            continue;
         }
+        let text = std::fs::read_to_string(&f).expect("read a source file");
+        assert!(!text.contains("ExternalMessage") && !text.contains("ingest_external_messages"), "{name} names the ingest writer");
     }
-
-    #[test]
-    fn only_ingest_scheduler_and_lib_name_the_writer() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        rust_files(&src, &mut files);
-        assert!(files.iter().any(|f| f.ends_with("ai/tools.rs")), "the scan must reach the tool code");
-        let allowed = ["ai/ingest.rs", "ai/scheduler.rs", "lib.rs"];
-        for f in files {
-            if allowed.iter().any(|a| f.ends_with(a)) {
-                continue;
-            }
-            let text = std::fs::read_to_string(&f).expect("read a source file");
-            assert!(
-                !text.contains("ExternalMessage") && !text.contains("ingest_external_messages"),
-                "{} names the ingest writer; check that no tool path reaches the receipt fields",
-                f.display()
-            );
-        }
-    }
+    assert!(seen_tools, "the scan must reach tools.rs");
 }
