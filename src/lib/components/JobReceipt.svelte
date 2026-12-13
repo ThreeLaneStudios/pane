@@ -35,7 +35,7 @@
       const session = await api.switchSession(sessionId);
       sessionStore.setActiveSessionFromSwitch(session as Session);
       const home = !session.project_id || session.project_id === 'workspace';
-      await navigateTo(home ? { view: 'home', sessionId } : { view: 'kanban', projectId: session.project_id, sessionId });
+      await navigateTo(home ? { view: 'home', sessionId, resolvedSession: session } : { view: 'kanban', projectId: session.project_id, sessionId, resolvedSession: session });
       recordJobSessionEntry(previous, sessionId);
     } catch {
       receiptAnchor.set(null);

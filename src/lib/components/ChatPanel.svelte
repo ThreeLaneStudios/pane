@@ -1,6 +1,7 @@
 <script lang="ts">
   import { marked } from 'marked';
   import { invoke } from '@tauri-apps/api/core';
+  import { untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { open } from '@tauri-apps/plugin-shell';
   import * as api from '$lib/api';
@@ -830,8 +831,11 @@
     if (seq === receiptReadSeq) receiptsByRow = next;
   }
 
+  // #938: the effect depends on `receiptReadKey` only. `refreshReceipts` reads
+  // `reportRows` before its first await, and `reportRows` is a new array on
+  // every streamed chunk, so without `untrack` each chunk sent a read.
   $effect(() => {
-    if (receiptReadKey) void refreshReceipts();
+    if (receiptReadKey) untrack(() => { void refreshReceipts(); });
   });
 
   // Open session (JobReceipt) records where the job's session should land.

@@ -265,6 +265,8 @@ export interface SessionOpenDeps {
     view: 'home' | 'kanban';
     projectId?: string;
     sessionId?: string;
+    /** #938: the session `switchSession` returned, so `navigateTo` does not send it again. */
+    resolvedSession?: { id: string; project_id: string };
   }) => Promise<unknown>;
   /**
    * #3166 C58: `sessionStore.setActiveSessionFromSwitch` — the Jobs
@@ -319,9 +321,9 @@ export async function openScheduledJobSession(
   deps.setActiveSession?.(session);
   const isHome = !session.project_id || session.project_id === 'workspace';
   if (isHome) {
-    await deps.navigateTo({ view: 'home', sessionId: row.session_id });
+    await deps.navigateTo({ view: 'home', sessionId: row.session_id, resolvedSession: session });
   } else {
-    await deps.navigateTo({ view: 'kanban', projectId: session.project_id, sessionId: row.session_id });
+    await deps.navigateTo({ view: 'kanban', projectId: session.project_id, sessionId: row.session_id, resolvedSession: session });
   }
   deps.recordBackTarget?.(previousSessionId, row.session_id);
 }

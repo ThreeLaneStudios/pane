@@ -111,8 +111,8 @@ export async function goToJobSessionBackTarget(): Promise<void> {
   sessionStore.setActiveSessionFromSwitch(session);
   const isHome = !session.project_id || session.project_id === 'workspace';
   if (isHome) {
-    await navigateTo({ view: 'home', sessionId: target });
+    await navigateTo({ view: 'home', sessionId: target, resolvedSession: session });
   } else {
-    await navigateTo({ view: 'kanban', projectId: session.project_id, sessionId: target });
+    await navigateTo({ view: 'kanban', projectId: session.project_id, sessionId: target, resolvedSession: session });
   }
 }

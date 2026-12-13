@@ -140,9 +140,9 @@
           // user-reachable-view set stays derivable without running the
           // app (see that module's own doc comment).
           if (isHome) {
-            await navigateTo({ view: 'home', sessionId: notif.target_id });
+            await navigateTo({ view: 'home', sessionId: notif.target_id, resolvedSession: session });
           } else {
-            await navigateTo({ view: 'kanban', projectId: session.project_id, sessionId: notif.target_id });
+            await navigateTo({ view: 'kanban', projectId: session.project_id, sessionId: notif.target_id, resolvedSession: session });
           }
           recordJobSessionEntry(previousSessionId, notif.target_id);
         } catch (routingErr) {

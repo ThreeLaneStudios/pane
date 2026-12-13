@@ -84,7 +84,7 @@ describe('JobReceipt', () => {
   it('Open session switches to the job session and records the anchor; an unsettled run opens at the end', async () => {
     const { getByRole, unmount } = draw({});
     await fireEvent.click(getByRole('button', { name: 'Open session' }));
-    await vi.waitFor(() => expect(navigateToMock).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-job' }));
+    await vi.waitFor(() => expect(navigateToMock).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-job', resolvedSession: { id: 'sess-job', project_id: 'workspace' } }));
     expect(switchSessionMock).toHaveBeenCalledWith('sess-job');
     expect(get(receiptAnchor)).toEqual({ sessionId: 'sess-job', messageId: 'own-1' });
     unmount();
