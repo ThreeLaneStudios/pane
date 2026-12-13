@@ -2722,7 +2722,8 @@ export async function getJobStatus(jobId: string): Promise<JobStatusInfo | null>
 /** #810 (spec 36.8.1): what the receipt in a chat needs for one job report
  *  row, read live (`ai::scheduler::get_job_receipts`). `job_exists: false`
  *  means "A deleted job" and no Open session. `anchor_exists: false` means
- *  Open session opens the session at its end. */
+ *  Open session opens the session at its end. `ChatPanel` reads these and
+ *  draws `JobReceipt`; a failed read draws the report rows as ordinary messages. */
 export interface JobReceiptFields {
   message_id: string;
   job_run_id: string;

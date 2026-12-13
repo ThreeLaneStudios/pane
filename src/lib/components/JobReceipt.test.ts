@@ -1,0 +1,92 @@
+/** #810 PR 2: the receipt row. Pane draws it from the fields, as text. */
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, fireEvent } from '@testing-library/svelte/svelte5';
+import { get } from 'svelte/store';
+import JobReceipt from './JobReceipt.svelte';
+import { receiptAnchor } from '$lib/jobReceipt';
+import type { JobReceiptFields } from '$lib/api';
+
+const { switchSessionMock, navigateToMock } = vi.hoisted(() => ({ switchSessionMock: vi.fn(), navigateToMock: vi.fn() }));
+vi.mock('$lib/api', () => ({ switchSession: switchSessionMock }));
+vi.mock('$lib/services/navigation', () => ({ navigateTo: navigateToMock }));
+vi.mock('$lib/stores/sessionStore', () => ({ sessionStore: { setActiveSessionFromSwitch: vi.fn() } }));
+
+const base: JobReceiptFields = {
+  message_id: 'm1', job_run_id: 'run-1', job_run_outcome: 'finished', job_id: 'job-1', job_exists: true,
+  job_name: 'Morning brief', job_session_id: 'sess-job', anchor_message_id: 'own-1', anchor_exists: true, needs_ok: false,
+};
+const HEADER = '**Agent** (job job-1) reported:\n\n';
+const draw = (fields: Partial<JobReceiptFields>, content = HEADER + 'Found three notes. Extra.') =>
+  render(JobReceipt, { fields: { ...base, ...fields }, content, timeText: '9:00 AM' });
+
+beforeEach(() => {
+  switchSessionMock.mockReset().mockResolvedValue({ id: 'sess-job', project_id: 'workspace' });
+  navigateToMock.mockReset().mockResolvedValue(undefined);
+  receiptAnchor.set(null);
+});
+
+describe('JobReceipt', () => {
+  it('receipt_row_never_renders_as_html', () => {
+    const { container } = draw({}, HEADER + '<img src=x onerror="window.__pwned=1"> done.');
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.textContent).toContain('<img src=x onerror="window.__pwned=1"> done.');
+  });
+
+  it('shows the name, the outcome word, the line, and the time for a finished run', () => {
+    const { container } = draw({});
+    expect(container.textContent).toContain('Morning brief');
+    expect(container.textContent).toContain('Finished');
+    expect(container.textContent).toContain('Found three notes.');
+    expect(container.textContent).not.toContain('Extra');
+    expect(container.textContent).not.toContain('job-1');
+    expect(container.textContent).not.toContain('Agent');
+    expect(container.textContent).toContain('9:00 AM');
+  });
+
+  it('receipt_failed_shows_run_failed_line_and_open_session', () => {
+    const { container, queryByRole } = draw({ job_run_outcome: 'failed' }, HEADER + 'provider error - see transcript');
+    expect(container.textContent).toContain('This run failed. Open the session to see why.');
+    expect(container.textContent).not.toContain('provider error');
+    expect(queryByRole('button', { name: 'Open session' })).not.toBeNull();
+  });
+
+  it('receipt_could_not_start_shows_fixed_line_and_no_open_session', () => {
+    const { container, queryByRole } = draw({ job_run_outcome: 'could_not_start', anchor_exists: false, anchor_message_id: 'job-run-run-1' }, 'Pane could not start this job, so it did not run.');
+    expect(container.textContent).toContain('Pane could not start this job, so it did not run.');
+    expect(queryByRole('button', { name: 'Open session' })).toBeNull();
+  });
+
+  it('receipt_deleted_job_shows_a_deleted_job_and_no_open_session', () => {
+    const { container, queryByRole } = draw({ job_exists: false, job_name: null, job_session_id: null });
+    expect(container.querySelector('.job-receipt-name')?.textContent).toBe('A deleted job');
+    expect(queryByRole('button', { name: 'Open session' })).toBeNull();
+  });
+
+  it('shows "Needs your OK" in place of the outcome, with no line', () => {
+    const { container } = draw({ needs_ok: true });
+    expect(container.textContent).toContain('Needs your OK');
+    expect(container.textContent).not.toContain('Finished');
+    expect(container.textContent).not.toContain('Found three notes');
+  });
+
+  it('Open session switches to the job session and records the anchor; an unsettled run opens at the end', async () => {
+    const { getByRole, unmount } = draw({});
+    await fireEvent.click(getByRole('button', { name: 'Open session' }));
+    await vi.waitFor(() => expect(navigateToMock).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-job' }));
+    expect(switchSessionMock).toHaveBeenCalledWith('sess-job');
+    expect(get(receiptAnchor)).toEqual({ sessionId: 'sess-job', messageId: 'own-1' });
+    unmount();
+    receiptAnchor.set(null);
+    const { getByRole: getSecond } = draw({ job_run_outcome: 'failed', anchor_exists: false, anchor_message_id: 'job-run-run-1' });
+    await fireEvent.click(getSecond('button', { name: 'Open session' }));
+    await vi.waitFor(() => expect(get(receiptAnchor)).toEqual({ sessionId: 'sess-job', messageId: null }));
+  });
+
+  it('clears the anchor when the session cannot be opened', async () => {
+    switchSessionMock.mockRejectedValue(new Error('gone'));
+    const { getByRole } = draw({});
+    await fireEvent.click(getByRole('button', { name: 'Open session' }));
+    await vi.waitFor(() => expect(switchSessionMock).toHaveBeenCalled());
+    await vi.waitFor(() => expect(get(receiptAnchor)).toBeNull());
+  });
+});

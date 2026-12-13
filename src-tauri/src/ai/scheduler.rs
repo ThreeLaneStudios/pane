@@ -5056,9 +5056,10 @@ pub(crate) fn read_job_receipts(conn: &rusqlite::Connection, thread_id: &str) ->
     rows.collect()
 }
 
-/// The one line a failed receipt read returns. NOT yet approved by Matt (#810
-/// PR B2 says so); nothing draws it until PR 2.
-const JOB_RECEIPTS_READ_FAILED_TEXT: &str = "Pane could not read the job receipts.";
+/// The one line a failed receipt read returns (approved by Matt, #810, 2026-12-13).
+/// It is the command's fixed error text and is not drawn on screen: the chat
+/// falls back to ordinary report rows when a read fails.
+const JOB_RECEIPTS_READ_FAILED_TEXT: &str = "Pane couldn't load this job's result. Try again in a moment.";
 
 #[tauri::command]
 pub fn get_job_receipts(thread_id: String, db: State<DbState>) -> Result<Vec<JobReceiptFields>, String> {
@@ -16203,7 +16204,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         conn.execute_batch("DROP TABLE connection_consent_requests").unwrap();
         let app = receipt_app_810(conn);
         let err = receipts_via_command_810(&app, &origin).expect_err("a missing table must fail the read");
-        assert_eq!(err, "Pane could not read the job receipts.");
+        assert_eq!(err, "Pane couldn't load this job's result. Try again in a moment.");
     }
 
     /// A lock that cannot be taken returns the same fixed sentence, with no
@@ -16219,7 +16220,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             }).join();
         });
         let err = receipts_via_command_810(&app, "any-thread").expect_err("a poisoned lock must fail the read");
-        assert_eq!(err, "Pane could not read the job receipts.");
+        assert_eq!(err, "Pane couldn't load this job's result. Try again in a moment.");
     }
 
     // ── #810 PR 1b: a run that could not start, a run that ended unsettled ───

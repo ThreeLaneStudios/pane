@@ -5,9 +5,12 @@
   import { open } from '@tauri-apps/plugin-shell';
   import * as api from '$lib/api';
   import type { ChatMessage, Session } from '$lib/types';
+  import type { JobReceiptFields } from '$lib/api';
   import SessionDropdownHeader from '$lib/components/SessionDropdownHeader.svelte';
   import ReadOnlySessionNotice from '$lib/components/ReadOnlySessionNotice.svelte';
   import ConsentCard from '$lib/components/ConsentCard.svelte';
+  import JobReceipt from '$lib/components/JobReceipt.svelte';
+  import { receiptAnchor } from '$lib/jobReceipt';
   import { formatModelName } from '$lib/utils/modelNames';
   import { FRESH_SESSION_HINT, FRESH_SESSION_HINT_HOME, sessionStore } from '$lib/stores/sessionStore';
   import { isSystemNoiseMessage } from '$lib/services/messageVisibility';
@@ -785,6 +788,54 @@
   let jobStatuses: Record<string, JobStatusSnapshot> = $state({});
   let jobStatusPollHandle: ReturnType<typeof setInterval> | null = null;
 
+  // #810 PR 2 (spec 36.8.1): a report row is drawn as a receipt only when
+  // `get_job_receipts` returned fields for it. A chat row does not say so
+  // itself, and nothing here reads a row's content to decide. A failed read
+  // leaves `receiptsByRow` empty, so every report row is drawn as an ordinary
+  // bubble with the full reply, no line is shown, and the chip keeps its words
+  // (Matt's ruling, #810, 2026-12-13). The next refresh point reads again: a
+  // change in the chat's messages, `pane-consent-changed`, or a chip status
+  // flip. No timer.
+  let receiptsByRow: Record<string, JobReceiptFields> = $state({});
+  let receiptReadSeq = 0;
+  let reportRows = $derived(visibleMessages.filter(m => m.job_id && m.model && !m.synthetic && !m.consent_request_id));
+  let receiptReadKey = $derived(
+    reportRows.length ? `${reportRows[0].thread_id}|${reportRows.map(m => m.id).join(',')}|${messages.length}` : ''
+  );
+  let receiptJobIds = $derived(
+    new Set(visibleMessages.map(m => receiptsByRow[m.id]?.job_id).filter((id): id is string => !!id))
+  );
+
+  async function refreshReceipts() {
+    const threadId = reportRows[0]?.thread_id;
+    if (!threadId) return;
+    const seq = ++receiptReadSeq;
+    let next: Record<string, JobReceiptFields> = {};
+    try {
+      next = Object.fromEntries((await api.getJobReceipts(threadId)).map(r => [r.message_id, r]));
+    } catch {
+      console.warn('[JOB-RECEIPT] read failed: receipts unavailable, drawing report rows as messages');
+    }
+    if (seq === receiptReadSeq) receiptsByRow = next;
+  }
+
+  $effect(() => {
+    if (receiptReadKey) void refreshReceipts();
+  });
+
+  // Open session (JobReceipt) records where the job's session should land.
+  // Once that session's messages are on screen, scroll to the stored message;
+  // the existing scroll-to-end effect covers "not found". The delay lets that
+  // effect's own 50ms scroll finish first.
+  $effect(() => {
+    const anchor = $receiptAnchor;
+    if (!anchor || activeThreadId !== anchor.sessionId) return;
+    if (messages.length > 0 && !messages.some(m => m.thread_id === anchor.sessionId)) return;
+    receiptAnchor.set(null);
+    const id = anchor.messageId;
+    if (id && messages.some(m => m.id === id)) setTimeout(() => scrollToMessage(id), 100);
+  });
+
   // Every chip's own job_id currently in view, whose last-known status
   // (or lack of one yet) is NOT terminal — these are the only ids worth
   // polling. Re-derives automatically as `visibleMessages`/`jobStatuses`
@@ -884,6 +935,7 @@
         return;
       }
       void handleChipStatusFlip(job_id);
+      void refreshReceipts();
     }).then(fn => {
       if (cancelled) {
         fn();
@@ -916,6 +968,7 @@
           .map(m => m.job_id as string)
       );
       for (const id of ids) void handleChipStatusFlip(id);
+      void refreshReceipts();
     }).then(fn => {
       if (cancelled) {
         fn();
@@ -1029,6 +1082,9 @@
           <div class="consent-card-row" data-message-id={message.id}>
             <ConsentCard requestId={message.consent_request_id} />
           </div>
+        {:else if receiptsByRow[message.id]}
+          <!-- #810 PR 2: the short receipt for a job's report row. Plain text. -->
+          <JobReceipt fields={receiptsByRow[message.id]} content={message.content} timeText={formatTimestamp(message.created_at)} />
         {:else if message.continued}
           <!-- §36.2.1/§36.2.3 (#3050 PR 3): the progress divider. The row's
                own `content` IS the exact copy ("Continuing — N tool calls so
@@ -1074,7 +1130,7 @@
                `model`/`job_id` values). -->
           <div class="schedule-chip" data-message-id={message.id} data-job-id={message.job_id} data-job-status={jobStatuses[message.job_id as string]?.status ?? 'pending'}>
             <span class="schedule-chip-icon">⏱</span>
-            <span class="schedule-chip-text">{chipDisplayText(message.content, jobStatuses[message.job_id as string])}</span>
+            <span class="schedule-chip-text">{chipDisplayText(message.content, jobStatuses[message.job_id as string], receiptJobIds.has(message.job_id as string))}</span>
           </div>
         {:else if message.job_id && message.synthetic && message.role === 'user'}
           <!-- C32 (#3128): the job/wake dispatch BRIEF — written by
