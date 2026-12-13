@@ -385,6 +385,35 @@ pub fn supersede_pending_delete_requests(conn: &Connection, job_id: &str) -> Res
     Ok(closed)
 }
 
+/// #948 (§41.7, Matt's Dec 13 ruling 1): a job has ended, so its pending
+/// delete requests close as `superseded`. A delete request has no button and
+/// nothing will answer it once the job is finished, so it must not stay
+/// pending. Only `deletes_in_job` requests of jobs whose status is one of
+/// `TERMINAL_JOB_STATUSES` are closed; change requests, other jobs' requests,
+/// and a job that can still run (including `stopped`, which can resume) are
+/// never touched. `job_id` of `None` is the startup sweep over every job.
+/// On failure the error is a class label only (no job id, no driver text).
+pub fn close_delete_requests_of_ended_jobs(_conn: &Connection, _job_id: Option<&str>) -> Result<usize, &'static str> {
+    Ok(0)
+}
+
+/// #948: the one log line for a failed close. Class label only.
+pub fn close_failure_log_line(class: &str) -> String {
+    format!("[CONSENT] Could not close delete requests of an ended job (class={})", class)
+}
+
+/// #948: `close_delete_requests_of_ended_jobs` for callers that must never
+/// fail because of it: a failure is logged by class and reported as zero.
+pub fn close_delete_requests_of_ended_jobs_logged(conn: &Connection, job_id: Option<&str>) -> usize {
+    match close_delete_requests_of_ended_jobs(conn, job_id) {
+        Ok(n) => n,
+        Err(class) => {
+            eprintln!("{}", close_failure_log_line(class));
+            0
+        }
+    }
+}
+
 /// Delete the requests that `owner_sql` selects (`WHERE` on the request
 /// table) and their card rows, card rows first: a card row references its
 /// request, and foreign keys are enforced (§41.2). One savepoint, so it
@@ -1874,6 +1903,211 @@ mod tests {
         assert_eq!(state_of(&conn, &change), (None, None), "a change request is not superseded");
         assert_eq!(state_of(&conn, &other_job), (None, None), "another job's delete request stays");
         assert_eq!(consent_card_for(&conn, &delete).unwrap().state, "superseded", "the card draws \"Earlier run\"");
+    }
+
+    // ── #948: a job's delete requests close when the job ends ──────────
+
+    fn delete_request_of(conn: &Connection, run: &str, job_id: &str) -> String {
+        request(conn, run, job_id, "conn-linear", "delete_issue", REASON_DELETES_IN_JOB)
+    }
+
+    fn is_closed_superseded(conn: &Connection, id: &str) -> bool {
+        let (at, resolution) = state_of(conn, id);
+        at.is_some() && resolution.as_deref() == Some(RESOLUTION_SUPERSEDED)
+    }
+
+    /// Test 1 and 2: a once job ending `done` or `failed` closes its delete
+    /// request; a `stopped` one (it can resume) does not.
+    /// Mutations: remove the call from `write_job_terminal_status_with_reason`
+    /// (done and failed redden); put `stopped` in the list (the stopped half reddens).
+    #[test]
+    fn a_once_job_ending_closes_its_delete_request_but_a_stopped_job_keeps_it_948() {
+        use crate::ai::chat::JobOutcome;
+        use crate::ai::scheduler::write_job_terminal_status;
+        let conn = setup_db();
+        for (job, outcome, closed) in [
+            ("job-done", JobOutcome::Done, true),
+            ("job-failed", JobOutcome::Failed, true),
+            ("job-stopped", JobOutcome::Stopped, false),
+        ] {
+            seed_job(&conn, job, "once", "running", "Morning brief");
+            let id = delete_request_of(&conn, &format!("run-{}", job), job);
+            write_job_terminal_status(&conn, job, outcome);
+            assert_eq!(is_closed_superseded(&conn, &id), closed, "{}", job);
+            if !closed {
+                assert_eq!(state_of(&conn, &id), (None, None), "{} stays pending", job);
+            }
+        }
+    }
+
+    /// Test 3 and 4: a change request on the same job, and another job's
+    /// delete request, are not closed.
+    /// Mutations: drop the `reason =` filter (change request closes); drop
+    /// the `id = ?` filter (other job's request closes).
+    #[test]
+    fn closing_on_job_end_touches_only_this_jobs_delete_requests_948() {
+        use crate::ai::chat::JobOutcome;
+        use crate::ai::scheduler::write_job_terminal_status;
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "running", "One");
+        seed_job(&conn, "job-2", "once", "running", "Two");
+        let delete = delete_request_of(&conn, "run-1", "job-1");
+        let change = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let other = delete_request_of(&conn, "run-2", "job-2");
+        write_job_terminal_status(&conn, "job-1", JobOutcome::Done);
+        assert!(is_closed_superseded(&conn, &delete));
+        assert_eq!(state_of(&conn, &change), (None, None), "a change request is not closed");
+        assert_eq!(state_of(&conn, &other), (None, None), "another job's request is not closed");
+    }
+
+    /// Test 5: the panel's pill and the receipt clear, and the receipt shows
+    /// the run's real outcome.
+    #[test]
+    fn after_the_close_the_panel_and_the_receipt_no_longer_need_an_ok_948() {
+        use crate::ai::chat::JobOutcome;
+        use crate::ai::scheduler::{get_job_status, list_scheduled_jobs, write_job_terminal_status};
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "running");
+        delete_request_of(&conn, "run-1", "job-1");
+        write_job_terminal_status(&conn, "job-1", JobOutcome::Failed);
+        let app = app_with(conn);
+        let db = app.state::<DbState>();
+        let rows = list_scheduled_jobs(db.clone()).unwrap();
+        let row = rows.iter().find(|r| r["id"] == "job-1").expect("row");
+        assert_eq!(row["needs_ok"], serde_json::json!(false), "the pill clears");
+        let receipt = get_job_status("job-1".to_string(), db.clone()).unwrap().expect("status");
+        assert_eq!(receipt["needs_ok"], serde_json::json!(false));
+        assert_eq!(receipt["status"], serde_json::json!("failed"), "the receipt reads the real outcome");
+    }
+
+    /// Test 6: the cap. Twenty one-time jobs each ended with a delete request
+    /// on one connection leave nothing counting toward the cap, so the next
+    /// refusal writes a request.
+    #[test]
+    fn ended_jobs_stop_counting_toward_the_per_connection_cap_948() {
+        use crate::ai::chat::JobOutcome;
+        use crate::ai::scheduler::write_job_terminal_status;
+        let conn = setup_db();
+        for n in 0..MAX_PENDING_REQUESTS_PER_CONNECTION {
+            let job = format!("job-{}", n);
+            seed_job(&conn, &job, "once", "running", "Brief");
+            delete_request_of(&conn, &format!("run-{}", n), &job);
+            write_job_terminal_status(&conn, &job, JobOutcome::Done);
+        }
+        seed_job(&conn, "job-next", "once", "running", "Brief");
+        let written = insert_consent_request(
+            &conn, Some("run-next"), "job-next", "conn-linear", Some("sess-job-next"), "linear__x", "delete_issue", REASON_DELETES_IN_JOB,
+        )
+        .unwrap();
+        assert!(written.is_some(), "the 21st refusal on the connection writes a request");
+    }
+
+    /// Test 7: a repeating job's third strike closes its delete requests; a
+    /// first strike does not. Mutation: drop the call from the terminal branch.
+    #[test]
+    fn a_repeating_jobs_third_strike_closes_its_delete_requests_948() {
+        use crate::ai::chat::JobOutcome;
+        use crate::ai::scheduler::settle_recurring_job_outcome_with_reason;
+        let conn = setup_db();
+        seed_job(&conn, "job-rec", "recurring", "running", "Daily");
+        let id = delete_request_of(&conn, "run-1", "job-rec");
+        let (status, _) = settle_recurring_job_outcome_with_reason(&conn, "job-rec", JobOutcome::Failed, None);
+        assert_eq!(status, "pending", "a first strike is not terminal");
+        assert_eq!(state_of(&conn, &id), (None, None), "a non-terminal strike closes nothing");
+        conn.execute("UPDATE agent_jobs SET consecutive_failures = 2, status = 'running' WHERE id = 'job-rec'", []).unwrap();
+        let (status, _) = settle_recurring_job_outcome_with_reason(&conn, "job-rec", JobOutcome::Failed, None);
+        assert_eq!(status, "failed");
+        assert!(is_closed_superseded(&conn, &id), "the third strike closes it");
+    }
+
+    /// Test 8: a user's Delete on the Active tab closes the request; a refused
+    /// cancel (the job is running) closes nothing.
+    #[test]
+    fn cancelling_a_job_closes_its_delete_requests_but_a_refused_cancel_does_not_948() {
+        use crate::ai::tools::execute_cancel_job;
+        let conn = setup_db();
+        seed_job(&conn, "job-pending", "once", "pending", "A");
+        seed_job(&conn, "job-running", "once", "running", "B");
+        let a = delete_request_of(&conn, "run-a", "job-pending");
+        let b = delete_request_of(&conn, "run-b", "job-running");
+        let db = DbState::new(conn);
+        execute_cancel_job(&serde_json::json!({ "job_id": "job-pending" }), &db).expect("cancel");
+        assert!(execute_cancel_job(&serde_json::json!({ "job_id": "job-running" }), &db).is_err());
+        let conn = db.0.lock().unwrap();
+        assert!(is_closed_superseded(&conn, &a), "cancel closes it");
+        assert_eq!(state_of(&conn, &b), (None, None), "a refused cancel closes nothing");
+    }
+
+    /// Test 9: the startup sweep closes requests of ended jobs and leaves the
+    /// rest, and a second call closes none. Mutations: remove the sweep call
+    /// (the ended half reddens); close for every status (the can-still-run
+    /// half reddens). A running one-time job is failed by the recovery first,
+    /// so its request closes; a running repeating job returns to pending and
+    /// its request stays.
+    #[test]
+    fn the_startup_sweep_closes_requests_of_ended_jobs_only_948() {
+        use crate::ai::scheduler::recover_jobs_left_running;
+        let conn = setup_db();
+        let mut ended = Vec::new();
+        let mut open = Vec::new();
+        for (job, kind, status) in [
+            ("j-done", "once", "done"),
+            ("j-failed", "once", "failed"),
+            ("j-cancelled", "once", "cancelled"),
+            ("j-run-once", "once", "running"),
+            ("j-pending", "once", "pending"),
+            ("j-paused", "once", "paused"),
+            ("j-stopped", "once", "stopped"),
+            ("j-run-rec", "recurring", "running"),
+        ] {
+            seed_job(&conn, job, kind, status, "Brief");
+            let id = delete_request_of(&conn, &format!("run-{}", job), job);
+            if ["j-done", "j-failed", "j-cancelled", "j-run-once"].contains(&job) {
+                ended.push(id);
+            } else {
+                open.push(id);
+            }
+        }
+        let change = request(&conn, "run-x", "j-done", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        recover_jobs_left_running(&conn).unwrap();
+        for id in &ended {
+            assert!(is_closed_superseded(&conn, id), "ended job's request closes");
+        }
+        for id in &open {
+            assert_eq!(state_of(&conn, id), (None, None), "a job that can still run keeps its request");
+        }
+        assert_eq!(state_of(&conn, &change), (None, None), "a change request stays");
+        assert_eq!(close_delete_requests_of_ended_jobs(&conn, None), Ok(0), "idempotent");
+    }
+
+    /// Test 10: a re-armed once job (Run job again) still has its delete
+    /// requests superseded by the claim, and the card still loads as
+    /// `superseded`. Must pass on old and new code (the request is seeded
+    /// pending on a `done` job, as an earlier version left it).
+    #[test]
+    fn run_job_again_still_supersedes_through_the_claim_948() {
+        let conn = setup_db();
+        seed_job_from_chat(&conn, "job-1", "once", "done");
+        let id = delete_request_of(&conn, "run-1", "job-1");
+        crate::ai::scheduler::run_job_once_more(&conn, "job-1").expect("re-arm");
+        let claimed = crate::ai::scheduler::claim_due_jobs(&conn, 10).expect("claim");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].superseded_delete_requests, 1);
+        assert_eq!(consent_card_for(&conn, &id).unwrap().state, "superseded");
+    }
+
+    /// Test 11: a failure to close is reported by class only, with no job id,
+    /// and never as driver text.
+    #[test]
+    fn a_failed_close_is_a_class_label_with_no_job_id_948() {
+        let conn = setup_db();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE connection_consent_requests;").expect("drop the table to force a failure");
+        let err = close_delete_requests_of_ended_jobs(&conn, Some("job-secret-id")).expect_err("no table, so it fails");
+        assert_eq!(err, "other");
+        let line = close_failure_log_line(err);
+        assert_eq!(line, "[CONSENT] Could not close delete requests of an ended job (class=other)");
+        assert!(!line.contains("job-secret-id"));
+        assert_eq!(close_delete_requests_of_ended_jobs_logged(&conn, Some("job-secret-id")), 0, "the logged form reports zero");
     }
 
     /// A request and its card row in `session`, written directly, so this
