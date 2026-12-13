@@ -219,7 +219,7 @@ describe('#938: the AI behaviour inputs save once per change, in the real Settin
 
   beforeEach(() => {
     invokeMock.mockReset().mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_agents' || cmd === 'connections_list' || cmd === 'secrets_list') return [];
+      if (['get_agents', 'connections_list', 'secrets_list', 'ai_list_runtime_connections'].includes(cmd)) return [];
       return null;
     });
   });
@@ -266,7 +266,7 @@ describe('#938: the AI behaviour inputs save once per change, in the real Settin
   it('a failed save is tried again on the next change of the same value', async () => {
     let fail = true;
     invokeMock.mockImplementation(async (cmd: string, args: any) => {
-      if (cmd === 'get_agents' || cmd === 'connections_list' || cmd === 'secrets_list') return [];
+      if (['get_agents', 'connections_list', 'secrets_list', 'ai_list_runtime_connections'].includes(cmd)) return [];
       if (cmd === 'set_ai_setting' && args?.key === 'job_concurrency' && fail) throw new Error('disk');
       return null;
     });
