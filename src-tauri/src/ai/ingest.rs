@@ -399,8 +399,30 @@ pub fn ingest_external_messages(
         messages.len()
     );
 
+    // #810: the webview can call this command, and a receipt row names a run
+    // Pane never records, so a row carrying either receipt field is refused
+    // here before any write. Only the scheduler writes them, through
+    // `ingest_external_messages_impl`. The test is on the fields, never on wording.
+    let (messages, refused): (Vec<ExternalMessage>, Vec<ExternalMessage>) =
+        messages.into_iter().partition(|m| m.job_run_id.is_none() && m.job_run_outcome.is_none());
+    let refusals: Vec<String> = refused.iter().map(refuse_receipt_fields_message).collect();
+    for line in &refusals {
+        eprintln!("[INGEST] {}", line);
+    }
+
     let conn = db.0.lock().map_err(|e| format!("Failed to lock database: {}", e))?;
-    Ok(ingest_external_messages_impl(&messages, &conn))
+    let mut result = ingest_external_messages_impl(&messages, &conn);
+    result.errors.extend(refusals);
+    Ok(result)
+}
+
+/// #810: the reported line for a row the command refused. Carries the ids the
+/// writer's own per-row errors carry, and no field values.
+fn refuse_receipt_fields_message(msg: &ExternalMessage) -> String {
+    format!(
+        "Refused a message with a run id or outcome: only the scheduler writes those (target_session_id={}, source_message_id={})",
+        msg.target_session_id, msg.source_message_id
+    )
 }
 
 
@@ -1699,6 +1721,105 @@ mod ingest_external_messages_tests {
             job_run_id: None,
             job_run_outcome: None,
         }
+    }
+
+    // ── #810: the registered command refuses the receipt fields ───────────────
+
+    fn command_app_810(conn: rusqlite::Connection) -> tauri::App<tauri::test::MockRuntime> {
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app
+    }
+
+    fn receipt_message_810(key: &str, run: Option<&str>, outcome: Option<&str>) -> ExternalMessage {
+        let mut msg = make_external_message("session-1", key, "agent-1");
+        msg.job_run_id = run.map(str::to_string);
+        msg.job_run_outcome = outcome.map(str::to_string);
+        msg
+    }
+
+    fn stored_rows_810(app: &tauri::App<tauri::test::MockRuntime>) -> Vec<String> {
+        use tauri::Manager;
+        let state = app.state::<DbState>();
+        let conn = state.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT oc_message_id FROM chat_messages_local WHERE thread_id = 'session-1' ORDER BY rowid").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    fn command_810(app: &tauri::App<tauri::test::MockRuntime>, messages: Vec<ExternalMessage>) -> IngestResult {
+        use tauri::Manager;
+        ingest_external_messages(messages, app.state::<DbState>()).expect("the command itself does not fail")
+    }
+
+    fn seeded_conn_810() -> rusqlite::Connection {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-1", Some("openclaw"), Some("main"));
+        seed_session(&conn, "session-1", "agent-1");
+        conn
+    }
+
+    /// The webview can call this command, so a row naming a run and an
+    /// outcome through it is refused and nothing is stored. Mutation: remove
+    /// the refusal in `ingest_external_messages` and this reddens.
+    #[test]
+    fn command_refuses_a_row_with_both_receipt_fields_810() {
+        let app = command_app_810(seeded_conn_810());
+        let result = command_810(&app, vec![receipt_message_810("forged", Some("run-1"), Some("finished"))]);
+        assert_eq!(result.inserted_count, 0, "{:?}", result);
+        assert_eq!(result.errors.len(), 1, "the refusal is reported: {:?}", result);
+        assert!(result.errors[0].contains("only the scheduler"), "the refusal names why: {:?}", result);
+        assert!(stored_rows_810(&app).is_empty(), "nothing is stored for a refused row");
+    }
+
+    /// The check is on the fields being present, not on their values: a row
+    /// with only one of the two is refused too, as is one with a blank run id
+    /// or an outcome outside the allowed set.
+    #[test]
+    fn command_refuses_a_row_with_only_one_receipt_field_810() {
+        let app = command_app_810(seeded_conn_810());
+        let batch = vec![
+            receipt_message_810("only-run", Some("run-1"), None),
+            receipt_message_810("only-outcome", None, Some("finished")),
+            receipt_message_810("blank", Some(""), Some("not-a-word")),
+        ];
+        let result = command_810(&app, batch);
+        assert_eq!(result.inserted_count, 0, "{:?}", result);
+        assert_eq!(result.errors.len(), 3, "{:?}", result);
+        assert!(result.errors.iter().all(|e| e.contains("only the scheduler")), "each refusal names why, not the writer's own check: {:?}", result);
+        assert!(stored_rows_810(&app).is_empty());
+    }
+
+    /// A normal row through the command is still stored, including next to a
+    /// refused row in the same batch. Mutation: refuse every row in the
+    /// command and this reddens.
+    #[test]
+    fn command_still_stores_a_row_with_neither_receipt_field_810() {
+        let app = command_app_810(seeded_conn_810());
+        let batch = vec![
+            receipt_message_810("normal-1", None, None),
+            receipt_message_810("forged", Some("run-1"), Some("finished")),
+            receipt_message_810("normal-2", None, None),
+        ];
+        let result = command_810(&app, batch);
+        assert_eq!(result.inserted_count, 2, "{:?}", result);
+        assert_eq!(result.errors.len(), 1, "{:?}", result);
+        assert_eq!(stored_rows_810(&app), vec!["normal-1".to_string(), "normal-2".to_string()]);
+    }
+
+    /// The scheduler's own path is unchanged: the same receipt row through
+    /// `ingest_external_messages_impl` is stored with both fields. This passes
+    /// on the code before the refusal, by design. Mutation: put the refusal in
+    /// `ingest_external_messages_impl` and this reddens.
+    #[test]
+    fn impl_still_stores_a_receipt_row_810() {
+        let conn = seeded_conn_810();
+        let result = ingest_external_messages_impl(&[receipt_message_810("real", Some("run-1"), Some("finished"))], &conn);
+        assert_eq!(result.inserted_count, 1, "{:?}", result);
+        let (run, outcome): (String, String) = conn
+            .query_row("SELECT job_run_id, job_run_outcome FROM chat_messages_local WHERE oc_message_id = 'real'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((run.as_str(), outcome.as_str()), ("run-1", "finished"));
     }
 
     // ── 1. Dedup idempotency ──────────────────────────────────────────────────
