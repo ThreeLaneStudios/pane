@@ -109,4 +109,31 @@ describe('ChatPanel: the job receipt (#810 PR 2)', () => {
     listenersByEvent.get('pane-consent-changed')!({ payload: {} });
     await waitFor(() => expect(container.querySelector('.job-receipt')?.textContent).toContain('Finished'));
   });
+
+  // #938: a streamed chunk replaces the message list with the same rows and a
+  // changed streaming reply. The receipts are for the same report rows, so
+  // nothing is read. Mutation (actually run): removed `untrack` from the
+  // effect. Failure: each chunk sends `get_job_receipts`, and this reddens.
+  it('does not re-read the receipts when a streamed chunk changes another message (#938)', async () => {
+    getJobReceiptsMock.mockResolvedValue([receipt()]);
+    const stream = (text: string) => ({ id: 'stream-1', thread_id: T, role: 'assistant' as const, content: text, created_at: '2026-12-10T12:05:00.000Z', synthetic: false });
+    const rows = (text: string) => [chip, row('rep-1', 'job-1', REPLY), stream(text)];
+    const { container, rerender } = render(ChatPanel, props(rows('Hel')));
+    await waitFor(() => expect(container.querySelector('.job-receipt[data-message-id="rep-1"]')).not.toBeNull());
+    expect(getJobReceiptsMock).toHaveBeenCalledTimes(1);
+    for (const text of ['Hello', 'Hello th', 'Hello there, here is']) {
+      await rerender(props(rows(text)));
+      await waitFor(() => expect(container.textContent).toContain(text));
+    }
+    expect(getJobReceiptsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('still re-reads when the set of report rows changes (#938)', async () => {
+    getJobReceiptsMock.mockResolvedValue([receipt()]);
+    const { container, rerender } = render(ChatPanel, props([chip, row('rep-1', 'job-1', REPLY)]));
+    await waitFor(() => expect(container.querySelector('.job-receipt[data-message-id="rep-1"]')).not.toBeNull());
+    expect(getJobReceiptsMock).toHaveBeenCalledTimes(1);
+    await rerender(props([chip, row('rep-1', 'job-1', REPLY), row('rep-2', 'job-1', 'Later.')]));
+    await waitFor(() => expect(getJobReceiptsMock).toHaveBeenCalledTimes(2));
+  });
 });

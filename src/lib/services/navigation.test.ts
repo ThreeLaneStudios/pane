@@ -13,7 +13,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { canvasState } from '$lib/stores/canvas';
-import { projects } from '$lib/stores/app';
+import { projects, activeSessionOrigin } from '$lib/stores/app';
 import * as api from '$lib/api';
 
 // ── Mock $lib/api ─────────────────────────────────────────────────────────────
@@ -193,6 +193,22 @@ describe('navigateTo — sessionId override (§36.7, #3050 PR 6)', () => {
     expect(vi.mocked(api.switchSession)).toHaveBeenCalledWith('session-target-1');
     expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
     expect(result.threadId).toBe('thread-target');
+  });
+
+  /// #938: a caller that already ran `switch_session` hands the session on.
+  /// `navigateTo` then must not send the command a second time, and must use
+  /// the handed session for the thread id and the origin.
+  /// Mutation (actually run): made `navigateTo` ignore `resolvedSession`.
+  /// Failure: `switchSession` is called, so this reddens.
+  it('does not call switchSession again when the caller passes resolvedSession (#938)', async () => {
+    const handed = { id: 'thread-handed', project_id: 'proj-abc-123', title: '', origin: 'schedule', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any;
+    const result = await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID, sessionId: 'thread-handed', resolvedSession: handed });
+
+    expect(vi.mocked(api.switchSession)).not.toHaveBeenCalled();
+    expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
+    expect(result.threadId).toBe('thread-handed');
+    expect(vi.mocked(api.setViewingSession)).toHaveBeenCalledWith('thread-handed');
+    expect(get(activeSessionOrigin)).toBe('schedule');
   });
 
   /// #3114 (Reed's audit): PATH 1 of the "every navigation path" set —

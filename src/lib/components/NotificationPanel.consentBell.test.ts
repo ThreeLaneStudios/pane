@@ -93,4 +93,17 @@ describe('NotificationPanel: the consent bell (#553 4d)', () => {
     await (component as any).handleRowClick(changeBell);
     expect(invokeMock).toHaveBeenCalledWith('switch_session', { sessionId: 'sess-job-target' });
   });
+
+  /// #938: the bell reads the session itself, then hands it to `navigateTo`,
+  /// which must not send `switch_session` again.
+  it('hands the session it already read to navigateTo', async () => {
+    const { navigateTo } = await import('$lib/services/navigation');
+    vi.mocked(navigateTo).mockClear();
+    const { component } = render(NotificationPanel, { panelOpen: true, onRefreshBadge: vi.fn() });
+    await (component as any).handleRowClick(changeBell);
+    expect(navigateTo).toHaveBeenCalledWith({
+      view: 'kanban', projectId: 'proj-x', sessionId: 'sess-job-target',
+      resolvedSession: expect.objectContaining({ id: 'sess-job-target', origin: 'schedule' }),
+    });
+  });
 });

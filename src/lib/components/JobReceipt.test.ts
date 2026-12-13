@@ -7,7 +7,12 @@ import { receiptAnchor } from '$lib/jobReceipt';
 import type { JobReceiptFields } from '$lib/api';
 
 const { switchSessionMock, navigateToMock } = vi.hoisted(() => ({ switchSessionMock: vi.fn(), navigateToMock: vi.fn() }));
-vi.mock('$lib/api', () => ({ switchSession: switchSessionMock }));
+vi.mock('$lib/api', () => ({
+  switchSession: switchSessionMock,
+  getActiveSession: vi.fn(),
+  setViewingSession: vi.fn().mockResolvedValue(undefined),
+  getChatMessages: vi.fn().mockResolvedValue([]),
+}));
 vi.mock('$lib/services/navigation', () => ({ navigateTo: navigateToMock }));
 vi.mock('$lib/stores/sessionStore', () => ({ sessionStore: { setActiveSessionFromSwitch: vi.fn() } }));
 
@@ -95,5 +100,19 @@ describe('JobReceipt', () => {
     await fireEvent.click(getByRole('button', { name: 'Open session' }));
     await vi.waitFor(() => expect(switchSessionMock).toHaveBeenCalled());
     await vi.waitFor(() => expect(get(receiptAnchor)).toBeNull());
+  });
+});
+
+describe('JobReceipt: one press of Open session (#938)', () => {
+  it('sends switch_session once, with the real navigateTo', async () => {
+    // The real navigateTo, not the mock: the count only means something if the
+    // code that used to send the second command is in the run.
+    const actual = await vi.importActual<typeof import('$lib/services/navigation')>('$lib/services/navigation');
+    navigateToMock.mockImplementation(actual.navigateTo);
+    const { getByRole } = draw({});
+    await fireEvent.click(getByRole('button', { name: 'Open session' }));
+    await vi.waitFor(() => expect(navigateToMock).toHaveBeenCalled());
+    await navigateToMock.mock.results[0].value;
+    expect(switchSessionMock).toHaveBeenCalledTimes(1);
   });
 });
