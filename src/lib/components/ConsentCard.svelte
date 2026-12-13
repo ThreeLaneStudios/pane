@@ -53,7 +53,7 @@
   let tool = $derived(card?.tool_name?.trim() || FALLBACK_TOOL);
   let isDelete = $derived(card?.reason === 'deletes_in_job');
 
-  let title = $derived(isDelete ? `${job} wants to delete on ${name}` : `${job} needs your OK`);
+  let title = $derived(`${job} needs your OK`);
   let pill = $derived(
     card?.state === 'allowed'
       ? 'Allowed'
@@ -158,9 +158,17 @@
       {#if card.state === 'allowed'}
         Background jobs can now act on {name}.
       {:else if card.state === 'dismissed'}
-        Not now. {job} will ask again the next time it runs.
+        {#if card.repeats}
+          Not now. {job} will ask again the next time it runs.
+        {:else}
+          Not now. {job} has already run and will not run again on its own.
+        {/if}
       {:else if isDelete}
-        {tool} deletes on {name}. Background jobs can't do this. To go ahead, ask your agent for it here.
+        {tool} can remove or overwrite things on {name}, so background jobs can't use it. To go ahead, ask your agent for it here.
+        <div class="cc-second" data-testid="consent-card-second-line">
+          If {tool} only adds or changes things, you can change its label in
+          <a href="#settings-connections" class="cc-link" data-testid="consent-card-settings-link" onclick={openConnectionSettings}>Settings › Connections</a>.
+        </div>
       {:else}
         {job} tried to use <b class="cc-tool">{tool}</b> on {name}. Background jobs are not allowed to act there yet.
         <div class="cc-second" data-testid="consent-card-second-line">

@@ -562,7 +562,8 @@ const CONSENT_FALLBACK_CONNECTION: &str = "a connection that was removed";
 /// is not an input, so it cannot reach the bell, and neither can any text
 /// the connected service sent. A change request is "{Job} needs your OK" /
 /// "Allow background actions on {Name}"; a delete request has its own
-/// wording because it has nothing to allow.
+/// body because it has nothing to allow, but the same title (#935: the tool
+/// may only add or change things, so the title never says "delete").
 pub fn connection_consent_text(reason: &str, job_title: &str, connection_name: &str) -> Option<(String, String)> {
     use crate::ai::mcp_consent::{REASON_DELETES_IN_JOB, REASON_JOBS_MAY_ACT_OFF};
     let job = job_title.trim();
@@ -572,7 +573,7 @@ pub fn connection_consent_text(reason: &str, job_title: &str, connection_name: &
     match reason {
         r if r == REASON_JOBS_MAY_ACT_OFF => Some((format!("{} needs your OK", job), format!("Allow background actions on {}", name))),
         r if r == REASON_DELETES_IN_JOB => Some((
-            format!("{} wants to delete on {}", job, name),
+            format!("{} needs your OK", job),
             "Open the session to ask your agent for it".to_string(),
         )),
         _ => None,
@@ -874,7 +875,8 @@ mod connection_consent_bell_tests_553_4d {
     #[test]
     fn the_delete_request_bell_has_its_own_words_and_no_allow() {
         let (title, body) = connection_consent_text("deletes_in_job", "Morning brief", "Linear").expect("a delete request has a bell");
-        assert_eq!(title, "Morning brief wants to delete on Linear");
+        assert_eq!(title, "Morning brief needs your OK");
+        assert!(!title.contains("delete") && !title.contains("Linear"), "the title names neither a delete nor the connection");
         assert_eq!(body, "Open the session to ask your agent for it");
         assert!(!title.contains("Allow") && !body.contains("Allow"), "a delete bell never says Allow");
     }
