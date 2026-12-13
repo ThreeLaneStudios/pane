@@ -1422,7 +1422,7 @@ fn restore_backup_internal(
     }
 
     // STEP 6: Restore keychain — SOFT on failure (recoverable via Settings)
-    let keychain_backup = backup_filename.replace(".db", "_keychain.json");
+    let keychain_backup = backup_filename.replace(".db", KEYCHAIN_SIDECAR_SUFFIX);
     let keychain_path = get_backups_dir().join(&keychain_backup);
     
     if keychain_path.exists() {
@@ -2163,6 +2163,43 @@ mod tests {
             assert_eq!(fs::read(&outside).unwrap(), b"{\"ai_anthropic_key\": \"sentinel-555-outside\"}", "the symlink target must be untouched");
             assert!(fs::symlink_metadata(dir.join("pane_20261206_030000_keychain.json")).unwrap().file_type().is_symlink());
         }
+    }
+
+    /// A backups path that exists but cannot be listed (here a regular file,
+    /// which fails as root too) is skipped: no panic, nothing counted, the
+    /// path untouched.
+    #[serial_test::serial(pane_test_root)]
+    #[test]
+    fn scrub_skips_a_backups_folder_it_cannot_read() {
+        let temp = TempDir::new().unwrap();
+        let _root = pane_root_in(&temp);
+        let dir = get_backups_dir();
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::write(&dir, b"not-a-folder-sentinel-555").unwrap();
+        assert_eq!(scrub_keychain_sidecars(), KeychainScrubSummary::default());
+        assert_eq!(fs::read(&dir).unwrap(), b"not-a-folder-sentinel-555");
+    }
+
+    /// A rewrite that cannot be written (here a folder sits at the temp path,
+    /// which fails as root too) leaves the file as it was and counts it as
+    /// left alone, not rewritten.
+    #[serial_test::serial(pane_test_root)]
+    #[test]
+    fn scrub_leaves_a_file_alone_when_the_rewrite_fails() {
+        let temp = TempDir::new().unwrap();
+        let _root = pane_root_in(&temp);
+        let dir = get_backups_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("pane_20261207_030000{}", KEYCHAIN_SIDECAR_SUFFIX));
+        let old = format!("{{\"{}\": \"{}\", \"ai_anthropic_key\": \"sentinel-555-w\"}}",
+            crate::sync::keystore::KEYCHAIN_ACCOUNT, SENTINEL_SMK);
+        fs::write(&path, &old).unwrap();
+        let blocker = dir.join(format!("pane_20261207_030000{}.tmp", KEYCHAIN_SIDECAR_SUFFIX));
+        fs::create_dir_all(&blocker).unwrap();
+        fs::write(blocker.join("keep"), b"x").unwrap();
+        assert_eq!(scrub_keychain_sidecars(), KeychainScrubSummary { rewritten: 0, already_clean: 0, left_alone: 1 });
+        assert_eq!(fs::read_to_string(&path).unwrap(), old, "the file must be unchanged when the write fails");
+        assert!(blocker.join("keep").exists(), "the clean-up must not remove a folder it did not create");
     }
 
     #[cfg(unix)]
