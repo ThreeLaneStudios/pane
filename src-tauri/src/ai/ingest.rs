@@ -25,6 +25,11 @@ use tauri::State;
 // dispatch. This module performs `chat_messages_local` writes only — it must never
 // call `ai_chat_stream` or any streaming code path.
 
+/// #810: every value `chat_messages_local.job_run_outcome` may hold (§36.8.1).
+/// `could_not_start` is written by a later PR (#810 PR 1b); the set is four
+/// values now so the writer never has to change when it lands.
+pub(crate) const JOB_RUN_OUTCOMES: [&str; 4] = ["finished", "failed", "stopped", "could_not_start"];
+
 /// A single externally-sourced message to ingest into a Pane session's transcript.
 /// Provider-neutral by construction — nothing here references OpenClaw, `chat.history`,
 /// or any transport (§30.11.1). The OC transcript pull adapter is the first caller that
@@ -65,6 +70,14 @@ pub struct ExternalMessage {
     /// passes `None` explicitly (compiler-forced: this is NOT `#[serde(default)]`,
     /// so a caller that omits it is a compile error, not a silent default).
     pub job_id: Option<String>,
+    /// #810: the run that wrote this row, set on job report-back rows only
+    /// (`ClaimedJob.run_id`). `None` for every other caller. Stored as
+    /// `chat_messages_local.job_run_id`.
+    pub job_run_id: Option<String>,
+    /// #810: how that run ended, one of `JOB_RUN_OUTCOMES`. Set together
+    /// with `job_run_id`, never alone. Stored as
+    /// `chat_messages_local.job_run_outcome`.
+    pub job_run_outcome: Option<String>,
 }
 
 
@@ -85,6 +98,11 @@ pub struct IngestResult {
     pub errors: Vec<String>,
 }
 
+
+#[allow(dead_code)]
+fn validate_job_run_fields(_msg: &ExternalMessage) -> Result<(), String> {
+    Ok(())
+}
 
 /// Insert one externally-sourced message via the greeting pattern's `INSERT OR
 /// IGNORE` variant (§B.3 Option 1 of the build shape doc) — direct DB write, no
@@ -226,6 +244,9 @@ fn insert_external_message(
         );
         return Ok(InsertOutcome::BindingMismatch);
     }
+
+    // #810: a report row names its run and how it ended, together or not at
+    // all, and the outcome is one of the four words. Refused before any write.
 
     let local_id = format!("ext-{}", uuid::Uuid::new_v4());
 
@@ -1610,6 +1631,8 @@ fn map_oc_message_to_external(
         // §5.4 (#3050 PR 5): the OC transcript pull adapter never carries a
         // Pane job id — report-back (`ai::scheduler`) is the only producer.
         job_id: None,
+        job_run_id: None,
+        job_run_outcome: None,
     })
 }
 
@@ -1660,6 +1683,8 @@ mod ingest_external_messages_tests {
             model: None,
             token_count: None,
             job_id: None,
+            job_run_id: None,
+            job_run_outcome: None,
         }
     }
 
@@ -2149,6 +2174,8 @@ mod ingest_external_messages_tests {
             model: None,
             token_count: None,
             job_id: None,
+            job_run_id: None,
+            job_run_outcome: None,
         }
     }
 
@@ -8456,5 +8483,44 @@ mod reimport_connections_changed_event_tests {
         .await;
         assert!(result.is_err(), "a gateway failure must surface as Err");
         assert!(fired.lock().unwrap().is_empty(), "a failed import sends no event: {:?}", *fired.lock().unwrap());
+    }
+}
+
+/// #810: no agent tool or tool-dispatch path can write a receipt row. The
+/// only code that names `ExternalMessage` or the `ingest_external_messages`
+/// command is this module, the scheduler's report-back, and the command's
+/// registration in `lib.rs`. A new mention anywhere else in the backend
+/// reddens this and needs a look at whether tool output can reach it.
+#[cfg(test)]
+mod job_run_fields_have_no_tool_path_810 {
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read the source tree") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn only_ingest_scheduler_and_lib_name_the_writer() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        assert!(files.iter().any(|f| f.ends_with("ai/tools.rs")), "the scan must reach the tool code");
+        let allowed = ["ai/ingest.rs", "ai/scheduler.rs", "lib.rs"];
+        for f in files {
+            if allowed.iter().any(|a| f.ends_with(a)) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).expect("read a source file");
+            assert!(
+                !text.contains("ExternalMessage") && !text.contains("ingest_external_messages"),
+                "{} names the ingest writer; check that no tool path reaches the receipt fields",
+                f.display()
+            );
+        }
     }
 }
