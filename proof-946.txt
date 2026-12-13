@@ -1,0 +1,1 @@
+Throwaway proof for #946: shows the new tests fail before the fix. Close, never merge.
