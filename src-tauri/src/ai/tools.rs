@@ -11623,10 +11623,6 @@ fn db_failure(e: rusqlite::Error) -> DeleteJobFailure {
 /// Rows that point at a to-be-deleted row of the same session are relinked
 /// first, so no statement meets a live reference.
 fn settle_rows_referencing_job(conn: &rusqlite::Connection, job_id: &str, session_id: &str) -> Result<(), DeleteJobFailure> {
-    // red scaffold: old behaviour, nothing settled
-    if !job_id.is_empty() {
-        return Ok(());
-    }
     use rusqlite::params;
     use std::collections::BTreeMap;
 
@@ -11787,8 +11783,7 @@ pub(crate) fn execute_delete_archived_job(params: &serde_json::Value, db: &DbSta
 #[tauri::command]
 pub fn delete_archived_job_command(job_id: String, db: State<DbState>) -> Result<(), String> {
     eprintln!("[delete_archived_job_command] called with job_id={}", job_id);
-    let params = serde_json::json!({ "job_id": job_id });
-    execute_delete_archived_job(&params, &db).map(|_| ())
+    delete_archived_job_logged(&job_id, &db).map_err(|f| f.command_code().to_string())
 }
 
 /// §36.3.8/Reed's PR 8 scope audit §8 (#3050 PR 8): the Scheduled panel's
