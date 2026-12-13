@@ -80,15 +80,12 @@ async fn validate_host(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr
     net_guard::hostname_precheck(host)
         .map_err(|reason| format!("SSRF block: hostname '{}' is blocked ({})", host, reason))?;
 
-    net_guard::resolve_and_pin(host, port).await.map_err(|reason| {
-        if reason.starts_with("dns_failure") {
-            format!("DNS resolution failed for {}: {}", host, reason)
-        } else {
-            format!(
-                "SSRF block: {} resolved to a blocked IP (private/loopback/link-local/reserved)",
-                host
-            )
-        }
+    net_guard::resolve_and_pin(host, port).await.map_err(|reason| match reason {
+        net_guard::GuardError::DnsFailure => format!("DNS resolution failed for {}: dns_failure", host),
+        net_guard::GuardError::BlockedIp => format!(
+            "SSRF block: {} resolved to a blocked IP (private/loopback/link-local/reserved)",
+            host
+        ),
     })
 }
 
@@ -546,6 +543,16 @@ mod tests {
     // same assertions) while the implementation they cover was extracted.
     use net_guard::is_blocked_ip;
     use std::net::IpAddr;
+
+    /// #938: `validate_host` tells a failed lookup from a blocked address by
+    /// the `GuardError` variant, with the same text as before.
+    #[tokio::test]
+    async fn validate_host_tells_a_failed_lookup_from_a_blocked_address_by_variant() {
+        let dns = validate_host("pane-938.invalid", 443).await.unwrap_err();
+        assert_eq!(dns, "DNS resolution failed for pane-938.invalid: dns_failure");
+        let blocked = validate_host("127.0.0.2", 443).await.unwrap_err();
+        assert_eq!(blocked, "SSRF block: 127.0.0.2 resolved to a blocked IP (private/loopback/link-local/reserved)");
+    }
 
     // ── SSRF / IP blocklist ───────────────────────────────────────────────────
 
