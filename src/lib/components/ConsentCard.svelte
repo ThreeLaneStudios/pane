@@ -188,7 +188,7 @@
   </div>
 {:else if loadError}
   <div class="consent-card closed" role="alert" data-testid="consent-card-load-error">
-    Couldn't load this request: {loadError}
+    {loadError}
   </div>
 {/if}
 
