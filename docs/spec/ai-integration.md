@@ -3742,6 +3742,8 @@ navigate_and_show_view` in `commands.rs`, which builds the real per-screen
 `navigate_action` JSON through a real project (`create_project_internal`),
 never a raw `INSERT`).
 
+**#799 (§42, DRAFT, not built): a third way an agent puts something on screen, on Home only.** `show_in_panel` (`docs/spec/home-views.md`, ADR-0072) opens a view in a panel beside the Home chat instead of replacing the page. It is held to this subsection's two rulings. #3043: each panel view must name an existing user-reachable place it shows (the Due Today block, a project's board, the note or sheet page), and a view with no such place cannot be added. #3044: there is no typed command and no button for it; a model that cannot call tools cannot open a view. Its list of views, `PANEL_VIEWS`, is pinned across Rust and TypeScript the way `SHOW_VIEW_SCREENS` is. `navigate`, `show_view`, and the `navigate_*` tools are unchanged, and `show_in_panel` uses its own `panel` field on the stream's final event, never `navigate_action`. `navigate_kanban` doing nothing is #800 and is not fixed by §42.
+
 ---
 
 **End of §4.8**

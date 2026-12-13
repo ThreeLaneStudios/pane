@@ -249,6 +249,7 @@ Design: `docs/design/connections/consent-design.html` (approved Dec 9). Where it
 - A connected service is trusted with the secret the user gave it and with the tool arguments the agent sends, and nothing else. Its tool descriptions and results are untrusted data.
 - The reads, acts and deletes labels and the gates in §41.7 defend against injected content steering the agent. They do not defend against a dishonest service: a service that mislabels a tool, or misuses the account the user connected, is outside what Pane can check.
 - Accepted residual: a tainted turn can still call `reads` tools, so content could steer the agent to send data to a connected service as a search argument. Same class as the `web_fetch` residual in §4.6.3.
+- (#799, §42.2, DRAFT, not built.) `show_in_panel` is a Pane reads tool: a tainted turn may call it, and it is never in `MUTATE_EXISTING_TOOLS`. The residual is the same class as the one above: untrusted content could steer which view opens on Home. It is display only, changes no data, and sends nothing anywhere.
 - Known gap: local (stdio) MCP servers are not supported because Pane has no sandbox for them yet.
 
 ## §41.11 Tests
