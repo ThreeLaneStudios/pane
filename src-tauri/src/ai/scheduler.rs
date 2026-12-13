@@ -4218,6 +4218,26 @@ pub(crate) fn claim_job(conn: &rusqlite::Connection, job_id: &str) -> Result<boo
     Ok(affected == 1)
 }
 
+/// #937: display names of the connections the user allowed for this job
+/// (a consent request closed as `allowed`) at or after `since` (the job's
+/// previous `started_at`, SQLite `datetime('now')` text), whose switch is
+/// still on. Table values only. Distinct, sorted by name. Never reads the
+/// brief's or the agent's text.
+fn allowed_connection_names_since(conn: &rusqlite::Connection, job_id: &str, since: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT c.name FROM connection_consent_requests r \
+             JOIN connections c ON c.id = r.connection_id \
+             WHERE r.job_id = ?1 AND r.resolution = 'allowed' AND r.resolved_at >= ?2 AND c.jobs_may_act = 1 \
+             ORDER BY c.name",
+        )
+        .map_err(|_| "allowed_names_prepare".to_string())?;
+    let rows = stmt
+        .query_map(params![job_id, since], |row| row.get::<_, String>(0))
+        .map_err(|_| "allowed_names_query".to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|_| "allowed_names_row".to_string())
+}
+
 /// Select due job ids (`status='pending' AND next_run_at <= now`, oldest
 /// first) and attempt to claim up to `limit` of them. §5 of Reed's scope
 /// audit: this app shares ONE `rusqlite::Connection` behind one
@@ -4260,6 +4280,21 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
 
     let mut claimed = Vec::new();
     for id in candidate_ids {
+        // #937: read the job's earlier start time BEFORE `claim_job` replaces
+        // it, so "allowed since the last run" has a fixed edge. A read that
+        // fails is logged as a class label and means "no earlier run": the
+        // claim goes on.
+        let previous_started_at: Option<String> = match conn.query_row(
+            "SELECT started_at FROM agent_jobs WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("[SCHEDULER] Job {}: could not read its earlier start time (class=started_at_read)", id);
+                None
+            }
+        };
         match claim_job(conn, &id) {
             Ok(true) => {}
             Ok(false) => {
@@ -4321,6 +4356,19 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
                 0
             }
         };
+        // #937: the connections the user allowed for this job since its
+        // previous run started. A failure is logged as a class label and
+        // gives an empty list; it never stops the claim.
+        let allowed_since_last_run = match previous_started_at.as_deref() {
+            Some(previous) => match allowed_connection_names_since(conn, &row.id, previous) {
+                Ok(names) => names,
+                Err(_) => {
+                    eprintln!("[SCHEDULER] Job {}: could not read its allowed connections (class=allowed_names_read)", row.id);
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
         claimed.push(ClaimedJob {
             id: row.id,
             kind: row.kind,
@@ -4338,7 +4386,7 @@ pub(crate) fn claim_due_jobs(conn: &rusqlite::Connection, limit: u32) -> Result<
             run_id,
             superseded_delete_requests,
             ran_late,
-            allowed_since_last_run: Vec::new(),
+            allowed_since_last_run,
         });
     }
 
@@ -7530,8 +7578,17 @@ struct JobDispatchPrep<R: tauri::Runtime> {
 
 /// #937: the model-only line added to a re-run's last message after the user
 /// allowed a connection. Pure: built from connection display names only.
-pub(crate) fn allowed_since_last_run_note(_names: &[String]) -> Option<String> {
-    None
+pub(crate) fn allowed_since_last_run_note(names: &[String]) -> Option<String> {
+    let joined = match names {
+        [] => return None,
+        [only] => only.clone(),
+        [a, b] => format!("{} and {}", a, b),
+        [rest @ .., last] => format!("{}, and {}", rest.join(", "), last),
+    };
+    Some(format!(
+        "Note from Pane: This is a background job run, not a message typed in chat. The user has now given the OK for background jobs to make changes on {names}. Carry out the request above now. If an earlier message in this conversation says a change on {names} was refused, that refusal is out of date.",
+        names = joined
+    ))
 }
 
 /// Resolves dispatch config, records the brief into the job session, and
