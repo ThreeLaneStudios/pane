@@ -1999,7 +1999,7 @@ impl RefreshFailure {
     fn from_guard(e: mcp_transport::GuardedConnectError) -> Self {
         match e {
             mcp_transport::GuardedConnectError::LookupFailed => Self::not_reached(e.log_class()),
-            mcp_transport::GuardedConnectError::NotAllowed | mcp_transport::GuardedConnectError::ClientBuild(_) => Self::rejected(e.legacy_text()),
+            mcp_transport::GuardedConnectError::NotAllowed | mcp_transport::GuardedConnectError::ClientBuild => Self::rejected(e.legacy_text()),
         }
     }
 }

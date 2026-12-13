@@ -7377,7 +7377,7 @@ mod tests {
             | LocalFailure::SavedKeyUnreadable => (),
         };
         let _ = |e: &E| match e {
-            E::Unreachable | E::TimedOut | E::KeyRejected | E::NotMcp | E::Moved { .. } | E::ToolListUnreadable | E::Other(_) => (),
+            E::Unreachable | E::TimedOut | E::KeyRejected | E::NotMcp | E::Moved { .. } | E::ToolListUnreadable | E::ToolCallFailed(_) | E::Other(_) => (),
         };
         let _ = |r: &R| match r {
             R::EndpointsChanged | R::StorageFailed | R::Rejected | R::NotReached => (),
@@ -8701,6 +8701,31 @@ mod tests {
         let stored = summary.last_error.expect("the reason is stored");
         assert_eq!(stored, "Pane couldn't reach this address.");
         assert_ne!(stored, "Pane only connects to https addresses on the public internet.");
+        assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(stored)));
+    }
+
+    /// #962: Test on an address that refuses the connection stores the
+    /// unreachable line and nothing from the driver. The request itself is the
+    /// real one (`discover_with_rmcp_via` on a closed local port).
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_failed_connect_is_stored_as_the_unreachable_reason() {
+        let _kc = KeychainGuard::set();
+        let db = DbState::new(linear_row("api_key", Some("lin_api_exampleexample")));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}/mcp", listener.local_addr().unwrap());
+        drop(listener);
+        let summary = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", move |_addr: String, bearer: Option<String>| async move {
+            mcp_transport::discover_with_rmcp_via(closed, reqwest::Client::new(), bearer.as_deref()).await
+        })
+        .await
+        .expect("a failed test is saved on the row, not returned as an error");
+        assert_eq!(summary.status, "error");
+        let stored = summary.last_error.expect("the reason is stored");
+        assert_eq!(stored, "Pane couldn't reach this address.");
+        for banned in ["rmcp", "Transport", "error sending request", "127.0.0.1"] {
+            assert!(!stored.contains(banned), "the stored reason must not contain {:?}: {}", banned, stored);
+        }
         assert_eq!(status_and_reason(&db, "c1"), ("error".to_string(), Some(stored)));
     }
 
