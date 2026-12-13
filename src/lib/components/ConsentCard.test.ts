@@ -58,6 +58,7 @@ function card(overrides: Partial<ConsentCardData> = {}): ConsentCardData {
     job_title: 'Morning brief',
     job_kind: 'once',
     can_run_again: true,
+    repeats: false,
     connection_id: 'conn-linear',
     connection_name: 'Linear',
     tool_name: 'create_issue',
@@ -119,20 +120,27 @@ describe('ConsentCard: the five approved states', () => {
   it('frame 2b: a delete request, waiting, has no buttons at all', async () => {
     const { el } = await mount(card({ reason: 'deletes_in_job', tool_name: 'delete_issue' }));
     expect(parts(el)).toEqual({
-      title: 'Morning brief wants to delete on Linear',
+      title: 'Morning brief needs your OK',
       pill: 'Waiting for you',
-      body: "delete_issue deletes on Linear. Background jobs can't do this. To go ahead, ask your agent for it here.",
+      body: "delete_issue can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If delete_issue only adds or changes things, you can change its label in Settings › Connections.",
       buttons: [],
     });
-    expect(el.querySelector('a')).toBeNull();
+    expect(norm(el.querySelector('[data-testid="consent-card-second-line"]')?.textContent)).toBe(
+      'If delete_issue only adds or changes things, you can change its label in Settings › Connections.'
+    );
+    const link = el.querySelector('[data-testid="consent-card-settings-link"]');
+    expect(link?.tagName).toBe('A');
+    expect(norm(link?.textContent)).toBe('Settings › Connections');
+    expect(el.textContent).not.toContain('deletes on');
+    expect(el.textContent).not.toContain('wants to delete');
   });
 
   it("frame 2c: a delete request after the job's next run reads Earlier run, no buttons", async () => {
     const { el } = await mount(card({ reason: 'deletes_in_job', tool_name: 'delete_issue', state: 'superseded' }));
     expect(parts(el)).toEqual({
-      title: 'Morning brief wants to delete on Linear',
+      title: 'Morning brief needs your OK',
       pill: 'Earlier run',
-      body: "delete_issue deletes on Linear. Background jobs can't do this. To go ahead, ask your agent for it here.",
+      body: "delete_issue can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If delete_issue only adds or changes things, you can change its label in Settings › Connections.",
       buttons: [],
     });
   });
@@ -156,13 +164,49 @@ describe('ConsentCard: the five approved states', () => {
   });
 
   it('frame 3b: after Not now, no buttons', async () => {
-    const { el } = await mount(card({ state: 'dismissed' }));
+    const { el } = await mount(card({ state: 'dismissed', repeats: true, job_kind: 'recurring' }));
     expect(parts(el)).toEqual({
       title: 'Morning brief needs your OK',
       pill: 'Not now',
       body: 'Not now. Morning brief will ask again the next time it runs.',
       buttons: [],
     });
+  });
+
+  /** #939 Part 3. Mutation: make the card ignore `repeats`, and this reddens. */
+  it('after Not now, a job that will not run again says so, whatever its kind field reads', async () => {
+    const line = 'Not now. Morning brief has already run and will not run again on its own.';
+    for (const job_kind of ['once', 'spawn', 'wake', 'reminder', null]) {
+      const { el } = await mount(card({ state: 'dismissed', repeats: false, job_kind }));
+      expect(parts(el).body, `kind ${job_kind}`).toBe(line);
+      cleanup();
+    }
+    // Decided from the flag, not from the kind text: a `recurring` kind with repeats false, and a
+    // `once` kind with repeats true, each follow the flag.
+    const flagOff = await mount(card({ state: 'dismissed', repeats: false, job_kind: 'recurring' }));
+    expect(parts(flagOff.el).body).toBe(line);
+    cleanup();
+    const flagOn = await mount(card({ state: 'dismissed', repeats: true, job_kind: null }));
+    expect(parts(flagOn.el).body).toBe('Not now. Morning brief will ask again the next time it runs.');
+  });
+
+  it('after Not now, the fallback job name reads "A background job" in both sentences', async () => {
+    const off = await mount(card({ state: 'dismissed', repeats: false, job_title: null }));
+    expect(parts(off.el).body).toBe('Not now. A background job has already run and will not run again on its own.');
+    cleanup();
+    const on = await mount(card({ state: 'dismissed', repeats: true, job_title: null }));
+    expect(parts(on.el).body).toBe('Not now. A background job will ask again the next time it runs.');
+  });
+
+  it('the delete card Settings link opens that connection and a tool-less card says "a tool"', async () => {
+    const { el } = await mount(card({ reason: 'deletes_in_job', tool_name: '' }));
+    expect(parts(el).body.startsWith("a tool can remove or overwrite things on Linear, so background jobs can't use it.")).toBe(true);
+    expect(norm(el.querySelector('[data-testid="consent-card-second-line"]')?.textContent)).toBe(
+      'If a tool only adds or changes things, you can change its label in Settings › Connections.'
+    );
+    await fireEvent.click(el.querySelector('[data-testid="consent-card-settings-link"]')!);
+    expect(get(settingsDeepLink)).toEqual({ tab: 'connections', connectionId: 'conn-linear' });
+    expect(mocks.navigateTo).toHaveBeenCalledWith({ view: 'settings' });
   });
 });
 
@@ -203,7 +247,7 @@ describe('ConsentCard: drawn by Pane, never from markup', () => {
     expect(parts(el).body).not.toMatch(/use\s+on/);
     cleanup();
     const del = await mount(card({ reason: 'deletes_in_job', tool_name: '   ' }));
-    expect(parts(del.el).body.startsWith('a tool deletes on Linear.')).toBe(true);
+    expect(parts(del.el).body.startsWith("a tool can remove or overwrite things on Linear, so background jobs can't use it.")).toBe(true);
   });
 });
 
