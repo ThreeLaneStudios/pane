@@ -93,7 +93,7 @@ describe('ScheduledPanel — Run now refusal surfaces a visible row error (C31 U
   /// block to `console.error(...)`-only — reddens (no
   /// `[data-testid="run-now-error"]` element is ever rendered; the test's
   /// `waitFor` times out).
-  it('shows the rejection message inline when runJobNow rejects', async () => {
+  it('shows the fixed start line inline when runJobNow rejects', async () => {
     runJobNowMock.mockRejectedValue(new Error('Run now is disabled while a run is already in flight'));
     const { container, getAllByTitle } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
@@ -104,7 +104,9 @@ describe('ScheduledPanel — Run now refusal surfaces a visible row error (C31 U
     await waitFor(() => {
       const err = container.querySelector('[data-testid="run-now-error"][data-job-id="job-active-1"]');
       expect(err).toBeTruthy();
-      expect(err?.textContent).toContain('Run now is disabled while a run is already in flight');
+      // #941: the panel shows its own fixed line, never the command's text.
+      expect(err?.textContent?.trim()).toBe("Pane couldn't start this job. Try again in a moment.");
+      expect(container.textContent).not.toContain('Run now is disabled while a run is already in flight');
     });
   });
 

@@ -5692,6 +5692,16 @@ pub async fn wait_for_running_job_to_stop(job_id: String, db: State<'_, DbState>
     }
 }
 
+/// #941 STUB for the red commit.
+pub(crate) async fn wait_for_running_job_to_stop_on(
+    _job_id: &str,
+    _db: &DbState,
+    _poll_interval: std::time::Duration,
+    _timeout: std::time::Duration,
+) -> Result<(), crate::ai::tools::JobActionFailure> {
+    Err(crate::ai::tools::JobActionFailure::Lock(String::new()))
+}
+
 /// The one fixed error string every job-turn `Failed` outcome writes —
 /// never a per-job message (the provider error itself lives in the job's
 /// own transcript/report-back text, not `agent_jobs.last_error`). Shared

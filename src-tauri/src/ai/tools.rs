@@ -11548,6 +11548,54 @@ pub fn cancel_job_command(job_id: String, db: State<DbState>) -> Result<(), Stri
     execute_cancel_job(&params, &db).map(|_| ())
 }
 
+/// #941: why a panel action on a job did not happen. STUB for the red commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JobActionFailure {
+    NotFound,
+    WrongState,
+    StillRunning,
+    Database(DbErrorClass, String),
+    Lock(String),
+}
+
+impl JobActionFailure {
+    pub(crate) fn class_label(&self) -> &'static str {
+        ""
+    }
+    pub(crate) fn command_code(&self) -> &'static str {
+        ""
+    }
+}
+
+fn pause_job_work(_job_id: &str, _db: &DbState) -> Result<(), JobActionFailure> {
+    Err(JobActionFailure::Lock(String::new()))
+}
+
+fn resume_job_work(_job_id: &str, _db: &DbState) -> Result<(), JobActionFailure> {
+    Err(JobActionFailure::Lock(String::new()))
+}
+
+fn cancel_job_work(_job_id: &str, _db: &DbState) -> Result<(), JobActionFailure> {
+    Err(JobActionFailure::Lock(String::new()))
+}
+
+pub(crate) fn log_job_action_failure(action: &str, class: &str) {
+    let line = format!("[{}] failed class={}", action, class);
+    eprintln!("{}", line);
+    #[cfg(test)]
+    LOGGED_ACTION_LINES.with(|l| l.borrow_mut().push(line));
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOGGED_ACTION_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_logged_action_lines() -> Vec<String> {
+    LOGGED_ACTION_LINES.with(|l| std::mem::take(&mut *l.borrow_mut()))
+}
+
 /// The statuses a job can end in. The delete guard and the "is anything that
 /// came from this job still live" check both read this one list, so the two
 /// can never drift apart.
@@ -23592,3 +23640,260 @@ mod spawn_wake_chain_fix_tests_3107 {
     }
 }
 
+
+/// #941: a failed Jobs panel action returns one fixed code, logs a class
+/// label only, and leaves what the AI tools tell the model unchanged.
+#[cfg(test)]
+mod job_action_failures_tests_941 {
+    use super::*;
+    use tauri::Manager;
+
+    fn setup() -> tauri::App<tauri::test::MockRuntime> {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path) \
+             VALUES ('test-agent', 'Test Agent', 'test-agent', 'main', 1, 1, 'test-agent')",
+            [],
+        )
+        .expect("seed test agent");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app.manage(crate::ai::scheduler::SchedulerWake::new());
+        take_logged_action_lines();
+        app
+    }
+
+    fn seed(db: &DbState, status: &str) -> String {
+        let job_id = crate::ai::scheduler::create_job(
+            &db.0.lock().unwrap(),
+            crate::ai::scheduler::NewJobParams {
+                kind: "once", title: "Action-failure job", brief: "brief", agent_id: "test-agent",
+                project_id: "workspace", cron: None, run_at: Some("2026-12-01 09:00:00"),
+                next_run_at: "2026-12-01 09:00:00", origin_session_id: None,
+                origin_message_id: None, parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: true,
+            },
+        )
+        .expect("seed job");
+        if status != "pending" {
+            db.0.lock().unwrap()
+                .execute("UPDATE agent_jobs SET status = ?1 WHERE id = ?2", rusqlite::params![status, job_id])
+                .expect("seed status");
+        }
+        job_id
+    }
+
+    fn drop_jobs_table(db: &DbState) {
+        db.0.lock().unwrap().execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE agent_jobs;").expect("drop agent_jobs");
+    }
+
+    fn poison(db: &DbState) {
+        std::thread::scope(|s| {
+            let _ = s.spawn(|| {
+                let _guard = db.0.lock().unwrap();
+                panic!("poison the lock");
+            }).join();
+        });
+    }
+
+    fn assert_clean_line(line: &str, job_id: &str) {
+        assert!(!line.contains(job_id), "the log line must not carry the job id: {}", line);
+        for bad in ["Job ", "DB lock", "poisoned", "no such table", "SELECT", "UPDATE", "failed:"] {
+            assert!(!line.contains(bad), "the log line must not carry {:?}: {}", bad, line);
+        }
+    }
+
+    /// 1. Each failure is typed from the row's state, never from wording, and
+    /// maps to its own class label and fixed code.
+    #[test]
+    fn typed_results_for_missing_wrong_state_running_database_and_lock() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let running = seed(&db, "running");
+        let pending = seed(&db, "pending");
+
+        assert_eq!(pause_job_work("no-such-job", &db), Err(JobActionFailure::NotFound));
+        assert_eq!(pause_job_work(&running, &db), Err(JobActionFailure::WrongState));
+        assert_eq!(resume_job_work("no-such-job", &db), Err(JobActionFailure::NotFound));
+        assert_eq!(resume_job_work(&pending, &db), Err(JobActionFailure::WrongState));
+        assert_eq!(cancel_job_work("no-such-job", &db), Err(JobActionFailure::NotFound));
+        assert_eq!(cancel_job_work(&running, &db), Err(JobActionFailure::StillRunning));
+        assert_eq!(pause_job_work(&pending, &db), Ok(()));
+        assert_eq!(resume_job_work(&pending, &db), Ok(()));
+        assert_eq!(cancel_job_work(&pending, &db), Ok(()));
+
+        let cases = [
+            (JobActionFailure::NotFound, "not_found", "failed"),
+            (JobActionFailure::WrongState, "wrong_state", "failed"),
+            (JobActionFailure::StillRunning, "still_running", "still_running"),
+            (JobActionFailure::Database(DbErrorClass::Constraint, "x".into()), "constraint", "failed"),
+            (JobActionFailure::Database(DbErrorClass::Busy, "x".into()), "database", "failed"),
+            (JobActionFailure::Database(DbErrorClass::Other, "x".into()), "database", "failed"),
+            (JobActionFailure::Lock("x".into()), "lock", "failed"),
+        ];
+        for (failure, label, code) in cases {
+            assert_eq!((failure.class_label(), failure.command_code()), (label, code), "{:?}", failure);
+        }
+
+        drop_jobs_table(&db);
+        assert!(matches!(pause_job_work(&pending, &db), Err(JobActionFailure::Database(DbErrorClass::Other, _))));
+        assert!(matches!(resume_job_work(&pending, &db), Err(JobActionFailure::Database(DbErrorClass::Other, _))));
+        assert!(matches!(cancel_job_work(&pending, &db), Err(JobActionFailure::Database(DbErrorClass::Other, _))));
+        poison(&db);
+        assert!(matches!(pause_job_work(&pending, &db), Err(JobActionFailure::Lock(_))));
+    }
+
+    /// 2. Every panel command hands back one of two fixed codes, and nothing
+    /// else: no job id, no "failed:", no driver or lock text.
+    #[tokio::test]
+    async fn commands_return_only_the_two_fixed_codes() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let wake = app.state::<crate::ai::scheduler::SchedulerWake>();
+        let running = seed(&db, "running");
+        let pending = seed(&db, "pending");
+
+        let mut errs: Vec<(&str, String, &str)> = vec![
+            ("pause missing", pause_job_command("no-such-job".into(), db.clone()).unwrap_err(), "failed"),
+            ("pause running", pause_job_command(running.clone(), db.clone()).unwrap_err(), "failed"),
+            ("resume missing", resume_job_command("no-such-job".into(), db.clone()).unwrap_err(), "failed"),
+            ("resume pending", resume_job_command(pending.clone(), db.clone()).unwrap_err(), "failed"),
+            ("cancel missing", cancel_job_command("no-such-job".into(), db.clone()).unwrap_err(), "failed"),
+            ("cancel running", cancel_job_command(running.clone(), db.clone()).unwrap_err(), "still_running"),
+            ("run now missing", crate::ai::scheduler::run_job_now("no-such-job".into(), db.clone(), wake.clone()).unwrap_err(), "failed"),
+            ("run now running", crate::ai::scheduler::run_job_now(running.clone(), db.clone(), wake.clone()).unwrap_err(), "failed"),
+            ("wait missing", crate::ai::scheduler::wait_for_running_job_to_stop("no-such-job".into(), db.clone()).await.unwrap_err(), "failed"),
+        ];
+        drop_jobs_table(&db);
+        errs.push(("pause db", pause_job_command(pending.clone(), db.clone()).unwrap_err(), "failed"));
+        errs.push(("resume db", resume_job_command(pending.clone(), db.clone()).unwrap_err(), "failed"));
+        errs.push(("cancel db", cancel_job_command(pending.clone(), db.clone()).unwrap_err(), "failed"));
+        errs.push(("clear done db", crate::ai::scheduler::clear_done_jobs_command(db.clone()).unwrap_err(), "failed"));
+        errs.push(("run now db", crate::ai::scheduler::run_job_now(pending.clone(), db.clone(), wake.clone()).unwrap_err(), "failed"));
+        poison(&db);
+        errs.push(("pause lock", pause_job_command(pending.clone(), db.clone()).unwrap_err(), "failed"));
+        errs.push(("clear done lock", crate::ai::scheduler::clear_done_jobs_command(db.clone()).unwrap_err(), "failed"));
+        errs.push(("run now lock", crate::ai::scheduler::run_job_now(pending.clone(), db.clone(), wake.clone()).unwrap_err(), "failed"));
+        errs.push(("wait lock", crate::ai::scheduler::wait_for_running_job_to_stop(running.clone(), db.clone()).await.unwrap_err(), "failed"));
+
+        for (name, err, want) in errs {
+            assert_eq!(err, want, "{}", name);
+        }
+    }
+
+    /// 3. Regression guard: what the AI tools return to the model is unchanged.
+    /// Passes on the old code and on the new.
+    #[test]
+    fn ai_tools_return_their_exact_text_for_each_failure() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let running = seed(&db, "running");
+        let pending = seed(&db, "pending");
+        let call = |f: fn(&serde_json::Value, &DbState) -> Result<String, String>, id: &str| f(&serde_json::json!({ "job_id": id }), &db);
+
+        assert_eq!(call(execute_pause_job, "gone"), Err("Job not found: gone".to_string()));
+        assert_eq!(
+            call(execute_pause_job, &running),
+            Err(format!("Job {} is not pending or stopped (already running, finished, or already paused) — cannot pause.", running))
+        );
+        assert_eq!(call(execute_resume_job, "gone"), Err("Job not found: gone".to_string()));
+        assert_eq!(call(execute_resume_job, &pending), Err(format!("Job {} is not paused — cannot resume.", pending)));
+        assert_eq!(call(execute_cancel_job, "gone"), Err("Job not found: gone".to_string()));
+        assert_eq!(call(execute_cancel_job, &running), Err(format!("Job {} is running — stop it first.", running)));
+        assert_eq!(execute_pause_job(&serde_json::json!({}), &db), Err("job_id required".to_string()));
+        assert_eq!(call(execute_pause_job, &pending), Ok("ok".to_string()));
+        assert_eq!(call(execute_resume_job, &pending), Ok("ok".to_string()));
+        assert_eq!(call(execute_cancel_job, &pending), Ok("ok".to_string()));
+
+        db.0.lock().unwrap().execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE agent_jobs;").unwrap();
+        let pause_err = call(execute_pause_job, &pending).unwrap_err();
+        assert!(pause_err.starts_with("pause_job failed: ") && pause_err.contains("no such table"), "{}", pause_err);
+        assert!(call(execute_resume_job, &pending).unwrap_err().starts_with("resume_job failed: "));
+        assert!(call(execute_cancel_job, &pending).unwrap_err().starts_with("cancel_job failed: "));
+        poison(&db);
+        assert_eq!(call(execute_pause_job, &pending), Err("poisoned lock: another task failed inside".to_string()));
+    }
+
+    /// 4. The log line a failed command prints is the one a test reads, and it
+    /// carries a class label only. A good command logs nothing.
+    #[tokio::test]
+    async fn failed_commands_log_a_class_label_only() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let wake = app.state::<crate::ai::scheduler::SchedulerWake>();
+        let running = seed(&db, "running");
+        let pending = seed(&db, "pending");
+        let done = seed(&db, "done");
+
+        let one = |lines: Vec<String>| {
+            assert_eq!(lines.len(), 1, "exactly one line per failure: {:?}", lines);
+            lines.into_iter().next().unwrap()
+        };
+
+        let _ = pause_job_command(running.clone(), db.clone());
+        assert_eq!(one(take_logged_action_lines()), "[pause_job] failed class=wrong_state");
+        let _ = pause_job_command("no-such-job".into(), db.clone());
+        assert_eq!(one(take_logged_action_lines()), "[pause_job] failed class=not_found");
+        let _ = resume_job_command(pending.clone(), db.clone());
+        assert_eq!(one(take_logged_action_lines()), "[resume_job] failed class=wrong_state");
+        let _ = cancel_job_command(running.clone(), db.clone());
+        assert_eq!(one(take_logged_action_lines()), "[cancel_job] failed class=still_running");
+        let _ = crate::ai::scheduler::run_job_now(running.clone(), db.clone(), wake.clone());
+        let run_line = one(take_logged_action_lines());
+        assert!(run_line.starts_with("[run_job_now] failed class="), "{}", run_line);
+        let _ = crate::ai::scheduler::wait_for_running_job_to_stop("no-such-job".into(), db.clone()).await;
+        assert_eq!(one(take_logged_action_lines()), "[wait_for_running_job_to_stop] failed class=not_found");
+        let _ = delete_archived_job_command(running.clone(), db.clone());
+        assert_eq!(one(take_logged_action_lines()), "[delete_archived_job] failed class=not_terminal");
+        let _ = delete_archived_job_command("no-such-job".into(), db.clone());
+        assert_eq!(one(take_logged_action_lines()), "[delete_archived_job] failed class=not_found");
+
+        for id in [&running, &pending, &done] {
+            let _ = pause_job_command(id.clone(), db.clone());
+            let _ = cancel_job_command(id.clone(), db.clone());
+        }
+        for line in take_logged_action_lines() {
+            assert_clean_line(&line, &running);
+            assert_clean_line(&line, &pending);
+        }
+
+        // A good command logs no failure line.
+        let fresh = seed(&db, "pending");
+        pause_job_command(fresh.clone(), db.clone()).unwrap();
+        resume_job_command(fresh.clone(), db.clone()).unwrap();
+        cancel_job_command(fresh.clone(), db.clone()).unwrap();
+        crate::ai::scheduler::clear_done_jobs_command(db.clone()).unwrap();
+        assert_eq!(take_logged_action_lines(), Vec::<String>::new());
+
+        drop_jobs_table(&db);
+        let _ = crate::ai::scheduler::clear_done_jobs_command(db.clone());
+        let clear_line = one(take_logged_action_lines());
+        assert_eq!(clear_line, "[clear_done_jobs] failed class=database");
+        assert_clean_line(&clear_line, &pending);
+        poison(&db);
+        let _ = crate::ai::scheduler::clear_done_jobs_command(db.clone());
+        assert_eq!(one(take_logged_action_lines()), "[clear_done_jobs] failed class=lock");
+        let _ = pause_job_command(pending.clone(), db.clone());
+        assert_eq!(one(take_logged_action_lines()), "[pause_job] failed class=lock");
+    }
+
+    /// 5. A job that never leaves `running` ends the wait with `StillRunning`.
+    /// The deadline is injected, so the test makes no real 30 second wait.
+    #[tokio::test]
+    async fn wait_that_runs_out_of_time_is_still_running() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let running = seed(&db, "running");
+        let stopped = seed(&db, "stopped");
+        let poll = std::time::Duration::from_millis(1);
+
+        let timed_out = crate::ai::scheduler::wait_for_running_job_to_stop_on(&running, &db, poll, std::time::Duration::ZERO).await;
+        assert_eq!(timed_out, Err(JobActionFailure::StillRunning));
+        assert_eq!(JobActionFailure::StillRunning.command_code(), "still_running");
+        assert_eq!(crate::ai::scheduler::wait_for_running_job_to_stop_on(&stopped, &db, poll, std::time::Duration::ZERO).await, Ok(()));
+        assert_eq!(
+            crate::ai::scheduler::wait_for_running_job_to_stop_on("no-such-job", &db, poll, std::time::Duration::ZERO).await,
+            Err(JobActionFailure::NotFound)
+        );
+    }
+}
