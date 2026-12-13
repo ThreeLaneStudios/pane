@@ -425,7 +425,7 @@ Pane's taint protection (§4.6.3) covers every Pane-dispatched turn, proactive i
 
 `navigate*`, `show_view`, `set_filter` are UI-driving tools. In a proactive turn they are **offered but no-op** (return `"Not available in a background job."`), so a scheduled job never yanks the user's screen. Offered-not-withheld because the model's instructions reference them and a tool error is clearer than a missing tool.
 
-(#799, §42.2, DRAFT, not built: `show_in_panel` joins this set when it is built. In a proactive turn it is offered and does nothing, and the automatic open of a newly created note or sheet in the Home panel, §42.6, does not fire.)
+(#799, §42.2, DRAFT, not built: `show_on_desk` joins this set when it is built. In a proactive turn it is offered and does nothing, and a note or sheet it creates does not open on the Desk, §42.6.)
 
 ### §36.5.4 Tests
 
