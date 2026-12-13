@@ -5056,9 +5056,10 @@ pub(crate) fn read_job_receipts(conn: &rusqlite::Connection, thread_id: &str) ->
     rows.collect()
 }
 
-/// The one line a failed receipt read returns. NOT yet approved by Matt (#810
-/// PR B2 says so); nothing draws it until PR 2.
-const JOB_RECEIPTS_READ_FAILED_TEXT: &str = "Pane could not read the job receipts.";
+/// The one line a failed receipt read returns (approved by Matt, #810, 2026-12-13).
+/// It is the command's fixed error text and is not drawn on screen: the chat
+/// falls back to ordinary report rows when a read fails.
+const JOB_RECEIPTS_READ_FAILED_TEXT: &str = "Pane couldn't load this job's result. Try again in a moment.";
 
 #[tauri::command]
 pub fn get_job_receipts(thread_id: String, db: State<DbState>) -> Result<Vec<JobReceiptFields>, String> {

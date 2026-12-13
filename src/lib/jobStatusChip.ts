@@ -71,8 +71,12 @@ const NEEDS_OK_SUFFIX = ' · needs your OK';
  *  '...'"). Empty string for an unknown/pending job (the chip's own
  *  original text already says everything needed in that case — this
  *  function adds nothing, never subtracts). */
-export function chipStatusSuffix(snapshot: JobStatusSnapshot | undefined): string {
+export function chipStatusSuffix(snapshot: JobStatusSnapshot | undefined, hasReceipt = false): string {
   if (!snapshot) return '';
+  // #810 (spec 36.8.1): a job with a receipt row in this chat leaves the
+  // done, failed, and needs-OK words to the receipt.
+  if (hasReceipt && ['done', 'failed'].includes(snapshot.status)) return '';
+  if (hasReceipt && snapshot.status === 'pending') return '';
   switch (snapshot.status) {
     case 'pending':
       // Ruling 3 (live-test #1b fix PR): a recurring/heartbeat job's
@@ -133,9 +137,9 @@ export function chipStatusSuffix(snapshot: JobStatusSnapshot | undefined): strin
  *  snapshot carries no `next_run_at` (a paused job, or an older
  *  snapshot shape) — same "don't invent text the data doesn't support"
  *  convention `chipStatusSuffix` already follows for an unknown status. */
-export function chipDisplayText(messageContent: string, snapshot: JobStatusSnapshot | undefined): string {
+export function chipDisplayText(messageContent: string, snapshot: JobStatusSnapshot | undefined, hasReceipt = false): string {
   const nextClause = snapshot?.next_run_at ? ` · next ${formatScheduleDateTime(snapshot.next_run_at)}` : '';
-  return messageContent + nextClause + chipStatusSuffix(snapshot);
+  return messageContent + nextClause + chipStatusSuffix(snapshot, hasReceipt);
 }
 
 /** Whether a job's status is terminal — once true, the polling loop in

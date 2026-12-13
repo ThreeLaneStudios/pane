@@ -1,6 +1,6 @@
 /** #810 PR 2: the receipt row. Pane draws it from the fields, as text. */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import JobReceipt from './JobReceipt.svelte';
 import { receiptAnchor } from '$lib/jobReceipt';
@@ -70,23 +70,23 @@ describe('JobReceipt', () => {
   });
 
   it('Open session switches to the job session and records the anchor; an unsettled run opens at the end', async () => {
-    const a = draw({});
-    await fireEvent.click(a.getByRole('button', { name: 'Open session' }));
-    await waitFor(() => expect(navigateToMock).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-job' }));
+    const { getByRole, unmount } = draw({});
+    await fireEvent.click(getByRole('button', { name: 'Open session' }));
+    await vi.waitFor(() => expect(navigateToMock).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-job' }));
     expect(switchSessionMock).toHaveBeenCalledWith('sess-job');
     expect(get(receiptAnchor)).toEqual({ sessionId: 'sess-job', messageId: 'own-1' });
-    a.unmount();
+    unmount();
     receiptAnchor.set(null);
-    const b = draw({ job_run_outcome: 'failed', anchor_exists: false, anchor_message_id: 'job-run-run-1' });
-    await fireEvent.click(b.getByRole('button', { name: 'Open session' }));
-    await waitFor(() => expect(get(receiptAnchor)).toEqual({ sessionId: 'sess-job', messageId: null }));
+    const { getByRole: getSecond } = draw({ job_run_outcome: 'failed', anchor_exists: false, anchor_message_id: 'job-run-run-1' });
+    await fireEvent.click(getSecond('button', { name: 'Open session' }));
+    await vi.waitFor(() => expect(get(receiptAnchor)).toEqual({ sessionId: 'sess-job', messageId: null }));
   });
 
   it('clears the anchor when the session cannot be opened', async () => {
     switchSessionMock.mockRejectedValue(new Error('gone'));
     const { getByRole } = draw({});
     await fireEvent.click(getByRole('button', { name: 'Open session' }));
-    await waitFor(() => expect(switchSessionMock).toHaveBeenCalled());
-    await waitFor(() => expect(get(receiptAnchor)).toBeNull());
+    await vi.waitFor(() => expect(switchSessionMock).toHaveBeenCalled());
+    await vi.waitFor(() => expect(get(receiptAnchor)).toBeNull());
   });
 });

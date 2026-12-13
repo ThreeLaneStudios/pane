@@ -10,15 +10,9 @@ beforeAll(() => {
     disconnect() {}
   };
   const win = globalThis.window as any;
-  if (!win.addEventListener) {
-    win.addEventListener = globalThis.addEventListener?.bind(globalThis) ?? (() => {});
-  }
-  if (!win.removeEventListener) {
-    win.removeEventListener = globalThis.removeEventListener?.bind(globalThis) ?? (() => {});
-  }
-  if (!win.document) {
-    win.document = globalThis.document;
-  }
+  win.addEventListener ??= globalThis.addEventListener?.bind(globalThis) ?? (() => {});
+  win.removeEventListener ??= globalThis.removeEventListener?.bind(globalThis) ?? (() => {});
+  win.document ??= globalThis.document;
 });
 
 vi.mock('@tauri-apps/plugin-shell', () => ({ open: vi.fn() }));
@@ -33,51 +27,11 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }));
 const { getJobStatusMock, getJobReceiptsMock } = vi.hoisted(() => ({ getJobStatusMock: vi.fn(), getJobReceiptsMock: vi.fn() }));
 vi.mock('$lib/api', () => ({
   getMainAgent: vi.fn().mockResolvedValue({ name: 'Pane' }),
-  listSessions: vi.fn().mockResolvedValue([]),
-  createSession: vi.fn().mockResolvedValue({ id: 'sess-1', title: '' }),
-  switchSession: vi.fn().mockResolvedValue(undefined),
-  hideSession: vi.fn().mockResolvedValue(undefined),
-  unhideSession: vi.fn().mockResolvedValue(undefined),
-  renameSession: vi.fn().mockResolvedValue(undefined),
-  getActiveSession: vi.fn().mockResolvedValue(null),
   getAgents: vi.fn().mockResolvedValue([]),
-  listRuntimeConnections: vi.fn().mockResolvedValue([
-    { runtime_type: 'openclaw', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] },
-    { runtime_type: 'openrouter', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] },
-    { runtime_type: 'anthropic', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] },
-    { runtime_type: 'ollama', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] },
-  ]),
+  listRuntimeConnections: vi.fn().mockResolvedValue([]),
   getJobStatus: getJobStatusMock,
   getJobReceipts: getJobReceiptsMock,
 }));
-
-vi.mock('$lib/stores/sessionStore', async (importOriginal) => {
-  const original = (await importOriginal()) as any;
-  const { writable } = await import('svelte/store');
-  const store = writable({ sessions: [], activeSession: null, loading: false, error: null });
-  return {
-    ...original,
-    sessionStore: {
-      subscribe: store.subscribe,
-      loadSessions: vi.fn().mockResolvedValue(undefined),
-      createSession: vi.fn().mockResolvedValue({ id: 'new', title: '' }),
-      switchSession: vi.fn().mockResolvedValue(undefined),
-      hideSession: vi.fn().mockResolvedValue(undefined),
-      unhideSession: vi.fn().mockResolvedValue(undefined),
-      renameSession: vi.fn().mockResolvedValue(undefined),
-      reset: vi.fn(),
-      __set: store.set,
-    },
-    sortSessions: original.sortSessions,
-    shouldShowFilter: (count: number) => count >= 8,
-    getSessionDisplayTitle: (s: any) => s.title || 'Session',
-    EMPTY_STATE_SINGLE: { headline: 'Just this one so far', body: '' },
-    filterSessions: (sessions: any[]) => ({
-      visible: sessions.filter((s: any) => s.hidden_at === null),
-      hidden: sessions.filter((s: any) => s.hidden_at !== null),
-    }),
-  };
-});
 
 const T = 'thread-open-1';
 const row = (id: string, jobId: string, reply: string) => ({
@@ -115,7 +69,8 @@ describe('ChatPanel: the job receipt (#810 PR 2)', () => {
     expect(container.textContent).not.toContain('long full reply');
     expect(container.querySelector('.message[data-message-id="old-1"]')?.textContent).toContain('Old full reply.');
     expect(container.querySelector('.job-receipt[data-message-id="old-1"]')).toBeNull();
-    await waitFor(() => expect(chipText(container)).toBe('Scheduled: Morning brief'));
+    await waitFor(() => expect(container.querySelector('[data-job-id="job-1"]')?.getAttribute('data-job-status')).toBe('failed'));
+    expect(chipText(container)).toBe('Scheduled: Morning brief');
   });
 
   it('keeps the failed word on a chip whose job has no receipt', async () => {
