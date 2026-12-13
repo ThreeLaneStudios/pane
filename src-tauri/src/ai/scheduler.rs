@@ -16345,8 +16345,10 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     async fn dispatch_failure_without_origin_writes_no_row() {
         let conn = make_conn();
         let origin = seed_captain_and_origin_810(&conn);
-        let unbound = create_session_internal(&conn, "workspace", "captain-810", "user", true, None).unwrap().id;
-        conn.execute("UPDATE chat_sessions SET agent_id = NULL WHERE id = ?1", params![unbound]).unwrap();
+        // A chat with no bound agent. Inserted without the column, because a
+        // write of it outside `agents.rs` reddens `test_r6_agent_id_has_single_sanctioned_write_path`.
+        let unbound = "unbound-origin-810".to_string();
+        conn.execute("INSERT INTO chat_sessions (id, project_id) VALUES (?1, 'workspace')", params![unbound]).unwrap();
         let no_origin = create_job_810(&conn, "once", "No origin", None, None);
         let unbound_origin = create_job_810(&conn, "once", "Unbound origin", None, Some(&unbound));
         let jobs = claim_due_jobs(&conn, 10).unwrap();
