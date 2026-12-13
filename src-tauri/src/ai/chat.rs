@@ -2468,6 +2468,10 @@ pub(crate) fn finalize_connection_tool_call_outcome(
 /// `apply_refresh_failure`'s own idem key, piece 5), and returns §41.5's
 /// exact tool-call string — and the ORIGINAL tool call is never
 /// attempted (proactive trigger) or never retried (reactive trigger).
+/// #946: a refresh that could not reach the service writes nothing and
+/// returns `ConnectError::Unreachable` instead. After a 401 followed by
+/// such a refresh, the connection is marked on `refresh_state`, and every
+/// later call refreshes first and sends nothing until a refresh succeeds.
 ///
 /// Piece 5's single-flight guarantee (`OAuthRefreshState::lock_for`)
 /// holds through this exact path: every concurrent dispatch for the SAME
@@ -2563,17 +2567,23 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
     // deliberately not on the sanctioned whitelist (see that function's
     // own doc comment).
     let stored_expiry = crate::ai::mcp_oauth::stored_access_token_expiry(db, connection_id);
-    if let Some(expiry) = stored_expiry {
-        if crate::ai::mcp_oauth::access_token_needs_proactive_refresh(&expiry, chrono::Utc::now()) {
+    let due = stored_expiry.map(|expiry| crate::ai::mcp_oauth::access_token_needs_proactive_refresh(&expiry, chrono::Utc::now())).unwrap_or(false);
+    // #946: an access token the service already rejected is never sent
+    // again. Refresh first; if that cannot reach the service, send nothing.
+    let rejected_before = refresh_state.access_token_was_rejected(connection_id);
+    if due || rejected_before {
+        if rejected_before {
+            eprintln!("[OAUTH-DISPATCH] {} 's access token was rejected and not yet refreshed, refreshing before the tool call", connection_name);
+        } else {
             eprintln!("[OAUTH-DISPATCH] {} 's access token is at/near expiry — refreshing before the tool call", connection_name);
-            let refresh_result = match tool_transport_override.as_ref() {
-                Some((_, client)) => crate::ai::mcp_oauth::refresh_tokens_for_dispatch_via(db, refresh_state, connection_id, connection_name, Some(client.clone())).await,
-                None => crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await,
-            };
-            if let Err(failure) = refresh_result {
-                let msg = crate::ai::mcp_oauth::apply_refresh_failure(app_handle, db, connection_id, connection_name, &failure);
-                return Err(crate::ai::mcp_transport::ConnectError::Other(msg));
-            }
+        }
+        let refresh_result = match tool_transport_override.as_ref() {
+            Some((_, client)) => crate::ai::mcp_oauth::refresh_tokens_for_dispatch_via(db, refresh_state, connection_id, connection_name, Some(client.clone())).await,
+            None => crate::ai::mcp_oauth::refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await,
+        };
+        match refresh_result {
+            Ok(_) => refresh_state.clear_access_token_rejected(connection_id),
+            Err(failure) => return Err(crate::ai::mcp_oauth::refresh_failure_connect_error(app_handle, db, connection_id, connection_name, &failure)),
         }
     }
 
@@ -2592,6 +2602,7 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
             };
             match refresh_result {
                 Ok(_) => {
+                    refresh_state.clear_access_token_rejected(connection_id);
                     let bearer_key = {
                         let conn = db.0.lock().map_err(|e| crate::ai::mcp_transport::ConnectError::Other(format!("DB lock error: {}", e)))?;
                         crate::secrets::value_for_connection(&conn, connection_id).map_err(crate::ai::mcp_transport::ConnectError::Other)?
@@ -2603,8 +2614,13 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
                     do_tool_call(url, bearer_key.as_deref(), remote_name, arguments, credential_required, &tool_transport_override).await
                 }
                 Err(failure) => {
-                    let msg = crate::ai::mcp_oauth::apply_refresh_failure(app_handle, db, connection_id, connection_name, &failure);
-                    Err(crate::ai::mcp_transport::ConnectError::Other(msg))
+                    // #946: the service rejected the stored access token and
+                    // the refresh could not reach it, so the connection stays
+                    // signed in; mark the token so no later call sends it.
+                    if failure.reason == crate::ai::mcp_oauth::RefreshFailureReason::NotReached {
+                        refresh_state.mark_access_token_rejected(connection_id);
+                    }
+                    Err(crate::ai::mcp_oauth::refresh_failure_connect_error(app_handle, db, connection_id, connection_name, &failure))
                 }
             }
         }
