@@ -1888,6 +1888,17 @@ impl OAuthRefreshState {
     pub(crate) fn should_recheck_endpoints_this_launch(&self, connection_id: &str) -> bool {
         self.endpoint_recheck_done_this_launch.lock().unwrap().insert(connection_id.to_string())
     }
+
+    /// #946 red stub: not built yet.
+    pub(crate) fn mark_access_token_rejected(&self, _connection_id: &str) {}
+
+    /// #946 red stub: not built yet.
+    pub(crate) fn access_token_was_rejected(&self, _connection_id: &str) -> bool {
+        false
+    }
+
+    /// #946 red stub: not built yet.
+    pub(crate) fn clear_access_token_rejected(&self, _connection_id: &str) {}
 }
 
 /// §41.5's exact tool-call copy — distinct from every one of ruling 14's
@@ -1934,6 +1945,8 @@ pub(crate) enum RefreshFailureReason {
     /// new tokens were never landed anywhere, so this is still a
     /// failure, not a success.
     StorageFailed,
+    /// #946 red stub: not built yet.
+    NotReached,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1952,6 +1965,30 @@ impl RefreshFailure {
     fn storage_failed(detail: impl Into<String>) -> Self {
         Self { reason: RefreshFailureReason::StorageFailed, detail: detail.into() }
     }
+    /// #946 red stub: not built yet.
+    fn not_reached(class: &'static str) -> Self {
+        Self { reason: RefreshFailureReason::NotReached, detail: class.to_string() }
+    }
+    /// #946 red stub: every exchange failure stays a rejection.
+    fn from_exchange(e: RefreshExchangeError) -> Self {
+        match e {
+            RefreshExchangeError::NotReached(class) => Self::rejected(class),
+            RefreshExchangeError::Rejected(detail) => Self::rejected(detail),
+        }
+    }
+}
+
+/// #946 red stub: not built yet.
+fn refresh_not_reached_log_line(_connection_name: &str, _failure: &RefreshFailure) -> String {
+    String::new()
+}
+
+/// #946 red stub: the typed result exists, but every failure is still
+/// `Rejected`, exactly as before.
+#[derive(Debug, Clone, PartialEq)]
+enum RefreshExchangeError {
+    NotReached(&'static str),
+    Rejected(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2001,7 +2038,7 @@ async fn exchange_refresh_token(
     client_id: &str,
     client_secret: Option<&str>,
     refresh_token: &str,
-) -> Result<RefreshResponse, String> {
+) -> Result<RefreshResponse, RefreshExchangeError> {
     let body = RefreshRequest { grant_type: "refresh_token", refresh_token, client_id, client_secret };
 
     let response = client
@@ -2009,14 +2046,14 @@ async fn exchange_refresh_token(
         .form(&body)
         .send()
         .await
-        .map_err(|e| format!("the refresh request failed: {}", e))?;
+        .map_err(|e| RefreshExchangeError::Rejected(format!("the refresh request failed: {}", e)))?;
 
     if !response.status().is_success() {
-        return Err(format!("the token endpoint responded {}", response.status()));
+        return Err(RefreshExchangeError::Rejected(format!("the token endpoint responded {}", response.status())));
     }
 
     let text = response.text().await.unwrap_or_default();
-    serde_json::from_str(&text).map_err(|e| format!("couldn't parse the refresh response: {}", e))
+    serde_json::from_str(&text).map_err(|e| RefreshExchangeError::Rejected(format!("couldn't parse the refresh response: {}", e)))
 }
 
 /// Piece 5's whole mechanism, shared by the production entry point
@@ -2100,7 +2137,7 @@ where
     let client_secret = before.client_secret.as_deref();
     let response = exchange_refresh_token(token_client, &pinned.endpoints.token_endpoint, client_id, client_secret, &observed_refresh_token)
         .await
-        .map_err(RefreshFailure::rejected)?;
+        .map_err(RefreshFailure::from_exchange)?;
 
     let expiry = crate::secrets::TokenExpiry::from_expires_in(response.expires_in);
     let new_refresh_token = response.refresh_token.unwrap_or(observed_refresh_token);
@@ -2219,7 +2256,7 @@ pub(crate) fn apply_refresh_failure<R: tauri::Runtime>(
             format!("{}'s sign-in pages changed since you connected. Sign in again to confirm.", connection_name)
         }
         RefreshFailureReason::StorageFailed => token_save_failed_line(connection_name),
-        RefreshFailureReason::Rejected => match last_known_expiry_in_the_past(db, connection_id) {
+        RefreshFailureReason::Rejected | RefreshFailureReason::NotReached => match last_known_expiry_in_the_past(db, connection_id) {
             Some(date) => format!("Your sign-in ended on {}.", format_sign_in_date(&date)),
             None => format!("{} stopped accepting your sign-in.", connection_name),
         },
@@ -2649,7 +2686,7 @@ pub(crate) async fn refresh_tokens_for_dispatch_via(
 
     let response = exchange_refresh_token(token_client, &pinned.endpoints.token_endpoint, &client_id, client_secret.as_deref(), &observed_refresh_token)
         .await
-        .map_err(RefreshFailure::rejected)?;
+        .map_err(RefreshFailure::from_exchange)?;
 
     let expiry = crate::secrets::TokenExpiry::from_expires_in(response.expires_in);
     let new_refresh_token = response.refresh_token.unwrap_or(observed_refresh_token);
@@ -5521,5 +5558,196 @@ mod refresh_tests {
             last_error, "Riverside stopped accepting your sign-in.",
             "StorageFailed must no longer fall back to ruling 15's second line — that line says the SERVICE rejected the sign-in, which is false here"
         );
+    }
+
+    // ── #946: a refresh that cannot reach the service is not a rejection ──
+    //
+    // Every token value below is a made-up sentinel. Nothing reads a real
+    // keychain (`KeychainGuard`), a real stored sign-in, or a real backup.
+
+    const SENTINEL_ACCESS_946: &str = "sentinel-access-946";
+    const SENTINEL_REFRESH_946: &str = "sentinel-refresh-946";
+
+    /// A local address with nothing listening: bind an ephemeral port,
+    /// read it, and close the listener before anything connects.
+    fn closed_local_url_946(path: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let port = listener.local_addr().expect("read the port").port();
+        drop(listener);
+        format!("http://127.0.0.1:{}{}", port, path)
+    }
+
+    /// A signed-in connection on the full schema, its token endpoint and
+    /// own address pinned as given, with a sentinel token pair stored.
+    fn seed_signed_in_connection_946(db: &DbState, url: &str, token_endpoint: &str) {
+        let conn = db.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status, created_at, updated_at)
+             VALUES ('c1', 'Riverside', 'Riverside', 'mcp_http', ?1, ?1, 'oauth', 'connected', datetime('now'), datetime('now'))",
+            rusqlite::params![url],
+        )
+        .unwrap();
+        crate::ai::mcp_connections::write_oauth_meta(&conn, "c1", &oauth_meta_with_token_endpoint(token_endpoint)).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", url, SENTINEL_ACCESS_946, Some(SENTINEL_REFRESH_946), TokenExpiry::NotStated).unwrap();
+    }
+
+    async fn exchange_once_946(client: reqwest::Client, url: &str) -> Result<RefreshResponse, RefreshExchangeError> {
+        exchange_refresh_token(client, url, "pane-client-1", None, SENTINEL_REFRESH_946).await
+    }
+
+    /// Test 1. The token endpoint's answer is classified by the HTTP
+    /// status number and the `reqwest` error kind only. Red on the old
+    /// code: every failure was one `Rejected` string.
+    #[tokio::test]
+    async fn exchange_refresh_token_classifies_by_status_number_and_error_kind_946() {
+        let mut server = mockito::Server::new_async().await;
+        for status in [400_usize, 401, 403, 404, 500, 503, 429, 408] {
+            server.mock("POST", format!("/t{}", status).as_str()).with_status(status).with_body("sentinel reply text").create_async().await;
+        }
+        server
+            .mock("POST", "/garbage")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body("not json at all")
+            .create_async()
+            .await;
+
+        for status in [400, 401, 403, 404] {
+            let r = exchange_once_946(reqwest::Client::new(), &format!("{}/t{}", server.url(), status)).await;
+            assert!(matches!(r, Err(RefreshExchangeError::Rejected(_))), "HTTP {} must be a rejection, got {:?}", status, r.err());
+        }
+        for status in [500, 503, 429, 408] {
+            let r = exchange_once_946(reqwest::Client::new(), &format!("{}/t{}", server.url(), status)).await;
+            assert!(matches!(r, Err(RefreshExchangeError::NotReached(_))), "HTTP {} must be not reached, got {:?}", status, r.err());
+        }
+
+        let r = exchange_once_946(reqwest::Client::new(), &format!("{}/garbage", server.url())).await;
+        assert!(matches!(r, Err(RefreshExchangeError::Rejected(_))), "an unreadable 2xx reply must stay a rejection, got {:?}", r.err());
+
+        let r = exchange_once_946(reqwest::Client::new(), &closed_local_url_946("/token")).await;
+        assert!(matches!(r, Err(RefreshExchangeError::NotReached("transport_connect"))), "a refused connect must be not reached, got {:?}", r.err());
+
+        // A timeout before any answer: the listener accepts the connection
+        // (the kernel completes it) but never replies.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a silent listener");
+        let silent_url = format!("http://{}/token", silent.local_addr().unwrap());
+        let quick = || reqwest::Client::builder().timeout(std::time::Duration::from_millis(200)).build().unwrap();
+        let r = exchange_once_946(quick(), &silent_url).await;
+        assert!(matches!(r, Err(RefreshExchangeError::NotReached("transport_timeout"))), "a timeout before any answer must be not reached, got {:?}", r.err());
+        drop(silent);
+
+        // A timeout while the reply's body is still arriving.
+        server
+            .mock("POST", "/slow")
+            .with_status(200)
+            .with_chunked_body(|w| {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                std::io::Write::write_all(w, b"{}")
+            })
+            .create_async()
+            .await;
+        let r = exchange_once_946(quick(), &format!("{}/slow", server.url())).await;
+        assert!(matches!(r, Err(RefreshExchangeError::NotReached("transport_timeout"))), "a timeout mid-reply must be not reached, got {:?}", r.err());
+    }
+
+    /// Test 2. The issue's own case: the token endpoint's name cannot be
+    /// looked up (`.invalid` never resolves), through the production
+    /// guard with no client override. Red on the old code: `Rejected`.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_for_dispatch_with_an_unresolvable_token_endpoint_is_not_reached_946() {
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        seed_signed_in_connection_946(&db, "https://pane-946.invalid/mcp", "https://pane-946.invalid/token");
+        let refresh_state = OAuthRefreshState::default();
+
+        let result = refresh_tokens_for_dispatch_via(&db, &refresh_state, "c1", "Riverside", None).await;
+
+        match result {
+            Err(RefreshFailure { reason: RefreshFailureReason::NotReached, .. }) => {}
+            other => panic!("a failed lookup of the token endpoint must be NotReached, got {:?}", other),
+        }
+        let conn = db.0.lock().unwrap();
+        let blob = crate::secrets::oauth_tokens_for_connection(&conn, "c1").unwrap().unwrap();
+        assert_eq!(blob.access_token.as_deref(), Some(SENTINEL_ACCESS_946), "nothing is stored");
+        assert_eq!(blob.refresh_token.as_deref(), Some(SENTINEL_REFRESH_946), "nothing is stored");
+    }
+
+    /// Test 3. A token endpoint on a blocked address is still refused by
+    /// the guard, and that refusal stays a rejection (fail closed).
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn refresh_for_dispatch_with_a_blocked_token_endpoint_stays_rejected_946() {
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        seed_signed_in_connection_946(&db, "https://127.0.0.2/mcp", "https://127.0.0.2/token");
+        let refresh_state = OAuthRefreshState::default();
+
+        let result = refresh_tokens_for_dispatch_via(&db, &refresh_state, "c1", "Riverside", None).await;
+
+        match result {
+            Err(RefreshFailure { reason: RefreshFailureReason::Rejected, .. }) => {}
+            other => panic!("a refused address must stay Rejected, got {:?}", other),
+        }
+    }
+
+    /// Test 4. `apply_refresh_failure` with `NotReached` writes nothing:
+    /// status and stored reason unchanged, no bell, no usage row, and the
+    /// existing "couldn't reach" line comes back. Red on the old code.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn apply_refresh_failure_not_reached_writes_nothing_and_raises_no_bell_946() {
+        let _kc = KeychainGuard::set();
+        let db = full_schema_db();
+        insert_full_schema_connection(&db, "c1", "Riverside", "https://riverside.com");
+        db.0.lock().unwrap().execute("UPDATE connections SET last_error = 'an earlier reason' WHERE id = 'c1'", []).unwrap();
+        let app = make_mock_app();
+        let handle = app.handle();
+
+        let failure = RefreshFailure::not_reached("transport_connect");
+        let msg = apply_refresh_failure(handle, &db, "c1", "Riverside", &failure);
+        assert_eq!(msg, "Pane couldn't reach this address.");
+
+        let (status, last_error): (String, Option<String>) =
+            db.0.lock().unwrap().query_row("SELECT status, last_error FROM connections WHERE id = 'c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "connected", "a refresh that did not reach the service leaves the connection signed in");
+        assert_eq!(last_error.as_deref(), Some("an earlier reason"), "the stored reason is unchanged");
+        let notif_count: i64 =
+            db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM notifications WHERE type = 'connection_needs_reauth'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notif_count, 0, "no bell");
+        let usage_count: i64 = db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM connection_usage_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(usage_count, 0);
+    }
+
+    /// Test 9. The log line for a refresh that did not reach the service
+    /// carries the class label only: no address, no port, no connection
+    /// id, no `reqwest` text, no token. The failure comes from a real
+    /// refused connect through `refresh_tokens_via`.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn the_not_reached_refresh_log_line_carries_the_class_only_946() {
+        let _kc = KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1-id-946", "Riverside", "https://riverside.com");
+        crate::secrets::store_oauth_tokens(&conn, "c1-id-946", "Riverside", "https://riverside.com", SENTINEL_ACCESS_946, Some(SENTINEL_REFRESH_946), TokenExpiry::NotStated)
+            .unwrap();
+        let token_url = closed_local_url_946("/token");
+        let pinned = oauth_meta_with_token_endpoint(&token_url);
+        let fresh = pinned.clone();
+        let refresh_state = OAuthRefreshState::default();
+
+        let failure = refresh_tokens_via(&conn, &refresh_state, "c1-id-946", "Riverside", "https://riverside.com", &pinned, "pane-client-1", reqwest::Client::new(), move || async move {
+            Ok(fresh)
+        })
+        .await
+        .unwrap_err();
+
+        let line = refresh_not_reached_log_line("Riverside", &failure);
+        assert!(line.starts_with("[OAUTH] "), "{}", line);
+        assert!(line.contains("class=transport_connect"), "{}", line);
+        let port = token_url.rsplit(':').next().unwrap().split('/').next().unwrap().to_string();
+        for forbidden in [token_url.as_str(), "127.0.0.1", port.as_str(), "c1-id-946", "error sending request", "Connect", SENTINEL_ACCESS_946, SENTINEL_REFRESH_946] {
+            assert!(!line.contains(forbidden), "the log line must not carry {:?}: {}", forbidden, line);
+        }
     }
 }
