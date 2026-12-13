@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs: when a request card cannot load, or Allow, Not now, or Run job again cannot save, it now shows one plain line instead of internal text such as "DB lock error" or a request id. A failed change says "Pane couldn't make that change. Nothing was changed. Try again." A card that cannot load says "Pane couldn't load this request. Try again in a moment." A removed request says "This request is no longer available." (#782)
 - Connections: if Pane cannot remove a connection's saved key from your system keychain, the connection now keeps its waiting requests and cards, and you can disconnect again. A job's refusal for a tool whose name has no usable characters now says "a tool" instead of leaving a gap. internal: the sign-in log no longer prints the service's own text for a reply from the wrong issuer. (#782)
 - Backups no longer contain your API keys, and older backups on this computer were cleaned. A backup you copied elsewhere may still hold them: replace those keys with your provider. (#555)
 - internal: added tests for the backup keychain clean-up when the backups folder cannot be read or a rewrite cannot be written, and the Settings Backups line test now checks the line in Settings itself. (#555)
