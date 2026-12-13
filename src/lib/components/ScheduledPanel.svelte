@@ -241,6 +241,33 @@
   const doneAll = $derived(sortDoneRows(partitionScheduledJobs(jobs).done));
   const done = $derived(visibleDoneRows(doneAll, showDeleted));
 
+  // #939: the panel follows the open chat session. When it is a listed job's
+  // own session, by any route (Open session, the receipt, the bell, Back),
+  // switch to that job's tab once and mark the row. It switches when the
+  // open session changes or the row first appears in the list, never on a
+  // refresh, so the other tab can still be clicked afterwards. A row the
+  // tabs do not show (not listed, or a deleted job while "Show deleted" is
+  // off) changes nothing.
+  const openSessionId = $derived($activeChatThreadId);
+  let followSeenSession: string | null = null;
+  let followDone = false;
+  $effect(() => {
+    const sid = openSessionId;
+    if (sid !== followSeenSession) {
+      followSeenSession = sid;
+      followDone = false;
+    }
+    if (followDone || !sid) return;
+    if (active.some((r) => r.session_id === sid)) {
+      followDone = true;
+      activeTab = 'active';
+    } else if (done.some((r) => r.session_id === sid)) {
+      followDone = true;
+      activeTab = 'done';
+    }
+  });
+  const isOpenSession = (row: ScheduledJobRow) => !!openSessionId && row.session_id === openSessionId;
+
   /** §36.3.8 (Check-in's named heartbeat default, docs/spec/runtime.md:167). */
   const HEARTBEAT_DEFAULT_BRIEF =
     "Review this project's open tasks and recent notes. If anything needs doing or deciding, do it or tell me. If nothing does, reply 'Nothing needed.' and stop.";
@@ -811,11 +838,16 @@
     <div class="sp-list">
       {#if activeTab === 'active'}
         {#each active as row (row.id)}
+          {#if row.waiting_on_you}
+            {@render doneRow(row)}
+          {:else}
           {@const state = rowVisualState(row)}
           {@const queued = isQueued(row)}
           {@const starting = !queued && isStarting(row)}
           <div
             class="sc"
+            class:open={isOpenSession(row)}
+            aria-current={isOpenSession(row) ? 'true' : undefined}
             class:k-run={state === 'running'}
             class:k-miss={state === 'missed'}
             class:k-fail={state === 'failed'}
@@ -931,70 +963,11 @@
               <div class="sp-status sp-status--error row-err" data-testid="run-now-error" data-job-id={row.id}>{runNowError.get(row.id)}</div>
             {/if}
           </div>
+          {/if}
         {/each}
       {:else}
         {#each done as row (row.id)}
-          {@const doneState = rowVisualState(row)}
-          <div class="sc done" onclick={() => openRow(row)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openRow(row); }} data-testid="scheduled-row" data-job-id={row.id}>
-            <div class="sc-top">
-              <span class="sc-t">
-                {row.title}
-                {#if row.kind === 'once'}<span class="once">Once</span>{/if}
-              </span>
-              <span class="st" class:st-needs={doneState === 'needs_ok'} class:st-done={row.status === 'done' && doneState !== 'needs_ok'} class:st-fail={row.status === 'failed' || row.status === 'stopped'} class:st-del={row.status === 'cancelled'}>
-                {#if doneState === 'needs_ok'}Needs your OK
-                {:else if row.status === 'done'}Completed
-                {:else if row.status === 'failed'}Failed
-                {:else if row.status === 'stopped'}Stopped
-                {:else}Deleted{/if}
-              </span>
-            </div>
-            <!--
-              C11 (#3120 PR 2, Matt's ruling) is SUPERSEDED here, for Done
-              cards only, by §3151 PR2/C24 (Matt's later ruling, #3151's
-              own acceptance text: "delete removes the session"): a
-              single Delete action is back, but it is NOT the deleted
-              `kind='once' && (done||failed)` branch C11 removed — that
-              one called `execute_cancel_job` (soft, status='cancelled').
-              This one calls `api.deleteArchivedJob` (HARD delete: job
-              row + its own session), offered on EVERY Done row
-              regardless of `kind`, via `confirmDeleteDoneId`/
-              `requestDeleteDone`/`confirmDeleteDoneRow` — deliberately
-              separate state from the Active tab's own
-              `confirmDeleteId`/`requestDelete`/`confirmDelete` so the
-              two guards (soft-cancel vs. hard-delete) can never be
-              conflated by sharing a variable.
-            -->
-            <div class="sc-m">
-              <span class="proj-name">{row.project}</span>
-              <span class="dt">·</span>
-              <span class="agent-name">{row.agent}</span>
-              <span class="acts">
-                {#if confirmDeleteDoneId === row.id}
-                  <button class="ib dng" title="Confirm delete" type="button" onclick={(e) => confirmDeleteDoneRow(e, row)}>Yes</button>
-                  <button class="ib" title="Cancel" type="button" onclick={cancelDeleteDone}>No</button>
-                {:else}
-                  <button
-                    class="ib dng"
-                    title="Delete (removes job and session)"
-                    type="button"
-                    data-testid="delete-btn"
-                    onclick={(e) => requestDeleteDone(e, row)}
-                  >
-                    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-                  </button>
-                {/if}
-              </span>
-            </div>
-            <div class="sc-r one">
-              <div><span class="k">Ended</span>{formatLastRun(row)}</div>
-              <span class="lnk">Open session</span>
-            </div>
-            {#if deleteDoneError.has(row.id)}
-              <!-- #936: a failed delete says so, in one of two fixed lines. -->
-              <div class="sp-status sp-status--error row-err" data-testid="delete-done-error" data-job-id={row.id}>{deleteDoneError.get(row.id)}</div>
-            {/if}
-          </div>
+          {@render doneRow(row)}
         {/each}
       {/if}
     </div>
@@ -1199,6 +1172,77 @@
   </div>
 {/if}
 
+<!--
+  #939: a Done-style row (Completed, Failed, Stopped, Deleted, or the
+  "Needs your OK" pill) with its Open session link and the one hard
+  Delete. The Done tab draws every row with it, and so does the Active tab
+  for a finished job waiting on the user (`waiting_on_you`), so a waiting
+  row has Open session and Delete only: no Run now, Pause, or Edit.
+-->
+{#snippet doneRow(row: ScheduledJobRow)}
+          {@const doneState = rowVisualState(row)}
+          <div class="sc done" class:open={isOpenSession(row)} aria-current={isOpenSession(row) ? 'true' : undefined} onclick={() => openRow(row)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openRow(row); }} data-testid="scheduled-row" data-job-id={row.id}>
+            <div class="sc-top">
+              <span class="sc-t">
+                {row.title}
+                {#if row.kind === 'once'}<span class="once">Once</span>{/if}
+              </span>
+              <span class="st" class:st-needs={doneState === 'needs_ok'} class:st-done={row.status === 'done' && doneState !== 'needs_ok'} class:st-fail={row.status === 'failed' || row.status === 'stopped'} class:st-del={row.status === 'cancelled'}>
+                {#if doneState === 'needs_ok'}Needs your OK
+                {:else if row.status === 'done'}Completed
+                {:else if row.status === 'failed'}Failed
+                {:else if row.status === 'stopped'}Stopped
+                {:else}Deleted{/if}
+              </span>
+            </div>
+            <!--
+              C11 (#3120 PR 2, Matt's ruling) is SUPERSEDED here, for Done
+              cards only, by §3151 PR2/C24 (Matt's later ruling, #3151's
+              own acceptance text: "delete removes the session"): a
+              single Delete action is back, but it is NOT the deleted
+              `kind='once' && (done||failed)` branch C11 removed — that
+              one called `execute_cancel_job` (soft, status='cancelled').
+              This one calls `api.deleteArchivedJob` (HARD delete: job
+              row + its own session), offered on EVERY Done row
+              regardless of `kind`, via `confirmDeleteDoneId`/
+              `requestDeleteDone`/`confirmDeleteDoneRow` — deliberately
+              separate state from the Active tab's own
+              `confirmDeleteId`/`requestDelete`/`confirmDelete` so the
+              two guards (soft-cancel vs. hard-delete) can never be
+              conflated by sharing a variable.
+            -->
+            <div class="sc-m">
+              <span class="proj-name">{row.project}</span>
+              <span class="dt">·</span>
+              <span class="agent-name">{row.agent}</span>
+              <span class="acts">
+                {#if confirmDeleteDoneId === row.id}
+                  <button class="ib dng" title="Confirm delete" type="button" onclick={(e) => confirmDeleteDoneRow(e, row)}>Yes</button>
+                  <button class="ib" title="Cancel" type="button" onclick={cancelDeleteDone}>No</button>
+                {:else}
+                  <button
+                    class="ib dng"
+                    title="Delete (removes job and session)"
+                    type="button"
+                    data-testid="delete-btn"
+                    onclick={(e) => requestDeleteDone(e, row)}
+                  >
+                    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                  </button>
+                {/if}
+              </span>
+            </div>
+            <div class="sc-r one">
+              <div><span class="k">Ended</span>{formatLastRun(row)}</div>
+              <span class="lnk">Open session</span>
+            </div>
+            {#if deleteDoneError.has(row.id)}
+              <!-- #936: a failed delete says so, in one of two fixed lines. -->
+              <div class="sp-status sp-status--error row-err" data-testid="delete-done-error" data-job-id={row.id}>{deleteDoneError.get(row.id)}</div>
+            {/if}
+          </div>
+{/snippet}
+
 <style>
   /* §36.3.8 (#3050 PR 8) — the ONE mechanism for item 1's "always
      docked, no toggle, no overlay": fixed width, flex-shrink: 0. The
@@ -1342,6 +1386,9 @@
   .sc.k-fail { border-left: 3px solid var(--status-danger); }
   .sc.k-pause { opacity: 0.6; }
   .sc.k-needs { border-color: rgba(245, 158, 11, 0.3); }
+  /* #939: the row of the open session. A full outline and tint, so it never
+     reads as Running's 3px left border. Same look as the selected preset card. */
+  .sc.open { border-color: var(--accent); background: rgba(0, 228, 228, 0.06); box-shadow: 0 0 0 3px var(--accent-soft); }
 
   .sc-top { display: flex; align-items: center; gap: 8px; min-height: 22px; }
   .sc-t {
