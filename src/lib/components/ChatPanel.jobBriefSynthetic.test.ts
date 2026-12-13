@@ -12,6 +12,7 @@
 
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import ChatPanel from './ChatPanel.svelte';
 
 beforeAll(() => {
@@ -188,6 +189,33 @@ describe('ChatPanel: a wake brief row is not drawn (#934)', () => {
     await waitFor(() => expect(container.querySelector('[data-message-id="wake-1"]')).toBeNull());
     expect(container.querySelector('.job-brief')).toBeNull();
     expect(container.textContent).not.toContain('whole long reply');
+  });
+
+  it('draws no brief strip for any row while the read is pending, then draws only the rows it does not name', async () => {
+    let settle!: (ids: string[]) => void;
+    getWakeBriefRowsMock.mockReturnValue(new Promise<string[]>(res => { settle = res; }));
+    const { container } = render(ChatPanel, baseProps({
+      messages: [brief('wake-1', 'job-wake', REPLY), brief('own-1', 'job-own', 'Do the one-off thing')],
+    }));
+    await waitFor(() => expect(getWakeBriefRowsMock).toHaveBeenCalledWith('thread-open-1'));
+    await tick();
+    expect(container.querySelector('.job-brief')).toBeNull();
+    expect(container.textContent).not.toContain('whole long reply');
+    settle(['wake-1']);
+    await waitFor(() => expect(container.querySelector('.job-brief[data-message-id="own-1"]')).toBeTruthy());
+    expect(container.querySelector('[data-message-id="wake-1"]')).toBeNull();
+    expect(container.textContent).not.toContain('whole long reply');
+  });
+
+  it('draws the strip as before once a failed read settles', async () => {
+    let fail!: (e: string) => void;
+    getWakeBriefRowsMock.mockReturnValue(new Promise<string[]>((_, rej) => { fail = rej; }));
+    const { container } = render(ChatPanel, baseProps({ messages: [brief('wake-1', 'job-wake', REPLY)] }));
+    await waitFor(() => expect(getWakeBriefRowsMock).toHaveBeenCalled());
+    await tick();
+    expect(container.querySelector('.job-brief')).toBeNull();
+    fail('Pane couldn\'t load this chat. Try again in a moment.');
+    await waitFor(() => expect(container.querySelector('.job-brief[data-message-id="wake-1"]')).toBeTruthy());
   });
 
   it('still draws a job\'s own brief when the read does not name it', async () => {
