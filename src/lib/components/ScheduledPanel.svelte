@@ -120,6 +120,13 @@
   // single scalar) since more than one row's Run now could be in flight
   // at once.
   let runNowError: Map<string, string> = $state(new Map());
+
+  // #936: a Done-tab delete that failed. One line per row, cleared on the
+  // next attempt. The in-flight set makes a second click on Yes do nothing.
+  const DELETE_DONE_BUSY_LINE = "Work that came from this job is still running, so it can't be deleted yet.";
+  const DELETE_DONE_FAILED_LINE = "Pane couldn't delete this job. Try again in a moment.";
+  let deleteDoneInFlight: Set<string> = $state(new Set());
+  let deleteDoneError: Map<string, string> = $state(new Map());
   // §36.3.7 carry-over (#3050 PR 9) — rows currently waiting on
   // `waitForRunningJobToStop` before their Pause/Delete action actually
   // applies. Separate from `runNowInFlight` (a different action, same
@@ -531,12 +538,30 @@
 
   async function confirmDeleteDoneRow(e: MouseEvent, row: ScheduledJobRow) {
     e.stopPropagation();
+    // #936: ignore a second click while this row's delete is still running.
+    if (deleteDoneInFlight.has(row.id)) return;
+    deleteDoneInFlight = new Set([...deleteDoneInFlight, row.id]);
+    if (deleteDoneError.has(row.id)) {
+      const cleared = new Map(deleteDoneError);
+      cleared.delete(row.id);
+      deleteDoneError = cleared;
+    }
     try {
       await api.deleteArchivedJob(row.id);
       confirmDeleteDoneId = null;
       await loadJobs();
-    } catch (e) {
-      console.error('[ScheduledPanel] deleteArchivedJob failed:', e);
+    } catch (err) {
+      console.error('[ScheduledPanel] deleteArchivedJob failed:', err);
+      // The command returns the fixed code `busy` or `failed`. The line comes
+      // from the code only; the error's own text never reaches the screen.
+      const next = new Map(deleteDoneError);
+      next.set(row.id, err === 'busy' ? DELETE_DONE_BUSY_LINE : DELETE_DONE_FAILED_LINE);
+      deleteDoneError = next;
+      confirmDeleteDoneId = null;
+    } finally {
+      const next = new Set(deleteDoneInFlight);
+      next.delete(row.id);
+      deleteDoneInFlight = next;
     }
   }
 
@@ -965,6 +990,10 @@
               <div><span class="k">Ended</span>{formatLastRun(row)}</div>
               <span class="lnk">Open session</span>
             </div>
+            {#if deleteDoneError.has(row.id)}
+              <!-- #936: a failed delete says so, in one of two fixed lines. -->
+              <div class="sp-status sp-status--error row-err" data-testid="delete-done-error" data-job-id={row.id}>{deleteDoneError.get(row.id)}</div>
+            {/if}
           </div>
         {/each}
       {/if}
