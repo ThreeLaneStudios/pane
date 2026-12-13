@@ -4940,6 +4940,23 @@ fn needs_ok_sql(job_id_expr: &str) -> String {
     )
 }
 
+/// #939 (spec runtime.md 36.3.8, mcp-and-secrets.md 41.9): the SQL for "this
+/// finished job is waiting on the user": the job is `done` and has an
+/// unresolved request the user can answer, which is a `jobs_may_act_off`
+/// request (Allow or Not now). A delete request has no buttons and is
+/// closed only by the job's next run, which a one-time job never has, so it
+/// never counts. `job_id_expr` and `status_expr` are literal column names as
+/// the query spells them, never user input. One definition for the panel's
+/// `waiting_on_you` field.
+fn waiting_on_you_sql(job_id_expr: &str, status_expr: &str) -> String {
+    format!(
+        "({} = 'done' AND EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.job_id = {} AND cr.resolved_at IS NULL AND cr.reason = '{}'))",
+        status_expr,
+        job_id_expr,
+        crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF
+    )
+}
+
 /// Matt's addition (not in Reed's scope — a direct ask, PR 5): "chips show
 /// live status." The spawn chip AND PR 4's schedule chip read
 /// `agent_jobs.status`/`finished_at`/`started_at` by the `job_id` already
@@ -5222,14 +5239,16 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
                         j.next_run_at, j.status, j.missed_count, j.started_at, j.finished_at, j.last_error, j.session_id, \
                         j.brief, j.cron, j.run_at, j.agent_id, {}, \
                         (j.status = 'pending' AND j.kind != 'reminder' AND j.next_run_at IS NOT NULL \
-                         AND j.next_run_at <= datetime('now') AND ({}) >= ?1) \
+                         AND j.next_run_at <= datetime('now') AND ({}) >= ?1), \
+                        {} \
                  FROM agent_jobs j \
                  JOIN ai_agents a ON a.id = j.agent_id \
                  LEFT JOIN projects p ON p.id = j.project_id \
                  WHERE j.kind NOT IN ('spawn', 'wake') AND j.archived_at IS NULL \
                  ORDER BY j.next_run_at",
                 needs_ok_sql("j.id"),
-                RUNNING_JOBS_COUNT_SQL
+                RUNNING_JOBS_COUNT_SQL,
+                waiting_on_you_sql("j.id", "j.status")
             ),
         )
         .map_err(|e| format!("list_scheduled_jobs prepare: {}", e))?;
@@ -5259,7 +5278,8 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
                 // #553 build PR 4d (§41.9): a request for this job is pending.
                 "needs_ok": row.get::<_, bool>(17)?,
                 "queued": row.get::<_, bool>(18)?,
-                "waiting_on_you": false,
+                // #939: a finished job with an open Allow or Not now request.
+                "waiting_on_you": row.get::<_, bool>(19)?,
             }))
         })
         .map_err(|e| format!("list_scheduled_jobs query_map: {}", e))?
@@ -5306,15 +5326,23 @@ fn archive_terminal_jobs(conn: &rusqlite::Connection, max_age_days: Option<u32>)
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string();
             conn.execute(
-                "UPDATE agent_jobs SET archived_at = datetime('now') \
-                 WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL \
-                 AND finished_at IS NOT NULL AND finished_at <= ?1",
+                &format!(
+                    "UPDATE agent_jobs SET archived_at = datetime('now') \
+                     WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL \
+                     AND finished_at IS NOT NULL AND finished_at <= ?1 AND NOT {}",
+                    waiting_on_you_sql("agent_jobs.id", "agent_jobs.status")
+                ),
                 params![cutoff],
             )
         }
+        // #939: a finished job waiting on the user (an open Allow or Not now
+        // request) stays in Active, so neither arm archives it.
         None => conn.execute(
-            "UPDATE agent_jobs SET archived_at = datetime('now') \
-             WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL",
+            &format!(
+                "UPDATE agent_jobs SET archived_at = datetime('now') \
+                 WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL AND NOT {}",
+                waiting_on_you_sql("agent_jobs.id", "agent_jobs.status")
+            ),
             [],
         ),
     }
@@ -14695,7 +14723,8 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     }
 
     /// Clear done and the aged sweep leave a job with an open request alone
-    /// (#939), and still archive a done job with none. Mutation: drop the
+    /// (#939), and still archive a done job with none or with only a delete
+    /// request (Matt's ruling 3: that case stays as it is). Mutation: drop the
     /// `NOT EXISTS` guard from either arm and the matching assertion reddens.
     #[test]
     fn test_archive_terminal_jobs_skips_a_job_with_an_open_request_939() {
@@ -14710,13 +14739,15 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
                 params![sid],
             )
             .unwrap();
+            seed_done_job_with_request_939(&conn, "job-delete-only", "once", crate::ai::mcp_consent::REASON_DELETES_IN_JOB);
             let archived = archive_terminal_jobs(&conn, max_age).unwrap();
             let at = |id: &str| -> Option<String> {
                 conn.query_row("SELECT archived_at FROM agent_jobs WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
             };
             assert!(at("job-waiting").is_none(), "{:?}: a waiting job must not be archived", max_age);
             assert!(at("job-plain").is_some(), "{:?}: a done job with no request is archived", max_age);
-            assert_eq!(archived, 1, "{:?}", max_age);
+            assert!(at("job-delete-only").is_some(), "{:?}: a delete-only request is not waiting, so it is archived as before", max_age);
+            assert_eq!(archived, 2, "{:?}", max_age);
         }
     }
 
