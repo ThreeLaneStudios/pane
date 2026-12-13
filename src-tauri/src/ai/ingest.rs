@@ -25,6 +25,11 @@ use tauri::State;
 // dispatch. This module performs `chat_messages_local` writes only — it must never
 // call `ai_chat_stream` or any streaming code path.
 
+/// #810: every value `chat_messages_local.job_run_outcome` may hold (§36.8.1).
+/// `could_not_start` is written by a later PR (#810 PR 1b); the set is four
+/// values now so the writer never has to change when it lands.
+pub(crate) const JOB_RUN_OUTCOMES: [&str; 4] = ["finished", "failed", "stopped", "could_not_start"];
+
 /// A single externally-sourced message to ingest into a Pane session's transcript.
 /// Provider-neutral by construction — nothing here references OpenClaw, `chat.history`,
 /// or any transport (§30.11.1). The OC transcript pull adapter is the first caller that
@@ -65,6 +70,14 @@ pub struct ExternalMessage {
     /// passes `None` explicitly (compiler-forced: this is NOT `#[serde(default)]`,
     /// so a caller that omits it is a compile error, not a silent default).
     pub job_id: Option<String>,
+    /// #810: the run that wrote this row, set on job report-back rows only
+    /// (`ClaimedJob.run_id`). `None` for every other caller. Stored as
+    /// `chat_messages_local.job_run_id`.
+    pub job_run_id: Option<String>,
+    /// #810: how that run ended, one of `JOB_RUN_OUTCOMES`. Set together
+    /// with `job_run_id`, never alone. Stored as
+    /// `chat_messages_local.job_run_outcome`.
+    pub job_run_outcome: Option<String>,
 }
 
 
@@ -85,6 +98,21 @@ pub struct IngestResult {
     pub errors: Vec<String>,
 }
 
+
+/// #810: `job_run_id` and `job_run_outcome` are set together or not at all,
+/// the run id is not blank, and the outcome is one of `JOB_RUN_OUTCOMES`.
+/// The column has no SQL CHECK (the repo validates these words in Rust), so
+/// this is the one gate every writer passes through.
+fn validate_job_run_fields(msg: &ExternalMessage) -> Result<(), String> {
+    match (msg.job_run_id.as_deref(), msg.job_run_outcome.as_deref()) {
+        (None, None) => Ok(()),
+        (Some(run_id), Some(outcome)) if !run_id.trim().is_empty() && JOB_RUN_OUTCOMES.contains(&outcome) => Ok(()),
+        _ => Err(format!(
+            "Refused a report row for session {}: its run id and outcome must be set together, with an outcome from the allowed set",
+            msg.target_session_id
+        )),
+    }
+}
 
 /// Insert one externally-sourced message via the greeting pattern's `INSERT OR
 /// IGNORE` variant (§B.3 Option 1 of the build shape doc) — direct DB write, no
@@ -227,6 +255,10 @@ fn insert_external_message(
         return Ok(InsertOutcome::BindingMismatch);
     }
 
+    // #810: a report row names its run and how it ended, together or not at
+    // all, and the outcome is one of the four words. Refused before any write.
+    validate_job_run_fields(msg)?;
+
     let local_id = format!("ext-{}", uuid::Uuid::new_v4());
 
     // #2690 (§30.11 ordering fix, Amendment 1 + clock-skew guard): stamp
@@ -248,8 +280,8 @@ fn insert_external_message(
     let rows = conn
         .execute(
             "INSERT OR IGNORE INTO chat_messages_local \
-             (id, project_id, thread_id, role, content, created_at, attachment_ids, tool_calls, tool_results, model, token_count, agent_id, oc_message_id, job_id) \
-             VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             (id, project_id, thread_id, role, content, created_at, attachment_ids, tool_calls, tool_results, model, token_count, agent_id, oc_message_id, job_id, job_run_id, job_run_outcome) \
+             VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             rusqlite::params![
                 local_id,
                 msg.target_session_id,
@@ -264,6 +296,8 @@ fn insert_external_message(
                 bound_agent_id,
                 msg.source_message_id,
                 msg.job_id,
+                msg.job_run_id,
+                msg.job_run_outcome,
             ],
         )
         .map_err(|e| format!("Failed to insert external message: {}", e))?;
@@ -1610,6 +1644,8 @@ fn map_oc_message_to_external(
         // §5.4 (#3050 PR 5): the OC transcript pull adapter never carries a
         // Pane job id — report-back (`ai::scheduler`) is the only producer.
         job_id: None,
+        job_run_id: None,
+        job_run_outcome: None,
     })
 }
 
@@ -1660,6 +1696,8 @@ mod ingest_external_messages_tests {
             model: None,
             token_count: None,
             job_id: None,
+            job_run_id: None,
+            job_run_outcome: None,
         }
     }
 
@@ -2149,6 +2187,8 @@ mod ingest_external_messages_tests {
             model: None,
             token_count: None,
             job_id: None,
+            job_run_id: None,
+            job_run_outcome: None,
         }
     }
 
@@ -8457,4 +8497,22 @@ mod reimport_connections_changed_event_tests {
         assert!(result.is_err(), "a gateway failure must surface as Err");
         assert!(fired.lock().unwrap().is_empty(), "a failed import sends no event: {:?}", *fired.lock().unwrap());
     }
+}
+
+/// #810: no tool path can write a receipt row. Only `ingest.rs` and `scheduler.rs`
+/// in `ai/` name the writer; a mention in another `ai/*.rs` (tools, chat, MCP) reddens this.
+#[test]
+fn only_ingest_and_scheduler_name_the_writer_810() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai");
+    let mut seen_tools = false;
+    for f in std::fs::read_dir(dir).expect("read src/ai").map(|e| e.expect("entry").path()) {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        seen_tools |= name == "tools.rs";
+        if !name.ends_with(".rs") || name == "ingest.rs" || name == "scheduler.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).expect("read a source file");
+        assert!(!text.contains("ExternalMessage") && !text.contains("ingest_external_messages"), "{name} names the ingest writer");
+    }
+    assert!(seen_tools, "the scan must reach tools.rs");
 }
