@@ -3742,6 +3742,8 @@ navigate_and_show_view` in `commands.rs`, which builds the real per-screen
 `navigate_action` JSON through a real project (`create_project_internal`),
 never a raw `INSERT`).
 
+**#799 (§42, DRAFT, not built): one chat, one Desk.** §42 (`docs/spec/home-views.md`, ADR-0072) keeps this subsection's two rulings and changes what the navigation tools do. The chat stops moving with the page, so what `navigate` and `show_view` open lands on the Desk, the main region, beside the same conversation. `navigate({project_id})` opens the project's board, with an optional `folder_id` for a folder tab; a note opens in `note_editor`; and `SHOW_VIEW_SCREENS` swaps `notes_browser` for `kanban` in Rust and TypeScript together. `navigate_kanban` (#800), `set_filter`, and `navigate_calendar` are removed, and one new reads tool shows what is due today. #3043 holds, with one named exception: the due-today view has no menu item and shows what the Due Today block already shows in a note. #3044 holds: there is no typed command and no button. Until each piece is built, the text above stands.
+
 ---
 
 **End of §4.8**

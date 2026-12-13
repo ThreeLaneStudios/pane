@@ -1,0 +1,257 @@
+# §42 One chat, one Desk
+
+> **Status: DRAFT v3 (2026-12-12). Nothing in this section is built.** Written in the coordination session with Matt from his rulings on #799 (Dec 10 and Dec 12, 2026), Kitteh's source reads and scopes on that issue (v3, v3.1, and v3.2), and the frames he reviewed on Dec 12. Decisions: ADR-0072.
+>
+> **v3 replaces v2.** v2 described an interim: a view panel on Home only, opened by a `show_on_desk` tool. Matt ruled on Dec 12 that the interim is not built and the sprint goes straight to the end state. Nothing from v2 that conflicts with this text survives.
+>
+> **Design:** `docs/design/home/home-views-design.html` (frames A to K). The in-repo file is the reference. A working copy that Matt can edit is at https://claude.ai/artifact/7bqKzVXm5ETUTeH3SdDqny, a convenience that may not open for other readers. Where a frame and this text disagree, this text wins.
+>
+> **Section ownership:** §42 lives in this file. It amends, by cross-reference only until each piece is built: §4.8.3 (`ai-integration.md`), `ui-layout.md` (§3.2, §3.3, and the Home layout), §30.3 (`sessions.md`), §36.3.8 and §36.5.3 (`runtime.md`), §5 (`memory-pipeline.md`), and §41's taint table (`mcp-and-secrets.md`).
+>
+> **What was checked.** The code facts below were read from the source at `fc3d037` by Kitteh, with spot-checks by the coordinator. No test was run for this draft.
+
+## 42.1 What this is
+
+Pane has **one chat**, in one place, on every page except Settings. Beside it is **the Desk**: the app's main region, where the thing being worked on sits. The user puts something on the Desk by clicking it in the left menu or by asking an agent. Either way the chat stays where it is and keeps its session.
+
+**The name (Matt, Dec 12).** The Cabinet is where things are kept, and the Desk is where the thing being worked on sits. "Desk" is the name in the interface, in the agent's instructions, and in code.
+
+**The Desk is the existing main region**, the area `CanvasRenderer.svelte` draws. No second panel is built. The board, a note, a sheet, and project settings already live there and are already reachable from the left menu, so nothing is re-hosted.
+
+Rules that hold for everything below (Matt, #799):
+
+1. **Only what a user can already open** (§4.8.3's #3043 ruling). No screen is invented for the agent, with the one named exception in §42.6.
+2. **No typed commands and no new buttons for agent features** (§4.8.3's #3044 ruling stands). A model that cannot call tools does not get them.
+3. **Everything lives in a project.** The Desk is a window onto data that lives in a project. Home holds nothing.
+4. **Nothing hardcoded.** The set of Desk views is a declared list.
+5. **Nothing throwaway.** Every piece is the permanent form.
+6. **Write limits stay** (§42.9).
+
+## 42.2 One chat
+
+- **One chat column**, mounted once, on every page except Settings. Settings still has no chat.
+- **The Desk changes, and the session does not.** Clicking a project, a folder, Home, All Tasks, Trash, or All Projects, or an agent opening something, changes what the main region shows. It never changes the open session. Today `navigateTo` re-resolves the session from the page it lands on (`navigation.ts:129-131`); that default is removed.
+- **The session changes only** through the session switcher (§42.8), by opening a job (§42.12), or by the job back button.
+- **The chat keys off its session, not the page.** Every project-dependent thing the chat does (the project on each saved message, the write limit, the context, Save to Memory, attachments, the greeting) reads the open session's own project. The project on the Desk is sent separately.
+- **The open session is remembered.** At launch Pane opens the last open session. It never reopens a job session: it opens the last one that is not a job session.
+- **Home clears the Desk and keeps the session.**
+
+## 42.3 The Desk
+
+**What can be on the Desk.** `DESK_VIEWS` is declared once in `canvas.ts` and pinned to the Rust tool enums by a parity test with an injection proof, following `canvas.showViewParity.test.ts`.
+
+| View | Shows | Opened by |
+|---|---|---|
+| `kanban` | One project's board, all cards or one folder (§42.4) | The left menu, the agent, the Board control |
+| `note_editor` | One note or one sheet, alone (§42.5) | A card click, a link, a notification, Due Today, pinned notes, the quick switcher, Cmd+N, the agent |
+| `project_config` | A project's settings: brief, pinned notes, and project memory | The gear on the board, the project's right-click menu, the agent |
+| `due_today` | Tasks and task-list items due on one date, from every project (§42.6) | The agent only |
+
+- **A Desk view carries a project** (or, for `due_today`, none). That project is "the project on the Desk" in §42.9 and §42.10.
+- **Other pages are not Desk views.** All Tasks, Trash, and All Projects draw in the main region with the chat still beside them, as pages. They carry no Desk project. All Tasks keeps its own side editor in this sprint.
+- **One thing at a time.** A new view replaces the current one. Sending a message does not change the Desk. Switching session does not change the Desk.
+- **Home with nothing on the Desk** shows the chat centered, as Home does today.
+- **Motion.** When the Desk goes from empty to showing something, it slides in 56px and fades in over 0.22s, and its edge shows a teal line that fades over 0.7s (the Softer level Matt chose). Leaving reverses it over 0.18s. Plain CSS. With `prefers-reduced-motion: reduce` there is no animation.
+- **Zoom.** The app-wide zoom applies. A zoom that scales only the Desk is #890, later.
+
+## 42.4 A project on the Desk
+
+- **Clicking a project in the left menu opens its board on the Desk**, the same as asking an agent for it. The chat does not move.
+- **The board is the real board** (`KanbanBoard.svelte`), in the one place it is mounted today. Dragging cards works as today.
+- **Folders are tabs that narrow the board (Matt, Dec 12).** The header has "All cards" and one tab per folder, each with its count. The tabs match the left menu's folder list: direct children that are not system folders. A tab filters the cards already loaded. It does not reload the board: the board's query has no folder filter and every card already carries its folder.
+- **Too many folders.** The tabs that fit show. The rest sit under a "More" menu at the end. The selected folder is always visible.
+- **Clicking a folder in the left menu** opens the board on that folder's tab.
+- **New cards.** New Note, New Sheet, and Cmd+N on a folder tab create the card in that folder. On "All cards" the card goes to the project's default folder, as today.
+- **A gear in the board header** opens project settings.
+- **"Move to…"** is added to a board card's menu, since the old folder view was the only place that had it.
+- **Scroll comes back.** Returning to a board in the same app run restores its scroll position: sideways across the columns where the window is too narrow for them, and up and down within each column.
+- **The old folder view is retired in this sprint** (`notes_browser`, the two-column Cabinet and Tasks layout in `ui-layout.md` §3.2). Every path that opened it is re-routed first, then `NotesBrowser.svelte` is deleted.
+- **Later:** a list view beside the card view (#894). The folder filter lives in one pure helper so a list view can reuse it.
+
+## 42.5 A note or a sheet on the Desk
+
+- **A note or sheet fills the Desk by itself (Matt, Dec 12).** This holds for every way of opening one: a card click on the board, the agent, a chat link, a wiki link, a notification, Due Today, pinned notes, the quick switcher, and Cmd+N. The board's side editor panel goes away.
+- **The view already exists.** It is `note_editor`, which loads any note by id and finds its project. Today it is drawn by `NotesBrowser`. It gets one small host of its own, `DeskNote`, with the real `Editor`: title row (Folder, status, priority, due date), toolbar, and footer. A sheet is the same view, since `Editor` switches to the sheet grid by note type. System notes stay read-only, which `Editor` enforces.
+- **The header** shows the note's project and folder, and a **Board** control.
+- **Board always goes to the note's own project board (Matt, Dec 12).** It is not a history Back. It lands on the folder tab the user left if they came from that board, and otherwise on "All cards". Returning to an earlier view, such as Due today, is done from that view's chip in the chat (§42.14).
+- **After Board**, no note is open, and the agent is no longer told one is.
+- **A new note made while a note fills the Desk** starts in the project's default folder. The Folder pill in the note's title row moves it.
+- **Escape does nothing new** on an open note. Board is the way out, so a stray key cannot lose the user's place.
+- **A note trashed elsewhere while it is open** closes. The Desk shows that note's project board, with the card gone, and a short "Moved to Trash" message.
+- **A note that cannot be loaded** shows a visible message with the Board control. Today the loader only logs.
+- **Opening a subtask from a notification or Due Today** highlights it once the note has mounted, without a timer.
+- **While an agent is writing into the open note**, the footer shows "Your agent is writing". The text arrives through the normal data-change path.
+
+## 42.6 Due today
+
+- **Agent only.** No menu item opens it (Matt's Dec 10 ruling). It is the named exception to rule 1: it stays out of `USER_REACHABLE_VIEWS`, and the place it shows is the Due Today block a user can already put in a note (§31.2).
+- **Data:** the existing `get_due_today_items(date)` query: tasks from `notes` and task-list items from `subtasks` whose due date equals the date. Exact date only. The query gains the category color for each row. No schema change.
+- **Groups:** Tasks, then Task-list items, then Done, each with a count, each sorted A to Z.
+- **A row shows:** a checkbox, the title, for a task-list item the note it belongs to, the project's name with the color dot of the project's category, and the due date as a pill.
+- **Ticking** marks the real task or task-list item done through `update_note` or `update_subtask`. It is the same item, so it is done everywhere.
+- **Clicking a title** opens that note on the Desk (§42.5).
+- **Live.** It follows data changes. The in-note block is unchanged.
+- **No Desk project.** It spans every project.
+
+## 42.7 What the agent can do
+
+- **Opening a project:** `navigate({project_id})` opens the board, with an optional `folder_id` for a folder tab. Today it opens the folder view, though its description says "board".
+- **Opening a note or sheet:** `navigate({note_id})` and chat note links open `note_editor`, with no timer.
+- **`show_view`:** its screen list swaps `notes_browser` for `kanban`, in Rust and TypeScript in one change. Its default becomes `kanban`, and its `tab` parameter is replaced by `folder_id`.
+- **Due today:** one new reads tool with an optional `date`. It joins `NAV_TOOLS`.
+- **Removed:** `navigate_calendar` (§42.13), `navigate_kanban` (#800: it reports success and nothing happens), and `set_filter` (nothing listens for it, so it has never done anything).
+- **Pins that move.** The tool count goes from 44 to 41 when the three are removed, then to 42 with the due-today tool. `NAV_TOOLS` goes from 9 to 6, then to 7. `MUTATE_EXISTING_TOOLS` stays at 23.
+- **One view per reply, and the user is told.** The first view opened in a reply wins. Later ones are refused with a truthful result, and Pane shows one plain line under that reply, drawn by Pane: "Only one view shows at a time."
+- **A note or sheet the agent creates opens on the Desk.** `create_note` already does this. `create_sheet` is treated exactly the same: notes and sheets are the same content container.
+- **Where a new note goes.** Unchanged: `create_note` and `create_sheet` need a real project. From a Home session with no project named, the agent asks which project to use or offers to create one.
+- **Edits to an existing note do not open it.** The agent opens it when showing it helps.
+- **What the agent is told.** Each message carries what is on the Desk: the view, its project's name, and the open note's id and title. The agent's instructions call it the Desk.
+- **Background jobs.** In a proactive turn the view tools are offered and do nothing, and say so (§36.5.3). A job cannot move the Desk.
+- **Taint.** The view tools are reads tools: allowed after a turn has read untrusted content, never in `MUTATE_EXISTING_TOOLS` (§41).
+- **Every provider.** No runtime filter. For OpenClaw the calls are dispatched in Pane.
+
+## 42.8 Sessions
+
+- **One list, grouped by project, plus a group called Home.** Home is first, then projects. A session under a project is the same session wherever it is opened.
+- **The group is chosen when the session is created**, in the New session window, from one searchable dropdown: Home first, then projects grouped by category. The default is Home.
+- **Fixed once it starts:** the session's project and its captain. The crew can change.
+- **No moving sessions between groups.**
+- **Hide is the only tidy-up action.** Each group has a Hidden list. Hide stays reversible.
+- **Sessions with no messages are left out of the list**, except the open one.
+- **The session switcher lives in the composer** and is the only session control. It replaces the Sessions column on Home and the session dropdown on project pages. It shows the open session's captain (initials in the agent's ring) and name. Its list has search, the groups, each session's captain, and "+ New session". Each row's "…" menu has Rename and Hide.
+- **Job sessions are not in the list (Matt, Dec 12).** That is how `list_sessions` works today, and it stays. The user opens them from Jobs (§42.12).
+- **The composer** keeps today's behavior: it grows with the message up to its existing cap, then scrolls.
+
+## 42.9 Write limits and context
+
+**Write limits stay (Matt).**
+
+- Any session can read and show anything.
+- An agent changes things only in its session's project.
+- A Home session can change things in any project and can create projects.
+- The user can always edit by hand, on anything.
+- **Asked to change another project's content**, the agent says it cannot, and tells the user to use that project's session or a Home session.
+- **The limit follows the session, not the page.** Today the frontend sends the page's project as the permission key (`ChatSidebar.svelte:1502`), which is correct only because the page and the session always agree. With one chat they can differ, so the key becomes the session's own project. This lands before navigation stops switching sessions.
+
+**Context.**
+
+- A project session gets its project's brief, pinned notes, and project memory, as today.
+- A Home session with a project's item on the Desk gets that project's brief, pinned notes, and memory for that message, and keeps Home's cross-project index.
+- A project session with another project on the Desk is told that project's name and the open note. It is not given that project's brief or memory.
+
+## 42.10 Memory
+
+**There is no Home memory.** A Home session's agent has the agent's own memory, and the same agent may be used in every project. Routing is unchanged (`memory-pipeline.md` §5): by category, a fact goes to the agent's memory or to a project's Memory note, and everything also goes to the daily logs.
+
+- **A project session's facts** file to its project.
+- **A Home session's facts** are stamped with the project that was on the Desk when the message was sent. With nothing on the Desk, or a view that spans projects, they go to the agent's memory.
+- **Save to Memory by hand** files under the project that was on the Desk when that message was sent. It works on older messages, so the stamp lives on the message row.
+- **The stamp is a new nullable column** on the local, unsynced chat message table. It is never written to the message's own project, so a Home conversation does not leak into a project's chat reads.
+- **Daily logs are unchanged.**
+
+## 42.11 Layout
+
+- **Chat on the left, Desk on the right, by default.** A setting in Settings swaps the sides.
+- **One divider** between the chat and the Desk: a hairline, teal on hover. Dragging it grows one side and shrinks the other.
+- **Each side has a minimum width.** The chat's minimum keeps the session switcher and Send visible. "+ New session" tucks into the switcher when the chat is narrow.
+- **Dragged below its minimum, the chat snaps shut to a strip.** There is no half-collapsed state. Clicking the strip, or dragging it back, restores the last width. Double-clicking the divider resets to the one default width.
+- **When the window cannot fit both minimums, the chat folds to its strip by itself.**
+- **The chat is never drawn over the Desk.** This replaces today's narrow-window chat overlay and fixed 900px auto-close for the chat. The left menu's own narrow-window rules are unchanged.
+- **Widths are remembered.**
+- **The left menu** is unchanged: pinned open it pushes the page (#771), and by hover it overlays.
+- **The exact minimum widths** are set when the switcher is built, by measuring the composer.
+
+## 42.12 Jobs
+
+- **Jobs is an item in the left menu, directly under Home**, with a stopwatch icon and a badge: the count of active jobs, and a signal when a job needs the user's OK. The badge shows on every page.
+- **Clicking it opens the Jobs column**, on any page. The column pushes the chat and the Desk over and never draws over them. It has a close control. There is no separate Jobs strip.
+- **Narrow windows.** When the Jobs column, the chat, and the Desk cannot all fit, the chat folds to its strip first, then Jobs closes.
+- **Opening a job's session switches the chat and leaves the Desk as it was (Matt, Dec 12).** This holds from the Jobs column, from a notification, and from the back button. Today each of those also moves the page to Home or the job's project board; that jump is removed.
+- **If the chat is folded**, opening a job unfolds it. **From Settings**, opening a job closes Settings and shows Home. That is the only case where opening a job changes the Desk.
+- **Creating a job from a session does not navigate.** The "Scheduled" chip and the update in that session stay as today.
+- **A job that fires raises a notification** that routes to the job's session, with today's exceptions (no finished bell while that session is open, for example).
+- **A job session's limits follow its job's group**, Home or a project, like any session.
+
+## 42.13 Calendar is removed
+
+The Calendar page, its menu item, and the `navigate_calendar` tool are removed (Matt, Dec 12). Due dates and the date pickers stay.
+
+## 42.14 History chips
+
+- A reply that opened something on the Desk shows one chip under it: the view's icon and label, and "Showing" while that is what the Desk shows, or "Open" otherwise.
+- **Clicking a chip** opens it again, live. A chip is never a snapshot. Chips are how the user returns to an earlier view.
+- **Derived, not stored.** The chip is drawn from the reply's saved tool call. No column and no migration. It is drawn from Pane-controlled data, never from the reply's text.
+- **If the target is gone**, the chip is dimmed, reads "No longer available", and does nothing.
+- **OpenClaw sessions.** Chips work there: an OpenClaw agent's Pane tool calls are dispatched in Pane and saved with the reply by the same code as every provider. Read from the code, not run. The build's live test includes one OpenClaw session.
+
+## 42.15 Not in this section
+
+Accept and reject for agent edits (dropped, Matt, Dec 12); a list view for a project (#894, later); Desk-only zoom (#890, later); All Tasks, Trash, and All Projects as Desk views; generated images, job results, and Extension views on the Desk; agent-written pages; moving a session between groups; and a Home inbox.
+
+## 42.16 Tests and proofs
+
+Written red first. Kitteh's scopes on #799 name the red tests, the tests that must not change, and the audit fail conditions for each piece. The ones that guard the whole design:
+
+- **Session and page apart:** with the Desk on project B and the session on A, the request carries A as its project and B as the Desk project, and a write to B is refused.
+- **Navigation never switches the session:** navigating to a project keeps the thread id.
+- **Opening a job never moves the Desk**, and marks the job's session as being viewed.
+- **One note host:** `note_editor` is drawn only by `DeskNote`, and no editor remains inside the board.
+- **The board does not reload on a tab switch**, and an open editor survives a data change.
+- **No timers in navigation paths.**
+- **The view lists agree** across Rust and TypeScript, with an injection proof.
+- **Never silent:** every view request ends in a concrete action or a visible message.
+- **The chat is never drawn over the Desk**, and Jobs is never an overlay.
+- **Layout and motion** are proven by Matt's live check, since jsdom has no layout: the pinned and unpinned menu, a narrow window, sides swapped, Jobs open, and reduced motion on.
+
+## 42.17 Build order
+
+One pull request each, after this docs PR merges. Each piece gets Kitteh's scope on #799 and Matt's go before it starts. One kind of work per piece. The list and its ordering constraints are Kitteh's v3.2 scope on #799.
+
+1. This section, ADR-0072, the design file, and the cross-references (docs only).
+2. The chat keys off its session's project.
+3. Home session context from the Desk, and the refusal wording.
+4. The Desk changes, the session does not.
+5. The Desk stamp on the message row (migration).
+6. Write the stamp, and Save to Memory by message.
+7. The grouped session list (backend).
+8. The session group store.
+9. Opening a job switches only the chat.
+10. The session switcher.
+11. The New session group picker.
+12. Retire `navigate_calendar`, `navigate_kanban`, and `set_filter`.
+13. Remove the Calendar page.
+14. Agent navigation lands on the board and the note view.
+15. Board folder tabs, with "More".
+16. New cards go into the selected folder.
+17. A folder in the left menu opens the board on its tab.
+18. The gear in the board header.
+19. `DeskNote` draws the note view, with the Board control.
+20. The board opens cards on the Desk, and its side panel goes.
+21. "Move to…" on board cards.
+22. Re-route the remaining callers of the old folder view.
+23. Subtask highlight without a timer.
+24. Delete `NotesBrowser`.
+25. The due-today tool.
+26. The Desk view list.
+27. Layout: sides, one divider, snap, and minimums.
+28. The chat-side setting.
+29. The Jobs store, menu item, and badge.
+30. The Jobs column pushes, on any page.
+31. The due-today view.
+32. History chips.
+
+Added by Matt's rulings after that scope, to be scoped by Kitteh with their neighbors: the board's scroll position (after 20), the trashed-while-open behavior (with 19), and opening a job from Settings or with the chat folded (with 9 and 27).
+
+Later, tracked in the same milestone: Desk zoom (#890), and a list view (#894).
+
+## 42.18 Rulings (Matt)
+
+Recorded on #799: the issue body (Dec 10), the Dec 12 rulings comment, and the ruling lists at the top of Kitteh's v3, v3.1, and v3.2 scopes. Rulings made after v3.2 was posted, all Dec 12:
+
+1. A new note made while a note fills the Desk starts in the default folder, and the Folder pill moves it.
+2. The board returns to its scroll position.
+3. Escape does nothing new on an open note.
+4. All Tasks keeps its own side editor this sprint.
+5. A note trashed elsewhere while open closes to its board, with a short message.
+6. Launch never reopens a job session.
+7. Opening a job unfolds a folded chat, and from Settings it closes Settings and shows Home.
