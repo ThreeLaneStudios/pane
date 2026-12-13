@@ -124,6 +124,7 @@ describe('ChatPanel: the consent card branch', () => {
       job_title: 'Morning brief',
       job_kind: 'once',
       can_run_again: true,
+      repeats: false,
       connection_id: 'conn-linear',
       connection_name: 'Linear',
       tool_name: 'create_issue',

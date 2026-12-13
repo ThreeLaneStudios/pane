@@ -429,6 +429,8 @@ export interface ConsentCardData {
   job_title: string | null;
   job_kind: string | null;
   can_run_again: boolean;
+  /** True only for a recurring or heartbeat job; decided in Rust from the job kind (#939). */
+  repeats: boolean;
   connection_id: string | null;
   connection_name: string | null;
   tool_name: string;
