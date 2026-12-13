@@ -2,6 +2,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import JobReceipt from './JobReceipt.svelte';
 import { receiptAnchor } from '$lib/jobReceipt';
 import type { JobReceiptFields } from '$lib/api';
@@ -114,5 +116,24 @@ describe('JobReceipt: one press of Open session (#938)', () => {
     await vi.waitFor(() => expect(navigateToMock).toHaveBeenCalled());
     await navigateToMock.mock.results[0].value;
     expect(switchSessionMock).toHaveBeenCalledTimes(1);
+  });
+
+  // #934 (Matt's ruling 4): Open session is a teal link, same words, still a real button.
+  it('Open session is a button named Open session, styled as the Jobs panel link', () => {
+    const { getByRole } = draw({});
+    const button = getByRole('button', { name: 'Open session' });
+    expect(button.tagName).toBe('BUTTON');
+    expect(button.getAttribute('type')).toBe('button');
+    expect(button.textContent?.trim()).toBe('Open session');
+    const src = readFileSync(resolve(__dirname, 'JobReceipt.svelte'), 'utf8');
+    const rule = src.match(/\.job-receipt-open\s*\{[^}]*\}/)?.[0] ?? '';
+    const hover = src.match(/\.job-receipt-open:hover\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(rule).toContain('color: var(--accent)');
+    expect(rule).toMatch(/font-size:\s*12px/);
+    expect(rule).toMatch(/font-weight:\s*500/);
+    expect(rule).toMatch(/border:\s*none/);
+    expect(rule).toMatch(/background:\s*none/);
+    expect(hover).toContain('var(--accent-hover)');
+    expect(rule + hover).not.toMatch(/outline:\s*(none|0)/);
   });
 });
