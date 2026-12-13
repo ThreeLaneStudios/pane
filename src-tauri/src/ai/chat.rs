@@ -2698,6 +2698,9 @@ pub(crate) fn check_connection_job_gate(
         Some(crate::ai::mcp_transport::Label::Acts) if jobs_may_act => Ok(()),
         Some(crate::ai::mcp_transport::Label::Acts) => Err(("jobs_may_act_off", acts_refusal())),
         Some(crate::ai::mcp_transport::Label::Deletes) => {
+            // A name with no allowed character is stored as "", and the
+            // card calls it "a tool" (#782).
+            let tool_name = if tool_name.is_empty() { "a tool" } else { tool_name };
             Err(("deletes_in_job", format!("Needs your OK: {} deletes on {}.", tool_name, connection_name)))
         }
         None => Err(("unknown_label", acts_refusal())),
@@ -8470,6 +8473,34 @@ mod connection_job_gate_tests_553_4a {
         .await;
         let expected = format!("Needs your OK: saveb_issue{} deletes on Linear.", "z".repeat(53));
         assert_refused_before_network(&out, &expected);
+    }
+
+    /// #782 item 5: a service can name a tool with no allowed character, so
+    /// the stored name is empty. The refusal then calls it "a tool" (the
+    /// card does too), not "Needs your OK:  deletes on Linear." with a double
+    /// space. Through the real agent loop. Mutation: drop the fallback from
+    /// `check_connection_job_gate`, this reddens.
+    #[tokio::test]
+    async fn the_deletes_refusal_says_a_tool_when_the_name_has_no_allowed_characters() {
+        let out = jg_run_with(
+            JgSetup {
+                label: "deletes",
+                jobs_may_act: 0,
+                seed_connection_row: true,
+                turn_origin: TurnOrigin::Job,
+                context: jg_job_context(),
+                openclaw: false,
+            },
+            move |conn| {
+                conn.execute(
+                    "UPDATE connection_tools SET remote_name = ?1 WHERE pane_name = ?2",
+                    rusqlite::params!["<>\u{202E}\u{0007}!", JG_PANE_NAME],
+                )
+                .expect("set a remote name with no allowed character");
+            },
+        )
+        .await;
+        assert_refused_before_network(&out, "Needs your OK: a tool deletes on Linear.");
     }
 
     // ── check_connection_job_gate (pure) ─────────────────────────────────

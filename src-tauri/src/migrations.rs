@@ -5943,9 +5943,10 @@ fn migrate_v97(conn: &Connection) -> Result<(), String> {
 ///   `connection_usage_log`) get their Rust-side validation when PR 2+ adds
 ///   the write path, per the same rule.
 /// - **No reliance on database foreign-key enforcement** (ruling 5.3).
-///   `PRAGMA foreign_keys` is not turned on anywhere in this codebase
-///   (confirmed zero occurrences outside two one-time legacy CRR-migration
-///   helpers that explicitly bracket `OFF`→`ON`, §1.5) and stays off here.
+///   Pane's code never turns `PRAGMA foreign_keys` on for these tables on
+///   its own (the only `ON` statements restore enforcement after code that
+///   turned it off, §1.5), but the bundled SQLite is compiled with
+///   `SQLITE_DEFAULT_FOREIGN_KEYS=1`, so enforcement is on (#782).
 ///   The `REFERENCES connections(id)` clauses below are declared (useful as
 ///   schema documentation and for tooling) with no `ON DELETE` action —
 ///   cascading deletes are done explicitly in Rust by whichever PR adds the

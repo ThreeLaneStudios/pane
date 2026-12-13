@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Connections: if Pane cannot remove a connection's saved key from your system keychain, the connection now keeps its waiting requests and cards, and you can disconnect again. A job's refusal for a tool whose name has no usable characters now says "a tool" instead of leaving a gap. internal: the sign-in log no longer prints the service's own text for a reply from the wrong issuer. (#782)
 - Backups no longer contain your API keys, and older backups on this computer were cleaned. A backup you copied elsewhere may still hold them: replace those keys with your provider. (#555)
 - internal: added tests for the backup keychain clean-up when the backups folder cannot be read or a rewrite cannot be written, and the Settings Backups line test now checks the line in Settings itself. (#555)
 - Connections: a connection with a very long name no longer crowds out its tools' names. Only the first 40 characters of the connection's name go in front of a tool's name, so every tool keeps its own name. Tool names already saved do not change. (#817)
