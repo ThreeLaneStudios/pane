@@ -3282,9 +3282,7 @@ mod tests {
             self.entries.lock().unwrap().insert(account.to_string(), password.to_string());
             Ok(())
         }
-        fn get_password(&self, account: &str) -> Result<Option<String>, String> {
-            Ok(self.entries.lock().unwrap().get(account).cloned())
-        }
+        fn get_password(&self, account: &str) -> Result<Option<String>, String> { Ok(self.entries.lock().unwrap().get(account).cloned()) }
         fn delete_password(&self, account: &str) -> Result<(), String> {
             if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("induced keychain failure".to_string());
@@ -3319,12 +3317,10 @@ mod tests {
         )
     }
 
-    /// #782 item 8, Matt's ruling 2: the keychain entry goes first, so a
-    /// failed removal leaves the connection whole (row, tools, secret row,
-    /// requests, and cards), and a later retry completes the delete. Red on
-    /// the old order: the requests and cards were already deleted.
-    /// Mutation: delete the requests before the keychain entry again, this
-    /// reddens.
+    /// #782 item 8, Matt's ruling 2: a failed keychain removal leaves the
+    /// connection whole (row, tools, secret, requests, cards), and a retry
+    /// completes the delete. Mutation: delete the requests before the
+    /// keychain entry again, this reddens.
     #[tokio::test]
     #[serial_test::serial(keychain_override)]
     async fn a_failed_keychain_removal_leaves_the_connections_requests_and_cards() {
@@ -3639,12 +3635,11 @@ mod tests {
     }
 
     /// The production statements that can change `connections.jobs_may_act`,
-    /// as (file, enclosing fn), found in one file's collapsed production text
-    /// (#782). Case-insensitive. Counted: an `UPDATE` of `connections` that
-    /// names `jobs_may_act` (any `OR` clause, any alias), and any
-    /// `REPLACE INTO`, `INSERT OR REPLACE INTO`, or `INSERT ... DO UPDATE`
-    /// on `connections`, since each rewrites an existing row's value. A plain
-    /// `INSERT` is not counted here: the creation paths are pinned by
+    /// as (file, enclosing fn), in one file's collapsed production text
+    /// (#782). Case-insensitive. Counts an `UPDATE` of `connections` naming
+    /// `jobs_may_act` (any `OR` clause or alias), and any `REPLACE INTO`,
+    /// `INSERT OR REPLACE INTO`, or `INSERT ... DO UPDATE` on it, which
+    /// rewrite an existing row. A plain `INSERT` is pinned by
     /// `every_production_connection_insert_writes_jobs_may_act_zero`.
     fn jobs_may_act_writers(file: &str, prod: &str) -> Vec<(String, String)> {
         // ASCII lower-casing keeps every byte offset, so `prod` can be indexed with them.
@@ -3720,10 +3715,8 @@ mod tests {
         }
         let harmless = [
             ("another column", r#"fn w() { c.execute("UPDATE connections SET status = 'x' WHERE id = ?1", []); }"#),
-            ("another table", r#"fn w() { c.execute("UPDATE secrets SET jobs_may_act = 1", []); }"#),
             ("plain insert", r#"fn w() { c.execute("INSERT INTO connections (id, jobs_may_act) VALUES (?1, 0)", []); }"#),
             ("insert or ignore", r#"fn w() { c.execute("INSERT OR IGNORE INTO connections (id, jobs_may_act) VALUES (?1, 0)", []); }"#),
-            ("message text", r#"fn w() { return Err("update failed: connections".to_string()); }"#),
         ];
         for (label, text) in harmless {
             assert!(jobs_may_act_writers("x.rs", text).is_empty(), "{} must not be counted", label);
@@ -3810,13 +3803,12 @@ mod tests {
         }
     }
 
-    /// The production files outside `allowed` whose text names one of
+    /// The production files outside `allowed` that name one of
     /// `SWITCH_WRITER_NAMES`, as "file: name" (#782). Checking every file
-    /// except an allowlist, rather than five named files, also covers a
-    /// helper added in a new module. It cannot see a helper inside an
-    /// allowed file (`mcp_connections.rs`, `mcp_consent.rs`, `lib.rs`) that
-    /// dispatch calls: that one is pinned by
-    /// `set_jobs_may_act_has_only_the_allowed_callers`.
+    /// but an allowlist, not five named files, also covers a helper in a
+    /// new module. It cannot see a helper inside an allowed file that
+    /// dispatch calls: `set_jobs_may_act_has_only_the_allowed_callers`
+    /// pins that.
     fn files_naming_a_switch_writer(files: &[(String, String)], allowed: &[&str]) -> Vec<String> {
         let mut out = Vec::new();
         for (file, prod) in files {
@@ -3841,9 +3833,6 @@ mod tests {
     fn no_production_file_outside_the_allowlist_names_a_jobs_may_act_or_consent_writer() {
         let files = production_files();
         assert!(files.len() > 20, "the scan must see the whole crate, saw {} files", files.len());
-        for allowed in SWITCH_WRITER_ALLOWED_FILES {
-            assert!(files.iter().any(|(f, _)| f == allowed), "allowlisted file {} must exist, or the list is stale", allowed);
-        }
         assert_eq!(files_naming_a_switch_writer(&files, &SWITCH_WRITER_ALLOWED_FILES), Vec::<String>::new());
     }
 

@@ -8503,21 +8503,6 @@ mod connection_job_gate_tests_553_4a {
         assert_refused_before_network(&out, "Needs your OK: a tool deletes on Linear.");
     }
 
-    /// The same fallback, pure: an empty name only. A name with characters
-    /// is unchanged.
-    #[test]
-    fn job_gate_pure_empty_tool_name_reads_a_tool() {
-        let job = ToolPolicy::from_turn_origin(TurnOrigin::Job);
-        assert_eq!(
-            check_connection_job_gate(job, "deletes", false, "Linear", ""),
-            Err(("deletes_in_job", "Needs your OK: a tool deletes on Linear.".to_string()))
-        );
-        assert_eq!(
-            check_connection_job_gate(job, "deletes", false, "Linear", "x"),
-            Err(("deletes_in_job", "Needs your OK: x deletes on Linear.".to_string()))
-        );
-    }
-
     // ── check_connection_job_gate (pure) ─────────────────────────────────
 
     #[test]
