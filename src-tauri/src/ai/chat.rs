@@ -2437,6 +2437,17 @@ pub(crate) fn finalize_connection_tool_call_outcome(
             let redacted = redact_secret_value(&result.text, bearer_key);
             ("❌", " — tool reported an error".to_string(), redacted, "error", true)
         }
+        // #962 (Matt's ruling 3): the tool row and the stored tool result
+        // show one fixed line. The agent still gets the service's own error
+        // text, redacted like any other service text, and the turn is marked
+        // as having read outside content. The text goes nowhere else.
+        Err(crate::ai::mcp_transport::ConnectError::ToolCallFailed(service_text)) => {
+            let line = crate::ai::mcp_transport::TOOL_CALL_FAILED_LINE;
+            match service_text {
+                Some(text) => ("❌", format!(" — {}", line), redact_secret_value(text.for_agent(), bearer_key), "error", true),
+                None => ("❌", format!(" — {}", line), line.to_string(), "error", false),
+            }
+        }
         Err(e) => {
             let redacted = redact_secret_value(&e.user_message(connection_slug), bearer_key);
             ("❌", format!(" — {}", redacted), redacted, "error", false)
