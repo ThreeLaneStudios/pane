@@ -12049,8 +12049,11 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             .await;
 
                             // §41.4 redaction — BEFORE either string below is
-                            // pushed (both are later persisted verbatim into
-                            // `chat_messages_local.tool_results`). Extracted into
+                            // pushed (the display line in `tool_results_log` is
+                            // later persisted verbatim into
+                            // `chat_messages_local.tool_results`; the provider
+                            // string goes only to the model and is not stored,
+                            // #962). Extracted into
                             // `finalize_connection_tool_call_outcome` (finding 2, PR 2
                             // fix session) so this exact wiring is directly tested,
                             // not just `redact_secret_value` in isolation.
