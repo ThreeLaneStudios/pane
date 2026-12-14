@@ -4473,6 +4473,21 @@ When a long chat is summarised again, the new summary is built from the previous
 
 *Code status:* the code does this. `maybe_compact_thread` loads the latest summary, builds the request in `build_summary_prompt`, takes rows in `rows_within_cap`, cuts one message in `cap_message_content`, clips the reply in `clip_to_last_sentence`, and calls the model through `call_ai_no_stream_capped`. The limits come from `compaction_limits` in `context_budget.rs`.
 
+### 27.13 Compaction trigger estimate
+> **Issue:** #1001. Part of #989.
+
+The trigger that decides when to summarise a chat compares an estimate of what would be sent with the resolved window. The estimate counts only what the model would be sent, in tokens. This replaces the earlier figure of a fixed reserve plus 500 tokens for every stored row, which kept counting rows that a summary had already replaced.
+
+- **What counts.** The fixed reserve of 15,000 tokens for the system prompt, memory, and tool definitions, plus the current summary (the newest row in `compaction_summaries`), plus every stored row after that summary's cutoff that may be read into a model's context, plus the unsaved messages of the current turn.
+- **Rows.** The cutoff is the stored rowid when the newest summary has one, else the legacy `created_at`, else none (every row counts). Bookkeeping rows (`synthetic`, `continued`) and consent card rows never count, by the same rule that keeps them out of a prompt.
+- **Unsaved messages.** A message with no stored id and a role other than system counts: the new user message, and in the tool loop the assistant and tool messages that exist only in memory. A message that has an id is already a stored row and is not counted twice. The system message is covered by the reserve.
+- **Tokens.** Characters become tokens with the model's characters-per-token ratio, the same estimate the context budget uses.
+- **One function.** `ai_chat_stream` and the checkpoint in the tool loop both ask the same function, so the two cannot drift apart.
+- **After a summary.** The estimate falls to the reserve plus the summary plus the rows added since. The chat stays under the line until it has really grown, and a chat whose unsummarised rows are still over the line is summarised again in the next round, as the input cap in section 27.12 intends.
+- **Not changed.** The latency trigger, the 25-row minimum, the newest 20 rows kept, the reserve figure, and the `compaction_trigger_pct` setting are as before. `tokens_demanded` on the context budget result stays a display figure: it is produced after compaction, and compaction changes what that pass sees, so using it would be a timing loop. Image and attachment tokens are not counted.
+
+*Code status:* the code does this. `compaction_demand_estimate` builds the figure and `compact_if_needed` is called by both `ai_chat_stream` and the `run_agent_loop` checkpoint.
+
 ---
 
 ## 28. Settings - Provider Configuration & Connection Status
