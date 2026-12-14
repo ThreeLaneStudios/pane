@@ -14741,6 +14741,34 @@ pub(crate) async fn call_ai_no_stream(
     // maybe_compact_thread) are agent/session-scoped, not default-agent-resolver-fed.
     oc_runtime_ref: Option<&str>,
 ) -> Result<String, String> {
+    call_ai_no_stream_capped(
+        provider_name,
+        api_key,
+        model,
+        endpoint,
+        messages,
+        SYNTHESIS_MAX_TOKENS,
+        90, // timeout_secs (longer timeout for compaction/synthesis)
+        db,
+        oc_runtime_ref,
+    )
+    .await
+}
+
+/// `call_ai_no_stream` with the output cap and the timeout chosen by the caller (#991).
+/// Compaction sizes both from the window (`compaction_limits`); the fixed-size wrapper above
+/// keeps the old values for `generate_daily_narrative`.
+pub(crate) async fn call_ai_no_stream_capped(
+    provider_name: &str,
+    api_key: &str,
+    model: &str,
+    endpoint: Option<&str>,
+    messages: &[ChatMessage],
+    max_tokens: u32,
+    timeout_secs: u64,
+    db: Option<&crate::database::DbState>,
+    oc_runtime_ref: Option<&str>,
+) -> Result<String, String> {
     // Delegate to unified function
     call_llm_from_config(
         provider_name,
@@ -14748,9 +14776,9 @@ pub(crate) async fn call_ai_no_stream(
         model,
         endpoint,
         messages,
-        SYNTHESIS_MAX_TOKENS,
+        max_tokens,
         SYNTHESIS_TEMPERATURE,
-        90, // timeout_secs (longer timeout for compaction/synthesis)
+        timeout_secs,
         db, // #2775: threaded from caller for cert-pinned gateway client
         None, // model_registry not available in synthesis context
         oc_runtime_ref,
@@ -15444,27 +15472,50 @@ async fn maybe_compact_thread(
     // something the user or model actually said, and summarizing it as if
     // it were would describe the turn-taking mechanism back to the model
     // instead of what the conversation was actually about.
-    let conversation_text: String = to_compact
-        .iter()
-        .filter(|m| is_model_context_row(m.synthetic, m.continued, m.consent_request_id.as_deref()))
-        .map(|m| {
-            format!(
-                "{}: {}",
-                if m.role == "user" {
-                    "User"
-                } else {
-                    "Assistant"
-                },
-                m.content
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-
-    let prompt = format!(
-        "You are a conversation summarizer. Summarize the following conversation into a concise memory document. Include: key decisions made, important context, action items, preferences discussed, and current status of any work. Keep it under 400 words. Write in third person. Do NOT include greetings or meta-commentary.\n\n---\n\n{}",
-        conversation_text
+    //
+    // #991: the request is the previous summary plus the new messages, capped
+    // by limits that scale with the window. The cutoff stored below is the
+    // last row actually sent, so a later round picks up the rest.
+    let limits = crate::ai::context_budget::compaction_limits(
+        context_window,
+        crate::ai::context_budget::TokenEstimationRatio::for_model(dispatch_model).chars_per_token,
     );
+    let previous_summary: Option<String> = load_latest_summary(db_state, thread_id)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| clip_to_last_sentence(s.trim(), limits.summary_chars));
+    let previous_chars = previous_summary.as_ref().map_or(0, |s| s.chars().count());
+    let lines: Vec<Option<String>> = to_compact
+        .iter()
+        .map(|m| {
+            if is_model_context_row(m.synthetic, m.continued, m.consent_request_id.as_deref()) {
+                Some(format!(
+                    "{}: {}",
+                    if m.role == "user" { "User" } else { "Assistant" },
+                    cap_message_content(&m.content, limits.per_message_chars)
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let costs: Vec<Option<usize>> =
+        lines.iter().map(|l| l.as_ref().map(|t| t.chars().count())).collect();
+    let taken = rows_within_cap(&costs, limits.input_chars.saturating_sub(previous_chars));
+    let all_rows = to_compact.len();
+    let to_compact = &to_compact[..taken];
+    let conversation_text: String = lines[..taken]
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(SUMMARY_MESSAGE_SEPARATOR);
+    eprintln!(
+        "[COMPACTION] Round: window={} rows_sent={} of {} sent_chars={} input_cap={} previous_chars={} summary_cap={} max_tokens={} timeout_secs={}",
+        context_window, taken, all_rows, conversation_text.chars().count(), limits.input_chars,
+        previous_chars, limits.summary_chars, limits.output_max_tokens, limits.timeout_secs
+    );
+
+    let prompt = build_summary_prompt(previous_summary.as_deref(), &conversation_text, limits.requested_words);
 
     // 7. Get AI config — model is not compaction-relevant (summarization uses whatever
     // model the caller's provider resolved to for this dispatch, not a separate lookup).
@@ -15492,7 +15543,7 @@ async fn maybe_compact_thread(
         (name, key, dispatch_model.to_string(), ep, oc_ref)
     };
 
-    // 8. Call AI (non-streaming, 90-second timeout)
+    // 8. Call AI (non-streaming; output cap and timeout scale with the window, #991)
     let messages_for_ai = vec![ChatMessage {
         role: "user".to_string(),
         content: prompt,
@@ -15504,13 +15555,15 @@ async fn maybe_compact_thread(
     }];
 
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        call_ai_no_stream(
+        std::time::Duration::from_secs(limits.timeout_secs),
+        call_ai_no_stream_capped(
             &provider_name,
             &api_key,
             &model,
             endpoint.as_deref(),
             &messages_for_ai,
+            limits.output_max_tokens,
+            limits.timeout_secs,
             Some(db_state), // #2775: pinned-cert gateway client on paired installs
             oc_runtime_ref.as_deref(),
         ),
@@ -15524,13 +15577,15 @@ async fn maybe_compact_thread(
             // Retry once after brief pause
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             match tokio::time::timeout(
-                std::time::Duration::from_secs(90),
-                call_ai_no_stream(
+                std::time::Duration::from_secs(limits.timeout_secs),
+                call_ai_no_stream_capped(
                     &provider_name,
                     &api_key,
                     &model,
                     endpoint.as_deref(),
                     &messages_for_ai,
+                    limits.output_max_tokens,
+                    limits.timeout_secs,
                     Some(db_state), // #2775: pinned-cert gateway client on paired installs
                     oc_runtime_ref.as_deref(),
                 ),
@@ -15546,6 +15601,15 @@ async fn maybe_compact_thread(
         }
     };
 
+    // #991: a reply over the stored cap is cut at its last full sentence, no retry.
+    let reply_chars = summary.chars().count();
+    let summary = clip_to_last_sentence(&summary, limits.summary_chars);
+    if summary.chars().count() < reply_chars {
+        eprintln!(
+            "[COMPACTION] Summary clipped: reply_chars={} kept_chars={} cap={}",
+            reply_chars, summary.chars().count(), limits.summary_chars
+        );
+    }
     eprintln!("[COMPACTION] Generated summary: {} chars", summary.len());
 
     // 9. Store compaction summary with timestamp cutoff (acquire lock for DB operations)
@@ -15593,30 +15657,87 @@ async fn maybe_compact_thread(
     Some(summary)
 }
 
-// #991 red-stage stubs: behave like the old code, so the new tests fail on assertions.
-#[allow(dead_code)]
-fn build_summary_prompt(_previous: Option<&str>, conversation: &str, _requested_words: usize) -> String {
+/// The summariser request (#991). The model gets the previous summary, when there is one,
+/// and the new messages, and writes one updated summary. Model-facing text only.
+fn build_summary_prompt(previous: Option<&str>, conversation: &str, requested_words: usize) -> String {
+    let instruction = format!(
+        "You maintain the running memory document for a long conversation. You are given the PREVIOUS SUMMARY (it may be missing) and the NEW MESSAGES that came after it. Write one updated summary that covers both. Keep what still matters from the previous summary and add what the new messages change. Keep exact names, ids, file paths, commands, error text, numbers, decisions, constraints, and open questions word for word. Put the most important items first. Drop greetings, repeated detail, and side topics that are finished. Write in third person. Do NOT include greetings or meta-commentary. Keep it under {} words.",
+        requested_words
+    );
+    match previous {
+        Some(prev) => format!(
+            "{}\n\n---\n\nPREVIOUS SUMMARY:\n{}\n\n---\n\nNEW MESSAGES:\n{}",
+            instruction, prev, conversation
+        ),
+        None => format!("{}\n\n---\n\nNEW MESSAGES:\n{}", instruction, conversation),
+    }
+}
+
+/// Byte index of the char at position `max_chars`, or the text length when it is shorter.
+fn byte_index_of_char(text: &str, max_chars: usize) -> usize {
+    text.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(text.len())
+}
+
+/// Cuts `text` to at most `max_chars` characters, at the last full sentence inside the cap.
+/// A sentence ends at `.`, `!`, or `?` that is followed by whitespace or by the end of the text.
+/// With no sentence end inside the cap it cuts at the cap, on a character boundary.
+/// An abbreviation such as "e.g." followed by a space reads as a sentence end (a known limit).
+fn clip_to_last_sentence(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let head = &text[..byte_index_of_char(text, max_chars)];
+    let mut end_of_last_sentence: Option<usize> = None;
+    for (i, c) in head.char_indices() {
+        if matches!(c, '.' | '!' | '?') {
+            let end = i + c.len_utf8();
+            if text[end..].chars().next().map_or(true, char::is_whitespace) {
+                end_of_last_sentence = Some(end);
+            }
+        }
+    }
+    match end_of_last_sentence {
+        Some(end) => text[..end].to_string(),
+        None => head.trim_end().to_string(),
+    }
+}
+
+/// Cuts one message to `max_chars` characters and says how many were cut (model-facing text).
+fn cap_message_content(content: &str, max_chars: usize) -> String {
+    let total = content.chars().count();
+    if total <= max_chars {
+        return content.to_string();
+    }
     format!(
-        "You are a conversation summarizer. Summarize the following conversation into a concise memory document. Include: key decisions made, important context, action items, preferences discussed, and current status of any work. Keep it under 400 words. Write in third person. Do NOT include greetings or meta-commentary.\n\n---\n\n{}",
-        conversation
+        "{}\n[... {} characters cut ...]",
+        &content[..byte_index_of_char(content, max_chars)],
+        total - max_chars
     )
 }
 
-#[allow(dead_code)]
-fn clip_to_last_sentence(text: &str, _max_chars: usize) -> String {
-    text.to_string()
-}
+/// Between two messages in the summariser input.
+const SUMMARY_MESSAGE_SEPARATOR: &str = "\n\n";
 
-#[allow(dead_code)]
-fn cap_message_content(content: &str, _max_chars: usize) -> String {
-    content.to_string()
+/// How many leading rows one round takes. `costs` holds each row's text length, `None` for a row
+/// that is not sent (bookkeeping and card rows, taken along for free). Rows are taken while the
+/// joined text stays within `budget`. The first sent row is always taken, so a round always moves.
+fn rows_within_cap(costs: &[Option<usize>], budget: usize) -> usize {
+    let mut used = 0usize;
+    let mut sent = 0usize;
+    let mut taken = 0usize;
+    for cost in costs {
+        if let Some(chars) = cost {
+            let add = if sent == 0 { *chars } else { *chars + SUMMARY_MESSAGE_SEPARATOR.len() };
+            if sent > 0 && used + add > budget {
+                break;
+            }
+            used += add;
+            sent += 1;
+        }
+        taken += 1;
+    }
+    taken
 }
-
-#[allow(dead_code)]
-fn rows_within_cap(costs: &[Option<usize>], _budget: usize) -> usize {
-    costs.len()
-}
-
 
 // === Chat Message Persistence (v10.9.0) ===
 

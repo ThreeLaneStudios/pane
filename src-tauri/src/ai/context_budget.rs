@@ -825,15 +825,63 @@ pub struct CompactionLimits {
     pub timeout_secs: u64,
 }
 
+// Each limit is a share of the window, kept between a floor and a ceiling (tokens).
+// The stored summary rides in every later request, so it stays small (1 %).
+const COMPACTION_SUMMARY_WINDOW_DIVISOR: usize = 100;
+const COMPACTION_SUMMARY_FLOOR_TOKENS: usize = 1_000;
+const COMPACTION_SUMMARY_CEIL_TOKENS: usize = 12_000;
+// One round reads a quarter of the window; the previous summary counts inside it.
+const COMPACTION_INPUT_WINDOW_DIVISOR: usize = 4;
+const COMPACTION_INPUT_FLOOR_TOKENS: usize = 3_000;
+const COMPACTION_INPUT_CEIL_TOKENS: usize = 200_000;
+// One message may take 2 % of the window, so one paste cannot fill a round.
+const COMPACTION_MESSAGE_WINDOW_DIVISOR: usize = 50;
+const COMPACTION_MESSAGE_FLOOR_TOKENS: usize = 1_500;
+const COMPACTION_MESSAGE_CEIL_TOKENS: usize = 20_000;
+// The reply may be 1.25 times the stored cap (5 / 4), and never below the synthesis value.
+const COMPACTION_OUTPUT_NUMERATOR: usize = 5;
+const COMPACTION_OUTPUT_DENOMINATOR: usize = 4;
+// The model is asked for half the stored cap in words, in steps of 50, at least 500.
+const COMPACTION_WORDS_PER_SUMMARY_TOKENS_DIVISOR: usize = 2;
+const COMPACTION_WORDS_STEP: usize = 50;
+const COMPACTION_WORDS_FLOOR: usize = 500;
+// The call timeout is 90 s plus 1 s per 2,000 input tokens.
+const COMPACTION_TIMEOUT_BASE_SECS: u64 = 90;
+const COMPACTION_TIMEOUT_INPUT_TOKENS_PER_SEC: usize = 2_000;
+
 /// Limits for one compaction round at `window` tokens, `chars_per_token` from the model's ratio.
-pub fn compaction_limits(_window: usize, _chars_per_token: f32) -> CompactionLimits {
+/// Pure and monotonic in `window`. A zero window gives the floors.
+pub fn compaction_limits(window: usize, chars_per_token: f32) -> CompactionLimits {
+    let share = |divisor: usize, floor: usize, ceil: usize| (window / divisor).clamp(floor, ceil);
+    let summary_tokens = share(
+        COMPACTION_SUMMARY_WINDOW_DIVISOR,
+        COMPACTION_SUMMARY_FLOOR_TOKENS,
+        COMPACTION_SUMMARY_CEIL_TOKENS,
+    );
+    let input_tokens = share(
+        COMPACTION_INPUT_WINDOW_DIVISOR,
+        COMPACTION_INPUT_FLOOR_TOKENS,
+        COMPACTION_INPUT_CEIL_TOKENS,
+    );
+    let message_tokens = share(
+        COMPACTION_MESSAGE_WINDOW_DIVISOR,
+        COMPACTION_MESSAGE_FLOOR_TOKENS,
+        COMPACTION_MESSAGE_CEIL_TOKENS,
+    );
+    let ratio = if chars_per_token.is_finite() && chars_per_token >= 1.0 { chars_per_token as f64 } else { 1.0 };
+    let chars = |tokens: usize| (tokens as f64 * ratio).floor() as usize;
+    let scaled_output = (summary_tokens * COMPACTION_OUTPUT_NUMERATOR).div_ceil(COMPACTION_OUTPUT_DENOMINATOR);
+    let output_max_tokens = (crate::ai::scheduler::SYNTHESIS_MAX_TOKENS as usize).max(scaled_output) as u32;
+    let words = summary_tokens / COMPACTION_WORDS_PER_SUMMARY_TOKENS_DIVISOR;
+    let requested_words = (words - words % COMPACTION_WORDS_STEP).max(COMPACTION_WORDS_FLOOR);
     CompactionLimits {
-        summary_chars: 0,
-        input_chars: 0,
-        per_message_chars: 0,
-        output_max_tokens: 0,
-        requested_words: 0,
-        timeout_secs: 0,
+        summary_chars: chars(summary_tokens),
+        input_chars: chars(input_tokens),
+        per_message_chars: chars(message_tokens),
+        output_max_tokens,
+        requested_words,
+        timeout_secs: COMPACTION_TIMEOUT_BASE_SECS
+            + (input_tokens / COMPACTION_TIMEOUT_INPUT_TOKENS_PER_SEC) as u64,
     }
 }
 
@@ -2282,6 +2330,15 @@ mod tests_991_compaction_limits {
     /// (summary chars, input chars, per-message chars, max_tokens, words, timeout s)
     #[test]
     fn compaction_limits_table() {
+        // `cargo test ... -- --nocapture` prints the table for the PR body.
+        println!("| window | summary chars | input chars | per-message chars | max_tokens | words | timeout s |");
+        for w in [8_000usize, 32_000, 128_000, 200_000, 1_000_000] {
+            let l = lim(w);
+            println!(
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                w, l.summary_chars, l.input_chars, l.per_message_chars, l.output_max_tokens, l.requested_words, l.timeout_secs
+            );
+        }
         assert_eq!(row(lim(8_000)), (3_500, 10_500, 5_250, 2_048, 500, 91));
         assert_eq!(row(lim(32_000)), (3_500, 28_000, 5_250, 2_048, 500, 94));
         assert_eq!(row(lim(128_000)), (4_480, 112_000, 8_960, 2_048, 600, 106));
