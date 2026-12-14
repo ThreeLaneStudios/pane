@@ -28,7 +28,7 @@ function summary(changed: number): ConnectionSummary {
     origin: 'https://mcp.basecamp.com', auth_type: 'oauth', enabled: true, status: 'connected',
     last_error: null, created_at: '2026-12-11 10:00:00', last_used_at: null, secret_name: null,
     tool_count: 10, changed_tool_count: changed, oauth_signed_in_at: '2026-12-11 10:00:00',
-    oauth_expires_at: null, tool_list_unreadable: false, jobs_may_act: false,
+    oauth_expires_at: null, oauth_has_refresh_token: false, tool_list_unreadable: false, jobs_may_act: false,
   } as ConnectionSummary;
 }
 

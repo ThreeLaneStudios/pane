@@ -60,6 +60,7 @@ function conn(overrides: Partial<ConnectionSummary> = {}): ConnectionSummary {
     changed_tool_count: 0,
     oauth_signed_in_at: null,
     oauth_expires_at: null,
+    oauth_has_refresh_token: false,
     tool_list_unreadable: false,
     tool_list_not_saved: false,
     saved_sign_in_unreadable: false,
@@ -172,6 +173,37 @@ describe('oauthMetaLine (design screens 2-3, piece 7, #553)', () => {
     );
     expect(line).not.toContain('null');
     expect(line).not.toContain('Sign-in lasts until');
+  });
+
+  describe('a sign-in Pane can renew by itself (#1011)', () => {
+    const renewing = (o: Partial<ConnectionSummary> = {}) =>
+      conn({
+        auth_type: 'oauth',
+        status: 'connected',
+        oauth_signed_in_at: '2026-12-02 10:00:00',
+        oauth_expires_at: '2026-12-09T12:00:00Z',
+        oauth_has_refresh_token: true,
+        last_used_at: '2026-12-02 17:55:00',
+        ...o,
+      });
+
+    it('drops "Sign-in lasts until" and leaves one separator between the other parts', () => {
+      expect(oauthMetaLine(renewing(), now)).toBe('Signed in Dec 2, 2026 · Last used 5 minutes ago');
+    });
+
+    it('keeps "Sign-in lasts until" when there is no refresh token', () => {
+      expect(oauthMetaLine(renewing({ oauth_has_refresh_token: false }), now)).toBe(
+        'Signed in Dec 2, 2026 · Sign-in lasts until Dec 9, 2026 · Last used 5 minutes ago',
+      );
+    });
+
+    it('leaves no dangling separator when the signed-in date is also unknown', () => {
+      const line = oauthMetaLine(renewing({ oauth_signed_in_at: null }), now);
+      expect(line).toBe('Last used 5 minutes ago');
+      expect(line.startsWith(' ·')).toBe(false);
+      expect(line.endsWith('· ')).toBe(false);
+      expect(line).not.toContain('· ·');
+    });
   });
 });
 

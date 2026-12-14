@@ -97,6 +97,7 @@ const LINEAR = {
   changed_tool_count: 0,
   oauth_signed_in_at: '2026-12-07 10:00:00',
   oauth_expires_at: null,
+  oauth_has_refresh_token: false,
   tool_list_unreadable: false,
   jobs_may_act: false,
 };
