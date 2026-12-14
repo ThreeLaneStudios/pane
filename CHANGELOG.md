@@ -15,6 +15,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - internal: the text sent to be summarised, the saved summary, and the call's size and wait scale with the model's window, and a summary that runs long is cut at a full sentence. (#991)
 - internal: Removed the old chat summariser and its delete command. It was switched off in v0.15.0 and is no longer reachable. Chats are not affected. (#1002)
 - Fixed: Your agent can now find messages from the chat you are in without restarting Pane. Search previously only saw messages written before the last launch. (#1002)
+- Your agent can now search and read conversations older than 30 days without being told to search deeper. (#1002)
 
 ## [1.0.100] - 2026-12-14
 

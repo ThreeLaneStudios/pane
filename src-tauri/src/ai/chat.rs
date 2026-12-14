@@ -1871,7 +1871,7 @@ For other system notes (Soul, Rules), use append_to_note normally when needed.
 
 25. NOTES AND TASKS ARE THE SAME — every note is also a task, with status (cabinet, todo, in_progress, review, done). For "see all notes"/"list everything", call list_notes with no status filter. Don't distinguish "notes" from "tasks" — same entity.
 
-26. SEARCH TOOLS — search_notes finds notes by title/content; search_memory recalls facts, daily logs, and past conversations (see its own description below for the deep:true 30-day cutoff); list_daily_logs lists past logs by date instead of guessing formats in search_notes.
+26. SEARCH TOOLS — search_notes finds notes by title/content; search_memory recalls facts, daily logs, and past conversations (it covers archived conversations too); list_daily_logs lists past logs by date instead of guessing formats in search_notes.
 
 27. CROSS-PROJECT AWARENESS — From Home, answer project questions from memory first: read_project_memory for known facts, list_notes for a project's notes, read_note for a specific note's content, read_project_chat for what was discussed — don't navigate away or open notes unless asked. read_note/read_project_memory/read_project_chat work for ANY project, not just the current one — reading is never project-scoped.
 
@@ -24055,5 +24055,31 @@ mod tests_1001_compaction_estimate {
         assert_eq!(result.as_deref(), Some(SUMMARY), "the stored summary is returned as is");
         assert_eq!(h.hits(), 0, "20 rows after the cutoff must not trip the latency trigger");
         assert_eq!(h.summaries(THREAD_LATENCY), 1);
+    }
+}
+
+// #1002 (piece 3): rule 26 no longer sends the model to a `deep:true` argument.
+#[cfg(test)]
+mod tests_1002_rule_26_look_back {
+    use super::build_messages_with_context;
+
+    fn rule_26() -> String {
+        let messages = build_messages_with_context("", &[], "", false, &[]);
+        let system = messages.iter().find(|m| m.role == "system").expect("a system message");
+        let start = system.content.find("26. SEARCH TOOLS").expect("rule 26 present");
+        system.content[start..].lines().next().unwrap().to_string()
+    }
+
+    // 3.7
+    #[test]
+    fn rule_26_does_not_mention_deep_and_says_archived_conversations_are_covered() {
+        let rule = rule_26();
+        assert!(!rule.contains("deep:true"), "{}", rule);
+        assert!(!rule.contains("30-day cutoff"), "{}", rule);
+        assert!(
+            rule.contains("search_memory recalls facts, daily logs, and past conversations (it covers archived conversations too);"),
+            "{}",
+            rule
+        );
     }
 }

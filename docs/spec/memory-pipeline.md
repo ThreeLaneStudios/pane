@@ -923,7 +923,7 @@ Transcripts grow forever. AI context stays fixed. The memory pipeline bridges th
 
 **Active storage** (0–30 days): Full messages in `chat_messages_local` table (local-only, not the legacy `ai_chat_messages` synced table). Indexed by FTS5 (`chat_fts`), kept current as each message is written, changed, or removed, so `search_memory` finds a message as soon as it is saved, with no restart. The rebuild at startup stays as a safety net. *Code status:* triggers on `chat_messages_local` defined once in `CHAT_FTS_TRIGGERS_SQL` (`migrations.rs`), created by `create_fts_triggers` on a fresh install and by `migrate_v101` on upgrade, which also rebuilds `chat_fts` once (#1002). Fast to query. These are the conversations the AI might reference naturally ("we talked about this yesterday").
 
-**Archive storage** (30+ days): Messages moved to `chat_archive` table. Same core schema plus `archived_at` column, separate FTS5 index, separate table for performance. The active table stays small and fast. Archive is queryable but not scanned on every search unless the user explicitly asks for deep search.
+**Archive storage** (30+ days): Messages moved to `chat_archive` table. Same core schema plus `archived_at` column, separate FTS5 index, separate table for performance. The active table stays small and fast. The archive is searched on every `search_memory` call, so the agent finds an old conversation without being told to search deeper (#1002).
 
 **Migration:** A startup-check background job moves messages older than 30 days from `chat_messages_local` to `chat_archive`. No data loss — just table migration.
 
@@ -951,20 +951,14 @@ CREATE VIRTUAL TABLE chat_archive_fts USING fts5(
 
 #### 5.14.3 Search Architecture
 
-> **Status:** BUILT (v0.63.0, #678) — `deep` parameter added to `search_memory` tool. Archive FTS search wired. Context snippets PENDING.
+> **Status:** BUILT (v0.63.0, #678, changed by #1002): `search_memory` searches the archive FTS index on every call. Context snippets PENDING.
 
 > **Note (#1679):** `search_memory` note results include the note UUID as `[{uuid}] {title}` (matching `search_notes` format) so the AI can chain directly to `read_note` without a separate lookup.
 
-**Two-tier search:**
-
-1. **Quick search** (default): Searches `chat_messages_local` (last 30 days) + `ai_memory` (all facts) + notes FTS. Fast, covers most "what did we discuss recently" queries.
-
-2. **Deep search** (explicit): Searches everything — active messages, archived messages, all facts, all notes. Triggered by: user clicking "Search all history" toggle, or AI detecting a time reference older than 30 days ("what did we talk about in February?").
-
-**AI search tool update:** The existing `search_memory` tool gets an optional `deep: boolean` parameter. Default `false` = quick search. `true` = includes archive. AI decides based on the question — recent topics use quick, historical questions use deep.
+**One-tier search:** `search_memory` always searches everything: active messages, archived messages, all facts, and all notes. The agent does not choose a depth, and the archive is never gated behind an argument. *Code status:* `execute_search_memory` (`tools.rs`) runs the `chat_archive_fts` pass on every call. A `deep` argument from an older prompt or another runtime is accepted and ignored, and the tool definition no longer shows it to the model. Archive hits are labelled `[archive/<role> @<created_at>]`, live hits `[chat/<role> @<created_at>]`. `read_project_chat` (`execute_read_project_chat`) reads the live rows first and, when fewer than `limit` were found, fills the rest from `chat_archive` for the same project, newest first, shown in time order and labelled `[archive/<role>]`.
 
 ```
-search_memory({ query: "float therapy business", deep: true })
+search_memory({ query: "float therapy business" })
 → Returns: matching facts + matching transcript snippets (with timestamps and project context)
 ```
 
@@ -974,7 +968,7 @@ search_memory({ query: "float therapy business", deep: true })
 
 When the user asks "what did we discuss about X last month?" the AI:
 
-1. Calls `search_memory({ query: "X", deep: true })`
+1. Calls `search_memory({ query: "X" })`
 2. Gets back: matching extracted facts + matching transcript snippets (supporting context)
 3. Responds with a summary, citing dates and project context
 4. Can offer to navigate to the original conversation thread
