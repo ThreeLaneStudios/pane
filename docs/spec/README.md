@@ -41,6 +41,7 @@ This directory contains the Pane architecture specification, split into domain-s
 
 | Date | Decision | Section | Impact |
 |------|----------|---------|--------|
+| 2026-12-14 | Section 27 of `ai-integration.md` now describes what the code does: compaction trigger and mechanics (new §27.14), statuses of §27.9 to §27.11, the window-state fields in §27.6, and where the code still falls short of published practice (new §27.15, each item NOT BUILT with its issue). The C17 note in `runtime.md` says job runs replay every row and get no summary. (#989) | §27 | Spec matches the code |
 | 2026-10-25 | Runtime sprint spec: Pane becomes its own runtime for API agents — one 60 s scheduler tick as the sole starter of untyped turns; spawns as hidden `origin='spawn'` sessions, schedules as visible `origin='schedule'` sessions; `spawn_job` across providers; report-back via ingest + scheduler wake; proactive turns lose delete/move by withholding; OC gets trigger-only sends and read-side pickup; v92→v93 migration (`agent_jobs` + 4 columns). Supersedes the March §17 spawning outline; retires §19.2's planned `agent_done` in favour of `agent_message`. | §36 (new), §19.2, §30.1.1, §30.11.4 | #3050, #3059, ADR-0068 |
 | 2026-02-08 | Revenue vehicle = notes app with AI (dogfood first, then productize) | §0 | Product direction established |
 | 2026-02-13 | Sync prototype → AI chat → website → payments → mobile → teams | §9 | Build order set |

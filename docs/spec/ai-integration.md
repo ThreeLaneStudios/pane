@@ -4246,9 +4246,11 @@ BudgetState {
 **Lifecycle:** Created once during app initialization (`lib.rs`, `tauri::Builder::default().setup()`). Lives for the entire app instance lifetime. Accessed via `State<'_, BudgetState>` - immutable reference to a singleton.
 
 **Callers:**
-- `ai_chat_stream` (`ai/chat.rs`) - passes `&BudgetState` and the resolved `session_id_str` to `apply_budget()` on every AI request
+- `ai_chat_stream` (`ai/chat.rs`) - passes `&BudgetState` and the resolved `session_id_str` to `apply_budget()` on every AI request except lightweight and compaction calls, which skip the budget pass
 - `prepare_job_dispatch` (`ai/scheduler.rs`, #3120 PR 1 C17b) - passes the managed `BudgetState` (via `try_state`, falling back to a disposable local only when unmanaged, e.g. in tests) and `history_session_id` to `apply_budget()` on every job/wake dispatch
 - `get_context_budget_stats` (`lib.rs`) - reads `latest_stats` for the Health dashboard
+
+The tool loop (`run_agent_loop`) makes no budget pass. `apply_budget` runs once, before the loop, and the loop then appends each assistant message and tool result to the outgoing array. At an iteration checkpoint the loop calls `compact_if_needed` (§27.13), which can write a new summary but does not change the array of the running turn. *Code status:* `apply_budget` has exactly two non-test callers, `ai_chat_stream` and `prepare_job_dispatch`. NOT BUILT: a budget pass inside the tool loop (#994).
 
 **Test isolation:** Each test creates its own `BudgetState::new()`. No shared state between tests. This was the primary motivation for the PR #653 refactor (previously global statics caused cross-test contamination).
 
@@ -4325,13 +4327,16 @@ WindowState {
     last_prefix_hash: u64,       // Combined hash of all components
     last_included_count: usize,  // Messages sent to provider last time
     last_total_count: usize,     // Total messages in DB last time
-    last_prefix_reason: String,  // Change detection result
 }
 ```
 
-**Stable prefix behavior:** If the prefix hash matches and new messages were added (`messages.len() > last_total_count`), include all previously-included messages plus the new ones. No budget recalculation needed.
+The change-detection result (§27.5) is not stored in `WindowState`. It is computed on each request, kept on the `BudgetResult`, and used only as the logged reason. Both counts are of the windowed messages only: a pinned leading `system` message (§27.3) is not in either count.
 
-**Unstable prefix behavior:** Rescan from newest to oldest, applying the trimming logic from §27.4. This happens on navigation, compaction, memory updates, or tool changes, OR when the calling session has no entry yet in `BudgetState.window`'s map (first request ever for that session id — see §27.2's fix note).
+**Stable prefix behavior:** If the prefix hash matches this session's entry and that entry's included count is above zero, the number to include is the previously included count plus the number of messages added since (the total now minus the last total, never below zero). Those newest messages are included. No token check is made on this branch, so the window can grow past the budget until the prefix changes. The pinned `system` message is not affected: it is split off before either branch runs and is always kept (§27.8, invariant 12).
+
+**Unstable prefix behavior:** Rescan from newest to oldest, applying the trimming logic from §27.4. This happens on navigation, compaction, memory updates, or tool changes, OR when the calling session has no entry yet in `BudgetState.window`'s map (first request ever for that session id; see §27.2's fix note), OR when the stored included count is zero.
+
+*Code status:* the code does this. `apply_budget` reads and writes the per-session `WindowState` and takes the append-only branch only when the prefix hash is unchanged and the stored included count is above zero.
 
 Window state is updated after every request regardless of stability — but only that request's OWN session's map entry; another session's entry is untouched (§27.2).
 
@@ -4355,39 +4360,42 @@ Window state is updated after every request regardless of stability — but only
 7. **Context window is resolved, never hardcoded outside `context_budget.rs`.** `get_context_window(...)` is the single authoritative resolver and the only place a window integer literal may appear (the seed table, §27.9). Enforced by CI guard G5. (#1324)
 8. **The seed table is last-resort only.** The static values in `get_context_window` apply only when no OC, provider-API, or user-override value resolves. When used, the value is surfaced as "estimated" and logged on use. Never the primary source. (#1324)
 9. **OC-connected users do not set the window.** On the gateway-proxied (§29 primary) path the window is an OC-side fact; the override field is read-only ("Set in OpenClaw"). Only non-OC (§29 internal/direct) setups expose the override. (#1324)
-10. **The budget compaction trigger fires on demanded tokens vs window, not post-trim usage.** `tokens_demanded / context_window ≥ compaction_trigger_pct` (default 0.80), where `tokens_demanded` is the full untrimmed context estimate (fixed tiers + all history). Post-trim usage ≈ window by construction and must not be used. The latency trigger is independent and unchanged. (#1324)
+10. **The budget compaction trigger fires on demanded tokens vs window, not post-trim usage.** The estimate divided by `context_window` is compared with `compaction_trigger_pct` (default 0.80, clamped to 0.0 to 1.0), and compaction runs at or above it. The estimate is `compaction_demand_estimate` (§27.13): a fixed reserve, plus the current summary, plus the stored rows after its cutoff, plus the unsaved messages of the turn. It is not `BudgetResult.tokens_demanded`, which is produced after compaction and is a display figure only. Post-trim usage ≈ window by construction and must not be used. The latency trigger is independent and unchanged. (#1324, #1001) *Code status:* the code does this. `compact_if_needed` builds the estimate and `maybe_compact_thread` compares it.
 11. **Health-display state invalidates on provider save.** A successful primary-provider save (the codepath that writes `ai_settings.provider` and re-resolves `state.model`) MUST invalidate any frontend cache backing the AI Health → Context Budget → Model row, so that the displayed model matches the runtime-resolved value without requiring tab re-navigation or app restart. The cache today is the frontend `budgetStats` populated via `get_context_budget_stats` (§27.7); the rule is stated against the surface (the Health row), not the variable name. This is a UI display invariant, not a budget-calculation invariant - the budget itself is correct; the cache that feeds the visible row was previously stale after OC→OR→OC provider cycling. (#1448)
 12. **A leading `system` message is never trimmed.** On both the newest-first scan and the append-only branch (§27.6), every leading `system` message is kept, first, once, and its real size is reserved from the budget. If it alone is larger than the budget, it is still kept, the 12-message floor still applies, and the log gets a warning line with numbers only. (#989) *Code status:* the code does this (`apply_budget`).
 
 ---
 
 ### 27.9 Dynamic Context Window Sourcing
-> **Status:** NOT BUILT - #1324, v1.0 Launch milestone
+> **Status:** BUILT for the resolver and the provider sources below - #1324. The gateway side (§27.9.1) is UNRESOLVED.
 > **File:** `src-tauri/src/ai/context_budget.rs`
 
 The context window is sourced from the model/provider at runtime, not from a static name→size table. `get_context_window` is **refactored from a lookup table into a resolver** - it remains the single authoritative entry point (every caller still goes through it; G5 anchor, §27.8 inv. 7), but the table becomes a last-resort seed.
 
-**Resolution precedence:**
+**Resolution precedence** (`get_context_window`, called through `resolve_context_window_with_source`):
 
 | # | Setup | Source | User-overridable? |
 |---|---|---|---|
-| 1 | OC-connected (§29 primary) | Gateway-emitted per-model window (§27.9.1) | No - OC sets it |
-| 2 | Non-OC, provider API exposes window | OpenRouter `context_length` (`/api/v1/models`); Ollama `llama.context_length` (`/api/show`) | Yes (§27.11) |
-| 3 | Non-OC, no API window | Static seed in `get_context_window` (Claude→200k, GPT→128k) | Yes (§27.11) |
-| 4 | Nothing resolves | 128,000, surfaced as "estimated", logged | Yes (§27.11) |
+| 1 | OpenClaw backend, and the caller passes a registry window for the model | That window, returned at once | No: the override is not read on this path |
+| 2 | Any other case where the `context_window_override` setting holds a number | The override, raised to a floor of 50,000 and, when a provider window (3) is known, cut down to it | This is the override (§27.11) |
+| 3 | Provider API window | OpenRouter `context_length` from the model registry; Ollama `/api/show` (`get_ollama_context_window`, cached) | Yes (§27.11) |
+| 4 | Static seed in `seed_lookup` (Claude to 200k, GPT to 128k, `openclaw:main` to 200k) | Logged as estimated | Yes (§27.11) |
+| 5 | Nothing resolves | 128,000, logged as estimated | Yes (§27.11) |
 
-For non-OC, a user override (§27.11), when set, takes precedence over 2-4 (clamped to the resolved max when one is known).
+`resolve_context_window_with_source` marks a value as estimated at steps 4 and 5, and not at steps 1 to 3, except that an override is never estimated and Ollama is always treated as not estimated.
 
-**Per-provider capture (today vs. target):**
+**Per-provider capture:**
 
-| Provider | Today | Target |
-|---|---|---|
-| OpenRouter | `fetch_openrouter_models` (`ai::connections`) drops `context_length`; `ModelInfo` (`provider.rs`) has no field | Add `context_length: Option<u64>` to `ModelInfo`; deserialize it |
-| Ollama | Only `/api/tags` (no window) | Additionally read `/api/show` → `model_info["llama.context_length"]` |
-| Anthropic / OpenAI direct | `/v1/models` carries no window | Seed (precedence 3) + override |
-| OC gateway | `GatewayModel` (`ai::connections`) reads `id`,`name` only | Read emitted window (§27.9.1) |
+| Provider | What the code reads |
+|---|---|
+| OpenRouter | `fetch_openrouter_models` (`ai::connections`) deserializes `context_length` into `ModelInfo` (`provider.rs`), and the model list fills the `ModelRegistry` |
+| Ollama | `get_ollama_context_window` reads `/api/show` and `parse_ollama_context_window` takes `{arch}.context_length` from `model_info`. `fetch_ollama_models` itself reads only `/api/tags` |
+| Anthropic / OpenAI direct | `/v1/models` carries no window, so the seed (step 4) and the override apply |
+| OpenClaw gateway | `GatewayModel` (`ai::connections`) reads `id`, `name`, and `context_window`, and `fetch_openclaw_gateway_models` maps it to `ModelInfo.context_length` |
 
-**Internal field name:** `context_length` everywhere Pane parses or stores a window - it matches the OpenRouter and Ollama wire fields, so no rename at the deserialize boundary. The gateway's emitted field (§27.9.1) is mapped to `context_length` with a serde rename at the `GatewayModel` deserialize site; the internal name stays singular.
+**Internal field name:** `context_length` on `ModelInfo` and in the `ModelRegistry`, matching the OpenRouter and Ollama wire fields. `GatewayModel` reads the gateway's `context_window` field with no rename, and the fetch function copies it into `context_length`.
+
+*Code status:* the code does this. NOT BUILT: how the live OpenClaw gateway reports a window is not settled (§27.9.1), and the checkpoint caller in the tool loop passes no registry window (#1004).
 
 #### 27.9.1 OC Gateway Window Contract (dependency)
 > **Status:** UNRESOLVED - gateway-side, separate sub-issue (#1324-F)
@@ -4419,32 +4427,33 @@ With local agent creation and provider-scoped usability (agents.md §24.7C), the
 **Stream-done event carries agent attribution (2026-08-20, fix for #2604 Root Cause B).** The `"done": true` event `ai_chat_stream` emits at end-of-turn includes `agent_id` and `agent_name`, resolved from the same `dispatch_agent_id` the turn actually dispatched to (`resolve_agent_name_for_dispatch`, `commands.rs`). This lets the frontend set the live (pre-DB-reload) message's speaker label immediately and correctly, instead of falling back to the app-wide default agent name until the next full reload repopulates `chat_messages_local.agent_id` via the DB join. The speaker-label fallback chain in `ChatPanel.svelte` is `message.agent_name ?? sessionBoundAgentName ?? <legacy-NULL copy>` — it must never read the ambient default-agent name (`mainAgentName`). This is a display-layer fix only; dispatch resolution itself (which agent/model actually answers) is unchanged and remains correct per the investigation in `docs/audits/2026-08-20-c8-session-binding-investigation.md`.
 
 ### 27.10 Percentage-Based Compaction Trigger
-> **Status:** NOT BUILT - #1324, v1.0 Launch milestone
-> **File:** `src-tauri/src/ai/commands.rs` (`maybe_compact_thread`)
+> **Status:** BUILT - #1324, refined by #1001 (§27.13)
+> **File:** `src-tauri/src/ai/chat.rs` (`maybe_compact_thread`, `compact_if_needed`)
 
-Compaction's **budget trigger** changes from a message-count gap to a percentage of the window measured on *demanded* tokens.
+Compaction's **budget trigger** is a percentage of the window measured on an estimate of what would be sent. It fires while everything still fits, so the tail is summarised before anything is dropped by the budget pass (§27.4).
 
-- **Today:** `total_messages > messages_included + 12` - reactive. It can only fire *after* the budget manager has begun excluding messages (§27.4), i.e. after context has already been silently dropped. **[Flag for Matt: the stale `commands.rs:6472` citation this replaced could not be re-verified against current `main` by grep — the literal expression was not found anywhere in `ai/commands.rs` at the #3097 base commit, independent of the split. The surrounding prose may itself be stale, not just the citation; out of #3097's scope to resolve, flagged per Reed's rule rather than guessed.]**
-- **Target:** `tokens_demanded / context_window ≥ compaction_trigger_pct` (default `0.80`) - proactive. Fires while everything still fits, so the tail is summarized before anything is dropped. This is the sole justification for the switch; window-awareness alone is *not* (the `+12` trigger already auto-adapts to the window via `messages_included`).
+- **Trigger.** `maybe_compact_thread` divides the demand estimate it is given by the context window and compares the result with `compaction_trigger_pct`. At or above the setting it compacts. The estimate is `compaction_demand_estimate` (§27.13), reached through `compact_if_needed`, so `ai_chat_stream` and the tool-loop checkpoint use the same figure.
+- **Not `tokens_demanded`.** `BudgetResult.tokens_demanded` (§27.2) is produced by the budget pass, which runs after compaction and depends on what compaction wrote. It is a display figure for the Health dashboard (§27.7) and the trigger does not read it.
+- **Window.** The window is the resolved window (§27.9), including a saved override (§27.11). `ai_chat_stream` passes the registry window for the model. The checkpoint passes none (#1004).
+- **Threshold.** A single global setting, `compaction_trigger_pct`, default `0.80`, seeded in `database.rs` and read in `chat.rs` at both call sites, clamped to 0.0 to 1.0. Not a UI knob.
+- **Latency trigger, independent.** It also fires when the last three recorded response times are all over 30 seconds and more than 100 rows lie after the cutoff. The latency history is not cleared after a compaction (#1005).
+- **Either trigger.** Compaction runs when either fires. What it then does is in §27.14.
 
-**`tokens_demanded` is a new figure.** Today the manager computes what *fits* (`messages_included`) and stops scanning (§27.4 step 3). The trigger needs the full untrimmed estimate: fixed tiers (T1+T3+T4+T5) + every message's estimated tokens, including excluded ones. This is added to `BudgetResult` (§27.2) as `tokens_demanded` and surfaced in the Health dashboard (§27.7). Building it is the substance of sub-issue #1324-D.
-
-**Threshold:** single global, `compaction_trigger_pct` (default `0.80`), seeded in `database.rs`, read in `commands.rs`. Not a UI knob. Scales automatically with the (now-dynamic) window.
-
-**Latency trigger unchanged.** The 3×>30s / >100-message trigger (same flagged area as the compaction-trigger check above) is orthogonal and stays as-is.
-
-**Sequencing:** the `+12` budget trigger remains until #1324-D surfaces `tokens_demanded`; the switch flips in D, not before.
+*Code status:* the code does this. NOT BUILT: tuning of the 15,000-token reserve, of the newest-20 rule, and of the latency history (#1005).
 
 ### 27.11 User-Set Context Window (non-OC)
-> **Status:** NOT BUILT - #1324, v1.0 Launch milestone
-> **File:** `src/lib/components/Settings.svelte` (health tab, "CONTEXT BUDGET", ~line 2727)
+> **Status:** BUILT - #1324 (setting, resolver, and Settings control). The behaviour on an OpenClaw setup is not settled (#1004).
+> **File:** `src/lib/components/Settings.svelte` (health tab, "CONTEXT BUDGET" section)
 
 The same model can be billed at different windows (e.g. Opus 200k vs 1M). The user picks which they're paying for; the resolver (§27.9) and compaction (§27.10) use it.
 
-- **Placement:** the existing read-only `context_window` stat row in the health-tab CONTEXT BUDGET section becomes an editable field for non-OC setups. For OC it stays read-only with a lock + "Set in OpenClaw" treatment (reuse the onboarding Step-4 model-lock pattern).
-- **Input:** free numeric. **Floor 50,000.** No fixed ceiling, **but auto-clamped to the model's real max when one is known** (precedence 1-2), with a visible note (e.g. "capped at model max: 200k"). When no real max is known (precedence 3-4), any value ≥ floor is accepted and labeled "estimated".
-- **Pre-fill** with the resolved/seed value.
-- **Persistence:** new key `context_window_override` (global; backend-key table below). Read by `get_context_window`.
+- **Placement:** the `Context Window` row in the health-tab CONTEXT BUDGET section is an editable number box for every setup whose primary provider is not OpenClaw. When it is OpenClaw, the row shows the value read-only with the label "Set in OpenClaw" and no box. A "Clear override" button next to the box empties the setting.
+- **Input:** free numeric. **Floor 50,000.** A smaller number is refused with "Minimum 50,000 tokens". There is no fixed ceiling, but the resolver cuts the value down to the provider's window when one is known, and the page then shows "Capped at model max: N". When no provider window is known, any value at or above the floor is used.
+- **Pre-fill** with the resolved value from `get_context_budget_stats`.
+- **Persistence:** the global `ai_settings` key `context_window_override`. `ai_chat_stream`, the tool-loop checkpoint, and `prepare_job_dispatch` each read it and pass it to `resolve_context_window_with_source`. The save handler is `saveContextWindowOverride` and the clear handler is `clearContextWindowOverride`.
+- **On an OpenClaw setup.** The resolver (§27.9, step 1) returns the registry window for an OpenClaw model and does not read the override. When the caller has no registry window for the model, the resolver does apply a saved override, because it keys on the backend and the registry value, not on whether the box is shown. A v1.0.100-dev log showed `override_applied` on an OpenClaw turn at both the trigger and the budget pass, while the Health page showed "Set in OpenClaw". Which of those two cases that log was in is not established here, so this section does not say which value wins on a given OpenClaw turn. Settling it, on both the chat path and the checkpoint path, is #1004.
+
+*Code status:* the code does this for non-OpenClaw setups. `get_context_window` holds the precedence and `Settings.svelte` holds the box. NOT BUILT: an OpenClaw rule that matches the "Set in OpenClaw" label (#1004).
 
 ### 27.12 Compaction summary: extend, cap, clip
 > **Issue:** #991. Part of #989.
@@ -4455,7 +4464,7 @@ When a long chat is summarised again, the new summary is built from the previous
 - **Same model.** The summary is written by the chat's own model on every provider (OpenClaw, Anthropic, OpenRouter, and Venice). Ollama chats are not summarised (#993).
 - **Input cap.** Each round sends at most `input_chars` of text, and the previous summary counts inside that figure. Rows are taken oldest first while they fit. The stored cutoff (`compacted_before`, `compacted_before_rowid`, `message_count`) is the last row actually sent, so the next compaction continues from the next row. A first round over a very long chat can take several rounds, one per turn. Bookkeeping and consent-card rows are never sent and are taken along for free.
 - **Per-message cap.** One message longer than `per_message_chars` is cut at the cap and followed by the marker `[... N characters cut ...]`, where N is the number of characters cut. The marker is model-facing text.
-- **Stored cap.** A reply longer than `summary_chars` is cut at the last full sentence inside the cap. A sentence ends at `.`, `!`, or `?` followed by whitespace or the end of the text. With no sentence end inside the cap, it is cut at the cap on a character boundary. No retry, and no extra model call. The existing floor stays: a reply under 50 characters counts as a failure, is retried once, and on a second failure the previous summary is kept.
+- **Stored cap.** A reply longer than `summary_chars` is cut at the last full sentence inside the cap. A sentence ends at `.`, `!`, or `?` followed by whitespace or the end of the text. With no sentence end inside the cap, it is cut at the cap on a character boundary. No retry, and no extra model call. The existing floor stays: a reply that is under 50 bytes after trimming counts as a failure, is retried once, and on a second failure the previous summary is kept.
 - **Old rows are kept.** Each compaction adds one row to `compaction_summaries`. The newest row holds the running summary, so every reader that takes the newest row keeps working. No schema change, no new setting.
 - **Limits scale with the window.** `W` is the resolved window in tokens. Characters are tokens times the model's characters-per-token ratio.
 
@@ -4469,7 +4478,7 @@ When a long chat is summarised again, the new summary is built from the previous
 | Call timeout | 90 s plus 1 s per 2,000 input tokens | 90 s | none |
 
 - **Previous summary over the cap.** A previous summary longer than the stored cap, for example after a switch to a smaller window, is cut at its last full sentence before it is sent.
-- **Not changed here.** The trigger estimate that decides when to summarise (`15_000 + 500 * rows`, in both callers) is unchanged. The checkpoint caller in the tool loop passes no registry window, so it can resolve a smaller window than the chat caller for the same chat; both use the same limits function.
+- **Trigger estimate.** The figure that decides when to summarise is described in §27.13 (it replaced the earlier fixed reserve plus 500 tokens per row). The checkpoint caller in the tool loop passes no registry window, so it can resolve a smaller window than the chat caller for the same chat (#1004); both use the same limits function.
 
 *Code status:* the code does this. `maybe_compact_thread` loads the latest summary, builds the request in `build_summary_prompt`, takes rows in `rows_within_cap`, cuts one message in `cap_message_content`, clips the reply in `clip_to_last_sentence`, and calls the model through `call_ai_no_stream_capped`. The limits come from `compaction_limits` in `context_budget.rs`.
 
@@ -4487,6 +4496,42 @@ The trigger that decides when to summarise a chat compares an estimate of what w
 - **Not changed.** The latency trigger, the 25-row minimum, the newest 20 rows kept, the reserve figure, and the `compaction_trigger_pct` setting are as before. `tokens_demanded` on the context budget result stays a display figure: it is produced after compaction, and compaction changes what that pass sees, so using it would be a timing loop. Image and attachment tokens are not counted.
 
 *Code status:* the code does this. `compaction_demand_estimate` builds the figure and `compact_if_needed` is called by both `ai_chat_stream` and the `run_agent_loop` checkpoint.
+
+### 27.14 Compaction mechanics
+> **Issue:** #989.
+
+What `maybe_compact_thread` does once a trigger (§27.10) has fired.
+
+- **Rows it works on.** Every stored row of the thread after the newest summary's cutoff, oldest first. The cutoff is the stored rowid, else the legacy `created_at`, else none.
+- **What is kept.** The newest 20 rows after the cutoff are never summarised (`keep_last = 20`). Compaction needs more than 20 rows after the cutoff, and at least 5 rows older than the newest 20, so it needs at least 25. Below that it does nothing and returns the existing summary, if any. The count includes bookkeeping and card rows, which are not sent but are taken along (§27.12).
+- **Separate from the budget floor.** The 20 rows kept after a summary are not the 12-message floor of §27.4. The floor applies to the budget pass on the array that is about to be sent.
+- **Pending extraction.** If extraction jobs for the thread are still pending or processing, compaction logs a warning and goes ahead.
+- **What is sent.** The summariser request of §27.12, sized by `compaction_limits`.
+- **Which model.** The chat's own provider and model. The providers handled are OpenClaw, Anthropic, OpenRouter, and Venice. Any other provider, which includes Ollama and the no-provider case, logs "Unsupported provider" and returns the existing summary, so no new summary is written (#993).
+- **Retry.** A call that errors, times out, or returns a reply under 50 bytes is retried once, after a 5-second pause, with the same request. If the second call fails too, compaction logs it, stores nothing, returns the existing summary, and the turn goes on with the full context. The cutoff does not move.
+- **What is stored.** On success, the reply clipped per §27.12 is inserted as a new `compaction_summaries` row whose cutoff is the last row sent. If the insert fails, the error is logged and the summary is still returned for the turn.
+- **What the turn gets.** `ai_chat_stream` appends the returned summary to the system prompt under "Previous Conversation Context" (so it travels inside the pinned system message, §27.3), drops the rows with a stored id at or before the cutoff from the history it builds (when that would leave fewer than 6 messages and the original had at least 6, it keeps the last 6 of the original instead), and passes the summary to `apply_budget` as T4. The checkpoint in the tool loop may write a new summary, but does not change the running turn; the effect shows from the next turn.
+- **Job runs.** `prepare_job_dispatch` does not call `compact_if_needed` or `maybe_compact_thread`. It loads every stored row of the target session through `fetch_session_history_for_job_turn`, with no row limit and no cutoff filter, and passes `None` as the summary to `apply_budget`. A job or wake run therefore gets no summary and replays the whole session, and only the budget pass limits it. The C17 note in `runtime.md` §36.4.5 carries the same fact.
+
+*Code status:* the code does this. The steps are in `maybe_compact_thread`, `compact_if_needed`, and `ai_chat_stream`.
+
+### 27.15 Where the code falls short of published practice
+> **Issue:** #989. Each item is NOT BUILT and has its own open issue.
+
+Five rules are used as a yardstick: never trim the system message; reduce gently first and cut last; clear old tool output before summarising; keep a tool call and its result together; summarise before anything is lost and keep the summary small.
+
+| Rule | State in the code | Not built |
+|---|---|---|
+| The system message is never trimmed | Built. `apply_budget` pins the leading `system` message (§27.3, §27.8 invariant 12) | None |
+| Summarise before anything is cut | Built for chats on OpenClaw, Anthropic, OpenRouter, and Venice, when the trigger fires in time | Job runs get no summary and no cutoff (#992). Ollama chats are never summarised (#993) |
+| Clear old tool output first | Only old tool-call arguments over a size threshold are shrunk in the outgoing copy (`truncate_prior_tool_call_args`); tool results are never changed. Tool exchanges are not replayed from earlier turns, because `build_messages_with_context` drops tool rows | Old tool output is never cleared inside a turn, and the tool loop is not re-budgeted (#994) |
+| A tool call and its result stay together | The array `apply_budget` sees carries no tool messages from history, so it cannot split a pair. No test pins this | Part of #994 |
+| Summary is small and complete | Built (§27.12): the new summary extends the old one, with caps that scale with the window | No screen shows a stored summary (no front-end code reads `compaction_summaries`), and a look-back after a summary is not built (#1002) |
+| Recent messages are kept | The newest 12 messages always reach the model (§27.4), and the newest 20 rows are never summarised (§27.14). Both are counts, not sizes | Keeping by size, the 15,000-token reserve, and the latency history (#1005) |
+
+Two more shortfalls sit next to these. The checkpoint caller of compaction resolves its window without the registry, so on OpenClaw it can differ from the chat path (#1004). The Settings, AI Health, Compaction panel (`get_compaction_stats`) shows project-wide and last-turn counts side by side, so a large gap can look like dropped history (#995).
+
+*Code status:* each NOT BUILT item above is open, and none is built.
 
 ---
 
