@@ -10817,12 +10817,11 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                     // reframing the cap as a checkpoint rather than a brake
                     // is that the re-check is real, not cosmetic. Mirrors
                     // `ai_chat_stream`'s own pre-dispatch budget-trigger
-                    // computation (same formula: `system_reserve` +
-                    // `avg_tokens_per_message * message_count`, same
-                    // `compaction_trigger_pct` settings read) and calls the
-                    // SAME `maybe_compact_thread` function again with the
-                    // now-longer `full_messages`/`thread_id` — not a second,
-                    // divergent budget check. No `ModelRegistry` lookup is
+                    // computation (same `compaction_trigger_pct` settings
+                    // read) and calls the SAME `compact_if_needed` function
+                    // with the now-longer `full_messages`/`thread_id` (its
+                    // unsaved entries are this turn's in-flight messages) —
+                    // not a second, divergent budget check. No `ModelRegistry` lookup is
                     // available inside `run_agent_loop` (it is not a field on
                     // `AgentLoopInputs`), so `context_length` is `None` here;
                     // `resolve_context_window_with_source` already falls back
@@ -10845,8 +10844,6 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             )
                             .await
                             .value as usize;
-                        let checkpoint_tokens_demanded: usize =
-                            15_000 + full_messages.len() * 500;
                         let checkpoint_trigger_pct: f64 = db_clone.0.lock().ok().and_then(|conn| {
                             crate::database::get_ai_setting(&conn, "compaction_trigger_pct")
                                 .and_then(|s| s.parse::<f64>().ok())
@@ -10869,14 +10866,14 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         // effect on payload size is visible starting the
                         // NEXT turn/reload for this thread, not necessarily
                         // mid-continuation.
-                        if let Some(summary) = maybe_compact_thread(
+                        if let Some(summary) = compact_if_needed(
                             &db_clone,
                             &thread_id,
                             &provider_for_streaming,
                             &model,
-                            checkpoint_tokens_demanded,
                             checkpoint_context_window,
                             checkpoint_trigger_pct,
+                            &full_messages,
                         )
                         .await
                         {
@@ -13867,45 +13864,14 @@ pub async fn ai_chat_stream(
         // compaction_thread_id is the active session id (§30.3 re-key)
         let compaction_thread_id = session_id_str.clone();
 
-        // 1. Count total messages for this thread
-        let total_messages: usize = {
-            match db.0.lock() {
-                Ok(conn) => {
-                    let count: Result<i64, rusqlite::Error> = conn.query_row(
-                        "SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1",
-                        rusqlite::params![&compaction_thread_id],
-                        |row| row.get::<_, i64>(0),
-                    );
-                    count.unwrap_or(0) as usize
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[COMPACTION] Failed to acquire DB lock for message count: {}",
-                        e
-                    );
-                    0
-                }
-            }
-        };
-
-        // 2. Override-aware context-window for compaction trigger (#1405-G, INVARIANT 1).
+        // 1. Override-aware context-window for compaction trigger (#1405-G, INVARIANT 1).
         // Three resolver inputs assembled identically to the apply_budget call site
         // (~300 lines later in this function). Backend from effective_provider, ctx_len
         // from model_registry, override_tokens from context_window_override setting.
-        // INVARIANT: trigger uses COARSE token-demand estimate, not BudgetResult.tokens_demanded.
-        // BudgetResult is produced ~300 lines later in commands.rs; compaction must run
-        // BEFORE the budget pass (it injects a summary that changes budget input).
-        // The precise tokens_demanded on BudgetResult is display/observability only.
-        //
-        // INVARIANT 2 (safe bias): avg_tokens_per_message=500 safely over-estimates the
-        // fixed overhead (system_reserve=15_000 > real T1+T3+T5 ≈ 12K), but a chat with
-        // a few outlier-huge messages (e.g. code pastes ≈ 4,500 tok) can under-count by
-        // ~4,000 tok per outlier and fire one cycle late.  The gap between the 80%
-        // threshold (e.g. 102,400 at 128K) and available_budget (window − 4,096) is
-        // 21,504 tok at 128K / 35,904 tok at 200K — enough to absorb a one-cycle-late
-        // trigger plus min-12 forcing with realistic message sizes.  Conversations
-        // dominated by many large outliers (>5 in recent context) compress this cushion
-        // toward zero; that case is deferred to a follow-on estimator improvement.
+        // INVARIANT: the trigger uses `compaction_demand_estimate` (via `compact_if_needed`),
+        // not BudgetResult.tokens_demanded. BudgetResult is produced after compaction, and
+        // compaction changes what the budget pass sees; using it would be a timing loop.
+        // The tokens_demanded on BudgetResult is display/observability only.
         let _cw_backend = crate::ai::context_budget::Backend::from_ai_provider(&effective_provider);
         let _cw_ctx_len: Option<u64> = {
             let pn = _cw_backend.provider_name();
@@ -13927,10 +13893,6 @@ pub async fn ai_chat_stream(
         )
         .await
         .value as usize;
-        let system_reserve: usize = 15_000; // Conservative estimate for all system components
-        let avg_tokens_per_message: usize = 500; // Conservative per-message estimate
-        let tokens_demanded_estimate = system_reserve + total_messages * avg_tokens_per_message;
-
         // Read compaction_trigger_pct from settings; clamp to [0.0, 1.0]; default 0.80.
         let compaction_trigger_pct: f64 =
             db.0.lock()
@@ -13940,15 +13902,16 @@ pub async fn ai_chat_stream(
                 .map(|v| v.clamp(0.0, 1.0))
                 .unwrap_or(0.80);
 
-        // 3. Call compaction with budget info
-        maybe_compact_thread(
+        // 2. Estimate what would be sent and compact when it is over the line. The
+        // incoming messages count when they have no stored row yet.
+        compact_if_needed(
             &db,
             &compaction_thread_id,
             &effective_provider,
             &model,
-            tokens_demanded_estimate,
             context_window,
             compaction_trigger_pct,
+            &messages,
         )
         .await
     } else {
@@ -15655,6 +15618,62 @@ async fn maybe_compact_thread(
     );
 
     Some(summary)
+}
+
+/// Tokens kept back for everything that is not chat history: the system prompt, memory,
+/// tool definitions, and the reply. A fixed figure, not measured (#1001).
+pub(crate) const COMPACTION_SYSTEM_RESERVE_TOKENS: usize = 15_000;
+
+/// The demand figure the compaction trigger compares with the window (#1001). Called through
+/// `compact_if_needed`, by both `ai_chat_stream` and the `run_agent_loop` checkpoint.
+fn compaction_demand_estimate(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    model: &str,
+    unsaved: &[ChatMessage],
+) -> usize {
+    let _ = (model, unsaved);
+    let stored: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1",
+            rusqlite::params![thread_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("[COMPACTION] Failed to count messages for the estimate: {}", e);
+            0
+        });
+    COMPACTION_SYSTEM_RESERVE_TOKENS + stored as usize * 500
+}
+
+/// Builds the estimate and runs `maybe_compact_thread` with it. The one entry point both
+/// callers use, so the chat path and the checkpoint cannot drift apart (#1001).
+async fn compact_if_needed(
+    db_state: &DbState,
+    thread_id: &str,
+    dispatch_provider: &AiProvider,
+    dispatch_model: &str,
+    context_window: usize,
+    compaction_trigger_pct: f64,
+    unsaved: &[ChatMessage],
+) -> Option<String> {
+    let tokens_demanded = match db_state.0.lock() {
+        Ok(conn) => compaction_demand_estimate(&conn, thread_id, dispatch_model, unsaved),
+        Err(e) => {
+            eprintln!("[COMPACTION] Failed to acquire DB lock for the estimate: {}", e);
+            COMPACTION_SYSTEM_RESERVE_TOKENS
+        }
+    };
+    maybe_compact_thread(
+        db_state,
+        thread_id,
+        dispatch_provider,
+        dispatch_model,
+        tokens_demanded,
+        context_window,
+        compaction_trigger_pct,
+    )
+    .await
 }
 
 /// The summariser request (#991). The model gets the previous summary, when there is one,
@@ -23550,7 +23569,7 @@ mod tests_991_summary_chain {
             let a = src.find(&from).expect("caller start");
             let b = a + src[a..].find(&to).expect("caller end");
             let caller = &src[a..b];
-            assert!(caller.contains(&["maybe_compact_thread", "("].concat()));
+            assert!(caller.contains(&["compact_if_needed", "("].concat()));
             for banned in ["compaction_limits", "summary_chars", "input_chars", "per_message_chars", "requested_words", "output_max_tokens"] {
                 assert!(!caller.contains(banned), "a caller names `{}`", banned);
             }
