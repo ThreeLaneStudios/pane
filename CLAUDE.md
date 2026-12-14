@@ -11,7 +11,7 @@
   - `pnpm vitest run`
   - `pnpm run check`
   - `cargo test --manifest-path src-tauri/Cargo.toml` (the full suite; if it cannot pass on your machine, run the tests for the modules you changed by filter, and CI's `rust-tests` is the proof for the full suite)
-  - `bash scripts/ci-guards/run-guards.sh all`
+  - `bash scripts/ci-guards/run-guards.sh all` (uses the same modes as CI: a violation in a fail-mode guard exits non-zero; G4 and G5 are report-only and print but do not fail)
 
   A run must exit 0, not only show passing tests.
   A test that scans source files for a pattern (a guard test) must be run by name whenever you touch a file it reads.

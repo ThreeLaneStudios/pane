@@ -321,7 +321,7 @@ check "E2E-4: G4-only violation: all exits 0 and still prints VIOLATION (rc=${RU
 # Test 23: all does not stop at the first failing guard (G3 then G6).
 ALL_TREE="${E2E_TMP}/both"; make_tree "$ALL_TREE"
 echo "const M: &str = ${MODEL_LITERAL};" > "$ALL_TREE/src-tauri/src/x.rs"
-echo "const p = { minProtocol: 3 };" > "$ALL_TREE/src-gateway/src/p.ts"
+echo 'let b = r#"{"minProtocol": 3}"#;' > "$ALL_TREE/src-gateway/src/p.rs"
 run_runner "$ALL_TREE" all
 check "E2E-5: all reports both G3 and G6 failures and exits non-zero (rc=${RUN_RC})" \
   "$([[ $RUN_RC -ne 0 && "$RUN_OUT" == *"G3 FAIL"* && "$RUN_OUT" == *"G6 FAIL"* ]]; echo $?)"
