@@ -2375,6 +2375,147 @@ pub(crate) fn refresh_failure_connect_error<R: tauri::Runtime>(
     }
 }
 
+/// #1011: what `run_with_one_renewal` hands back to Test.
+pub(crate) enum RenewalOutcome<T> {
+    /// The attempt ran. `bearer` is the token the final attempt sent (none
+    /// when nothing was sent, as when the renewal could not reach the service).
+    Finished { result: Result<T, mcp_transport::ConnectError>, bearer: Option<String> },
+    /// The service refused the renewal (or the fresh token). The failure
+    /// writer already stored the reason and raised the bell.
+    RenewalRefused,
+    /// The saved sign-in could not be read back.
+    SignInUnreadable,
+}
+
+/// #1011: the log line when a renewal starts. `trigger` is a fixed class
+/// label, never service text.
+pub(crate) fn renewal_start_log_line(connection_id: &str, trigger: &'static str) -> String {
+    format!("[CONNECTIONS] connection_test: the saved sign-in for {} needs a renewal, class={}, trying one renewal", connection_id, trigger)
+}
+
+/// #1011: the log line for a renewal's result. The class comes from the
+/// result's type, never from `detail`.
+pub(crate) fn renewal_result_log_line(connection_id: &str, result: &Result<RefreshOutcome, RefreshFailure>) -> String {
+    let class = match result {
+        Ok(RefreshOutcome::Refreshed) => "refreshed",
+        Ok(RefreshOutcome::AlreadyFreshFromConcurrentRefresh) => "already_fresh",
+        Err(failure) => match failure.reason {
+            RefreshFailureReason::NotReached => "not_reached",
+            RefreshFailureReason::Rejected => "rejected",
+            RefreshFailureReason::EndpointsChanged => "endpoints_changed",
+            RefreshFailureReason::StorageFailed => "storage_failed",
+        },
+    };
+    format!("[CONNECTIONS] connection_test: renewal result for {}, class={}", connection_id, class)
+}
+
+/// #1011: reads the stored bearer through the sanctioned reader. `Err(())`
+/// when it cannot be read or holds nothing (the caller says so on screen).
+fn read_stored_bearer(db: &crate::database::DbState, connection_id: &str) -> Result<Option<String>, ()> {
+    let conn = db.0.lock().map_err(|_| ())?;
+    match crate::secrets::value_for_connection(&conn, connection_id) {
+        Ok(Some(token)) => Ok(Some(token)),
+        Ok(None) | Err(_) => Err(()),
+    }
+}
+
+/// #1011: one renewal through the same entry point a tool call uses, so the
+/// per-connection lock and the collapse check apply.
+async fn renew_once(
+    db: &crate::database::DbState,
+    refresh_state: &OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+    token_client: &Option<reqwest::Client>,
+) -> Result<RefreshOutcome, RefreshFailure> {
+    let result = match token_client {
+        Some(client) => refresh_tokens_for_dispatch_via(db, refresh_state, connection_id, connection_name, Some(client.clone())).await,
+        None => refresh_tokens_for_dispatch(db, refresh_state, connection_id, connection_name).await,
+    };
+    eprintln!("{}", renewal_result_log_line(connection_id, &result));
+    result
+}
+
+/// #1011: a failed renewal. A renewal that did not reach the service writes
+/// nothing, raises no bell, and marks the token so it is not sent again; Test
+/// then shows the unreachable line. Any other failure goes through
+/// `apply_refresh_failure` (the one writer), and Test shows what it stored.
+fn renewal_failed<R: tauri::Runtime, T>(
+    app: &tauri::AppHandle<R>,
+    db: &crate::database::DbState,
+    refresh_state: &OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+    failure: &RefreshFailure,
+) -> RenewalOutcome<T> {
+    if failure.reason == RefreshFailureReason::NotReached {
+        refresh_state.mark_access_token_rejected(connection_id);
+        let error = refresh_failure_connect_error(app, db, connection_id, connection_name, failure);
+        return RenewalOutcome::Finished { result: Err(error), bearer: None };
+    }
+    apply_refresh_failure(app, db, connection_id, connection_name, failure);
+    RenewalOutcome::RenewalRefused
+}
+
+/// #1011: runs `attempt` with the connection's stored sign-in and gives it at
+/// most one renewal and one retry, the rule a tool call follows. Before the
+/// first send it renews when the stored token is within a minute of its date
+/// or an earlier rejection is remembered (#946). On a 401 or 403
+/// (`ConnectError::KeyRejected`, sorted by type) it renews once and runs
+/// `attempt` once more; whatever that returns is final. Renewal goes through
+/// `refresh_tokens_for_dispatch(_via)`, so the single-flight lock and the
+/// collapse check cover it. `token_client` is the request client override for
+/// tests (`None` in production).
+pub(crate) async fn run_with_one_renewal<R, T, F, Fut>(
+    app: &tauri::AppHandle<R>,
+    db: &crate::database::DbState,
+    refresh_state: &OAuthRefreshState,
+    connection_id: &str,
+    connection_name: &str,
+    token_client: Option<reqwest::Client>,
+    mut attempt: F,
+) -> RenewalOutcome<T>
+where
+    R: tauri::Runtime,
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, mcp_transport::ConnectError>>,
+{
+    let due = stored_access_token_expiry(db, connection_id).map(|expiry| access_token_needs_proactive_refresh(&expiry, chrono::Utc::now())).unwrap_or(false);
+    let rejected_before = refresh_state.access_token_was_rejected(connection_id);
+    if due || rejected_before {
+        eprintln!("{}", renewal_start_log_line(connection_id, if rejected_before { "rejected_earlier" } else { "due_before_send" }));
+        match renew_once(db, refresh_state, connection_id, connection_name, &token_client).await {
+            Ok(_) => refresh_state.clear_access_token_rejected(connection_id),
+            Err(failure) => return renewal_failed(app, db, refresh_state, connection_id, connection_name, &failure),
+        }
+    }
+
+    let Ok(bearer) = read_stored_bearer(db, connection_id) else { return RenewalOutcome::SignInUnreadable };
+    let first = attempt(bearer.clone()).await;
+    if !matches!(first, Err(mcp_transport::ConnectError::KeyRejected)) {
+        return RenewalOutcome::Finished { result: first, bearer };
+    }
+
+    eprintln!("{}", renewal_start_log_line(connection_id, "rejected_401_or_403"));
+    match renew_once(db, refresh_state, connection_id, connection_name, &token_client).await {
+        Ok(_) => refresh_state.clear_access_token_rejected(connection_id),
+        Err(failure) => return renewal_failed(app, db, refresh_state, connection_id, connection_name, &failure),
+    }
+    let Ok(bearer) = read_stored_bearer(db, connection_id) else { return RenewalOutcome::SignInUnreadable };
+    // Exactly one retry: whatever this returns is final, never inspected for
+    // another renewal, so there is no loop by construction.
+    match attempt(bearer.clone()).await {
+        // The service refused a token it had just issued. The expiry is in the
+        // future, so `apply_refresh_failure` stores the "stopped accepting"
+        // line. The detail is a class label only.
+        Err(mcp_transport::ConnectError::KeyRejected) => {
+            apply_refresh_failure(app, db, connection_id, connection_name, &RefreshFailure::rejected("rejected_401_or_403"));
+            RenewalOutcome::RenewalRefused
+        }
+        other => RenewalOutcome::Finished { result: other, bearer },
+    }
+}
+
 /// §41.5's proactive trigger ("before expiry"): a pure decision function,
 /// no I/O, so it's trivially tested and trivially reused by whichever
 /// future call site (piece 6) checks it before dispatching a tool call.

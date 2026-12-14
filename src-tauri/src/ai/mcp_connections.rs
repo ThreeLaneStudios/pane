@@ -2590,14 +2590,15 @@ pub(crate) fn read_oauth_meta(conn: &Connection, connection_id: &str) -> Result<
 /// 18: they stay listed and editable even when the connection can't be
 /// reached).
 #[tauri::command]
-pub async fn connection_test(
+pub async fn connection_test<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     connection_id: String,
     db: State<'_, DbState>,
     runtime: State<'_, ConnectionRuntimeState>,
     oauth_refresh: State<'_, mcp_oauth::OAuthRefreshState>,
 ) -> Result<ConnectionSummary, String> {
     eprintln!("[CONNECTIONS] connection_test called with: connection_id={}", connection_id);
-    connection_test_via(db.inner(), runtime.inner(), oauth_refresh.inner(), &connection_id, |addr: String, bearer: Option<String>| async move {
+    connection_test_via(&app, db.inner(), runtime.inner(), oauth_refresh.inner(), None, &connection_id, |addr: String, bearer: Option<String>| async move {
         mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await
     })
     .await
@@ -2605,15 +2606,23 @@ pub async fn connection_test(
 
 /// Test seam for `connection_test`, same shape as the other `_via`
 /// functions here: production passes the `discover_with_rmcp` closure.
-async fn connection_test_via<D, DFut>(
+///
+/// #1011: a sign-in connection goes through `run_with_one_renewal`, so Test
+/// renews once on a 401 or 403 and asks once more before it says "Sign in
+/// again". `token_client` is the renewal's request client (`None` in
+/// production); `discover` is `FnMut` because it can run twice.
+async fn connection_test_via<R, D, DFut>(
+    app: &tauri::AppHandle<R>,
     db: &DbState,
     runtime: &ConnectionRuntimeState,
     oauth_refresh: &mcp_oauth::OAuthRefreshState,
+    token_client: Option<reqwest::Client>,
     connection_id: &str,
-    discover: D,
+    mut discover: D,
 ) -> Result<ConnectionSummary, String>
 where
-    D: FnOnce(String, Option<String>) -> DFut,
+    R: tauri::Runtime,
+    D: FnMut(String, Option<String>) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, mcp_transport::ConnectError>>,
 {
     let connection_id = connection_id.to_string();
@@ -2655,7 +2664,24 @@ where
         (url, name, auth_type, bearer_key)
     };
 
-    match discover(url.clone(), bearer_key.clone()).await {
+    let (discovered, bearer_key) = if auth_type == "oauth" {
+        match mcp_oauth::run_with_one_renewal(app, db, oauth_refresh, &connection_id, &name, token_client, |bearer| discover(url.clone(), bearer)).await {
+            mcp_oauth::RenewalOutcome::Finished { result, bearer } => (result, bearer),
+            // The renewal writer already stored the reason and raised the
+            // bell; Test reads the row back and writes nothing over it.
+            mcp_oauth::RenewalOutcome::RenewalRefused => {
+                let conn = db.0.lock().map_err(|_| connection_unreadable_line("connection_test", &connection_id, TEST_UNREADABLE_LINE))?;
+                return connection_detail_impl(&conn, &connection_id, &HashSet::new()).map(|d| d.summary);
+            }
+            mcp_oauth::RenewalOutcome::SignInUnreadable => {
+                return local_failure_summary(db, &connection_id, &name, LocalFailure::SavedSignInUnreadable, None);
+            }
+        }
+    } else {
+        (discover(url.clone(), bearer_key.clone()).await, bearer_key)
+    };
+
+    match discovered {
         Ok(discovery) => {
             // §41.5 (Matt's Q11, #817): a lock that fails after a good
             // discovery reuses the tool-list line. Nothing can be written.
@@ -3042,6 +3068,18 @@ pub(crate) fn record_usage(
 mod tests {
     use super::*;
     use crate::keychain::test_support::KeychainGuard;
+
+    /// An app handle with the notification plugin, for `connection_test_via`.
+    /// The app is leaked so the handle stays valid for the whole test.
+    fn mock_handle() -> tauri::AppHandle<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build");
+        let handle = app.handle().clone();
+        Box::leak(Box::new(app));
+        handle
+    }
 
     fn setup_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -7704,7 +7742,7 @@ mod tests {
         conn.execute_batch(ABORT_TOOL_INSERT).unwrap();
         let db = DbState::new(conn);
 
-        let summary = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+        let summary = connection_test_via(&mock_handle(), &db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), None, "c1", |_addr: String, _bearer: Option<String>| async {
             Ok(oauth_discovery_result("2026-07-28", &["list_projects", "create_todo"]))
         })
         .await
@@ -7741,7 +7779,7 @@ mod tests {
         assert_no_internal_text("the re-sign-in's returned text", &returned);
         assert_no_internal_text("the stored reason after re-sign-in", &status_and_reason(&db, "c1").1.unwrap_or_default());
 
-        let test = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+        let test = connection_test_via(&mock_handle(), &db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), None, "c1", |_addr: String, _bearer: Option<String>| async {
             Ok(oauth_discovery_result("2026-07-28", &["list_projects"]))
         })
         .await;
@@ -8170,7 +8208,7 @@ mod tests {
     }
 
     async fn test_linear(db: &DbState) -> Result<ConnectionSummary, String> {
-        connection_test_via(db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+        connection_test_via(&mock_handle(), db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), None, "c1", |_addr: String, _bearer: Option<String>| async {
             Ok(linear_discovery())
         })
         .await
@@ -8220,7 +8258,7 @@ mod tests {
         let _kc = KeychainGuard::set_with(Box::new(UnreadableAfterStoreKeychain(std::sync::Mutex::new(HashMap::new()))));
         let db = DbState::new(linear_row("api_key", Some("lin_api_exampleexample")));
 
-        let summary = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+        let summary = connection_test_via(&mock_handle(), &db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), None, "c1", |_addr: String, _bearer: Option<String>| async {
             panic!("no request may be sent without a readable key")
         })
         .await
@@ -8240,7 +8278,7 @@ mod tests {
         let _kc = KeychainGuard::set();
         let db = DbState::new(linear_row("api_key", None));
 
-        let summary = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+        let summary = connection_test_via(&mock_handle(), &db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), None, "c1", |_addr: String, _bearer: Option<String>| async {
             panic!("no request may be sent for an API-key connection with no key")
         })
         .await
@@ -8264,7 +8302,7 @@ mod tests {
         crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.example.com", "tok-1", None, crate::secrets::TokenExpiry::Unknown).unwrap();
         let db = DbState::new(conn);
 
-        let summary = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", |_addr: String, _bearer: Option<String>| async {
+        let summary = connection_test_via(&mock_handle(), &db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), None, "c1", |_addr: String, _bearer: Option<String>| async {
             panic!("no request may be sent without a readable sign-in")
         })
         .await
@@ -8614,9 +8652,9 @@ mod tests {
 
     async fn test_c1<F>(db: &DbState, discover: F) -> Result<ConnectionSummary, String>
     where
-        F: FnOnce(String, Option<String>) -> std::future::Ready<Result<mcp_transport::DiscoveryResult, ConnectError>>,
+        F: FnMut(String, Option<String>) -> std::future::Ready<Result<mcp_transport::DiscoveryResult, ConnectError>>,
     {
-        connection_test_via(db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", discover).await
+        connection_test_via(&mock_handle(), db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), None, "c1", discover).await
     }
 
     /// Item 6 (Matt's Q10). Red on 2e9f5ad: discovery ran with no credential.
@@ -8719,8 +8757,9 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed = format!("http://{}/mcp", listener.local_addr().unwrap());
         drop(listener);
-        let summary = connection_test_via(&db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), "c1", move |_addr: String, bearer: Option<String>| async move {
-            mcp_transport::discover_with_rmcp_via(closed, reqwest::Client::new(), bearer.as_deref()).await
+        let summary = connection_test_via(&mock_handle(), &db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), None, "c1", move |_addr: String, bearer: Option<String>| {
+            let closed = closed.clone();
+            async move { mcp_transport::discover_with_rmcp_via(closed, reqwest::Client::new(), bearer.as_deref()).await }
         })
         .await
         .expect("a failed test is saved on the row, not returned as an error");
@@ -8781,5 +8820,373 @@ mod tests {
         let conn = setup_db();
         conn.execute_batch("DROP TABLE secrets;").unwrap();
         assert_eq!(reconcile_missing_keychain_entries(&conn), Ok(()));
+    }
+
+    // ── #1011: Test renews a lapsed sign-in once before asking you to sign in again ──
+    //
+    // Real mock token endpoint (mockito, the `Some(client)` seam), real keychain
+    // double, real migrations; the MCP request itself is the `discover` closure.
+    // Every token below is a made-up sentinel.
+
+    const OLD_1011: &str = "access-OLD-1011";
+    const NEW_1011: &str = "access-NEW-1011";
+    const OLD_REFRESH_1011: &str = "refresh-OLD-1011";
+    const NEW_REFRESH_1011: &str = "refresh-NEW-1011";
+    const UNREACHABLE_1011: &str = "Pane couldn't reach this address.";
+    const STOPPED_1011: &str = "Riverside stopped accepting your sign-in.";
+
+    type Seen1011 = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A connected `oauth` connection `c1` named Riverside, with a pinned token
+    /// endpoint and stored tokens, on a fresh migrated database. The once-per-
+    /// launch endpoint recheck is spent up front so no test reaches the network.
+    fn seed_1011(token_endpoint: &str, expiry: crate::secrets::TokenExpiry) -> (DbState, mcp_oauth::OAuthRefreshState, tempfile::TempDir) {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", root.path());
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        let origin = "https://pane-1011.invalid";
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, status, created_at, updated_at)
+             VALUES ('c1', 'Riverside', 'riverside', 'mcp_http', ?1, ?1, 'oauth', 'connected', datetime('now'), datetime('now'))",
+            params![origin],
+        )
+        .unwrap();
+        let meta = mcp_transport::OAuthMeta {
+            endpoints: mcp_transport::PinnedOAuthEndpoints {
+                issuer: origin.to_string(),
+                authorization_endpoint: format!("{}/authorize", origin),
+                token_endpoint: token_endpoint.to_string(),
+                registration_endpoint: None,
+                revocation_endpoint: None,
+            },
+            client_id: Some("pane-client-1".to_string()),
+            scopes: vec!["mcp:read".to_string()],
+            cimd_supported: false,
+        };
+        write_oauth_meta(&conn, "c1", &meta).unwrap();
+        crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", origin, OLD_1011, Some(OLD_REFRESH_1011), expiry).unwrap();
+        let state = mcp_oauth::OAuthRefreshState::default();
+        assert!(state.should_recheck_endpoints_this_launch("c1"));
+        (DbState::new(conn), state, root)
+    }
+
+    fn in_a_day() -> crate::secrets::TokenExpiry {
+        crate::secrets::TokenExpiry::At((chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339())
+    }
+
+    fn token_body_1011() -> String {
+        serde_json::json!({"access_token": NEW_1011, "refresh_token": NEW_REFRESH_1011, "expires_in": 3600}).to_string()
+    }
+
+    fn stored_blob_1011(db: &DbState) -> crate::secrets::OAuthSecretBlob {
+        let conn = db.0.lock().unwrap();
+        crate::secrets::oauth_tokens_for_connection(&conn, "c1").unwrap().expect("a stored sign-in")
+    }
+
+    fn bell_count_1011(db: &DbState) -> i64 {
+        db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM notifications WHERE type = 'connection_needs_reauth'", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Presses Test with a discover closure that accepts only `accept` and
+    /// records every bearer it is sent.
+    async fn press_test_1011(db: &DbState, state: &mcp_oauth::OAuthRefreshState, seen: &Seen1011, accept: &'static str) -> Result<ConnectionSummary, String> {
+        let seen = seen.clone();
+        connection_test_via(&mock_handle(), db, &ConnectionRuntimeState::default(), state, Some(reqwest::Client::new()), "c1", move |_addr: String, bearer: Option<String>| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(bearer.clone().unwrap_or_default());
+                if bearer.as_deref() == Some(accept) {
+                    Ok(linear_discovery())
+                } else {
+                    Err(ConnectError::KeyRejected)
+                }
+            }
+        })
+        .await
+    }
+
+    fn new_seen() -> Seen1011 {
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn test_renews_once_on_a_401_and_connects() {
+        let _kc = KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, state, _root) = seed_1011(&format!("{}/token", server.url()), in_a_day());
+        let token = server.mock("POST", "/token").with_status(200).with_header("content-type", "application/json").with_body(token_body_1011()).expect(1).create_async().await;
+        let seen = new_seen();
+
+        let summary = press_test_1011(&db, &state, &seen, NEW_1011).await.expect("Test reports on the row");
+
+        token.assert_async().await;
+        assert_eq!(summary.status, "connected");
+        assert_eq!(summary.last_error, None);
+        assert_eq!(*seen.lock().unwrap(), vec![OLD_1011.to_string(), NEW_1011.to_string()]);
+        let blob = stored_blob_1011(&db);
+        assert_eq!((blob.access_token.as_deref(), blob.refresh_token.as_deref()), (Some(NEW_1011), Some(NEW_REFRESH_1011)));
+        assert_eq!(bell_count_1011(&db), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn test_a_refused_renewal_sets_needs_reauth_with_the_reason_line_and_keeps_it() {
+        let _kc = KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, state, _root) = seed_1011(&format!("{}/token", server.url()), in_a_day());
+        let token = server.mock("POST", "/token").with_status(400).expect(1).create_async().await;
+        let before = stored_blob_1011(&db);
+        let seen = new_seen();
+
+        let summary = press_test_1011(&db, &state, &seen, NEW_1011).await.expect("Test reports on the row");
+
+        token.assert_async().await;
+        assert_eq!(summary.status, "needs_reauth", "a refused renewal must not be overwritten with error");
+        assert_eq!(summary.last_error.as_deref(), Some(STOPPED_1011));
+        assert_eq!(status_and_reason(&db, "c1"), ("needs_reauth".to_string(), Some(STOPPED_1011.to_string())));
+        assert_eq!(*seen.lock().unwrap(), vec![OLD_1011.to_string()], "one discover call");
+        assert_eq!(stored_blob_1011(&db), before, "the old sign-in is untouched");
+        assert_eq!(bell_count_1011(&db), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn test_a_refused_renewal_with_an_expired_date_says_the_sign_in_ended() {
+        let _kc = KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, state, _root) = seed_1011(&format!("{}/token", server.url()), crate::secrets::TokenExpiry::At("2020-01-01T00:00:00+00:00".to_string()));
+        let token = server.mock("POST", "/token").with_status(400).expect(1).create_async().await;
+        let seen = new_seen();
+
+        let summary = press_test_1011(&db, &state, &seen, NEW_1011).await.expect("Test reports on the row");
+
+        token.assert_async().await;
+        assert_eq!(summary.status, "needs_reauth");
+        assert_eq!(summary.last_error.as_deref(), Some("Your sign-in ended on Jan 1, 2020."));
+        assert!(seen.lock().unwrap().is_empty(), "the stored token is past its date, so nothing is sent with it");
+        assert_eq!(bell_count_1011(&db), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn test_a_renewal_that_cannot_reach_the_service_leaves_the_sign_in_alone() {
+        let _kc = KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            format!("http://{}/token", addr)
+        };
+        // A 503 answer, then a closed port: both are "not reached".
+        for (label, endpoint) in [("503", format!("{}/token", server.url())), ("closed port", closed_port)] {
+            let (db, state, _root) = seed_1011(&endpoint, in_a_day());
+            let token = server.mock("POST", "/token").with_status(503).create_async().await;
+            let before = stored_blob_1011(&db);
+            let seen = new_seen();
+
+            let summary = press_test_1011(&db, &state, &seen, NEW_1011).await.expect("Test reports on the row");
+
+            assert_eq!(summary.status, "error", "{}", label);
+            assert_eq!(summary.last_error.as_deref(), Some(UNREACHABLE_1011), "{}", label);
+            assert_eq!(stored_blob_1011(&db), before, "{}: the stored tokens are untouched", label);
+            assert_eq!(bell_count_1011(&db), 0, "{}: no bell", label);
+            assert!(state.access_token_was_rejected("c1"), "{}: the rejected token is remembered", label);
+            assert_eq!(*seen.lock().unwrap(), vec![OLD_1011.to_string()], "{}: no second discover call", label);
+            token.remove_async().await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn test_a_second_401_after_a_good_renewal_is_final() {
+        let _kc = KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, state, _root) = seed_1011(&format!("{}/token", server.url()), in_a_day());
+        let token = server.mock("POST", "/token").with_status(200).with_header("content-type", "application/json").with_body(token_body_1011()).expect(1).create_async().await;
+        let seen = new_seen();
+
+        let summary = press_test_1011(&db, &state, &seen, "never-accepted-1011").await.expect("Test reports on the row");
+
+        token.assert_async().await;
+        assert_eq!(*seen.lock().unwrap(), vec![OLD_1011.to_string(), NEW_1011.to_string()], "exactly two discover calls");
+        assert_eq!(summary.status, "needs_reauth");
+        assert_eq!(summary.last_error.as_deref(), Some(STOPPED_1011));
+        assert_eq!(bell_count_1011(&db), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn test_a_rejected_token_is_not_sent_again_by_test() {
+        let _kc = KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, state, _root) = seed_1011(&format!("{}/token", server.url()), in_a_day());
+        state.mark_access_token_rejected("c1");
+        let down = server.mock("POST", "/token").with_status(503).expect(1).create_async().await;
+        let seen = new_seen();
+
+        let first = press_test_1011(&db, &state, &seen, NEW_1011).await.expect("Test reports on the row");
+
+        down.assert_async().await;
+        assert!(seen.lock().unwrap().is_empty(), "the rejected token is never sent");
+        assert_eq!(first.last_error.as_deref(), Some(UNREACHABLE_1011));
+        assert!(state.access_token_was_rejected("c1"));
+        down.remove_async().await;
+
+        let up = server.mock("POST", "/token").with_status(200).with_header("content-type", "application/json").with_body(token_body_1011()).expect(1).create_async().await;
+        let second = press_test_1011(&db, &state, &seen, NEW_1011).await.expect("Test reports on the row");
+
+        up.assert_async().await;
+        assert_eq!(second.status, "connected");
+        assert_eq!(*seen.lock().unwrap(), vec![NEW_1011.to_string()], "the first request carries the new token");
+        assert!(!state.access_token_was_rejected("c1"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn test_an_expired_stored_expiry_renews_before_the_first_request() {
+        let _kc = KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, state, _root) = seed_1011(&format!("{}/token", server.url()), crate::secrets::TokenExpiry::At("2020-01-01T00:00:00+00:00".to_string()));
+        let token = server.mock("POST", "/token").with_status(200).with_header("content-type", "application/json").with_body(token_body_1011()).expect(1).create_async().await;
+        let seen = new_seen();
+
+        let summary = press_test_1011(&db, &state, &seen, NEW_1011).await.expect("Test reports on the row");
+
+        token.assert_async().await;
+        assert_eq!(summary.status, "connected");
+        assert_eq!(*seen.lock().unwrap(), vec![NEW_1011.to_string()], "the old token is never sent");
+    }
+
+    /// Test and a tool call both find the token past its date at the same
+    /// moment: one token request between them, both send the new token.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn test_test_and_a_tool_call_racing_use_one_renewal() {
+        let _kc = KeychainGuard::set();
+        let mut server = mockito::Server::new_async().await;
+        let (db, state, _root) = seed_1011(&format!("{}/token", server.url()), crate::secrets::TokenExpiry::At("2020-01-01T00:00:00+00:00".to_string()));
+        let token = server.mock("POST", "/token").with_status(200).with_header("content-type", "application/json").with_body(token_body_1011()).expect(1).create_async().await;
+        let new_bearer = format!("Bearer {}", NEW_1011);
+        let mut rpc = |method: &str, body: String, status: usize| {
+            let m = server.mock("POST", "/mcp").match_header("authorization", new_bearer.as_str()).match_body(mockito::Matcher::PartialJsonString(format!(r#"{{"method":"{}"}}"#, method))).with_status(status);
+            if body.is_empty() { m } else { m.with_header("content-type", "application/json").with_body(body) }
+        };
+        let _init = rpc("initialize", serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock-service", "version": "1.0"}}}).to_string(), 200).create_async().await;
+        let _initialized = rpc("notifications/initialized", String::new(), 202).create_async().await;
+        let call = rpc("tools/call", serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}}).to_string(), 200).expect(1).create_async().await;
+
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let client = reqwest::Client::new();
+        let seen = new_seen();
+        let seen_in_test = seen.clone();
+        let runtime = ConnectionRuntimeState::default();
+        let test_side = connection_test_via(app.handle(), &db, &runtime, &state, Some(client.clone()), "c1", move |_addr: String, bearer: Option<String>| {
+            let seen = seen_in_test.clone();
+            async move {
+                seen.lock().unwrap().push(bearer.clone().unwrap_or_default());
+                if bearer.as_deref() == Some(NEW_1011) { Ok(linear_discovery()) } else { Err(ConnectError::KeyRejected) }
+            }
+        });
+        let tool_side = crate::ai::chat::call_remote_tool_with_oauth_refresh_via(
+            app.handle(),
+            &db,
+            &state,
+            "c1",
+            "Riverside",
+            "oauth",
+            "https://unused.invalid/mcp",
+            "whoami",
+            serde_json::json!({}),
+            false,
+            Some((format!("{}/mcp", server.url()), client)),
+        );
+
+        let (test_result, tool_result) = tokio::join!(test_side, tool_side);
+
+        token.assert_async().await;
+        call.assert_async().await;
+        assert_eq!(test_result.expect("Test reports on the row").status, "connected");
+        assert!(tool_result.is_ok(), "the tool call finished with the new token: {:?}", tool_result.err());
+        assert_eq!(*seen.lock().unwrap(), vec![NEW_1011.to_string()]);
+        assert_eq!(stored_blob_1011(&db).refresh_token.as_deref(), Some(NEW_REFRESH_1011));
+    }
+
+    #[test]
+    fn test_the_renewal_log_lines_carry_a_class_and_never_service_text() {
+        use mcp_oauth::{RefreshFailure, RefreshFailureReason, RefreshOutcome};
+        let sentinel = "sentinel-text-1011";
+        let start = mcp_oauth::renewal_start_log_line("c1", "rejected_401_or_403");
+        assert!(start.contains("c1") && start.contains("class=rejected_401_or_403"), "{}", start);
+        for (result, class) in [
+            (Ok(RefreshOutcome::Refreshed), "refreshed"),
+            (Ok(RefreshOutcome::AlreadyFreshFromConcurrentRefresh), "already_fresh"),
+            (Err(RefreshFailure { reason: RefreshFailureReason::NotReached, detail: sentinel.to_string() }), "not_reached"),
+            (Err(RefreshFailure { reason: RefreshFailureReason::Rejected, detail: sentinel.to_string() }), "rejected"),
+            (Err(RefreshFailure { reason: RefreshFailureReason::EndpointsChanged, detail: sentinel.to_string() }), "endpoints_changed"),
+            (Err(RefreshFailure { reason: RefreshFailureReason::StorageFailed, detail: sentinel.to_string() }), "storage_failed"),
+        ] {
+            let line = mcp_oauth::renewal_result_log_line("c1", &result);
+            assert!(line.contains("c1") && line.contains(&format!("class={}", class)), "{}", line);
+            assert!(!line.contains(sentinel), "the line must not carry the failure's text: {}", line);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn test_an_oauth_connection_never_stores_the_key_wording_on_test() {
+        let _kc = KeychainGuard::set();
+        for status in [200usize, 400, 401, 403, 503] {
+            let mut server = mockito::Server::new_async().await;
+            let (db, state, _root) = seed_1011(&format!("{}/token", server.url()), in_a_day());
+            let mut token = server.mock("POST", "/token").with_status(status);
+            if status == 200 {
+                token = token.with_header("content-type", "application/json").with_body(token_body_1011());
+            }
+            let _token = token.create_async().await;
+            let seen = new_seen();
+
+            let summary = press_test_1011(&db, &state, &seen, "never-accepted-1011").await.expect("Test reports on the row");
+
+            let stored = summary.last_error.clone().unwrap_or_default();
+            assert!(!stored.contains("this key"), "token endpoint {}: key wording on a sign-in connection: {}", status, stored);
+            assert_ne!(stored, ConnectError::KeyRejected.user_message("Riverside"), "token endpoint {}", status);
+            assert!(!stored.is_empty(), "token endpoint {}: a reason is stored", status);
+        }
+    }
+
+    /// Regression guard (passes before and after): an API-key connection keeps
+    /// its Test behaviour, the key line on a 401 and no token request.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn test_an_api_key_connection_401_still_sets_needs_reauth_with_the_key_line_and_sends_no_token_request() {
+        let _kc = KeychainGuard::set();
+        let db = DbState::new(linear_row("api_key", Some("lin_api_exampleexample")));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let summary = connection_test_via(&mock_handle(), &db, &ConnectionRuntimeState::default(), &mcp_oauth::OAuthRefreshState::default(), None, "c1", move |_addr: String, _bearer: Option<String>| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err(ConnectError::KeyRejected) }
+        })
+        .await
+        .expect("Test reports on the row");
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "one request per press");
+        assert_eq!(summary.status, "needs_reauth");
+        assert_eq!(summary.last_error, Some(ConnectError::KeyRejected.user_message("Linear")));
     }
 }
