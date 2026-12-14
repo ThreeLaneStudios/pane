@@ -166,7 +166,9 @@ describe('ScheduledPanel: failed row actions show a fixed line (#941)', () => {
     const line = await waitFor(() => utils.getByTestId('clear-done-error'));
     expect(line.textContent?.trim()).toBe(CLEAR_LINE);
     expect(utils.container.textContent).not.toContain('DB lock');
-    expect((utils.getByTestId('clear-done-btn') as HTMLButtonElement).disabled).toBe(false);
+    // #957: the list no longer blanks during the reload, so the line is on screen
+    // before the button is re-enabled; wait for it instead of reading it at once.
+    await waitFor(() => expect((utils.getByTestId('clear-done-btn') as HTMLButtonElement).disabled).toBe(false));
     await waitFor(() => expect(m.list.mock.calls.length).toBeGreaterThan(loads));
   });
 
