@@ -15624,26 +15624,91 @@ async fn maybe_compact_thread(
 /// tool definitions, and the reply. A fixed figure, not measured (#1001).
 pub(crate) const COMPACTION_SYSTEM_RESERVE_TOKENS: usize = 15_000;
 
-/// The demand figure the compaction trigger compares with the window (#1001). Called through
-/// `compact_if_needed`, by both `ai_chat_stream` and the `run_agent_loop` checkpoint.
+/// The demand figure the compaction trigger compares with the window (#1001): what would be
+/// sent, in tokens. That is the fixed reserve, plus the current summary, plus every stored row
+/// after the summary's cutoff that may be read into a model's context, plus the unsaved
+/// messages of this turn (no stored row yet; the system message is in the reserve). Called
+/// through `compact_if_needed`, by both `ai_chat_stream` and the `run_agent_loop` checkpoint.
+///
+/// The cutoff is the rowid when the newest summary has one, else the legacy `created_at`, else
+/// none, the same three cases `maybe_compact_thread` reads. A read that fails is logged and
+/// counts as zero, so a broken read can only delay a summary, never fire one.
 fn compaction_demand_estimate(
     conn: &rusqlite::Connection,
     thread_id: &str,
     model: &str,
     unsaved: &[ChatMessage],
 ) -> usize {
-    let _ = (model, unsaved);
-    let stored: i64 = conn
+    use rusqlite::types::Value;
+    let ratio = crate::ai::context_budget::TokenEstimationRatio::for_model(model);
+    let mut total = COMPACTION_SYSTEM_RESERVE_TOKENS;
+
+    // The newest summary: its text, and where it stops (rowid, else legacy created_at).
+    let newest: Option<(String, Option<i64>, Option<String>)> = match conn
         .query_row(
-            "SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1",
+            "SELECT summary, compacted_before_rowid, compacted_before FROM compaction_summaries WHERE thread_id = ?1 ORDER BY created_at DESC LIMIT 1",
             rusqlite::params![thread_id],
-            |row| row.get::<_, i64>(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .unwrap_or_else(|e| {
-            eprintln!("[COMPACTION] Failed to count messages for the estimate: {}", e);
-            0
-        });
-    COMPACTION_SYSTEM_RESERVE_TOKENS + stored as usize * 500
+        .optional()
+    {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("[COMPACTION] Failed to read the summary for the estimate: {}", e);
+            None
+        }
+    };
+    let mut args: Vec<Value> = vec![Value::Text(thread_id.to_string())];
+    let mut filter = "";
+    if let Some((summary, cutoff_rowid, legacy_cutoff)) = newest {
+        total += ratio.estimate_tokens(&summary);
+        match (cutoff_rowid, legacy_cutoff) {
+            (Some(rowid), _) => {
+                filter = " AND rowid > ?2";
+                args.push(Value::Integer(rowid));
+            }
+            (None, Some(created_at)) => {
+                filter = " AND created_at > ?2";
+                args.push(Value::Text(created_at));
+            }
+            (None, None) => {}
+        }
+    }
+
+    let sql = format!(
+        "SELECT content, {} FROM chat_messages_local WHERE thread_id = ?1{}",
+        crate::ai::tools::CHAT_MESSAGE_BOOKKEEPING_COLUMNS,
+        filter
+    );
+    let rows_tokens: rusqlite::Result<usize> = (|| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
+            let content: Option<String> = row.get(0)?;
+            let (synthetic, continued, _job_id, consent_request_id) = map_bookkeeping_columns(row, 1)?;
+            Ok((content.unwrap_or_default(), synthetic, continued, consent_request_id))
+        })?;
+        let mut sum = 0usize;
+        for row in rows {
+            let (content, synthetic, continued, consent_request_id) = row?;
+            if is_model_context_row(synthetic, continued, consent_request_id.as_deref()) {
+                sum += ratio.estimate_tokens(&content);
+            }
+        }
+        Ok(sum)
+    })();
+    match rows_tokens {
+        Ok(sum) => total += sum,
+        Err(e) => eprintln!("[COMPACTION] Failed to read rows for the estimate: {}", e),
+    }
+
+    // In-flight messages of this turn: no stored row yet (a message with an id is counted
+    // above, from the table), and never the system message.
+    total += unsaved
+        .iter()
+        .filter(|m| m.id.is_none() && m.role != "system")
+        .map(|m| ratio.estimate_tokens(&m.content))
+        .sum::<usize>();
+    total
 }
 
 /// Builds the estimate and runs `maybe_compact_thread` with it. The one entry point both
@@ -23927,6 +23992,52 @@ mod tests_1001_compaction_estimate {
         h.run(THREAD, W_SMALL, &[]).await;
         assert_eq!(h.hits(), 2, "a chat that has really grown is summarised again");
         assert_eq!(h.summaries(THREAD), 2);
+    }
+
+    /// The worked example for the PR body: the old figure is the old formula written out here,
+    /// the new figure is the real function. Run with `--nocapture` to read the numbers.
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn worked_example_old_and_new_figures() {
+        let line = (PCT * W_SMALL as f64) as usize;
+        let old_figure = |stored_rows: usize| COMPACTION_SYSTEM_RESERVE_TOKENS + stored_rows * 500;
+
+        // Part 1: a growing chat of 100-token rows, no summary yet. Where does each check fire?
+        let conn = make_conn();
+        let row = text_of_tokens(MODEL, 100);
+        let (mut old_fires_at, mut new_fires_at) = (None, None);
+        for n in 1..=400usize {
+            seed_row(&conn, THREAD, n, &row);
+            if old_fires_at.is_none() && old_figure(n) >= line {
+                old_fires_at = Some(n);
+            }
+            if new_fires_at.is_none() && estimate(&conn, THREAD, MODEL, &[]) >= line {
+                new_fires_at = Some(n);
+            }
+        }
+        eprintln!("[1001-EXAMPLE] window={} line={} old check first fires at {:?} rows, new check at {:?} rows", W_SMALL, line, old_fires_at, new_fires_at);
+        assert!(old_fires_at.unwrap() < new_fires_at.unwrap(), "the old check fired earlier than the real size");
+
+        // Part 2: 300 rows, summarised once, then three more turns (six rows).
+        let (h, row) = long_chat().await;
+        h.run(THREAD, W_SMALL, &[]).await;
+        h.insert(THREAD, 300, 6, &row[..row.len() / 10]);
+        let (rows_stored, rows_after_cutoff, new_now) = {
+            let conn = h.db.0.lock().unwrap();
+            let stored: usize = conn
+                .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1", rusqlite::params![THREAD], |r| r.get::<_, i64>(0))
+                .unwrap() as usize;
+            let cutoff: i64 = conn
+                .query_row("SELECT compacted_before_rowid FROM compaction_summaries WHERE thread_id = ?1", rusqlite::params![THREAD], |r| r.get(0))
+                .unwrap();
+            let after: usize = conn
+                .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1 AND rowid > ?2", rusqlite::params![THREAD, cutoff], |r| r.get::<_, i64>(0))
+                .unwrap() as usize;
+            (stored, after, estimate(&conn, THREAD, &h.model, &[]))
+        };
+        eprintln!("[1001-EXAMPLE] after one summary and 3 turns: stored_rows={} rows_after_cutoff={} old_figure={} new_figure={} line={}", rows_stored, rows_after_cutoff, old_figure(rows_stored), new_now, line);
+        assert!(old_figure(rows_stored) >= line, "the old figure would still fire");
+        assert!(new_now < line, "the new figure is under the line");
     }
 
     #[tokio::test]
