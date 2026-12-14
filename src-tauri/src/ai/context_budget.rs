@@ -1993,7 +1993,7 @@ mod tests {
 mod tests_989_pin_system_message {
     use super::*;
 
-    const MODEL: &str = "claude-opus-4"; // 3.5 chars per token
+    const MODEL: &str = "test-model-989"; // unknown model: the estimator falls back to 3.5 chars per token
     const WINDOW: u64 = 200_000; // reserve 4096, available 195_904
 
     fn msg(role: &str, content: String) -> ChatMessage {
@@ -2163,7 +2163,7 @@ mod tests_989_pin_system_message {
         let large_system = "x".repeat(400_000);
         let state = BudgetState::new();
         let (out, result) = apply_budget(
-            &state, "t6", "gpt-4", 128_000, &large_system, "{}", "", None, messages.clone(), 10,
+            &state, "t6", "test-model-989", 128_000, &large_system, "{}", "", None, messages.clone(), 10,
         );
         assert_eq!(out.len(), EXPECTED_T6_INCLUDED);
         assert_eq!(contents(&out), contents(&messages[100 - EXPECTED_T6_INCLUDED..]));

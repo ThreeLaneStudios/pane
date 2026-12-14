@@ -22760,7 +22760,7 @@ mod tests_989_pin_system_message {
     fn chat_shaped_array_keeps_system_message_with_rules_and_summary_989() {
         let summary = "SUMMARY_989_MARKER the user decided on the blue theme.";
         let system_prompt = format!(
-            "{}\n\nYou are running on claude-opus-4.\n\n## Previous Conversation Context\n{}\n",
+            "{}\n\nYou are running on a test model.\n\n## Previous Conversation Context\n{}\n",
             default_system_prompt(), summary
         );
         let history: Vec<ChatMessage> = (0..40)
@@ -22782,7 +22782,7 @@ mod tests_989_pin_system_message {
         let (out, result) = crate::ai::context_budget::apply_budget(
             &state,
             "sess-989",
-            "claude-opus-4",
+            "test-model-989",
             150_000,
             &system_prompt,
             "{}",
