@@ -330,6 +330,29 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(
 );
 ```
 
+**Triggers (v101, #1002):** kept current on every write to `chat_messages_local`. Created by `create_fts_triggers` on a fresh install and by `migrate_v101` on upgrade, which also rebuilds `chat_fts` once. `chat_fts_replace` covers `INSERT OR REPLACE`, which removes the old row without firing a delete trigger while `recursive_triggers` is off (the app's setting).
+
+```sql
+CREATE TRIGGER chat_fts_insert AFTER INSERT ON chat_messages_local BEGIN
+    INSERT INTO chat_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+
+CREATE TRIGGER chat_fts_delete AFTER DELETE ON chat_messages_local BEGIN
+    INSERT INTO chat_fts(chat_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+END;
+
+CREATE TRIGGER chat_fts_update AFTER UPDATE OF content ON chat_messages_local BEGIN
+    INSERT INTO chat_fts(chat_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+    INSERT INTO chat_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+
+CREATE TRIGGER chat_fts_replace BEFORE INSERT ON chat_messages_local
+WHEN EXISTS (SELECT 1 FROM chat_messages_local WHERE id = new.id) BEGIN
+    INSERT INTO chat_fts(chat_fts, rowid, content)
+        SELECT 'delete', rowid, content FROM chat_messages_local WHERE id = new.id;
+END;
+```
+
 ---
 
 ## Users & Auth
