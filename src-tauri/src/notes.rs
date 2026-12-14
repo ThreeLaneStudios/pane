@@ -3198,18 +3198,6 @@ pub fn ai_load_config(db: State<DbState>) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// Get count of AI chat messages
-#[tauri::command]
-pub fn get_chat_message_count(thread_id: String, db: State<DbState>) -> Result<i64, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    conn.query_row(
-        "SELECT COUNT(*) FROM chat_messages_local WHERE project_id = ?1", 
-        rusqlite::params![thread_id], 
-        |row| row.get(0),
-    )
-    .map_err(|e| e.to_string())
-}
-
 /// Get chat memory for a project (compaction summaries)
 #[tauri::command]
 pub fn get_chat_memory(
@@ -3231,53 +3219,6 @@ pub fn get_chat_memory(
         .ok();
     
     Ok(memory)
-}
-
-/// Save chat memory (compaction summary)
-#[tauri::command]
-pub fn save_chat_memory(
-    project_id: Option<String>,
-    content: String,
-    db: State<DbState>,
-) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let pid = project_id.unwrap_or_else(|| "general".to_string());
-    
-    conn.execute(
-        "INSERT INTO ai_memory (id, layer, project_id, fact, category, created_at) 
-         VALUES (hex(randomblob(16)), 'project', ?1, ?2, 'compaction_summary', datetime('now'))",
-        rusqlite::params![pid, content],
-    )
-    .map_err(|e| e.to_string())?;
-    
-    Ok(())
-}
-
-/// Delete old chat messages (keep last N)
-#[tauri::command]
-pub fn delete_old_chat_messages(
-    thread_id: String,
-    keep_last: i64,
-    db: State<DbState>,
-) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    
-    conn.execute(
-        "DELETE FROM chat_messages_local 
-         WHERE project_id = ?1 
-         AND is_pinned = 0
-         AND id NOT IN (
-             SELECT id FROM chat_messages_local 
-             WHERE project_id = ?1 
-             AND is_pinned = 0
-             ORDER BY created_at DESC 
-             LIMIT ?2
-         )",
-        rusqlite::params![thread_id, keep_last],
-    )
-    .map_err(|e| e.to_string())?;
-    
-    Ok(())
 }
 
 #[tauri::command]

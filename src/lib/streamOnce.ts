@@ -3,7 +3,7 @@
  * primitive (#577).
  *
  * Fixes the start-then-listen race: `seedGeneration.ts`'s `streamAndCollect`
- * and `chat-memory.ts`'s `runCompaction` both used to call
+ * (and, before the sidebar summariser was removed, a second caller) used to call
  * `await invoke('ai_chat_stream', ...)` and only THEN
  * `await listen('ai-stream-chunk', ...)` — two sequential IPC round-trips,
  * with zero overlap between them. `ai_chat_stream` (`chat.rs`) spawns the
@@ -43,11 +43,11 @@ export interface StreamOnceOptions {
  * gap is ever lost.
  *
  * Resolves with the accumulated text (preferring a `done` event's
- * `fullText` field when present, matching the pre-fix behavior of both
- * `streamAndCollect` and `runCompaction`; falls back to the concatenation
+ * `fullText` field when present, matching the pre-fix behavior of
+ * `streamAndCollect`; falls back to the concatenation
  * of every `text` chunk otherwise). Rejects on a stream-level `error` event,
- * on `invoke()` itself failing, or on timeout — same three outcomes either
- * call site had before this fix, same error values.
+ * on `invoke()` itself failing, or on timeout, the same three outcomes the call site
+ * had before this fix, same error values.
  */
 export function streamOnce(
   invokeArgs: Record<string, unknown>,

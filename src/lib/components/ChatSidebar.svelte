@@ -16,7 +16,7 @@
   import type { ChatMessage, ChatThread, Task, TaskStatus, TaskPriority, Session } from '$lib/types';
   import type { CanvasViewType } from '$lib/stores/canvas';
   import * as api from '$lib/api';
-  import { shouldCompact, runCompaction, getMemoryContext } from '$lib/chat-memory';
+  import { getMemoryContext } from '$lib/chat-memory';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { streamManager } from '$lib/services/streamManager';
@@ -1130,8 +1130,6 @@
               }
             }
           }
-
-          // checkAndRunCompaction(); // REMOVED v0.15.0: compaction now handled by backend (§16.4)
         }
 
         // 7. Clean up streaming state
@@ -1375,38 +1373,6 @@
       console.error('[PROJECT-GREETING] Failed to seed project greeting:', e);
     }
   }
-
-  // REMOVED v0.15.0: Compaction now handled by backend (§16.4)
-  // async function checkAndRunCompaction() {
-  //   try {
-  //     if (!$activeChatThreadId) return;
-  //     const needsCompaction = await shouldCompact($activeChatThreadId);
-  //     if (!needsCompaction) return;
-
-  //     isCompacting = true;
-  //     memoryIndicator = 'Saving memory...';
-
-  //     const cleanMessages = messages
-  //       .filter(m => (m.role === 'user' || m.role === 'assistant') && m.content.trim() && m.content !== '...')
-  //       .map(m => ({ role: m.role, content: m.content }));
-
-  //     const summary = await runCompaction($activeChatThreadId, currentProjectId, cleanMessages);
-
-  //     if (summary) {
-  //       console.log('[CHAT-LOAD] Source: compaction');
-  //       await loadMessages($activeChatThreadId);
-  //       memoryIndicator = '\u{1F4BE} Memory saved';
-  //       setTimeout(() => { memoryIndicator = ''; isCompacting = false; }, 3000);
-  //     } else {
-  //       isCompacting = false;
-  //       memoryIndicator = '';
-  //     }
-  //   } catch (compactionError) {
-  //     console.error('Compaction failed:', compactionError);
-  //     isCompacting = false;
-  //     memoryIndicator = '';
-  //   }
-  // }
 
   // #3044 item 4: the free-text navigation shortcuts that used to live here
   // (fuzzyMatch + navMap lookup, the "go to [project]"/"open [note]" regexes,

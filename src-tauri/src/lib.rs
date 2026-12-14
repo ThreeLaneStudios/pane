@@ -1416,10 +1416,7 @@ pub fn run() {
             // the unimported AiSection.svelte.new draft file); the function
             // itself is deleted too, not just unregistered.
             notes::ai_load_config,
-            notes::get_chat_message_count,
             notes::get_chat_memory,
-            notes::save_chat_memory,
-            notes::delete_old_chat_messages,
 
             // Gateway Pairing (§22C.11A) — auto_discover_openclaw_config removed per #1108
             notes::gateway_fetch_fingerprint,
