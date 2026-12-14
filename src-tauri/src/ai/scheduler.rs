@@ -7735,7 +7735,8 @@ const WAKE_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane st
 
 /// #940: the one place the statement is chosen. It depends on the job's kind
 /// only, never on the brief or any other text. It travels in the system
-/// message, so it is subject to the history-trimming limit in #989.
+/// message, which `apply_budget` pins at the front (#989), so the statement
+/// stays on long histories.
 fn job_run_statement(kind: &str) -> &'static str {
     if kind == "wake" {
         WAKE_RUN_STATEMENT_940
@@ -12121,6 +12122,53 @@ mod scheduler_v2_tests {
         // The brief itself (newest message) must survive any trim — trimming
         // drops the OLDEST content first, never the turn's own "new thing."
         assert_eq!(prep.full_messages.last().unwrap().content, "Do the thing", "the brief must survive budget trimming — it's always the newest message");
+    }
+
+    // ─── #989 piece 1: the job turn's leading system message survives the budget ───
+
+    /// #989: same setup as C17b (20 history rows of 50,000 characters, real
+    /// `prepare_job_dispatch`), but reads `full_messages[0]`: it must be the
+    /// system message with Pane's rules, once, even though the history is
+    /// far over budget.
+    #[tokio::test]
+    async fn test_prepare_job_dispatch_keeps_system_message_first_when_history_over_budget_989() {
+        let conn = make_conn();
+        seed_agent(&conn, "crew-member", "ollama", None);
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", "http://127.0.0.1:1").unwrap();
+        let origin_session = create_session_internal(&conn, "workspace", "crew-member", "user", true, None).unwrap();
+        for i in 0..20 {
+            conn.execute(
+                "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at) VALUES (?1, 'workspace', ?2, ?3, ?4, ?5)",
+                params![
+                    format!("p989-{}", i),
+                    origin_session.id,
+                    if i % 2 == 0 { "user" } else { "assistant" },
+                    format!("P989_HISTORY_MESSAGE_{}_{}", i, "x".repeat(50_000)),
+                    format!("2026-01-01 00:{:02}:00", i),
+                ],
+            ).unwrap();
+        }
+        let next_run_at = format_stored_datetime(&Utc::now());
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "spawn", title: "P989 test", brief: "Do the thing", agent_id: "crew-member",
+                project_id: "workspace", cron: None, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: Some(&origin_session.id), origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        ).unwrap();
+        let claimed = claimed_job_from_row(load_claimed_job_row(&conn, &job_id).unwrap());
+
+        let app = tauri::test::mock_app();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let prep = prepare_job_dispatch(&db, &app.handle(), &claimed).await.expect("prepare_job_dispatch must succeed");
+
+        assert!(prep.full_messages.len() < 22, "setup: the history must have been trimmed, got {}", prep.full_messages.len());
+        assert_eq!(prep.full_messages[0].role, "system", "the system message must stay first on an over-budget job turn");
+        assert!(prep.full_messages[0].content.contains("ABSOLUTE RULES"), "Pane's rules must still be in it");
+        assert_eq!(prep.full_messages.iter().filter(|m| m.role == "system").count(), 1);
+        assert_eq!(prep.full_messages.last().unwrap().content, "Do the thing");
     }
 
     // ─── #3120 PR 1 — C22: one wake per sibling-completion batch ───
@@ -17193,8 +17241,8 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
 
     /// When the replayed history fits the budget, nothing is trimmed and the
     /// statement is in the system message `prepare_job_dispatch` hands on after
-    /// the budget pass. This does NOT claim the statement survives trimming:
-    /// over-budget history can drop the system message (#989).
+    /// the budget pass. Survival on over-budget history is covered by the #989
+    /// job-path test, because `apply_budget` pins the leading system message.
     #[tokio::test]
     async fn the_statement_is_in_the_system_message_after_the_budget_pass_when_history_fits_940() {
         let conn = make_conn();
