@@ -140,6 +140,10 @@ export interface ConnectionSummary {
    *  already passed. `null` for `api_key`/`none`, or when the service
    *  never stated an expiry. */
   oauth_expires_at: string | null;
+  /** #1011: Pane holds a refresh token for this sign-in and can renew it by
+   *  itself. A flag only; the token never reaches the screen. Always false
+   *  from `connections_list`. */
+  oauth_has_refresh_token: boolean;
   /** #719: the connection is in `error` because the service answered but
    *  its tool list could not be read. Screens branch on this flag, never
    *  on the text of `last_error`. */

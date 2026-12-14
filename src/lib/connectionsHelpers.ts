@@ -82,7 +82,7 @@ export function needsReauthListNotice(summary: ConnectionSummary): string {
 /** Design screens 2-3's header meta line for an `oauth` connection:
  *  "Signed in <date>" always first when known; "Sign-in lasts until
  *  <date>" (ruling 10) only when a stated, not-yet-omitted expiry is
- *  known (never shown at all on screen 2, since a `needs_reauth`
+ *  known and Pane holds no refresh token to renew it with (#1011; never shown at all on screen 2, since a `needs_reauth`
  *  connection's sign-in has already ended); then the same `lastUsedPhrase`
  *  every other connection screen already uses. Falls back to just the
  *  last-used phrase if `oauth_signed_in_at` is somehow unknown — no
@@ -93,7 +93,9 @@ export function oauthMetaLine(summary: ConnectionSummary, now: Date = new Date()
   if (summary.oauth_signed_in_at) {
     parts.push(`Signed in ${formatDate(summary.oauth_signed_in_at)}`);
   }
-  if (summary.status !== 'needs_reauth' && summary.oauth_expires_at) {
+  // #1011: the date is when the current access token ends. With a refresh
+  // token Pane renews it by itself, so the date would be misleading.
+  if (summary.status !== 'needs_reauth' && summary.oauth_expires_at && !summary.oauth_has_refresh_token) {
     parts.push(`Sign-in lasts until ${formatDate(summary.oauth_expires_at)}`);
   }
   parts.push(lastUsedPhrase(summary.last_used_at, now));

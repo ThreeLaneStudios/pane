@@ -135,6 +135,12 @@ pub struct ConnectionSummary {
     /// dispatch-side proactive-refresh check — never a second, divergent
     /// keychain read.
     pub oauth_expires_at: Option<String>,
+    /// #1011: true when the stored sign-in holds a refresh token, so Pane can
+    /// renew the sign-in by itself. A boolean only: the token never leaves
+    /// Rust. Set by `connection_detail_impl` from the blob it already reads
+    /// for `oauth_expires_at`; always false from the list and for any
+    /// connection that is not `oauth`.
+    pub oauth_has_refresh_token: bool,
     /// #719: true when the connection is in `error` because the service
     /// answered but its tool list could not be read. The screens branch on
     /// this, never on the text of `last_error`.
@@ -586,6 +592,7 @@ fn connections_list_impl(
                 changed_tool_count: 0,
                 oauth_signed_in_at: row.get(13)?,
                 oauth_expires_at: None,
+                oauth_has_refresh_token: false,
                 tool_list_unreadable: false,
                 saved_sign_in_unreadable: false,
                 tool_list_not_saved: false,
@@ -702,8 +709,12 @@ fn connection_detail_impl(
     // `needs_reauth` banner and screen 3's "Sign-in lasts until" line both
     // treat an absent date as "nothing to show," never as an error.
     if summary.auth_type == "oauth" {
-        summary.oauth_expires_at = crate::secrets::oauth_tokens_for_connection(conn, connection_id)?
-            .and_then(|blob| blob.expiry.render_date().map(|s| s.to_string()));
+        // #1011: one read serves both fields. Only a boolean about the
+        // refresh token leaves this function, never the token itself.
+        if let Some(blob) = crate::secrets::oauth_tokens_for_connection(conn, connection_id)? {
+            summary.oauth_expires_at = blob.expiry.render_date().map(|s| s.to_string());
+            summary.oauth_has_refresh_token = blob.refresh_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        }
     }
 
     let mut stmt = conn
@@ -5358,6 +5369,57 @@ mod tests {
         crate::secrets::store_oauth_tokens(&conn, "c1", "Riverside", "https://riverside.com", "access-tok-1", None, crate::secrets::TokenExpiry::NotStated).unwrap();
         let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
         assert_eq!(detail.summary.oauth_expires_at, None, "ruling 10: NotStated/Unknown must render as nothing to show, never an error");
+    }
+
+    // ── oauth_has_refresh_token (#1011 piece 2) ──────────────────────────
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn connection_detail_impl_reports_a_refresh_token_without_leaking_it() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(
+            &conn, "c1", "Riverside", "https://riverside.com",
+            "sentinel-access-1011b", Some("sentinel-refresh-1011b"),
+            crate::secrets::TokenExpiry::At("2026-12-09T00:00:00Z".to_string()),
+        )
+        .unwrap();
+        let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
+        assert!(detail.summary.oauth_has_refresh_token);
+        let json = serde_json::to_string(&detail).unwrap();
+        assert!(!json.contains("sentinel-access-1011b"), "no token material in the summary");
+        assert!(!json.contains("sentinel-refresh-1011b"), "no token material in the summary");
+        assert!(json.contains("\"oauth_has_refresh_token\":true"));
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn connection_detail_impl_reports_no_refresh_token_when_the_sign_in_has_none() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Riverside", "https://riverside.com", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c1'", []).unwrap();
+        crate::secrets::store_oauth_tokens(
+            &conn, "c1", "Riverside", "https://riverside.com",
+            "sentinel-access-1011b", None,
+            crate::secrets::TokenExpiry::At("2026-12-09T00:00:00Z".to_string()),
+        )
+        .unwrap();
+        let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
+        assert!(!detail.summary.oauth_has_refresh_token);
+    }
+
+    #[test]
+    #[serial_test::serial(keychain_override)]
+    fn connection_detail_impl_reports_no_refresh_token_for_an_api_key_connection() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
+        crate::secrets::bind_secret_to_connection(&conn, "sec-1", "GitHub key", "c1", "https://api.github.com", "ghp_exampleexample1").unwrap();
+        let detail = connection_detail_impl(&conn, "c1", &HashSet::new()).unwrap();
+        assert!(!detail.summary.oauth_has_refresh_token);
     }
 
     // ── connection_reauth_oauth_via (design screen 2's "Sign in again") ──────
