@@ -9279,6 +9279,32 @@ mod item2874_trash_lifecycle_tests {
 
         teardown();
     }
+
+    /// #1002 piece 1 (T3): the dead sidebar summariser's three Tauri commands
+    /// are neither registered nor defined, and `notes.rs` holds no chat-row
+    /// delete. `get_chat_memory` (still used by the sidebar) stays registered.
+    /// Needles are built by concatenation so this test does not match itself.
+    #[test]
+    fn dead_sidebar_summariser_commands_are_gone() {
+        let lib_rs = include_str!("lib.rs");
+        let notes_rs = include_str!("notes.rs");
+        let dead = [
+            ["delete_old", "_chat_messages"].concat(),
+            ["save_chat", "_memory"].concat(),
+            ["get_chat_message", "_count"].concat(),
+        ];
+        for name in &dead {
+            assert!(!lib_rs.contains(name.as_str()), "lib.rs still names {name}");
+            assert!(!notes_rs.contains(name.as_str()), "notes.rs still defines {name}");
+        }
+        let delete_rows = ["DELETE FROM chat", "_messages_local"].concat();
+        assert!(
+            !notes_rs.contains(delete_rows.as_str()),
+            "notes.rs must not delete chat rows"
+        );
+        assert!(
+            lib_rs.contains("notes::get_chat_memory"),
+            "get_chat_memory must stay registered: the sidebar still reads it"
+        );
+    }
 }
-
-
