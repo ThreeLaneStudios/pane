@@ -7728,6 +7728,23 @@ pub(crate) fn allowed_since_last_run_note(names: &[String]) -> Option<String> {
     ))
 }
 
+/// #940: the model-only statement that a job turn is a background job run.
+/// Private on purpose: `chat.rs` must not be able to reference it.
+const JOB_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane started it from a saved job, so the last message is that job's saved brief, not a message typed in chat just now.";
+const WAKE_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane started it because one or more jobs from this chat finished. The last message holds their results, not a message typed in chat.";
+
+/// #940: the one place the statement is chosen. It depends on the job's kind
+/// only, never on the brief or any other text. It travels in the system
+/// message, which `apply_budget` pins at the front (#989), so the statement
+/// stays on long histories.
+fn job_run_statement(kind: &str) -> &'static str {
+    if kind == "wake" {
+        WAKE_RUN_STATEMENT_940
+    } else {
+        JOB_RUN_STATEMENT_940
+    }
+}
+
 /// Resolves dispatch config, records the brief into the job session, and
 /// builds the minimal message/tool set a job turn needs. Deliberately
 /// simpler than `ai_chat_stream`'s own context assembly — no daily-log
@@ -7901,6 +7918,10 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
             system_prompt.push_str(&directory);
         }
     }
+    // #940: tell the model this turn is a background job run. System message
+    // only: never stored as a chat row, never drawn, never in the brief.
+    system_prompt.push_str("\n\n");
+    system_prompt.push_str(job_run_statement(&job.kind));
     // Brief stays LAST — same position a freshly-typed user message
     // occupies interactively (design note carried from the cleanup-sprint
     // audit, §36.4.5).
@@ -17013,6 +17034,234 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         scheduler_tick(db.clone(), test_app_handle()).await;
         wait_for_job_to_settle_833(&db, &s.job_id).await;
         mock.assert_async().await;
+    }
+
+    // ─── #940: every job run is told it is a background job run ───
+
+    /// The approved wording (Matt, 2026-12-14), spelled out here so changing
+    /// the production sentences fails these tests.
+    const STATEMENT_940: &str = "This turn is a background job run. Pane started it from a saved job, so the last message is that job's saved brief, not a message typed in chat just now.";
+    const WAKE_STATEMENT_940: &str = "This turn is a background job run. Pane started it because one or more jobs from this chat finished. The last message holds their results, not a message typed in chat.";
+    const TYPED_940: &str = "TYPED_IN_CHAT_940";
+    const EARLIER_REPORT_940: &str = "EARLIER_REPORT_940";
+
+    /// An origin chat holding a typed user message and an earlier report row.
+    fn seed_origin_940(conn: &Connection) -> String {
+        let origin = seed_captain_and_origin_810(conn);
+        crate::database::set_ai_setting(conn, "ollama_endpoint", "http://127.0.0.1:1").unwrap();
+        for (id, role, content, at) in [
+            ("typed-940", "user", TYPED_940, "2026-01-01 00:00:01"),
+            ("report-940", "assistant", EARLIER_REPORT_940, "2026-01-01 00:00:02"),
+        ] {
+            conn.execute(
+                "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at) VALUES (?1, 'workspace', ?2, ?3, ?4, ?5)",
+                params![id, origin, role, content, at],
+            )
+            .unwrap();
+        }
+        origin
+    }
+
+    fn create_job_with_brief_940(conn: &Connection, kind: &str, cron: Option<&str>, brief: &str, agent: &str, origin: Option<&str>) -> String {
+        let next_run_at = format_stored_datetime(&Utc::now());
+        create_job(
+            conn,
+            NewJobParams {
+                kind, title: "Job 940", brief, agent_id: agent, project_id: "workspace",
+                cron, run_at: None, next_run_at: &next_run_at,
+                origin_session_id: origin, origin_message_id: None,
+                parent_job_id: None, root_job_id: None, chain_depth: 0, wake_origin: false,
+            },
+        )
+        .unwrap()
+    }
+
+    /// The shape every job turn must have: one system message first that
+    /// holds `expected` exactly once and not `other`, the brief last and
+    /// exactly `brief`, and no other message naming a background job run.
+    fn assert_statement_shape_940(prep: &JobDispatchPrep<tauri::test::MockRuntime>, expected: &str, other: &str, brief: &str) {
+        let first = &prep.full_messages[0];
+        assert_eq!(first.role, "system");
+        assert_eq!(first.content.matches(expected).count(), 1, "the statement is in the system message exactly once");
+        assert!(!first.content.contains(other), "the other kind's wording must not be present");
+        assert_eq!(last_text_937(prep), brief, "the brief is the last message, unchanged");
+        for m in &prep.full_messages[1..] {
+            assert!(!m.content.contains("background job run"), "only the system message carries the statement: {:?}", m.content);
+        }
+    }
+
+    /// Every non-wake kind, built-in runtime.
+    #[tokio::test]
+    async fn every_non_wake_kind_gets_the_job_statement_in_the_system_message_940() {
+        for (kind, cron) in [("once", None), ("recurring", Some("0 9 * * *")), ("heartbeat", Some("0 9 * * *")), ("spawn", None)] {
+            let conn = make_conn();
+            let origin = seed_origin_940(&conn);
+            let job_id = create_job_with_brief_940(&conn, kind, cron, "Do the thing", "crew-810", Some(&origin));
+            let job = claim_810(&conn, &job_id);
+            let (prep, _db) = prepare_937(conn, &job).await;
+            assert_statement_shape_940(&prep, STATEMENT_940, WAKE_STATEMENT_940, "Do the thing");
+            let texts: Vec<&str> = prep.full_messages.iter().map(|m| m.content.as_str()).collect();
+            assert!(texts.iter().any(|c| *c == TYPED_940) && texts.iter().any(|c| *c == EARLIER_REPORT_940), "{} replays the origin chat: {:?}", kind, texts);
+        }
+    }
+
+    /// A wake gets its own wording, chosen by kind and by nothing in the text:
+    /// a wake whose report says it was typed in chat, a wake with no "finished"
+    /// in its brief, and a once job whose brief says "wake" and "finished".
+    #[tokio::test]
+    async fn wake_gets_its_own_wording_chosen_by_kind_not_text_940() {
+        let conn = make_conn();
+        let origin = seed_origin_940(&conn);
+        let parent = create_job_with_brief_940(&conn, "once", None, "Parent", "crew-810", Some(&origin));
+        let brief = "[Job 'T' by crew-810 finished: done]\nthis was typed in chat";
+        let wake_id = create_wake_job(&conn, &origin, "workspace", "captain-810", brief, &parent, &parent, 1).unwrap();
+        let wake = claim_810(&conn, &wake_id);
+        assert_eq!(wake.kind, "wake");
+        let (prep, _db) = prepare_937(conn, &wake).await;
+        assert_statement_shape_940(&prep, WAKE_STATEMENT_940, STATEMENT_940, brief);
+
+        // A wake brief with none of the usual words still gets the wake wording.
+        let conn = make_conn();
+        let origin = seed_origin_940(&conn);
+        let parent = create_job_with_brief_940(&conn, "once", None, "Parent", "crew-810", Some(&origin));
+        let wake_id = create_wake_job(&conn, &origin, "workspace", "captain-810", "plain result", &parent, &parent, 1).unwrap();
+        let wake = claim_810(&conn, &wake_id);
+        let (prep, _db) = prepare_937(conn, &wake).await;
+        assert_statement_shape_940(&prep, WAKE_STATEMENT_940, STATEMENT_940, "plain result");
+
+        // A once job whose brief talks about a wake and a finished job is still a once job.
+        let conn = make_conn();
+        let origin = seed_origin_940(&conn);
+        let brief = "Wake the team when the job finished";
+        let job_id = create_job_with_brief_940(&conn, "once", None, brief, "crew-810", Some(&origin));
+        let job = claim_810(&conn, &job_id);
+        let (prep, _db) = prepare_937(conn, &job).await;
+        assert_statement_shape_940(&prep, STATEMENT_940, WAKE_STATEMENT_940, brief);
+    }
+
+    /// The openclaw runtime gets the same system message; the session hint is unchanged.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn openclaw_job_gets_the_job_statement_and_keeps_its_session_hint_940() {
+        let _kc = KeychainGuard::set();
+        let conn = make_conn();
+        let (agent_id, _sid) = seed_oc_setup(&conn, "http://127.0.0.1:1");
+        let origin = create_session_internal(&conn, "workspace", &agent_id, "user", true, None).unwrap().id;
+        let job_id = create_job_with_brief_940(&conn, "once", None, "Do the thing", &agent_id, Some(&origin));
+        let job = claim_810(&conn, &job_id);
+        let (prep, _db) = prepare_937(conn, &job).await;
+        assert_eq!(prep.dispatch_runtime_type, "openclaw");
+        assert_eq!(prep.thread_id, format!("pane-{}", job.session_id));
+        assert_statement_shape_940(&prep, STATEMENT_940, WAKE_STATEMENT_940, "Do the thing");
+    }
+
+    /// Run now gives the same input as a schedule, and the wording makes no
+    /// claim that is false for a user who is watching.
+    #[tokio::test]
+    async fn run_now_gets_the_same_statement_and_it_claims_nothing_false_940() {
+        let conn = make_conn();
+        let origin = seed_origin_940(&conn);
+        let job_id = create_job_with_brief_940(&conn, "once", None, "Do the thing", "crew-810", Some(&origin));
+        conn.execute("UPDATE agent_jobs SET next_run_at = datetime('now', '+1 day') WHERE id = ?1", params![job_id]).unwrap();
+        assert!(claim_due_jobs(&conn, 10).unwrap().is_empty(), "not due before Run now");
+        run_job_now_on(&conn, &job_id).unwrap();
+        let job = claim_810(&conn, &job_id);
+        let (prep, _db) = prepare_937(conn, &job).await;
+        assert_statement_shape_940(&prep, STATEMENT_940, WAKE_STATEMENT_940, "Do the thing");
+        for text in [job_run_statement("once"), job_run_statement("wake")] {
+            let lower = text.to_lowercase();
+            for word in ["scheduled", "schedule", "no one", "away", "cannot answer", "\u{2014}"] {
+                assert!(!lower.contains(word), "the wording must not contain {:?}: {}", word, text);
+            }
+        }
+    }
+
+    /// Model-only: nothing stored holds the statement, and the stored brief
+    /// row is exactly the brief, also for a run that carries the #937 note.
+    #[tokio::test]
+    async fn the_statement_is_never_stored_940() {
+        let conn = make_conn();
+        let s = refused_first_run_937(&conn, "http://127.0.0.1:1");
+        crate::ai::mcp_consent::allow_consent_request(&conn, &s.request_id).unwrap();
+        resolve_time_937(&conn, &s.request_id);
+        finish_and_rerun_937(&conn, &s.job_id);
+        let second = claim_810(&conn, &s.job_id);
+        let (prep, db) = prepare_937(conn, &second).await;
+        assert_eq!(prep.full_messages[0].content.matches(STATEMENT_940).count(), 1, "the run did get the statement");
+
+        let conn = db.lock().unwrap();
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE content LIKE '%background job run%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0, "no stored row holds the statement");
+        let briefs: Vec<String> = conn
+            .prepare("SELECT content FROM chat_messages_local WHERE thread_id = ?1 AND role = 'user' AND synthetic = 1")
+            .unwrap()
+            .query_map(params![s.job_session], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(briefs, vec!["Do the thing".to_string()], "the stored brief row is exactly the brief");
+        let in_brief_column: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_jobs WHERE brief LIKE '%background job run%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(in_brief_column, 0, "the job's saved brief is unchanged");
+    }
+
+    /// An ordinary chat turn is not a job run: the shared prompt and the
+    /// shared message builder carry neither statement.
+    #[test]
+    fn an_ordinary_chat_turn_gets_no_job_statement_940() {
+        let prompt = default_system_prompt();
+        let built = build_messages_with_context(&default_system_prompt(), &[], "", false, &[]);
+        for text in [prompt.as_str(), built[0].content.as_str()] {
+            assert!(!text.contains("background job run"), "an interactive prompt must not say it is a job run");
+            assert!(!text.contains(STATEMENT_940) && !text.contains(WAKE_STATEMENT_940));
+        }
+    }
+
+    /// The #937 note is unchanged and the statement does not touch the last
+    /// message: after a re-run the last message is still brief plus note.
+    #[tokio::test]
+    async fn the_statement_and_the_937_note_are_both_present_without_touching_each_other_940() {
+        let conn = make_conn();
+        let s = refused_first_run_937(&conn, "http://127.0.0.1:1");
+        crate::ai::mcp_consent::allow_consent_request(&conn, &s.request_id).unwrap();
+        resolve_time_937(&conn, &s.request_id);
+        finish_and_rerun_937(&conn, &s.job_id);
+        let second = claim_810(&conn, &s.job_id);
+        let (prep, _db) = prepare_937(conn, &second).await;
+        assert_eq!(last_text_937(&prep), format!("Do the thing\n\n{}", NOTE_937));
+        assert_eq!(prep.full_messages[0].role, "system");
+        assert_eq!(prep.full_messages[0].content.matches(STATEMENT_940).count(), 1);
+        assert!(!prep.full_messages[0].content.contains("Note from Pane"));
+        let all: Vec<&str> = prep.full_messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(all.iter().filter(|c| c.contains("Note from Pane")).count(), 1);
+    }
+
+    /// When the replayed history fits the budget, nothing is trimmed and the
+    /// statement is in the system message `prepare_job_dispatch` hands on after
+    /// the budget pass. Survival on over-budget history is covered by the #989
+    /// job-path test, because `apply_budget` pins the leading system message.
+    #[tokio::test]
+    async fn the_statement_is_in_the_system_message_after_the_budget_pass_when_history_fits_940() {
+        let conn = make_conn();
+        let origin = seed_origin_940(&conn);
+        let job_id = create_job_with_brief_940(&conn, "spawn", None, "Do the thing", "crew-810", Some(&origin));
+        let job = claim_810(&conn, &job_id);
+        let (prep, _db) = prepare_937(conn, &job).await;
+        // system + the two seeded history rows + the brief: nothing was trimmed.
+        assert_eq!(prep.full_messages.len(), 4, "history fits, so nothing is dropped: {:?}", prep.full_messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>());
+        assert_statement_shape_940(&prep, STATEMENT_940, WAKE_STATEMENT_940, "Do the thing");
+    }
+
+    /// The pure choice: only the kind `wake` gets the wake wording.
+    #[test]
+    fn job_run_statement_is_chosen_by_kind_940() {
+        assert_eq!(job_run_statement("wake"), WAKE_STATEMENT_940);
+        for kind in ["once", "recurring", "heartbeat", "spawn", "reminder", "not-a-kind", "", "Wake", "wake "] {
+            assert_eq!(job_run_statement(kind), STATEMENT_940, "kind {:?}", kind);
+        }
     }
 
     // ── #810 PR 1b: a run that could not start, a run that ended unsettled ───
