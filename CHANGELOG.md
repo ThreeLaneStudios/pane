@@ -10,6 +10,10 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 - Jobs: a job's run is now told that it is a background job and not something you typed in chat, so its report no longer says you typed the request. (#940)
 - internal: the run's input now carries one fixed line that says it is a background job run, on every kind of job and on every runtime. (#940)
+- Jobs: if the Jobs panel cannot load its list, it now says so in plain words, with a Try again button, instead of showing Pane's internal text. If a refresh fails, the list you already had stays on screen. (#957)
+- Jobs: the Jobs panel no longer flashes to Loading… every time it refreshes. (#957)
+- internal: a failed Jobs list read is logged by class label only. (#957)
+- internal: Corrected code comments made stale by #969 (no behaviour change). (#984)
 - Jobs: Pause, Resume, Delete, Clear done, and Run now now say so when they fail instead of doing nothing, and Run now no longer shows Pane's internal text. (#941)
 - internal: failed job actions are logged by class label, and a test can now read that log line. (#941)
 - Jobs: a one-time job that was stopped at a tool that can remove or overwrite things no longer keeps a Needs your OK label that nothing can clear. Its request now closes when the job ends, which also stops these requests from using up the limit on waiting requests for a connection. (#948)

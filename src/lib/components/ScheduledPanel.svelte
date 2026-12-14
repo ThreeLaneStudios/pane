@@ -99,8 +99,13 @@
   let { editDatetimeTz }: Props = $props();
 
   let jobs: ScheduledJobRow[] = $state([]);
-  let loading = $state(true);
-  let loadError: string | null = $state(null);
+  // #957: `loaded` turns true on the first good read and stays true, so
+  // "Loading…" shows only before it. `loadFailed` is a flag, never text: the
+  // panel owns both lines and draws nothing from the rejection. `loadSeq`
+  // numbers each read so a read that is not the latest is ignored.
+  let loaded = $state(false);
+  let loadFailed = $state(false);
+  let loadSeq = 0;
   let activeTab: 'active' | 'done' = $state('active');
   let confirmDeleteId: string | null = $state(null);
   let runNowInFlight: Set<string> = $state(new Set());
@@ -390,10 +395,13 @@
   ];
 
   async function loadJobs() {
-    loading = true;
-    loadError = null;
+    const seq = ++loadSeq;
     try {
-      jobs = await api.listScheduledJobs();
+      const fresh = await api.listScheduledJobs();
+      if (seq !== loadSeq) return;
+      jobs = fresh;
+      loadFailed = false;
+      loaded = true;
       // #808: drop "Starting…" for any job that is no longer waiting on the
       // same run time (running, finished, rescheduled, or gone).
       if (startingJobs.size > 0) {
@@ -405,10 +413,9 @@
         if (kept.size !== startingJobs.size) startingJobs = kept;
       }
     } catch (e) {
-      loadError = e instanceof Error ? e.message : String(e);
       console.error('[ScheduledPanel] listScheduledJobs failed:', e);
-    } finally {
-      loading = false;
+      if (seq !== loadSeq) return;
+      loadFailed = true;
     }
   }
 
@@ -811,10 +818,10 @@
   <div class="sp-head">
     <!-- C21 (#3120 PR 3, Matt's ruling): "Scheduled" → "Jobs", "+ New
          schedule" → "+ New job" — the two strings the ruling names.
-         Everything else in this panel (the modal's own header, the empty-
-         state copy, the "Couldn't load schedules" error text) is
-         deliberately untouched — not named by the ruling, left as a
-         noted inconsistency rather than silently widened. -->
+         Everything else in this panel (the modal's own header and the
+         empty-state copy) is deliberately untouched — not named by the
+         ruling, left as a noted inconsistency rather than silently
+         widened. -->
     <span class="eyb">Jobs</span>
     <span class="n" data-testid="jobs-count">{active.length + done.length}</span>
     <span class="sp"></span>
@@ -824,10 +831,21 @@
     </button>
   </div>
 
-  {#if loading}
-    <div class="sp-status">Loading…</div>
-  {:else if loadError}
-    <div class="sp-status sp-status--error">Couldn't load schedules: {loadError}</div>
+  {#if loadFailed}
+    <!-- #957: one fixed line, never the rejection's text. With a list already
+         showing it says the list may be out of date and sits above the tabs;
+         the list below stays. -->
+    <div class="sp-status sp-status--error sp-load-error" data-testid="jobs-load-error">
+      <span>{loaded
+        ? "Pane couldn't refresh your jobs. What you see may be out of date. Try again in a moment."
+        : "Pane couldn't load your jobs. Try again in a moment."}</span>
+      <button class="sp-load-retry" type="button" data-testid="jobs-load-retry" onclick={() => void loadJobs()}>Try again</button>
+    </div>
+  {/if}
+  {#if !loaded}
+    {#if !loadFailed}
+      <div class="sp-status">Loading…</div>
+    {/if}
   {:else if jobs.length === 0}
     <div class="emp">
       <div class="art">
@@ -1356,6 +1374,16 @@
     color: var(--fg-3);
   }
   .sp-status--error { color: var(--status-danger); }
+  .sp-load-error { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sp-load-retry {
+    background: none;
+    border: 1px solid currentColor;
+    border-radius: 6px;
+    color: inherit;
+    cursor: pointer;
+    font: inherit;
+    padding: 2px 8px;
+  }
   .row-err { margin-top: 6px; font-size: 11.5px; }
 
   .sp-tabs {
