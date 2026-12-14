@@ -1115,7 +1115,7 @@ pub(crate) async fn resolve_model_for_message(
 pub(crate) fn summary_context_block(system_prompt: &str, summary: Option<&str>) -> String {
     match summary {
         Some(summary) => format!(
-            "{}\n\n## Previous Conversation Context\n{}\n",
+            "{}\n\n## Previous Conversation Context\nPane summarised the earlier part of this chat to save space. The summary below can leave out detail. The full earlier messages are still stored. To look something up, call search_memory with scope this_chat, then read_chat_context on a result to see the messages around it.\n\n{}\n",
             system_prompt, summary
         ),
         None => system_prompt.to_string(),

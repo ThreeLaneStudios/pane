@@ -17,6 +17,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - Fixed: Your agent can now find messages from the chat you are in without restarting Pane. Search previously only saw messages written before the last launch. (#1002)
 - Your agent can now search and read conversations older than 30 days without being told to search deeper. (#1002)
 - Your agent can now open the messages around a search result, and can limit a search to the current chat. (#1002)
+- After a long chat is summarised, your agent is now told the full earlier messages are still stored and how to look them up. (#1002)
 
 ## [1.0.100] - 2026-12-14
 
