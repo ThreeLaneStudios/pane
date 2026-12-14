@@ -73,7 +73,11 @@ describe('#941: a failed save of an AI behaviour number', { timeout: 20000 }, ()
       if (['get_agents', 'connections_list', 'secrets_list', 'ai_list_runtime_connections'].includes(cmd)) return [];
       if (cmd === 'ai_load_config') return {};
       if (cmd === 'get_ai_setting') return saved[args.key] ?? null;
-      if (cmd === 'set_ai_setting') return onSave(args.key, args.value);
+      if (cmd === 'set_ai_setting') {
+        const r = await onSave(args.key, args.value);
+        saved[args.key] = args.value; // what the database holds after a completed save
+        return r;
+      }
       return null;
     });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -210,17 +214,69 @@ describe('#941: a failed save of an AI behaviour number', { timeout: 20000 }, ()
     expect(input.value).toBe('6');
   });
 
-  it('the ceiling clamp: raising the checkpoint above the ceiling, the ceiling save fails, both boxes go back', async () => {
+  // Rule: a box shows what is saved for it. `saved` is the mocked database, so
+  // it stands for what a reload would show.
+  const reloadMatches = (inputFor: (l: string) => HTMLInputElement) => {
+    for (const f of FIELDS) expect(inputFor(f.label).value).toBe(saved[f.key]);
+  };
+
+  it('ceiling clamp, ceiling saved then checkpoint fails: ceiling keeps its saved number, checkpoint goes back with the line', async () => {
+    saved = { ...SAVED_VALUES, job_ceiling_tool_calls: '25' };
+    onSave = async (key) => { if (key === 'max_tool_iterations') throw new Error('disk'); return null; };
+    const { rowFor, inputFor } = await open();
+    const iter = inputFor('Checkpoint');
+    await type(iter, '28');
+    await fireEvent.change(iter);
+    await vi.waitFor(() => expect(rowFor('Checkpoint').textContent).toContain(LINE));
+    expect(iter.value).toBe('20');
+    expect(inputFor('Overall job ceiling').value).toBe('28');
+    expect(rowFor('Overall job ceiling').textContent).not.toContain(LINE);
+    expect(Number(saved.job_ceiling_tool_calls)).toBeGreaterThanOrEqual(Number(saved.max_tool_iterations));
+    reloadMatches(inputFor);
+  });
+
+  it('ceiling clamp, ceiling save fails: checkpoint is not sent, both boxes go back, both lines show', async () => {
     saved = { ...SAVED_VALUES, job_ceiling_tool_calls: '25' };
     onSave = async (key) => { if (key === 'job_ceiling_tool_calls') throw new Error('disk'); return null; };
     const { rowFor, inputFor } = await open();
     const iter = inputFor('Checkpoint');
     await type(iter, '28');
     await fireEvent.change(iter);
-    await vi.waitFor(() => expect(rowFor('Checkpoint').textContent).toContain(LINE));
-    expect(saves('job_ceiling_tool_calls')).toEqual(['28']);
+    await vi.waitFor(() => expect(rowFor('Overall job ceiling').textContent).toContain(LINE));
+    expect(rowFor('Checkpoint').textContent).toContain(LINE);
+    expect(saves('max_tool_iterations')).toEqual([]);
     expect(iter.value).toBe('20');
     expect(inputFor('Overall job ceiling').value).toBe('25');
+    reloadMatches(inputFor);
+  });
+
+  it('after a partial save the checkpoint can be saved again, and only the checkpoint is sent', async () => {
+    saved = { ...SAVED_VALUES, job_ceiling_tool_calls: '25' };
+    let failIter = true;
+    onSave = async (key) => { if (key === 'max_tool_iterations' && failIter) throw new Error('disk'); return null; };
+    const { rowFor, inputFor } = await open();
+    const iter = inputFor('Checkpoint');
+    await type(iter, '28');
+    await fireEvent.change(iter);
+    await vi.waitFor(() => expect(rowFor('Checkpoint').textContent).toContain(LINE));
+    failIter = false;
+    await type(iter, '28');
+    await fireEvent.change(iter);
+    await vi.waitFor(() => expect(saved.max_tool_iterations).toBe('28'));
+    expect(saves('job_ceiling_tool_calls')).toEqual(['28']);
+    expect(rowFor('Checkpoint').textContent).not.toContain(LINE);
+    reloadMatches(inputFor);
+  });
+
+  it('the ceiling box alone: a failed save puts it back and shows the line on its own row', async () => {
+    onSave = async (key) => { if (key === 'job_ceiling_tool_calls') throw new Error('disk'); return null; };
+    const { rowFor, inputFor } = await open();
+    const box = inputFor('Overall job ceiling');
+    await type(box, '400');
+    await fireEvent.change(box);
+    await vi.waitFor(() => expect(rowFor('Overall job ceiling').textContent).toContain(LINE));
+    expect(box.value).toBe('300');
+    expect(rowFor('Checkpoint').textContent).not.toContain(LINE);
+    reloadMatches(inputFor);
   });
 });
-
