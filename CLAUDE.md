@@ -10,10 +10,11 @@
 - **Run before pushing:**
   - `pnpm vitest run`
   - `pnpm run check`
-  - `cargo test --manifest-path src-tauri/Cargo.toml`
+  - `cargo test --manifest-path src-tauri/Cargo.toml` (the full suite; if it cannot pass on your machine, run the tests for the modules you changed by filter, and CI's `rust-tests` is the proof for the full suite)
   - `bash scripts/ci-guards/run-guards.sh all`
 
   A run must exit 0, not only show passing tests.
+  A test that scans source files for a pattern (a guard test) must be run by name whenever you touch a file it reads.
 - **The PR body needs a literal issue reference** such as `Fixes #123` or `Part of #123`. A bare number or a URL does not count (`.github/workflows/issue-reference-check.yml`). Put `#NNN` in each commit message too: `.github/workflows/docs-issue-check.yml` flags commits that reach `main` without one when the push touches `docs/`.
 - **Style.** No em dashes. Oxford commas. Branches are named `feat/<issue>-<slug>`, or `fix/`, `chore/`, or `docs/` in place of `feat/`.
 - A maintainer merges. Nothing merges itself.
