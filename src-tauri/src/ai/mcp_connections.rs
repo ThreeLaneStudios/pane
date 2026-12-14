@@ -709,8 +709,12 @@ fn connection_detail_impl(
     // `needs_reauth` banner and screen 3's "Sign-in lasts until" line both
     // treat an absent date as "nothing to show," never as an error.
     if summary.auth_type == "oauth" {
-        summary.oauth_expires_at = crate::secrets::oauth_tokens_for_connection(conn, connection_id)?
-            .and_then(|blob| blob.expiry.render_date().map(|s| s.to_string()));
+        // #1011: one read serves both fields. Only a boolean about the
+        // refresh token leaves this function, never the token itself.
+        if let Some(blob) = crate::secrets::oauth_tokens_for_connection(conn, connection_id)? {
+            summary.oauth_expires_at = blob.expiry.render_date().map(|s| s.to_string());
+            summary.oauth_has_refresh_token = blob.refresh_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        }
     }
 
     let mut stmt = conn
@@ -5408,7 +5412,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(keychain_override)]
     fn connection_detail_impl_reports_no_refresh_token_for_an_api_key_connection() {
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
         crate::secrets::bind_secret_to_connection(&conn, "sec-1", "GitHub key", "c1", "https://api.github.com", "ghp_exampleexample1").unwrap();
