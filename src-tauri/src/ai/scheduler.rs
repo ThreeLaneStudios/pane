@@ -5687,6 +5687,18 @@ pub(crate) async fn wait_for_running_job_to_stop_on(
     poll_interval: std::time::Duration,
     timeout: std::time::Duration,
 ) -> Result<(), crate::ai::tools::JobActionFailure> {
+    wait_for_running_job_to_stop_with(job_id, db, poll_interval, timeout, crate::ai::chat::stop_turn).await
+}
+
+/// `wait_for_running_job_to_stop_on` with the stop call passed in, so a test
+/// can make it fail (#941).
+pub(crate) async fn wait_for_running_job_to_stop_with(
+    job_id: &str,
+    db: &DbState,
+    poll_interval: std::time::Duration,
+    timeout: std::time::Duration,
+    stop: impl Fn(String) -> Result<(), String>,
+) -> Result<(), crate::ai::tools::JobActionFailure> {
     use crate::ai::tools::{DbErrorClass, JobActionFailure};
     let read_row = || -> Result<(String, String), JobActionFailure> {
         let conn = db.0.lock().map_err(|e| JobActionFailure::Lock(e.to_string()))?;
@@ -5712,7 +5724,7 @@ pub(crate) async fn wait_for_running_job_to_stop_on(
     // #3132: every runtime now has a real cancel checkpoint via
     // `run_agent_loop`'s `CANCEL_FLAGS` consultation — set unconditionally,
     // same mechanism the interactive Stop button uses.
-    crate::ai::chat::stop_turn(session_id).map_err(JobActionFailure::Lock)?;
+    stop(session_id).map_err(JobActionFailure::Lock)?;
     eprintln!("[wait_for_running_job_to_stop] job_id={} cancel flag set", job_id);
 
     let deadline = std::time::Instant::now() + timeout;

@@ -23951,4 +23951,21 @@ mod job_action_failures_tests_941 {
             Err(JobActionFailure::NotFound)
         );
     }
+
+    /// 6. A failed stop call is logged as `stop_failed`, not `lock`, and the
+    /// panel still gets `failed`.
+    #[tokio::test]
+    async fn failed_stop_call_has_its_own_class_label() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        let running = seed(&db, "running");
+        let poll = std::time::Duration::from_millis(1);
+        let err = crate::ai::scheduler::wait_for_running_job_to_stop_with(&running, &db, poll, std::time::Duration::ZERO, |_| {
+            Err("stop failed".to_string())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.class_label(), "stop_failed");
+        assert_eq!(err.command_code(), "failed");
+    }
 }
