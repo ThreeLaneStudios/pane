@@ -422,17 +422,13 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_memory".to_string(),
-            description: "Search recalled facts, daily logs, and past conversations — for remembering something the user said before, or a past decision/preference.".to_string(),
+            description: "Search the user's notes, recalled facts, and past conversations, including conversations older than 30 days that Pane has archived. Use it to find something the user said before, or a past decision or preference. Results show a short preview only.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
                         "description": "Search query — keywords or phrases to find"
-                    },
-                    "deep": {
-                        "type": "boolean",
-                        "description": "When true, also search archived conversations (>30 days old). Use for questions about events more than a month ago."
                     }
                 },
                 "required": ["query"]
@@ -965,7 +961,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_project_chat".to_string(),
-            description: "Read a project's most recent chat messages — for what was discussed in it.".to_string(),
+            description: "Read a project's most recent chat messages, from live and archived chats, for what was discussed in it.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -4191,7 +4187,8 @@ fn execute_search_memory(params: &serde_json::Value, db: &DbState) -> Result<Str
     if query.is_empty() {
         return Err("query is required".to_string());
     }
-    let deep = params["deep"].as_bool().unwrap_or(false);
+    // #1002: the archive is always searched. A `deep` argument from an older
+    // prompt or another runtime is accepted and ignored.
 
     // Read configuration values (§5.15.6)
     let keyword_weight: f64 =
@@ -4361,8 +4358,9 @@ fn execute_search_memory(params: &serde_json::Value, db: &DbState) -> Result<Str
         }
     }
 
-    // Deep search: also search archived conversations (§5.14.3)
-    if deep {
+    // Archive search: always on, so conversations older than 30 days are found
+    // without the model asking for it (§5.14.3, #1002).
+    {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT a.role, a.content, a.created_at, fts.rank
              FROM chat_archive_fts fts
@@ -9555,6 +9553,31 @@ fn execute_read_project_chat(params: &serde_json::Value, db: &DbState) -> Result
         .map_err(|e| e.to_string())?
         .filter_map(|r| r.ok())
         .collect();
+
+    // #1002: when the live table has fewer than `limit` rows, fill the rest
+    // from the archive for the same project, newest first. The whole list is
+    // reversed below, so the archived rows land before the live ones in time
+    // order. Archived rows have lost their bookkeeping flags, so none filter.
+    if (messages.len() as i64) < limit {
+        let remaining = limit - messages.len() as i64;
+        let mut stmt_a = conn.prepare(
+            "SELECT role, content FROM chat_archive WHERE project_id = ?1 ORDER BY created_at DESC LIMIT ?2"
+        ).map_err(|e| e.to_string())?;
+        let archived: Vec<String> = stmt_a
+            .query_map(rusqlite::params![&project_id, remaining], |row| {
+                let role: String = row.get(0)?;
+                let content: String = row.get(1)?;
+                Ok(format!(
+                    "[archive/{}] {}",
+                    role,
+                    content.chars().take(500).collect::<String>()
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        messages.extend(archived);
+    }
 
     if messages.is_empty() {
         // Fallback to ai_chat_messages

@@ -1871,7 +1871,7 @@ For other system notes (Soul, Rules), use append_to_note normally when needed.
 
 25. NOTES AND TASKS ARE THE SAME — every note is also a task, with status (cabinet, todo, in_progress, review, done). For "see all notes"/"list everything", call list_notes with no status filter. Don't distinguish "notes" from "tasks" — same entity.
 
-26. SEARCH TOOLS — search_notes finds notes by title/content; search_memory recalls facts, daily logs, and past conversations (see its own description below for the deep:true 30-day cutoff); list_daily_logs lists past logs by date instead of guessing formats in search_notes.
+26. SEARCH TOOLS — search_notes finds notes by title/content; search_memory recalls facts, daily logs, and past conversations (it covers archived conversations too); list_daily_logs lists past logs by date instead of guessing formats in search_notes.
 
 27. CROSS-PROJECT AWARENESS — From Home, answer project questions from memory first: read_project_memory for known facts, list_notes for a project's notes, read_note for a specific note's content, read_project_chat for what was discussed — don't navigate away or open notes unless asked. read_note/read_project_memory/read_project_chat work for ANY project, not just the current one — reading is never project-scoped.
 

@@ -1201,7 +1201,7 @@ drift-correctness fix.**
   web search or web fetch only when the user asks for something from the web."* This
   loosens the read-tool gate rather than tightening one - the model now has standing
   permission to call Pane's own read-only tools without an explicit ask, which surfaces
-  more of the user's own history (e.g. `search_memory`'s `deep: true`, `read_project_chat`)
+  more of the user's own history (e.g. `search_memory`'s archive search, `read_project_chat`)
   than a narrowly-literal reading of the old rule 18 would have allowed - but adds a new
   restriction on `web_search`/`web_fetch` that did not exist before: those two tools may
   now be used only on an explicit user ask for web content, where previously no such
