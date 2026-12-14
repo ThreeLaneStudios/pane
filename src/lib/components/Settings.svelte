@@ -1742,60 +1742,80 @@
     abSaveRecord[key] = num;
     if (ceilingToSave !== null) abSaveRecord['job_ceiling_tool_calls'] = ceilingToSave;
 
-    // Save to DB
-    try {
-      await invoke('set_ai_setting', { key, value: String(num) });
-      if (ceilingToSave !== null) {
-        await invoke('set_ai_setting', { key: 'job_ceiling_tool_calls', value: String(ceilingToSave) });
-      }
-      abSaveFailed[key] = false;
-      if (ceilingToSave !== null) abSaveFailed['job_ceiling_tool_calls'] = false;
-      // Update saved ref for future reverts
-      if (key === 'max_tool_iterations') {
-        abMaxIterSaved = num;
-        abMaxIterSavedVisible = true;
-        setTimeout(() => { abMaxIterSavedVisible = false; }, 2000);
-        if (ceilingToSave !== null) {
-          abJobCeilingSaved = ceilingToSave;
+    // #941: after a save completes, the saved-value record and the flag follow
+    // what the database now holds, so a later failure cannot make the screen
+    // say something untrue about a number that was saved.
+    const markSaved = (k: string, v: number, showSaved: boolean) => {
+      abSaveFailed[k] = false;
+      if (k === 'max_tool_iterations') {
+        abMaxIterSaved = v;
+        if (showSaved) {
+          abMaxIterSavedVisible = true;
+          setTimeout(() => { abMaxIterSavedVisible = false; }, 2000);
         }
-      } else if (key === 'loop_timeout_seconds') {
-        abLoopTimeoutSaved = num;
-        abLoopTimeoutSavedVisible = true;
-        setTimeout(() => { abLoopTimeoutSavedVisible = false; }, 2000);
-      } else if (key === 'job_concurrency') {
-        abJobConcurrencySaved = num;
-        abJobConcurrencySavedVisible = true;
-        setTimeout(() => { abJobConcurrencySavedVisible = false; }, 2000);
+      } else if (k === 'loop_timeout_seconds') {
+        abLoopTimeoutSaved = v;
+        if (showSaved) {
+          abLoopTimeoutSavedVisible = true;
+          setTimeout(() => { abLoopTimeoutSavedVisible = false; }, 2000);
+        }
+      } else if (k === 'job_concurrency') {
+        abJobConcurrencySaved = v;
+        if (showSaved) {
+          abJobConcurrencySavedVisible = true;
+          setTimeout(() => { abJobConcurrencySavedVisible = false; }, 2000);
+        }
       } else {
-        abJobCeilingSaved = num;
-        abJobCeilingSavedVisible = true;
-        setTimeout(() => { abJobCeilingSavedVisible = false; }, 2000);
-      }
-    } catch (e) {
-      abSaveRecord[key] = previousRecord;
-      if (ceilingToSave !== null) abSaveRecord['job_ceiling_tool_calls'] = previousCeilingRecord;
-      console.warn('[AIBehavior] Failed to save', key, ':', e);
-      // #941: put each box back to its last saved number, but only if it still
-      // shows the number this save set. A different number means a newer value
-      // was typed meanwhile, and that box is left alone.
-      const restore = (k: string, failedNum: number) => {
-        if (k === 'max_tool_iterations') {
-          if (abMaxIter !== failedNum) return;
-          abMaxIter = abMaxIterSaved ?? abMaxIter;
-        } else if (k === 'loop_timeout_seconds') {
-          if (abLoopTimeout !== failedNum) return;
-          abLoopTimeout = abLoopTimeoutSaved ?? abLoopTimeout;
-        } else if (k === 'job_concurrency') {
-          if (abJobConcurrency !== failedNum) return;
-          abJobConcurrency = abJobConcurrencySaved ?? abJobConcurrency;
-        } else {
-          if (abJobCeiling !== failedNum) return;
-          abJobCeiling = abJobCeilingSaved ?? abJobCeiling;
+        abJobCeilingSaved = v;
+        if (showSaved) {
+          abJobCeilingSavedVisible = true;
+          setTimeout(() => { abJobCeilingSavedVisible = false; }, 2000);
         }
-        abSaveFailed[k] = true;
-      };
-      restore(key, num);
-      if (ceilingToSave !== null) restore('job_ceiling_tool_calls', ceilingToSave);
+      }
+    };
+    // #941: a box goes back only if it still shows the number this save set. A
+    // different number means a newer value was typed meanwhile, and that box is
+    // left alone.
+    const restore = (k: string, failedNum: number) => {
+      if (k === 'max_tool_iterations') {
+        if (abMaxIter !== failedNum) return;
+        abMaxIter = abMaxIterSaved ?? abMaxIter;
+      } else if (k === 'loop_timeout_seconds') {
+        if (abLoopTimeout !== failedNum) return;
+        abLoopTimeout = abLoopTimeoutSaved ?? abLoopTimeout;
+      } else if (k === 'job_concurrency') {
+        if (abJobConcurrency !== failedNum) return;
+        abJobConcurrency = abJobConcurrencySaved ?? abJobConcurrency;
+      } else {
+        if (abJobCeiling !== failedNum) return;
+        abJobCeiling = abJobCeilingSaved ?? abJobCeiling;
+      }
+      abSaveFailed[k] = true;
+    };
+
+    // Save to DB. When the checkpoint is raised above the ceiling, the ceiling
+    // is saved first: it only widens the allowed range, so if the second save
+    // fails the saved pair still has the ceiling at or above the checkpoint.
+    const saves: { k: string; v: number; show: boolean; prev: number | undefined }[] = [];
+    if (ceilingToSave !== null) {
+      saves.push({ k: 'job_ceiling_tool_calls', v: ceilingToSave, show: false, prev: previousCeilingRecord });
+    }
+    saves.push({ k: key, v: num, show: true, prev: previousRecord });
+    for (let i = 0; i < saves.length; i++) {
+      const s = saves[i];
+      try {
+        await invoke('set_ai_setting', { key: s.k, value: String(s.v) });
+        markSaved(s.k, s.v, s.show);
+      } catch (e) {
+        console.warn('[AIBehavior] Failed to save', s.k, ':', e);
+        // This save and any after it did not reach the database. Earlier ones did
+        // and keep their record and box.
+        for (const f of saves.slice(i)) {
+          abSaveRecord[f.k] = f.prev;
+          restore(f.k, f.v);
+        }
+        return;
+      }
     }
   }
 
