@@ -1157,16 +1157,14 @@ fn connect_error_for_http_error(e: &rmcp::transport::streamable_http_client::Str
 /// Sorts a transport error by type (#962). Walks the boxed error and its
 /// `source()` chain (the walk `rmcp` itself uses) to the first
 /// `StreamableHttpError<reqwest::Error>` and sorts that. `None` when nothing
-/// in the chain is a type Pane sorts. Reads no wording.
+/// in the chain is a type Pane sorts. Reads no wording. A bare authorization
+/// challenge is `is_authorization_required()`'s, which the callers check first.
 fn connect_error_for_transport(d: &rmcp::transport::DynamicTransportError) -> Option<ConnectError> {
-    use rmcp::transport::streamable_http_client::{AuthRequiredError, InsufficientScopeError, StreamableHttpError};
+    use rmcp::transport::streamable_http_client::StreamableHttpError;
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(d.error.as_ref());
     while let Some(err) = current {
         if let Some(http) = err.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
             return connect_error_for_http_error(http);
-        }
-        if err.is::<AuthRequiredError>() || err.is::<InsufficientScopeError>() {
-            return Some(ConnectError::KeyRejected);
         }
         current = err.source();
     }
