@@ -7715,9 +7715,20 @@ pub(crate) fn allowed_since_last_run_note(names: &[String]) -> Option<String> {
     ))
 }
 
-/// #940: stub for the red proof.
-fn job_run_statement(_kind: &str) -> &'static str {
-    ""
+/// #940: the model-only statement that a job turn is a background job run.
+/// Private on purpose: `chat.rs` must not be able to reference it.
+const JOB_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane started it from a saved job, so the last message is that job's saved brief, not a message typed in chat just now.";
+const WAKE_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane started it because one or more jobs from this chat finished. The last message holds their results, not a message typed in chat.";
+
+/// #940: the one place the statement is chosen. It depends on the job's kind
+/// only, never on the brief or any other text. It travels in the system
+/// message, so it is subject to the history-trimming limit in #989.
+fn job_run_statement(kind: &str) -> &'static str {
+    if kind == "wake" {
+        WAKE_RUN_STATEMENT_940
+    } else {
+        JOB_RUN_STATEMENT_940
+    }
 }
 
 /// Resolves dispatch config, records the brief into the job session, and
@@ -7893,6 +7904,10 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
             system_prompt.push_str(&directory);
         }
     }
+    // #940: tell the model this turn is a background job run. System message
+    // only: never stored as a chat row, never drawn, never in the brief.
+    system_prompt.push_str("\n\n");
+    system_prompt.push_str(job_run_statement(&job.kind));
     // Brief stays LAST — same position a freshly-typed user message
     // occupies interactively (design note carried from the cleanup-sprint
     // audit, §36.4.5).
