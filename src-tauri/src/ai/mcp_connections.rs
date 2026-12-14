@@ -8911,7 +8911,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
     async fn test_renews_once_on_a_401_and_connects() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
@@ -8931,7 +8932,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
     async fn test_a_refused_renewal_sets_needs_reauth_with_the_reason_line_and_keeps_it() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
@@ -8952,7 +8954,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
     async fn test_a_refused_renewal_with_an_expired_date_says_the_sign_in_ended() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
@@ -8970,7 +8973,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
     async fn test_a_renewal_that_cannot_reach_the_service_leaves_the_sign_in_alone() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
@@ -9000,7 +9004,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
     async fn test_a_second_401_after_a_good_renewal_is_final() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
@@ -9018,7 +9023,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
     async fn test_a_rejected_token_is_not_sent_again_by_test() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
@@ -9045,7 +9051,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
     async fn test_an_expired_stored_expiry_renews_before_the_first_request() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
@@ -9063,7 +9070,8 @@ mod tests {
     /// Test and a tool call both find the token past its date at the same
     /// moment: one token request between them, both send the new token.
     #[tokio::test]
-    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
     async fn test_test_and_a_tool_call_racing_use_one_renewal() {
         let _kc = KeychainGuard::set();
         let mut server = mockito::Server::new_async().await;
@@ -9138,7 +9146,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pane_test_root, keychain_override)]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
     async fn test_an_oauth_connection_never_stores_the_key_wording_on_test() {
         let _kc = KeychainGuard::set();
         for status in [200usize, 400, 401, 403, 503] {
