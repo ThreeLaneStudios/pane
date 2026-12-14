@@ -4259,12 +4259,14 @@ The budget is allocated by priority tier. Higher tiers are subtracted first; mes
 
 | Tier | Name | Source | Priority |
 |------|------|--------|----------|
-| T1 | System prompt | SOUL, IDENTITY, USER, TOOLS, AGENTS, memory | Highest - always included |
+| T1 | System prompt | SOUL, IDENTITY, USER, TOOLS, AGENTS, memory | Highest - always included. A leading `system` message is pinned: it is never trimmed (see below) |
 | T2 | Memory | Included in system prompt, logged separately | Informational (6,000 token estimate) |
 | T3 | Tools | Tool definitions JSON | Always included |
 | T4 | Compaction summary | Prior conversation summary (if present) | Included when present |
 | T5 | Spatial context | Current view/navigation state | Included when present |
 | T6 | Messages | Conversation history | Gets remaining budget |
+
+**Pinned system message (#989).** The prompt text travels to the provider as the leading `system` message of the message array, and T1, T4 (summary), and T5 (spatial) are all inside that one message. When the array starts with one or more `system` messages, the budget keeps them all, in order, at the front of the result, and reserves their real estimated size for them once. T1, T4, and T5 are then not charged again, because that text is already inside the pinned message. T3 (tools JSON) is still charged. The Settings, AI Health, Context Budget rows keep their meaning: T1 to T5 still show their own estimates, T6 and "Messages N / M included" count every message including the pinned one, and `tokens_demanded` is still the fixed tiers plus every message. When there is no leading `system` message, the budget is as before. *Code status:* the code does this. `apply_budget` splits off the leading run of `system` messages before it windows the rest. Both callers pass an array whose first message is the system message: `ai_chat_stream` (built by `build_messages_with_context`, with the summary inside it) and `prepare_job_dispatch`.
 
 **T2 note:** Memory tokens are already part of the system prompt (T1). T2 exists for budget visibility in the Health dashboard - it is NOT subtracted from remaining budget.
 
@@ -4275,14 +4277,14 @@ The budget is allocated by priority tier. Higher tiers are subtracted first; mes
 
 ### 27.4 Message Windowing
 
-Messages are included newest-first with a minimum guarantee of 12 messages (6 user-AI exchanges).
+Messages are included newest-first with a minimum guarantee of 12 messages (6 user-AI exchanges). A leading `system` message is not part of this window: it is pinned (§27.3), is not one of the 12, and is never scanned, so it can never be the message that gets dropped.
 
 **Trimming logic:**
 1. Scan messages from newest to oldest
 2. For each message: if within the first 12 messages OR total tokens still within budget, include it
 3. Otherwise, stop scanning
 
-**Minimum guarantee:** The 12-message minimum is enforced even if it causes the total to exceed the context window. This is intentional - the provider may reject the request, but the user always sees recent conversation context. The alternative (empty conversation) is worse.
+**Minimum guarantee:** The 12-message minimum counts the conversation messages after the pinned `system` message. It is enforced even if it causes the total to exceed the context window. This is intentional - the provider may reject the request, but the user always sees recent conversation context. The alternative (empty conversation) is worse.
 
 **Image handling:** Images within the last 10 messages are included with full token cost (~1,700 tokens per tile, 768×768 tile-based calculation). Older images are replaced with empty attachments (0 tokens). The 10-message retention boundary is currently hardcoded.
 
@@ -4356,6 +4358,7 @@ Window state is updated after every request regardless of stability — but only
 9. **OC-connected users do not set the window.** On the gateway-proxied (§29 primary) path the window is an OC-side fact; the override field is read-only ("Set in OpenClaw"). Only non-OC (§29 internal/direct) setups expose the override. (#1324)
 10. **The budget compaction trigger fires on demanded tokens vs window, not post-trim usage.** `tokens_demanded / context_window ≥ compaction_trigger_pct` (default 0.80), where `tokens_demanded` is the full untrimmed context estimate (fixed tiers + all history). Post-trim usage ≈ window by construction and must not be used. The latency trigger is independent and unchanged. (#1324)
 11. **Health-display state invalidates on provider save.** A successful primary-provider save (the codepath that writes `ai_settings.provider` and re-resolves `state.model`) MUST invalidate any frontend cache backing the AI Health → Context Budget → Model row, so that the displayed model matches the runtime-resolved value without requiring tab re-navigation or app restart. The cache today is the frontend `budgetStats` populated via `get_context_budget_stats` (§27.7); the rule is stated against the surface (the Health row), not the variable name. This is a UI display invariant, not a budget-calculation invariant - the budget itself is correct; the cache that feeds the visible row was previously stale after OC→OR→OC provider cycling. (#1448)
+12. **A leading `system` message is never trimmed.** On both the newest-first scan and the append-only branch (§27.6), every leading `system` message is kept, first, once, and its real size is reserved from the budget. If it alone is larger than the budget, it is still kept, the 12-message floor still applies, and the log gets a warning line with numbers only. (#989) *Code status:* the code does this (`apply_budget`).
 
 ---
 
