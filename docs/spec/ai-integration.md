@@ -21,12 +21,12 @@
 ---
 
 ## 4. AI Tool Layer
-> **Status:** BUILT - 33 tools implemented (create_note, edit_note, append_to_note, delete_note, move_note, create_project, create_folder, create_subtask, set_status, search_notes, search_memory, list_notes, navigate, navigate_home, navigate_all_projects, navigate_all_tasks, navigate_kanban, navigate_calendar, navigate_trash, show_view, set_filter, star_project, move_folder, list_daily_logs, list_folders, create_sheet, get_sheet_data, set_sheet_cells, add_sheet_row, add_sheet_column, add_sheet_rows, add_sheet_columns). `list_tasks` not implemented (use `list_notes` instead). `rename_note` handled via `edit_note`. pin_message DEPRECATED.
+> **Status:** BUILT - 45 tools implemented, among them (create_note, edit_note, append_to_note, delete_note, move_note, create_project, create_folder, create_subtask, set_status, search_notes, search_memory, read_chat_context, list_notes, navigate, navigate_home, navigate_all_projects, navigate_all_tasks, navigate_kanban, navigate_calendar, navigate_trash, show_view, set_filter, star_project, move_folder, list_daily_logs, list_folders, create_sheet, get_sheet_data, set_sheet_cells, add_sheet_row, add_sheet_column, add_sheet_rows, add_sheet_columns). `list_tasks` not implemented (use `list_notes` instead). `rename_note` handled via `edit_note`. pin_message DEPRECATED.
 
 The AI has full CRUD control over Pane. Every tool is a function the LLM can call via tool-use / function-calling. Each tool maps to a Tauri command on the backend.
 
 ### 4.1 Tool Definitions
-> **Status:** BUILT - 33 tools implemented. See tools.rs for current inventory.
+> **Status:** BUILT - 45 tools implemented. See tools.rs for current inventory. *Code status (#1002):* `read_chat_context` is a read tool (`ToolAccess::Read`) registered in `get_pane_tools` next to `search_memory`, so every runtime offered `search_memory` is offered it, and no other. `search_memory` takes an optional `scope` (`all` or `this_chat`).
 
 ---
 

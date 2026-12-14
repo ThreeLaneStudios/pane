@@ -422,16 +422,44 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_memory".to_string(),
-            description: "Search the user's notes, recalled facts, and past conversations, including conversations older than 30 days that Pane has archived. Use it to find something the user said before, or a past decision or preference. Results show a short preview only.".to_string(),
+            description: "Search the user's notes, recalled facts, and past conversations, including conversations older than 30 days that Pane has archived. Use it to find something the user said before, or a past decision or preference. Results show a short preview, a message id, and a chat id. To read the messages around a result, call read_chat_context with its message id.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
                         "description": "Search query — keywords or phrases to find"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "this_chat"],
+                        "description": "all (default) searches every chat. this_chat searches only the chat you are in now."
                     }
                 },
                 "required": ["query"]
+            }),
+            access: ToolAccess::Read,
+        },
+        ToolDef {
+            name: "read_chat_context".to_string(),
+            description: "Read the messages just before and after one stored chat message, from live or archived chats. Use the message id shown in a search_memory result.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "message_id": {
+                        "type": "string",
+                        "description": "The message id from a search_memory result"
+                    },
+                    "before": {
+                        "type": "integer",
+                        "description": "How many earlier messages to include (default 2, at most 10)"
+                    },
+                    "after": {
+                        "type": "integer",
+                        "description": "How many later messages to include (default 2, at most 10)"
+                    }
+                },
+                "required": ["message_id"]
             }),
             access: ToolAccess::Read,
         },
@@ -1926,7 +1954,8 @@ mod sheets_tool_schema_tests {
         // cancel_job, pause_job, resume_job), bringing the total to 42.
         // #3050 PR 5: +1 for spawn_job, bringing the total to 43.
         // #3161 PR 1: +1 for generate_image (§39.3), bringing the total to 44.
-        assert_eq!(tools.len(), 44, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image");
+        // #1002 (piece 4): +1 for read_chat_context, bringing the total to 45.
+        assert_eq!(tools.len(), 45, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context");
     }
 
     // Test 2: each of the 8 sheet ToolDefs has the exact name string used in dispatch.
@@ -4107,18 +4136,37 @@ struct MemorySearchResult {
     created_at: String, // Result timestamp for temporal boosting (§5.15.3)
 }
 
-// STUB (red commit): the shared result-line builder and the new tool.
+/// Longest preview a search result line shows, in characters.
+const MEMORY_PREVIEW_CHARS: usize = 200;
+/// `read_chat_context`: how many messages to return on each side when the
+/// caller does not say, and the most it may ask for.
+const CHAT_CONTEXT_DEFAULT: usize = 2;
+const CHAT_CONTEXT_MAX: usize = 10;
+/// `read_chat_context`: each returned message is cut at this many characters.
+const CHAT_CONTEXT_MESSAGE_CHARS: usize = 500;
+
+/// The one place a chat or archive search result is built (#1002). The
+/// keyword pass, the archive pass, and the semantic pass all call it, so the
+/// line is the same wherever a message is found and the dedupe by `display`
+/// still treats one message as one result. `source` is "chat" or "archive".
+/// A live row with no `thread_id` shows `chat=none`.
 fn memory_message_result(
     source: &str,
     role: &str,
     created_at: &str,
-    _id: &str,
-    _thread_id: Option<&str>,
+    id: &str,
+    thread_id: Option<&str>,
     content: &str,
     base_score: f64,
 ) -> MemorySearchResult {
+    let preview = if content.len() > MEMORY_PREVIEW_CHARS {
+        format!("{}...", content.chars().take(MEMORY_PREVIEW_CHARS).collect::<String>())
+    } else {
+        content.to_string()
+    };
+    let chat = thread_id.filter(|t| !t.is_empty()).unwrap_or("none");
     MemorySearchResult {
-        display: format!("[{}/{} @{}] {}", source, role, created_at, content),
+        display: format!("[{}/{} @{} id={} chat={}] {}", source, role, created_at, id, chat, preview),
         source: source.to_string(),
         base_score,
         content: content.to_string(),
@@ -4126,14 +4174,156 @@ fn memory_message_result(
     }
 }
 
+/// Adds a semantic hit unless the keyword passes already found the same result.
 fn push_unless_duplicate(all_results: &mut Vec<MemorySearchResult>, candidate: MemorySearchResult) {
     if !all_results.iter().any(|r| r.display == candidate.display) {
         all_results.push(candidate);
     }
 }
 
-fn execute_read_chat_context(_params: &serde_json::Value, _db: &DbState) -> Result<String, String> {
-    Err("read_chat_context is not built".to_string())
+/// The chat a tool call is running in: `context["sessionId"]`, the same key
+/// `execute_schedule_job` reads. `None` when absent, empty, or not text.
+fn current_chat_id(context: &Option<serde_json::Value>) -> Option<String> {
+    context
+        .as_ref()
+        .and_then(|c| c.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// Reads an optional whole-number count argument, clamped to 0..=max.
+/// Absent or null gives `default`; anything that is not a number is an error.
+fn read_count_arg(params: &serde_json::Value, key: &str, default: usize, max: usize) -> Result<usize, String> {
+    match params.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .or_else(|| v.as_f64().map(|f| f as i64))
+                .ok_or_else(|| format!("{} must be a whole number", key))?;
+            Ok(n.clamp(0, max as i64) as usize)
+        }
+    }
+}
+
+/// Cuts one message at `CHAT_CONTEXT_MESSAGE_CHARS` characters, with a marker.
+fn cut_chat_message(content: &str) -> String {
+    if content.chars().count() > CHAT_CONTEXT_MESSAGE_CHARS {
+        format!(
+            "{}... [cut at {} characters]",
+            content.chars().take(CHAT_CONTEXT_MESSAGE_CHARS).collect::<String>(),
+            CHAT_CONTEXT_MESSAGE_CHARS
+        )
+    } else {
+        content.to_string()
+    }
+}
+
+/// `read_chat_context(message_id, before, after)`: the messages just before and
+/// after one stored chat message, oldest first, from the live table and the
+/// archive together, all from the SAME chat (`thread_id`) as the given message.
+/// Read-only. Like `search_memory` it does not look at which project the chat
+/// belongs to or whether the chat is hidden. Bookkeeping rows in the live table
+/// (`synthetic`, `continued`, consent cards) are skipped, the same rule as
+/// `chat::is_model_context_row`; archive rows carry no such flags.
+fn execute_read_chat_context(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
+    eprintln!("[READ_CHAT_CONTEXT] called");
+    let message_id = params
+        .get("message_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or("message_id is required")?;
+    let before = read_count_arg(params, "before", CHAT_CONTEXT_DEFAULT, CHAT_CONTEXT_MAX)?;
+    let after = read_count_arg(params, "after", CHAT_CONTEXT_DEFAULT, CHAT_CONTEXT_MAX)?;
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+
+    // One row shape for both tables, with a position key (created_at, tier,
+    // rowid): tier 0 is the archive and 1 the live table, so on equal times an
+    // archived message sorts before a live one.
+    const BOTH: &str = "SELECT id, role, content, created_at, 0 AS tier, rowid AS rid, thread_id
+                        FROM chat_archive
+                        UNION ALL
+                        SELECT id, role, content, created_at, 1 AS tier, rowid AS rid, thread_id
+                        FROM chat_messages_local
+                        WHERE synthetic = 0 AND continued = 0 AND consent_request_id IS NULL";
+    type Row = (String, String, String, String, i64, i64);
+    let to_row = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+    };
+
+    let hit: Option<(Row, Option<String>)> = conn
+        .query_row(
+            &format!(
+                "SELECT id, role, content, created_at, tier, rid, thread_id FROM ({}) WHERE id = ?1 ORDER BY tier DESC LIMIT 1",
+                BOTH
+            ),
+            rusqlite::params![message_id],
+            |r| Ok((to_row(r)?, r.get::<_, Option<String>>(6)?)),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+        .map_err(|e| format!("read_chat_context: {}", e))?;
+    let Some((hit_row, thread_id)) = hit else {
+        eprintln!("[READ_CHAT_CONTEXT] result=not_found");
+        return Ok("No message with that id.".to_string());
+    };
+
+    let mut earlier: Vec<Row> = Vec::new();
+    let mut later: Vec<Row> = Vec::new();
+    // A message with no chat id has no known neighbours; only it is returned.
+    if let Some(thread) = thread_id.as_deref().filter(|t| !t.is_empty()) {
+        let window = |cmp: &str, order: &str, limit: usize| -> Result<Vec<Row>, String> {
+            let sql = format!(
+                "SELECT id, role, content, created_at, tier, rid FROM ({}) WHERE thread_id = ?1
+                 AND (created_at, tier, rid) {} (?2, ?3, ?4)
+                 ORDER BY created_at {o}, tier {o}, rid {o} LIMIT ?5",
+                BOTH,
+                cmp,
+                o = order
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| format!("read_chat_context: {}", e))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![thread, hit_row.3, hit_row.4, hit_row.5, limit as i64],
+                    to_row,
+                )
+                .map_err(|e| format!("read_chat_context: {}", e))?
+                .collect::<rusqlite::Result<Vec<Row>>>()
+                .map_err(|e| format!("read_chat_context: {}", e))?;
+            Ok(rows)
+        };
+        earlier = window("<", "DESC", before)?;
+        earlier.reverse();
+        later = window(">", "ASC", after)?;
+    }
+    eprintln!(
+        "[READ_CHAT_CONTEXT] result=found before={} after={}",
+        earlier.len(),
+        later.len()
+    );
+
+    let line = |marker: &str, row: &Row| -> String {
+        let source = if row.4 == 0 { "archive" } else { "chat" };
+        format!(
+            "{}[{}/{} @{} id={}] {}",
+            marker,
+            source,
+            row.1,
+            row.3,
+            row.0,
+            cut_chat_message(&row.2)
+        )
+    };
+    let mut lines: Vec<String> =
+        vec!["Messages in this chat, oldest first. The message you asked about is marked >>.".to_string()];
+    lines.extend(earlier.iter().map(|r| line("   ", r)));
+    lines.push(line(">> ", &hit_row));
+    lines.extend(later.iter().map(|r| line("   ", r)));
+    Ok(lines.join("\n"))
 }
 
 
@@ -4217,13 +4407,37 @@ fn execute_search_memory(params: &serde_json::Value, db: &DbState) -> Result<Str
 fn execute_search_memory_with_context(
     params: &serde_json::Value,
     db: &DbState,
-    _context: &Option<serde_json::Value>,
+    context: &Option<serde_json::Value>,
 ) -> Result<String, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let query = params["query"].as_str().ok_or("query is required")?;
     if query.is_empty() {
         return Err("query is required".to_string());
     }
+    // #1002 (piece 4): `scope` is "all" (default) or "this_chat". `this_chat`
+    // limits the search to the chat in `context["sessionId"]`: only that chat's
+    // live and archived messages are searched, and notes and facts are not
+    // (the tool says it "searches only the chat you are in now"). With no
+    // current chat it answers with a fixed line; it never falls back to "all".
+    let this_chat: Option<String> = match params.get("scope") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some("all") => None,
+            Some("this_chat") => match current_chat_id(context) {
+                Some(id) => Some(id),
+                None => {
+                    eprintln!("[SEARCH_MEMORY] scope=this_chat current_chat=none");
+                    return Ok("No current chat to search.".to_string());
+                }
+            },
+            _ => return Err("scope must be \"all\" or \"this_chat\"".to_string()),
+        },
+    };
+    let search_all = this_chat.is_none();
+    eprintln!(
+        "[SEARCH_MEMORY] scope={}",
+        if search_all { "all" } else { "this_chat" }
+    );
     // #1002: the archive is always searched. A `deep` argument from an older
     // prompt or another runtime is accepted and ignored.
 
@@ -4285,7 +4499,8 @@ fn execute_search_memory_with_context(
     let mut all_results: Vec<MemorySearchResult> = Vec::new();
 
     // Search notes
-    if let Ok(mut stmt) = conn.prepare(
+    if search_all {
+     if let Ok(mut stmt) = conn.prepare(
         "SELECT n.id, n.title, n.status, n.content_preview, n.created_at, fts.rank
          FROM notes_fts fts
          JOIN notes n ON n.rowid = fts.rowid
@@ -4316,11 +4531,13 @@ fn execute_search_memory_with_context(
                 all_results.push(r);
             }
         }
+     }
     }
 
     // Search ai_memory
     let mut memory_ids_to_touch: Vec<String> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
+    if search_all {
+     if let Ok(mut stmt) = conn.prepare(
         "SELECT m.id, m.fact, m.category, m.created_at, fts.rank
          FROM ai_memory_fts fts
          JOIN ai_memory m ON m.rowid = fts.rowid
@@ -4353,6 +4570,7 @@ fn execute_search_memory_with_context(
                 });
             }
         }
+     }
     }
     // Update last_referenced for matched memory results
     for mid in &memory_ids_to_touch {
@@ -4363,31 +4581,23 @@ fn execute_search_memory_with_context(
         .ok();
     }
 
-    // Search chat transcripts
+    // Search chat transcripts. `?3` is the current chat id under `this_chat`,
+    // NULL otherwise (no filter).
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT c.role, c.content, c.created_at, fts.rank
+        "SELECT c.id, c.thread_id, c.role, c.content, c.created_at, fts.rank
          FROM chat_fts fts
          JOIN chat_messages_local c ON c.rowid = fts.rowid
-         WHERE chat_fts MATCH ?1
+         WHERE chat_fts MATCH ?1 AND (?3 IS NULL OR c.thread_id = ?3)
          ORDER BY fts.rank LIMIT ?2",
     ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![&sanitized, limit], |row| {
-            let role: String = row.get(0)?;
-            let content: String = row.get(1)?;
-            let created_at: String = row.get(2)?;
-            let rank: f64 = row.get(3)?;
-            let preview = if content.len() > 200 {
-                format!("{}...", content.chars().take(200).collect::<String>())
-            } else {
-                content.clone()
-            };
-            Ok(MemorySearchResult {
-                display: format!("[chat/{} @{}] {}", role, created_at, preview),
-                source: "chat".to_string(),
-                base_score: rank,
-                content: content.clone(),
-                created_at,
-            })
+        if let Ok(rows) = stmt.query_map(rusqlite::params![&sanitized, limit, &this_chat], |row| {
+            let id: String = row.get(0)?;
+            let thread_id: Option<String> = row.get(1)?;
+            let role: String = row.get(2)?;
+            let content: String = row.get(3)?;
+            let created_at: String = row.get(4)?;
+            let rank: f64 = row.get(5)?;
+            Ok(memory_message_result("chat", &role, &created_at, &id, thread_id.as_deref(), &content, rank))
         }) {
             for r in rows.flatten() {
                 all_results.push(r);
@@ -4399,29 +4609,20 @@ fn execute_search_memory_with_context(
     // without the model asking for it (§5.14.3, #1002).
     {
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT a.role, a.content, a.created_at, fts.rank
+            "SELECT a.id, a.thread_id, a.role, a.content, a.created_at, fts.rank
              FROM chat_archive_fts fts
              JOIN chat_archive a ON a.rowid = fts.rowid
-             WHERE chat_archive_fts MATCH ?1
+             WHERE chat_archive_fts MATCH ?1 AND (?3 IS NULL OR a.thread_id = ?3)
              ORDER BY fts.rank LIMIT ?2",
         ) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![&sanitized, limit], |row| {
-                let role: String = row.get(0)?;
-                let content: String = row.get(1)?;
-                let created_at: String = row.get(2)?;
-                let rank: f64 = row.get(3)?;
-                let preview = if content.len() > 200 {
-                    format!("{}...", content.chars().take(200).collect::<String>())
-                } else {
-                    content.clone()
-                };
-                Ok(MemorySearchResult {
-                    display: format!("[archive/{} @{}] {}", role, created_at, preview),
-                    source: "archive".to_string(),
-                    base_score: rank,
-                    content: content.clone(),
-                    created_at,
-                })
+            if let Ok(rows) = stmt.query_map(rusqlite::params![&sanitized, limit, &this_chat], |row| {
+                let id: String = row.get(0)?;
+                let thread_id: Option<String> = row.get(1)?;
+                let role: String = row.get(2)?;
+                let content: String = row.get(3)?;
+                let created_at: String = row.get(4)?;
+                let rank: f64 = row.get(5)?;
+                Ok(memory_message_result("archive", &role, &created_at, &id, thread_id.as_deref(), &content, rank))
             }) {
                 for r in rows.flatten() {
                     all_results.push(r);
@@ -4481,6 +4682,8 @@ fn execute_search_memory_with_context(
                             // Merge semantic results — add items not already in FTS results
                             for (id, source, sim) in &semantic_results {
                                 let result = match source.as_str() {
+                            // `this_chat` searches only the current chat's messages.
+                            "note" | "memory" if !search_all => None,
                             "note" => {
                                 conn.query_row(
                                     "SELECT title, status, content_preview, created_at FROM notes WHERE id = ?1",
@@ -4528,24 +4731,23 @@ fn execute_search_memory_with_context(
                             }
                             "chat" => {
                                 conn.query_row(
-                                    "SELECT role, content, created_at FROM chat_messages_local WHERE id = ?1",
-                                    rusqlite::params![id],
+                                    "SELECT role, content, created_at, thread_id FROM chat_messages_local
+                                     WHERE id = ?1 AND (?2 IS NULL OR thread_id = ?2)",
+                                    rusqlite::params![id, &this_chat],
                                     |row| {
                                         let role: String = row.get(0)?;
                                         let content: String = row.get(1)?;
                                         let created_at: String = row.get(2)?;
-                                        let preview = if content.len() > 200 {
-                                            format!("{}...", content.chars().take(200).collect::<String>())
-                                        } else {
-                                            content.clone()
-                                        };
-                                        Ok(MemorySearchResult {
-                                            display: format!("[chat/{} @{}] {}", role, created_at, preview),
-                                            source: "chat".to_string(),
-                                            base_score: *sim as f64,
-                                            content,
-                                            created_at,
-                                        })
+                                        let thread_id: Option<String> = row.get(3)?;
+                                        Ok(memory_message_result(
+                                            "chat",
+                                            &role,
+                                            &created_at,
+                                            id,
+                                            thread_id.as_deref(),
+                                            &content,
+                                            *sim as f64,
+                                        ))
                                     },
                                 ).ok()
                             }
@@ -4553,13 +4755,8 @@ fn execute_search_memory_with_context(
                         };
 
                                 if let Some(search_result) = result {
-                                    // Check if already in FTS results (by display text)
-                                    let already_found = all_results
-                                        .iter()
-                                        .any(|r| r.display == search_result.display);
-                                    if !already_found {
-                                        all_results.push(search_result);
-                                    }
+                                    // Skipped when the keyword passes already found it (same display line).
+                                    push_unless_duplicate(&mut all_results, search_result);
                                 }
                             }
                             let merged = all_results.len() - before_merge;
@@ -13449,7 +13646,8 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
         "set_status" => execute_set_status(params, db, Some(app)),
         "set_priority" => execute_set_priority(params, db),
         "search_notes" => execute_search_notes(params, db),
-        "search_memory" => execute_search_memory(params, db),
+        "search_memory" => execute_search_memory_with_context(params, db, context),
+        "read_chat_context" => execute_read_chat_context(params, db),
         "list_notes" => execute_list_notes(params, db),
         "create_subtask" => execute_create_subtask(params, db),
         "delete_note" => execute_delete_note(params, db),
@@ -24199,7 +24397,7 @@ mod tests_1002_look_back_both_tables {
         let s = tool("search_memory");
         assert_eq!(
             s.description,
-            "Search the user's notes, recalled facts, and past conversations, including conversations older than 30 days that Pane has archived. Use it to find something the user said before, or a past decision or preference. Results show a short preview only."
+            "Search the user's notes, recalled facts, and past conversations, including conversations older than 30 days that Pane has archived. Use it to find something the user said before, or a past decision or preference. Results show a short preview, a message id, and a chat id. To read the messages around a result, call read_chat_context with its message id."
         );
         assert_eq!(
             s.parameters["properties"]["query"]["description"],
