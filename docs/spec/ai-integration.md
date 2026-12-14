@@ -2288,7 +2288,6 @@ A 4xx response from the gateway is classified `gateway_provider_error`:
 
 1. **The listener itself isn't registered yet.** A caller that does `await invoke('ai_chat_stream', ...)` and only then `await listen('ai-stream-chunk', ...)` has a real gap between the two: `invoke()`'s own IPC round-trip can complete, and the spawned agent loop's reply can arrive and fire its event, before the `listen()` call has even been issued. Fix: register the listener **first**, every time, via the shared `streamOnce()` primitive (`src/lib/streamOnce.ts`). Any event that arrives before `invoke()` resolves — and therefore before the real stream id is even known — is buffered in arrival order and replayed through the same handler once the id is known. Used by:
    - `src/lib/onboarding/seedGeneration.ts`'s `streamAndCollect` (90s timeout, unchanged)
-   - `src/lib/chat-memory.ts`'s `runCompaction` (30s timeout, unchanged)
 2. **The listener is already live, but the per-stream routing entry isn't.** `StreamManager` (`src/lib/services/streamManager.ts`) registers its single, long-lived `ai-stream-chunk` listener once, at `init()` (component mount) — this listener is never late. But `ChatSidebar.svelte` only creates that stream's entry in `StreamManager`'s per-thread dispatch table via `startStream()`, called **after** its own `invoke('ai_chat_stream', ...)` resolves with the real id. An event for that id arriving before `startStream()` runs finds no matching entry. Fix, applied in place (this architecture's one-shot-promise-per-call shape doesn't fit `streamOnce()`): `StreamManager.dispatchEvent()` buffers an unmatched event by its own `stream_id` (keyed map, capped like the existing `deadStreams` set) instead of dropping it; `startStream()` drains and replays any buffered events for the id it just claimed, in order, the moment its entry exists. An id that is explicitly cancelled (`cancel()`) is marked dead (same mechanism a natural done/error completion already uses) rather than left eligible for buffering — a cancelled id is never claimed again, so any further event for it is dropped exactly as before this fix, not retained.
 
 **Both existing timeouts are unchanged.** This fix is entirely about not losing an event that already arrived — not about how long a caller waits for one that hasn't.
@@ -4473,6 +4472,21 @@ When a long chat is summarised again, the new summary is built from the previous
 - **Not changed here.** The trigger estimate that decides when to summarise (`15_000 + 500 * rows`, in both callers) is unchanged. The checkpoint caller in the tool loop passes no registry window, so it can resolve a smaller window than the chat caller for the same chat; both use the same limits function.
 
 *Code status:* the code does this. `maybe_compact_thread` loads the latest summary, builds the request in `build_summary_prompt`, takes rows in `rows_within_cap`, cuts one message in `cap_message_content`, clips the reply in `clip_to_last_sentence`, and calls the model through `call_ai_no_stream_capped`. The limits come from `compaction_limits` in `context_budget.rs`.
+
+### 27.13 Compaction trigger estimate
+> **Issue:** #1001. Part of #989.
+
+The trigger that decides when to summarise a chat compares an estimate of what would be sent with the resolved window. The estimate counts only what the model would be sent, in tokens. This replaces the earlier figure of a fixed reserve plus 500 tokens for every stored row, which kept counting rows that a summary had already replaced.
+
+- **What counts.** The fixed reserve of 15,000 tokens for the system prompt, memory, and tool definitions, plus the current summary (the newest row in `compaction_summaries`), plus every stored row after that summary's cutoff that may be read into a model's context, plus the unsaved messages of the current turn.
+- **Rows.** The cutoff is the stored rowid when the newest summary has one, else the legacy `created_at`, else none (every row counts). Bookkeeping rows (`synthetic`, `continued`) and consent card rows never count, by the same rule that keeps them out of a prompt.
+- **Unsaved messages.** A message with no stored id and a role other than system counts: the new user message, and in the tool loop the assistant and tool messages that exist only in memory. A message that has an id is already a stored row and is not counted twice. The system message is covered by the reserve.
+- **Tokens.** Characters become tokens with the model's characters-per-token ratio, the same estimate the context budget uses.
+- **One function.** `ai_chat_stream` and the checkpoint in the tool loop both ask the same function, so the two cannot drift apart.
+- **After a summary.** The estimate falls to the reserve plus the summary plus the rows added since. The chat stays under the line until it has really grown, and a chat whose unsummarised rows are still over the line is summarised again in the next round, as the input cap in section 27.12 intends.
+- **Not changed.** The latency trigger, the 25-row minimum, the newest 20 rows kept, the reserve figure, and the `compaction_trigger_pct` setting are as before. `tokens_demanded` on the context budget result stays a display figure: it is produced after compaction, and compaction changes what that pass sees, so using it would be a timing loop. Image and attachment tokens are not counted.
+
+*Code status:* the code does this. `compaction_demand_estimate` builds the figure and `compact_if_needed` is called by both `ai_chat_stream` and the `run_agent_loop` checkpoint.
 
 ---
 

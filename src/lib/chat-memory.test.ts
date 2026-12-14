@@ -1,106 +1,59 @@
 /**
- * #577 — start-then-listen race self-test for `runCompaction`.
+ * #1002 piece 1: the old sidebar chat summariser is gone.
  *
- * `runCompaction` (and the shared `streamOnce` primitive it's built on,
- * #577) must not lose a compaction summary that completes with zero added
- * delay, the same way `seedGeneration.ts`'s `streamAndCollect` could before
- * this fix. See docs/spec/ai-integration.md §4A.2.6 for the full invariant
- * this locks.
+ * T1 (source scan): `chat-memory.ts` no longer holds the summariser or the
+ * delete path. T4 (keep-test, passes before and after the deletion):
+ * `getMemoryContext` is what the sidebar still uses, so its contract is
+ * pinned here.
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
-const { invokeMock, listenMock } = vi.hoisted(() => ({
-  invokeMock: vi.fn(),
-  listenMock: vi.fn(),
-}));
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
-vi.mock('@tauri-apps/api/core', () => ({
-  invoke: invokeMock,
-}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
-vi.mock('@tauri-apps/api/event', () => ({
-  listen: listenMock,
-}));
+import { getMemoryContext } from './chat-memory';
 
-import { runCompaction } from './chat-memory';
-
-// 25 user/assistant messages: `runCompaction` only summarizes when
-// `allMessages.length - KEEP_LAST (20) >= 5`.
-function manyMessages(): Array<{ role: string; content: string }> {
-  const msgs: Array<{ role: string; content: string }> = [];
-  for (let i = 0; i < 25; i++) {
-    msgs.push({ role: i % 2 === 0 ? 'user' : 'assistant', content: `message ${i}` });
-  }
-  return msgs;
-}
-
-const VALID_SUMMARY = 'A synthesized conversation summary long enough to pass the fifty-character safety guard.';
-
-describe('#577 — runCompaction: an immediate reply is not lost', () => {
-  beforeEach(() => {
-    invokeMock.mockReset();
-    listenMock.mockReset();
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it(
-    'resolves with the full summary when ai_chat_stream\'s reply completes with zero added delay',
-    async () => {
-      // Same race shape as seedGeneration.test.ts's #577 self-test: the
-      // `done` event is delivered to whichever `ai-stream-chunk`
-      // subscribers are ALREADY registered the instant the backend call
-      // would have finished — reproducing chat.rs's spawn-then-return
-      // (never awaited) racing against a zero-delay mock reply. Pre-fix
-      // (invoke-then-listen), nobody is registered yet and the event is
-      // lost; post-fix (`streamOnce`, listen-then-invoke), it's caught.
-      let liveHandlers: Array<(event: any) => void> = [];
-      listenMock.mockImplementation(async (_eventName: string, cb: (event: any) => void) => {
-        liveHandlers.push(cb);
-        return () => {
-          liveHandlers = liveHandlers.filter((h) => h !== cb);
-        };
-      });
-      invokeMock.mockImplementation(async (cmd: string) => {
-        if (cmd === 'ai_chat_stream') {
-          const streamId = 'compaction-race-stream-1';
-          for (const h of liveHandlers) {
-            h({ payload: { id: streamId, done: true, fullText: VALID_SUMMARY } });
-          }
-          return streamId;
-        }
-        // save_chat_memory / delete_old_chat_messages / get_chat_message_count
-        return undefined;
-      });
-
-      const result = await runCompaction('thread-1', 'proj-1', manyMessages());
-      expect(result).toBe(VALID_SUMMARY);
-
-      // Side effects ran: the summary was persisted and old messages pruned.
-      expect(invokeMock).toHaveBeenCalledWith('save_chat_memory', expect.objectContaining({
-        content: VALID_SUMMARY,
-      }));
-      expect(invokeMock).toHaveBeenCalledWith('delete_old_chat_messages', expect.anything());
-    },
-    2000,
-  );
-
-  it('returns null (not a hang) when ai_chat_stream invoke itself fails', async () => {
-    listenMock.mockImplementation(async () => () => {});
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'ai_chat_stream') throw new Error('backend exploded');
-      return undefined;
+describe('#1002 T1: chat-memory.ts holds no summariser and no delete path', () => {
+  const source = readFileSync(resolve(__dirname, 'chat-memory.ts'), 'utf8');
+  // Needles are built by concatenation so a repo-wide search for the old
+  // names does not match this test file.
+  const dead = [
+    'run' + 'Compaction',
+    'should' + 'Compact',
+    'delete' + 'OldMessages',
+    'delete_old' + '_chat_messages',
+    'save_chat' + '_memory',
+    'get_chat_message' + '_count',
+  ];
+  for (const needle of dead) {
+    it(`does not mention ${needle}`, () => {
+      expect(source).not.toContain(needle);
     });
+  }
+});
 
-    const result = await runCompaction('thread-1', 'proj-1', manyMessages());
+describe('#1002 T4 (keep-test): getMemoryContext still reads get_chat_memory', () => {
+  beforeEach(() => invokeMock.mockReset());
+
+  it('passes projectId null for undefined and returns null for an empty result', async () => {
+    invokeMock.mockResolvedValue(null);
+    const result = await getMemoryContext(undefined);
+    expect(invokeMock).toHaveBeenCalledWith('get_chat_memory', { projectId: null });
     expect(result).toBeNull();
   });
 
-  it('returns null without summarizing when there are fewer than 5 old messages', async () => {
-    const result = await runCompaction('thread-1', 'proj-1', manyMessages().slice(0, 21));
-    expect(result).toBeNull();
-    expect(invokeMock).not.toHaveBeenCalled();
+  it('returns the stored text and passes the project id through', async () => {
+    invokeMock.mockResolvedValue('a stored summary');
+    const result = await getMemoryContext('proj-1');
+    expect(invokeMock).toHaveBeenCalledWith('get_chat_memory', { projectId: 'proj-1' });
+    expect(result).toBe('a stored summary');
+  });
+
+  it('turns an empty string into null', async () => {
+    invokeMock.mockResolvedValue('');
+    expect(await getMemoryContext('proj-1')).toBeNull();
   });
 });
