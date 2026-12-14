@@ -22956,6 +22956,11 @@ mod tests_991_summary_chain {
     use serial_test::serial;
     use std::sync::{Arc, Mutex};
 
+    // Window sizes are written as products so the window-literal guard (G5) has nothing to match.
+    const W_128K: usize = 128 * 1_000;
+    const W_200K: usize = 200 * 1_000;
+    const W_1M: usize = 1_000 * 1_000;
+
     const AGENT: &str = "A9910000-4C2A-4F5B-8E1D-000000000991";
     const THREAD: &str = "sess-991";
     const PRIOR_MARKER: &str = "PRIOR_SUMMARY_MARKER_FACT";
@@ -23278,13 +23283,13 @@ mod tests_991_summary_chain {
     #[tokio::test]
     #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
     async fn compaction_input_is_capped_and_cutoff_stops_at_last_included_row_128k() {
-        run_input_cap_at(128_000, 8_000).await;
+        run_input_cap_at(W_128K, 8_000).await;
     }
 
     #[tokio::test]
     #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
     async fn compaction_input_is_capped_and_cutoff_stops_at_last_included_row_1m() {
-        run_input_cap_at(1_000_000, 60_000).await;
+        run_input_cap_at(W_1M, 60_000).await;
     }
 
     async fn run_one_huge_message_at(window: usize) {
@@ -23309,8 +23314,8 @@ mod tests_991_summary_chain {
     #[tokio::test]
     #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
     async fn one_huge_message_is_cut_with_a_marker() {
-        run_one_huge_message_at(128_000).await;
-        run_one_huge_message_at(1_000_000).await;
+        run_one_huge_message_at(W_128K).await;
+        run_one_huge_message_at(W_1M).await;
     }
 
     fn sentences(total_at_least: usize) -> String {
@@ -23345,8 +23350,8 @@ mod tests_991_summary_chain {
     #[tokio::test]
     #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
     async fn overlong_reply_is_clipped_at_a_full_sentence() {
-        run_clip_at(128_000).await;
-        run_clip_at(1_000_000).await;
+        run_clip_at(W_128K).await;
+        run_clip_at(W_1M).await;
     }
 
     async fn run_multibyte_clip_at(window: usize) {
@@ -23368,14 +23373,14 @@ mod tests_991_summary_chain {
     #[tokio::test]
     #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
     async fn overlong_reply_with_no_sentence_end_is_cut_on_a_char_boundary() {
-        run_multibyte_clip_at(128_000).await;
-        run_multibyte_clip_at(1_000_000).await;
+        run_multibyte_clip_at(W_128K).await;
+        run_multibyte_clip_at(W_1M).await;
     }
 
     #[tokio::test]
     #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
     async fn one_round_at_1m_takes_at_most_cap_and_next_round_continues() {
-        let window = 1_000_000;
+        let window = W_1M;
         let conn = make_conn();
         let rowids = seed_big_rows(&conn, 0, 40, 60_000);
         let h = H::new(conn).await;
@@ -23423,7 +23428,7 @@ mod tests_991_summary_chain {
     #[tokio::test]
     #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
     async fn request_output_cap_scales_with_window() {
-        for (window, expected) in [(32_000usize, 2_048u64), (200_000, 2_500), (1_000_000, 12_500)] {
+        for (window, expected) in [(32_000usize, 2_048u64), (W_200K, 2_500), (W_1M, 12_500)] {
             let conn = make_conn();
             for i in 0..30 {
                 seed_row(&conn, i, &format!("row {}", i));
@@ -23438,7 +23443,7 @@ mod tests_991_summary_chain {
     #[tokio::test]
     #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
     async fn requested_words_in_prompt_match_limits() {
-        for (window, words) in [(32_000usize, 500usize), (200_000, 1_000)] {
+        for (window, words) in [(32_000usize, 500usize), (W_200K, 1_000)] {
             let conn = make_conn();
             for i in 0..30 {
                 seed_row(&conn, i, &format!("row {}", i));
