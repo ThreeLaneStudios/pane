@@ -5724,7 +5724,7 @@ pub(crate) async fn wait_for_running_job_to_stop_with(
     // #3132: every runtime now has a real cancel checkpoint via
     // `run_agent_loop`'s `CANCEL_FLAGS` consultation — set unconditionally,
     // same mechanism the interactive Stop button uses.
-    stop(session_id).map_err(JobActionFailure::Lock)?;
+    stop(session_id).map_err(JobActionFailure::StopFailed)?;
     eprintln!("[wait_for_running_job_to_stop] job_id={} cancel flag set", job_id);
 
     let deadline = std::time::Instant::now() + timeout;

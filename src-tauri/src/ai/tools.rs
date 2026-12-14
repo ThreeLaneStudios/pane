@@ -11419,7 +11419,7 @@ pub(crate) fn execute_cancel_job(params: &serde_json::Value, db: &DbState) -> Re
     // #941: the work is typed (`JobActionFailure`); the text the model gets is
     // built here from the type, word for word as before.
     cancel_job_work(job_id, db).map(|_| "ok".to_string()).map_err(|f| match f {
-        JobActionFailure::Lock(text) => text,
+        JobActionFailure::Lock(text) | JobActionFailure::StopFailed(text) => text,
         JobActionFailure::Database(_, text) => format!("cancel_job failed: {}", text),
         JobActionFailure::StillRunning => format!("Job {} is running — stop it first.", job_id),
         JobActionFailure::NotFound | JobActionFailure::WrongState => format!("Job not found: {}", job_id),
@@ -11477,7 +11477,7 @@ fn cancel_job_work(job_id: &str, db: &DbState) -> Result<(), JobActionFailure> {
 fn execute_pause_job(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
     let job_id = params.get("job_id").and_then(|v| v.as_str()).ok_or_else(|| "job_id required".to_string())?;
     pause_job_work(job_id, db).map(|_| "ok".to_string()).map_err(|f| match f {
-        JobActionFailure::Lock(text) => text,
+        JobActionFailure::Lock(text) | JobActionFailure::StopFailed(text) => text,
         JobActionFailure::Database(_, text) => format!("pause_job failed: {}", text),
         JobActionFailure::NotFound => format!("Job not found: {}", job_id),
         JobActionFailure::WrongState | JobActionFailure::StillRunning => format!(
@@ -11512,7 +11512,7 @@ fn pause_job_work(job_id: &str, db: &DbState) -> Result<(), JobActionFailure> {
 fn execute_resume_job(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
     let job_id = params.get("job_id").and_then(|v| v.as_str()).ok_or_else(|| "job_id required".to_string())?;
     resume_job_work(job_id, db).map(|_| "ok".to_string()).map_err(|f| match f {
-        JobActionFailure::Lock(text) => text,
+        JobActionFailure::Lock(text) | JobActionFailure::StopFailed(text) => text,
         JobActionFailure::Database(_, text) => format!("resume_job failed: {}", text),
         JobActionFailure::NotFound => format!("Job not found: {}", job_id),
         JobActionFailure::WrongState | JobActionFailure::StillRunning => format!("Job {} is not paused — cannot resume.", job_id),
@@ -11601,6 +11601,8 @@ pub(crate) enum JobActionFailure {
     StillRunning,
     Database(DbErrorClass, String),
     Lock(String),
+    /// The call that sets a running job's stop flag failed (not a database lock).
+    StopFailed(String),
 }
 
 impl JobActionFailure {
@@ -11613,6 +11615,7 @@ impl JobActionFailure {
             JobActionFailure::Database(DbErrorClass::Constraint, _) => "constraint",
             JobActionFailure::Database(_, _) => "database",
             JobActionFailure::Lock(_) => "lock",
+            JobActionFailure::StopFailed(_) => "stop_failed",
         }
     }
 
@@ -23785,6 +23788,7 @@ mod job_action_failures_tests_941 {
             (JobActionFailure::Database(DbErrorClass::Busy, "x".into()), "database", "failed"),
             (JobActionFailure::Database(DbErrorClass::Other, "x".into()), "database", "failed"),
             (JobActionFailure::Lock("x".into()), "lock", "failed"),
+            (JobActionFailure::StopFailed("x".into()), "stop_failed", "failed"),
         ];
         for (failure, label, code) in cases {
             assert_eq!((failure.class_label(), failure.command_code()), (label, code), "{:?}", failure);
