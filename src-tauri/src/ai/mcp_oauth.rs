@@ -2375,6 +2375,54 @@ pub(crate) fn refresh_failure_connect_error<R: tauri::Runtime>(
     }
 }
 
+/// #1011: what `run_with_one_renewal` hands back to Test.
+pub(crate) enum RenewalOutcome<T> {
+    /// The attempt ran. `bearer` is the token the final attempt sent.
+    Finished { result: Result<T, mcp_transport::ConnectError>, bearer: Option<String> },
+    /// The service refused the renewal (or the fresh token). The failure
+    /// writer already stored the reason and raised the bell.
+    RenewalRefused,
+    /// The saved sign-in could not be read back.
+    SignInUnreadable,
+}
+
+/// #1011: STUB, replaced by the real log builder in the fix commit.
+pub(crate) fn renewal_start_log_line(_connection_id: &str, _trigger: &'static str) -> String {
+    String::new()
+}
+
+/// #1011: STUB, replaced by the real log builder in the fix commit.
+pub(crate) fn renewal_result_log_line(_connection_id: &str, _result: &Result<RefreshOutcome, RefreshFailure>) -> String {
+    String::new()
+}
+
+/// #1011: STUB, replaced by the real renewal in the fix commit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_with_one_renewal<R, T, F, Fut>(
+    _app: &tauri::AppHandle<R>,
+    db: &crate::database::DbState,
+    _refresh_state: &OAuthRefreshState,
+    connection_id: &str,
+    _connection_name: &str,
+    _token_client: Option<reqwest::Client>,
+    mut attempt: F,
+) -> RenewalOutcome<T>
+where
+    R: tauri::Runtime,
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, mcp_transport::ConnectError>>,
+{
+    let bearer = {
+        let Ok(conn) = db.0.lock() else { return RenewalOutcome::SignInUnreadable };
+        match crate::secrets::value_for_connection(&conn, connection_id) {
+            Ok(b) => b,
+            Err(_) => return RenewalOutcome::SignInUnreadable,
+        }
+    };
+    let result = attempt(bearer.clone()).await;
+    RenewalOutcome::Finished { result, bearer }
+}
+
 /// §41.5's proactive trigger ("before expiry"): a pure decision function,
 /// no I/O, so it's trivially tested and trivially reused by whichever
 /// future call site (piece 6) checks it before dispatching a tool call.
