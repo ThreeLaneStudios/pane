@@ -2327,10 +2327,12 @@ pub(crate) fn check_connection_same_service_taint(
 /// outbound HTTP header (never to the frontend — the hard constraint this
 /// PR is held to). This function is the thing that must run, inside the
 /// dispatch branch, BEFORE either string is pushed to `tool_results_log`
-/// or `tool_results_for_provider` — both are later persisted verbatim into
-/// `chat_messages_local.tool_results` (confirmed at this file's own
-/// `"tool_results": all_tool_results` construction sites), so redaction
-/// after that push is already too late. This same function is also
+/// or `tool_results_for_provider`. The display line in `tool_results_log` is
+/// later persisted verbatim into `chat_messages_local.tool_results`
+/// (confirmed at this file's own `"tool_results": all_tool_results`
+/// construction sites); the provider string goes only to the model and is
+/// not stored (#962). So redaction after that push is already too late for
+/// the display line, and for the model's copy. This same function is also
 /// `redact_json_strings`'s (`mcp_transport.rs`) per-leaf call, so widening
 /// it here widens the discovery boundary redaction for free, with no
 /// second call site to remember.
@@ -5828,44 +5830,6 @@ mod connection_tool_call_sentinel_tests_pr2_fix {
     }
 }
 
-/// Build PR 3 piece 6 finishing session (#553, 2026-12-02): `call_remote_
-/// tool_with_oauth_refresh` (piece 6's own dispatch wiring) had exactly
-/// two references in this file — its definition and the one call site
-/// inside `run_agent_loop` — and NO test exercised it. `call_remote_tool_
-/// with_oauth_refresh_via`'s injected-transport seam (same production/
-/// test split `mcp_oauth::refresh_tokens`/`refresh_tokens_via` already
-/// uses — the `None` branch is pixel-for-pixel what `call_remote_tool_
-/// with_oauth_refresh` already did) exists to close that gap through the
-/// REAL function, against a mock MCP tool endpoint (`mcp_transport::
-/// call_remote_tool_via`) and a mock OAuth token endpoint (`mcp_oauth::
-/// refresh_tokens_for_dispatch_via`'s own injected client).
-///
-/// RESCUE SESSION NOTE (2026-12-02, PR #593): the stranded session that
-/// wrote this module also wrote three more tests here — proactive
-/// refresh before a call, a 401-causes-exactly-one-retry case, and a
-/// single-flight request-count proof for N concurrent dispatches on one
-/// connection — and, while building the first of them, found a real
-/// pre-existing defect in `secrets.rs`'s `value_for_connection`: for an
-/// `oauth`-kind secret it returns the WHOLE stored JSON blob as the
-/// "bearer" value instead of just `access_token`, which is what let
-/// those three tests' mock servers prove the wrong thing (the exact
-/// `Authorization` header) unless fixed. That fix is itself correct,
-/// tested, and almost certainly needed in production — but it is a
-/// production behaviour change to a file outside this rescue's narrow,
-/// explicitly-approved scope (tests + one copy change only), so this
-/// rescue session reverted it and, by necessity, could not keep the
-/// three tests that depend on it either (they fail without it — see the
-/// PR body and handoff for the exact failing-test list and the reverted
-/// patch, preserved for fast follow-up review). Only the fourth test
-/// below (a refresh failure setting `needs_reauth` and sending exactly
-/// one notification) does not depend on the fix and is kept.
-///
-/// **The single-flight request-count proof does NOT exist in this tree
-/// after this rescue session.** It existed in the stranded diff but was
-/// dropped along with the other two for the reason above. A follow-up
-/// session should: get Matt/Reed's explicit sign-off on the `secrets.rs`
-/// fix (preserved, see handoff), re-add it, then restore these three
-/// tests from PR history (they are unchanged-ready, not rewritten).
 /// #962 (Matt's ruling 3): a failed tool call shows one fixed line on screen
 /// and in the stored tool result, and the agent still gets the service's own
 /// error text, redacted, with the turn marked as having read outside content.
@@ -5963,6 +5927,44 @@ mod tool_call_failure_screen_versus_agent_962 {
     }
 }
 
+/// Build PR 3 piece 6 finishing session (#553, 2026-12-02): `call_remote_
+/// tool_with_oauth_refresh` (piece 6's own dispatch wiring) had exactly
+/// two references in this file — its definition and the one call site
+/// inside `run_agent_loop` — and NO test exercised it. `call_remote_tool_
+/// with_oauth_refresh_via`'s injected-transport seam (same production/
+/// test split `mcp_oauth::refresh_tokens`/`refresh_tokens_via` already
+/// uses — the `None` branch is pixel-for-pixel what `call_remote_tool_
+/// with_oauth_refresh` already did) exists to close that gap through the
+/// REAL function, against a mock MCP tool endpoint (`mcp_transport::
+/// call_remote_tool_via`) and a mock OAuth token endpoint (`mcp_oauth::
+/// refresh_tokens_for_dispatch_via`'s own injected client).
+///
+/// RESCUE SESSION NOTE (2026-12-02, PR #593): the stranded session that
+/// wrote this module also wrote three more tests here — proactive
+/// refresh before a call, a 401-causes-exactly-one-retry case, and a
+/// single-flight request-count proof for N concurrent dispatches on one
+/// connection — and, while building the first of them, found a real
+/// pre-existing defect in `secrets.rs`'s `value_for_connection`: for an
+/// `oauth`-kind secret it returns the WHOLE stored JSON blob as the
+/// "bearer" value instead of just `access_token`, which is what let
+/// those three tests' mock servers prove the wrong thing (the exact
+/// `Authorization` header) unless fixed. That fix is itself correct,
+/// tested, and almost certainly needed in production — but it is a
+/// production behaviour change to a file outside this rescue's narrow,
+/// explicitly-approved scope (tests + one copy change only), so this
+/// rescue session reverted it and, by necessity, could not keep the
+/// three tests that depend on it either (they fail without it — see the
+/// PR body and handoff for the exact failing-test list and the reverted
+/// patch, preserved for fast follow-up review). Only the fourth test
+/// below (a refresh failure setting `needs_reauth` and sending exactly
+/// one notification) does not depend on the fix and is kept.
+///
+/// **The single-flight request-count proof does NOT exist in this tree
+/// after this rescue session.** It existed in the stranded diff but was
+/// dropped along with the other two for the reason above. A follow-up
+/// session should: get Matt/Reed's explicit sign-off on the `secrets.rs`
+/// fix (preserved, see handoff), re-add it, then restore these three
+/// tests from PR history (they are unchanged-ready, not rewritten).
 #[cfg(test)]
 mod oauth_dispatch_wiring_tests {
     use super::*;
@@ -6246,23 +6248,14 @@ mod oauth_dispatch_wiring_tests {
     // wiring; no production change (`spec-skip:` / `spec-covered-by: #553`,
     // see the CHANGELOG entry). ──
     //
-    // A note on where a 401 actually becomes `ConnectError::KeyRejected`,
-    // established by direct probe against this exact function before
-    // either test below was written (the probe is gone; this is its
-    // finding): `call_remote_tool_via`'s `do_tool_call` makes TWO separate
-    // wire round trips per attempt — `client_info.serve(transport)` (the
-    // MCP `initialize` handshake, classified through `classify_
-    // initialize_error`, the ONLY call site that maps a 401 string to
-    // `ConnectError::KeyRejected`) and then `running.call_tool_once(params)`
-    // (the actual `tools/call` request, whose error is UNCONDITIONALLY
-    // wrapped as `ConnectError::Other(format!("Tool call failed: {}", e))`
-    // regardless of what status code produced it — verified directly: a
-    // 401 returned ONLY on `tools/call` with `initialize` left succeeding
-    // produces `Err(Other("Tool call failed: ... HTTP 401 ..."))`, never
-    // `KeyRejected`, so it is NEVER retried by the `Err(ConnectError::
-    // KeyRejected) => ...` branch below). So the only way to drive this
-    // function's reactive-401-retry branch at all is a 401 on the
-    // `initialize` step — which is exactly what both tests below mock.
+    // A note on where a 401 becomes `ConnectError::KeyRejected`: a 401 or
+    // 403 from either wire round trip of `call_remote_tool_via`'s
+    // `do_tool_call` (the MCP `initialize` handshake, or the `tools/call`
+    // request) is `KeyRejected`, sorted by status (#969). The two tests below
+    // drive this function's reactive-401-retry branch through a 401 on the
+    // `initialize` step; a 401 on `tools/call` is covered by the test whose
+    // doc starts further down in this module.
+    //
     // Each "call" in the prose below is one full `do_tool_call` attempt
     // (one `initialize` round trip, i.e. one `client_info.serve(...)`),
     // not one raw HTTP request to `/mcp` — a successful attempt is THREE
@@ -12056,8 +12049,11 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             .await;
 
                             // §41.4 redaction — BEFORE either string below is
-                            // pushed (both are later persisted verbatim into
-                            // `chat_messages_local.tool_results`). Extracted into
+                            // pushed (the display line in `tool_results_log` is
+                            // later persisted verbatim into
+                            // `chat_messages_local.tool_results`; the provider
+                            // string goes only to the model and is not stored,
+                            // #962). Extracted into
                             // `finalize_connection_tool_call_outcome` (finding 2, PR 2
                             // fix session) so this exact wiring is directly tested,
                             // not just `redact_secret_value` in isolation.
