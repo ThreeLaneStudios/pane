@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.100] - 2026-12-14
+
 - Jobs: Pane now tells a job's run that it is a background job run, not something you typed in chat. (#940)
 - internal: Pane adds one fixed line to the run's input that says it is a background job run, on every kind of job. (#940)
 - Chats and background jobs: when a conversation is too long for the model, Pane's own instructions are no longer the first thing dropped. Before, the model could lose them on long chats and job runs. (#989)
