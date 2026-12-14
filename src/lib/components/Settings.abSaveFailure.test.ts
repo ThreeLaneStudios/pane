@@ -279,4 +279,26 @@ describe('#941: a failed save of an AI behaviour number', { timeout: 20000 }, ()
     expect(rowFor('Checkpoint').textContent).not.toContain(LINE);
     reloadMatches(inputFor);
   });
+
+  it('after a partial save, a later failed ceiling save puts the box back to the ceiling that was saved', async () => {
+    saved = { ...SAVED_VALUES, job_ceiling_tool_calls: '25' };
+    let failCeiling = false;
+    onSave = async (key) => {
+      if (key === 'max_tool_iterations') throw new Error('disk');
+      if (key === 'job_ceiling_tool_calls' && failCeiling) throw new Error('disk');
+      return null;
+    };
+    const { rowFor, inputFor } = await open();
+    const iter = inputFor('Checkpoint');
+    await type(iter, '28');
+    await fireEvent.change(iter);
+    await vi.waitFor(() => expect(rowFor('Checkpoint').textContent).toContain(LINE));
+    failCeiling = true;
+    const box = inputFor('Overall job ceiling');
+    await type(box, '400');
+    await fireEvent.change(box);
+    await vi.waitFor(() => expect(rowFor('Overall job ceiling').textContent).toContain(LINE));
+    expect(box.value).toBe('28');
+    reloadMatches(inputFor);
+  });
 });
