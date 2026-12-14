@@ -4029,6 +4029,10 @@ mod tests {
             // 4d: a read-only check the scheduler makes to decide one bell
             // per run. It resolves nothing and writes nothing.
             "run_rang_consent_bell",
+            // #948: closes a job's pending delete requests as superseded when
+            // the job ends. The same kind of write as the supersede above. It
+            // writes nothing a user decides and never touches Allow or Not now.
+            "close_delete_requests_of_ended_jobs_logged",
         ];
         let needle = "mcp_consent::";
         let mut seen = 0;
