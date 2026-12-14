@@ -5254,7 +5254,24 @@ fn resolve_project_display_name(conn: &rusqlite::Connection, project_id: &str) -
 #[tauri::command]
 pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>, String> {
     eprintln!("[list_scheduled_jobs] called");
-    let conn = db.0.lock().map_err(|e| format!("list_scheduled_jobs lock: {}", e))?;
+    // #957: one fixed code to the panel, a class label only in the log. The
+    // class comes from where it failed (the lock, or the read), never from
+    // the error's text, so no driver or lock text leaves this command.
+    let conn = db.0.lock().map_err(|_| {
+        crate::ai::tools::log_job_action_failure("list_scheduled_jobs", "lock");
+        "failed".to_string()
+    })?;
+    let rows = read_scheduled_jobs(&conn).map_err(|_| {
+        crate::ai::tools::log_job_action_failure("list_scheduled_jobs", "database");
+        "failed".to_string()
+    })?;
+    eprintln!("[list_scheduled_jobs] returning {} row(s)", rows.len());
+    Ok(rows)
+}
+
+/// #957: the one read the Jobs panel's list makes, split from the command so
+/// the command can report one fixed code whatever fails here.
+fn read_scheduled_jobs(conn: &rusqlite::Connection) -> Result<Vec<serde_json::Value>, rusqlite::Error> {
     let mut stmt = conn
         .prepare(
             // #3134 C26: `brief`, `cron`, `run_at`, `agent_id` added to the
@@ -5286,11 +5303,10 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
                 RUNNING_JOBS_COUNT_SQL,
                 waiting_on_you_sql("j.id", "j.status")
             ),
-        )
-        .map_err(|e| format!("list_scheduled_jobs prepare: {}", e))?;
+        )?;
     // #834 (§36.3.8): `queued` is a due job waiting while the limit is
     // reached, from the same count as the claim.
-    let limit = read_job_concurrency(&conn);
+    let limit = read_job_concurrency(conn);
     let rows = stmt
         .query_map(params![limit], |row| {
             Ok(serde_json::json!({
@@ -5317,11 +5333,8 @@ pub fn list_scheduled_jobs(db: State<DbState>) -> Result<Vec<serde_json::Value>,
                 // #939: a finished job with an open Allow or Not now request.
                 "waiting_on_you": row.get::<_, bool>(19)?,
             }))
-        })
-        .map_err(|e| format!("list_scheduled_jobs query_map: {}", e))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("list_scheduled_jobs row: {}", e))?;
-    eprintln!("[list_scheduled_jobs] returning {} row(s)", rows.len());
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
@@ -15991,6 +16004,60 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
 
         crate::database::set_ai_setting(&app.state::<DbState>().0.lock().unwrap(), "job_concurrency", "2").unwrap();
         assert_eq!(queued_flags(&app), expected(false), "with a free place, nothing is queued");
+    }
+
+    // ─── #957: a failed Jobs list read reports one fixed code ───
+
+    /// A list read whose table is gone returns exactly the fixed code, with
+    /// none of the driver's text. Mutation: return `e.to_string()` again.
+    #[test]
+    fn list_scheduled_jobs_database_failure_returns_fixed_code_957() {
+        let conn = make_conn();
+        conn.execute_batch("DROP TABLE agent_jobs").unwrap();
+        let app = wake_test_app(conn);
+        let _ = crate::ai::tools::take_logged_action_lines();
+        let err = list_scheduled_jobs(app.state::<DbState>()).expect_err("a missing table must fail the read");
+        assert_eq!(err, "failed");
+        for word in ["no such table", "prepare", "list_scheduled_jobs", "agent_jobs"] {
+            assert!(!err.contains(word), "the code must carry no internal text, found {word:?}");
+        }
+        assert_eq!(
+            crate::ai::tools::take_logged_action_lines(),
+            vec!["[list_scheduled_jobs] failed class=database".to_string()]
+        );
+    }
+
+    /// A poisoned database lock returns the same fixed code, labelled `lock`.
+    #[test]
+    fn list_scheduled_jobs_lock_failure_returns_fixed_code_957() {
+        let app = wake_test_app(make_conn());
+        let state = app.state::<DbState>();
+        std::thread::scope(|s| {
+            let _ = s.spawn(|| {
+                let _guard = state.0.lock().unwrap();
+                panic!("poison the lock");
+            }).join();
+        });
+        let _ = crate::ai::tools::take_logged_action_lines();
+        let err = list_scheduled_jobs(app.state::<DbState>()).expect_err("a poisoned lock must fail the read");
+        assert_eq!(err, "failed");
+        assert_eq!(
+            crate::ai::tools::take_logged_action_lines(),
+            vec!["[list_scheduled_jobs] failed class=lock".to_string()]
+        );
+    }
+
+    /// A good read logs no failure line and still returns its rows.
+    #[test]
+    fn list_scheduled_jobs_good_read_logs_no_failure_957() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        seed_job_834(&conn, "job-957", "once", "pending", "2099-01-01 09:00:00");
+        let app = wake_test_app(conn);
+        let _ = crate::ai::tools::take_logged_action_lines();
+        let rows = list_scheduled_jobs(app.state::<DbState>()).expect("a good read succeeds");
+        assert_eq!(rows.len(), 1);
+        assert!(crate::ai::tools::take_logged_action_lines().is_empty());
     }
 
 
