@@ -5747,6 +5747,9 @@ pub(crate) fn write_job_terminal_status_with_reason(
     ) {
         eprintln!("[SCHEDULER] job {}: failed to write terminal status '{}': {}", job_id, status, e);
     }
+    // #948: a job that ended has nothing left to answer its delete requests.
+    // A `stopped` job can resume, so it is not in the list and nothing closes.
+    crate::ai::mcp_consent::close_delete_requests_of_ended_jobs_logged(conn, Some(job_id));
     status
 }
 
@@ -5891,6 +5894,10 @@ pub(crate) fn settle_recurring_job_outcome_with_reason(
                 );
             }
             let status = if terminal { "failed" } else { "pending" };
+            if terminal {
+                // #948: the job's last strike ended it.
+                crate::ai::mcp_consent::close_delete_requests_of_ended_jobs_logged(conn, Some(job_id));
+            }
             (
                 status,
                 Some((new_count, RUNTIME_MAX_CONSECUTIVE_FAILURES, terminal, streak_started_at)),
@@ -9405,6 +9412,9 @@ pub(crate) fn recover_jobs_left_running(conn: &rusqlite::Connection) -> Result<(
         )
         .map_err(|e| format!("recover_jobs_left_running: other jobs: {}", e))?;
     tx.commit().map_err(|e| format!("recover_jobs_left_running: could not commit: {}", e))?;
+    // #948: close the delete requests of every job that has ended, including
+    // ones an earlier version left open. Best effort; never fails the sweep.
+    crate::ai::mcp_consent::close_delete_requests_of_ended_jobs_logged(conn, None);
     eprintln!(
         "[SCHEDULER] Startup sweep: {} repeating job(s) back to pending, {} job(s) failed (left running by a closed app)",
         returned, failed
