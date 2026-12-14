@@ -79,6 +79,11 @@ G7=fail
 G8=fail"
 
 # guard_mode <GUARD_ID>: env override, else the table, else a hard error.
+# Prints the mode on stdout and returns 0, or prints a message on stderr and
+# returns 1 with nothing on stdout. It never calls exit: it runs inside $(...),
+# where exit only ends a subshell, and under `guard_gN || true` set -e is off.
+# Callers MUST test the return code explicitly (run_guard does).
+# A mode is exactly "fail" or "report"; anything else is an error.
 guard_mode() {
   local guard_id="$1"
   local mode_var="G${guard_id#G}_MODE"
@@ -88,7 +93,11 @@ guard_mode() {
   fi
   if [[ -z "$mode" ]]; then
     echo "❌ no mode defined for ${guard_id} in GUARD_MODES (scripts/ci-guards/run-guards.sh)" >&2
-    exit 1
+    return 1
+  fi
+  if [[ "$mode" != "fail" && "$mode" != "report" ]]; then
+    echo "❌ invalid mode '${mode}' for ${guard_id} (must be fail or report)" >&2
+    return 1
   fi
   printf '%s' "$mode"
 }
@@ -138,7 +147,14 @@ run_guard() {
   local rg_output="$4"
 
   local mode
-  mode="$(guard_mode "$guard_id")"
+  if ! mode="$(guard_mode "$guard_id")"; then
+    # Explicit, not set -e: a guard with no valid mode fails the run and is
+    # listed by name. It is never treated as report.
+    echo "❌ ${guard_id}: no valid mode, counted as a failure" >&2
+    OVERALL_EXIT=1
+    FAILED_GUARDS="${FAILED_GUARDS} ${guard_id}"
+    return 1
+  fi
 
   print_header "$guard_id" "$description" "$mode"
 
@@ -431,6 +447,11 @@ case "$COMMAND" in
     echo "════════════════════════════════════════════════════════════════"
     ;;
   modes)
+    # Every line must be GN=fail or GN=report, so a bad table cannot be read as report.
+    if printf '%s\n' "$GUARD_MODES" | grep -qv -E '^G[0-9]+=(fail|report)$'; then
+      echo "❌ GUARD_MODES has a line that is not GN=fail or GN=report" >&2
+      exit 1
+    fi
     printf '%s\n' "$GUARD_MODES"
     ;;
   test)

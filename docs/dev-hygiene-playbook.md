@@ -641,7 +641,7 @@ Six mechanical CI guards that prevent hardcoded model strings, sampling paramete
 
 Workflow file: `.github/workflows/forbid-hardcoded-constants.yml`  
 Guard runner: `scripts/ci-guards/run-guards.sh`  
-Unit tests: `scripts/ci-guards/tests/run-tests.sh` (14 tests: 12 for G1–G5 + 2 for G6; run as self-check step before each CI run)
+Unit tests: `scripts/ci-guards/tests/run-tests.sh` (guard unit tests plus end-to-end mode and exit-code checks; the run prints its own count; run as self-check step before each CI run)
 
 ### Mode flags
 
