@@ -3380,12 +3380,13 @@ mod tests {
     }
 
     /// The arm runs its step and only then stamps the version. Sabotage the
-    /// step (no `chat_fts` to rebuild) and assert the error surfaces and the
-    /// stamp stays "100".
+    /// step (a plain table named `chat_fts`, which cannot be rebuilt) and
+    /// assert the error surfaces, the stamp stays "100", and the triggers
+    /// made earlier in the same transaction are rolled back.
     #[test]
     fn test_migrate_v101_stamp_happens_after_step_not_before_1002() {
         let conn = make_v100_chat_db_1002();
-        conn.execute_batch("DROP TABLE chat_fts;").expect("sabotage");
+        conn.execute_batch("DROP TABLE chat_fts; CREATE TABLE chat_fts (content TEXT);").expect("sabotage");
         let result = crate::migrations::run_migrations(&conn);
         assert!(result.is_err(), "run_migrations must surface migrate_v101's failure, not swallow it");
         assert_eq!(get_schema_version(&conn), Some("100".to_string()), "the stamp must not advance when the step failed");
