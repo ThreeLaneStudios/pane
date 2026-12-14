@@ -1953,3 +1953,177 @@ mod tests {
         );
     }
 }
+
+// ==================== #989: a leading system message is never trimmed ====================
+#[cfg(test)]
+mod tests_989_pin_system_message {
+    use super::*;
+
+    const MODEL: &str = "claude-opus-4"; // 3.5 chars per token
+    const WINDOW: u64 = 200_000; // reserve 4096, available 195_904
+
+    fn msg(role: &str, content: String) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: None,
+        }
+    }
+
+    /// `n` alternating user/assistant messages of exactly `chars` characters,
+    /// each starting with a unique 5-digit index so order is checkable.
+    fn history(start: usize, n: usize, chars: usize) -> Vec<ChatMessage> {
+        (start..start + n)
+            .map(|i| {
+                msg(
+                    if i % 2 == 0 { "user" } else { "assistant" },
+                    format!("{:05}", i) + &"x".repeat(chars - 5),
+                )
+            })
+            .collect()
+    }
+
+    /// A system message of exactly `chars` characters (10,000 tokens at 35,000).
+    fn system(chars: usize) -> ChatMessage {
+        msg("system", format!("SYSTEM_989_ABSOLUTE_RULES{}", "s".repeat(chars - 25)))
+    }
+
+    fn run(
+        state: &BudgetState,
+        session: &str,
+        window: u64,
+        sys: &ChatMessage,
+        messages: Vec<ChatMessage>,
+    ) -> (Vec<ChatMessage>, BudgetResult) {
+        // Same argument shape both callers use: the system text as the
+        // separate `system_prompt` AND as messages[0].
+        apply_budget(state, session, MODEL, window, &sys.content, "{}", "", None, messages, 10)
+    }
+
+    fn contents(v: &[ChatMessage]) -> Vec<&str> {
+        v.iter().map(|m| m.content.as_str()).collect()
+    }
+
+    fn system_count(out: &[ChatMessage]) -> usize {
+        out.iter().filter(|m| m.role == "system").count()
+    }
+
+    #[test]
+    fn t1_over_budget_history_keeps_system_first_and_once() {
+        let sys = system(35_000);
+        let mut messages = vec![sys.clone()];
+        messages.extend(history(0, 40, 50_000));
+        let state = BudgetState::new();
+        let (out, result) = run(&state, "t1", WINDOW, &sys, messages.clone());
+        assert!(out.len() < messages.len(), "setup must be over budget, got {}/{}", out.len(), messages.len());
+        assert_eq!(out[0].role, "system", "the system message must stay first");
+        assert_eq!(out[0].content, sys.content, "its content must be untouched");
+        assert_eq!(system_count(&out), 1, "exactly one system message");
+        assert_eq!(out.last().unwrap().content, messages.last().unwrap().content);
+        // D3: the counts include the pinned message.
+        assert_eq!(result.messages_total, 41);
+        assert_eq!(result.messages_included, out.len());
+    }
+
+    #[test]
+    fn t2_system_alone_over_budget_still_kept_with_the_floor() {
+        let sys = system(20_000); // ~5.7k tokens against an available budget of 1,900
+        let mut messages = vec![sys.clone()];
+        messages.extend(history(0, 40, 1_000));
+        let state = BudgetState::new();
+        let (out, _) = run(&state, "t2", 2_000, &sys, messages.clone());
+        assert_eq!(out[0].role, "system");
+        assert_eq!(out[0].content, sys.content);
+        assert_eq!(system_count(&out), 1);
+        assert_eq!(out.len(), 13, "pinned system plus the 12-message floor");
+        assert_eq!(contents(&out[1..]), contents(&messages[29..]), "the 12 newest history messages stay, in order");
+    }
+
+    #[test]
+    fn t3_system_content_is_charged_once_not_twice() {
+        // System 10,000 tokens, each history message 10,000 tokens.
+        // Available 195,904, tools "{}" = 1 token. Charged once, the history
+        // gets 185,903: the floor of 12 (120,000) then 6 more (60,000) = 18.
+        // Charged twice it would get 175,903: 12 then 5 = 17.
+        let sys = system(35_000);
+        let mut messages = vec![sys.clone()];
+        messages.extend(history(0, 30, 35_000));
+        let state = BudgetState::new();
+        let (out, _) = run(&state, "t3", WINDOW, &sys, messages.clone());
+        assert_eq!(out[0].role, "system");
+        assert_eq!(system_count(&out), 1);
+        assert_eq!(out.len() - 1, 18, "system charged once leaves room for 18 history messages");
+        assert_eq!(contents(&out[1..]), contents(&messages[13..]), "the 18 newest history messages");
+    }
+
+    #[test]
+    fn t4_append_only_branch_keeps_system() {
+        // (a) request 1 within budget, request 2 adds 10 messages on a stable prefix.
+        let sys = system(35_000);
+        let state = BudgetState::new();
+        let mut first = vec![sys.clone()];
+        first.extend(history(0, 6, 1_000));
+        let (out1, _) = run(&state, "t4a", WINDOW, &sys, first.clone());
+        assert_eq!(out1.len(), 7);
+        let mut second = first.clone();
+        second.extend(history(6, 10, 1_000));
+        let (out2, r2) = run(&state, "t4a", WINDOW, &sys, second.clone());
+        assert!(r2.cache_prefix_stable, "setup: the second request must take the append-only branch");
+        assert_eq!(out2[0].role, "system");
+        assert_eq!(system_count(&out2), 1);
+        assert_eq!(out2.len(), 17);
+
+        // (b) request 1 was trimmed (system dropped by the old code), request 2
+        // adds 10 more on the same prefix.
+        let state = BudgetState::new();
+        let mut first = vec![sys.clone()];
+        first.extend(history(0, 40, 50_000));
+        let (out1, _) = run(&state, "t4b", WINDOW, &sys, first.clone());
+        let kept_history = out1.len() - 1;
+        assert!(kept_history < 40, "setup: request 1 must be trimmed");
+        assert_eq!(out1[0].role, "system");
+        let mut second = first.clone();
+        second.extend(history(40, 10, 50_000));
+        let (out2, r2) = run(&state, "t4b", WINDOW, &sys, second.clone());
+        assert!(r2.cache_prefix_stable, "setup: the second request must take the append-only branch");
+        assert_eq!(out2[0].role, "system", "append-only branch must keep the system message");
+        assert_eq!(out2[0].content, sys.content);
+        assert_eq!(system_count(&out2), 1);
+        assert_eq!(out2.len(), 1 + kept_history + 10);
+        assert_eq!(out2.last().unwrap().content, second.last().unwrap().content);
+    }
+
+    #[test]
+    fn t5_floor_of_twelve_huge_messages_plus_system() {
+        let sys = system(35_000);
+        let mut messages = vec![sys.clone()];
+        messages.extend(history(0, 12, 100_000));
+        let state = BudgetState::new();
+        let (out, _) = run(&state, "t5", WINDOW, &sys, messages.clone());
+        assert_eq!(out.len(), 13);
+        assert_eq!(out[0].role, "system");
+        assert_eq!(contents(&out[1..]), contents(&messages[1..]));
+    }
+
+    #[test]
+    fn t6_array_without_system_message_is_unchanged() {
+        // Passes before and after the fix by design: pins "no leading system
+        // message, no change". Numbers are the current behaviour, measured.
+        let messages = history(0, 100, 50_000);
+        let large_system = "x".repeat(400_000);
+        let state = BudgetState::new();
+        let (out, result) = apply_budget(
+            &state, "t6", "gpt-4", 128_000, &large_system, "{}", "", None, messages.clone(), 10,
+        );
+        assert_eq!(out.len(), EXPECTED_T6_INCLUDED);
+        assert_eq!(contents(&out), contents(&messages[100 - EXPECTED_T6_INCLUDED..]));
+        assert_eq!(result.messages_included, EXPECTED_T6_INCLUDED);
+        assert_eq!(result.messages_total, 100);
+        assert_eq!(system_count(&out), 0);
+    }
+    const EXPECTED_T6_INCLUDED: usize = 12;
+}

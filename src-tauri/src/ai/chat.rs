@@ -22746,3 +22746,57 @@ mod consent_card_model_context_tests_553_4c2 {
         assert!(!body.contains(CARD_SENTINEL), "a consent card row reached the summary prompt: {}", body);
     }
 }
+
+/// #989 piece 1: the chat caller's array shape (a summary-bearing system
+/// string, as `ai_chat_stream` builds it) keeps its system message through
+/// `apply_budget`. This is a SHAPE test: it builds the array with the real
+/// `build_messages_with_context` and calls `apply_budget` with the argument
+/// shape `ai_chat_stream` uses. It does not drive `ai_chat_stream`.
+#[cfg(test)]
+mod tests_989_pin_system_message {
+    use super::*;
+
+    #[test]
+    fn chat_shaped_array_keeps_system_message_with_rules_and_summary_989() {
+        let summary = "SUMMARY_989_MARKER the user decided on the blue theme.";
+        let system_prompt = format!(
+            "{}\n\nYou are running on claude-opus-4.\n\n## Previous Conversation Context\n{}\n",
+            default_system_prompt(), summary
+        );
+        let history: Vec<ChatMessage> = (0..40)
+            .map(|i| ChatMessage {
+                role: if i % 2 == 0 { "user".to_string() } else { "assistant".to_string() },
+                content: format!("CHAT_989_{:03}_{}", i, "x".repeat(50_000)),
+                tool_calls: None,
+                tool_call_id: None,
+                content_blocks: None,
+                attachment_ids: None,
+                id: None,
+            })
+            .collect();
+        let db_context = "";
+        let full_messages = build_messages_with_context(&system_prompt, &history, db_context, false, &[]);
+        assert_eq!(full_messages.len(), 41);
+
+        let state = crate::ai::context_budget::BudgetState::new();
+        let (out, result) = crate::ai::context_budget::apply_budget(
+            &state,
+            "sess-989",
+            "claude-opus-4",
+            150_000,
+            &system_prompt,
+            "{}",
+            db_context,
+            Some(summary),
+            full_messages,
+            10,
+        );
+        assert!(out.len() < 41, "setup: the history must have been trimmed, got {}", out.len());
+        assert_eq!(out[0].role, "system", "the system message must stay first");
+        assert!(out[0].content.contains("ABSOLUTE RULES"));
+        assert!(out[0].content.contains("SUMMARY_989_MARKER"), "the summary lives in the system message and must survive with it");
+        assert_eq!(out.iter().filter(|m| m.role == "system").count(), 1);
+        assert_eq!(result.messages_total, 41);
+        assert_eq!(result.messages_included, out.len());
+    }
+}
