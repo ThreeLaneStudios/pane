@@ -10,6 +10,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 - Chats: when a long chat is summarised again, the new summary now builds on the previous one instead of replacing it, so earlier decisions and details are kept. (#991)
 - internal: the text sent to be summarised, the saved summary, and the call's size and wait scale with the model's window, and a summary that runs long is cut at a full sentence. (#991)
+- internal: Removed the old chat summariser and its delete command. It was switched off in v0.15.0 and is no longer reachable. Chats are not affected. (#1002)
 
 ## [1.0.100] - 2026-12-14
 

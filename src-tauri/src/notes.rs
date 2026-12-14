@@ -3198,18 +3198,6 @@ pub fn ai_load_config(db: State<DbState>) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// Get count of AI chat messages
-#[tauri::command]
-pub fn get_chat_message_count(thread_id: String, db: State<DbState>) -> Result<i64, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    conn.query_row(
-        "SELECT COUNT(*) FROM chat_messages_local WHERE project_id = ?1", 
-        rusqlite::params![thread_id], 
-        |row| row.get(0),
-    )
-    .map_err(|e| e.to_string())
-}
-
 /// Get chat memory for a project (compaction summaries)
 #[tauri::command]
 pub fn get_chat_memory(
@@ -3231,53 +3219,6 @@ pub fn get_chat_memory(
         .ok();
     
     Ok(memory)
-}
-
-/// Save chat memory (compaction summary)
-#[tauri::command]
-pub fn save_chat_memory(
-    project_id: Option<String>,
-    content: String,
-    db: State<DbState>,
-) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let pid = project_id.unwrap_or_else(|| "general".to_string());
-    
-    conn.execute(
-        "INSERT INTO ai_memory (id, layer, project_id, fact, category, created_at) 
-         VALUES (hex(randomblob(16)), 'project', ?1, ?2, 'compaction_summary', datetime('now'))",
-        rusqlite::params![pid, content],
-    )
-    .map_err(|e| e.to_string())?;
-    
-    Ok(())
-}
-
-/// Delete old chat messages (keep last N)
-#[tauri::command]
-pub fn delete_old_chat_messages(
-    thread_id: String,
-    keep_last: i64,
-    db: State<DbState>,
-) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    
-    conn.execute(
-        "DELETE FROM chat_messages_local 
-         WHERE project_id = ?1 
-         AND is_pinned = 0
-         AND id NOT IN (
-             SELECT id FROM chat_messages_local 
-             WHERE project_id = ?1 
-             AND is_pinned = 0
-             ORDER BY created_at DESC 
-             LIMIT ?2
-         )",
-        rusqlite::params![thread_id, keep_last],
-    )
-    .map_err(|e| e.to_string())?;
-    
-    Ok(())
 }
 
 #[tauri::command]
@@ -9279,6 +9220,32 @@ mod item2874_trash_lifecycle_tests {
 
         teardown();
     }
+
+    /// #1002 piece 1 (T3): the dead sidebar summariser's three Tauri commands
+    /// are neither registered nor defined, and `notes.rs` holds no chat-row
+    /// delete. `get_chat_memory` (still used by the sidebar) stays registered.
+    /// Needles are built by concatenation so this test does not match itself.
+    #[test]
+    fn dead_sidebar_summariser_commands_are_gone() {
+        let lib_rs = include_str!("lib.rs");
+        let notes_rs = include_str!("notes.rs");
+        let dead = [
+            ["delete_old", "_chat_messages"].concat(),
+            ["save_chat", "_memory"].concat(),
+            ["get_chat_message", "_count"].concat(),
+        ];
+        for name in &dead {
+            assert!(!lib_rs.contains(name.as_str()), "lib.rs still names {name}");
+            assert!(!notes_rs.contains(name.as_str()), "notes.rs still defines {name}");
+        }
+        let delete_rows = ["DELETE FROM chat", "_messages_local"].concat();
+        assert!(
+            !notes_rs.contains(delete_rows.as_str()),
+            "notes.rs must not delete chat rows"
+        );
+        assert!(
+            lib_rs.contains("notes::get_chat_memory"),
+            "get_chat_memory must stay registered: the sidebar still reads it"
+        );
+    }
 }
-
-

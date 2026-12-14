@@ -1725,15 +1725,6 @@ export async function getChatMemory(projectId?: string): Promise<string | null> 
   return null;
 }
 
-export async function saveChatMemory(projectId: string | undefined, content: string): Promise<void> {
-  console.debug('saveChatMemory: not implemented in v9');
-}
-
-export async function getChatMessageCount(threadId: string): Promise<number> {
-  console.debug('getChatMessageCount: not implemented in v9');
-  return 0;
-}
-
 export async function deleteOldChatMessages(threadId: string, keepLast: number): Promise<void> {
   console.debug('deleteOldChatMessages: not implemented in v9');
 }
