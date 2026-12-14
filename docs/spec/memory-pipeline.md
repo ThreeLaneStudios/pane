@@ -921,7 +921,7 @@ Transcripts grow forever. AI context stays fixed. The memory pipeline bridges th
 
 **Rule: Never delete transcripts.** Every message the user or AI sends is permanently stored. Users own their data — we don't decide what's worth keeping.
 
-**Active storage** (0–30 days): Full messages in `chat_messages_local` table (local-only, not the legacy `ai_chat_messages` synced table). Indexed by FTS5. Fast to query. These are the conversations the AI might reference naturally ("we talked about this yesterday").
+**Active storage** (0–30 days): Full messages in `chat_messages_local` table (local-only, not the legacy `ai_chat_messages` synced table). Indexed by FTS5 (`chat_fts`), kept current as each message is written, changed, or removed, so `search_memory` finds a message as soon as it is saved, with no restart. The rebuild at startup stays as a safety net. *Code status:* triggers on `chat_messages_local` defined once in `CHAT_FTS_TRIGGERS_SQL` (`migrations.rs`), created by `create_fts_triggers` on a fresh install and by `migrate_v101` on upgrade, which also rebuilds `chat_fts` once (#1002). Fast to query. These are the conversations the AI might reference naturally ("we talked about this yesterday").
 
 **Archive storage** (30+ days): Messages moved to `chat_archive` table. Same core schema plus `archived_at` column, separate FTS5 index, separate table for performance. The active table stays small and fast. Archive is queryable but not scanned on every search unless the user explicitly asks for deep search.
 

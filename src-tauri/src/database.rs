@@ -1450,7 +1450,7 @@ pub fn migrate_schema_for_crsql_inner(conn: &Connection) -> Result<(), String> {
             ALTER TABLE ai_chat_messages_new RENAME TO ai_chat_messages;
             CREATE INDEX IF NOT EXISTS idx_chat_project ON ai_chat_messages(project_id, created_at);
 
-        -- Local-only chat messages (not synced via cr-sqlite, no triggers)
+        -- Local-only chat messages (not synced via cr-sqlite; the chat_fts triggers come from migrations.rs, #1002)
         CREATE TABLE IF NOT EXISTS chat_messages_local (
             id          TEXT NOT NULL PRIMARY KEY,
             project_id  TEXT NOT NULL DEFAULT '',
@@ -2023,7 +2023,7 @@ fn migrate_schema_for_crsql(conn: &Connection) -> Result<(), String> {
             ALTER TABLE ai_chat_messages_new RENAME TO ai_chat_messages;
             CREATE INDEX IF NOT EXISTS idx_chat_project ON ai_chat_messages(project_id, created_at);
 
-        -- Local-only chat messages (not synced via cr-sqlite, no triggers)
+        -- Local-only chat messages (not synced via cr-sqlite; the chat_fts triggers come from migrations.rs, #1002)
         CREATE TABLE IF NOT EXISTS chat_messages_local (
             id          TEXT NOT NULL PRIMARY KEY,
             project_id  TEXT NOT NULL DEFAULT '',

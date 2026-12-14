@@ -540,9 +540,13 @@ mod tests {
         // `Some(ref old_version) if old_version == "99"` arm (migrate_v100,
         // `chat_messages_local.job_run_id` and `job_run_outcome`, both
         // nullable TEXT, no backfill) is that new migration arm.
+        // #1002 (piece 2): bumped 100 → 101. The new
+        // `Some(ref old_version) if old_version == "100"` arm (migrate_v101,
+        // triggers that keep `chat_fts` current, plus a one-time rebuild) is
+        // that new migration arm.
 
         const LOWEST_SUPPORTED_VERSION: u32 = 62;
-        const CURRENT_VERSION: u32 = 100;
+        const CURRENT_VERSION: u32 = 101;
         
         // Parse SCHEMA_VERSION from migrations.rs
         let schema_version: u32 = crate::migrations::SCHEMA_VERSION.parse().expect("SCHEMA_VERSION should parse as u32");
@@ -3186,6 +3190,464 @@ mod tests {
         let notes_after: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
         assert_eq!(notes_after, notes_before, "pre-existing notes must survive the v99→v100 migration untouched");
 
+        unsafe {
+            std::env::remove_var("PANE_TEST_MODE");
+            std::env::remove_var("PANE_TEST_DB");
+        }
+    }
+
+    // ─── #1002 (piece 2) v101: keep the chat search index current ────────────
+    //
+    // `chat_fts` is an external-content FTS5 index over `chat_messages_local`.
+    // Before v101 nothing kept it current except the rebuild at startup, so a
+    // message written since the last launch was not found by `search_memory`
+    // until the next launch. v101 adds triggers on `chat_messages_local` that
+    // keep `chat_fts` in step on every insert, delete, content update, and
+    // `INSERT OR REPLACE`, then rebuilds the index once. Both tables are
+    // per-device (not in `CRR_TABLES`). Test text is made up.
+
+    /// The triggers v101 adds, by name.
+    const CHAT_FTS_TRIGGERS_1002: [&str; 4] =
+        ["chat_fts_delete", "chat_fts_insert", "chat_fts_replace", "chat_fts_update"];
+
+    /// Index-only hit count: `chat_fts MATCH` returns the rowids the index
+    /// holds, so a stale entry for a deleted or replaced row still counts.
+    fn chat_fts_hits_1002(conn: &Connection, term: &str) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM chat_fts WHERE chat_fts MATCH ?1", params![term], |r| r.get(0))
+            .expect("chat_fts MATCH")
+    }
+
+    fn chat_triggers_1002(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='chat_messages_local' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    fn chat_trigger_names_1002(conn: &Connection) -> Vec<String> {
+        chat_triggers_1002(conn).into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// FTS5's own consistency check against the content table. Errors if the
+    /// index holds an entry the table does not, or misses one it does.
+    fn chat_fts_integrity_ok_1002(conn: &Connection) -> Result<(), String> {
+        conn.execute("INSERT INTO chat_fts(chat_fts, rank) VALUES('integrity-check', 1)", [])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Every row's id, rowid, content, and created_at, to prove the migration
+    /// rewrites nothing.
+    fn chat_rows_1002(conn: &Connection) -> Vec<(String, i64, String, String)> {
+        conn.prepare("SELECT id, rowid, content, created_at FROM chat_messages_local ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// A real v100 database: a fresh install with any chat_fts trigger taken
+    /// off, stamped "100", holding two rows written after the index was last
+    /// rebuilt (so the index misses them, as on a real v100 install).
+    fn make_v100_chat_db_1002() -> Connection {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        for name in CHAT_FTS_TRIGGERS_1002 {
+            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {};", name)).expect("take the trigger off");
+        }
+        assert!(chat_trigger_names_1002(&conn).is_empty(), "a v100 database has no chat_fts trigger");
+        conn.execute("UPDATE ai_settings SET value = '100' WHERE key = 'schema_version'", [])
+            .expect("stamp v100");
+        conn.execute_batch(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at)
+             VALUES ('old-1', 'workspace', 'sess-old', 'user', 'made-up note about pangolin5512 crates', '2026-12-01 10:00:00');
+             INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at)
+             VALUES ('old-2', 'workspace', 'sess-old', 'assistant', 'made-up reply about okapi6623 boxes', '2026-12-01 10:00:05');",
+        )
+        .expect("seed two rows the index does not hold");
+        assert_eq!(chat_fts_hits_1002(&conn, "pangolin5512"), 0, "a v100 index misses rows written since the last rebuild");
+        conn
+    }
+
+    /// R1: the bug as the maintainer saw it. A message saved through the real
+    /// `save_chat_message` command after launch is found at once by the real
+    /// `search_memory` tool, with no restart and no manual rebuild. Semantic
+    /// search is off, so only the keyword index can find it.
+    #[test]
+    fn r1_search_memory_finds_a_message_saved_after_launch_without_restart_1002() {
+        use tauri::Manager;
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        let app = tauri::test::mock_app();
+        app.manage(crate::database::DbState::new(conn));
+
+        {
+            let db = app.state::<crate::database::DbState>();
+            let guard = db.0.lock().unwrap();
+            assert_ne!(
+                crate::database::get_ai_setting(&guard, "embeddings_enabled").as_deref(),
+                Some("true"),
+                "semantic search must be off so only chat_fts can find the message"
+            );
+        }
+
+        crate::ai::chat::save_chat_message(
+            "msg-r1-1002".to_string(),
+            "workspace".to_string(),
+            "sess-r1-1002".to_string(),
+            "user".to_string(),
+            "lol the made-up wombat8813 thing was funny".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            app.state::<crate::database::DbState>(),
+        )
+        .expect("save_chat_message should succeed");
+
+        let db = app.state::<crate::database::DbState>();
+        let result = crate::ai::tools::execute_single_tool(
+            "search_memory",
+            &serde_json::json!({ "query": "wombat8813" }),
+            &db,
+            &None,
+            app.handle(),
+        )
+        .expect("search_memory should run");
+        // The no-hit reply echoes the query ("No results found for '...'"),
+        // so look for a chat result line, not the bare word.
+        assert!(
+            result.lines().any(|l| l.contains("[chat/user @") && l.contains("wombat8813")),
+            "a message saved after launch must be found by search_memory without a restart; got: {}",
+            result
+        );
+    }
+
+    /// R2: upgrading a v100 database adds the triggers, rebuilds the index
+    /// once so rows written before the upgrade are findable, rewrites no row,
+    /// and leaves both tables per-device. A row written after the upgrade is
+    /// findable too.
+    #[test]
+    fn r2_v100_to_v101_adds_triggers_and_indexes_existing_rows_1002() {
+        let conn = make_v100_chat_db_1002();
+        let rows_before = chat_rows_1002(&conn);
+
+        crate::migrations::run_migrations(&conn).expect("v100→v101 migration should succeed");
+
+        assert_eq!(get_schema_version(&conn), Some(crate::migrations::SCHEMA_VERSION.to_string()));
+        assert_eq!(chat_trigger_names_1002(&conn), CHAT_FTS_TRIGGERS_1002.to_vec(), "v101 must add exactly the four chat_fts triggers");
+        assert_eq!(chat_fts_hits_1002(&conn, "pangolin5512"), 1, "a row written before the upgrade must be findable after it");
+        assert_eq!(chat_fts_hits_1002(&conn, "okapi6623"), 1, "a row written before the upgrade must be findable after it");
+        assert_eq!(chat_rows_1002(&conn), rows_before, "the migration must not rewrite, move, or delete any chat row");
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must match chat_messages_local after the upgrade");
+
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content) VALUES ('new-1', 'workspace', 'sess-new', 'user', 'made-up capybara3301 line')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(chat_fts_hits_1002(&conn, "capybara3301"), 1, "a row written after the upgrade must be findable at once");
+
+        for table in ["chat_messages_local", "chat_fts"] {
+            assert!(!crate::migrations::CRR_TABLES.contains(&table), "{} is per-device", table);
+            assert!(!table_exists(&conn, &format!("{}__crsql_clock", table)), "no CRR clock table for {}", table);
+        }
+    }
+
+    /// The arm is safe to run twice: put the stamp back to "100" (as if the
+    /// app quit after the step and before the stamp) and run it again. Same
+    /// four triggers, each row indexed exactly once, index consistent.
+    #[test]
+    fn test_v101_migration_runs_twice_safely_1002() {
+        let conn = make_v100_chat_db_1002();
+        crate::migrations::run_migrations(&conn).expect("first v100→v101 run should succeed");
+        conn.execute("UPDATE ai_settings SET value = '100' WHERE key = 'schema_version'", []).unwrap();
+        crate::migrations::run_migrations(&conn).expect("second v100→v101 run should succeed");
+
+        assert_eq!(get_schema_version(&conn), Some(crate::migrations::SCHEMA_VERSION.to_string()));
+        assert_eq!(chat_trigger_names_1002(&conn), CHAT_FTS_TRIGGERS_1002.to_vec());
+        assert_eq!(chat_fts_hits_1002(&conn, "pangolin5512"), 1, "each row indexed exactly once after two runs");
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must stay consistent after two runs");
+        conn.execute("DELETE FROM chat_messages_local WHERE id = 'old-1'", []).expect("a delete after two runs must not fail");
+        assert_eq!(chat_fts_hits_1002(&conn, "pangolin5512"), 0);
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must stay consistent after a delete");
+    }
+
+    /// The arm runs its step and only then stamps the version. Sabotage the
+    /// step (a plain table named `chat_fts`, which cannot be rebuilt) and
+    /// assert the error surfaces, the stamp stays "100", and the triggers
+    /// made earlier in the same transaction are rolled back.
+    #[test]
+    fn test_migrate_v101_stamp_happens_after_step_not_before_1002() {
+        let conn = make_v100_chat_db_1002();
+        conn.execute_batch("DROP TABLE chat_fts; CREATE TABLE chat_fts (content TEXT);").expect("sabotage");
+        let result = crate::migrations::run_migrations(&conn);
+        assert!(result.is_err(), "run_migrations must surface migrate_v101's failure, not swallow it");
+        assert_eq!(get_schema_version(&conn), Some("100".to_string()), "the stamp must not advance when the step failed");
+        assert!(chat_trigger_names_1002(&conn).is_empty(), "a failed step must leave no half-made trigger set");
+    }
+
+    /// A fresh install and the v100→v101 arm create the same triggers with
+    /// the same SQL, so the two paths cannot drift.
+    #[test]
+    fn test_v101_chat_fts_triggers_fresh_install_parity_1002() {
+        let fresh = setup_test_db();
+        crate::migrations::run_migrations(&fresh).expect("fresh install should succeed");
+        let migrated = make_v100_chat_db_1002();
+        crate::migrations::run_migrations(&migrated).expect("v100→v101 migration should succeed");
+        assert_eq!(chat_trigger_names_1002(&fresh), CHAT_FTS_TRIGGERS_1002.to_vec(), "a fresh install must have the four triggers");
+        assert_eq!(chat_triggers_1002(&migrated), chat_triggers_1002(&fresh), "trigger SQL must match, name for name");
+    }
+
+    /// R3: a DELETE (as `archive.rs` moves rows out) removes the row from the
+    /// index, checked on the index itself, not through a join.
+    #[test]
+    fn r3_delete_removes_the_row_from_chat_fts_1002() {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content) VALUES ('del-1', 'workspace', 'sess-d', 'user', 'made-up tapir2210 words')",
+            [],
+        )
+        .unwrap();
+        // Bring the index up to date by hand so this test checks the delete
+        // path alone, whatever the insert path does.
+        conn.execute("INSERT INTO chat_fts(chat_fts) VALUES('rebuild')", []).unwrap();
+        assert_eq!(chat_fts_hits_1002(&conn, "tapir2210"), 1);
+
+        conn.execute("DELETE FROM chat_messages_local WHERE id = ?1", params!["del-1"]).unwrap();
+
+        assert_eq!(chat_fts_hits_1002(&conn, "tapir2210"), 0, "a deleted row must leave no entry in chat_fts");
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must match the table after a delete");
+    }
+
+    /// An UPDATE of `content` (as the one-time image-path repair does)
+    /// re-indexes the row: the old words go, the new words are found.
+    #[test]
+    fn r3_update_of_content_reindexes_the_row_1002() {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content) VALUES ('upd-1', 'workspace', 'sess-u', 'user', 'made-up ibex4410 before')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO chat_fts(chat_fts) VALUES('rebuild')", []).unwrap();
+
+        conn.execute("UPDATE chat_messages_local SET content = 'made-up gazelle7720 after' WHERE id = 'upd-1'", []).unwrap();
+        conn.execute("UPDATE chat_messages_local SET model = 'test-model' WHERE id = 'upd-1'", []).unwrap();
+
+        assert_eq!(chat_fts_hits_1002(&conn, "ibex4410"), 0, "the old words must leave the index");
+        assert_eq!(chat_fts_hits_1002(&conn, "gazelle7720"), 1, "the new words must be indexed once");
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must match the table after an update");
+    }
+
+    /// R4: `INSERT OR REPLACE` of the same id, exactly as `save_chat_message`
+    /// writes it, on the app's real connection (`database::open_connection`).
+    /// That connection leaves `recursive_triggers` off, and with it off SQLite
+    /// does not fire delete triggers for the row REPLACE removes (shown on a
+    /// bare table below). The design must still leave exactly one indexed
+    /// copy: the old words gone, the new words found once.
+    #[test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    fn r4_insert_or_replace_leaves_exactly_one_indexed_copy_1002() {
+        use tempfile::TempDir;
+        let temp_dir = TempDir::new().expect("tempdir");
+        let db_path = temp_dir.path().join("r4-1002.db");
+        unsafe {
+            std::env::set_var("PANE_TEST_MODE", "1");
+            std::env::set_var("PANE_TEST_DB", db_path.to_str().unwrap());
+            std::env::set_var("PANE_TEST_ROOT", temp_dir.path());
+        }
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+
+        let conn = crate::database::open_connection(None).expect("the app's own connection");
+        let recursive: i64 = conn.query_row("PRAGMA recursive_triggers", [], |r| r.get(0)).unwrap();
+        assert_eq!(recursive, 0, "the app's connection runs with recursive_triggers off; the trigger design depends on it");
+
+        // What SQLite does, on a bare table with plain insert and delete
+        // triggers: with recursive_triggers off, REPLACE fires no delete
+        // trigger and the replaced row's words stay in the index.
+        let bare = setup_test_db();
+        bare.execute_batch(
+            "CREATE TABLE m (id TEXT NOT NULL PRIMARY KEY, content TEXT NOT NULL DEFAULT '');
+             CREATE VIRTUAL TABLE f USING fts5(content, content='m', content_rowid='rowid');
+             CREATE TRIGGER f_i AFTER INSERT ON m BEGIN INSERT INTO f(rowid, content) VALUES (new.rowid, new.content); END;
+             CREATE TRIGGER f_d AFTER DELETE ON m BEGIN INSERT INTO f(f, rowid, content) VALUES ('delete', old.rowid, old.content); END;
+             INSERT INTO m VALUES ('x', 'made-up first');
+             INSERT OR REPLACE INTO m VALUES ('x', 'made-up second');",
+        )
+        .unwrap();
+        let stale: i64 = bare.query_row("SELECT COUNT(*) FROM f WHERE f MATCH 'first'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stale, 1, "with recursive_triggers off, REPLACE does not fire the delete trigger");
+
+        crate::migrations::run_migrations(&conn).expect("fresh install on the app's connection");
+        let save = |content: &str| {
+            conn.execute(
+                "INSERT OR REPLACE INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, attachment_ids, tool_calls, tool_results, model, token_count, agent_id) VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), ?6, ?7, ?8, ?9, ?10, ?11)",
+                params!["msg-r4", "workspace", "sess-r4", "assistant", content, None::<String>, None::<String>, None::<String>, Some("test-model"), None::<i64>, None::<String>],
+            )
+            .expect("save");
+        };
+        save("made-up draft heron6650 text");
+        save("made-up final egret7760 text");
+
+        assert_eq!(chat_fts_hits_1002(&conn, "heron6650"), 0, "the replaced row's words must leave the index");
+        assert_eq!(chat_fts_hits_1002(&conn, "egret7760"), 1, "the new row must be indexed exactly once");
+        let indexed: i64 = conn.query_row("SELECT COUNT(*) FROM chat_fts_docsize", [], |r| r.get(0)).unwrap();
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local", [], |r| r.get(0)).unwrap();
+        assert_eq!((indexed, rows), (1, 1), "one row, one index entry");
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must match the table after REPLACE");
+
+        // A plain INSERT of an id that exists fails and leaves the index as it was.
+        let dup = conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content) VALUES ('msg-r4', 'workspace', 'sess-r4', 'user', 'made-up stork8870')",
+            [],
+        );
+        assert!(dup.is_err(), "a plain duplicate insert still fails");
+        assert_eq!(chat_fts_hits_1002(&conn, "egret7760"), 1, "a failed duplicate insert must not unindex the existing row");
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must match the table after a failed insert");
+
+        drop(conn);
+        unsafe {
+            std::env::remove_var("PANE_TEST_MODE");
+            std::env::remove_var("PANE_TEST_DB");
+        }
+    }
+
+    /// R5: `SCHEMA_VERSION` is the single place the new version is written in
+    /// `migrations.rs`; every arm stamps through the constant.
+    #[test]
+    fn r5_schema_version_literal_appears_once_1002() {
+        let src = include_str!("migrations.rs");
+        let needle = format!("\"{}\"", crate::migrations::SCHEMA_VERSION);
+        assert_eq!(crate::migrations::SCHEMA_VERSION, "101", "#1002 bumps the schema to 101");
+        assert_eq!(src.matches(&needle).count(), 1, "the version literal must appear only in the SCHEMA_VERSION constant");
+    }
+
+    /// The REAL `tests/fixtures/upgrade-from-v100.db` fixture (built by
+    /// `scripts/build-v100-fixture.sh`, verified by
+    /// `scripts/verify-upgrade-fixture.sh`), not an in-memory downgrade. It
+    /// holds chat rows the v100 index misses.
+    #[test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    fn test_upgrade_from_v100_fixture_migrates_cleanly_to_v101() {
+        use std::path::PathBuf;
+        use tempfile::TempDir;
+
+        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/upgrade-from-v100.db");
+        assert!(fixture_path.exists(), "upgrade-from-v100.db fixture not found at {:?}; see scripts/build-v100-fixture.sh", fixture_path);
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let scratch_path = temp_dir.path().join("scratch-upgrade-v100.db");
+        std::fs::copy(&fixture_path, &scratch_path).expect("copy fixture to scratch path");
+        unsafe {
+            std::env::set_var("PANE_TEST_MODE", "1");
+            std::env::set_var("PANE_TEST_DB", scratch_path.to_str().unwrap());
+            std::env::set_var("PANE_TEST_ROOT", temp_dir.path());
+        }
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+
+        let conn = rusqlite::Connection::open(&scratch_path).expect("open fixture db");
+        let version_before: String = conn
+            .query_row("SELECT value FROM ai_settings WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_before, "100", "fixture must be stamped at v100 before migration");
+        assert!(chat_trigger_names_1002(&conn).is_empty(), "a v100 fixture has no chat_fts trigger");
+        assert_eq!(chat_fts_hits_1002(&conn, "marmoset4471"), 0, "the fixture's new row is not in the v100 index");
+        let notes_before: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        let rows_before = chat_rows_1002(&conn);
+
+        let result = crate::migrations::run_migrations(&conn);
+        assert!(result.is_ok(), "v100→{} migration on the real fixture must succeed: {:?}", crate::migrations::SCHEMA_VERSION, result);
+
+        let version_after: String = conn
+            .query_row("SELECT value FROM ai_settings WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_after, crate::migrations::SCHEMA_VERSION);
+        assert_eq!(chat_trigger_names_1002(&conn), CHAT_FTS_TRIGGERS_1002.to_vec());
+        assert_eq!(chat_fts_hits_1002(&conn, "marmoset4471"), 1, "the row the v100 index missed must be findable");
+        let indexed: i64 = conn.query_row("SELECT COUNT(*) FROM chat_fts_docsize", [], |r| r.get(0)).unwrap();
+        assert_eq!(indexed as usize, rows_before.len(), "every chat row is indexed after the one-time rebuild");
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must match chat_messages_local after the upgrade");
+        assert_eq!(chat_rows_1002(&conn), rows_before, "no chat row is rewritten or lost");
+        let notes_after: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes_after, notes_before, "pre-existing notes must survive the v100→v101 migration untouched");
+
+        unsafe {
+            std::env::remove_var("PANE_TEST_MODE");
+            std::env::remove_var("PANE_TEST_DB");
+        }
+    }
+
+    /// The one-time rebuild on a large database: 20,000 made-up chat rows in a
+    /// v100 file database, none in the index. After the upgrade every row is
+    /// indexed. Prints how long the upgrade and a bare startup-style rebuild
+    /// take, for the PR's cost statement.
+    #[test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    fn test_v101_rebuild_indexes_every_row_of_a_large_database_1002() {
+        use tempfile::TempDir;
+        const ROWS: i64 = 20_000;
+        let temp_dir = TempDir::new().expect("tempdir");
+        let db_path = temp_dir.path().join("large-v100.db");
+        unsafe {
+            std::env::set_var("PANE_TEST_MODE", "1");
+            std::env::set_var("PANE_TEST_DB", db_path.to_str().unwrap());
+            std::env::set_var("PANE_TEST_ROOT", temp_dir.path());
+        }
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+
+        let conn = crate::database::open_connection(None).expect("open file db");
+        crate::migrations::run_migrations(&conn).expect("fresh install");
+        for name in CHAT_FTS_TRIGGERS_1002 {
+            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {};", name)).unwrap();
+        }
+        conn.execute("UPDATE ai_settings SET value = '100' WHERE key = 'schema_version'", []).unwrap();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at) VALUES (?1, 'workspace', ?2, ?3, ?4, datetime('now'))")
+                    .unwrap();
+                for i in 0..ROWS {
+                    let content = format!(
+                        "made-up message {i} about topic{} with filler words that pad the line to a typical chat length, \
+                         alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau \
+                         upsilon phi chi psi omega, then one more sentence so the row is about three hundred characters long.",
+                        i % 97
+                    );
+                    let role = if i % 2 == 0 { "user" } else { "assistant" };
+                    stmt.execute(params![format!("large-{i}"), format!("sess-{}", i % 50), role, content]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(chat_fts_hits_1002(&conn, "topic42"), 0, "the v100 index holds none of the seeded rows");
+
+        let started = std::time::Instant::now();
+        crate::migrations::run_migrations(&conn).expect("v100→v101 on a large database");
+        let upgrade_ms = started.elapsed().as_millis();
+
+        let indexed: i64 = conn.query_row("SELECT COUNT(*) FROM chat_fts_docsize", [], |r| r.get(0)).unwrap();
+        assert_eq!(indexed, ROWS, "every row is indexed after the one-time rebuild");
+        assert!(chat_fts_hits_1002(&conn, "topic42") > 0);
+
+        let started = std::time::Instant::now();
+        conn.execute("INSERT INTO chat_fts(chat_fts) VALUES('rebuild')", []).unwrap();
+        let startup_rebuild_ms = started.elapsed().as_millis();
+        eprintln!(
+            "[MIGRATION-v101-TIMING] rows={} upgrade_including_backup_ms={} startup_style_rebuild_ms={}",
+            ROWS, upgrade_ms, startup_rebuild_ms
+        );
+
+        drop(conn);
         unsafe {
             std::env::remove_var("PANE_TEST_MODE");
             std::env::remove_var("PANE_TEST_DB");
