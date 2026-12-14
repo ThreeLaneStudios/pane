@@ -9,6 +9,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 ## [Unreleased]
 
 - Jobs: a one-time job that was stopped at a tool that can remove or overwrite things no longer keeps a Needs your OK label that nothing can clear. Its request now closes when the job ends, which also stops these requests from using up the limit on waiting requests for a connection. (#948)
+- Settings: if a number under AI behavior cannot be saved, the box goes back to the last saved number and says so. (#941)
 - Connections: if Pane cannot reach a service while renewing your sign-in, for example because you are offline, the connection now stays signed in and the next try renews it. Before, it said the service stopped accepting your sign-in and asked you to sign in again for no reason. A real refusal by the service still asks you to sign in again. (#946)
 
 ## [1.0.99] - 2026-12-13
