@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # =============================================================================
-# CI Guard Runner — Pane hardcoded-constant guards (G1–G6)
+# CI Guard Runner: Pane hardcoded-constant guards (G1-G8)
 # =============================================================================
 # Usage:
 #   run-guards.sh g1            — run guard G1 only
 #   run-guards.sh g2            — run guard G2 only
-#   run-guards.sh all           — run all guards (G1–G6)
+#   run-guards.sh all           : run all guards (G1-G8), report every failure
+#   run-guards.sh modes         : print the mode table (one GN=mode line per guard)
 #   run-guards.sh test          — run unit tests against fixtures
 #
-# Mode (per-guard, configured via env var):
-#   G1_MODE=report   (default) — log violations, never fail the build
-#   G1_MODE=fail               — log violations AND exit non-zero
-#   Same for G2_MODE … G6_MODE
+# Mode (per guard). ONE source: the GUARD_MODES table below. CI and the local
+# command both read it, so `run-guards.sh all` exits non-zero on exactly what
+# CI fails on. A guard with no table entry is a hard error.
+#   fail   : log violations AND exit non-zero
+#   report : log violations, never fail the build
+# An env var (G3_MODE=report) overrides one guard for an ad hoc run. CI sets none.
 #
 # Output format per violation:
 #   file:line — matched literal — GUARD_ID — mode:MODE — audit:AUDIT_REF
@@ -58,6 +61,46 @@ AUDIT_DOC="docs/dev-hygiene-playbook.md, Appendix E (CI guard catalog)"
 
 # Track overall exit code — stays 0 unless a guard in fail mode has violations
 OVERALL_EXIT=0
+FAILED_GUARDS=""
+
+# ---------------------------------------------------------------------------
+# GUARD_MODES: the single source of every guard's mode (#1000).
+# One "GN=mode" per line. Add a line here when adding a guard_gN function.
+#   G4: report, permanent (picker seeds are intentional)
+#   G5: report until #1324 (gateway emits contextWindow)
+# ---------------------------------------------------------------------------
+GUARD_MODES="G1=fail
+G2=fail
+G3=fail
+G4=report
+G5=report
+G6=fail
+G7=fail
+G8=fail"
+
+# guard_mode <GUARD_ID>: env override, else the table, else a hard error.
+# Prints the mode on stdout and returns 0, or prints a message on stderr and
+# returns 1 with nothing on stdout. It never calls exit: it runs inside $(...),
+# where exit only ends a subshell, and under `guard_gN || true` set -e is off.
+# Callers MUST test the return code explicitly (run_guard does).
+# A mode is exactly "fail" or "report"; anything else is an error.
+guard_mode() {
+  local guard_id="$1"
+  local mode_var="G${guard_id#G}_MODE"
+  local mode="${!mode_var:-}"
+  if [[ -z "$mode" ]]; then
+    mode="$(printf '%s\n' "$GUARD_MODES" | sed -n "s/^${guard_id}=//p" | head -n1)"
+  fi
+  if [[ -z "$mode" ]]; then
+    echo "❌ no mode defined for ${guard_id} in GUARD_MODES (scripts/ci-guards/run-guards.sh)" >&2
+    return 1
+  fi
+  if [[ "$mode" != "fail" && "$mode" != "report" ]]; then
+    echo "❌ invalid mode '${mode}' for ${guard_id} (must be fail or report)" >&2
+    return 1
+  fi
+  printf '%s' "$mode"
+}
 
 # ---------------------------------------------------------------------------
 # Utility: print_header / print_pass / print_fail / print_report_only
@@ -103,8 +146,15 @@ run_guard() {
   local allowlist_tag="$3"
   local rg_output="$4"
 
-  local mode_var="G${guard_id#G}_MODE"
-  local mode="${!mode_var:-report}"
+  local mode
+  if ! mode="$(guard_mode "$guard_id")"; then
+    # Explicit, not set -e: a guard with no valid mode fails the run and is
+    # listed by name. It is never treated as report.
+    echo "❌ ${guard_id}: no valid mode, counted as a failure" >&2
+    OVERALL_EXIT=1
+    FAILED_GUARDS="${FAILED_GUARDS} ${guard_id}"
+    return 1
+  fi
 
   print_header "$guard_id" "$description" "$mode"
 
@@ -141,6 +191,7 @@ run_guard() {
   if [[ "$mode" == "fail" ]]; then
     print_footer_fail "$guard_id" "$count"
     OVERALL_EXIT=1
+    FAILED_GUARDS="${FAILED_GUARDS} ${guard_id}"
     return 1
   else
     print_footer_report "$guard_id" "$count"
@@ -376,28 +427,38 @@ case "$COMMAND" in
   g7) guard_g7 ;;
   g8) guard_g8 ;;
   all)
-    guard_g1
-    guard_g2
-    guard_g3
-    guard_g4
-    guard_g5
-    guard_g6
-    guard_g7
-    guard_g8
+    # Run every guard even after a failure (guard_gN returns 1 in fail mode,
+    # which would otherwise stop the script under set -e).
+    guard_g1 || true
+    guard_g2 || true
+    guard_g3 || true
+    guard_g4 || true
+    guard_g5 || true
+    guard_g6 || true
+    guard_g7 || true
+    guard_g8 || true
     echo ""
     echo "════════════════════════════════════════════════════════════════"
     if [[ "$OVERALL_EXIT" -eq 0 ]]; then
-      echo "forbid-hardcoded-constants: all guards passed"
+      echo "forbid-hardcoded-constants: all guards passed (report-only guards print but do not fail)"
     else
-      echo "forbid-hardcoded-constants: one or more guards FAILED (see above)"
+      echo "forbid-hardcoded-constants: FAILED guards:${FAILED_GUARDS} (see above)"
     fi
     echo "════════════════════════════════════════════════════════════════"
+    ;;
+  modes)
+    # Every line must be GN=fail or GN=report, so a bad table cannot be read as report.
+    if printf '%s\n' "$GUARD_MODES" | grep -qv -E '^G[0-9]+=(fail|report)$'; then
+      echo "❌ GUARD_MODES has a line that is not GN=fail or GN=report" >&2
+      exit 1
+    fi
+    printf '%s\n' "$GUARD_MODES"
     ;;
   test)
     exec "$(dirname "$0")/tests/run-tests.sh"
     ;;
   *)
-    echo "Usage: run-guards.sh [g1|g2|g3|g4|g5|g6|g7|g8|all|test]" >&2
+    echo "Usage: run-guards.sh [g1|g2|g3|g4|g5|g6|g7|g8|all|modes|test]" >&2
     exit 1
     ;;
 esac

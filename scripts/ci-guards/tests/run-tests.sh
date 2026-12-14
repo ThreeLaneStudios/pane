@@ -261,6 +261,123 @@ assert_no_match \
   "${FIXTURES}/g8_path_shape_safe.sh"
 
 # ---------------------------------------------------------------------------
+# End-to-end mode tests (#1000): run the real run-guards.sh against a temp
+# tree. The violating literal is built at run time so this file never holds a
+# model ID literal that a guard could flag.
+# ---------------------------------------------------------------------------
+GUARD_REPO="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+RUNNER="${GUARD_REPO}/scripts/ci-guards/run-guards.sh"
+WORKFLOW="${GUARD_REPO}/.github/workflows/forbid-hardcoded-constants.yml"
+E2E_TMP="$(mktemp -d)"
+trap 'rm -rf "${E2E_TMP}"' EXIT
+
+MODEL_LITERAL='"anthropic/claude-'"opus"'-4-6"'
+
+make_tree() { # make_tree <dir> : clean tree with the guarded dirs present
+  mkdir -p "$1/src-tauri/src" "$1/src" "$1/src-gateway/src" "$1/scripts"
+  echo 'fn main() {}' > "$1/src-tauri/src/x.rs"
+}
+
+# run_runner <tree> <args...> : runs the real runner with no mode env set.
+# Sets RUN_OUT and RUN_RC.
+run_runner() {
+  local tree="$1"; shift
+  RUN_RC=0
+  RUN_OUT="$(env -u G1_MODE -u G2_MODE -u G3_MODE -u G4_MODE -u G5_MODE -u G6_MODE -u G7_MODE -u G8_MODE \
+    REPO_ROOT="$tree" bash "$RUNNER" "$@" 2>&1)" || RUN_RC=$?
+}
+
+check() { # check <name> <exit-code-of-condition>
+  if [[ "$2" -eq 0 ]]; then
+    echo "  ✅ PASS: $1"; ((PASS++)) || true
+  else
+    echo "  ❌ FAIL: $1"; ((FAIL++)) || true
+  fi
+}
+
+G3_TREE="${E2E_TMP}/g3"; make_tree "$G3_TREE"
+echo "const M: &str = ${MODEL_LITERAL};" > "$G3_TREE/src-tauri/src/x.rs"
+CLEAN_TREE="${E2E_TMP}/clean"; make_tree "$CLEAN_TREE"
+
+# Test 19: g3 with no mode env fails on a G3 violation.
+run_runner "$G3_TREE" g3
+check "E2E-1: g3 with no mode env exits non-zero on a G3 violation (rc=${RUN_RC})" "$([[ $RUN_RC -ne 0 ]]; echo $?)"
+
+# Test 20: all with no mode env fails on a G3 violation.
+run_runner "$G3_TREE" all
+check "E2E-2: all with no mode env exits non-zero on a G3 violation (rc=${RUN_RC})" "$([[ $RUN_RC -ne 0 ]]; echo $?)"
+
+# Test 21: clean tree passes.
+run_runner "$CLEAN_TREE" all
+check "E2E-3: all with no mode env exits 0 on a clean tree (rc=${RUN_RC})" "$([[ $RUN_RC -eq 0 ]]; echo $?)"
+
+# Test 22: a G4-only violation stays report-only.
+G4_TREE="${E2E_TMP}/g4"; make_tree "$G4_TREE"
+echo "const m = ${MODEL_LITERAL};" > "$G4_TREE/src/m.ts"
+run_runner "$G4_TREE" all
+check "E2E-4: G4-only violation: all exits 0 and still prints VIOLATION (rc=${RUN_RC})" \
+  "$([[ $RUN_RC -eq 0 && "$RUN_OUT" == *"VIOLATION"*"G4"* ]]; echo $?)"
+
+# Test 23: all does not stop at the first failing guard (G3 then G6).
+ALL_TREE="${E2E_TMP}/both"; make_tree "$ALL_TREE"
+echo "const M: &str = ${MODEL_LITERAL};" > "$ALL_TREE/src-tauri/src/x.rs"
+echo 'let b = r#"{"minProtocol": 3}"#;' > "$ALL_TREE/src-gateway/src/p.rs"
+run_runner "$ALL_TREE" all
+check "E2E-5: all reports both G3 and G6 failures and exits non-zero (rc=${RUN_RC})" \
+  "$([[ $RUN_RC -ne 0 && "$RUN_OUT" == *"G3 FAIL"* && "$RUN_OUT" == *"G6 FAIL"* ]]; echo $?)"
+
+# Test 24: explicit env override still works.
+RUN_RC=0
+env REPO_ROOT="$G3_TREE" G3_MODE=report bash "$RUNNER" g3 >/dev/null 2>&1 || RUN_RC=$?
+check "E2E-6: G3_MODE=report override exits 0 on a G3 violation (rc=${RUN_RC})" "$([[ $RUN_RC -eq 0 ]]; echo $?)"
+
+# Test 25: the modes table equals the pinned expectation, and the workflow
+# no longer carries a copy.
+EXPECTED_MODES="G1=fail
+G2=fail
+G3=fail
+G4=report
+G5=report
+G6=fail
+G7=fail
+G8=fail"
+ACTUAL_MODES="$(bash "$RUNNER" modes 2>&1 || true)"
+check "E2E-7a: modes table equals the pinned expectation" "$([[ "$ACTUAL_MODES" == "$EXPECTED_MODES" ]]; echo $?)"
+WF_MODE_LINES="$(rg -c 'G[0-9]_MODE' "$WORKFLOW" 2>/dev/null || true)"
+check "E2E-7b: workflow defines no G*_MODE (matches: ${WF_MODE_LINES:-0})" "$([[ -z "$WF_MODE_LINES" ]]; echo $?)"
+WF_MISSING=0
+for n in 1 2 3 4 5 6 7 8; do
+  rg -q "run-guards.sh g${n}\b" "$WORKFLOW" 2>/dev/null || WF_MISSING=1
+  grep -q "^G${n}=" <<< "$ACTUAL_MODES" || WF_MISSING=1
+done
+check "E2E-7c: every g1..g8 workflow step has a modes entry" "$WF_MISSING"
+
+# Test 26: drift pin. Every guard_gN function has a table entry.
+FN_COUNT="$(rg -c '^guard_g[0-9]+\(\)' "$RUNNER" || echo 0)"
+MODE_COUNT="$(grep -c '^G[0-9]*=' <<< "$ACTUAL_MODES" || true)"
+check "E2E-8a: guard functions (${FN_COUNT}) equal table entries (${MODE_COUNT})" "$([[ "$FN_COUNT" == "$MODE_COUNT" && "$FN_COUNT" -gt 0 ]]; echo $?)"
+
+# Test 27: a guard with no mode defined is a hard error, not a report.
+NOMODE_RUNNER="${E2E_TMP}/run-guards-nomode.sh"
+grep -v '^ *G3=' "$RUNNER" > "$NOMODE_RUNNER" || true
+RUN_RC=0
+RUN_OUT="$(env -u G3_MODE REPO_ROOT="$G3_TREE" bash "$NOMODE_RUNNER" g3 2>&1)" || RUN_RC=$?
+check "E2E-8b: guard with no mode defined is a hard error (rc=${RUN_RC})" \
+  "$([[ $RUN_RC -ne 0 && "$RUN_OUT" == *"no mode defined"* ]]; echo $?)"
+
+# Test 27b: the same through `all` (set -e is off there). A clean tree, so the
+# missing mode is the only possible cause of a failure.
+RUN_RC=0
+RUN_OUT="$(env -u G3_MODE REPO_ROOT="$CLEAN_TREE" bash "$NOMODE_RUNNER" all 2>&1)" || RUN_RC=$?
+check "E2E-8b: all with a guard missing its mode exits non-zero and names it (rc=${RUN_RC})" \
+  "$([[ $RUN_RC -ne 0 && "$RUN_OUT" == *"no mode defined for G3"* && "$RUN_OUT" == *"FAILED guards:"*"G3"* ]]; echo $?)"
+
+# Test 28: every script under scripts/ci-guards/ is still wired.
+RUN_RC=0
+bash "${GUARD_REPO}/scripts/ci-guards/check-all-guards-wired.sh" >/dev/null 2>&1 || RUN_RC=$?
+check "E2E-9: check-all-guards-wired.sh exits 0 (rc=${RUN_RC})" "$([[ $RUN_RC -eq 0 ]]; echo $?)"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo ""

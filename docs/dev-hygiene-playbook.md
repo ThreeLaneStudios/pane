@@ -641,20 +641,19 @@ Six mechanical CI guards that prevent hardcoded model strings, sampling paramete
 
 Workflow file: `.github/workflows/forbid-hardcoded-constants.yml`  
 Guard runner: `scripts/ci-guards/run-guards.sh`  
-Unit tests: `scripts/ci-guards/tests/run-tests.sh` (14 tests: 12 for G1–G5 + 2 for G6; run as self-check step before each CI run)
+Unit tests: `scripts/ci-guards/tests/run-tests.sh` (guard unit tests plus end-to-end mode and exit-code checks; the run prints its own count; run as self-check step before each CI run)
 
 ### Mode flags
 
-Each guard has a per-guard env var. Default at land: `report`. Change to `fail` in the downstream PR that cleans up that guard's violations.
+Modes live in one place: the `GUARD_MODES` table in `scripts/ci-guards/run-guards.sh` (#1000). CI reads it and the local command reads it, so `bash scripts/ci-guards/run-guards.sh all` exits non-zero on exactly what CI fails on. `bash scripts/ci-guards/run-guards.sh modes` prints the table. A guard with no table entry is a hard error. An env var such as `G3_MODE=report` overrides one guard for an ad hoc run; CI sets none.
 
-| Env var | Default | Flipped to `fail` by |
-|---------|---------|----------------------|
-| `G1_MODE` | `report` | #1321 (streaming params fix) |
-| `G2_MODE` | `report` | #1321 (streaming params fix) |
-| `G3_MODE` | `report` | #1322 (remove hardcoded model defaults) |
-| `G4_MODE` | `report` | Stays warn — picker seeds are intentional |
-| `G5_MODE` | `report` | #1324 (context window: gateway emits contextWindow) |
-| `G6_MODE` | `fail` | Landed at fail — #1336 removes all existing violations; no report window needed |
+| Guard | Mode | Note |
+|-------|------|------|
+| G1, G2 | `fail` | Flipped by #1321 (streaming params fix) |
+| G3 | `fail` | Flipped by #1322 (remove hardcoded model defaults) |
+| G4 | `report` | Stays warn, picker seeds are intentional |
+| G5 | `report` | Flips to `fail` with #1324 (context window: gateway emits contextWindow) |
+| G6, G7, G8 | `fail` | Landed at fail mode |
 
 When `mode=report`: guard logs violations, exits 0, build continues.
 When `mode=fail`: guard logs violations, exits 1, build fails.
