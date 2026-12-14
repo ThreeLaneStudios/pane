@@ -5401,8 +5401,17 @@ fn archive_terminal_jobs(conn: &rusqlite::Connection, max_age_days: Option<u32>)
 #[tauri::command]
 pub fn clear_done_jobs_command(db: State<DbState>) -> Result<usize, String> {
     eprintln!("[clear_done_jobs_command] called");
-    let conn = db.0.lock().map_err(|e| format!("clear_done_jobs_command lock: {}", e))?;
-    archive_terminal_jobs(&conn, None)
+    // #941: one fixed code to the panel, a class label only in the log. The
+    // class comes from where it failed (the lock, or the archive statement),
+    // never from the error's text.
+    let conn = db.0.lock().map_err(|_| {
+        crate::ai::tools::log_job_action_failure("clear_done_jobs", "lock");
+        "failed".to_string()
+    })?;
+    archive_terminal_jobs(&conn, None).map_err(|_| {
+        crate::ai::tools::log_job_action_failure("clear_done_jobs", "database");
+        "failed".to_string()
+    })
 }
 
 /// §3151 PR2/C24 — gate for the scheduler tick's auto-archive sweep, same
@@ -5503,9 +5512,17 @@ fn sweep_archivable_jobs(conn: &rusqlite::Connection) {
 #[tauri::command]
 pub fn run_job_now(job_id: String, db: State<DbState>, wake: State<SchedulerWake>) -> Result<(), String> {
     eprintln!("[run_job_now] called with job_id={}", job_id);
+    // #941: one fixed code to the panel, a class label only in the log. The
+    // panel decides "still running" from the row it reloads, not from this.
     {
-        let conn = db.0.lock().map_err(|e| format!("run_job_now lock: {}", e))?;
-        run_job_now_on(&conn, &job_id)?;
+        let conn = db.0.lock().map_err(|_| {
+            crate::ai::tools::log_job_action_failure("run_job_now", "lock");
+            "failed".to_string()
+        })?;
+        run_job_now_on(&conn, &job_id).map_err(|_| {
+            crate::ai::tools::log_job_action_failure("run_job_now", "refused");
+            "failed".to_string()
+        })?;
     }
     wake.signal(&format!("run_job_now job_id={}", job_id));
     Ok(())
@@ -5646,15 +5663,45 @@ pub(crate) fn run_job_once_more(conn: &rusqlite::Connection, job_id: &str) -> Re
 /// `'running'`), never a fixed sleep.
 #[tauri::command]
 pub async fn wait_for_running_job_to_stop(job_id: String, db: State<'_, DbState>) -> Result<(), String> {
-    let (session_id, initial_status): (String, String) = {
-        let conn = db.0.lock().map_err(|e| format!("wait_for_running_job_to_stop lock: {}", e))?;
+    // #941: one fixed code to the panel (`failed`, or `still_running` when the
+    // stop did not finish in time), a class label only in the log.
+    wait_for_running_job_to_stop_on(
+        &job_id,
+        &db,
+        std::time::Duration::from_millis(150),
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .map_err(|f| {
+        crate::ai::tools::log_job_action_failure("wait_for_running_job_to_stop", f.class_label());
+        f.command_code().to_string()
+    })
+}
+
+/// The body of `wait_for_running_job_to_stop`, with the poll interval and the
+/// deadline passed in so a test needs no real 30 second wait (#941). The
+/// command passes 150 ms and 30 seconds.
+pub(crate) async fn wait_for_running_job_to_stop_on(
+    job_id: &str,
+    db: &DbState,
+    poll_interval: std::time::Duration,
+    timeout: std::time::Duration,
+) -> Result<(), crate::ai::tools::JobActionFailure> {
+    use crate::ai::tools::{DbErrorClass, JobActionFailure};
+    let read_row = || -> Result<(String, String), JobActionFailure> {
+        let conn = db.0.lock().map_err(|e| JobActionFailure::Lock(e.to_string()))?;
         conn.query_row(
             "SELECT j.session_id, j.status FROM agent_jobs j WHERE j.id = ?1",
             params![job_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|e| format!("Job not found: {}", e))?
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => JobActionFailure::NotFound,
+            other => JobActionFailure::Database(DbErrorClass::of(&other), other.to_string()),
+        })
     };
+
+    let (session_id, initial_status) = read_row()?;
 
     if initial_status != "running" {
         // Already settled — nothing to wait for. Not an error: the caller
@@ -5665,19 +5712,12 @@ pub async fn wait_for_running_job_to_stop(job_id: String, db: State<'_, DbState>
     // #3132: every runtime now has a real cancel checkpoint via
     // `run_agent_loop`'s `CANCEL_FLAGS` consultation — set unconditionally,
     // same mechanism the interactive Stop button uses.
-    crate::ai::chat::stop_turn(session_id)?;
+    crate::ai::chat::stop_turn(session_id).map_err(JobActionFailure::Lock)?;
     eprintln!("[wait_for_running_job_to_stop] job_id={} cancel flag set", job_id);
 
-    let poll_interval = std::time::Duration::from_millis(150);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + timeout;
     loop {
-        let current_status: String = {
-            let conn = db.0.lock().map_err(|e| format!("wait_for_running_job_to_stop lock: {}", e))?;
-            conn.query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |row| {
-                row.get(0)
-            })
-            .map_err(|e| format!("Job not found: {}", e))?
-        };
+        let (_, current_status) = read_row()?;
         if current_status != "running" {
             eprintln!(
                 "[wait_for_running_job_to_stop] job_id={} settled at status={}",
@@ -5686,20 +5726,10 @@ pub async fn wait_for_running_job_to_stop(job_id: String, db: State<'_, DbState>
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            return Err(format!("Job {} did not stop within 30 seconds.", job_id));
+            return Err(JobActionFailure::StillRunning);
         }
         tokio::time::sleep(poll_interval).await;
     }
-}
-
-/// #941 STUB for the red commit.
-pub(crate) async fn wait_for_running_job_to_stop_on(
-    _job_id: &str,
-    _db: &DbState,
-    _poll_interval: std::time::Duration,
-    _timeout: std::time::Duration,
-) -> Result<(), crate::ai::tools::JobActionFailure> {
-    Err(crate::ai::tools::JobActionFailure::Lock(String::new()))
 }
 
 /// The one fixed error string every job-turn `Failed` outcome writes —

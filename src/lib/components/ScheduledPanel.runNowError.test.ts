@@ -5,8 +5,8 @@
  * `runJobNow` (e.g. the documented "Run now is disabled while a run is
  * already in flight" refusal) to `console.error` only — nothing in the
  * DOM changed, no toast, no inline message. This pins the fix: a visible,
- * row-level error element appears with the rejection's own message text,
- * reusing the modal's existing `sp-status`/`sp-status--error` visual
+ * row-level error element appears (since #941 with one fixed line, never the
+ * rejection's own text), reusing the modal's existing `sp-status`/`sp-status--error` visual
  * language rather than inventing new UI.
  */
 

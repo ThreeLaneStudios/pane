@@ -127,6 +127,42 @@
   const DELETE_DONE_FAILED_LINE = "Pane couldn't delete this job. Try again in a moment.";
   let deleteDoneInFlight: Set<string> = $state(new Set());
   let deleteDoneError: Map<string, string> = $state(new Map());
+
+  // #941: a failed Pause, Resume, or Delete on the Active tab, and a failed
+  // Clear done or Run now. The commands return a fixed code (`failed` or
+  // `still_running`); every line below comes from the code and the action
+  // only, never from the error's own text.
+  const PAUSE_FAILED_LINE = "Pane couldn't pause this job. Try again in a moment.";
+  const RESUME_FAILED_LINE = "Pane couldn't resume this job. Try again in a moment.";
+  const DELETE_FAILED_LINE = "Pane couldn't delete this job. Try again in a moment.";
+  const CLEAR_DONE_FAILED_LINE = "Pane couldn't clear the finished jobs. Try again in a moment.";
+  const RUN_NOW_FAILED_LINE = "Pane couldn't start this job. Try again in a moment.";
+  const STILL_RUNNING_LINE = 'This job is still running.';
+  // One line per row for Pause, Resume, and Delete. The next attempt of any
+  // row action clears it (see clearRowLines).
+  let rowActionError: Map<string, string> = $state(new Map());
+  let clearDoneError: string | null = $state(null);
+
+  function actionLine(err: unknown, failedLine: string): string {
+    return err === 'still_running' ? STILL_RUNNING_LINE : failedLine;
+  }
+
+  function setRowActionError(id: string, line: string) {
+    rowActionError = new Map(rowActionError).set(id, line);
+  }
+
+  function clearRowLines(id: string) {
+    if (rowActionError.has(id)) {
+      const cleared = new Map(rowActionError);
+      cleared.delete(id);
+      rowActionError = cleared;
+    }
+    if (runNowError.has(id)) {
+      const cleared = new Map(runNowError);
+      cleared.delete(id);
+      runNowError = cleared;
+    }
+  }
   // §36.3.7 carry-over (#3050 PR 9) — rows currently waiting on
   // `waitForRunningJobToStop` before their Pause/Delete action actually
   // applies. Separate from `runNowInFlight` (a different action, same
@@ -434,11 +470,7 @@
     runNowInFlight = new Set([...runNowInFlight, row.id]);
     // C31 (#3128, UI half): clear any stale error from a previous refusal
     // before retrying — a fresh attempt shouldn't still show the last one.
-    if (runNowError.has(row.id)) {
-      const cleared = new Map(runNowError);
-      cleared.delete(row.id);
-      runNowError = cleared;
-    }
+    clearRowLines(row.id);
     try {
       await api.runJobNow(row.id);
       await loadJobs();
@@ -450,11 +482,12 @@
       console.error('[ScheduledPanel] runJobNow failed:', e);
       // #833: the click may have been on a stale row. Reload and decide from
       // the row's own status, not from the error text: a running job gets the
-      // plain line the consent card uses; any other refusal keeps its message.
+      // plain line the consent card uses; any other refusal gets one fixed
+      // line (#941), never the command's own text.
       await loadJobs();
       const stillRunning = jobs.find((j) => j.id === row.id)?.status === 'running';
       const next = new Map(runNowError);
-      next.set(row.id, stillRunning ? 'This job is still running.' : e instanceof Error ? e.message : String(e));
+      next.set(row.id, stillRunning ? STILL_RUNNING_LINE : RUN_NOW_FAILED_LINE);
       runNowError = next;
     } finally {
       const next = new Set(runNowInFlight);
@@ -466,6 +499,7 @@
   async function handlePauseResume(e: MouseEvent, row: ScheduledJobRow) {
     e.stopPropagation();
     if (stoppingInFlight.has(row.id)) return;
+    clearRowLines(row.id);
     try {
       if (row.status === 'running') {
         // §36.3.7 carry-over (#3050 PR 9, Matt's carry-over ruling): no
@@ -490,6 +524,9 @@
       await loadJobs();
     } catch (e) {
       console.error('[ScheduledPanel] pause/resume failed:', e);
+      // #941: say so, from the code only. The reload corrects a stale row.
+      setRowActionError(row.id, actionLine(e, row.status === 'paused' ? RESUME_FAILED_LINE : PAUSE_FAILED_LINE));
+      await loadJobs();
     }
   }
 
@@ -509,6 +546,7 @@
 
   async function confirmDelete(e: MouseEvent, row: ScheduledJobRow) {
     e.stopPropagation();
+    clearRowLines(row.id);
     try {
       if (row.status === 'running') {
         // §36.3.7 carry-over (#3050 PR 9) — same wait-before-act shape as
@@ -529,6 +567,10 @@
       await loadJobs();
     } catch (e) {
       console.error('[ScheduledPanel] deleteScheduledJob failed:', e);
+      // #941: say so, from the code only. The reload corrects a stale row.
+      setRowActionError(row.id, actionLine(e, DELETE_FAILED_LINE));
+      confirmDeleteId = null;
+      await loadJobs();
     }
   }
 
@@ -539,11 +581,15 @@
   async function handleClearDone() {
     if (clearingDone || doneAll.length === 0) return;
     clearingDone = true;
+    clearDoneError = null;
     try {
       await api.clearDoneJobs();
       await loadJobs();
     } catch (e) {
       console.error('[ScheduledPanel] clearDoneJobs failed:', e);
+      // #941: one fixed line, from no part of the error's own text.
+      clearDoneError = CLEAR_DONE_FAILED_LINE;
+      await loadJobs();
     } finally {
       clearingDone = false;
     }
@@ -834,6 +880,10 @@
           {clearingDone ? 'Clearing…' : 'Clear done'}
         </button>
       </div>
+      {#if clearDoneError}
+        <!-- #941: a failed Clear done says so, next to the button. -->
+        <div class="sp-status sp-status--error row-err" data-testid="clear-done-error">{clearDoneError}</div>
+      {/if}
     {/if}
     <div class="sp-list">
       {#if activeTab === 'active'}
@@ -954,6 +1004,11 @@
               <!-- #834: the same quiet row note shape the Run now error
                    uses, in the normal text colour. -->
               <div class="sp-status row-err" data-testid="queued-note">Starts when another job finishes.</div>
+            {/if}
+            {#if rowActionError.has(row.id)}
+              <!-- #941: a failed Pause, Resume, or Delete says so, in one of
+                   the fixed lines. Same place and look as the Run now line. -->
+              <div class="sp-status sp-status--error row-err" data-testid="row-action-error" data-job-id={row.id}>{rowActionError.get(row.id)}</div>
             {/if}
             {#if runNowError.has(row.id)}
               <!-- C31 (#3128, UI half): reuses the modal's own

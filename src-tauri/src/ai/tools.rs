@@ -11415,9 +11415,22 @@ fn list_jobs_row_mapper(row: &rusqlite::Row) -> rusqlite::Result<serde_json::Val
 /// friendly message instead of a bare "0 rows" result) — no third
 /// mechanism.
 pub(crate) fn execute_cancel_job(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
-    use rusqlite::params;
     let job_id = params.get("job_id").and_then(|v| v.as_str()).ok_or_else(|| "job_id required".to_string())?;
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    // #941: the work is typed (`JobActionFailure`); the text the model gets is
+    // built here from the type, word for word as before.
+    cancel_job_work(job_id, db).map(|_| "ok".to_string()).map_err(|f| match f {
+        JobActionFailure::Lock(text) => text,
+        JobActionFailure::Database(_, text) => format!("cancel_job failed: {}", text),
+        JobActionFailure::StillRunning => format!("Job {} is running — stop it first.", job_id),
+        JobActionFailure::NotFound | JobActionFailure::WrongState => format!("Job not found: {}", job_id),
+    })
+}
+
+/// #941: the cancel itself, as a typed result. Both `execute_cancel_job` (the
+/// AI tool) and `cancel_job_command` (the panel) call this one function.
+fn cancel_job_work(job_id: &str, db: &DbState) -> Result<(), JobActionFailure> {
+    use rusqlite::params;
+    let conn = db.0.lock().map_err(|e| JobActionFailure::Lock(e.to_string()))?;
     let updated = conn
         .execute(
             // #3050 PR 9 (Reed's PR 9 scope audit §6, Matt's carry-over
@@ -11430,7 +11443,7 @@ pub(crate) fn execute_cancel_job(params: &serde_json::Value, db: &DbState) -> Re
              WHERE id = ?1 AND status != 'running'",
             params![job_id],
         )
-        .map_err(|e| format!("cancel_job failed: {}", e))?;
+        .map_err(|e| JobActionFailure::Database(DbErrorClass::of(&e), e.to_string()))?;
     if updated == 0 {
         // Single shared connection behind one Mutex, held for this whole
         // call (Reed's audit §5's own reasoning for `claim_job`) — status
@@ -11441,11 +11454,11 @@ pub(crate) fn execute_cancel_job(params: &serde_json::Value, db: &DbState) -> Re
             .query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |row| row.get::<_, String>(0))
             .ok();
         return Err(match status.as_deref() {
-            Some("running") => format!("Job {} is running — stop it first.", job_id),
-            _ => format!("Job not found: {}", job_id),
+            Some("running") => JobActionFailure::StillRunning,
+            _ => JobActionFailure::NotFound,
         });
     }
-    Ok("ok".to_string())
+    Ok(())
 }
 
 /// §36.3.7 — `pause_job`: valid from `'pending'` (a job already
@@ -11460,53 +11473,68 @@ pub(crate) fn execute_cancel_job(params: &serde_json::Value, db: &DbState) -> Re
 /// — honoring the user's original Pause click rather than leaving the job
 /// permanently `'stopped'` with no way back to the schedule.
 fn execute_pause_job(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
-    use rusqlite::params;
     let job_id = params.get("job_id").and_then(|v| v.as_str()).ok_or_else(|| "job_id required".to_string())?;
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    pause_job_work(job_id, db).map(|_| "ok".to_string()).map_err(|f| match f {
+        JobActionFailure::Lock(text) => text,
+        JobActionFailure::Database(_, text) => format!("pause_job failed: {}", text),
+        JobActionFailure::NotFound => format!("Job not found: {}", job_id),
+        JobActionFailure::WrongState | JobActionFailure::StillRunning => format!(
+            "Job {} is not pending or stopped (already running, finished, or already paused) — cannot pause.",
+            job_id
+        ),
+    })
+}
+
+/// #941: the pause itself, as a typed result (see `cancel_job_work`).
+fn pause_job_work(job_id: &str, db: &DbState) -> Result<(), JobActionFailure> {
+    use rusqlite::params;
+    let conn = db.0.lock().map_err(|e| JobActionFailure::Lock(e.to_string()))?;
     let updated = conn
         .execute(
             "UPDATE agent_jobs SET status = 'paused', updated_at = datetime('now') WHERE id = ?1 AND status IN ('pending', 'stopped')",
             params![job_id],
         )
-        .map_err(|e| format!("pause_job failed: {}", e))?;
+        .map_err(|e| JobActionFailure::Database(DbErrorClass::of(&e), e.to_string()))?;
     if updated == 0 {
         let exists: bool = conn
             .query_row("SELECT COUNT(*) FROM agent_jobs WHERE id = ?1", params![job_id], |row| row.get::<_, i64>(0))
             .map(|c| c > 0)
             .unwrap_or(false);
-        return Err(if exists {
-            format!("Job {} is not pending or stopped (already running, finished, or already paused) — cannot pause.", job_id)
-        } else {
-            format!("Job not found: {}", job_id)
-        });
+        return Err(if exists { JobActionFailure::WrongState } else { JobActionFailure::NotFound });
     }
-    Ok("ok".to_string())
+    Ok(())
 }
 
 /// §36.3.7 — `resume_job`: only valid from `'paused'`, the inverse of
 /// `pause_job` above.
 fn execute_resume_job(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
-    use rusqlite::params;
     let job_id = params.get("job_id").and_then(|v| v.as_str()).ok_or_else(|| "job_id required".to_string())?;
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    resume_job_work(job_id, db).map(|_| "ok".to_string()).map_err(|f| match f {
+        JobActionFailure::Lock(text) => text,
+        JobActionFailure::Database(_, text) => format!("resume_job failed: {}", text),
+        JobActionFailure::NotFound => format!("Job not found: {}", job_id),
+        JobActionFailure::WrongState | JobActionFailure::StillRunning => format!("Job {} is not paused — cannot resume.", job_id),
+    })
+}
+
+/// #941: the resume itself, as a typed result (see `cancel_job_work`).
+fn resume_job_work(job_id: &str, db: &DbState) -> Result<(), JobActionFailure> {
+    use rusqlite::params;
+    let conn = db.0.lock().map_err(|e| JobActionFailure::Lock(e.to_string()))?;
     let updated = conn
         .execute(
             "UPDATE agent_jobs SET status = 'pending', updated_at = datetime('now') WHERE id = ?1 AND status = 'paused'",
             params![job_id],
         )
-        .map_err(|e| format!("resume_job failed: {}", e))?;
+        .map_err(|e| JobActionFailure::Database(DbErrorClass::of(&e), e.to_string()))?;
     if updated == 0 {
         let exists: bool = conn
             .query_row("SELECT COUNT(*) FROM agent_jobs WHERE id = ?1", params![job_id], |row| row.get::<_, i64>(0))
             .map(|c| c > 0)
             .unwrap_or(false);
-        return Err(if exists {
-            format!("Job {} is not paused — cannot resume.", job_id)
-        } else {
-            format!("Job not found: {}", job_id)
-        });
+        return Err(if exists { JobActionFailure::WrongState } else { JobActionFailure::NotFound });
     }
-    Ok("ok".to_string())
+    Ok(())
 }
 
 /// §36.3.8 (#3050 PR 8): thin pass-through commands so the Home Scheduled
@@ -11524,15 +11552,20 @@ fn execute_resume_job(params: &serde_json::Value, db: &DbState) -> Result<String
 #[tauri::command]
 pub fn pause_job_command(job_id: String, db: State<DbState>) -> Result<(), String> {
     eprintln!("[pause_job_command] called with job_id={}", job_id);
-    let params = serde_json::json!({ "job_id": job_id });
-    execute_pause_job(&params, &db).map(|_| ())
+    // #941: one fixed code to the panel; the log gets a class label only.
+    pause_job_work(&job_id, &db).map_err(|f| {
+        log_job_action_failure("pause_job", f.class_label());
+        f.command_code().to_string()
+    })
 }
 
 #[tauri::command]
 pub fn resume_job_command(job_id: String, db: State<DbState>) -> Result<(), String> {
     eprintln!("[resume_job_command] called with job_id={}", job_id);
-    let params = serde_json::json!({ "job_id": job_id });
-    execute_resume_job(&params, &db).map(|_| ())
+    resume_job_work(&job_id, &db).map_err(|f| {
+        log_job_action_failure("resume_job", f.class_label());
+        f.command_code().to_string()
+    })
 }
 
 /// §36.3.8/Notes ("Delete asks for confirmation and keeps the session's
@@ -11544,41 +11577,56 @@ pub fn resume_job_command(job_id: String, db: State<DbState>) -> Result<(), Stri
 #[tauri::command]
 pub fn cancel_job_command(job_id: String, db: State<DbState>) -> Result<(), String> {
     eprintln!("[cancel_job_command] called with job_id={}", job_id);
-    let params = serde_json::json!({ "job_id": job_id });
-    execute_cancel_job(&params, &db).map(|_| ())
+    cancel_job_work(&job_id, &db).map_err(|f| {
+        log_job_action_failure("cancel_job", f.class_label());
+        f.command_code().to_string()
+    })
 }
 
-/// #941: why a panel action on a job did not happen. STUB for the red commit.
+/// #941: why a panel action on a job did not happen. Decided from the row's
+/// state and the driver's error code, never from any message text.
+///
+/// The `String` in `Database` and `Lock` is the driver's or the lock's own
+/// text. Only the AI tool wording (`execute_*`) reads it, because the model
+/// has always been told it. The panel commands never read it: they return
+/// `command_code()`, and the log gets `class_label()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JobActionFailure {
     NotFound,
+    /// The job exists but is not in a state the action works from.
     WrongState,
+    /// The job is running, so the action was refused or the stop ran out of time.
     StillRunning,
     Database(DbErrorClass, String),
     Lock(String),
 }
 
 impl JobActionFailure {
+    /// The one word the log gets. No ids, no driver text.
     pub(crate) fn class_label(&self) -> &'static str {
-        ""
+        match self {
+            JobActionFailure::NotFound => "not_found",
+            JobActionFailure::WrongState => "wrong_state",
+            JobActionFailure::StillRunning => "still_running",
+            JobActionFailure::Database(DbErrorClass::Constraint, _) => "constraint",
+            JobActionFailure::Database(_, _) => "database",
+            JobActionFailure::Lock(_) => "lock",
+        }
     }
+
+    /// The fixed code the command hands the panel.
     pub(crate) fn command_code(&self) -> &'static str {
-        ""
+        match self {
+            JobActionFailure::StillRunning => "still_running",
+            _ => "failed",
+        }
     }
 }
 
-fn pause_job_work(_job_id: &str, _db: &DbState) -> Result<(), JobActionFailure> {
-    Err(JobActionFailure::Lock(String::new()))
-}
-
-fn resume_job_work(_job_id: &str, _db: &DbState) -> Result<(), JobActionFailure> {
-    Err(JobActionFailure::Lock(String::new()))
-}
-
-fn cancel_job_work(_job_id: &str, _db: &DbState) -> Result<(), JobActionFailure> {
-    Err(JobActionFailure::Lock(String::new()))
-}
-
+/// #941: the one place a failed panel action is logged. It prints
+/// `[<action>] failed class=<label>` (a class label only: no id, no driver
+/// text), and under test it also records the same string, so a test can read
+/// the line that was printed.
 pub(crate) fn log_job_action_failure(action: &str, class: &str) {
     let line = format!("[{}] failed class={}", action, class);
     eprintln!("{}", line);
@@ -11615,7 +11663,7 @@ pub(crate) enum DbErrorClass {
 }
 
 impl DbErrorClass {
-    fn of(e: &rusqlite::Error) -> Self {
+    pub(crate) fn of(e: &rusqlite::Error) -> Self {
         match e.sqlite_error_code() {
             Some(rusqlite::ErrorCode::ConstraintViolation) => DbErrorClass::Constraint,
             Some(rusqlite::ErrorCode::DatabaseBusy) | Some(rusqlite::ErrorCode::DatabaseLocked) => DbErrorClass::Busy,
@@ -11670,6 +11718,11 @@ fn db_failure(e: rusqlite::Error) -> DeleteJobFailure {
 /// becomes NULL. The origin chat (a wake row's own session) is never touched.
 /// Rows that point at a to-be-deleted row of the same session are relinked
 /// first, so no statement meets a live reference.
+///
+/// One level of relinking is enough because every row to be deleted is in the
+/// job's own session (`doomed` is the rows with `session_id == session_id`), so
+/// the one query on `job_id` already finds all of them. The second loop only
+/// looks for rows that point at those, and those are never deleted here.
 fn settle_rows_referencing_job(conn: &rusqlite::Connection, job_id: &str, session_id: &str) -> Result<(), DeleteJobFailure> {
     use rusqlite::params;
     use std::collections::BTreeMap;
@@ -11773,7 +11826,7 @@ fn delete_archived_job_work(job_id: &str, db: &DbState) -> Result<(), DeleteJobF
 /// Runs the delete and logs a failure as a class label only (#936).
 fn delete_archived_job_logged(job_id: &str, db: &DbState) -> Result<(), DeleteJobFailure> {
     delete_archived_job_work(job_id, db).map_err(|f| {
-        eprintln!("[delete_archived_job] failed class={}", f.class_label());
+        log_job_action_failure("delete_archived_job", f.class_label());
         f
     })
 }
