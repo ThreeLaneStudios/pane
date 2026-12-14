@@ -24057,3 +24057,29 @@ mod tests_1001_compaction_estimate {
         assert_eq!(h.summaries(THREAD_LATENCY), 1);
     }
 }
+
+// #1002 (piece 3): rule 26 no longer sends the model to a `deep:true` argument.
+#[cfg(test)]
+mod tests_1002_rule_26_look_back {
+    use super::build_messages_with_context;
+
+    fn rule_26() -> String {
+        let messages = build_messages_with_context("", &[], "", false, &[]);
+        let system = messages.iter().find(|m| m.role == "system").expect("a system message");
+        let start = system.content.find("26. SEARCH TOOLS").expect("rule 26 present");
+        system.content[start..].lines().next().unwrap().to_string()
+    }
+
+    // 3.7
+    #[test]
+    fn rule_26_does_not_mention_deep_and_says_archived_conversations_are_covered() {
+        let rule = rule_26();
+        assert!(!rule.contains("deep:true"), "{}", rule);
+        assert!(!rule.contains("30-day cutoff"), "{}", rule);
+        assert!(
+            rule.contains("search_memory recalls facts, daily logs, and past conversations (it covers archived conversations too);"),
+            "{}",
+            rule
+        );
+    }
+}

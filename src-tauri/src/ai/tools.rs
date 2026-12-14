@@ -23973,3 +23973,238 @@ mod job_action_failures_tests_941 {
         assert_eq!(err.command_code(), "failed");
     }
 }
+
+// #1002 (piece 3): the agent's look-back reaches the 30-day archive by default.
+// `search_memory` always searches `chat_archive_fts`, and `read_project_chat`
+// tops up from `chat_archive`. These tests assert tool output and tool
+// definitions only, never a model's reply. All message text is made up.
+#[cfg(test)]
+mod tests_1002_look_back_both_tables {
+    use super::*;
+    use rusqlite::Connection;
+
+    const PROJECT: &str = "proj-1002";
+    const OTHER_PROJECT: &str = "proj-other-1002";
+
+    fn make_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE ai_settings (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE projects (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT);
+            CREATE TABLE notes (
+                id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, body TEXT, content_preview TEXT,
+                project_id TEXT, status TEXT, note_type TEXT, deleted_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE VIRTUAL TABLE notes_fts USING fts5(
+                title, body, content='notes', content_rowid='rowid', tokenize='porter unicode61'
+            );
+            CREATE TABLE ai_memory (
+                id TEXT NOT NULL PRIMARY KEY, fact TEXT NOT NULL, category TEXT,
+                is_active INTEGER NOT NULL DEFAULT 1, last_referenced TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE VIRTUAL TABLE ai_memory_fts USING fts5(
+                fact, content='ai_memory', content_rowid='rowid', tokenize='porter unicode61'
+            );
+            CREATE TABLE chat_messages_local (
+                id TEXT NOT NULL PRIMARY KEY, project_id TEXT, role TEXT NOT NULL,
+                content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE VIRTUAL TABLE chat_fts USING fts5(
+                content, content='chat_messages_local', content_rowid='rowid', tokenize='porter unicode61'
+            );
+            CREATE TRIGGER chat_fts_ai AFTER INSERT ON chat_messages_local BEGIN
+                INSERT INTO chat_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+            CREATE TABLE chat_archive (
+                id TEXT NOT NULL PRIMARY KEY, thread_id TEXT NOT NULL, project_id TEXT NOT NULL,
+                role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL,
+                metadata TEXT, archived_at TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE chat_archive_fts USING fts5(
+                content, content_rowid='rowid', tokenize='porter unicode61'
+            );
+            CREATE TABLE ai_chat_messages (
+                id TEXT NOT NULL PRIMARY KEY, project_id TEXT, role TEXT NOT NULL,
+                content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            ",
+        )
+        .unwrap();
+        for (id, name) in [(PROJECT, "Alpha"), (OTHER_PROJECT, "Beta")] {
+            conn.execute(
+                "INSERT INTO projects (id, name, parent_id) VALUES (?1, ?2, NULL)",
+                rusqlite::params![id, name],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn add_live(conn: &Connection, id: &str, project: &str, role: &str, content: &str, days_ago: i64) {
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, role, content, created_at)
+             VALUES (?1, ?2, ?3, ?4, datetime('now', ?5))",
+            rusqlite::params![id, project, role, content, format!("-{} days", days_ago)],
+        )
+        .unwrap();
+    }
+
+    /// Writes one archive row and its index row, the way `archive.rs` does.
+    fn add_archived(conn: &Connection, id: &str, project: &str, role: &str, content: &str, days_ago: i64) {
+        conn.execute(
+            "INSERT INTO chat_archive (id, thread_id, project_id, role, content, created_at, metadata, archived_at)
+             VALUES (?1, 'thread-1002', ?2, ?3, ?4, datetime('now', ?5), '{}', datetime('now'))",
+            rusqlite::params![id, project, role, content, format!("-{} days", days_ago)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_archive_fts (rowid, content)
+             SELECT rowid, content FROM chat_archive WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    }
+
+    fn search(conn: Connection, args: serde_json::Value) -> String {
+        let db = DbState::new(conn);
+        execute_search_memory(&args, &db).expect("search_memory must not error")
+    }
+
+    fn read_chat(conn: Connection, args: serde_json::Value) -> String {
+        let db = DbState::new(conn);
+        execute_read_project_chat(&args, &db).expect("read_project_chat must not error")
+    }
+
+    fn tool(name: &str) -> ToolDef {
+        get_pane_tools().into_iter().find(|t| t.name == name).expect("tool must be registered")
+    }
+
+    // 3.1
+    #[test]
+    fn search_memory_finds_an_archived_message_without_a_deep_argument() {
+        let conn = make_db();
+        add_archived(&conn, "a1", PROJECT, "user", "we settled on the zephyrquartz vendor", 40);
+        let out = search(conn, serde_json::json!({ "query": "zephyrquartz" }));
+        assert!(out.contains("[archive/user @"), "archived hit must be labelled [archive/...]: {}", out);
+        assert!(out.contains("zephyrquartz"), "{}", out);
+    }
+
+    // 3.2
+    #[test]
+    fn search_memory_still_returns_a_live_message_labelled_chat() {
+        let conn = make_db();
+        add_live(&conn, "l1", PROJECT, "user", "the glimmerfoxtrot plan is on", 1);
+        let out = search(conn, serde_json::json!({ "query": "glimmerfoxtrot" }));
+        assert!(out.contains("[chat/user @"), "{}", out);
+        assert!(!out.contains("[archive/"), "{}", out);
+    }
+
+    // 3.3
+    #[test]
+    fn search_memory_accepts_a_deep_argument_and_returns_the_same_result() {
+        let make = || {
+            let conn = make_db();
+            add_archived(&conn, "a1", PROJECT, "assistant", "the old quillbramble decision", 50);
+            add_live(&conn, "l1", PROJECT, "user", "a fresh quillbramble idea", 1);
+            conn
+        };
+        let plain = search(make(), serde_json::json!({ "query": "quillbramble" }));
+        let deep_true = search(make(), serde_json::json!({ "query": "quillbramble", "deep": true }));
+        let deep_false = search(make(), serde_json::json!({ "query": "quillbramble", "deep": false }));
+        assert!(plain.contains("[archive/assistant @"), "{}", plain);
+        assert!(plain.contains("[chat/user @"), "{}", plain);
+        assert_eq!(plain, deep_true, "deep:true must change nothing");
+        assert_eq!(plain, deep_false, "deep:false must change nothing and must not hide the archive");
+    }
+
+    // 3.4
+    #[test]
+    fn search_memory_definition_has_no_deep_property_and_names_archived_chats() {
+        let t = tool("search_memory");
+        let props = t.parameters["properties"].as_object().expect("properties object");
+        assert!(!props.contains_key("deep"), "deep must not be shown to the model");
+        assert!(props.contains_key("query"));
+        assert!(t.description.contains("archived"), "{}", t.description);
+        assert_eq!(t.parameters["required"], serde_json::json!(["query"]));
+    }
+
+    #[test]
+    fn model_facing_wording_for_look_back_is_the_approved_text() {
+        let s = tool("search_memory");
+        assert_eq!(
+            s.description,
+            "Search the user's notes, recalled facts, and past conversations, including conversations older than 30 days that Pane has archived. Use it to find something the user said before, or a past decision or preference. Results show a short preview only."
+        );
+        assert_eq!(
+            s.parameters["properties"]["query"]["description"],
+            "Search query \u{2014} keywords or phrases to find",
+            "the query description is existing text and stays byte for byte"
+        );
+        assert_eq!(
+            tool("read_project_chat").description,
+            "Read a project's most recent chat messages, from live and archived chats, for what was discussed in it."
+        );
+    }
+
+    // 3.5
+    #[test]
+    fn read_project_chat_tops_up_from_the_archive_in_time_order() {
+        let conn = make_db();
+        for i in 1..=20 {
+            add_archived(&conn, &format!("a{:02}", i), PROJECT, "user", &format!("archived note {:02}", i), 100 - i);
+        }
+        for i in 1..=3 {
+            add_live(&conn, &format!("l{}", i), PROJECT, "assistant", &format!("live note {}", i), 3 - i);
+        }
+        add_archived(&conn, "other", OTHER_PROJECT, "user", "archived note from another project", 41);
+        let out = read_chat(conn, serde_json::json!({ "project_id": PROJECT, "limit": 15 }));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 15, "{}", out);
+        let mut expected: Vec<String> = (9..=20).map(|i| format!("[archive/user] archived note {:02}", i)).collect();
+        expected.extend((1..=3).map(|i| format!("[assistant] live note {}", i)));
+        assert_eq!(lines, expected.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn read_project_chat_does_not_touch_the_archive_when_live_rows_fill_the_limit() {
+        let conn = make_db();
+        for i in 1..=4 {
+            add_live(&conn, &format!("l{}", i), PROJECT, "user", &format!("live note {}", i), 4 - i);
+        }
+        add_archived(&conn, "a1", PROJECT, "user", "archived note", 60);
+        let out = read_chat(conn, serde_json::json!({ "project_id": PROJECT, "limit": 4 }));
+        assert_eq!(out.lines().count(), 4, "{}", out);
+        assert!(!out.contains("[archive/"), "{}", out);
+    }
+
+    #[test]
+    fn read_project_chat_cuts_an_archived_line_at_500_characters() {
+        let conn = make_db();
+        add_archived(&conn, "a1", PROJECT, "user", &"x".repeat(900), 60);
+        let out = read_chat(conn, serde_json::json!({ "project_id": PROJECT }));
+        assert_eq!(out, format!("[archive/user] {}", "x".repeat(500)));
+    }
+
+    // 3.6
+    #[test]
+    fn read_project_chat_for_an_archive_only_project_returns_the_archive() {
+        let conn = make_db();
+        add_archived(&conn, "a1", PROJECT, "user", "first archived line", 70);
+        add_archived(&conn, "a2", PROJECT, "assistant", "second archived line", 69);
+        let out = read_chat(conn, serde_json::json!({ "project_id": PROJECT }));
+        assert_eq!(out, "[archive/user] first archived line\n[archive/assistant] second archived line");
+        assert!(!out.contains("No chat history found"));
+    }
+
+    #[test]
+    fn read_project_chat_with_no_live_and_no_archived_rows_says_so() {
+        let conn = make_db();
+        add_archived(&conn, "other", OTHER_PROJECT, "user", "belongs elsewhere", 60);
+        let out = read_chat(conn, serde_json::json!({ "project_id": PROJECT }));
+        assert_eq!(out, "No chat history found for this project.");
+    }
+}
