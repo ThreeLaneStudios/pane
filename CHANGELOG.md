@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Chats and background jobs: when a conversation is too long for the model, Pane's own instructions are no longer the first thing dropped. Before, the model could lose them on long chats and job runs. (#989)
 - Jobs: if the Jobs panel cannot load its list, it now says so in plain words, with a Try again button, instead of showing Pane's internal text. If a refresh fails, the list you already had stays on screen. (#957)
 - Jobs: the Jobs panel no longer flashes to Loading… every time it refreshes. (#957)
 - internal: a failed Jobs list read is logged by class label only. (#957)
