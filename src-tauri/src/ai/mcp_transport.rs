@@ -628,9 +628,11 @@ impl GuardedConnectError {
     }
 
     /// The old single-string form, kept for callers whose behaviour #938
-    /// leaves unchanged: the token-refresh path in `mcp_oauth` and the
-    /// address error of `probe_capability` for a refused address. For
-    /// `ClientBuild` it is the class label, never text (#962).
+    /// leaves unchanged: the address error of `probe_capability` and the
+    /// `Blocked` error of OAuth discovery for a refused address, and the
+    /// token-refresh path in `mcp_oauth` (`from_guard`, for a refused address
+    /// or a client-build failure only). For `ClientBuild` it is the class
+    /// label, never text (#962).
     pub(crate) fn legacy_text(&self) -> String {
         match self {
             GuardedConnectError::NotAllowed | GuardedConnectError::LookupFailed => ADDRESS_NOT_ALLOWED.to_string(),
