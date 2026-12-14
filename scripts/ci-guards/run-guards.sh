@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # =============================================================================
-# CI Guard Runner — Pane hardcoded-constant guards (G1–G8)
+# CI Guard Runner: Pane hardcoded-constant guards (G1-G8)
 # =============================================================================
 # Usage:
 #   run-guards.sh g1            — run guard G1 only
 #   run-guards.sh g2            — run guard G2 only
-#   run-guards.sh all           — run all guards (G1–G8), report every failure
-#   run-guards.sh modes         — print the mode table (one GN=mode line per guard)
+#   run-guards.sh all           : run all guards (G1-G8), report every failure
+#   run-guards.sh modes         : print the mode table (one GN=mode line per guard)
 #   run-guards.sh test          — run unit tests against fixtures
 #
 # Mode (per guard). ONE source: the GUARD_MODES table below. CI and the local
 # command both read it, so `run-guards.sh all` exits non-zero on exactly what
 # CI fails on. A guard with no table entry is a hard error.
-#   fail   — log violations AND exit non-zero
-#   report — log violations, never fail the build
+#   fail   : log violations AND exit non-zero
+#   report : log violations, never fail the build
 # An env var (G3_MODE=report) overrides one guard for an ad hoc run. CI sets none.
 #
 # Output format per violation:
