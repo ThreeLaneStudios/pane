@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Chats: when a long chat is summarised again, the new summary now builds on the previous one instead of replacing it, so earlier decisions and details are kept. (#991)
+- internal: the text sent to be summarised, the saved summary, and the call's size and wait scale with the model's window, and a summary that runs long is cut at a full sentence. (#991)
+
 ## [1.0.100] - 2026-12-14
 
 - Jobs: Pane now tells a job's run that it is a background job run, not something you typed in chat. (#940)

@@ -4447,6 +4447,33 @@ The same model can be billed at different windows (e.g. Opus 200k vs 1M). The us
 - **Pre-fill** with the resolved/seed value.
 - **Persistence:** new key `context_window_override` (global; backend-key table below). Read by `get_context_window`.
 
+### 27.12 Compaction summary: extend, cap, clip
+> **Issue:** #991. Part of #989.
+
+When a long chat is summarised again, the new summary is built from the previous summary plus the messages after the last cutoff. It does not replace what the previous summary held.
+
+- **Request.** The request holds the summariser instruction, then the PREVIOUS SUMMARY (left out when none exists), then the NEW MESSAGES. The instruction is model-facing text; users never see it. It asks for one updated summary that keeps what still matters from the previous one, keeps exact names, ids, file paths, commands, error text, numbers, decisions, constraints, and open questions word for word, puts the most important items first, and stays under a stated number of words.
+- **Same model.** The summary is written by the chat's own model on every provider (OpenClaw, Anthropic, OpenRouter, and Venice). Ollama chats are not summarised (#993).
+- **Input cap.** Each round sends at most `input_chars` of text, and the previous summary counts inside that figure. Rows are taken oldest first while they fit. The stored cutoff (`compacted_before`, `compacted_before_rowid`, `message_count`) is the last row actually sent, so the next compaction continues from the next row. A first round over a very long chat can take several rounds, one per turn. Bookkeeping and consent-card rows are never sent and are taken along for free.
+- **Per-message cap.** One message longer than `per_message_chars` is cut at the cap and followed by the marker `[... N characters cut ...]`, where N is the number of characters cut. The marker is model-facing text.
+- **Stored cap.** A reply longer than `summary_chars` is cut at the last full sentence inside the cap. A sentence ends at `.`, `!`, or `?` followed by whitespace or the end of the text. With no sentence end inside the cap, it is cut at the cap on a character boundary. No retry, and no extra model call. The existing floor stays: a reply under 50 characters counts as a failure, is retried once, and on a second failure the previous summary is kept.
+- **Old rows are kept.** Each compaction adds one row to `compaction_summaries`. The newest row holds the running summary, so every reader that takes the newest row keeps working. No schema change, no new setting.
+- **Limits scale with the window.** `W` is the resolved window in tokens. Characters are tokens times the model's characters-per-token ratio.
+
+| Limit | Rule (tokens) | Floor | Ceiling |
+|---|---|---|---|
+| Stored summary cap | 1% of W | 1,000 | 12,000 |
+| Input per round, previous summary included | 25% of W | 3,000 | 200,000 |
+| Per-message cap | 2% of W | 1,500 | 20,000 |
+| Output `max_tokens` | the larger of the synthesis value and 1.25 times the stored cap | 2,048 | none |
+| Words asked for | half the stored cap in tokens, rounded down to 50 | 500 | none |
+| Call timeout | 90 s plus 1 s per 2,000 input tokens | 90 s | none |
+
+- **Previous summary over the cap.** A previous summary longer than the stored cap, for example after a switch to a smaller window, is cut at its last full sentence before it is sent.
+- **Not changed here.** The trigger estimate that decides when to summarise (`15_000 + 500 * rows`, in both callers) is unchanged. The checkpoint caller in the tool loop passes no registry window, so it can resolve a smaller window than the chat caller for the same chat; both use the same limits function.
+
+*Code status:* the code does this. `maybe_compact_thread` loads the latest summary, builds the request in `build_summary_prompt`, takes rows in `rows_within_cap`, cuts one message in `cap_message_content`, clips the reply in `clip_to_last_sentence`, and calls the model through `call_ai_no_stream_capped`. The limits come from `compaction_limits` in `context_budget.rs`.
+
 ---
 
 ## 28. Settings - Provider Configuration & Connection Status

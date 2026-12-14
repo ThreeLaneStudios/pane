@@ -811,6 +811,80 @@ pub fn get_latest_budget_stats(state: &BudgetState) -> Option<BudgetResult> {
     stats.clone()
 }
 
+// ==================== #991: compaction limits scale with the window ====================
+
+/// Every limit one compaction round needs, derived from the resolved window.
+/// Sizes in characters unless the name says tokens or words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionLimits {
+    pub summary_chars: usize,
+    pub input_chars: usize,
+    pub per_message_chars: usize,
+    pub output_max_tokens: u32,
+    pub requested_words: usize,
+    pub timeout_secs: u64,
+}
+
+// Each limit is a share of the window, kept between a floor and a ceiling (tokens).
+// The stored summary rides in every later request, so it stays small (1 %).
+const COMPACTION_SUMMARY_WINDOW_DIVISOR: usize = 100;
+const COMPACTION_SUMMARY_FLOOR_TOKENS: usize = 1_000;
+const COMPACTION_SUMMARY_CEIL_TOKENS: usize = 12_000;
+// One round reads a quarter of the window; the previous summary counts inside it.
+const COMPACTION_INPUT_WINDOW_DIVISOR: usize = 4;
+const COMPACTION_INPUT_FLOOR_TOKENS: usize = 3_000;
+const COMPACTION_INPUT_CEIL_TOKENS: usize = 200_000;
+// One message may take 2 % of the window, so one paste cannot fill a round.
+const COMPACTION_MESSAGE_WINDOW_DIVISOR: usize = 50;
+const COMPACTION_MESSAGE_FLOOR_TOKENS: usize = 1_500;
+const COMPACTION_MESSAGE_CEIL_TOKENS: usize = 20_000;
+// The reply may be 1.25 times the stored cap (5 / 4), and never below the synthesis value.
+const COMPACTION_OUTPUT_NUMERATOR: usize = 5;
+const COMPACTION_OUTPUT_DENOMINATOR: usize = 4;
+// The model is asked for half the stored cap in words, in steps of 50, at least 500.
+const COMPACTION_WORDS_PER_SUMMARY_TOKENS_DIVISOR: usize = 2;
+const COMPACTION_WORDS_STEP: usize = 50;
+const COMPACTION_WORDS_FLOOR: usize = 500;
+// The call timeout is 90 s plus 1 s per 2,000 input tokens.
+const COMPACTION_TIMEOUT_BASE_SECS: u64 = 90;
+const COMPACTION_TIMEOUT_INPUT_TOKENS_PER_SEC: usize = 2_000;
+
+/// Limits for one compaction round at `window` tokens, `chars_per_token` from the model's ratio.
+/// Pure and monotonic in `window`. A zero window gives the floors.
+pub fn compaction_limits(window: usize, chars_per_token: f32) -> CompactionLimits {
+    let share = |divisor: usize, floor: usize, ceil: usize| (window / divisor).clamp(floor, ceil);
+    let summary_tokens = share(
+        COMPACTION_SUMMARY_WINDOW_DIVISOR,
+        COMPACTION_SUMMARY_FLOOR_TOKENS,
+        COMPACTION_SUMMARY_CEIL_TOKENS,
+    );
+    let input_tokens = share(
+        COMPACTION_INPUT_WINDOW_DIVISOR,
+        COMPACTION_INPUT_FLOOR_TOKENS,
+        COMPACTION_INPUT_CEIL_TOKENS,
+    );
+    let message_tokens = share(
+        COMPACTION_MESSAGE_WINDOW_DIVISOR,
+        COMPACTION_MESSAGE_FLOOR_TOKENS,
+        COMPACTION_MESSAGE_CEIL_TOKENS,
+    );
+    let ratio = if chars_per_token.is_finite() && chars_per_token >= 1.0 { chars_per_token as f64 } else { 1.0 };
+    let chars = |tokens: usize| (tokens as f64 * ratio).floor() as usize;
+    let scaled_output = (summary_tokens * COMPACTION_OUTPUT_NUMERATOR).div_ceil(COMPACTION_OUTPUT_DENOMINATOR);
+    let output_max_tokens = (crate::ai::scheduler::SYNTHESIS_MAX_TOKENS as usize).max(scaled_output) as u32;
+    let words = summary_tokens / COMPACTION_WORDS_PER_SUMMARY_TOKENS_DIVISOR;
+    let requested_words = (words - words % COMPACTION_WORDS_STEP).max(COMPACTION_WORDS_FLOOR);
+    CompactionLimits {
+        summary_chars: chars(summary_tokens),
+        input_chars: chars(input_tokens),
+        per_message_chars: chars(message_tokens),
+        output_max_tokens,
+        requested_words,
+        timeout_secs: COMPACTION_TIMEOUT_BASE_SECS
+            + (input_tokens / COMPACTION_TIMEOUT_INPUT_TOKENS_PER_SEC) as u64,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2227,5 +2301,122 @@ mod tests_989_pin_system_message {
         assert_eq!(r.messages_total, 41);
         assert_eq!(r.messages_included, out.len());
         assert_eq!(tier(&r, 1), Some(10_000));
+    }
+}
+
+// ==================== #991: compaction limits (tests) ====================
+#[cfg(test)]
+mod tests_991_compaction_limits {
+    use super::*;
+
+    const CPT: f32 = 3.5;
+
+    fn lim(window: usize) -> CompactionLimits {
+        compaction_limits(window, CPT)
+    }
+
+    fn row(l: CompactionLimits) -> (usize, usize, usize, u32, usize, u64) {
+        (
+            l.summary_chars,
+            l.input_chars,
+            l.per_message_chars,
+            l.output_max_tokens,
+            l.requested_words,
+            l.timeout_secs,
+        )
+    }
+
+    /// The five rows the scope addendum fixes, every field.
+    /// (summary chars, input chars, per-message chars, max_tokens, words, timeout s)
+    #[test]
+    fn compaction_limits_table() {
+        // `cargo test ... -- --nocapture` prints the table for the PR body.
+        println!("| window | summary chars | input chars | per-message chars | max_tokens | words | timeout s |");
+        for w in [8_000usize, 32_000, 128_000, 200_000, 1_000_000] {
+            let l = lim(w);
+            println!(
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                w, l.summary_chars, l.input_chars, l.per_message_chars, l.output_max_tokens, l.requested_words, l.timeout_secs
+            );
+        }
+        assert_eq!(row(lim(8_000)), (3_500, 10_500, 5_250, 2_048, 500, 91));
+        assert_eq!(row(lim(32_000)), (3_500, 28_000, 5_250, 2_048, 500, 94));
+        assert_eq!(row(lim(128_000)), (4_480, 112_000, 8_960, 2_048, 600, 106));
+        assert_eq!(row(lim(200_000)), (7_000, 175_000, 14_000, 2_500, 1_000, 115));
+        assert_eq!(row(lim(1_000_000)), (35_000, 700_000, 70_000, 12_500, 5_000, 190));
+    }
+
+    /// Floors hold below the smallest window, ceilings hold above the largest.
+    #[test]
+    fn compaction_limits_floors_and_ceilings() {
+        // Far below: every limit sits on its floor (1,000 / 3,000 / 1,500 tokens).
+        let small = lim(100);
+        assert_eq!(small.summary_chars, 3_500);
+        assert_eq!(small.input_chars, 10_500);
+        assert_eq!(small.per_message_chars, 5_250);
+        assert_eq!(small.output_max_tokens, 2_048);
+        assert_eq!(small.requested_words, 500);
+        assert_eq!(row(lim(0)), row(small), "a zero window behaves like the floor");
+        // Just below the point where 1 % passes the floor (100,000 tokens).
+        assert_eq!(lim(99_999).summary_chars, 3_500);
+        assert!(lim(100_000).summary_chars == 3_500 && lim(101_000).summary_chars > 3_500);
+        // Far above: every limit sits on its ceiling (12,000 / 200,000 / 20,000 tokens).
+        let huge = lim(100_000_000);
+        assert_eq!(huge.summary_chars, 42_000);
+        assert_eq!(huge.input_chars, 700_000);
+        assert_eq!(huge.per_message_chars, 70_000);
+        assert_eq!(huge.output_max_tokens, 15_000);
+        assert_eq!(huge.requested_words, 6_000);
+        assert_eq!(huge.timeout_secs, 190);
+        // Just below each ceiling, the limit is still below it.
+        assert!(lim(1_100_000).summary_chars < 42_000);
+        assert!(lim(1_199_999).summary_chars < 42_000);
+        assert!(lim(790_000).input_chars < 700_000);
+        assert!(lim(990_000).per_message_chars < 70_000);
+    }
+
+    /// The characters-per-token ratio scales the character limits.
+    #[test]
+    fn compaction_limits_follow_the_chars_per_token_ratio() {
+        let a = compaction_limits(128_000, 3.5);
+        let b = compaction_limits(128_000, 4.0);
+        assert_eq!(b.summary_chars, 5_120);
+        assert_eq!(b.input_chars, 128_000);
+        assert_eq!(b.per_message_chars, 10_240);
+        assert_eq!(a.output_max_tokens, b.output_max_tokens);
+        assert_eq!(a.requested_words, b.requested_words);
+        assert_eq!(a.timeout_secs, b.timeout_secs);
+    }
+
+    /// No limit shrinks as the window grows.
+    #[test]
+    fn compaction_limits_are_monotonic() {
+        let (lo, hi) = (row(lim(8_000)), row(lim(1_000_000)));
+        assert!(hi.0 > lo.0 && hi.1 > lo.1 && hi.2 > lo.2 && hi.3 > lo.3 && hi.4 > lo.4 && hi.5 > lo.5, "limits grow with the window");
+        let mut prev = row(lim(1_000));
+        let mut w = 1_000usize;
+        while w <= 4_000_000 {
+            w += 1_000;
+            let cur = row(lim(w));
+            assert!(cur.0 >= prev.0, "summary shrank at {}", w);
+            assert!(cur.1 >= prev.1, "input shrank at {}", w);
+            assert!(cur.2 >= prev.2, "per-message shrank at {}", w);
+            assert!(cur.3 >= prev.3, "max_tokens shrank at {}", w);
+            assert!(cur.4 >= prev.4, "words shrank at {}", w);
+            assert!(cur.5 >= prev.5, "timeout shrank at {}", w);
+            prev = cur;
+        }
+    }
+
+    /// The reply cap never sits below the existing synthesis value.
+    #[test]
+    fn compaction_output_cap_never_below_synthesis_value() {
+        for w in [0usize, 100, 8_000, 32_000, 128_000, 200_000, 1_000_000] {
+            assert!(
+                lim(w).output_max_tokens >= crate::ai::scheduler::SYNTHESIS_MAX_TOKENS,
+                "window {}",
+                w
+            );
+        }
     }
 }

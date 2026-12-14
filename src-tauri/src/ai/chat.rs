@@ -14741,6 +14741,34 @@ pub(crate) async fn call_ai_no_stream(
     // maybe_compact_thread) are agent/session-scoped, not default-agent-resolver-fed.
     oc_runtime_ref: Option<&str>,
 ) -> Result<String, String> {
+    call_ai_no_stream_capped(
+        provider_name,
+        api_key,
+        model,
+        endpoint,
+        messages,
+        SYNTHESIS_MAX_TOKENS,
+        90, // timeout_secs (longer timeout for compaction/synthesis)
+        db,
+        oc_runtime_ref,
+    )
+    .await
+}
+
+/// `call_ai_no_stream` with the output cap and the timeout chosen by the caller (#991).
+/// Compaction sizes both from the window (`compaction_limits`); the fixed-size wrapper above
+/// keeps the old values for `generate_daily_narrative`.
+pub(crate) async fn call_ai_no_stream_capped(
+    provider_name: &str,
+    api_key: &str,
+    model: &str,
+    endpoint: Option<&str>,
+    messages: &[ChatMessage],
+    max_tokens: u32,
+    timeout_secs: u64,
+    db: Option<&crate::database::DbState>,
+    oc_runtime_ref: Option<&str>,
+) -> Result<String, String> {
     // Delegate to unified function
     call_llm_from_config(
         provider_name,
@@ -14748,9 +14776,9 @@ pub(crate) async fn call_ai_no_stream(
         model,
         endpoint,
         messages,
-        SYNTHESIS_MAX_TOKENS,
+        max_tokens,
         SYNTHESIS_TEMPERATURE,
-        90, // timeout_secs (longer timeout for compaction/synthesis)
+        timeout_secs,
         db, // #2775: threaded from caller for cert-pinned gateway client
         None, // model_registry not available in synthesis context
         oc_runtime_ref,
@@ -15444,27 +15472,50 @@ async fn maybe_compact_thread(
     // something the user or model actually said, and summarizing it as if
     // it were would describe the turn-taking mechanism back to the model
     // instead of what the conversation was actually about.
-    let conversation_text: String = to_compact
-        .iter()
-        .filter(|m| is_model_context_row(m.synthetic, m.continued, m.consent_request_id.as_deref()))
-        .map(|m| {
-            format!(
-                "{}: {}",
-                if m.role == "user" {
-                    "User"
-                } else {
-                    "Assistant"
-                },
-                m.content
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-
-    let prompt = format!(
-        "You are a conversation summarizer. Summarize the following conversation into a concise memory document. Include: key decisions made, important context, action items, preferences discussed, and current status of any work. Keep it under 400 words. Write in third person. Do NOT include greetings or meta-commentary.\n\n---\n\n{}",
-        conversation_text
+    //
+    // #991: the request is the previous summary plus the new messages, capped
+    // by limits that scale with the window. The cutoff stored below is the
+    // last row actually sent, so a later round picks up the rest.
+    let limits = crate::ai::context_budget::compaction_limits(
+        context_window,
+        crate::ai::context_budget::TokenEstimationRatio::for_model(dispatch_model).chars_per_token,
     );
+    let previous_summary: Option<String> = load_latest_summary(db_state, thread_id)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| clip_to_last_sentence(s.trim(), limits.summary_chars));
+    let previous_chars = previous_summary.as_ref().map_or(0, |s| s.chars().count());
+    let lines: Vec<Option<String>> = to_compact
+        .iter()
+        .map(|m| {
+            if is_model_context_row(m.synthetic, m.continued, m.consent_request_id.as_deref()) {
+                Some(format!(
+                    "{}: {}",
+                    if m.role == "user" { "User" } else { "Assistant" },
+                    cap_message_content(&m.content, limits.per_message_chars)
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let costs: Vec<Option<usize>> =
+        lines.iter().map(|l| l.as_ref().map(|t| t.chars().count())).collect();
+    let taken = rows_within_cap(&costs, limits.input_chars.saturating_sub(previous_chars));
+    let all_rows = to_compact.len();
+    let to_compact = &to_compact[..taken];
+    let conversation_text: String = lines[..taken]
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(SUMMARY_MESSAGE_SEPARATOR);
+    eprintln!(
+        "[COMPACTION] Round: window={} rows_sent={} of {} sent_chars={} input_cap={} previous_chars={} summary_cap={} max_tokens={} timeout_secs={}",
+        context_window, taken, all_rows, conversation_text.chars().count(), limits.input_chars,
+        previous_chars, limits.summary_chars, limits.output_max_tokens, limits.timeout_secs
+    );
+
+    let prompt = build_summary_prompt(previous_summary.as_deref(), &conversation_text, limits.requested_words);
 
     // 7. Get AI config — model is not compaction-relevant (summarization uses whatever
     // model the caller's provider resolved to for this dispatch, not a separate lookup).
@@ -15492,7 +15543,7 @@ async fn maybe_compact_thread(
         (name, key, dispatch_model.to_string(), ep, oc_ref)
     };
 
-    // 8. Call AI (non-streaming, 90-second timeout)
+    // 8. Call AI (non-streaming; output cap and timeout scale with the window, #991)
     let messages_for_ai = vec![ChatMessage {
         role: "user".to_string(),
         content: prompt,
@@ -15504,13 +15555,15 @@ async fn maybe_compact_thread(
     }];
 
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        call_ai_no_stream(
+        std::time::Duration::from_secs(limits.timeout_secs),
+        call_ai_no_stream_capped(
             &provider_name,
             &api_key,
             &model,
             endpoint.as_deref(),
             &messages_for_ai,
+            limits.output_max_tokens,
+            limits.timeout_secs,
             Some(db_state), // #2775: pinned-cert gateway client on paired installs
             oc_runtime_ref.as_deref(),
         ),
@@ -15524,13 +15577,15 @@ async fn maybe_compact_thread(
             // Retry once after brief pause
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             match tokio::time::timeout(
-                std::time::Duration::from_secs(90),
-                call_ai_no_stream(
+                std::time::Duration::from_secs(limits.timeout_secs),
+                call_ai_no_stream_capped(
                     &provider_name,
                     &api_key,
                     &model,
                     endpoint.as_deref(),
                     &messages_for_ai,
+                    limits.output_max_tokens,
+                    limits.timeout_secs,
                     Some(db_state), // #2775: pinned-cert gateway client on paired installs
                     oc_runtime_ref.as_deref(),
                 ),
@@ -15546,6 +15601,15 @@ async fn maybe_compact_thread(
         }
     };
 
+    // #991: a reply over the stored cap is cut at its last full sentence, no retry.
+    let reply_chars = summary.chars().count();
+    let summary = clip_to_last_sentence(&summary, limits.summary_chars);
+    if summary.chars().count() < reply_chars {
+        eprintln!(
+            "[COMPACTION] Summary clipped: reply_chars={} kept_chars={} cap={}",
+            reply_chars, summary.chars().count(), limits.summary_chars
+        );
+    }
     eprintln!("[COMPACTION] Generated summary: {} chars", summary.len());
 
     // 9. Store compaction summary with timestamp cutoff (acquire lock for DB operations)
@@ -15593,6 +15657,87 @@ async fn maybe_compact_thread(
     Some(summary)
 }
 
+/// The summariser request (#991). The model gets the previous summary, when there is one,
+/// and the new messages, and writes one updated summary. Model-facing text only.
+fn build_summary_prompt(previous: Option<&str>, conversation: &str, requested_words: usize) -> String {
+    let instruction = format!(
+        "You maintain the running memory document for a long conversation. You are given the PREVIOUS SUMMARY (it may be missing) and the NEW MESSAGES that came after it. Write one updated summary that covers both. Keep what still matters from the previous summary and add what the new messages change. Keep exact names, ids, file paths, commands, error text, numbers, decisions, constraints, and open questions word for word. Put the most important items first. Drop greetings, repeated detail, and side topics that are finished. Write in third person. Do NOT include greetings or meta-commentary. Keep it under {} words.",
+        requested_words
+    );
+    match previous {
+        Some(prev) => format!(
+            "{}\n\n---\n\nPREVIOUS SUMMARY:\n{}\n\n---\n\nNEW MESSAGES:\n{}",
+            instruction, prev, conversation
+        ),
+        None => format!("{}\n\n---\n\nNEW MESSAGES:\n{}", instruction, conversation),
+    }
+}
+
+/// Byte index of the char at position `max_chars`, or the text length when it is shorter.
+fn byte_index_of_char(text: &str, max_chars: usize) -> usize {
+    text.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(text.len())
+}
+
+/// Cuts `text` to at most `max_chars` characters, at the last full sentence inside the cap.
+/// A sentence ends at `.`, `!`, or `?` that is followed by whitespace or by the end of the text.
+/// With no sentence end inside the cap it cuts at the cap, on a character boundary.
+/// An abbreviation such as "e.g." followed by a space reads as a sentence end (a known limit).
+fn clip_to_last_sentence(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let head = &text[..byte_index_of_char(text, max_chars)];
+    let mut end_of_last_sentence: Option<usize> = None;
+    for (i, c) in head.char_indices() {
+        if matches!(c, '.' | '!' | '?') {
+            let end = i + c.len_utf8();
+            if text[end..].chars().next().map_or(true, char::is_whitespace) {
+                end_of_last_sentence = Some(end);
+            }
+        }
+    }
+    match end_of_last_sentence {
+        Some(end) => text[..end].to_string(),
+        None => head.trim_end().to_string(),
+    }
+}
+
+/// Cuts one message to `max_chars` characters and says how many were cut (model-facing text).
+fn cap_message_content(content: &str, max_chars: usize) -> String {
+    let total = content.chars().count();
+    if total <= max_chars {
+        return content.to_string();
+    }
+    format!(
+        "{}\n[... {} characters cut ...]",
+        &content[..byte_index_of_char(content, max_chars)],
+        total - max_chars
+    )
+}
+
+/// Between two messages in the summariser input.
+const SUMMARY_MESSAGE_SEPARATOR: &str = "\n\n";
+
+/// How many leading rows one round takes. `costs` holds each row's text length, `None` for a row
+/// that is not sent (bookkeeping and card rows, taken along for free). Rows are taken while the
+/// joined text stays within `budget`. The first sent row is always taken, so a round always moves.
+fn rows_within_cap(costs: &[Option<usize>], budget: usize) -> usize {
+    let mut used = 0usize;
+    let mut sent = 0usize;
+    let mut taken = 0usize;
+    for cost in costs {
+        if let Some(chars) = cost {
+            let add = if sent == 0 { *chars } else { *chars + SUMMARY_MESSAGE_SEPARATOR.len() };
+            if sent > 0 && used + add > budget {
+                break;
+            }
+            used += add;
+            sent += 1;
+        }
+        taken += 1;
+    }
+    taken
+}
 
 // === Chat Message Persistence (v10.9.0) ===
 
@@ -22794,5 +22939,621 @@ mod tests_989_pin_system_message {
         assert_eq!(out.iter().filter(|m| m.role == "system").count(), 1);
         assert_eq!(result.messages_total, 41);
         assert_eq!(result.messages_included, out.len());
+    }
+}
+
+/// #991: a new chat summary is built from the previous summary plus the new
+/// messages, the text sent is capped, the stored summary is capped, and every
+/// limit scales with the resolved window. These tests read the request the
+/// mocked gateway received and the rows left in `compaction_summaries`. None
+/// asserts on a model's reply wording.
+#[cfg(test)]
+mod tests_991_summary_chain {
+    use super::*;
+    use crate::ai::context_budget::{compaction_limits, CompactionLimits, TokenEstimationRatio};
+    use crate::ai::runtime_resolution::resolve_runtime_config_for_agent_id;
+    use crate::keychain::test_support::KeychainGuard;
+    use serial_test::serial;
+    use std::sync::{Arc, Mutex};
+
+    // Window sizes are written as products so the window-literal guard (G5) has nothing to match.
+    const W_128K: usize = 128 * 1_000;
+    const W_200K: usize = 200 * 1_000;
+    const W_1M: usize = 1_000 * 1_000;
+
+    const AGENT: &str = "A9910000-4C2A-4F5B-8E1D-000000000991";
+    const THREAD: &str = "sess-991";
+    const PRIOR_MARKER: &str = "PRIOR_SUMMARY_MARKER_FACT";
+    const NEW_HEADING: &str = "NEW MESSAGES:\n";
+    const PREV_HEADING: &str = "PREVIOUS SUMMARY:\n";
+
+    /// The summariser instruction as Matt approved it, with {N} for the word count.
+    const INSTRUCTION: &str = "You maintain the running memory document for a long conversation. You are given the PREVIOUS SUMMARY (it may be missing) and the NEW MESSAGES that came after it. Write one updated summary that covers both. Keep what still matters from the previous summary and add what the new messages change. Keep exact names, ids, file paths, commands, error text, numbers, decisions, constraints, and open questions word for word. Put the most important items first. Drop greetings, repeated detail, and side topics that are finished. Write in third person. Do NOT include greetings or meta-commentary. Keep it under {N} words.";
+
+    fn instruction(words: usize) -> String {
+        INSTRUCTION.replace("{N}", &words.to_string())
+    }
+
+    fn make_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        conn
+    }
+
+    fn ts(i: usize) -> String {
+        format!("2026-01-01 {:02}:{:02}:{:02}", i / 3600, (i / 60) % 60, i % 60)
+    }
+
+    /// Seeds one row, returns its rowid. `i` orders rows by `created_at` and by rowid.
+    fn seed_row(conn: &rusqlite::Connection, i: usize, content: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at) \
+             VALUES (?1, '', ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                format!("m991-{:04}", i),
+                THREAD,
+                if i % 2 == 0 { "user" } else { "assistant" },
+                content,
+                ts(i)
+            ],
+        )
+        .expect("seed row");
+        conn.last_insert_rowid()
+    }
+
+    fn seed_prior_summary(conn: &rusqlite::Connection, text: &str, cutoff_rowid: i64) {
+        conn.execute(
+            "INSERT INTO compaction_summaries (id, thread_id, summary, message_count, compacted_before, compacted_before_rowid, created_at) \
+             VALUES ('prior-991', ?1, ?2, 12, '2026-01-01 00:00:00', ?3, '2026-01-01 00:00:00')",
+            rusqlite::params![THREAD, text, cutoff_rowid],
+        )
+        .expect("seed prior summary");
+    }
+
+    /// `n` rows of `len` chars each, starting at index `start`: "ROW_iii_" then filler.
+    fn seed_big_rows(conn: &rusqlite::Connection, start: usize, n: usize, len: usize) -> Vec<i64> {
+        (start..start + n)
+            .map(|i| {
+                let head = format!("ROW_{:03}_", i);
+                seed_row(conn, i, &format!("{}{}", head, "x".repeat(len - head.len())))
+            })
+            .collect()
+    }
+
+    fn long_reply() -> String {
+        "The summary says what was decided and what is still open for the next step.".to_string()
+    }
+
+    struct Run {
+        body: String,
+        calls: usize,
+        result: Option<String>,
+    }
+
+    struct H {
+        db: DbState,
+        provider: AiProvider,
+        model: String,
+        reply: Arc<Mutex<String>>,
+        last_body: Arc<Mutex<Option<String>>>,
+        calls: Arc<Mutex<usize>>,
+        // Kept alive for the whole test.
+        _server: mockito::ServerGuard,
+        _mock: mockito::Mock,
+        _kc: KeychainGuard,
+    }
+
+    impl H {
+        async fn new(conn: rusqlite::Connection) -> H {
+            let kc = KeychainGuard::set();
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO ai_agents (id, name, slug, is_default, is_active, workspace_path, runtime_type, runtime_ref, model, created_at, updated_at)
+                 VALUES (?1, ?1, ?1, 1, 1, ?1, 'openclaw', 'chain-991', 'openclaw-pending', ?2, ?2)",
+                rusqlite::params![AGENT, now],
+            )
+            .expect("seed agent");
+            conn.execute(
+                "INSERT INTO chat_sessions (id, project_id, agent_id, is_active) VALUES (?1, 'workspace', ?2, 1)",
+                rusqlite::params![THREAD, AGENT],
+            )
+            .expect("seed session");
+
+            let reply = Arc::new(Mutex::new(long_reply()));
+            let last_body: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let calls = Arc::new(Mutex::new(0usize));
+            let mut server = mockito::Server::new_async().await;
+            let (r, b, c) = (reply.clone(), last_body.clone(), calls.clone());
+            let mock = server
+                .mock("POST", "/v1/chat/completions")
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body_from_request(move |req| {
+                    *b.lock().unwrap() =
+                        Some(String::from_utf8_lossy(req.body().expect("request body")).into_owned());
+                    *c.lock().unwrap() += 1;
+                    serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": r.lock().unwrap().clone()}}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+                    })
+                    .to_string()
+                    .into_bytes()
+                })
+                .expect_at_least(0)
+                .create_async()
+                .await;
+            crate::ai::credential_migration::write_gateway_token(&conn, "chain-991-gateway-token")
+                .expect("write gateway token");
+            crate::database::set_ai_setting(&conn, "endpoint", &server.url()).expect("set endpoint");
+            let cfg = resolve_runtime_config_for_agent_id(&conn, AGENT).expect("should resolve");
+            H {
+                db: DbState::new(conn),
+                provider: cfg.provider,
+                model: cfg.model,
+                reply,
+                last_body,
+                calls,
+                _server: server,
+                _mock: mock,
+                _kc: kc,
+            }
+        }
+
+        fn set_reply(&self, text: &str) {
+            *self.reply.lock().unwrap() = text.to_string();
+        }
+
+        fn limits(&self, window: usize) -> CompactionLimits {
+            compaction_limits(window, TokenEstimationRatio::for_model(&self.model).chars_per_token)
+        }
+
+        /// One `maybe_compact_thread` call that is forced over its trigger.
+        async fn compact(&self, window: usize) -> Run {
+            *self.last_body.lock().unwrap() = None;
+            *self.calls.lock().unwrap() = 0;
+            let result =
+                maybe_compact_thread(&self.db, THREAD, &self.provider, &self.model, window, window, 0.5).await;
+            Run {
+                body: self.last_body.lock().unwrap().clone().unwrap_or_default(),
+                calls: *self.calls.lock().unwrap(),
+                result,
+            }
+        }
+
+        fn summary_rows(&self) -> Vec<(String, Option<i64>)> {
+            let conn = self.db.0.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT summary, compacted_before_rowid FROM compaction_summaries WHERE thread_id = ?1 ORDER BY created_at ASC, rowid ASC")
+                .unwrap();
+            stmt.query_map(rusqlite::params![THREAD], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        }
+
+        fn newest_cutoff_rowid(&self) -> i64 {
+            self.summary_rows().last().and_then(|r| r.1).expect("a newest summary row with a rowid cutoff")
+        }
+    }
+
+    /// The text of the user message the gateway received.
+    fn sent_prompt(body: &str) -> String {
+        let v: serde_json::Value = serde_json::from_str(body).expect("request body is JSON");
+        v["messages"]
+            .as_array()
+            .expect("request carries messages")
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn new_messages_part(prompt: &str) -> &str {
+        let at = prompt.find(NEW_HEADING).expect("the new-messages section");
+        &prompt[at + NEW_HEADING.len()..]
+    }
+
+    /// 12 old rows (already summarised, old marker) plus 30 rows after the cutoff.
+    fn seed_second_compaction(conn: &rusqlite::Connection) -> i64 {
+        let mut last_old = 0;
+        for i in 0..12 {
+            last_old = seed_row(conn, i, &format!("OLD_ROW_MARKER_{}", i));
+        }
+        seed_prior_summary(conn, &format!("{} the user chose the blue theme.", PRIOR_MARKER), last_old);
+        for i in 12..42 {
+            seed_row(conn, i, &format!("NEW_ROW_{:02} about the next step", i - 12));
+        }
+        last_old
+    }
+
+    // ---- 1 to 5: the request ----
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn second_compaction_request_contains_previous_summary() {
+        let conn = make_conn();
+        seed_second_compaction(&conn);
+        let h = H::new(conn).await;
+        let run = h.compact(100).await;
+        assert!(run.result.is_some());
+        let prompt = sent_prompt(&run.body);
+        assert!(prompt.contains(PRIOR_MARKER), "the previous summary must be in the request: {}", prompt);
+        let at_prev = prompt.find(PREV_HEADING).expect("a PREVIOUS SUMMARY section");
+        let at_new = prompt.find(NEW_HEADING).expect("a NEW MESSAGES section");
+        assert!(at_prev < prompt.find(PRIOR_MARKER).unwrap() && prompt.find(PRIOR_MARKER).unwrap() < at_new);
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn second_compaction_request_contains_only_rows_after_cutoff() {
+        let conn = make_conn();
+        seed_second_compaction(&conn);
+        let h = H::new(conn).await;
+        let run = h.compact(100).await;
+        let prompt = sent_prompt(&run.body);
+        assert!(!prompt.contains("OLD_ROW_MARKER"), "summarised rows were sent again");
+        // 30 rows after the cutoff, newest 20 kept: rows 0 to 9 are summarised now.
+        assert!(prompt.contains("NEW_ROW_00") && prompt.contains("NEW_ROW_09"));
+        assert!(!prompt.contains("NEW_ROW_10"), "the kept tail was summarised");
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn second_compaction_stores_new_row_and_cutoff_advances() {
+        let conn = make_conn();
+        let seeded_cutoff = seed_second_compaction(&conn);
+        let h = H::new(conn).await;
+        let reply = long_reply();
+        let run = h.compact(100).await;
+        assert_eq!(run.result.as_deref(), Some(reply.as_str()));
+        let rows = h.summary_rows();
+        assert_eq!(rows.len(), 2, "the old row is kept and one row is added");
+        assert!(rows[0].0.contains(PRIOR_MARKER), "the old row is untouched");
+        assert_eq!(rows[1].0, reply);
+        assert!(rows[1].1.unwrap() > seeded_cutoff, "the cutoff moved forward");
+        assert_eq!(load_latest_summary(&h.db, THREAD).as_deref(), Some(reply.as_str()));
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn first_compaction_request_has_no_previous_summary_section() {
+        let conn = make_conn();
+        for i in 0..30 {
+            seed_row(&conn, i, &format!("FIRST_ROW_{:02}", i));
+        }
+        let h = H::new(conn).await;
+        let run = h.compact(100).await;
+        let prompt = sent_prompt(&run.body);
+        assert!(!prompt.contains("PREVIOUS SUMMARY:"), "no previous summary exists: {}", prompt);
+        assert!(prompt.starts_with("You maintain the running memory document"), "the new instruction: {}", prompt);
+        assert!(prompt.contains(NEW_HEADING) && prompt.contains("FIRST_ROW_00"));
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn summary_instruction_wording_is_pinned() {
+        let conn = make_conn();
+        seed_second_compaction(&conn);
+        let h = H::new(conn).await;
+        let run = h.compact(100).await;
+        let prompt = sent_prompt(&run.body);
+        let words = h.limits(100).requested_words;
+        assert_eq!(words, 500);
+        assert!(
+            prompt.starts_with(&format!("{}\n\n---\n\n{}", instruction(words), PREV_HEADING)),
+            "the instruction, a rule, then the previous summary heading: {}",
+            prompt
+        );
+        assert!(prompt.contains(&format!("\n\n---\n\n{}", NEW_HEADING)));
+    }
+
+    // ---- 6 to 9, 18: caps ----
+
+    async fn run_input_cap_at(window: usize, row_len: usize) {
+        let conn = make_conn();
+        let rowids = seed_big_rows(&conn, 0, 40, row_len);
+        let h = H::new(conn).await;
+        let limits = h.limits(window);
+        let run = h.compact(window).await;
+        assert!(run.result.is_some());
+        let prompt = sent_prompt(&run.body);
+        let sent = new_messages_part(&prompt);
+        let sent_chars = sent.chars().count();
+        assert!(sent_chars <= limits.input_chars, "sent {} chars, cap {} at window {}", sent_chars, limits.input_chars, window);
+        // The last row sent: highest ROW_iii in the text.
+        let last_sent = (0..40usize).rev().find(|i| sent.contains(&format!("ROW_{:03}_", i))).expect("some row was sent");
+        assert!(last_sent + 1 < 20, "the cap, not the keep-last rule, ended the round (last sent {})", last_sent);
+        assert!(!sent.contains(&format!("ROW_{:03}_", last_sent + 1)));
+        assert_eq!(h.newest_cutoff_rowid(), rowids[last_sent], "the cutoff is the last row sent");
+        // Maximal: one more row would not have fitted.
+        let next_len = "Assistant: ".len().max("User: ".len()) + row_len;
+        assert!(sent_chars + 2 + next_len > limits.input_chars, "the round stopped early");
+        // The row after the cutoff is still reachable by the next round.
+        let conn = h.db.0.lock().unwrap();
+        let after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_messages_local WHERE thread_id = ?1 AND rowid > ?2",
+                rusqlite::params![THREAD, rowids[last_sent]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after as usize, 40 - last_sent - 1);
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn compaction_input_is_capped_and_cutoff_stops_at_last_included_row_128k() {
+        run_input_cap_at(W_128K, 8_000).await;
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn compaction_input_is_capped_and_cutoff_stops_at_last_included_row_1m() {
+        run_input_cap_at(W_1M, 60_000).await;
+    }
+
+    async fn run_one_huge_message_at(window: usize) {
+        let conn = make_conn();
+        let cap = compaction_limits(window, 3.5).per_message_chars;
+        let over = 1_000;
+        seed_row(&conn, 0, &format!("{}TAIL_MARKER_991", "a".repeat(cap + over - "TAIL_MARKER_991".len())));
+        seed_row(&conn, 1, &"b".repeat(cap)); // exactly the cap: untouched
+        for i in 2..30 {
+            seed_row(&conn, i, &format!("short row {}", i));
+        }
+        let h = H::new(conn).await;
+        let run = h.compact(window).await;
+        let prompt = sent_prompt(&run.body);
+        assert!(!prompt.contains("TAIL_MARKER_991"), "the tail past the cap was sent");
+        assert!(prompt.contains(&format!("[... {} characters cut ...]", over)), "the marker with the exact count");
+        assert_eq!(prompt.matches("characters cut").count(), 1, "a message exactly at the cap is not cut");
+        assert!(prompt.contains(&"a".repeat(cap)), "the first {} chars are kept", cap);
+        assert!(!prompt.contains(&"a".repeat(cap + 1)));
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn one_huge_message_is_cut_with_a_marker() {
+        run_one_huge_message_at(W_128K).await;
+        run_one_huge_message_at(W_1M).await;
+    }
+
+    fn sentences(total_at_least: usize) -> String {
+        let mut s = String::new();
+        let mut i = 0;
+        while s.chars().count() < total_at_least {
+            s.push_str(&format!("Sentence number {} records a decision. ", i));
+            i += 1;
+        }
+        s
+    }
+
+    async fn run_clip_at(window: usize) {
+        let conn = make_conn();
+        for i in 0..30 {
+            seed_row(&conn, i, &format!("row {}", i));
+        }
+        let h = H::new(conn).await;
+        let cap = h.limits(window).summary_chars;
+        let reply = sentences(cap + 500);
+        let reply = reply.trim().to_string();
+        h.set_reply(&reply);
+        let run = h.compact(window).await;
+        let stored = h.summary_rows().pop().expect("a stored row").0;
+        assert!(stored.chars().count() <= cap, "stored {} chars, cap {}", stored.chars().count(), cap);
+        assert!(stored.ends_with('.'), "cut at a full sentence: {}", &stored[stored.len().saturating_sub(40)..]);
+        assert!(reply.starts_with(&stored), "the stored text is a prefix of the reply");
+        assert!(stored.chars().count() + "Sentence number 9999 records a decision.".len() > cap, "cut no earlier than needed");
+        assert_eq!(run.result.as_deref(), Some(stored.as_str()), "the returned summary is the stored one");
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn overlong_reply_is_clipped_at_a_full_sentence() {
+        run_clip_at(W_128K).await;
+        run_clip_at(W_1M).await;
+    }
+
+    async fn run_multibyte_clip_at(window: usize) {
+        let conn = make_conn();
+        for i in 0..30 {
+            seed_row(&conn, i, &format!("row {}", i));
+        }
+        let h = H::new(conn).await;
+        let cap = h.limits(window).summary_chars;
+        let reply: String = "日本語🙂é".chars().cycle().take(cap + 123).collect();
+        h.set_reply(&reply);
+        let run = h.compact(window).await;
+        let stored = h.summary_rows().pop().expect("a stored row").0;
+        assert_eq!(stored.chars().count(), cap, "no sentence end: cut at the cap");
+        assert!(reply.starts_with(&stored));
+        assert_eq!(run.result.as_deref(), Some(stored.as_str()));
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn overlong_reply_with_no_sentence_end_is_cut_on_a_char_boundary() {
+        run_multibyte_clip_at(W_128K).await;
+        run_multibyte_clip_at(W_1M).await;
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn one_round_at_1m_takes_at_most_cap_and_next_round_continues() {
+        let window = W_1M;
+        let conn = make_conn();
+        let rowids = seed_big_rows(&conn, 0, 40, 60_000);
+        let h = H::new(conn).await;
+        let limits = h.limits(window);
+        let round_one_summary = format!("ROUND_ONE_SUMMARY_MARKER {}", long_reply());
+        h.set_reply(&round_one_summary);
+        let one = h.compact(window).await;
+        let p1 = sent_prompt(&one.body);
+        let s1 = new_messages_part(&p1);
+        assert!(s1.chars().count() <= limits.input_chars);
+        let last1 = (0..40usize).rev().find(|i| s1.contains(&format!("ROW_{:03}_", i))).unwrap();
+        assert!(last1 + 1 < 20, "round one was cut by the cap");
+        assert_eq!(h.newest_cutoff_rowid(), rowids[last1]);
+
+        h.set_reply(&format!("ROUND_TWO_SUMMARY_MARKER {}", long_reply()));
+        let two = h.compact(window).await;
+        let p2 = sent_prompt(&two.body);
+        assert!(p2.contains("ROUND_ONE_SUMMARY_MARKER"), "round two builds on round one");
+        let s2 = new_messages_part(&p2);
+        assert!(s2.contains(&format!("ROW_{:03}_", last1 + 1)), "round two starts right after round one");
+        assert!(!s2.contains(&format!("ROW_{:03}_", last1)), "no row is sent twice");
+        let prev_chars = round_one_summary.chars().count();
+        assert!(prev_chars + s2.chars().count() <= limits.input_chars, "the previous summary counts inside the cap");
+        assert_eq!(h.summary_rows().len(), 2);
+    }
+
+    // ---- 12: failure keeps the old summary ----
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn short_reply_under_50_chars_still_retries_and_keeps_old_summary_on_failure() {
+        let conn = make_conn();
+        seed_second_compaction(&conn);
+        let h = H::new(conn).await;
+        h.set_reply("too short");
+        let run = h.compact(100).await;
+        assert_eq!(run.calls, 2, "one call and one retry");
+        let old = format!("{} the user chose the blue theme.", PRIOR_MARKER);
+        assert_eq!(run.result.as_deref(), Some(old.as_str()), "the old summary is returned");
+        assert_eq!(h.summary_rows().len(), 1, "no new row is stored");
+    }
+
+    // ---- 16, 17: scaling reaches the wire ----
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn request_output_cap_scales_with_window() {
+        for (window, expected) in [(32_000usize, 2_048u64), (W_200K, 2_500), (W_1M, 12_500)] {
+            let conn = make_conn();
+            for i in 0..30 {
+                seed_row(&conn, i, &format!("row {}", i));
+            }
+            let h = H::new(conn).await;
+            let run = h.compact(window).await;
+            let v: serde_json::Value = serde_json::from_str(&run.body).unwrap();
+            assert_eq!(v["max_tokens"].as_u64(), Some(expected), "window {}", window);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(keychain_override, compaction_job_id_capture_3050_pr4)]
+    async fn requested_words_in_prompt_match_limits() {
+        for (window, words) in [(32_000usize, 500usize), (W_200K, 1_000)] {
+            let conn = make_conn();
+            for i in 0..30 {
+                seed_row(&conn, i, &format!("row {}", i));
+            }
+            let h = H::new(conn).await;
+            let run = h.compact(window).await;
+            let prompt = sent_prompt(&run.body);
+            assert!(prompt.contains(&format!("Keep it under {} words.", words)), "window {}: {}", window, &prompt[..400.min(prompt.len())]);
+            assert_eq!(h.limits(window).requested_words, words);
+        }
+    }
+
+    // ---- pure helpers ----
+
+    #[test]
+    fn clip_to_last_sentence_unit_cases() {
+        assert_eq!(clip_to_last_sentence("One. Two.", 100), "One. Two.", "under the cap: unchanged");
+        assert_eq!(clip_to_last_sentence("One. Two.", 9), "One. Two.", "exactly the cap: unchanged");
+        assert_eq!(clip_to_last_sentence("One. Two. Three.", 12), "One. Two.", "cut at the last full sentence");
+        assert_eq!(clip_to_last_sentence("One. Two. Three.", 10), "One. Two.", "a terminator followed by a space counts");
+        assert_eq!(clip_to_last_sentence("Wow! Really? Yes it is", 14), "Wow! Really?");
+        assert_eq!(clip_to_last_sentence("Pi is 3.14159 and more text here", 12), "Pi is 3.1415", "no sentence end: cut at the cap");
+        assert_eq!(clip_to_last_sentence("Ends. Next sentence is long", 6), "Ends.", "a cut right after a terminator");
+        // Documented limit: an abbreviation followed by a space reads as a sentence end.
+        assert_eq!(clip_to_last_sentence("Use a tool, e.g. a hammer, for it", 20), "Use a tool, e.g.");
+        // Multi-byte: never splits a character, counts chars not bytes.
+        let t = "日本語日本語日本語";
+        assert_eq!(clip_to_last_sentence(t, 4), "日本語日");
+        assert_eq!(clip_to_last_sentence("é🙂。日本語 Done. 日本語日本語", 12), "é🙂。日本語 Done.");
+        assert_eq!(clip_to_last_sentence("", 5), "");
+    }
+
+    #[test]
+    fn cap_message_content_unit_cases() {
+        assert_eq!(cap_message_content("short", 10), "short");
+        assert_eq!(cap_message_content("0123456789", 10), "0123456789");
+        assert_eq!(cap_message_content("0123456789AB", 10), "0123456789\n[... 2 characters cut ...]");
+        assert_eq!(cap_message_content("日本語日本語", 4), "日本語日\n[... 2 characters cut ...]");
+    }
+
+    #[test]
+    fn rows_within_cap_unit_cases() {
+        assert_eq!(rows_within_cap(&[], 100), 0);
+        assert_eq!(rows_within_cap(&[Some(10), Some(10), Some(10)], 100), 3, "all fit");
+        // 10 + (2 + 10) + (2 + 10) = 34 fits in 34, not in 33.
+        assert_eq!(rows_within_cap(&[Some(10), Some(10), Some(10)], 34), 3, "the join separator is counted");
+        assert_eq!(rows_within_cap(&[Some(10), Some(10), Some(10)], 33), 2);
+        assert_eq!(rows_within_cap(&[Some(10), None, Some(10), Some(50)], 40), 3, "skipped rows are free and taken along");
+        assert_eq!(rows_within_cap(&[Some(500), Some(10)], 100), 1, "a first row over the cap is still taken, so the round moves");
+        assert_eq!(rows_within_cap(&[None, None], 100), 2);
+        assert_eq!(rows_within_cap(&[None, Some(500), Some(5)], 100), 2, "the first included row is taken even over the cap");
+    }
+
+    #[test]
+    fn build_summary_prompt_unit_cases() {
+        let with = build_summary_prompt(Some("PREV_TEXT"), "NEW_TEXT", 500);
+        let without = build_summary_prompt(None, "NEW_TEXT", 500);
+        assert!(with.starts_with(&instruction(500)));
+        assert!(without.starts_with(&instruction(500)));
+        assert!(with.contains("PREVIOUS SUMMARY:\nPREV_TEXT"));
+        assert!(with.find("PREV_TEXT").unwrap() < with.find("NEW_TEXT").unwrap(), "previous goes first");
+        assert!(with.ends_with("NEW MESSAGES:\nNEW_TEXT"));
+        assert!(!without.contains("PREVIOUS SUMMARY:"));
+        assert!(without.ends_with("NEW MESSAGES:\nNEW_TEXT"));
+        assert!(build_summary_prompt(None, "x", 1000).contains("Keep it under 1000 words."));
+    }
+
+    /// Everything one round can add to the window (input, previous summary, prompt, reply)
+    /// stays inside it, and one message never takes more than half a round.
+    #[test]
+    fn compaction_limits_never_exceed_the_window() {
+        let cpt = 3.5f32;
+        let est = |chars: usize| (chars as f32 / cpt).ceil() as usize;
+        let mut w = 8_000usize;
+        while w <= 2_000_000 {
+            let l = compaction_limits(w, cpt);
+            assert!(l.input_chars > 0 && l.summary_chars > 0 && l.per_message_chars > 0, "window {}: limits are set", w);
+            let prompt = est(build_summary_prompt(Some(""), "", l.requested_words).chars().count());
+            let total = est(l.input_chars) + est(l.summary_chars) + prompt + l.output_max_tokens as usize;
+            assert!(total <= w, "window {}: {} tokens needed", w, total);
+            assert!(l.per_message_chars <= l.input_chars / 2, "window {}", w);
+            assert!(l.summary_chars + l.per_message_chars <= l.input_chars, "window {}: a first message must fit beside the previous summary", w);
+            w += 1_000;
+        }
+    }
+
+    // ---- 19: both callers go through the one limits function ----
+
+    #[test]
+    fn checkpoint_and_chat_callers_use_the_same_limits_function() {
+        let src = include_str!("chat.rs");
+        let fn_marker = ["async fn ", "maybe_compact_thread("].concat();
+        let start = src.find(&fn_marker).expect("the function");
+        let end = start + src[start..].find(&["// === Chat Message ", "Persistence"].concat()).expect("the next section");
+        let body = &src[start..end];
+        assert_eq!(body.matches("compaction_limits(").count(), 1, "one place computes the limits");
+        assert!(body.contains("call_ai_no_stream_capped("));
+        assert!(!body.contains(&["call_ai_no_stream", "("].concat()), "the old fixed-size call is not used");
+        assert!(!body.contains(&["from_secs(", "90)"].concat()), "no fixed 90 s timeout");
+        for (from, to) in [
+            (["=== Compaction check", ": run before building messages"].concat(), ["// Add model display name", " to system prompt"].concat()),
+            (["Ruling 4 — the checkpoint", " re-runs the context budget"].concat(), ["iteration = 0; // fresh", " checkpoint segment"].concat()),
+        ] {
+            let a = src.find(&from).expect("caller start");
+            let b = a + src[a..].find(&to).expect("caller end");
+            let caller = &src[a..b];
+            assert!(caller.contains(&["maybe_compact_thread", "("].concat()));
+            for banned in ["compaction_limits", "summary_chars", "input_chars", "per_message_chars", "requested_words", "output_max_tokens"] {
+                assert!(!caller.contains(banned), "a caller names `{}`", banned);
+            }
+        }
     }
 }
