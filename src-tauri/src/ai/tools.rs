@@ -24644,6 +24644,9 @@ mod tests_1002_read_chat_context {
         assert_eq!(ids(&out), vec!["m2", "m3", "m4", "m5", "m6"], "{}", out);
         assert_eq!(marked(&out), vec!["m4"], "{}", out);
         assert!(out.contains("[chat/assistant @2026-01-01 10:04:00 id=m4] line number 4"), "{}", out);
+        // Different counts on each side, so a swapped before and after shows.
+        let lopsided = read(seven_live(), serde_json::json!({ "message_id": "m4", "before": 1, "after": 3 })).unwrap();
+        assert_eq!(ids(&lopsided), vec!["m3", "m4", "m5", "m6", "m7"], "{}", lopsided);
     }
 
     #[test]
