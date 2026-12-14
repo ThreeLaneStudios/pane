@@ -134,7 +134,7 @@ describe('ScheduledPanel: a running repeating job (#833)', () => {
     }
   });
 
-  it('a refusal for another reason, with the row not running, still shows the backend text', async () => {
+  it('a refusal for another reason, with the row not running, shows the fixed start line (#941)', async () => {
     listScheduledJobsMock.mockResolvedValue([activeRow()]);
     runJobNowMock.mockRejectedValue(new Error('Database is locked'));
     const utils = render(ScheduledPanel, {});
@@ -142,7 +142,9 @@ describe('ScheduledPanel: a running repeating job (#833)', () => {
     await fireEvent.click(await waitFor(() => utils.getAllByTitle('Run now')[0]));
     await waitFor(() => {
       const err = utils.container.querySelector('[data-testid="run-now-error"]');
-      expect(err?.textContent).toContain('Database is locked');
+      // #941: the command's own text never reaches the screen.
+      expect(err?.textContent?.trim()).toBe("Pane couldn't start this job. Try again in a moment.");
+      expect(utils.container.textContent).not.toContain('Database is locked');
     });
   });
 });
