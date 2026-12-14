@@ -15993,6 +15993,60 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert_eq!(queued_flags(&app), expected(false), "with a free place, nothing is queued");
     }
 
+    // ─── #957: a failed Jobs list read reports one fixed code ───
+
+    /// A list read whose table is gone returns exactly the fixed code, with
+    /// none of the driver's text. Mutation: return `e.to_string()` again.
+    #[test]
+    fn list_scheduled_jobs_database_failure_returns_fixed_code_957() {
+        let conn = make_conn();
+        conn.execute_batch("DROP TABLE agent_jobs").unwrap();
+        let app = wake_test_app(conn);
+        let _ = crate::ai::tools::take_logged_action_lines();
+        let err = list_scheduled_jobs(app.state::<DbState>()).expect_err("a missing table must fail the read");
+        assert_eq!(err, "failed");
+        for word in ["no such table", "prepare", "list_scheduled_jobs", "agent_jobs"] {
+            assert!(!err.contains(word), "the code must carry no internal text, found {word:?}");
+        }
+        assert_eq!(
+            crate::ai::tools::take_logged_action_lines(),
+            vec!["[list_scheduled_jobs] failed class=database".to_string()]
+        );
+    }
+
+    /// A poisoned database lock returns the same fixed code, labelled `lock`.
+    #[test]
+    fn list_scheduled_jobs_lock_failure_returns_fixed_code_957() {
+        let app = wake_test_app(make_conn());
+        let state = app.state::<DbState>();
+        std::thread::scope(|s| {
+            let _ = s.spawn(|| {
+                let _guard = state.0.lock().unwrap();
+                panic!("poison the lock");
+            }).join();
+        });
+        let _ = crate::ai::tools::take_logged_action_lines();
+        let err = list_scheduled_jobs(app.state::<DbState>()).expect_err("a poisoned lock must fail the read");
+        assert_eq!(err, "failed");
+        assert_eq!(
+            crate::ai::tools::take_logged_action_lines(),
+            vec!["[list_scheduled_jobs] failed class=lock".to_string()]
+        );
+    }
+
+    /// A good read logs no failure line and still returns its rows.
+    #[test]
+    fn list_scheduled_jobs_good_read_logs_no_failure_957() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-834", "anthropic", None);
+        seed_job_834(&conn, "job-957", "once", "pending", "2099-01-01 09:00:00");
+        let app = wake_test_app(conn);
+        let _ = crate::ai::tools::take_logged_action_lines();
+        let rows = list_scheduled_jobs(app.state::<DbState>()).expect("a good read succeeds");
+        assert_eq!(rows.len(), 1);
+        assert!(crate::ai::tools::take_logged_action_lines().is_empty());
+    }
+
 
     // ─── #810 PR B1: the job receipt's report-back row ──────────────
 
