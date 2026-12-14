@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Connections: Test now tries to renew a lapsed sign-in once before asking you to sign in again. If the service refuses the renewal, the connection moves to Sign in again as before. If Pane cannot reach the service, your sign-in is left alone. (#1011)
 - Chats: when a long chat is summarised again, the new summary now builds on the previous one instead of replacing it, so earlier decisions and details are kept. (#991)
 - internal: the text sent to be summarised, the saved summary, and the call's size and wait scale with the model's window, and a summary that runs long is cut at a full sentence. (#991)
 
