@@ -545,9 +545,22 @@ pub fn apply_budget(
     let response_reserve = std::cmp::min(4096, (context_window as f32 * 0.05) as usize);
     let available_budget = context_window - response_reserve;
     
-    let mut remaining = available_budget;
     let mut tiers = Vec::new();
-    
+
+    // #989: pin the leading run of `system` messages. They are never
+    // windowed, never trimmed, and counted once (their real size), so the
+    // newest-first scan and the append-only branch below only ever see
+    // the rest of the conversation.
+    let pinned_count = messages.iter().take_while(|m| m.role == "system").count();
+    let pinned_tokens: usize = messages[..pinned_count]
+        .iter()
+        .map(|m| ratio.estimate_tokens(&m.content))
+        .sum();
+    let messages_total = messages.len();
+    let mut messages = messages;
+    let rest: Vec<ChatMessage> = messages.split_off(pinned_count);
+    let pinned = messages;
+
     // T1: System files (system_prompt includes SOUL, IDENTITY, USER, TOOLS, AGENTS)
     let t1_tokens = ratio.estimate_tokens(system_prompt);
     tiers.push(TierBudget {
@@ -555,7 +568,6 @@ pub fn apply_budget(
         name: "system".to_string(),
         tokens: t1_tokens,
     });
-    remaining = remaining.saturating_sub(t1_tokens);
     
     // T2: Memory (included in system_prompt, counted separately for logging)
     // For now, estimate ~6,000 tokens (will be refined when we parse system_prompt structure)
@@ -574,7 +586,6 @@ pub fn apply_budget(
         name: "tools".to_string(),
         tokens: t3_tokens,
     });
-    remaining = remaining.saturating_sub(t3_tokens);
     
     // T4: Compaction summary
     let t4_tokens = if let Some(summary) = compaction_summary {
@@ -588,7 +599,6 @@ pub fn apply_budget(
             name: "summary".to_string(),
             tokens: t4_tokens,
         });
-        remaining = remaining.saturating_sub(t4_tokens);
     }
     
     // T5: Spatial context
@@ -598,7 +608,23 @@ pub fn apply_budget(
         name: "spatial".to_string(),
         tokens: t5_tokens,
     });
-    remaining = remaining.saturating_sub(t5_tokens);
+
+    // Budget left for the windowed (non-pinned) messages. With a pinned system
+    // message, its real size is reserved INSTEAD of T1, T4, and T5 (that text is
+    // inside it, so charging both would count it twice). The tools JSON is
+    // sent separately and stays charged. Without one, behaviour is as before.
+    let fixed_charge = if pinned_count > 0 {
+        t3_tokens + pinned_tokens
+    } else {
+        t1_tokens + t3_tokens + t4_tokens + t5_tokens
+    };
+    let remaining = available_budget.saturating_sub(fixed_charge);
+    if pinned_count > 0 && fixed_charge > available_budget {
+        eprintln!(
+            "[CONTEXT-BUDGET] WARNING: pinned system messages exceed the budget: pinned_tokens={} tools_tokens={} available={} (kept anyway; the 12-message floor still applies)",
+            pinned_tokens, t3_tokens, available_budget
+        );
+    }
     
     // === §27.5: Cache-Aware Message Windowing ===
     // Compute prefix hash and check if it changed
@@ -633,7 +659,7 @@ pub fn apply_budget(
     
     // T6: Chat messages — append-only windowing (§27.5.2)
     // Minimum guarantee: last 6 exchanges (12 messages)
-    let min_messages = std::cmp::min(12, messages.len());
+    let min_messages = std::cmp::min(12, rest.len());
     let mut messages_to_include = Vec::new();
     let mut t6_tokens = 0;
     let mut images_included = 0;
@@ -646,7 +672,7 @@ pub fn apply_budget(
         let mut count = 0;
         let mut budget_remaining = remaining;
         
-        for (idx, msg) in messages.iter().rev().enumerate() {
+        for (idx, msg) in rest.iter().rev().enumerate() {
             let msg_tokens = ratio.estimate_tokens(&msg.content);
             let image_tokens = if let Some(ref att_ids) = msg.attachment_ids {
                 let attachment_count = att_ids.as_str().split(',').filter(|s: &&str| !s.trim().is_empty()).count();
@@ -674,14 +700,14 @@ pub fn apply_budget(
         // Prefix stable: append-only windowing (§27.5.2)
         // Maintain the same starting point (same number of messages were excluded)
         // but include any new messages that were added
-        let new_message_count = messages.len().saturating_sub(previous_total_count);
+        let new_message_count = rest.len().saturating_sub(previous_total_count);
         previous_included_count + new_message_count
     };
     
     // Now collect the messages (newest N messages)
-    let messages_to_skip = messages.len().saturating_sub(target_message_count);
+    let messages_to_skip = rest.len().saturating_sub(target_message_count);
     
-    for (idx, msg) in messages.iter().skip(messages_to_skip).enumerate() {
+    for (idx, msg) in rest.iter().skip(messages_to_skip).enumerate() {
         let msg_tokens = ratio.estimate_tokens(&msg.content);
         
         // Calculate position from end for image retention
@@ -709,8 +735,16 @@ pub fn apply_budget(
     window_map.insert(session_id.to_string(), WindowState {
         last_prefix_hash: current_prefix_hash,
         last_included_count: messages_to_include.len(),
-        last_total_count: messages.len(),
+        last_total_count: rest.len(),
     });
+
+    // Pinned messages go first, in their original order. Their tokens belong
+    // to T6 and their count to messages_included, so the Health rows keep
+    // the meaning they had when the system message fit (#989 D3).
+    t6_tokens += pinned_tokens;
+    let messages_included = pinned_count + messages_to_include.len();
+    let mut output_messages = pinned;
+    output_messages.extend(messages_to_include);
     
     tiers.push(TierBudget {
         tier: 6,
@@ -737,7 +771,7 @@ pub fn apply_budget(
     // in maybe_compact_thread). Crossing these two consumers re-introduces the
     // timing bug Reed §2.5 caught in the D scope brief.
     let fixed_tokens = t1_tokens + t3_tokens + t4_tokens + t5_tokens;
-    let excluded_tokens: usize = messages.iter()
+    let excluded_tokens: usize = rest.iter()
         .take(messages_to_skip)
         .map(|msg| ratio.estimate_tokens(&msg.content))
         .sum();
@@ -750,8 +784,8 @@ pub fn apply_budget(
         available_budget,
         tiers,
         total_used,
-        messages_included: messages_to_include.len(),
-        messages_total: messages.len(),
+        messages_included,
+        messages_total,
         images_included,
         images_replaced,
         cache_prefix_tokens,
@@ -767,7 +801,7 @@ pub fn apply_budget(
         *latest_stats = Some(budget_result.clone());
     }
     
-    (messages_to_include, budget_result)
+    (output_messages, budget_result)
 }
 
 /// Retrieve the latest budget stats for the Health dashboard
@@ -2030,6 +2064,18 @@ mod tests_989_pin_system_message {
     }
 
     #[test]
+    fn t1b_everything_fits_system_still_appears_exactly_once() {
+        let sys = system(35_000);
+        let mut messages = vec![sys.clone()];
+        messages.extend(history(0, 6, 1_000));
+        let state = BudgetState::new();
+        let (out, _) = run(&state, "t1b", WINDOW, &sys, messages.clone());
+        assert_eq!(out.len(), 7, "nothing is dropped and nothing is duplicated");
+        assert_eq!(system_count(&out), 1);
+        assert_eq!(out[0].role, "system");
+    }
+
+    #[test]
     fn t2_system_alone_over_budget_still_kept_with_the_floor() {
         let sys = system(20_000); // ~5.7k tokens against an available budget of 1,900
         let mut messages = vec![sys.clone()];
@@ -2126,4 +2172,60 @@ mod tests_989_pin_system_message {
         assert_eq!(system_count(&out), 0);
     }
     const EXPECTED_T6_INCLUDED: usize = 12;
+
+    // ---- Health page numbers (Settings, AI Health, Context Budget) ----
+    // These pass before and after the fix: they pin that the rows keep their
+    // meaning. T1, T3, T4, T5 come from the arguments, T6 and Messages N / M
+    // count every message including the system one, and tokens_demanded is
+    // the fixed tiers plus every message.
+
+    fn tier(result: &BudgetResult, n: u8) -> Option<usize> {
+        result.tiers.iter().find(|t| t.tier == n).map(|t| t.tokens)
+    }
+
+    #[test]
+    fn health_rows_keep_their_meaning_when_everything_fits() {
+        let sys = system(7_000);
+        let mut messages = vec![sys.clone()];
+        messages.extend(history(0, 6, 3_500));
+        let state = BudgetState::new();
+        let spatial = "p".repeat(700);
+        let summary = "q".repeat(350);
+        let (out, r) = apply_budget(
+            &state, "h1", MODEL, WINDOW, &sys.content, "{}", &spatial, Some(&summary), messages.clone(), 10,
+        );
+        assert_eq!(out.len(), 7);
+        let names: Vec<(u8, &str)> = r.tiers.iter().map(|t| (t.tier, t.name.as_str())).collect();
+        assert_eq!(
+            names,
+            vec![(1, "system"), (2, "memory"), (3, "tools"), (4, "summary"), (5, "spatial"), (6, "messages")]
+        );
+        assert_eq!(tier(&r, 1), Some(2_000)); // 7,000 chars / 3.5
+        assert_eq!(tier(&r, 2), Some(6_000));
+        assert_eq!(tier(&r, 3), Some(1));
+        assert_eq!(tier(&r, 4), Some(100));
+        assert_eq!(tier(&r, 5), Some(200));
+        assert_eq!(tier(&r, 6), Some(2_000 + 6 * 1_000)); // system message plus 6 history messages
+        assert_eq!(r.messages_included, 7);
+        assert_eq!(r.messages_total, 7);
+        assert_eq!(r.total_used, 2_000 + 6_000 + 1 + 100 + 200 + 8_000);
+        assert_eq!(r.tokens_demanded, 2_000 + 1 + 100 + 200 + 8_000);
+        assert_eq!(r.available_budget, 195_904);
+    }
+
+    #[test]
+    fn health_tokens_demanded_still_counts_every_message_when_trimmed() {
+        let sys = system(35_000);
+        let mut messages = vec![sys.clone()];
+        messages.extend(history(0, 40, 50_000));
+        let state = BudgetState::new();
+        let (out, r) = run(&state, "h2", WINDOW, &sys, messages);
+        assert!(out.len() < 41);
+        // T1 (10,000) + T3 (1) + T5 (0) + system (10,000) + 40 * 50,000 chars / 3.5
+        let all_history: usize = 40 * 14_286; // ceil(50,000 / 3.5)
+        assert_eq!(r.tokens_demanded, 10_000 + 1 + 10_000 + all_history);
+        assert_eq!(r.messages_total, 41);
+        assert_eq!(r.messages_included, out.len());
+        assert_eq!(tier(&r, 1), Some(10_000));
+    }
 }
