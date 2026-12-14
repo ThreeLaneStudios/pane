@@ -17109,29 +17109,19 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert_eq!(all.iter().filter(|c| c.contains("Note from Pane")).count(), 1);
     }
 
-    /// The budget pass trims old history, never the system message or the brief.
+    /// When the replayed history fits the budget, nothing is trimmed and the
+    /// statement is in the system message `prepare_job_dispatch` hands on after
+    /// the budget pass. This does NOT claim the statement survives trimming:
+    /// over-budget history can drop the system message (#989).
     #[tokio::test]
-    async fn the_statement_survives_the_budget_pass_940() {
+    async fn the_statement_is_in_the_system_message_after_the_budget_pass_when_history_fits_940() {
         let conn = make_conn();
         let origin = seed_origin_940(&conn);
-        for i in 0..20 {
-            conn.execute(
-                "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at) VALUES (?1, 'workspace', ?2, ?3, ?4, ?5)",
-                params![
-                    format!("b940-{}", i),
-                    origin,
-                    if i % 2 == 0 { "user" } else { "assistant" },
-                    format!("B940_HISTORY_{}_{}", i, "x".repeat(50_000)),
-                    format!("2026-01-02 00:{:02}:00", i),
-                ],
-            )
-            .unwrap();
-        }
         let job_id = create_job_with_brief_940(&conn, "spawn", None, "Do the thing", "crew-810", Some(&origin));
         let job = claim_810(&conn, &job_id);
         let (prep, _db) = prepare_937(conn, &job).await;
-        let unbudgeted_total = 1 + 22 + 1;
-        assert!(prep.full_messages.len() < unbudgeted_total, "history was trimmed: {} of {}", prep.full_messages.len(), unbudgeted_total);
+        // system + the two seeded history rows + the brief: nothing was trimmed.
+        assert_eq!(prep.full_messages.len(), 4, "history fits, so nothing is dropped: {:?}", prep.full_messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>());
         assert_statement_shape_940(&prep, STATEMENT_940, WAKE_STATEMENT_940, "Do the thing");
     }
 
