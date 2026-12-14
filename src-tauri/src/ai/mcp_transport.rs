@@ -130,9 +130,11 @@ impl PaneMcpHttpClient {
             }
 
             if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(StreamableHttpError::UnexpectedServerResponse(
-                    std::borrow::Cow::Owned(format!("HTTP {}: {}", status, body)),
+                // The number is the whole answer (#962): the body is never
+                // read, so no service text can reach an error, and the status
+                // is typed for the classifiers below.
+                return Err(StreamableHttpError::HttpStatus(
+                    rmcp::transport::streamable_http_client::HttpStatusError::new(status.as_u16(), None),
                 ));
             }
 
@@ -585,7 +587,11 @@ pub(crate) async fn open_guarded_connection(
     // and no connection exists for a name that could not be looked up (#938).
     let addrs = net_guard::resolve_and_pin(&host, port).await.map_err(GuardedConnectError::from)?;
     let client = net_guard::build_pinned_client(&host, &addrs, user_agent, CONNECT_TIMEOUT, CONNECT_TIMEOUT)
-        .map_err(|e| GuardedConnectError::ClientBuild(e.to_string()))?;
+        .map_err(|_| {
+            // The builder's own text is not carried or logged (#962).
+            eprintln!("[MCP] open_guarded_connection: class={}", GuardedConnectError::ClientBuild.log_class());
+            GuardedConnectError::ClientBuild
+        })?;
     Ok((parsed, client))
 }
 
@@ -593,12 +599,13 @@ pub(crate) async fn open_guarded_connection(
 /// variant, never wording. `NotAllowed`: Pane refused the address (scheme,
 /// host name, or a blocked IP). `LookupFailed`: the name could not be looked
 /// up (offline, mistyped), so nothing was judged and no connection was made.
-/// `ClientBuild`: the pinned client could not be built.
+/// `ClientBuild`: the pinned client could not be built (no text is carried,
+/// #962).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum GuardedConnectError {
     NotAllowed,
     LookupFailed,
-    ClientBuild(String),
+    ClientBuild,
 }
 
 impl From<net_guard::GuardError> for GuardedConnectError {
@@ -616,17 +623,18 @@ impl GuardedConnectError {
         match self {
             GuardedConnectError::NotAllowed => "refused_by_guard",
             GuardedConnectError::LookupFailed => "lookup_failed",
-            GuardedConnectError::ClientBuild(_) => "client_build_failed",
+            GuardedConnectError::ClientBuild => "client_build_failed",
         }
     }
 
     /// The old single-string form, kept for callers whose behaviour #938
-    /// leaves unchanged: the token-refresh path in `mcp_oauth` (#946 tracks
-    /// it) and the address error of `probe_capability` for a refused address.
+    /// leaves unchanged: the token-refresh path in `mcp_oauth` and the
+    /// address error of `probe_capability` for a refused address. For
+    /// `ClientBuild` it is the class label, never text (#962).
     pub(crate) fn legacy_text(&self) -> String {
         match self {
             GuardedConnectError::NotAllowed | GuardedConnectError::LookupFailed => ADDRESS_NOT_ALLOWED.to_string(),
-            GuardedConnectError::ClientBuild(e) => format!("Couldn't build the connection client: {}", e),
+            GuardedConnectError::ClientBuild => self.log_class().to_string(),
         }
     }
 }
@@ -636,7 +644,7 @@ impl From<GuardedConnectError> for ConnectError {
         match e {
             GuardedConnectError::LookupFailed => ConnectError::Unreachable,
             GuardedConnectError::NotAllowed => ConnectError::Other(ADDRESS_NOT_ALLOWED.to_string()),
-            GuardedConnectError::ClientBuild(e) => ConnectError::Other(format!("Couldn't build the connection client: {}", e)),
+            GuardedConnectError::ClientBuild => ConnectError::Unreachable,
         }
     }
 }
@@ -703,10 +711,17 @@ pub async fn probe_capability(raw_url: &str) -> Result<CapabilityProbe, String> 
     let (url, client) = match open_guarded_connection(raw_url, "Pane/connections-probe").await {
         Ok(pair) => pair,
         // A name that cannot be looked up is "unreachable", not a refused address (#938).
-        Err(GuardedConnectError::LookupFailed) => return Ok(CapabilityProbe::Unreachable),
-        Err(other) => return Err(other.legacy_text()),
+        Err(e) => return probe_result_for_guard_error(e),
     };
     probe_capability_via(url, client).await
+}
+
+/// What `probe_capability` returns when no client could be made (#938, #962).
+fn probe_result_for_guard_error(e: GuardedConnectError) -> Result<CapabilityProbe, String> {
+    match e {
+        GuardedConnectError::LookupFailed | GuardedConnectError::ClientBuild => Ok(CapabilityProbe::Unreachable),
+        GuardedConnectError::NotAllowed => Err(e.legacy_text()),
+    }
 }
 
 /// The actual probe request, factored out from `probe_capability` so the
@@ -814,6 +829,10 @@ pub struct DiscoveryResult {
     pub protocol_version: Option<String>,
 }
 
+/// The one fixed line the screen and the stored tool result show for a failed
+/// tool call (#962, Matt's ruling 3).
+pub(crate) const TOOL_CALL_FAILED_LINE: &str = "This service couldn't complete that tool call.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConnectError {
     Unreachable,
@@ -824,7 +843,35 @@ pub enum ConnectError {
     /// The service answered the handshake (it was reached and accepted the
     /// sign-in or key) but its tool list could not be read (#719).
     ToolListUnreadable,
+    /// A tool call the service answered with its own error, or that failed
+    /// for a reason Pane cannot type (#962). The screen and the stored tool
+    /// result show one fixed line; the text, when the service gave one, is
+    /// for the agent alone.
+    ToolCallFailed(Option<AgentOnlyText>),
     Other(String),
+}
+
+/// Service-supplied error text that only the agent may read (#962, ruling 3).
+/// It is never shown on screen, stored as a reason, or logged, so its `Debug`
+/// form hides the text.
+#[derive(Clone, PartialEq)]
+pub struct AgentOnlyText(String);
+
+impl AgentOnlyText {
+    pub(crate) fn from_service_error(e: &rmcp::model::ErrorData) -> Self {
+        AgentOnlyText(e.to_string())
+    }
+
+    /// The text for the agent. Callers redact it first.
+    pub(crate) fn for_agent(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AgentOnlyText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentOnlyText(..)")
+    }
 }
 
 impl ConnectError {
@@ -840,7 +887,8 @@ impl ConnectError {
     /// lives on a design canvas note this repo has no transcript of, so
     /// their text below is still best-effort, unconfirmed copy, carried
     /// forward as a numbered question in the PR body, not silently
-    /// resolved by this change.
+    /// resolved by this change. Matt's ruling 1 on #962 settled those three
+    /// lines, and his ruling 3 added the tool-call line.
     pub fn user_message(&self, name: &str) -> String {
         match self {
             ConnectError::Unreachable => "Pane couldn't reach this address.".to_string(),
@@ -853,6 +901,7 @@ impl ConnectError {
                 "This address has moved. Update it and try again.".to_string()
             }
             ConnectError::ToolListUnreadable => format!("Pane reached {} but couldn't read its tool list.", name),
+            ConnectError::ToolCallFailed(_) => TOOL_CALL_FAILED_LINE.to_string(),
             ConnectError::Other(msg) => msg.clone(),
         }
     }
@@ -868,6 +917,7 @@ impl ConnectError {
             ConnectError::NotMcp => "not_mcp",
             ConnectError::Moved { .. } => "moved",
             ConnectError::ToolListUnreadable => "tool_list_unreadable",
+            ConnectError::ToolCallFailed(_) => "tool_call_failed",
             ConnectError::Other(_) => "other",
         }
     }
@@ -1053,45 +1103,114 @@ pub fn content_hash_for(description: &str, input_schema: &serde_json::Value) -> 
     format!("{:x}", hasher.finalize())
 }
 
-/// Whether a `Display`'d connection-call error's text looks like an
-/// authorization rejection (401/403/"unauthorized"/"forbidden") — the one
-/// predicate `classify_initialize_error` (the `initialize` handshake) and
-/// `call_remote_tool_via`'s `tools/call` error mapping both call, so
-/// "what counts as an authorization rejection" has exactly one definition
-/// shared by every step of a connection call, not two hand-copied
-/// substring lists that could drift apart. `rmcp` does not expose a typed
-/// HTTP status on EITHER error type (see this module's header comment),
-/// so this stays substring matching on `Display` text — a real, if
-/// imprecise, mechanism, not a stub; documented here rather than presented
-/// as exact. Takes the already-lowercased text so neither call site lower-
-/// cases its own error text twice.
-fn text_signals_auth_rejection(lower: &str) -> bool {
-    lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden")
+/// What a failure that cannot be typed shows (#962, ruling 2): the
+/// unreachable line, and a log line that names the class only.
+fn unclassified_connect_error() -> ConnectError {
+    eprintln!("[MCP] connection failure could not be typed class=unclassified");
+    ConnectError::Unreachable
 }
 
-/// Best-effort classification of `rmcp`'s own client-side initialize error
-/// into Pane's screen-level categories. `rmcp` 2.2.0's `ClientInitializeError`
-/// does not carry a typed HTTP status (see this module's header comment),
-/// so the `TransportError` arm is classified by matching recognizable
-/// substrings in the underlying error's `Display` text — a real, if
-/// imprecise, mechanism, not a stub; documented here rather than presented
-/// as exact.
-fn classify_initialize_error(e: &rmcp::service::ClientInitializeError) -> ConnectError {
-    let text = e.to_string();
-    let lower = text.to_lowercase();
-    if text_signals_auth_rejection(&lower) {
-        ConnectError::KeyRejected
-    } else if lower.contains("timed out") || lower.contains("timeout") {
-        ConnectError::TimedOut
-    } else if lower.contains("connection refused") || lower.contains("dns") || lower.contains("could not connect") {
-        ConnectError::Unreachable
-    } else {
-        match e {
-            rmcp::service::ClientInitializeError::ExpectedInitResponse(_)
-            | rmcp::service::ClientInitializeError::ExpectedInitResult(_)
-            | rmcp::service::ClientInitializeError::ConnectionClosed(_) => ConnectError::NotMcp,
-            _ => ConnectError::Other(text),
+/// A tool-call failure that cannot be typed. There is no service text to give
+/// the agent, so the agent gets the same fixed line the screen shows.
+fn unclassified_tool_call_error() -> ConnectError {
+    eprintln!("[MCP] tool call failure could not be typed class=unclassified");
+    ConnectError::ToolCallFailed(None)
+}
+
+/// Sorts an HTTP status number (#962, Matt's ruling 1). The reply's body is
+/// never read. `None` for a number no failed reply carries.
+fn connect_error_for_status(status: u16) -> Option<ConnectError> {
+    match status {
+        401 | 403 => Some(ConnectError::KeyRejected),
+        408 => Some(ConnectError::TimedOut),
+        429 | 500..=599 => Some(ConnectError::Unreachable),
+        300..=399 => Some(ConnectError::Moved { location: None }),
+        400..=499 => Some(ConnectError::NotMcp),
+        _ => None,
+    }
+}
+
+/// Sorts one `StreamableHttpError` by its variant (#962). `None` when the
+/// type is one Pane does not sort, so the caller applies the default.
+fn connect_error_for_http_error(e: &rmcp::transport::streamable_http_client::StreamableHttpError<reqwest::Error>) -> Option<ConnectError> {
+    use rmcp::transport::streamable_http_client::StreamableHttpError as H;
+    match e {
+        // A request that was never built is Pane's own fault, not the address's.
+        H::Client(r) if r.is_builder() => None,
+        // A timeout is checked before a connect failure: a connect timeout is both.
+        H::Client(r) if r.is_timeout() => Some(ConnectError::TimedOut),
+        H::Client(r) if r.is_connect() => Some(ConnectError::Unreachable),
+        H::Client(_) => None,
+        H::HttpStatus(s) => connect_error_for_status(s.status),
+        H::AuthRequired(_) | H::InsufficientScope(_) => Some(ConnectError::KeyRejected),
+        H::Deserialize(_) | H::UnexpectedContentType(_) | H::UnexpectedServerResponse(_) => Some(ConnectError::NotMcp),
+        H::Sse(_)
+        | H::Io(_)
+        | H::UnexpectedEndOfStream
+        | H::SessionExpired
+        | H::TransportChannelClosed
+        | H::ResponseBodyTooLarge { .. } => Some(ConnectError::Unreachable),
+        _ => None,
+    }
+}
+
+/// Sorts a transport error by type (#962). Walks the boxed error and its
+/// `source()` chain (the walk `rmcp` itself uses) to the first
+/// `StreamableHttpError<reqwest::Error>` and sorts that. `None` when nothing
+/// in the chain is a type Pane sorts. Reads no wording. A bare authorization
+/// challenge is `is_authorization_required()`'s, which the callers check first.
+fn connect_error_for_transport(d: &rmcp::transport::DynamicTransportError) -> Option<ConnectError> {
+    use rmcp::transport::streamable_http_client::StreamableHttpError;
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(d.error.as_ref());
+    while let Some(err) = current {
+        if let Some(http) = err.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
+            return connect_error_for_http_error(http);
         }
+        current = err.source();
+    }
+    None
+}
+
+/// Sorts a `tools/call` error by type (#962, Matt's rulings 1 and 3). A
+/// service's own JSON-RPC error and every failure Pane cannot type become
+/// `ToolCallFailed`. Only a service's own error carries text, and that text
+/// is for the agent alone.
+fn connect_error_for_service_error(e: &rmcp::service::ServiceError) -> ConnectError {
+    use rmcp::service::ServiceError as S;
+    if e.is_authorization_required() {
+        return ConnectError::KeyRejected;
+    }
+    match e {
+        S::TransportSend(d) => connect_error_for_transport(d).unwrap_or_else(unclassified_tool_call_error),
+        S::TransportClosed => ConnectError::Unreachable,
+        S::Timeout { .. } => ConnectError::TimedOut,
+        S::UnexpectedResponse => ConnectError::NotMcp,
+        S::McpError(err) => ConnectError::ToolCallFailed(Some(AgentOnlyText::from_service_error(err))),
+        _ => unclassified_tool_call_error(),
+    }
+}
+
+/// Sorts `rmcp`'s own client-side initialize error into Pane's screen-level
+/// categories (#962, Matt's rulings 1, 2, and 4). It matches the variant, the
+/// types inside it, and the HTTP status number Pane's own client carries. It
+/// never reads the error's text. A failure it cannot type is `Unreachable`,
+/// with a log line that names the class only.
+fn classify_initialize_error(e: &rmcp::service::ClientInitializeError) -> ConnectError {
+    use rmcp::service::ClientInitializeError as I;
+    if e.is_authorization_required() {
+        return ConnectError::KeyRejected;
+    }
+    match e {
+        I::TransportError { error, .. } => connect_error_for_transport(error).unwrap_or_else(unclassified_connect_error),
+        I::LegacyFallbackFailed { fallback, .. } => classify_initialize_error(fallback),
+        I::ExpectedInitResponse(_)
+        | I::ExpectedInitResult(_)
+        | I::ConnectionClosed(_)
+        | I::ConflictInitResponseId(..)
+        | I::UncorrelatedErrorResponse { .. }
+        | I::JsonRpcError(_)
+        | I::NoCompatibleProtocolVersion { .. } => ConnectError::NotMcp,
+        _ => unclassified_connect_error(),
     }
 }
 
@@ -1507,13 +1626,13 @@ async fn fetch_authorization_server_metadata_via(
     Err(OAuthDiscoveryError::AsMetadataUnreachable(attempted))
 }
 
-/// #938: a discovery leg's guard failure. A name that could not be looked up
-/// is that leg's "unreachable" error (ruling 4, #553's text); a refused
-/// address stays `Blocked`. Matches the variant, never wording.
+/// #938: a discovery leg's guard failure. A name that could not be looked up,
+/// or a client that could not be built (#962), is that leg's "unreachable"
+/// error (ruling 4, #553's text); a refused address stays `Blocked`. Matches the variant, never wording.
 fn discovery_error_from_guard(e: GuardedConnectError, unreachable: impl FnOnce() -> OAuthDiscoveryError) -> OAuthDiscoveryError {
     match e {
-        GuardedConnectError::LookupFailed => unreachable(),
-        other => OAuthDiscoveryError::Blocked(other.legacy_text()),
+        GuardedConnectError::LookupFailed | GuardedConnectError::ClientBuild => unreachable(),
+        GuardedConnectError::NotAllowed => OAuthDiscoveryError::Blocked(e.legacy_text()),
     }
 }
 
@@ -2008,30 +2127,16 @@ pub(crate) async fn call_remote_tool_via(
     // failing closed for a capability-less handler.
     let call_result = running.call_tool_once(params).await;
     let _ = running.cancel().await;
-    // An authorization rejection at ANY step of a connection call is
-    // `ConnectError::KeyRejected` — the `initialize` handshake above and
-    // this `tools/call` round trip alike (Matt, 2026-12-03, #553): before
-    // this check, a 401/403 here fell straight through to the generic
-    // `Other(...)` arm below, so an access token that expired between a
-    // successful handshake and the tool call itself was never refreshed
-    // or retried by `chat.rs`'s `call_remote_tool_with_oauth_refresh_via`
-    // (the only caller that reacts to `KeyRejected`), and a pasted-key
-    // connection's user ended up reading a raw "Tool call failed: ..."
-    // string instead of §41.5's key-rejected wording. Reuses `classify_
-    // initialize_error`'s own `text_signals_auth_rejection` predicate
-    // rather than a second, hand-copied substring list — one source of
-    // truth for what counts as an authorization rejection, shared by both
-    // steps. Every other error (timeout, unreachable, anything
-    // unrecognized) keeps the EXACT `Other(format!("Tool call failed:
-    // {}", e))` shape this already had — no behaviour change for any
-    // failure that isn't an authorization rejection.
+    // A failed `tools/call` is sorted by the error's type, like the handshake
+    // (#962): an authorization rejection (HTTP 401 or 403) at ANY step is
+    // `ConnectError::KeyRejected`, which `chat.rs`'s
+    // `call_remote_tool_with_oauth_refresh_via` reacts to. A service's own
+    // JSON-RPC error is `ToolCallFailed` with its text for the agent alone.
+    // No wording is read. The log line names the class only.
     let response = call_result.map_err(|e| {
-        let text = format!("Tool call failed: {}", e);
-        if text_signals_auth_rejection(&text.to_lowercase()) {
-            ConnectError::KeyRejected
-        } else {
-            ConnectError::Other(text)
-        }
+        let sorted = connect_error_for_service_error(&e);
+        eprintln!("[MCP] call_remote_tool_via: tool call failed class={}", sorted.log_class());
+        sorted
     })?;
 
     // `call_tool_once`'s success type is `CallToolResponse` (new in `rmcp`
@@ -2353,10 +2458,7 @@ mod tests {
         assert_ne!(lookup.user_message("Riverside"), ADDRESS_NOT_ALLOWED);
         assert_eq!(lookup.user_message("Riverside"), "Pane couldn't reach this address.");
         assert_ne!(lookup.user_message("Riverside"), refused.user_message("Riverside"));
-        assert_eq!(
-            ConnectError::from(GuardedConnectError::ClientBuild("x".to_string())),
-            ConnectError::Other("Couldn't build the connection client: x".to_string())
-        );
+        assert_eq!(ConnectError::from(GuardedConnectError::ClientBuild), ConnectError::Unreachable);
     }
 
     /// #938: the guard's own result is typed. A failed lookup is
@@ -3865,15 +3967,11 @@ mod tests {
         let result = call_remote_tool_via(url.to_string(), client, "slow_tool", serde_json::json!({}), None).await;
         let elapsed = started.elapsed();
 
-        match result {
-            Err(ConnectError::Other(message)) => {
-                assert_eq!(
-                    message, "Tool call failed: Transport closed",
-                    "the never-ending stream must be cut off by the request timeout"
-                );
-            }
-            other => panic!("a stream that never answers must fail, got {:?}", other),
-        }
+        assert_eq!(
+            result,
+            Err(ConnectError::Unreachable),
+            "the never-ending stream must be cut off by the request timeout and sorted by its type"
+        );
         assert!(
             elapsed >= std::time::Duration::from_millis(1500),
             "the stream must be read until the timeout, not refused at once (took {:?})",
@@ -4340,5 +4438,392 @@ mod tests {
             text,
             "This tool asked for another round of input before answering, which Pane doesn't support yet."
         );
+    }
+}
+
+/// #962: a failed handshake, sign-in step, or tool call is sorted by the
+/// error's type and the HTTP status number, never by its wording, and no
+/// text from a driver or a service reaches the screen.
+#[cfg(test)]
+mod sort_by_type_962 {
+    use super::*;
+    use rmcp::transport::streamable_http_client::{AuthRequiredError, HttpStatusError, InsufficientScopeError, StreamableHttpError};
+    use rmcp::transport::DynamicTransportError;
+
+    const SENTINEL: &str = "SENTINEL-962";
+    const COULDNT_REACH: &str = "Pane couldn't reach this address.";
+    const TOOK_TOO_LONG: &str = "This address took too long to respond.";
+    const NOT_MCP: &str = "This address didn't answer like an MCP service.";
+    const MOVED: &str = "This address has moved. Update it and try again.";
+    const TOOL_FAILED: &str = "This service couldn't complete that tool call.";
+    const HOSTILE_BODY: &str = "401 unauthorized forbidden 403 timed out timeout connection refused dns could not connect SENTINEL-962";
+
+    type Http = StreamableHttpError<reqwest::Error>;
+
+    fn no_redirect_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    /// The real pinned client (its redirect policy is `none`), pointed at a
+    /// local mock server through the test-only loopback bypass.
+    async fn pinned_client_for(server_url: &str) -> reqwest::Client {
+        let url = url::Url::parse(server_url).unwrap();
+        let host = url.host_str().unwrap().to_string();
+        let port = url.port_or_known_default().unwrap();
+        let addrs = crate::ai::net_guard::resolve_and_pin(&host, port).await.unwrap();
+        crate::ai::net_guard::build_pinned_client(&host, &addrs, "Pane/962-test", Duration::from_secs(5), Duration::from_secs(5)).unwrap()
+    }
+
+    fn closed_port_url() -> (String, u16) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        (format!("http://127.0.0.1:{}/mcp", port), port)
+    }
+
+    fn transport_error(e: impl std::error::Error + Send + Sync + 'static) -> DynamicTransportError {
+        DynamicTransportError::from_parts("test", std::any::TypeId::of::<()>(), Box::new(e))
+    }
+
+    fn status_error(status: u16) -> DynamicTransportError {
+        transport_error(Http::HttpStatus(HttpStatusError::new(status, None)))
+    }
+
+    async fn mock_initialize_ok(server: &mut mockito::Server) -> (mockito::Mock, mockito::Mock) {
+        let init = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock-service", "version": "1.0"}}
+        });
+        let a = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init.to_string())
+            .create_async()
+            .await;
+        let b = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        (a, b)
+    }
+
+    async fn discover_status(status: usize, body: &str) -> ConnectError {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server.mock("POST", "/mcp").with_status(status).with_header("content-type", "text/plain").with_body(body).create_async().await;
+        let client = pinned_client_for(&server.url()).await;
+        discover_with_rmcp_via(format!("{}/mcp", server.url()), client, Some("sentinel-key-962")).await.unwrap_err()
+    }
+
+    /// A real `reqwest::Error` for a refused connect.
+    async fn real_connect_error() -> reqwest::Error {
+        let (url, _) = closed_port_url();
+        reqwest::Client::new().post(url).send().await.unwrap_err()
+    }
+
+    /// A real `reqwest::Error` for a timeout: the listener accepts (the
+    /// kernel completes the connection) and never replies.
+    async fn real_timeout_error() -> reqwest::Error {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", silent.local_addr().unwrap());
+        let client = reqwest::Client::builder().timeout(Duration::from_millis(200)).build().unwrap();
+        client.post(url).send().await.unwrap_err()
+    }
+
+    /// A real `reqwest::Error` for a failed TLS handshake: https to a server
+    /// that only speaks plain http.
+    async fn real_tls_error() -> reqwest::Error {
+        let server = mockito::Server::new_async().await;
+        reqwest::Client::new().post(format!("https://{}/mcp", server.host_with_port())).send().await.unwrap_err()
+    }
+
+    async fn real_builder_error() -> reqwest::Error {
+        reqwest::Client::new().post("/no-base-address").send().await.unwrap_err()
+    }
+
+    // ── T1 to T6: the handshake, through the real functions ──────────────
+
+    #[tokio::test]
+    async fn a_failed_connect_is_unreachable_and_shows_no_driver_text() {
+        let (url, port) = closed_port_url();
+        let err = discover_with_rmcp_via(url, no_redirect_client(), None).await.unwrap_err();
+        assert_eq!(err, ConnectError::Unreachable, "got {:?}", err);
+        let line = err.user_message("Riverside");
+        assert_eq!(line, COULDNT_REACH);
+        for banned in ["rmcp", "Transport", "error sending request", "initialize", &port.to_string()] {
+            assert!(!line.contains(banned), "the line must not contain {:?}: {}", banned, line);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timeout_before_any_answer_is_timed_out() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", silent.local_addr().unwrap());
+        let client = reqwest::Client::builder().timeout(Duration::from_millis(200)).build().unwrap();
+        let err = discover_with_rmcp_via(url, client, None).await.unwrap_err();
+        assert_eq!(err, ConnectError::TimedOut, "got {:?}", err);
+        assert_eq!(err.user_message("Riverside"), TOOK_TOO_LONG);
+    }
+
+    #[tokio::test]
+    async fn an_http_status_is_sorted_by_its_number_not_by_its_body() {
+        // Every body carries words the old text match acted on.
+        let not_mcp = discover_status(404, HOSTILE_BODY).await;
+        assert_eq!(not_mcp, ConnectError::NotMcp, "a 404 is not an MCP service whatever its body says: {:?}", not_mcp);
+        for status in [429usize, 500, 502, 503] {
+            let e = discover_status(status, "401").await;
+            assert_eq!(e, ConnectError::Unreachable, "HTTP {} must be unreachable, got {:?}", status, e);
+        }
+        let e = discover_status(408, HOSTILE_BODY).await;
+        assert_eq!(e, ConnectError::TimedOut, "HTTP 408, got {:?}", e);
+        let e = discover_status(403, "ok").await;
+        assert_eq!(e, ConnectError::KeyRejected, "HTTP 403, got {:?}", e);
+        let e = discover_status(401, "ok").await;
+        assert_eq!(e, ConnectError::KeyRejected, "HTTP 401, got {:?}", e);
+        let e = discover_status(400, "ok").await;
+        assert_eq!(e, ConnectError::NotMcp, "another 4xx, got {:?}", e);
+        for status in [404usize, 429, 500, 408, 403, 401, 400] {
+            let line = discover_status(status, HOSTILE_BODY).await.user_message("Riverside");
+            assert!(!line.contains(SENTINEL) && !line.contains("401 unauthorized"), "the body must not reach the line: {}", line);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_reported_as_moved_and_is_never_followed() {
+        let mut target = mockito::Server::new_async().await;
+        let must_not_be_asked = target.mock("POST", "/elsewhere").with_status(200).expect(0).create_async().await;
+        let mut server = mockito::Server::new_async().await;
+        let location = format!("{}/elsewhere?code=SENTINEL-962", target.url());
+        let _m = server
+            .mock("POST", "/mcp")
+            .with_status(302)
+            .with_header("location", location.as_str())
+            .create_async()
+            .await;
+        let client = pinned_client_for(&server.url()).await;
+        let err = discover_with_rmcp_via(format!("{}/mcp", server.url()), client, None).await.unwrap_err();
+        assert_eq!(err, ConnectError::Moved { location: None }, "got {:?}", err);
+        assert_eq!(err.user_message("Riverside"), MOVED);
+        must_not_be_asked.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_is_not_json_is_not_mcp() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server.mock("POST", "/mcp").with_status(200).with_header("content-type", "text/html").with_body("<html>SENTINEL-962</html>").create_async().await;
+        let client = pinned_client_for(&server.url()).await;
+        let err = discover_with_rmcp_via(format!("{}/mcp", server.url()), client, None).await.unwrap_err();
+        assert_eq!(err, ConnectError::NotMcp, "got {:?}", err);
+        assert_eq!(err.user_message("Riverside"), NOT_MCP);
+    }
+
+    #[tokio::test]
+    async fn a_json_rpc_error_on_the_handshake_shows_a_fixed_line() {
+        let mut server = mockito::Server::new_async().await;
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 0, "error": {"code": -32600, "message": "SENTINEL-962 401 unauthorized"}});
+        let _m = server.mock("POST", "/mcp").with_status(200).with_header("content-type", "application/json").with_body(body.to_string()).create_async().await;
+        let client = pinned_client_for(&server.url()).await;
+        let err = discover_with_rmcp_via(format!("{}/mcp", server.url()), client, None).await.unwrap_err();
+        assert_eq!(err, ConnectError::NotMcp, "got {:?}", err);
+        assert!(!err.user_message("Riverside").contains(SENTINEL));
+    }
+
+    // ── T7 to T9: the classifiers, by type ───────────────────────────────
+
+    #[tokio::test]
+    async fn the_transport_classifier_sorts_each_typed_case() {
+        let cases: Vec<(&str, DynamicTransportError, Option<ConnectError>)> = vec![
+            ("429", status_error(429), Some(ConnectError::Unreachable)),
+            ("500", status_error(500), Some(ConnectError::Unreachable)),
+            ("503", status_error(503), Some(ConnectError::Unreachable)),
+            ("599", status_error(599), Some(ConnectError::Unreachable)),
+            ("408", status_error(408), Some(ConnectError::TimedOut)),
+            ("401", status_error(401), Some(ConnectError::KeyRejected)),
+            ("403", status_error(403), Some(ConnectError::KeyRejected)),
+            ("301", status_error(301), Some(ConnectError::Moved { location: None })),
+            ("302", status_error(302), Some(ConnectError::Moved { location: None })),
+            ("399", status_error(399), Some(ConnectError::Moved { location: None })),
+            ("400", status_error(400), Some(ConnectError::NotMcp)),
+            ("404", status_error(404), Some(ConnectError::NotMcp)),
+            ("410", status_error(410), Some(ConnectError::NotMcp)),
+            ("a real connect error", transport_error(Http::Client(real_connect_error().await)), Some(ConnectError::Unreachable)),
+            ("a real timeout", transport_error(Http::Client(real_timeout_error().await)), Some(ConnectError::TimedOut)),
+            ("a real TLS failure", transport_error(Http::Client(real_tls_error().await)), Some(ConnectError::Unreachable)),
+            ("a request that was never built", transport_error(Http::Client(real_builder_error().await)), None),
+            ("not json", transport_error(Http::Deserialize(serde_json::from_str::<serde_json::Value>("<").unwrap_err())), Some(ConnectError::NotMcp)),
+            ("wrong content type", transport_error(Http::UnexpectedContentType(Some("text/html".to_string()))), Some(ConnectError::NotMcp)),
+            ("wrong shape", transport_error(Http::UnexpectedServerResponse("SENTINEL-962".into())), Some(ConnectError::NotMcp)),
+            ("io", transport_error(Http::Io(std::io::Error::other(SENTINEL))), Some(ConnectError::Unreachable)),
+            ("stream ended", transport_error(Http::UnexpectedEndOfStream), Some(ConnectError::Unreachable)),
+            ("session expired", transport_error(Http::SessionExpired), Some(ConnectError::Unreachable)),
+            ("channel closed", transport_error(Http::TransportChannelClosed), Some(ConnectError::Unreachable)),
+            ("body too large", transport_error(Http::ResponseBodyTooLarge { max_size: 1 }), Some(ConnectError::Unreachable)),
+            ("auth required", transport_error(Http::AuthRequired(AuthRequiredError::new("Bearer realm=x".to_string()))), Some(ConnectError::KeyRejected)),
+            ("insufficient scope", transport_error(Http::InsufficientScope(InsufficientScopeError::new("Bearer".to_string(), None))), Some(ConnectError::KeyRejected)),
+        ];
+        let mut wrong = Vec::new();
+        for (label, error, expected) in cases {
+            let got = connect_error_for_transport(&error);
+            if got != expected {
+                wrong.push(format!("{}: expected {:?}, got {:?}", label, expected, got));
+            }
+        }
+        assert!(wrong.is_empty(), "{:#?}", wrong);
+    }
+
+    #[derive(Debug)]
+    struct Wrapper(Http);
+    impl std::fmt::Display for Wrapper {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "wrapper SENTINEL-962")
+        }
+    }
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn the_transport_classifier_finds_a_typed_error_below_a_wrapper() {
+        let got = connect_error_for_transport(&transport_error(Wrapper(Http::HttpStatus(HttpStatusError::new(403, None)))));
+        assert_eq!(got, Some(ConnectError::KeyRejected));
+    }
+
+    #[test]
+    fn an_error_the_classifier_cannot_type_gets_the_default_and_no_text() {
+        let error = transport_error(std::io::Error::other(SENTINEL));
+        assert_eq!(connect_error_for_transport(&error), None);
+        let init = rmcp::service::ClientInitializeError::TransportError { error, context: "when send initialize request".into() };
+        let got = classify_initialize_error(&init);
+        assert_eq!(got, ConnectError::Unreachable);
+        let line = got.user_message("Riverside");
+        assert_eq!(line, COULDNT_REACH);
+        assert!(!line.contains(SENTINEL));
+    }
+
+    #[test]
+    fn rmcp_own_auth_errors_are_key_rejected() {
+        let error = transport_error(AuthRequiredError::new("Bearer realm=x".to_string()));
+        let init = rmcp::service::ClientInitializeError::TransportError { error, context: "when send initialize request".into() };
+        assert!(init.is_authorization_required());
+        assert_eq!(classify_initialize_error(&init), ConnectError::KeyRejected);
+    }
+
+    #[test]
+    fn each_handshake_error_variant_is_sorted_by_variant() {
+        use rmcp::model::ErrorData;
+        use rmcp::service::ClientInitializeError as I;
+        let rpc = ErrorData { code: rmcp::model::ErrorCode::INVALID_PARAMS, message: "SENTINEL-962 401 unauthorized".into(), data: None };
+        assert_eq!(classify_initialize_error(&I::JsonRpcError(rpc)), ConnectError::NotMcp);
+        assert_eq!(classify_initialize_error(&I::ConnectionClosed("SENTINEL-962 timed out".to_string())), ConnectError::NotMcp);
+        assert_eq!(classify_initialize_error(&I::Cancelled), ConnectError::Unreachable);
+    }
+
+    // ── T10, T11: the tools/call step ────────────────────────────────────
+
+    async fn call_tool_answered(status: usize, content_type: &str, body: String) -> Result<RemoteToolOutcome, ConnectError> {
+        let mut server = mockito::Server::new_async().await;
+        let _init = mock_initialize_ok(&mut server).await;
+        let _call = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(status)
+            .with_header("content-type", content_type)
+            .with_body(body)
+            .create_async()
+            .await;
+        let client = pinned_client_for(&server.url()).await;
+        call_remote_tool_via(format!("{}/mcp", server.url()), client, "do_thing", serde_json::json!({}), Some("sentinel-key-962")).await
+    }
+
+    #[tokio::test]
+    async fn a_json_rpc_error_on_tools_call_shows_the_fixed_line_and_keeps_the_text_for_the_agent() {
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "SENTINEL-962 team not found 403 unauthorized"}});
+        let err = call_tool_answered(200, "application/json", body.to_string()).await.unwrap_err();
+        let ConnectError::ToolCallFailed(Some(text)) = &err else { panic!("expected ToolCallFailed with the service's text, got {:?}", err) };
+        assert_eq!(err.user_message("Riverside"), TOOL_FAILED);
+        assert!(text.for_agent().contains("SENTINEL-962 team not found"), "the agent keeps the service's own text: {}", text.for_agent());
+        assert!(!format!("{:?}", err).contains(SENTINEL), "the Debug form must not carry service text: {:?}", err);
+        assert_eq!(err.log_class(), "tool_call_failed");
+    }
+
+    #[tokio::test]
+    async fn a_403_on_tools_call_is_key_rejected_whatever_the_body_says() {
+        let err = call_tool_answered(403, "text/plain", HOSTILE_BODY.to_string()).await.unwrap_err();
+        assert_eq!(err, ConnectError::KeyRejected, "got {:?}", err);
+        let err = call_tool_answered(500, "text/plain", "401 unauthorized".to_string()).await.unwrap_err();
+        assert_eq!(err, ConnectError::Unreachable, "got {:?}", err);
+    }
+
+    #[test]
+    fn a_tool_call_error_is_sorted_by_its_type() {
+        use rmcp::model::ErrorData;
+        use rmcp::service::ServiceError as S;
+        assert_eq!(connect_error_for_service_error(&S::TransportSend(status_error(503))), ConnectError::Unreachable);
+        assert_eq!(connect_error_for_service_error(&S::TransportSend(status_error(401))), ConnectError::KeyRejected);
+        assert_eq!(connect_error_for_service_error(&S::TransportSend(status_error(404))), ConnectError::NotMcp);
+        assert_eq!(connect_error_for_service_error(&S::TransportClosed), ConnectError::Unreachable);
+        assert_eq!(connect_error_for_service_error(&S::Timeout { timeout: Duration::from_secs(1) }), ConnectError::TimedOut);
+        assert_eq!(connect_error_for_service_error(&S::UnexpectedResponse), ConnectError::NotMcp);
+        assert_eq!(
+            connect_error_for_service_error(&S::TransportSend(transport_error(AuthRequiredError::new("Bearer".to_string())))),
+            ConnectError::KeyRejected
+        );
+        // A transport error the sort cannot type has no service text to give the agent.
+        assert_eq!(connect_error_for_service_error(&S::TransportSend(transport_error(std::io::Error::other(SENTINEL)))), ConnectError::ToolCallFailed(None));
+        assert_eq!(connect_error_for_service_error(&S::Cancelled { reason: Some(SENTINEL.to_string()) }), ConnectError::ToolCallFailed(None));
+        // The service's own JSON-RPC error: text for the agent, never in Debug.
+        let rpc = ErrorData { code: rmcp::model::ErrorCode::INVALID_PARAMS, message: "SENTINEL-962 403".into(), data: None };
+        let got = connect_error_for_service_error(&S::McpError(rpc));
+        let ConnectError::ToolCallFailed(Some(text)) = &got else { panic!("got {:?}", got) };
+        assert!(text.for_agent().contains("SENTINEL-962 403"));
+        assert!(!format!("{:?}", got).contains(SENTINEL));
+    }
+
+    // ── T12, T13: a client that cannot be built, and the guard ───────────
+
+    #[tokio::test]
+    async fn a_client_that_cannot_be_built_shows_no_builder_text() {
+        assert_eq!(ConnectError::from(GuardedConnectError::ClientBuild), ConnectError::Unreachable);
+        assert_eq!(GuardedConnectError::ClientBuild.log_class(), "client_build_failed");
+        assert!(!GuardedConnectError::ClientBuild.legacy_text().contains("Couldn't build"));
+        assert_eq!(GuardedConnectError::ClientBuild.legacy_text(), "client_build_failed");
+        let discovery = discovery_error_from_guard(GuardedConnectError::ClientBuild, || OAuthDiscoveryError::PrmUnreachable(Vec::new()));
+        assert!(matches!(discovery, OAuthDiscoveryError::PrmUnreachable(_)), "got {:?}", discovery);
+        assert_eq!(probe_result_for_guard_error(GuardedConnectError::ClientBuild), Ok(CapabilityProbe::Unreachable));
+    }
+
+    #[tokio::test]
+    async fn the_guard_still_refuses_a_blocked_address_and_is_not_turned_into_couldnt_reach() {
+        let blocked = discover_with_rmcp("https://127.0.0.2/mcp", None).await.unwrap_err();
+        assert_eq!(blocked, ConnectError::Other(ADDRESS_NOT_ALLOWED.to_string()));
+        assert_eq!(probe_capability("https://127.0.0.2/mcp").await, Err(ADDRESS_NOT_ALLOWED.to_string()));
+        let lookup = discover_with_rmcp("https://pane-962.invalid/mcp", None).await.unwrap_err();
+        assert_eq!(lookup, ConnectError::Unreachable);
+    }
+
+    // ── No wording is read ───────────────────────────────────────────────
+
+    #[test]
+    fn the_sorting_functions_read_no_error_wording() {
+        let src = include_str!("mcp_transport.rs");
+        assert!(!src.contains(&format!("fn {}{}", "text_signals", "_auth_rejection")), "the wording match must stay deleted");
+        for name in ["fn connect_error_for_transport", "fn connect_error_for_service_error", "fn classify_initialize_error"] {
+            let start = src.find(name).unwrap_or_else(|| panic!("{} is missing", name));
+            let body = &src[start..];
+            let end = body.find("\n}\n").expect("the function ends");
+            let body = &body[..end];
+            for banned in ["to_lowercase", "contains(", "starts_with(", "to_string()", "format!"] {
+                assert!(!body.contains(banned), "{} must not call {}", name, banned);
+            }
+        }
     }
 }

@@ -2437,6 +2437,17 @@ pub(crate) fn finalize_connection_tool_call_outcome(
             let redacted = redact_secret_value(&result.text, bearer_key);
             ("❌", " — tool reported an error".to_string(), redacted, "error", true)
         }
+        // #962 (Matt's ruling 3): the tool row and the stored tool result
+        // show one fixed line. The agent still gets the service's own error
+        // text, redacted like any other service text, and the turn is marked
+        // as having read outside content. The text goes nowhere else.
+        Err(crate::ai::mcp_transport::ConnectError::ToolCallFailed(service_text)) => {
+            let line = crate::ai::mcp_transport::TOOL_CALL_FAILED_LINE;
+            match service_text {
+                Some(text) => ("❌", format!(" — {}", line), redact_secret_value(text.for_agent(), bearer_key), "error", true),
+                None => ("❌", format!(" — {}", line), line.to_string(), "error", false),
+            }
+        }
         Err(e) => {
             let redacted = redact_secret_value(&e.user_message(connection_slug), bearer_key);
             ("❌", format!(" — {}", redacted), redacted, "error", false)
@@ -5855,6 +5866,103 @@ mod connection_tool_call_sentinel_tests_pr2_fix {
 /// session should: get Matt/Reed's explicit sign-off on the `secrets.rs`
 /// fix (preserved, see handoff), re-add it, then restore these three
 /// tests from PR history (they are unchanged-ready, not rewritten).
+/// #962 (Matt's ruling 3): a failed tool call shows one fixed line on screen
+/// and in the stored tool result, and the agent still gets the service's own
+/// error text, redacted, with the turn marked as having read outside content.
+#[cfg(test)]
+mod tool_call_failure_screen_versus_agent_962 {
+    use super::*;
+    use crate::ai::mcp_transport::{ConnectError, RemoteToolOutcome};
+
+    const BEARER: &str = "sk-live-sentinel-0962-do-not-leak";
+    const SERVICE_TEXT: &str = "team not found SERVICE-SENTINEL-962";
+    const FIXED_LINE: &str = "This service couldn't complete that tool call.";
+
+    /// A real round trip: the mock service answers `tools/call` with its own
+    /// JSON-RPC error, and the message echoes the bearer value back.
+    async fn service_answers_with_an_error() -> Result<RemoteToolOutcome, ConnectError> {
+        let mut server = mockito::Server::new_async().await;
+        let init = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0,
+            "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock-service", "version": "1.0"}}
+        });
+        let _a = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"initialize"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(init.to_string())
+            .create_async()
+            .await;
+        let _b = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"notifications/initialized"}"#.to_string()))
+            .with_status(202)
+            .create_async()
+            .await;
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32602, "message": format!("{} (you sent {})", SERVICE_TEXT, BEARER)}
+        });
+        let _c = server
+            .mock("POST", "/mcp")
+            .match_body(mockito::Matcher::PartialJsonString(r#"{"method":"tools/call"}"#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(call.to_string())
+            .create_async()
+            .await;
+        let client = reqwest::Client::builder().build().unwrap();
+        crate::ai::mcp_transport::call_remote_tool_via(format!("{}/mcp", server.url()), client, "do_thing", serde_json::json!({}), Some(BEARER)).await
+    }
+
+    #[tokio::test]
+    async fn a_service_error_shows_the_fixed_line_and_the_agent_keeps_the_redacted_text_962() {
+        let outcome = service_answers_with_an_error().await;
+        let (prefix, display_suffix, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(outcome, Some(BEARER), "mock-service");
+
+        assert_eq!(prefix, "❌");
+        assert_eq!(display_suffix, format!(" — {}", FIXED_LINE), "the screen row and the stored tool result show the fixed line");
+        assert!(!display_suffix.contains("SERVICE-SENTINEL-962") && !display_suffix.contains(BEARER));
+        assert!(provider_result.contains(SERVICE_TEXT), "the agent still receives the service's own text: {}", provider_result);
+        assert!(!provider_result.contains(BEARER), "the secret is redacted from what the agent receives: {}", provider_result);
+        assert!(provider_result.contains("[redacted]"));
+        assert_eq!(usage_outcome, "error");
+        assert!(is_external_content, "the turn is marked as having read outside content");
+    }
+
+    #[test]
+    fn a_failure_pane_cannot_type_shows_the_fixed_line_to_both_and_marks_nothing_962() {
+        let (_, display_suffix, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(Err(ConnectError::ToolCallFailed(None)), Some(BEARER), "mock-service");
+        assert_eq!(display_suffix, format!(" — {}", FIXED_LINE));
+        assert_eq!(provider_result, FIXED_LINE);
+        assert_eq!(usage_outcome, "error");
+        assert!(!is_external_content, "no service text was read, so nothing is marked");
+    }
+
+    #[test]
+    fn a_tool_result_that_reports_an_error_still_reaches_the_agent_untouched_962() {
+        let outcome = Ok(RemoteToolOutcome { text: "Rate limited, try later".to_string(), is_error: true });
+        let (_, display_suffix, provider_result, usage_outcome, is_external_content) =
+            finalize_connection_tool_call_outcome(outcome, Some(BEARER), "mock-service");
+        assert_eq!(display_suffix, " — tool reported an error");
+        assert_eq!(provider_result, "Rate limited, try later");
+        assert_eq!(usage_outcome, "error");
+        assert!(is_external_content);
+    }
+
+    #[test]
+    fn a_typed_transport_failure_keeps_its_own_fixed_line_for_screen_and_agent_962() {
+        let (_, display_suffix, provider_result, _, is_external_content) =
+            finalize_connection_tool_call_outcome(Err(ConnectError::Unreachable), Some(BEARER), "mock-service");
+        assert_eq!(display_suffix, " — Pane couldn't reach this address.");
+        assert_eq!(provider_result, "Pane couldn't reach this address.");
+        assert!(!is_external_content);
+    }
+}
+
 #[cfg(test)]
 mod oauth_dispatch_wiring_tests {
     use super::*;
