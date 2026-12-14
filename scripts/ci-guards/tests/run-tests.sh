@@ -365,6 +365,13 @@ RUN_OUT="$(env -u G3_MODE REPO_ROOT="$G3_TREE" bash "$NOMODE_RUNNER" g3 2>&1)" |
 check "E2E-8b: guard with no mode defined is a hard error (rc=${RUN_RC})" \
   "$([[ $RUN_RC -ne 0 && "$RUN_OUT" == *"no mode defined"* ]]; echo $?)"
 
+# Test 27b: the same through `all` (set -e is off there). A clean tree, so the
+# missing mode is the only possible cause of a failure.
+RUN_RC=0
+RUN_OUT="$(env -u G3_MODE REPO_ROOT="$CLEAN_TREE" bash "$NOMODE_RUNNER" all 2>&1)" || RUN_RC=$?
+check "E2E-8b: all with a guard missing its mode exits non-zero and names it (rc=${RUN_RC})" \
+  "$([[ $RUN_RC -ne 0 && "$RUN_OUT" == *"no mode defined for G3"* && "$RUN_OUT" == *"FAILED guards:"*"G3"* ]]; echo $?)"
+
 # Test 28: every script under scripts/ci-guards/ is still wired.
 RUN_RC=0
 bash "${GUARD_REPO}/scripts/ci-guards/check-all-guards-wired.sh" >/dev/null 2>&1 || RUN_RC=$?
