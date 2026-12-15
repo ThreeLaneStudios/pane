@@ -24608,6 +24608,16 @@ mod tests_1030_cache_clock {
         crate::ai::openrouter::split_system_cache_tail(s)
     }
 
+    /// The clock paragraph is the whole tail and nothing else: everything else
+    /// (the other rules, the tools section, the context) sits in the head.
+    fn assert_clock_is_last(head: &str, tail: &str) {
+        assert!(tail.len() < 1_000, "the tail must be only rule 24, got {} bytes", tail.len());
+        assert!(!tail.contains("25. NOTES"), "later rules must not sit after the clock");
+        for needle in ["32. schedule_job", "## Available Tools", "## Workspace Context"] {
+            assert!(head.contains(needle), "the head must hold {:?}", needle);
+        }
+    }
+
     #[test]
     fn head_is_byte_identical_one_minute_apart() {
         let a = system(at(15, 10, 0), PROMPT, CONTEXT);
@@ -24618,7 +24628,8 @@ mod tests_1030_cache_clock {
         assert_eq!(head_a, head_b, "the part before the clock must not change with the minute");
         let (tail_a, tail_b) = (tail_a.expect("tail a"), tail_b.expect("tail b"));
         assert_ne!(tail_a, tail_b, "the clock paragraph must carry the minute");
-        assert!(head_a.contains("## Daily Memory Logs") && head_a.contains("## Workspace Context"));
+        assert!(head_a.contains("## Daily Memory Logs"), "the daily block must sit in the head");
+        assert_clock_is_last(head_a, tail_a);
     }
 
     #[test]
@@ -24628,7 +24639,9 @@ mod tests_1030_cache_clock {
         let (head_a, tail_a) = split(&a);
         let (head_b, tail_b) = split(&b);
         assert_eq!(head_a, head_b, "the part before the clock must not change at midnight");
-        assert_ne!(tail_a.expect("tail a"), tail_b.expect("tail b"));
+        let (tail_a, tail_b) = (tail_a.expect("tail a"), tail_b.expect("tail b"));
+        assert_ne!(tail_a, tail_b);
+        assert_clock_is_last(head_a, tail_a);
     }
 
     #[test]
@@ -24667,6 +24680,7 @@ mod tests_1030_cache_clock {
         let end_b = b.find(marker).expect("marker b");
         assert_eq!(&a[..end_a], &b[..end_b], "the static prefix must not change with the open note or the minute");
         assert!(split(&a).0.starts_with(&a[..end_a]));
+        assert_clock_is_last(split(&a).0, split(&a).1.expect("tail"));
         assert_ne!(split(&a).0, split(&b).0, "sanity: the notes differ, so the heads differ after the marker");
     }
 }
