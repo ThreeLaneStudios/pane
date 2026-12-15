@@ -1567,6 +1567,39 @@ pub fn get_pane_tools_for_runtime(runtime_type: &str, proactive: bool, has_crew:
     tools
 }
 
+/// The header and the one intro line that open the "## Available Tools"
+/// section. Byte for byte the text `generate_tools_section` has always opened
+/// with, kept in one place so the full section and the intro-only form cannot
+/// drift apart. (The dash is part of the existing model-facing wording.)
+const TOOLS_SECTION_INTRO: &str = "\n\n## Available Tools\n\nTools are called automatically through the native API — \
+     decide when to use them based on what the user asks.\n";
+
+/// #1030 piece 2: runtimes whose requests already carry every tool as a native
+/// definition that the provider honours, so the system message does not repeat
+/// the tools. Same shape as `WEB_TOOL_RUNTIME_ALLOWLIST`. Ollama and OpenClaw
+/// are not in it yet: they stay on the full section until their own live
+/// checks pass (piece 3).
+pub const NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES: [&str; 3] = ["anthropic", "openrouter", "venice"];
+
+/// #1030 piece 2: the tools part of the system message for one dispatch.
+///
+/// `tools` is the same resolved slice that goes on the wire; `runtime_type` is
+/// the dispatching agent's runtime. With no tools the result is empty (the
+/// #3053 invariant: zero tools on the wire, nothing about tools in the prompt).
+/// For a runtime in `NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES` it is the header and
+/// intro line only, because the native definitions already carry every name,
+/// description, and parameter. For any other runtime it is the full
+/// `generate_tools_section`. No second tool list is derived here: the decision
+/// reads only the two arguments.
+pub fn generate_tools_prompt_section(runtime_type: &str, tools: &[ToolDef]) -> String {
+    if tools.is_empty() {
+        return String::new();
+    }
+    // RED STUB (#1030): the allowlist is not applied yet.
+    let _ = &NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES;
+    generate_tools_section(tools)
+}
+
 /// #3036 PR 1 — generates the `## Available Tools` section of the system
 /// prompt. Originally generated from `get_pane_tools_for_runtime(runtime_type)`
 /// directly, replacing a hand-typed prose block (`commands.rs`'s old
@@ -1613,10 +1646,7 @@ pub fn generate_tools_section(tools: &[ToolDef]) -> String {
         return String::new();
     }
     let mut out = String::new();
-    out.push_str(
-        "\n\n## Available Tools\n\nTools are called automatically through the native API — \
-         decide when to use them based on what the user asks.\n",
-    );
+    out.push_str(TOOLS_SECTION_INTRO);
     for tool in tools {
         out.push_str(&format!("\n### {}\n{}\n", tool.name, tool.description));
         let required: Vec<String> = tool
@@ -20966,12 +20996,15 @@ mod tests_3036_tool_existence {
 
     fn built_system_prompt(runtime_type: &str) -> String {
         let tools = crate::ai::tools::get_pane_tools_for_runtime(runtime_type, false, true, false);
-        let messages = build_messages_with_context(
+        // #1030 piece 2: built the way `ai_chat_stream` builds it, with the
+        // runtime, because the runtime now decides the form of the tools part.
+        let messages = crate::ai::chat::build_messages_with_context_for_runtime(
             "You are a helpful assistant.",
             &[test_message("hi")],
             "",
             false,
             &tools,
+            runtime_type,
         );
         messages
             .iter()
@@ -21002,6 +21035,14 @@ mod tests_3036_tool_existence {
                     .iter()
                     .map(|t| t.name.clone())
                     .collect();
+            assert!(!offered.is_empty(), "runtime={}: sanity: the runtime must offer tools", runtime);
+            if crate::ai::tools::NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES.contains(&runtime) {
+                // #1030 piece 2: these runtimes name no tool in the prompt, so
+                // nothing in it can name a tool the wire lacks.
+                assert!(headers.is_empty(), "runtime={}: tool headers must be gone, got {:?}", runtime, headers);
+                assert!(!generated_block.contains("Params:"), "runtime={}", runtime);
+                continue;
+            }
             assert!(!headers.is_empty(), "runtime={}: generated block produced zero headers — extraction must fail loudly, not pass vacuously", runtime);
             assert_eq!(headers, offered, "runtime={}: generated headers must exactly equal the offered set", runtime);
         }
@@ -24900,5 +24941,195 @@ mod tests_1002_read_chat_context {
         )
         .unwrap();
         assert_eq!(ids(&window), vec!["lb"], "{}", window);
+    }
+}
+
+// #1030 piece 2: the prompt no longer repeats the tools for the API runtimes,
+// and the native tool list sent on the wire is exactly what it was.
+#[cfg(test)]
+mod tests_1030_drop_tools_section {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// The header and intro line as they stand on `main`, written out here so a
+    /// change to the shipped constant cannot move this pin with it.
+    const INTRO_FROM_MAIN: &str = "\n\n## Available Tools\n\nTools are called automatically through the native API \u{2014} decide when to use them based on what the user asks.\n";
+
+    /// Runtimes that must stay on the full section until piece 3.
+    const NOT_YET_ALLOWLISTED: [&str; 2] = ["ollama", "openclaw"];
+
+    /// One tool list per runtime, the way `ai_chat_stream` resolves it.
+    fn tools_for(runtime: &str) -> Vec<ToolDef> {
+        get_pane_tools_for_runtime(runtime, false, true, false)
+    }
+
+    /// A SHA-256 over every tool's name, description, and parameter schema, in
+    /// order: the three things the native definitions carry.
+    fn wire_fingerprint(tools: &[ToolDef]) -> String {
+        let mut hasher = Sha256::new();
+        for t in tools {
+            let v = json!({"name": t.name, "description": t.description, "parameters": t.parameters});
+            hasher.update(serde_json::to_string(&v).expect("serialize tool").as_bytes());
+            hasher.update(b"\n");
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    #[test]
+    fn allowlist_is_exactly_the_three_api_runtimes() {
+        assert_eq!(NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES, ["anthropic", "openrouter", "venice"]);
+        for r in NOT_YET_ALLOWLISTED {
+            assert!(!NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES.contains(&r), "{} must stay on the full section", r);
+        }
+    }
+
+    /// Test 1 at the generator: header and intro only, exactly once, no tool.
+    #[test]
+    fn allowlisted_runtimes_get_the_intro_only() {
+        for runtime in NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES {
+            let tools = tools_for(runtime);
+            assert!(tools.len() > 40, "sanity: {} must have the full tool list", runtime);
+            let section = generate_tools_prompt_section(runtime, &tools);
+            assert_eq!(section, INTRO_FROM_MAIN, "runtime={}", runtime);
+            assert!(!section.contains("### ") && !section.contains("Params:"), "runtime={}", runtime);
+            assert!(!section.contains(&tools[0].name), "runtime={}: the intro must name no tool", runtime);
+        }
+    }
+
+    /// Test 2 at the generator: the stage is pinned. Ollama and OpenClaw still
+    /// get today's full section, and so does a runtime nobody has heard of.
+    #[test]
+    fn not_yet_allowlisted_runtimes_keep_the_full_section() {
+        for runtime in ["ollama", "openclaw", "some-unknown-runtime"] {
+            let tools = tools_for(runtime);
+            let section = generate_tools_prompt_section(runtime, &tools);
+            assert_eq!(section, generate_tools_section(&tools), "runtime={}", runtime);
+            assert!(section.starts_with(INTRO_FROM_MAIN), "runtime={}", runtime);
+            for t in &tools {
+                assert!(section.contains(&format!("\n### {}\n", t.name)), "runtime={}: {} missing", runtime, t.name);
+            }
+        }
+    }
+
+    /// Pins the full section's format on a fixed two-tool list, written out
+    /// from `main`'s output, so the generator cannot change under the "not yet"
+    /// runtimes without this failing. (Whole-registry hashes would break on
+    /// every new tool; this does not.)
+    #[test]
+    fn full_section_format_is_byte_identical_to_main() {
+        let tools = vec![
+            ToolDef {
+                name: "alpha_tool".to_string(),
+                description: "Does alpha.".to_string(),
+                parameters: json!({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string","enum":["x","y"]}},"required":["a"]}),
+                access: ToolAccess::Read,
+            },
+            ToolDef {
+                name: "beta_tool".to_string(),
+                description: "Does beta.".to_string(),
+                parameters: json!({"type":"object","properties":{}}),
+                access: ToolAccess::Read,
+            },
+        ];
+        assert_eq!(
+            generate_tools_section(&tools),
+            "\n\n## Available Tools\n\nTools are called automatically through the native API \u{2014} decide when to use them based on what the user asks.\n\n### alpha_tool\nDoes alpha.\nParams: a (req, string), b (opt, enum: \"x\"|\"y\")\n\n### beta_tool\nDoes beta.\nNo parameters.\n"
+        );
+    }
+
+    /// Test 4 at the generator: no tools, no text, for every runtime (#3053).
+    #[test]
+    fn no_tools_means_no_text_for_every_runtime() {
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw", "some-unknown-runtime", ""] {
+            assert_eq!(generate_tools_prompt_section(runtime, &[]), "", "runtime={}", runtime);
+        }
+    }
+
+    /// Test 3: the tool list sent on the wire is the one `main` sent. Expected
+    /// counts and fingerprints were taken from `main` before this change. If a
+    /// tool is changed or added on purpose, the failure message prints the new
+    /// values; update this table in the same PR and say so in the PR body.
+    #[test]
+    fn wire_tool_list_is_unchanged_from_main() {
+        const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
+        let table: [(&str, bool, usize, &str); 4] = [
+            ("anthropic", false, 47, "e8a3485218ddc9298bef01d9327e78dd368b836e8d1c21098752854ade0450c7"),
+            ("anthropic", true, 48, "7ce3a212a14446d8c2c40fcb4b1ec20874a498ee515cfc474fb04385ee94effc"),
+            ("openclaw", false, 44, "f54e6db0a3003953b81b3f78cd04c6088728899deb63a41349472f30d2aa11c9"),
+            ("openclaw", true, 45, "38a3e32007c3652cf5a0759e7fdd88b000af2008a74facfab1b907ba4507af99"),
+        ];
+        for (runtime, crew, count, hash) in table {
+            let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
+            for r in runtimes {
+                let tools = get_pane_tools_for_runtime(r, false, crew, false);
+                assert_eq!(tools.len(), count, "runtime={} crew={}: tool count changed", r, crew);
+                assert_eq!(
+                    wire_fingerprint(&tools),
+                    hash,
+                    "runtime={} crew={}: a tool's name, description, or parameters changed",
+                    r,
+                    crew
+                );
+            }
+        }
+        assert_eq!(
+            wire_fingerprint(&connection_tool_defs()),
+            "b589c5ddb0fb757e8ee41789485a8f479be9305e6ea74100b297f82976515950",
+            "the connection tools changed"
+        );
+        // The names themselves, in order, for the richest list.
+        let names: Vec<String> =
+            get_pane_tools_for_runtime("anthropic", false, true, false).into_iter().map(|t| t.name).collect();
+        let expected: Vec<&str> = vec![
+        "create_note",
+        "edit_note",
+        "append_to_note",
+        "generate_image",
+        "create_project",
+        "create_folder",
+        "set_status",
+        "search_notes",
+        "search_memory",
+        "read_chat_context",
+        "navigate",
+        "list_notes",
+        "create_subtask",
+        "delete_note",
+        "star_project",
+        "show_view",
+        "navigate_home",
+        "navigate_all_projects",
+        "navigate_all_tasks",
+        "navigate_kanban",
+        "navigate_trash",
+        "navigate_calendar",
+        "set_filter",
+        "move_note",
+        "move_folder",
+        "list_daily_logs",
+        "list_folders",
+        "create_sheet",
+        "get_sheet_data",
+        "set_sheet_cells",
+        "add_sheet_row",
+        "add_sheet_column",
+        "add_sheet_rows",
+        "add_sheet_columns",
+        "delete_sheet_column",
+        "set_priority",
+        "read_note",
+        "read_project_memory",
+        "read_project_chat",
+        "schedule_job",
+        "spawn_job",
+        "list_jobs",
+        "cancel_job",
+        "pause_job",
+        "resume_job",
+        "web_fetch",
+        "web_search",
+        "read_attachment",
+        ];
+        assert_eq!(names, expected);
     }
 }
