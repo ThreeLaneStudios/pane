@@ -496,6 +496,8 @@ Always confirm destructive actions (delete, move) before executing.
 Use tools proactively when the user's intent is clear.
 ```
 
+**What the system message says about tools (#1030).** Every tool reaches the provider as a native definition: name, description, and the full parameter schema. For the API runtimes (`anthropic`, `openrouter`, `venice`, the constant `NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES`) the system message does not repeat them. Its "## Available Tools" section is the header and one intro line, and nothing when no tools are sent. For `ollama` and `openclaw` the section still lists every tool with its description and parameters, until their own live checks pass. The native tool list is the same for every runtime as before. *Code status:* the code does this. `generate_tools_prompt_section` picks the form from the resolved `tools` slice and the dispatching agent's runtime, and `build_messages_with_context_for_runtime` calls it. NOT BUILT: the same change for `ollama` and `openclaw` (#1030).
+
 ### 4.2.1 Privileged WebView rendering boundary
 > **Status:** BUILT (v0.68.50, #2144)
 
@@ -1675,6 +1677,11 @@ calls.
 > companion classifier/`tool_patterns` fix that reduces how often a tool-needing message
 > reaches the simple tier in the first place (two independent fixes for two independent
 > desyncs — neither alone closes both failure modes).
+>
+> **#1030 piece 2:** the prompt still reads only the resolved `tools` slice. For the three
+> API runtimes it now writes the header and intro line instead of the full list, and still
+> writes nothing for an empty slice, so the empty-slice rule above holds for every runtime.
+> *Code status:* the code does this (`generate_tools_prompt_section`).
 
 #### 4.6.3 Prompt-injection guard: per-turn write withholding (mechanism)
 
@@ -4202,6 +4209,8 @@ the point of the headroom is room to grow, not a snug fit re-chased after
 every trim. Each
 budget change keeps ~4-5% headroom above the real measured size at the
 time, not a round number chosen independently of it.
+
+**Budget since #1030 piece 2:** the guard measures the prompt the way `ai_chat_stream` builds it for `anthropic`, which now carries the intro line instead of the full tools section. The figure fell from 5,994 tokens to 2,644, and the constant `STATIC_PROMPT_TOKEN_BUDGET` was lowered from 6,100 to 2,750 (the measured figure plus about 100). The guard does not count the native definitions; `tests_1030_prompt_parts` caps those and is unchanged. In the `[PROMPT-PARTS]` line, `tools_section` reports the size of what is really in the message, so it is small for the API runtimes. *Code status:* `compute_prompt_parts` calls `generate_tools_prompt_section`, the function that builds the message's tools part.
 
 **Per-turn log line (real totals):** `ai_chat_stream` (`commands.rs`), immediately after the
 existing `[CHAT] Sending request with {} tools` line, now also logs

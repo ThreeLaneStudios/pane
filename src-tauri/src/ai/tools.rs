@@ -1595,8 +1595,9 @@ pub fn generate_tools_prompt_section(runtime_type: &str, tools: &[ToolDef]) -> S
     if tools.is_empty() {
         return String::new();
     }
-    // RED STUB (#1030): the allowlist is not applied yet.
-    let _ = &NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES;
+    if NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES.contains(&runtime_type) {
+        return TOOLS_SECTION_INTRO.to_string();
+    }
     generate_tools_section(tools)
 }
 
