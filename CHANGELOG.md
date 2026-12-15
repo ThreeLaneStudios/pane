@@ -20,6 +20,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - Your agent can now search and read conversations older than 30 days without being told to search deeper. (#1002)
 - internal: Pane now logs one `[PROMPT-PARTS]` line per chat turn with the size of each part of what it sends, and a test caps the size of the tool definitions. Nothing the model sees changed. (#1030)
 - Your agent can now open the messages around a search result, and can limit a search to the current chat. (#1002)
+- After a long chat is summarised, your agent is now told the full earlier messages are still stored and how to look them up. (#1002)
 
 ## [1.0.100] - 2026-12-14
 
