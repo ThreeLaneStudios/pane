@@ -27,6 +27,13 @@ pub(crate) fn anthropic_api_base() -> String {
     super::provider::resolve_test_base_url("PANE_TEST_ANTHROPIC_BASE_URL", "https://api.anthropic.com")
 }
 
+/// #1030: the Anthropic `system` field. One shared builder for every request
+/// site, so no site can differ: two text blocks (the stable part, then the clock
+/// paragraph) with the cache marker on the first block only.
+pub(crate) fn anthropic_system_blocks(system: &str) -> Value {
+    Value::Array(super::openrouter::system_text_blocks(system))
+}
+
 /// Helper to log cache metrics with formatted numbers
 fn log_cache_metrics(usage: &Value) {
     let input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
@@ -141,11 +148,7 @@ impl AnthropicProvider {
         
         // §26 Prompt Caching: Convert system to content array with cache_control on last block
         if let Some(system) = system_msg {
-            body["system"] = json!([{
-                "type": "text",
-                "text": system,
-                "cache_control": { "type": "ephemeral" }
-            }]);
+            body["system"] = anthropic_system_blocks(&system);
         }
         
         let req = client
@@ -281,11 +284,7 @@ impl AnthropicProvider {
         
         // §26 Prompt Caching: Convert system to content array with cache_control on last block
         if let Some(system) = system_msg {
-            body["system"] = json!([{
-                "type": "text",
-                "text": system,
-                "cache_control": { "type": "ephemeral" }
-            }]);
+            body["system"] = anthropic_system_blocks(&system);
         }
         
         // Add tools if provided
@@ -295,6 +294,9 @@ impl AnthropicProvider {
             body["tools"] = formatted_tools;
             body["tool_choice"] = json!({"type": "auto"});
         }
+        
+        // #1030: hashes and byte counts of the cached start, no text.
+        super::openrouter::log_cache_prefix(body.get("tools"), &body["system"]);
         
         eprintln!("[ANTHROPIC] Request body: {}", serde_json::to_string_pretty(&body).unwrap_or_default());
         
@@ -478,12 +480,11 @@ pub async fn stream_anthropic<R: tauri::Runtime>(
     
     // §26 Prompt Caching: Convert system to content array with cache_control on last block
     if let Some(system) = system_msg {
-        body["system"] = json!([{
-            "type": "text",
-            "text": system,
-            "cache_control": { "type": "ephemeral" }
-        }]);
+        body["system"] = anthropic_system_blocks(&system);
     }
+    
+    // #1030: hashes and byte counts of the cached start, no text.
+    super::openrouter::log_cache_prefix(body.get("tools"), &body["system"]);
     
     // Fix 3: Log full body keys and tool count to stderr
     eprintln!("[ANTHROPIC-STREAM] Body keys: {:?}", body.as_object().map(|o| o.keys().collect::<Vec<_>>()));
@@ -1018,5 +1019,46 @@ mod per_provider_redirect_tests {
     fn anthropic_api_base_default_unchanged_when_unset() {
         std::env::remove_var("PANE_TEST_ANTHROPIC_BASE_URL");
         assert_eq!(anthropic_api_base(), "https://api.anthropic.com");
+    }
+}
+
+/// #1030: every Anthropic request builds its `system` field through
+/// `anthropic_system_blocks`.
+#[cfg(test)]
+mod tests_1030_system_blocks {
+    use super::*;
+
+    const HEAD: &str = "You are an agent.\n\nrules\n\n## Workspace Context\nnote";
+    const TAIL: &str = "\n\n24. DATES \u{2014} Today's date is 2026-12-15, current local time is 10:00 +00:00 (UTC offset included). Rest.";
+
+    #[test]
+    fn two_blocks_marker_on_the_first_only() {
+        let system = format!("{}{}", HEAD, TAIL);
+        let blocks = anthropic_system_blocks(&system);
+        let blocks = blocks.as_array().expect("an array of blocks");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], HEAD);
+        assert!(blocks[0].get("cache_control").is_some());
+        assert_eq!(blocks[1]["text"], TAIL);
+        assert!(blocks[1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn no_tail_gives_one_marked_block() {
+        let blocks = anthropic_system_blocks(HEAD);
+        let blocks = blocks.as_array().expect("an array of blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["text"], HEAD);
+        assert!(blocks[0].get("cache_control").is_some());
+    }
+
+    #[test]
+    fn all_three_request_sites_use_the_shared_builder() {
+        let src = include_str!("anthropic.rs");
+        let production = &src[..src.find("\n#[cfg(test)]\n").expect("a test module")];
+        let call = ["body[\"system\"] = anthropic_system_blocks", "("].concat();
+        assert_eq!(production.matches(&call).count(), 3, "chat, chat_with_tools, and the stream");
+        let inline = ["\"text\": ", "system,"].concat();
+        assert!(!production.contains(&inline), "a request site builds its own system block");
     }
 }
