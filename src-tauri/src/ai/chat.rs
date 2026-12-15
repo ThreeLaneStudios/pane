@@ -1278,24 +1278,97 @@ pub(crate) struct PromptParts {
     pub context: ContextBreakdown,
 }
 
+/// #1030 piece 1: works out the size of each part of one interactive turn.
+/// `prompt` is the per-agent prompt as the turn used it (daily block included,
+/// connections directory not), `system_msg` is the assembled system message.
+/// `rules_chars` is what is left of the system message after the other parts
+/// are taken out, so it holds the ABSOLUTE RULES and the few fixed headers.
 fn compute_prompt_parts(
-    _prompt: &str,
-    _daily_context: &str,
-    _connections_chars: usize,
-    _system_msg: &str,
-    _db_context: &str,
-    _tools: &[crate::ai::tools::ToolDef],
-    _breakdown: ContextBreakdown,
-    _compaction_summary: Option<&str>,
+    prompt: &str,
+    daily_context: &str,
+    connections_chars: usize,
+    system_msg: &str,
+    db_context: &str,
+    tools: &[crate::ai::tools::ToolDef],
+    breakdown: ContextBreakdown,
+    compaction_summary: Option<&str>,
 ) -> PromptParts {
-    PromptParts::default()
+    let system_chars = system_msg.chars().count();
+    let prompt_chars = prompt.chars().count();
+    let tools_section_chars = crate::ai::tools::generate_tools_section(tools).chars().count();
+    let context_chars = db_context.chars().count();
+    let rules_chars = system_chars
+        .saturating_sub(prompt_chars)
+        .saturating_sub(connections_chars)
+        .saturating_sub(tools_section_chars)
+        .saturating_sub(context_chars);
+    PromptParts {
+        prompt_chars,
+        daily_chars: daily_context.chars().count(),
+        rules_chars,
+        tools_section_chars,
+        context_chars,
+        connections_chars,
+        tools_wire_chars: tools_wire_chars(tools),
+        tool_count: tools.len(),
+        system_chars,
+        summary_chars: compaction_summary.map(|s| s.chars().count()).unwrap_or(0),
+        context: breakdown,
+    }
 }
 
+/// #1030 piece 1: the `[PROMPT-PARTS]` line. Estimated tokens per part (Pane's
+/// own estimate, same ratio as `[PROMPT-SIZE]`), counts, and fixed role labels.
+/// Never any text.
 fn format_prompt_parts_line(
-    _parts: &PromptParts,
-    _ratio: crate::ai::context_budget::TokenEstimationRatio,
+    parts: &PromptParts,
+    ratio: crate::ai::context_budget::TokenEstimationRatio,
 ) -> String {
-    String::new()
+    let t = |chars: usize| (chars as f32 / ratio.chars_per_token).ceil() as usize;
+    let c = &parts.context;
+    let by_role = if c.identity_by_role.is_empty() {
+        "none".to_string()
+    } else {
+        c.identity_by_role
+            .iter()
+            .map(|(role, chars)| format!("{}:{}", role, t(*chars)))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let largest = c
+        .identity_by_role
+        .iter()
+        .max_by_key(|(_, chars)| *chars)
+        .map(|(role, _)| *role)
+        .unwrap_or("none");
+    let other = parts
+        .context_chars
+        .saturating_sub(c.identity_chars + c.project_notes_chars + c.pinned_chars + c.memory_chars);
+    format!(
+        "[PROMPT-PARTS] prompt={} rules={} tools_section={} context={} connections={} tools_wire={} \
+         (est tokens, chars_per_token={}; daily={} tools={} identity={} identity_files={} \
+         identity_largest={} identity_by_role={} memory={} project_notes={} pinned={} \
+         context_other={} summary={} system_total={})",
+        t(parts.prompt_chars),
+        t(parts.rules_chars),
+        t(parts.tools_section_chars),
+        t(parts.context_chars),
+        t(parts.connections_chars),
+        t(parts.tools_wire_chars),
+        ratio.chars_per_token,
+        t(parts.daily_chars),
+        parts.tool_count,
+        t(c.identity_chars),
+        c.identity_files,
+        largest,
+        by_role,
+        t(c.memory_chars),
+        t(c.project_notes_chars),
+        t(c.pinned_chars),
+        t(other),
+        t(parts.summary_chars),
+        t(parts.system_chars),
+    )
 }
 
 /// #1030 piece 1: characters of the native tool definitions as sent on the wire
@@ -1307,15 +1380,6 @@ fn tools_wire_chars(tools: &[crate::ai::tools::ToolDef]) -> usize {
         .to_string()
         .chars()
         .count()
-}
-
-fn build_context_prompt_with_breakdown(
-    conn: &rusqlite::Connection,
-    context: &Option<serde_json::Value>,
-    session_id: Option<&str>,
-) -> (String, bool, ContextBreakdown) {
-    let (ctx, is_workshop) = build_context_prompt(conn, context, session_id);
-    (ctx, is_workshop, ContextBreakdown::default())
 }
 
 /// Build deep context from database
@@ -1330,6 +1394,19 @@ fn build_context_prompt(
     context: &Option<serde_json::Value>,
     session_id: Option<&str>,
 ) -> (String, bool) {
+    let (ctx, is_workshop, _breakdown) = build_context_prompt_with_breakdown(conn, context, session_id);
+    (ctx, is_workshop)
+}
+
+/// #1030 piece 1: `build_context_prompt` plus the size of each part, so the
+/// `[PROMPT-PARTS]` line can say which part of the context is large. The text
+/// returned is byte-for-byte what `build_context_prompt` always returned.
+fn build_context_prompt_with_breakdown(
+    conn: &rusqlite::Connection,
+    context: &Option<serde_json::Value>,
+    session_id: Option<&str>,
+) -> (String, bool, ContextBreakdown) {
+    let mut breakdown = ContextBreakdown::default();
     let mut ctx = String::new();
 
     eprintln!("[AI-CONTEXT] Received context: {:?}", context);
@@ -1745,10 +1822,21 @@ fn build_context_prompt(
                         Err(_) if *filename == "SOUL.md" => DEFAULT_SOUL_FALLBACK.to_string(),
                         Err(_) => continue,
                     };
-                    system_notes_text.push_str(&format!(
-                        "\n## Workspace — {}\n{}\n",
-                        section_name, content
-                    ));
+                    let section = format!("\n## Workspace — {}\n{}\n", section_name, content);
+                    // #1030: sizes by fixed role label only, never the text.
+                    let role: &'static str = match *section_name {
+                        "Soul" => "soul",
+                        "Identity" => "identity",
+                        "User" => "user",
+                        "Tools" => "tools",
+                        "Rules" => "agents",
+                        _ => "memory",
+                    };
+                    let section_chars = section.chars().count();
+                    breakdown.identity_chars += section_chars;
+                    breakdown.identity_files += 1;
+                    breakdown.identity_by_role.push((role, section_chars));
+                    system_notes_text.push_str(&section);
                 }
             }
         }
@@ -1756,7 +1844,9 @@ fn build_context_prompt(
 
     // Load from current project's AI folder (per-project context)
     if let Some(ref pid) = project_id_for_memory {
-        system_notes_text.push_str(&load_system_notes(&conn, pid, "Project"));
+        let project_notes = load_system_notes(&conn, pid, "Project");
+        breakdown.project_notes_chars = project_notes.chars().count();
+        system_notes_text.push_str(&project_notes);
     }
 
     if !system_notes_text.is_empty() {
@@ -1767,6 +1857,7 @@ fn build_context_prompt(
     }
 
     // Load pinned notes for project context (#471, #2156)
+    let ctx_len_before_pins = ctx.chars().count();
     if let Some(ref pid) = project_id_for_memory {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT n.title, n.file_path, n.body FROM note_context_pins p
@@ -1814,6 +1905,8 @@ fn build_context_prompt(
         }
     }
 
+    breakdown.pinned_chars = ctx.chars().count().saturating_sub(ctx_len_before_pins);
+
     // When NOT in a specific project, inject a project index for cross-project awareness
     if project_id_for_memory.is_none() {
         if let Ok(mut stmt) = conn.prepare(
@@ -1843,9 +1936,10 @@ fn build_context_prompt(
         }
     }
 
+    breakdown.memory_chars = memories_text.chars().count();
     ctx.push_str(&memories_text);
 
-    (ctx, is_workshop)
+    (ctx, is_workshop, breakdown)
 }
 
 
@@ -13593,7 +13687,7 @@ pub async fn ai_chat_stream(
     // #2309: build_context_prompt now also returns whether this session is a Memory/Soul
     // workshop session (backend-derived from sentinel note scope), replacing the old
     // onboarding_completed global-flag gate consumed further below.
-    let (db_context, is_workshop_session, daily_note_id, daily_context) = {
+    let (db_context, is_workshop_session, daily_note_id, daily_context, context_breakdown) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         // === Daily memory log: auto-create on first chat of the day ===
         let mut daily_id: Option<String> = None;
@@ -13761,8 +13855,9 @@ pub async fn ai_chat_stream(
             }
         }
 
-        let (ctx_text, is_workshop) = build_context_prompt(&conn, &context, Some(session_id_str.as_str()));
-        (ctx_text, is_workshop, daily_id, daily_ctx)
+        let (ctx_text, is_workshop, breakdown) =
+            build_context_prompt_with_breakdown(&conn, &context, Some(session_id_str.as_str()));
+        (ctx_text, is_workshop, daily_id, daily_ctx, breakdown)
     };
 
     // #2522 ADR-0063 Stage 2: resolve provider + model from the session's bound
@@ -14212,6 +14307,8 @@ You are running on {}.",
         has_provider_override
     );
 
+    // #1030 piece 1: size of the connections directory, for the `[PROMPT-PARTS]` line.
+    let mut connections_chars = 0usize;
     let full_messages = if is_lightweight || is_compaction {
         // Just pass the user message directly — no system prompt, no context
         messages.clone()
@@ -14238,6 +14335,7 @@ You are running on {}.",
         if let Ok(conn) = db.0.lock() {
             let directory = crate::ai::tools::generate_connections_directory(&conn);
             if !directory.is_empty() {
+                connections_chars = directory.chars().count();
                 effective_system.push_str(&directory);
             }
         }
@@ -14427,6 +14525,19 @@ You are running on {}.",
             ratio.estimate_tokens(&system_msg.content),
             ratio.chars_per_token
         );
+        // #1030 piece 1: where those characters come from, by part. Sizes,
+        // counts, and fixed role labels only, never text.
+        let parts = compute_prompt_parts(
+            &effective_system_prompt_for_dispatch(&system_prompt),
+            &daily_context,
+            connections_chars,
+            &system_msg.content,
+            &db_context,
+            &tools,
+            context_breakdown,
+            compaction_summary.as_deref(),
+        );
+        eprintln!("{}", format_prompt_parts_line(&parts, ratio));
     }
 
     // === Budget-aware context assembly (§27) ===
@@ -24322,7 +24433,7 @@ mod tests_1030_prompt_parts {
         assert!(!t.line.contains("SOUL.md") && !t.line.contains(".md"), "line names a file: {:?}", t.line);
         assert!(!t.line.contains('\n'), "line must be one line");
         assert!(
-            t.line.chars().all(|c| c.is_ascii_alphanumeric() || " _=:,.()[]-".contains(c)),
+            t.line.chars().all(|c| c.is_ascii_alphanumeric() || " _=:;,.()[]-".contains(c)),
             "line holds something other than labels and numbers: {:?}",
             t.line
         );
