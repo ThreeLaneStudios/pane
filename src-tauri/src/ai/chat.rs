@@ -22488,7 +22488,17 @@ mod tests_3036_pr3_token_budget {
     /// message reported the real number against the old 5,800 ceiling —
     /// not guessed). Small headroom above that measured number, same
     /// convention as every entry above.
-    const STATIC_PROMPT_TOKEN_BUDGET: usize = 5_900;
+    ///
+    /// #1002 piece 4: deliberate, reviewed raise 5,900 → 6,100, ruled by the
+    /// maintainer (2026-12-14) and **TEMPORARY**. The new `read_chat_context`
+    /// `ToolDef` and the longer `search_memory` description are real,
+    /// intentional growth in the generated tools section, measured at 5,994
+    /// tokens / 21,097 chars with both included (this test's own failure
+    /// message reported the real number against the old 5,900 ceiling, not
+    /// guessed). #1030 plans to remove the duplicated tools section from the
+    /// prompt, which takes the figure to roughly 2,900 tokens; the cap is to
+    /// be lowered in that work to lock the saving in.
+    const STATIC_PROMPT_TOKEN_BUDGET: usize = 6_100;
 
     /// Builds the real system prompt the exact way `ai_chat_stream` does for
     /// its richest-offered-tools case, and returns it verbatim — nothing
