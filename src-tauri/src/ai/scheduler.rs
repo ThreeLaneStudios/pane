@@ -4016,7 +4016,7 @@ mod get_embeddings_counts_tests {
 //   on the job-row shape itself).
 
 use crate::ai::chat::{
-    build_messages_with_context, create_session_internal, default_system_prompt,
+    build_messages_with_context_for_runtime, create_session_internal, default_system_prompt,
     resolve_model_for_message, run_agent_loop, AgentLoopInputs,
     ContinuePolicy, JobOutcome, TurnOrigin,
 };
@@ -7971,7 +7971,14 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
         AiProvider::None => unreachable!("checked above"),
     };
 
-    let full_messages = build_messages_with_context(&system_prompt, &turn_messages, "", false, &tools);
+    // #1041: name the agent's runtime so the tools section follows chat (the
+    // intro line only on the API runtimes). A smart-routed turn goes to a
+    // different provider than the agent's runtime, so it names none and keeps
+    // the full section. The one `tools` slice is still used for the prompt and
+    // the wire.
+    let prompt_runtime = if resolution.provider_override.is_none() { dispatch_cfg.runtime_type.as_str() } else { "" };
+    let full_messages =
+        build_messages_with_context_for_runtime(&system_prompt, &turn_messages, "", false, &tools, prompt_runtime);
 
     // C17b (§36.4.5, #3120 PR 1 — mandatory together with C17a, never landed
     // separately: adding real history without a budget pass is a regression
@@ -17213,7 +17220,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     #[test]
     fn an_ordinary_chat_turn_gets_no_job_statement_940() {
         let prompt = default_system_prompt();
-        let built = build_messages_with_context(&default_system_prompt(), &[], "", false, &[]);
+        let built = crate::ai::chat::build_messages_with_context(&default_system_prompt(), &[], "", false, &[]);
         for text in [prompt.as_str(), built[0].content.as_str()] {
             assert!(!text.contains("background job run"), "an interactive prompt must not say it is a job run");
             assert!(!text.contains(STATEMENT_940) && !text.contains(WAKE_STATEMENT_940));
@@ -17470,6 +17477,285 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert_eq!((returned, failed), (1, 1), "the sweep ran");
         let rows: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local WHERE job_run_id IS NOT NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
+    }
+
+    // ─── #1041: job turns follow chat on the three API runtimes ─────────────
+
+    const INTRO_SENTENCE_1041: &str =
+        "Tools are called automatically through the native API \u{2014} decide when to use them based on what the user asks.";
+
+    /// Store the three provider keys in the mock keychain (callers hold a `KeychainGuard`).
+    fn store_keys_1041() {
+        for account in ["ai_anthropic_key", "ai_openrouter_key", "ai_venice_key"] {
+            crate::keychain::store_password(account, "sk-test-1041").expect("mock keychain store");
+        }
+    }
+
+    /// Seed an agent on `runtime` with whatever else that runtime needs to
+    /// resolve a provider, then return its id.
+    fn seed_runtime_agent_1041(conn: &Connection, runtime: &str) -> String {
+        let id = format!("agent-1041-{}", runtime);
+        match runtime {
+            "ollama" => {
+                seed_agent(conn, &id, "ollama", None);
+                crate::database::set_ai_setting(conn, "ollama_endpoint", "http://127.0.0.1:1").unwrap();
+            }
+            "openclaw" => {
+                seed_agent(conn, &id, "openclaw", Some("main"));
+                crate::database::set_ai_setting(conn, "endpoint", "http://127.0.0.1:1").unwrap();
+                crate::ai::credential_migration::write_gateway_token(conn, "test-gateway-token").unwrap();
+            }
+            other => seed_agent(conn, &id, other, None),
+        }
+        id
+    }
+
+    /// A claimed job of `kind` for a fresh agent on `runtime`; `crew` gives the
+    /// job's own session a crew list, which is what `session_has_crew` reads.
+    fn claim_for_runtime_1041(conn: &Connection, runtime: &str, kind: &str, crew: bool) -> ClaimedJob {
+        let agent = seed_runtime_agent_1041(conn, runtime);
+        let origin = create_session_internal(conn, "workspace", &agent, "user", true, None).unwrap().id;
+        let job_id = if kind == "wake" {
+            let parent = create_job_with_brief_940(conn, "once", None, "Parent", &agent, Some(&origin));
+            create_wake_job(conn, &origin, "workspace", &agent, "[Job 'T' by x finished: done]", &parent, &parent, 1).unwrap()
+        } else {
+            create_job_with_brief_940(conn, kind, None, "Do the thing", &agent, Some(&origin))
+        };
+        let job = claim_810(conn, &job_id);
+        if crew {
+            conn.execute(
+                "UPDATE chat_sessions SET crew_agent_ids = '[\"crew-x\"]' WHERE id = ?1",
+                params![job.session_id],
+            )
+            .unwrap();
+        }
+        job
+    }
+
+    async fn prep_for_runtime_1041(runtime: &str, kind: &str, crew: bool) -> JobDispatchPrep<tauri::test::MockRuntime> {
+        let conn = make_conn();
+        let job = claim_for_runtime_1041(&conn, runtime, kind, crew);
+        prepare_937(conn, &job).await.0
+    }
+
+    /// Test 1 (red on the old code). On the runtimes in
+    /// `NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES` (the three API runtimes and
+    /// `openclaw`) a job turn's system message carries the header and the intro
+    /// once, and no tool text.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn job_turn_on_an_api_runtime_carries_the_intro_once_and_no_tool_text() {
+        let _kc = KeychainGuard::set();
+        store_keys_1041();
+        for runtime in ["anthropic", "openrouter", "venice", "openclaw"] {
+            for kind in ["once", "wake"] {
+                let prep = prep_for_runtime_1041(runtime, kind, false).await;
+                let system = &prep.full_messages[0];
+                assert_eq!(system.role, "system");
+                let full = crate::ai::tools::generate_tools_section(&prep.tools);
+                let ctx = format!("runtime={} kind={}", runtime, kind);
+                assert!(!prep.tools.is_empty(), "{}: the job still sends tools", ctx);
+                assert_eq!(system.content.matches("## Available Tools").count(), 1, "{}", ctx);
+                assert_eq!(system.content.matches(INTRO_SENTENCE_1041).count(), 1, "{}", ctx);
+                assert!(!system.content.contains("Params:"), "{}: a Params line is in the prompt", ctx);
+                assert!(!system.content.contains(&full), "{}: the full tools section is in the prompt", ctx);
+                assert!(!system.content.contains("\n### "), "{}: a tool header is in the prompt", ctx);
+                // Non-vacuous: this is a real job prompt.
+                assert!(system.content.contains("ABSOLUTE RULES"), "{}", ctx);
+                let statement = if kind == "wake" { WAKE_STATEMENT_940 } else { STATEMENT_940 };
+                assert_eq!(system.content.matches(statement).count(), 1, "{}", ctx);
+            }
+        }
+    }
+
+    /// The text of `src` outside every `#[cfg(test)]` item, as lines with their
+    /// numbers. A `#[cfg(test)]` item ends at the next line that starts with
+    /// `}` in column 0, or on its own line when that line ends with `;`.
+    fn production_lines_1041(src: &str) -> Vec<(usize, &str)> {
+        let mut out = Vec::new();
+        let mut pending = false;
+        let mut in_test = false;
+        for (i, line) in src.lines().enumerate() {
+            if in_test {
+                if line.starts_with('}') {
+                    in_test = false;
+                }
+                continue;
+            }
+            if pending {
+                if line.starts_with("#[") || line.starts_with("///") || line.starts_with("//") {
+                    continue;
+                }
+                pending = false;
+                if !line.trim_end().ends_with(';') {
+                    in_test = true;
+                }
+                continue;
+            }
+            if line == "#[cfg(test)]" {
+                pending = true;
+                continue;
+            }
+            out.push((i + 1, line));
+        }
+        out
+    }
+
+    /// Test 2 (red on the old code). No production line calls the runtime-unnamed
+    /// builder, and its definition is `#[cfg(test)]`.
+    #[test]
+    fn no_production_code_calls_the_runtime_unnamed_builder() {
+        // Built so this test's own text does not match.
+        let call = ["build_messages_with_context", "("].concat();
+        let def = ["fn build_messages_with_context", "("].concat();
+        for (name, src) in [("scheduler.rs", include_str!("scheduler.rs")), ("chat.rs", include_str!("chat.rs"))] {
+            for (n, line) in production_lines_1041(src) {
+                let code = line.split("//").next().unwrap_or("");
+                assert!(
+                    !code.contains(&call) || code.contains(&def),
+                    "{}:{} calls the runtime-unnamed builder in production code: {}",
+                    name, n, line.trim()
+                );
+                assert!(
+                    !code.contains(&def),
+                    "{}:{} defines the runtime-unnamed builder outside #[cfg(test)]: {}",
+                    name, n, line.trim()
+                );
+            }
+        }
+    }
+
+    /// Test 3 (pin, passes before and after). An Ollama job turn keeps the full
+    /// section, byte for byte. `openclaw` is not here: it is in the allowlist and
+    /// gets the intro only (test 1).
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn job_turn_on_ollama_keeps_the_full_section() {
+        let _kc = KeychainGuard::set();
+        store_keys_1041();
+        let prep = prep_for_runtime_1041("ollama", "once", false).await;
+        let full = crate::ai::tools::generate_tools_section(&prep.tools);
+        assert!(prep.full_messages[0].content.contains(&full), "ollama: the full section is missing");
+        assert!(prep.full_messages[0].content.contains("Params:"), "ollama");
+    }
+
+    /// Test 4 (pin). The prompt and the wire name the same tools, in order
+    /// (one slice, used twice). Ollama, so the section lists them.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn job_turn_prompt_and_wire_name_the_same_tools() {
+        let _kc = KeychainGuard::set();
+        let prep = prep_for_runtime_1041("ollama", "once", false).await;
+        let system = &prep.full_messages[0].content;
+        let start = system.find("## Available Tools").expect("tools header");
+        let names: Vec<&str> = system[start..]
+            .lines()
+            .filter_map(|l| l.strip_prefix("### "))
+            .collect();
+        let wire: Vec<&str> = prep.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(!wire.is_empty());
+        assert_eq!(names, wire);
+    }
+
+    /// Test 5 (pin). The wire tool list is the one `origin/main` sends, for
+    /// five runtimes, with and without a crew. The literals are SHA-256 of
+    /// `serde_json::to_string(&prep.tools)`, taken from this test run before the
+    /// call site changed. The prompt allowlist (#1049) does not touch the wire
+    /// tool list, so the literals did not change when `openclaw` joined it.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn job_wire_tool_list_is_unchanged() {
+        use sha2::{Digest, Sha256};
+        let _kc = KeychainGuard::set();
+        store_keys_1041();
+        let mut got: Vec<(String, String)> = Vec::new();
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw"] {
+            for crew in [false, true] {
+                let prep = prep_for_runtime_1041(runtime, "once", crew).await;
+                let json = serde_json::to_string(&prep.tools).unwrap();
+                got.push((format!("{}/crew={}", runtime, crew), hex::encode(Sha256::digest(json.as_bytes()))));
+            }
+        }
+        let expected: [(&str, &str); 10] = [
+            ("anthropic/crew=false", "85bf51242f07e58fe7e824a81c3ea180cd80fc1052b8965ef6d63d7895beb1f7"),
+            ("anthropic/crew=true", "cee217db90fc45b06309a349875cdeccde8cb1f8dce0ea7dbd2c634630f8894c"),
+            ("openrouter/crew=false", "85bf51242f07e58fe7e824a81c3ea180cd80fc1052b8965ef6d63d7895beb1f7"),
+            ("openrouter/crew=true", "cee217db90fc45b06309a349875cdeccde8cb1f8dce0ea7dbd2c634630f8894c"),
+            ("venice/crew=false", "85bf51242f07e58fe7e824a81c3ea180cd80fc1052b8965ef6d63d7895beb1f7"),
+            ("venice/crew=true", "cee217db90fc45b06309a349875cdeccde8cb1f8dce0ea7dbd2c634630f8894c"),
+            ("ollama/crew=false", "85bf51242f07e58fe7e824a81c3ea180cd80fc1052b8965ef6d63d7895beb1f7"),
+            ("ollama/crew=true", "cee217db90fc45b06309a349875cdeccde8cb1f8dce0ea7dbd2c634630f8894c"),
+            ("openclaw/crew=false", "2ab7503fd3564470a6b37a173a87d3281bf5932e6589f318057a9af9789ce276"),
+            ("openclaw/crew=true", "a22cd3cc7c42aeb23d21300787dfee657819b9fd37c6f229072cb9a6bd6337ae"),
+        ];
+        let expected: Vec<(String, String)> = expected.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(got, expected, "the job wire tool list changed");
+    }
+
+    /// Test 6 (pin). A smart-routed job (an Anthropic agent whose simple tier
+    /// goes to Ollama) keeps the full section: the request goes to a different
+    /// provider than the agent's runtime.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn smart_routed_job_turn_keeps_the_full_section() {
+        let _kc = KeychainGuard::set();
+        crate::keychain::store_password("ai_anthropic_key", "sk-anthropic-primary-1041").expect("mock keychain store");
+        let mut server = mockito::Server::new_async().await;
+        let classifier_mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_body(r#"{"message":{"content":"YES"}}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let conn = make_conn();
+        seed_agent(&conn, "r1041-agent", "anthropic", None);
+        crate::database::set_ai_setting(&conn, "internal_provider", "ollama").unwrap();
+        crate::database::set_ai_setting(&conn, "internal_endpoint", &server.url()).unwrap();
+        crate::database::set_ai_setting(&conn, "simple_tier_model", "test-simple-model").unwrap();
+        let sid = seed_job_session(&conn, "r1041-agent", "schedule");
+        seed_job_row(&conn, "job-r1041", "once", "r1041-agent", &sid, None, "2020-01-01 00:00:00", 0);
+        conn.execute("UPDATE agent_jobs SET brief = 'Whats 2 plus 2' WHERE id = 'job-r1041'", []).unwrap();
+        let claimed = claimed_job_from_row(load_claimed_job_row(&conn, "job-r1041").unwrap());
+        let app = tauri::test::mock_app();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let prep = prepare_job_dispatch(&db, &app.handle(), &claimed).await.expect("prepare_job_dispatch must succeed");
+        classifier_mock.assert_async().await;
+        assert!(matches!(prep.provider_for_streaming, AiProvider::Ollama { .. }), "smart routing must have chosen Ollama");
+        assert!(!prep.tools.is_empty());
+        let full = crate::ai::tools::generate_tools_section(&prep.tools);
+        assert!(prep.full_messages[0].content.contains(&full), "a smart-routed job must keep the full section");
+    }
+
+    /// Test 7 (pin). On an API runtime the rules block and rule 24 are the ones
+    /// `origin/main` sends, and the clock paragraph is still the cache tail.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn job_rules_and_clock_are_unchanged_on_an_api_runtime() {
+        use sha2::{Digest, Sha256};
+        const RULES_HEAD_HASH: &str = "4167e4e101806c421216d8ca7cac14ff4297aef61ba01e71a1721e17631f25a5";
+        const RULE_24_FIXED: &str = r#"24. DATES — Today's date is {date}, current local time is {time} (UTC offset included). Use this to reason about relative times ("in 20 minutes", "this evening", whether it's too late to ping someone). Due dates default to the future — never set a past date unless the user explicitly asks for one. If they say "set a due date" without specifying, ASK when it's due, don't guess."#;
+        let _kc = KeychainGuard::set();
+        store_keys_1041();
+        let prep = prep_for_runtime_1041("anthropic", "once", false).await;
+        let system = &prep.full_messages[0].content;
+        let start = system.find("ABSOLUTE RULES").expect("rules start");
+        let end = system.find("## Available Tools").expect("tools header");
+        assert_eq!(hex::encode(Sha256::digest(system[start..end].as_bytes())), RULES_HEAD_HASH, "the ABSOLUTE RULES text changed");
+        let at = system.rfind("24. DATES").expect("rule 24 present");
+        let rule = &system[at..];
+        let (p0, rest) = RULE_24_FIXED.split_once("{date}").unwrap();
+        let (p1, p2) = rest.split_once("{time}").unwrap();
+        let after_date = rule.strip_prefix(p0).expect("rule 24 opening changed");
+        let date_end = after_date.find(p1).expect("rule 24 middle changed");
+        let after_mid = &after_date[date_end + p1.len()..];
+        let time_end = after_mid.find(p2).expect("rule 24 ending changed");
+        assert_eq!(&after_mid[time_end..], p2, "rule 24 ending changed");
+        let (head, tail) = crate::ai::openrouter::split_system_cache_tail(system);
+        let tail = tail.expect("the clock paragraph must be the cache tail");
+        assert!(tail.trim_start().starts_with("24. DATES"), "tail: {:?}", tail);
+        assert!(!head.contains("24. DATES") && head.contains("## Available Tools"));
+        assert!(system.ends_with(tail));
     }
 }
 
