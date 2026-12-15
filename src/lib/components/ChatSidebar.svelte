@@ -1627,7 +1627,7 @@
       
       await navigateTo({
         view: view as CanvasViewType,
-        projectId: params.project_id || currentProjectId,
+        projectId: params.project_id || $activeProject?.id,
         folderId: params.folder_id,
         noteId: params.note_id,
         taskId: params.task_id,
