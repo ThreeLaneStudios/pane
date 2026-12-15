@@ -4318,15 +4318,17 @@ Hashes are computed using `DefaultHasher` on each component individually, then c
 | `spatial` differs | `"navigation"` | User moved to a different project/note |
 | `system` differs | `"memory_update"` | Memory content changed (extraction, synthesis) |
 | `tools` differs | `"system_change"` | Tool definitions changed (rarest) |
-| Nothing differs | `"stable"` | Cache prefix is intact |
+| Nothing differs | `"stable"` | Pane's inputs are unchanged |
 
 This priority order matters: compaction is checked first because it indicates the largest context shift. Navigation is next (user-initiated). Memory updates and tool changes are progressively rarer.
 
-**Relationship to §26 (Prompt Caching):** When the change reason is `"stable"`, the cache prefix from §26 is still valid - the provider can reuse its cached prefix. Any other reason invalidates the prefix, and the provider must reprocess the full context.
+**Relationship to §26 (Prompt Caching):** `"stable"` means Pane's own four inputs matched the previous request in this process. It is not a report of a provider cache hit: the hashes never see the rules, the clock, the generated tools section, or the connections directory, which are added later. The `[CACHE]` line is what shows whether the provider's cache hit. Any other reason means one of Pane's inputs changed. The log says "inputs unchanged" or "inputs changed", and the AI Health row is labeled "Inputs" and reads "unchanged" or the reason.
+
+*Code status:* the cache-prefix row reports whether Pane's own inputs changed; it does not report a provider cache hit. `BudgetResult::cache_status_line` words the log, and the flag `cache_prefix_stable` still drives append-only windowing (§27.6).
 
 ### 27.6 Window State Preservation
 
-When the cache prefix is stable (`"stable"`), the budget manager uses append-only windowing rather than rescanning all messages:
+When Pane's inputs are unchanged (`"stable"`, the flag `cache_prefix_stable`), the budget manager uses append-only windowing rather than rescanning all messages:
 
 ```
 WindowState {

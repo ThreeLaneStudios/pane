@@ -4401,12 +4401,12 @@
                   <span class="health-label">Images</span>
                   <span class="health-value">{budgetStats.images_included} inline, {budgetStats.images_replaced} replaced</span>
                 </div>
-                <div class="health-row">
-                  <span class="health-label">Cache Prefix</span>
+                <div class="health-row" title="Whether Pane's own inputs changed since the previous request. It does not show whether the provider's cache hit.">
+                  <span class="health-label">Inputs</span>
                   <span class="health-value">
                     {budgetStats.cache_prefix_tokens.toLocaleString()} tokens 
                     {#if budgetStats.cache_prefix_stable}
-                      <span style="color:#34D399">● stable</span>
+                      <span style="color:#34D399">● unchanged</span>
                     {:else}
                       <span style="color:#FBBF24">● {budgetStats.cache_prefix_change_reason}</span>
                     {/if}

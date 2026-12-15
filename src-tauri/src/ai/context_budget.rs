@@ -433,11 +433,14 @@ impl BudgetResult {
     pub fn cache_status_line(&self) -> String {
         // §27.5: Cache prefix stability logging
         if self.cache_prefix_stable {
-            format!("cache_prefix: {} tokens (stable — identical to previous request)", self.cache_prefix_tokens)
+            format!(
+                "cache_prefix: {} tokens (inputs unchanged since the previous request; the provider's [CACHE] line shows whether its cache hit)",
+                self.cache_prefix_tokens
+            )
         } else if self.cache_prefix_change_reason == "initial" {
             format!("cache_prefix: {} tokens (initial request)", self.cache_prefix_tokens)
         } else {
-            format!("cache_prefix: {} tokens (changed — {})", self.cache_prefix_tokens, self.cache_prefix_change_reason)
+            format!("cache_prefix: {} tokens (inputs changed: {})", self.cache_prefix_tokens, self.cache_prefix_change_reason)
         }
     }
 
@@ -466,9 +469,8 @@ impl BudgetResult {
         
         let usage_pct = (self.total_used as f32 / self.available_budget as f32 * 100.0).round();
         
-        // §27.5: Cache prefix stability logging
+        // §27.5: Pane-input change logging (not a provider cache hit)
         let cache_status = self.cache_status_line();
-
         eprintln!(
             "[CONTEXT-BUDGET] total: {}/{} ({:.1}%) | {}",
             self.total_used, self.available_budget, usage_pct, cache_status
