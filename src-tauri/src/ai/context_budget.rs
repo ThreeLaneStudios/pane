@@ -429,6 +429,21 @@ pub struct BudgetResult {
 
 impl BudgetResult {
     /// Format budget log lines per §27.8.1
+    /// The `cache_prefix` part of the `[CONTEXT-BUDGET]` log line.
+    pub fn cache_status_line(&self) -> String {
+        // §27.5: Cache prefix stability logging
+        if self.cache_prefix_stable {
+            format!(
+                "cache_prefix: {} tokens (inputs unchanged since the previous request; the provider's [CACHE] line shows whether its cache hit)",
+                self.cache_prefix_tokens
+            )
+        } else if self.cache_prefix_change_reason == "initial" {
+            format!("cache_prefix: {} tokens (initial request)", self.cache_prefix_tokens)
+        } else {
+            format!("cache_prefix: {} tokens (inputs changed: {})", self.cache_prefix_tokens, self.cache_prefix_change_reason)
+        }
+    }
+
     pub fn log(&self) {
         eprintln!(
             "[CONTEXT-BUDGET] model={} window={} available={}",
@@ -454,15 +469,8 @@ impl BudgetResult {
         
         let usage_pct = (self.total_used as f32 / self.available_budget as f32 * 100.0).round();
         
-        // §27.5: Cache prefix stability logging
-        let cache_status = if self.cache_prefix_stable {
-            format!("cache_prefix: {} tokens (stable — identical to previous request)", self.cache_prefix_tokens)
-        } else if self.cache_prefix_change_reason == "initial" {
-            format!("cache_prefix: {} tokens (initial request)", self.cache_prefix_tokens)
-        } else {
-            format!("cache_prefix: {} tokens (changed — {})", self.cache_prefix_tokens, self.cache_prefix_change_reason)
-        };
-        
+        // §27.5: Pane-input change logging (not a provider cache hit)
+        let cache_status = self.cache_status_line();
         eprintln!(
             "[CONTEXT-BUDGET] total: {}/{} ({:.1}%) | {}",
             self.total_used, self.available_budget, usage_pct, cache_status
@@ -1059,6 +1067,37 @@ mod tests {
         budget.log();
     }
     
+    fn budget_with_reason(stable: bool, reason: &str) -> BudgetResult {
+        let state = BudgetState::new();
+        let (_t, mut b) = apply_budget(
+            &state, "wording-session", "claude-opus-4", 200_000,
+            "System prompt", "{}", "Spatial", None, Vec::new(), 10,
+        );
+        b.cache_prefix_stable = stable;
+        b.cache_prefix_change_reason = reason.to_string();
+        b
+    }
+
+    #[test]
+    fn cache_status_line_says_inputs_unchanged_not_identical_bytes_1030() {
+        let line = budget_with_reason(true, "stable").cache_status_line();
+        assert!(!line.contains("identical to previous request"), "old claim still present: {line}");
+        assert!(!line.contains("stable"), "old word still present: {line}");
+        assert!(
+            line.contains("inputs unchanged since the previous request; the provider's [CACHE] line shows whether its cache hit"),
+            "line: {line}"
+        );
+    }
+
+    #[test]
+    fn cache_status_line_changed_and_initial_wording_1030() {
+        let changed = budget_with_reason(false, "navigation").cache_status_line();
+        assert!(changed.contains("(inputs changed: navigation)"), "line: {changed}");
+        assert!(!changed.contains("(changed \u{2014}"), "old wording: {changed}");
+        let initial = budget_with_reason(false, "initial").cache_status_line();
+        assert!(initial.contains("(initial request)"), "line: {initial}");
+    }
+
     #[test]
     fn test_image_token_calculation() {
         // Typical screenshot 1200×800
