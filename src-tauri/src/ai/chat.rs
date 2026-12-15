@@ -1317,13 +1317,16 @@ fn compute_prompt_parts(
     system_msg: &str,
     db_context: &str,
     tools: &[crate::ai::tools::ToolDef],
+    runtime_type: &str,
     breakdown: ContextBreakdown,
     compaction_summary: Option<&str>,
 ) -> PromptParts {
     let system_chars = system_msg.chars().count();
     let summary_chars = compaction_summary_block(compaction_summary).chars().count();
     let prompt_chars = prompt.chars().count().saturating_sub(summary_chars);
-    let tools_section_chars = crate::ai::tools::generate_tools_section(tools).chars().count();
+    let tools_section_chars = crate::ai::tools::generate_tools_prompt_section(runtime_type, tools)
+        .chars()
+        .count();
     let context_chars = db_context.chars().count();
     let rules_chars = system_chars
         .saturating_sub(prompt_chars)
@@ -2002,6 +2005,34 @@ const RULE_24_DATES: &str = r#"24. DATES — Today's date is {current_date}, cur
 /// that re-derives the same fact — makes the prompt structurally incapable of
 /// disagreeing with the wire: there is one value, used twice, not two values
 /// a caller has to remember to keep in sync.
+///
+/// #1030 piece 2: `runtime_type` is the dispatching agent's runtime. It only
+/// decides how the tools are written into the prompt
+/// (`tools::generate_tools_prompt_section`); the tool list itself is still the
+/// one `tools` slice.
+pub(crate) fn build_messages_with_context_for_runtime(
+    system_prompt: &str,
+    messages: &[ChatMessage],
+    db_context: &str,
+    is_workshop: bool,
+    tools: &[crate::ai::tools::ToolDef],
+    runtime_type: &str,
+) -> Vec<ChatMessage> {
+    build_messages_with_context_for_runtime_at(
+        system_prompt,
+        messages,
+        db_context,
+        is_workshop,
+        tools,
+        runtime_type,
+        Local::now(),
+    )
+}
+
+/// The same as `build_messages_with_context_for_runtime` with no runtime named,
+/// so the tools always get the full section. `ai_chat_stream` calls the
+/// `_for_runtime` form. Job turns (`scheduler.rs`) still call this one, so they
+/// keep the full section until that call site passes its runtime (#1030).
 pub(crate) fn build_messages_with_context(
     system_prompt: &str,
     messages: &[ChatMessage],
@@ -2009,19 +2040,33 @@ pub(crate) fn build_messages_with_context(
     is_workshop: bool,
     tools: &[crate::ai::tools::ToolDef],
 ) -> Vec<ChatMessage> {
-    build_messages_with_context_at(system_prompt, messages, db_context, is_workshop, tools, Local::now())
+    build_messages_with_context_for_runtime(system_prompt, messages, db_context, is_workshop, tools, "")
 }
 
-/// #1030: `build_messages_with_context` with the clock passed in, so a test can
-/// build two prompts a minute apart. The one `Local::now()` call lives in the
-/// wrapper above, so the date and the time in rule 24 always come from the same
-/// instant.
+/// #1030: the same as `build_messages_with_context`, no runtime named, with the
+/// clock passed in, so a test can build two prompts a minute apart. Tests only.
+#[cfg(test)]
 pub(crate) fn build_messages_with_context_at(
     system_prompt: &str,
     messages: &[ChatMessage],
     db_context: &str,
     is_workshop: bool,
     tools: &[crate::ai::tools::ToolDef],
+    now: chrono::DateTime<Local>,
+) -> Vec<ChatMessage> {
+    build_messages_with_context_for_runtime_at(system_prompt, messages, db_context, is_workshop, tools, "", now)
+}
+
+/// #1030: `build_messages_with_context_for_runtime` with the clock passed in.
+/// The one `Local::now()` call lives in the wrapper above, so the date and the
+/// time in rule 24 always come from the same instant.
+pub(crate) fn build_messages_with_context_for_runtime_at(
+    system_prompt: &str,
+    messages: &[ChatMessage],
+    db_context: &str,
+    is_workshop: bool,
+    tools: &[crate::ai::tools::ToolDef],
+    runtime_type: &str,
     now: chrono::DateTime<Local>,
 ) -> Vec<ChatMessage> {
     let mut full_messages = Vec::new();
@@ -2157,7 +2202,7 @@ Note: you can only see the OPEN note's content (currentView is "note_editor"). I
     // and does not generate; sequencing rules and usage conventions that
     // aren't schema fields stay hand-written in the ABSOLUTE RULES block
     // above.
-    let tools_info = crate::ai::tools::generate_tools_section(tools);
+    let tools_info = crate::ai::tools::generate_tools_prompt_section(runtime_type, tools);
     system.push_str(&tools_info);
 
     // Add workspace context at the END of the system prompt.
@@ -14397,12 +14442,13 @@ You are running on {}.",
         // be sent on the wire) replaces the old `&dispatch_cfg.runtime_type` parameter
         // — the prompt now renders literally what's being sent, not a second
         // same-runtime re-derivation of what tools "should" exist.
-        build_messages_with_context(
+        build_messages_with_context_for_runtime(
             &effective_system,
             &messages,
             &db_context,
             is_workshop_session,
             &tools,
+            &dispatch_cfg.runtime_type,
         )
     };
 
@@ -14584,6 +14630,7 @@ You are running on {}.",
             &system_msg.content,
             &db_context,
             &tools,
+            &dispatch_cfg.runtime_type,
             context_breakdown,
             compaction_summary.as_deref(),
         );
@@ -22733,19 +22780,32 @@ mod tests_3036_pr3_token_budget {
     /// guessed). #1030 plans to remove the duplicated tools section from the
     /// prompt, which takes the figure to roughly 2,900 tokens; the cap is to
     /// be lowered in that work to lock the saving in.
-    const STATIC_PROMPT_TOKEN_BUDGET: usize = 6_100;
+    ///
+    /// #1030 piece 2 (2026-12-15): deliberate, reviewed LOWERING 6,100 → 2,750.
+    /// For the API runtimes (anthropic, openrouter, venice) the system message
+    /// no longer repeats the tools: the "## Available Tools" section is the
+    /// header and one intro line, because the native definitions carry every
+    /// name, description, and parameter. Measured here for "anthropic" with
+    /// crew (47 tools, 85-character prompt, no context): 5,994 tokens / 21,097
+    /// chars before, 2,644 tokens / 9,328 chars after (this test's own failure
+    /// message reported the real number against a 1-token budget, not guessed).
+    /// 2,750 is the measured figure plus about 100 headroom, the same
+    /// convention as every entry above. The native definitions are not counted
+    /// here; `WIRE_TOOLS_TOKEN_BUDGET` guards them and is unchanged.
+    const STATIC_PROMPT_TOKEN_BUDGET: usize = 2_750;
 
     /// Builds the real system prompt the exact way `ai_chat_stream` does for
     /// its richest-offered-tools case, and returns it verbatim — nothing
     /// hand-copied, nothing re-derived.
     fn measured_system_prompt() -> String {
         let tools = crate::ai::tools::get_pane_tools_for_runtime("anthropic", false, true, false);
-        let messages = build_messages_with_context(
+        let messages = build_messages_with_context_for_runtime(
             "You are an AI partner embedded in a notes and project management app called Pane.",
             &[],
             "",
             false,
             &tools,
+            "anthropic",
         );
         messages
             .iter()
@@ -24450,6 +24510,12 @@ mod tests_1030_prompt_parts {
     /// real `build_messages_with_context`, real parts and line functions.
     /// `text` goes into every place a user could put text.
     fn run_turn(text: &str) -> Turn {
+        run_turn_for(text, "anthropic")
+    }
+
+    /// `run_turn` for one named runtime: that runtime picks the form of the
+    /// tools part of the prompt, as it does in `ai_chat_stream`.
+    fn run_turn_for(text: &str, runtime: &str) -> Turn {
         let temp = tempfile::tempdir().expect("tempdir");
         std::env::set_var("PANE_TEST_ROOT", temp.path());
         let conn = open_test_db();
@@ -24487,7 +24553,7 @@ mod tests_1030_prompt_parts {
         let (db_context, is_workshop, breakdown) =
             build_context_prompt_with_breakdown(&conn, &context, None);
 
-        let tools = crate::ai::tools::get_pane_tools_for_runtime("anthropic", false, true, false);
+        let tools = crate::ai::tools::get_pane_tools_for_runtime(runtime, false, true, false);
         let base_prompt = format!("You are an agent. {}", text);
         let summary = format!("summary {}", text);
         // Production appends the compaction summary to the system prompt before the
@@ -24500,7 +24566,8 @@ mod tests_1030_prompt_parts {
         );
         let connections = format!("\n\n## Connections\n- {} (3 tools)\n", text);
         let effective = format!("{}{}", prompt, connections);
-        let messages = build_messages_with_context(&effective, &[], &db_context, is_workshop, &tools);
+        let messages =
+            build_messages_with_context_for_runtime(&effective, &[], &db_context, is_workshop, &tools, runtime);
         let system = messages
             .iter()
             .find(|m| m.role == "system")
@@ -24514,6 +24581,7 @@ mod tests_1030_prompt_parts {
             &system,
             &db_context,
             &tools,
+            runtime,
             breakdown,
             Some(&summary),
         );
@@ -24571,7 +24639,7 @@ mod tests_1030_prompt_parts {
             p.system_chars
         );
         assert_eq!(p.system_chars, t.system.chars().count());
-        assert!(t.system.contains(&crate::ai::tools::generate_tools_section(&t.tools)));
+        assert!(t.system.contains(&crate::ai::tools::generate_tools_prompt_section("anthropic", &t.tools)));
         let rules_alone = build_messages_with_context("", &[], "", false, &[]);
         let alone = rules_alone[0].content.chars().count();
         assert!(
@@ -24601,6 +24669,49 @@ mod tests_1030_prompt_parts {
             "line holds something other than labels and numbers: {:?}",
             t.line
         );
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn test_5_tools_section_reports_its_true_size_for_every_runtime() {
+        let intro_chars = crate::ai::tools::generate_tools_prompt_section(
+            "anthropic",
+            &crate::ai::tools::get_pane_tools_for_runtime("anthropic", false, true, false),
+        )
+        .chars()
+        .count();
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw"] {
+            let t = run_turn_for("hello", runtime);
+            let p = &t.parts;
+            let full = crate::ai::tools::generate_tools_section(&t.tools).chars().count();
+            let allowlisted = crate::ai::tools::NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES.contains(&runtime);
+            let expected = if allowlisted { intro_chars } else { full };
+            assert_eq!(p.tools_section_chars, expected, "runtime={}", runtime);
+            // The size the line reports is what is really in the message.
+            assert!(
+                t.system.contains(&crate::ai::tools::generate_tools_prompt_section(runtime, &t.tools)),
+                "runtime={}",
+                runtime
+            );
+            // And every part still adds up to the whole message.
+            assert_eq!(
+                p.prompt_chars
+                    + p.summary_chars
+                    + p.connections_chars
+                    + p.rules_chars
+                    + p.tools_section_chars
+                    + p.context_chars,
+                p.system_chars,
+                "runtime={}",
+                runtime
+            );
+            let reported = field(&t.line, "tools_section").expect("tools_section field");
+            if allowlisted {
+                assert!(reported < 60, "runtime={}: intro-only section reported as {} tokens", runtime, reported);
+            } else {
+                assert!(reported > 2_500, "runtime={}: full section reported as only {} tokens", runtime, reported);
+            }
+        }
     }
 
     fn measured_wire_tokens() -> usize {
@@ -24745,5 +24856,147 @@ mod tests_1030_cache_clock {
         assert!(split(&a).0.starts_with(&a[..end_a]));
         assert_clock_is_last(split(&a).0, split(&a).1.expect("tail"));
         assert_ne!(split(&a).0, split(&b).0, "sanity: the notes differ, so the heads differ after the marker");
+    }
+}
+
+
+// #1030 piece 2: the system message no longer repeats the tools for the API
+// runtimes. Built through the real `build_messages_with_context_for_runtime`,
+// the function `ai_chat_stream` calls.
+#[cfg(test)]
+mod tests_1030_drop_tools_section {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    const INTRO_SENTENCE: &str =
+        "Tools are called automatically through the native API \u{2014} decide when to use them based on what the user asks.";
+    const RULES_HEAD_HASH: &str = "4167e4e101806c421216d8ca7cac14ff4297aef61ba01e71a1721e17631f25a5";
+    const RULES_HEAD_HASH_WORKSHOP: &str = "e559fa601ae8ce71ac182e16be515214b2f684144f5e558c69725f6cc4d35f23";
+    const PROMPT: &str = "You are an AI partner embedded in a notes and project management app called Pane.";
+    const CONTEXT: &str = "Currently viewing note: Alpha\nNote content: alpha text\nProject: P\n";
+
+    fn system_for(runtime: &str, tools: &[crate::ai::tools::ToolDef], context: &str, workshop: bool) -> String {
+        build_messages_with_context_for_runtime(PROMPT, &[], context, workshop, tools, runtime)
+            .into_iter()
+            .find(|m| m.role == "system")
+            .expect("system message")
+            .content
+    }
+
+    fn tools_for(runtime: &str) -> Vec<crate::ai::tools::ToolDef> {
+        crate::ai::tools::get_pane_tools_for_runtime(runtime, false, true, false)
+    }
+
+    /// Test 1: no tool header, no Params line, the intro exactly once.
+    #[test]
+    fn test_1_api_runtimes_carry_the_intro_once_and_no_tool_text() {
+        for runtime in ["anthropic", "openrouter", "venice"] {
+            let tools = tools_for(runtime);
+            for context in ["", CONTEXT] {
+                let system = system_for(runtime, &tools, context, false);
+                assert!(!system.contains("\n### "), "runtime={}: a tool header is still in the prompt", runtime);
+                assert!(!system.contains("Params:"), "runtime={}: a Params line is still in the prompt", runtime);
+                assert_eq!(system.matches(INTRO_SENTENCE).count(), 1, "runtime={}: intro must appear once", runtime);
+                assert_eq!(system.matches("## Available Tools").count(), 1, "runtime={}", runtime);
+                // Not one tool name appears as a section entry.
+                for t in &tools {
+                    assert!(!system.contains(&format!("\n### {}\n", t.name)), "runtime={} {}", runtime, t.name);
+                }
+            }
+        }
+    }
+
+    /// Test 2: Ollama and OpenClaw keep today's full section.
+    #[test]
+    fn test_2_ollama_and_openclaw_keep_the_full_section() {
+        for runtime in ["ollama", "openclaw"] {
+            let tools = tools_for(runtime);
+            let system = system_for(runtime, &tools, CONTEXT, false);
+            assert!(
+                system.contains(&crate::ai::tools::generate_tools_section(&tools)),
+                "runtime={}: the full section must be in the prompt",
+                runtime
+            );
+            for t in &tools {
+                assert!(system.contains(&format!("\n### {}\n", t.name)), "runtime={} {}", runtime, t.name);
+            }
+            assert!(system.contains("Params:"), "runtime={}", runtime);
+            assert_eq!(system.matches(INTRO_SENTENCE).count(), 1, "runtime={}", runtime);
+        }
+    }
+
+    /// Test 4: zero tools, nothing about tools, for every runtime (#3053).
+    #[test]
+    fn test_4_zero_tools_gives_no_intro_and_no_header_for_every_runtime() {
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw", "some-unknown-runtime"] {
+            let system = system_for(runtime, &[], CONTEXT, false);
+            assert!(!system.contains("## Available Tools"), "runtime={}", runtime);
+            assert!(!system.contains(INTRO_SENTENCE), "runtime={}", runtime);
+            assert!(!system.contains("\n### "), "runtime={}", runtime);
+            // Sanity: the rules are still there, so this is a real prompt.
+            assert!(system.contains("ABSOLUTE RULES"), "runtime={}", runtime);
+        }
+    }
+
+    fn rules_head_hash(system: &str) -> String {
+        let start = system.find("ABSOLUTE RULES").expect("rules start");
+        let end = system.find("## Available Tools").expect("tools header");
+        hex::encode(Sha256::digest(system[start..end].as_bytes()))
+    }
+
+    /// Test 5: the rules block is the one `main` sends, for every runtime, in
+    /// both the normal and the workshop form. The hashes were taken from `main`.
+    #[test]
+    fn test_5_rules_block_is_byte_identical_to_main() {
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw"] {
+            let tools = tools_for(runtime);
+            assert_eq!(
+                rules_head_hash(&system_for(runtime, &tools, "", false)),
+                RULES_HEAD_HASH,
+                "runtime={}: the ABSOLUTE RULES text changed",
+                runtime
+            );
+            assert_eq!(
+                rules_head_hash(&system_for(runtime, &tools, "", true)),
+                RULES_HEAD_HASH_WORKSHOP,
+                "runtime={}: the workshop form of the rules changed",
+                runtime
+            );
+        }
+    }
+
+    /// Rule 24 as `main` writes it, with the date and the time left to fill in.
+    /// Pinned in full, so a one-character edit to its fixed text fails.
+    const RULE_24_FIXED: &str = r#"24. DATES — Today's date is {date}, current local time is {time} (UTC offset included). Use this to reason about relative times ("in 20 minutes", "this evening", whether it's too late to ping someone). Due dates default to the future — never set a past date unless the user explicitly asks for one. If they say "set a due date" without specifying, ASK when it's due, don't guess."#;
+
+    /// Finding 4: the whole of rule 24, not only its first words, is `main`'s
+    /// text for every runtime. The date and the time are the only free parts.
+    #[test]
+    fn rule_24_text_is_byte_identical_to_main_for_every_runtime() {
+        let (p0, rest) = RULE_24_FIXED.split_once("{date}").expect("date slot");
+        let (p1, p2) = rest.split_once("{time}").expect("time slot");
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw"] {
+            let system = system_for(runtime, &tools_for(runtime), CONTEXT, false);
+            let at = system.rfind("24. DATES").expect("rule 24 present");
+            let rule = &system[at..];
+            let after_date = rule.strip_prefix(p0).expect("rule 24 opening changed");
+            let date_end = after_date.find(p1).expect("rule 24 middle changed");
+            let date = &after_date[..date_end];
+            assert!(date.len() == 10 && date.chars().all(|c| c.is_ascii_digit() || c == '-'), "date slot: {:?}", date);
+            let after_mid = &after_date[date_end + p1.len()..];
+            let time_end = after_mid.find(p2).expect("rule 24 ending changed");
+            assert_eq!(&after_mid[time_end..], p2, "runtime={}: text after rule 24's time changed", runtime);
+        }
+    }
+
+    /// Rule 24 is still the last text of the system message after the change.
+    #[test]
+    fn rule_24_is_still_the_tail_for_an_api_runtime() {
+        let system = system_for("anthropic", &tools_for("anthropic"), CONTEXT, false);
+        let (head, tail) = crate::ai::openrouter::split_system_cache_tail(&system);
+        let tail = tail.expect("rule 24 must be the tail");
+        assert!(tail.trim_start().starts_with("24. DATES"), "tail: {:?}", tail);
+        assert!(head.contains("## Available Tools") && head.contains("## Workspace Context"));
+        assert!(system.ends_with(tail));
     }
 }
