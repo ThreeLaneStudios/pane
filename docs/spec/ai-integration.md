@@ -1678,8 +1678,8 @@ calls.
 > reaches the simple tier in the first place (two independent fixes for two independent
 > desyncs — neither alone closes both failure modes).
 >
-> **#1030 piece 2:** the prompt still reads only the resolved `tools` slice. For the three
-> API runtimes it now writes the header and intro line instead of the full list, and still
+> **#1030 pieces 2 and 3a:** the prompt still reads only the resolved `tools` slice. For the three
+> API runtimes and `openclaw` it now writes the header and intro line instead of the full list, and still
 > writes nothing for an empty slice, so the empty-slice rule above holds for every runtime.
 > *Code status:* the code does this (`generate_tools_prompt_section`).
 
