@@ -468,8 +468,8 @@
 
       // Fix #1541: Seed project greeting on the navigateTo() path.
       // loadMessages() is NOT called here, so seedProjectGreetingIfNeeded() was never
-      // reached for projects opened via navigation.ts. $activeProject is already set by
-      // STEP 2 before this event fires, so currentProjectName is correct (not stale).
+      // reached for projects opened via navigation.ts. navigateTo sets activeSessionProjectId
+      // (#897) before this event fires, so currentProjectName is correct (not stale).
       // allMessages is populated above, so the empty-thread guard is accurate.
       // Double-seed safe: the length > 0 guard no-ops on subsequent opens.
       seedProjectGreetingIfNeeded(threadId).catch(e =>

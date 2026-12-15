@@ -17,6 +17,7 @@ import ChatSidebar from './ChatSidebar.svelte';
 import * as appStoreMod from '$lib/stores/app';
 import { canvasState } from '$lib/stores/canvas';
 import * as apiMod from '$lib/api';
+import { streamManager } from '$lib/services/streamManager';
 
 const { invokeMock, chatPanelProps } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -179,6 +180,8 @@ afterEach(() => {
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (cmd: string) => (cmd === 'ai_chat_stream' ? 'stream-1' : null));
   (apiMod.sendChatMessage as any).mockClear();
+  (apiMod.saveAssistantMessage as any).mockClear();
+  (streamManager.startStream as any).mockClear();
   (apiMod.getChatMessages as any).mockResolvedValue([]);
 });
 
@@ -243,5 +246,34 @@ describe('#897 chat keys off its session project, not the page', () => {
     await waitFor(() => {
       expect(chatPanelProps.at(-1).projectId).toBe(PROJ_B.id);
     });
+  });
+
+  /** Drives the real stream onDone callback and returns the project the assistant row saved under. */
+  async function finishStreamAndGetAssistantRowProject() {
+    await waitFor(() => expect((streamManager.startStream as any).mock.calls.length).toBeGreaterThan(0));
+    const startCall = (streamManager.startStream as any).mock.calls.at(-1);
+    const callbacks = startCall[3];
+    await callbacks.onDone({ fullText: 'reply', toolResults: [], navigate: null, toolCalls: [] });
+    await waitFor(() => expect((apiMod.saveAssistantMessage as any).mock.calls.length).toBeGreaterThan(0));
+    return {
+      streamProject: startCall[2],
+      rowProject: (apiMod.saveAssistantMessage as any).mock.calls.at(-1)[1],
+    };
+  }
+
+  it('(h) project-B session on page A: the assistant row is saved under B', async () => {
+    await openSessionWithPageOnA(PROJ_B.id);
+    await send('hello');
+    const { streamProject, rowProject } = await finishStreamAndGetAssistantRowProject();
+    expect(streamProject).toBe(PROJ_B.id);
+    expect(rowProject).toBe(PROJ_B.id);
+  });
+
+  it('(i) Home session on page A: the assistant row is saved under workspace', async () => {
+    await openSessionWithPageOnA('workspace');
+    await send('hello');
+    const { streamProject, rowProject } = await finishStreamAndGetAssistantRowProject();
+    expect(streamProject).toBeNull();
+    expect(rowProject).toBe('workspace');
   });
 });
