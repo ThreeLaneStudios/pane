@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: proof line B for #1055, never merged.
+
 ## [1.0.102] - 2026-12-15
 
 - internal: job runs now log the size of each part of their prompt, the same line chat turns already log. Nothing the model sees changed. (#1041)
