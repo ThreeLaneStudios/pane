@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Chats: on Anthropic models, direct or through OpenRouter, Pane now reuses the cached start of the conversation when your messages are less than five minutes apart. Before, the clock inside Pane's instructions changed that start every minute, so every message paid to store it again and none paid the lower read price. (#1030)
+- internal: the request log now prints a hash of the exact start of each cached request, so a miss can be traced. (#1030)
 - Connections: the page no longer shows "Sign-in lasts until" when Pane can renew the sign-in by itself. The date was when a short-lived token ended, not when you would be signed out. (#1011)
 - Connections: Test now tries to renew a lapsed sign-in once before asking you to sign in again. If the service refuses the renewal, the connection moves to Sign in again as before. If Pane cannot reach the service, your sign-in is left alone. (#1011)
 - Chats: a long chat is no longer summarised again every few turns. Pane now measures only what it would actually send, so after a summary the chat stays quiet until it has really grown. (#1001)

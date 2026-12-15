@@ -1291,7 +1291,8 @@ merged rule's number and deletes the others, leaving gaps:
   also substitutes a `{current_time}` token (`chrono::Local::now().format("%H:%M %:z")`
   — numeric UTC offset, no IANA zone name/abbreviation; `iana-time-zone`/
   `chrono-tz` stay absent from `Cargo.toml`, keeping this dependency-light) into the
-  same rule 24 block. The chip-rendering half (`scheduledPanel.ts`'s
+  same rule 24 block. Rule 24 now sits last in the system message (§26.1), after the
+  workspace context, word for word. The chip-rendering half (`scheduledPanel.ts`'s
   `Date.getHours()`/`getMinutes()` local-time getters) was already correct
   before this change and is untouched. Rule 27 still literally names
   `read_project_memory`, `list_notes`, `read_note`, and `read_project_chat` —
@@ -3890,7 +3891,7 @@ Pane sends the full context to AI providers on every API call - system files (SO
 
 ### 26.1 How It Works
 
-Prompt caching exploits a key property of Pane's architecture: **the context prefix is deterministic and identical between consecutive requests.**
+Prompt caching exploits a key property of Pane's architecture: **the context prefix is deterministic and identical between consecutive requests, except for the clock paragraph, which is placed last so it sits after everything that is cached.**
 
 On every message, Pane sends:
 1. System files (~11K tokens) - same across the entire conversation
@@ -3901,7 +3902,9 @@ Between message N-1 and message N, the only difference is:
 - The last user message and AI response from turn N-1 (now part of history)
 - The new user message for turn N
 
-Everything else - system files, all prior messages - is **byte-for-byte identical**. Providers that support prompt caching can store the stable prefix (system files + messages 1 through N-2) and reuse it, charging only for the cache read (90% cheaper) instead of full processing.
+Everything else is identical, with two exceptions. The system message holds rule 24, the date and the local time to the minute, so it changes every minute. Rule 24 is the last text of the system message and is sent as its own block after the cache marker, so the system start before it stays byte-identical turn to turn. The messages that follow the system message sit after that changing block, so a turn a minute or more after the last one reads the system start from the cache and rewrites the history. Within one minute, and inside a tool loop, the history is read too. Providers that support prompt caching can store the stable prefix (the system message up to rule 24) and reuse it, charging only for the cache read (90% cheaper) instead of full processing.
+
+*Code status:* `build_messages_with_context` puts rule 24, the date and local time, last in the system message, and `apply_anthropic_cache_control` and the Anthropic request builder (`anthropic_system_blocks`) send the system message as two text blocks with the cache marker on the first block only. The second block, and any message without plain-string content, carries no marker. `split_system_cache_tail` finds the clock paragraph by its opening, at the last occurrence. Venice and Ollama requests carry no marker and keep the system message as one string. Each cached request logs one `[CACHE-PREFIX]` line with hashes and byte counts of the system start, no text. NOT BUILT: a cache marker on the tools, separate blocks for the daily log and the open note, and a longer cache lifetime (#1030).
 
 ### 26.2 Mechanism - Deterministic Ordering
 
@@ -4017,10 +4020,11 @@ what would let someone actually check that on a live account).
 ### 26.5 What Gets Cached
 
 **Cached:**
-- System files (~11K tokens) - stable across the entire conversation
-- Chat history up to the last message (~0-53K tokens) - stable between consecutive requests
+- The system message up to rule 24 (~11K tokens) - stable across the conversation while the daily log, open note, memory, and summary do not change
+- Chat history up to the last message (~0-53K tokens) - stable between consecutive requests within the same minute and inside a tool loop
 
 **Not cached:**
+- Rule 24, the date and local time - changes every minute, and is the last text of the system message
 - The newest user message - changes every request
 - The AI's response - generated, not input
 
