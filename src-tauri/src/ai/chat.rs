@@ -24680,7 +24680,7 @@ mod tests_1030_prompt_parts {
         )
         .chars()
         .count();
-        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw"] {
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw", "some-unknown-runtime"] {
             let t = run_turn_for("hello", runtime);
             let p = &t.parts;
             let full = crate::ai::tools::generate_tools_section(&t.tools).chars().count();
@@ -24890,7 +24890,7 @@ mod tests_1030_drop_tools_section {
     /// Test 1: no tool header, no Params line, the intro exactly once.
     #[test]
     fn test_1_api_runtimes_carry_the_intro_once_and_no_tool_text() {
-        for runtime in ["anthropic", "openrouter", "venice"] {
+        for runtime in ["anthropic", "openrouter", "venice", "openclaw"] {
             let tools = tools_for(runtime);
             for context in ["", CONTEXT] {
                 let system = system_for(runtime, &tools, context, false);
@@ -24906,10 +24906,10 @@ mod tests_1030_drop_tools_section {
         }
     }
 
-    /// Test 2: Ollama and OpenClaw keep today's full section.
+    /// Test 2: Ollama and a runtime nobody has heard of keep the full section.
     #[test]
-    fn test_2_ollama_and_openclaw_keep_the_full_section() {
-        for runtime in ["ollama", "openclaw"] {
+    fn test_2_ollama_and_unknown_runtime_keep_the_full_section() {
+        for runtime in ["ollama", "some-unknown-runtime"] {
             let tools = tools_for(runtime);
             let system = system_for(runtime, &tools, CONTEXT, false);
             assert!(
@@ -24923,6 +24923,35 @@ mod tests_1030_drop_tools_section {
             assert!(system.contains("Params:"), "runtime={}", runtime);
             assert_eq!(system.matches(INTRO_SENTENCE).count(), 1, "runtime={}", runtime);
         }
+    }
+
+    /// Piece 3a: for `openclaw` the system message names no tool, and the tool
+    /// list on the wire is still the one `main` sent (count and fingerprint
+    /// taken from `main`, the same values `wire_tool_list_is_unchanged_from_main`
+    /// pins). Passes before and after the change by design for the wire half.
+    #[test]
+    fn openclaw_prompt_names_no_tool_but_the_wire_still_carries_them() {
+        let tools = tools_for("openclaw");
+        assert_eq!(tools.len(), 45, "the OpenClaw wire list changed (with crew)");
+        let mut hasher = Sha256::new();
+        for t in &tools {
+            let v = serde_json::json!({"name": t.name, "description": t.description, "parameters": t.parameters});
+            hasher.update(serde_json::to_string(&v).expect("serialize tool").as_bytes());
+            hasher.update(b"\n");
+        }
+        assert_eq!(
+            hex::encode(hasher.finalize()),
+            "38a3e32007c3652cf5a0759e7fdd88b000af2008a74facfab1b907ba4507af99",
+            "the OpenClaw wire list differs from main"
+        );
+        let system = system_for("openclaw", &tools, CONTEXT, false);
+        let section = &system[system.find("## Available Tools").expect("tools header")..];
+        let section = &section[..section.find("## Workspace Context").unwrap_or(section.len())];
+        for t in &tools {
+            assert!(!section.contains(&t.name), "openclaw: {} is named in the tools section", t.name);
+            assert!(!system.contains(&format!("\n### {}\n", t.name)), "openclaw: {} is a section entry", t.name);
+        }
+        assert!(!system.contains("Params:"));
     }
 
     /// Test 4: zero tools, nothing about tools, for every runtime (#3053).
