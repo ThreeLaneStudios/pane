@@ -24654,6 +24654,37 @@ mod tests_1030_prompt_parts {
         assert!(c.identity_chars + c.memory_chars + c.project_notes_chars + c.pinned_chars <= p.context_chars);
     }
 
+    /// Test P3 (pin, #1041). The interactive `[PROMPT-PARTS]` line keeps its
+    /// exact shape: same fields, same order. A job turn prints this same line,
+    /// so a renamed or reordered field would change both.
+    #[test]
+    fn interactive_prompt_parts_line_keeps_its_exact_shape_1041() {
+        let parts = PromptParts {
+            prompt_chars: 700,
+            daily_chars: 70,
+            rules_chars: 3500,
+            tools_section_chars: 350,
+            context_chars: 1400,
+            connections_chars: 35,
+            tools_wire_chars: 7000,
+            tool_count: 4,
+            system_chars: 5985,
+            summary_chars: 0,
+            context: ContextBreakdown {
+                identity_chars: 350,
+                identity_files: 2,
+                identity_by_role: vec![("soul", 210), ("identity", 140)],
+                project_notes_chars: 140,
+                pinned_chars: 70,
+                memory_chars: 105,
+            },
+        };
+        assert_eq!(
+            format_prompt_parts_line(&parts, ratio()),
+            "[PROMPT-PARTS] prompt=200 rules=1000 tools_section=100 context=400 connections=10 tools_wire=2000 (est tokens, chars_per_token=3.5; daily=20 tools=4 identity=100 identity_files=2 identity_largest=soul identity_by_role=soul:60,identity:40 memory=30 project_notes=40 pinned=20 context_other=210 summary=0 system_total=1710)"
+        );
+    }
+
     #[test]
     #[serial(pane_test_root)]
     fn test_2_parts_line_holds_no_content() {
