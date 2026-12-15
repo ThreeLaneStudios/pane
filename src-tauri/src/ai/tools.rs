@@ -24370,6 +24370,11 @@ mod tests_1002_look_back_both_tables {
             let conn = make_db();
             add_archived(&conn, "a1", PROJECT, "assistant", "the old quillbramble decision", 50);
             add_live(&conn, "l1", PROJECT, "user", "a fresh quillbramble idea", 1);
+            // The helpers stamp `datetime('now', ...)`, which moves by a second
+            // between the three databases built here. Pin both stamps so the
+            // three outputs differ only by the argument under test.
+            conn.execute("UPDATE chat_archive SET created_at = '2026-01-01 10:00:00' WHERE id = 'a1'", []).unwrap();
+            conn.execute("UPDATE chat_messages_local SET created_at = '2026-02-01 10:00:00' WHERE id = 'l1'", []).unwrap();
             conn
         };
         let plain = search(make(), serde_json::json!({ "query": "quillbramble" }));

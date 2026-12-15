@@ -1110,6 +1110,14 @@ pub(crate) async fn resolve_model_for_message(
 
 // ==================== End Smart Routing ====================
 
+/// #1002 (piece 5): the system prompt with the compaction summary block
+/// appended (§16.4.3). With no summary the prompt is returned unchanged. It
+/// uses `compaction_summary_block`, the one builder of the block, so the prompt
+/// and the `[PROMPT-PARTS]` size count cannot drift apart.
+pub(crate) fn summary_context_block(system_prompt: &str, summary: Option<&str>) -> String {
+    format!("{}{}", system_prompt, compaction_summary_block(summary))
+}
+
 /// The system prompt shared by every dispatch, regardless of which agent or
 /// runtime answers. #2522 ADR-0063 Stage 2: previously a mutable field on the
 /// now-removed `AiConfig` singleton, but nothing in the codebase ever wrote a
@@ -1280,10 +1288,14 @@ pub(crate) struct PromptParts {
 
 /// The compaction summary block `ai_chat_stream` appends to the system prompt
 /// (§16.4.3). One function builds it for the prompt and for the size count, so
-/// the two cannot drift apart. Empty when there is no summary.
+/// the two cannot drift apart. Empty when there is no summary. #1002: the block
+/// opens with the look-back sentence, so the count includes it.
 fn compaction_summary_block(summary: Option<&str>) -> String {
     match summary {
-        Some(s) => format!("\n\n## Previous Conversation Context\n{}\n", s),
+        Some(s) => format!(
+            "\n\n## Previous Conversation Context\nPane summarised the earlier part of this chat to save space. The summary below can leave out detail. The full earlier messages are still stored. To look something up, call search_memory with scope this_chat, then read_chat_context on a result to see the messages around it.\n\n{}\n",
+            s
+        ),
         None => String::new(),
     }
 }
@@ -14114,15 +14126,7 @@ You are running on {}.",
     let is_openclaw = matches!(&effective_provider, AiProvider::OpenClaw { .. });
 
     // Inject compaction summary into system prompt (§16.4.3)
-    let system_prompt = if let Some(ref summary) = compaction_summary {
-        format!(
-            "{}{}",
-            system_prompt,
-            compaction_summary_block(Some(summary))
-        )
-    } else {
-        system_prompt
-    };
+    let system_prompt = summary_context_block(&system_prompt, compaction_summary.as_deref());
 
     // === Filter messages after compaction (§27, #354) ===
     let messages = if compaction_summary.is_some() && !is_lightweight && !is_compaction {
@@ -23197,9 +23201,9 @@ mod tests_989_pin_system_message {
     #[test]
     fn chat_shaped_array_keeps_system_message_with_rules_and_summary_989() {
         let summary = "SUMMARY_989_MARKER the user decided on the blue theme.";
-        let system_prompt = format!(
-            "{}\n\nYou are running on a test model.\n\n## Previous Conversation Context\n{}\n",
-            default_system_prompt(), summary
+        let system_prompt = summary_context_block(
+            &format!("{}\n\nYou are running on a test model.", default_system_prompt()),
+            Some(summary),
         );
         let history: Vec<ChatMessage> = (0..40)
             .map(|i| ChatMessage {
@@ -24298,6 +24302,64 @@ mod tests_1002_rule_26_look_back {
 }
 
 
+/// #1002 (piece 5): after a summary, the system prompt tells the model the full
+/// earlier messages are still stored and how to look them up. These tests read
+/// the built prompt; none of them reads a model reply.
+#[cfg(test)]
+mod tests_1002_summary_block {
+    use super::*;
+
+    const LOOK_BACK: &str = "Pane summarised the earlier part of this chat to save space. The summary below can leave out detail. The full earlier messages are still stored. To look something up, call search_memory with scope this_chat, then read_chat_context on a result to see the messages around it.";
+
+    // 5.1
+    #[test]
+    fn prompt_with_a_summary_has_the_look_back_sentence_before_the_summary() {
+        let out = summary_context_block("BASE", Some("SUMMARY_TEXT_1002"));
+        assert_eq!(
+            out,
+            format!("BASE\n\n## Previous Conversation Context\n{}\n\nSUMMARY_TEXT_1002\n", LOOK_BACK)
+        );
+        assert!(out.find(LOOK_BACK).unwrap() < out.find("SUMMARY_TEXT_1002").unwrap());
+    }
+
+    // 5.2
+    #[test]
+    fn prompt_without_a_summary_has_neither_heading_nor_sentence() {
+        let out = summary_context_block("BASE", None);
+        assert_eq!(out, "BASE");
+        assert!(!out.contains("Previous Conversation Context"));
+        assert!(!out.contains("still stored"));
+    }
+
+    // 5.3
+    #[test]
+    fn every_tool_the_sentence_names_is_a_real_tool() {
+        let out = summary_context_block("BASE", Some("S"));
+        let tools = crate::ai::tools::get_pane_tools();
+        let names: Vec<&str> = out
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| w.contains('_') && *w != "this_chat")
+            .collect();
+        assert!(names.contains(&"search_memory"), "the sentence must name search_memory: {:?}", names);
+        assert!(names.contains(&"read_chat_context"), "the sentence must name read_chat_context: {:?}", names);
+        for n in &names {
+            assert!(tools.iter().any(|t| t.name == *n), "the sentence names `{}`, which is not a tool", n);
+        }
+        // `this_chat` is the scope value, so it must be one the tool accepts.
+        let search = tools.iter().find(|t| t.name == "search_memory").unwrap();
+        let scopes = search.parameters["properties"]["scope"]["enum"].as_array().unwrap();
+        assert!(scopes.iter().any(|v| v == "this_chat"));
+    }
+
+    // 5.4
+    #[test]
+    fn summary_text_is_inserted_byte_for_byte() {
+        let summary = "  Line one\n\n## odd heading {} %s \u{00e9}\u{4e2d}\t \n  trailing  ";
+        let out = summary_context_block("BASE", Some(summary));
+        assert!(out.ends_with(&format!("\n\n{}\n", summary)), "{:?}", out);
+    }
+}
+
 // #1030 piece 1: the `[PROMPT-PARTS]` log line and the wire guard.
 #[cfg(test)]
 mod tests_1030_prompt_parts {
@@ -24401,7 +24463,7 @@ mod tests_1030_prompt_parts {
         let summary = format!("summary {}", text);
         // Production appends the compaction summary to the system prompt before the
         // system message is built (ai_chat_stream, "Previous Conversation Context").
-        let prompt = format!("{}\n\n## Previous Conversation Context\n{}\n", base_prompt, summary);
+        let prompt = summary_context_block(&base_prompt, Some(&summary));
         let connections = format!("\n\n## Connections\n- {} (3 tools)\n", text);
         let effective = format!("{}{}", prompt, connections);
         let messages = build_messages_with_context(&effective, &[], &db_context, is_workshop, &tools);
