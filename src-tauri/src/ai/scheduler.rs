@@ -4016,7 +4016,7 @@ mod get_embeddings_counts_tests {
 //   on the job-row shape itself).
 
 use crate::ai::chat::{
-    build_messages_with_context, create_session_internal, default_system_prompt,
+    build_messages_with_context_for_runtime, create_session_internal, default_system_prompt,
     resolve_model_for_message, run_agent_loop, AgentLoopInputs,
     ContinuePolicy, JobOutcome, TurnOrigin,
 };
@@ -7971,7 +7971,14 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
         AiProvider::None => unreachable!("checked above"),
     };
 
-    let full_messages = build_messages_with_context(&system_prompt, &turn_messages, "", false, &tools);
+    // #1041: name the agent's runtime so the tools section follows chat (the
+    // intro line only on the API runtimes). A smart-routed turn goes to a
+    // different provider than the agent's runtime, so it names none and keeps
+    // the full section. The one `tools` slice is still used for the prompt and
+    // the wire.
+    let prompt_runtime = if resolution.provider_override.is_none() { dispatch_cfg.runtime_type.as_str() } else { "" };
+    let full_messages =
+        build_messages_with_context_for_runtime(&system_prompt, &turn_messages, "", false, &tools, prompt_runtime);
 
     // C17b (§36.4.5, #3120 PR 1 — mandatory together with C17a, never landed
     // separately: adding real history without a budget pass is a regression
@@ -17213,7 +17220,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     #[test]
     fn an_ordinary_chat_turn_gets_no_job_statement_940() {
         let prompt = default_system_prompt();
-        let built = build_messages_with_context(&default_system_prompt(), &[], "", false, &[]);
+        let built = crate::ai::chat::build_messages_with_context(&default_system_prompt(), &[], "", false, &[]);
         for text in [prompt.as_str(), built[0].content.as_str()] {
             assert!(!text.contains("background job run"), "an interactive prompt must not say it is a job run");
             assert!(!text.contains(STATEMENT_940) && !text.contains(WAKE_STATEMENT_940));
