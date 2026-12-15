@@ -1244,6 +1244,80 @@ pub fn ai_get_default_soul() -> String {
 }
 
 
+/// #1030 piece 1: how big each part of the context is, in characters. Sizes and
+/// fixed role labels only, never text. See `PromptParts`.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ContextBreakdown {
+    /// All the agent identity file sections ("## Workspace — ...").
+    pub identity_chars: usize,
+    /// How many identity files made it into the context.
+    pub identity_files: usize,
+    /// Size of each identity file by its fixed role label (soul, identity, ...).
+    pub identity_by_role: Vec<(&'static str, usize)>,
+    /// Project-scoped system notes (soul, rules, memory notes of the project).
+    pub project_notes_chars: usize,
+    /// Pinned notes block.
+    pub pinned_chars: usize,
+    /// Personal and project memory facts, and the project index.
+    pub memory_chars: usize,
+}
+
+/// #1030 piece 1: sizes of every part of one interactive turn's request.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PromptParts {
+    pub prompt_chars: usize,
+    pub daily_chars: usize,
+    pub rules_chars: usize,
+    pub tools_section_chars: usize,
+    pub context_chars: usize,
+    pub connections_chars: usize,
+    pub tools_wire_chars: usize,
+    pub tool_count: usize,
+    pub system_chars: usize,
+    pub summary_chars: usize,
+    pub context: ContextBreakdown,
+}
+
+fn compute_prompt_parts(
+    _prompt: &str,
+    _daily_context: &str,
+    _connections_chars: usize,
+    _system_msg: &str,
+    _db_context: &str,
+    _tools: &[crate::ai::tools::ToolDef],
+    _breakdown: ContextBreakdown,
+    _compaction_summary: Option<&str>,
+) -> PromptParts {
+    PromptParts::default()
+}
+
+fn format_prompt_parts_line(
+    _parts: &PromptParts,
+    _ratio: crate::ai::context_budget::TokenEstimationRatio,
+) -> String {
+    String::new()
+}
+
+/// #1030 piece 1: characters of the native tool definitions as sent on the wire
+/// (OpenAI shape; the Anthropic shape is within a few percent of it).
+fn tools_wire_chars(tools: &[crate::ai::tools::ToolDef]) -> usize {
+    use crate::ai::adapter::ProviderAdapter;
+    crate::ai::adapter::OpenAIAdapter
+        .format_tools(tools)
+        .to_string()
+        .chars()
+        .count()
+}
+
+fn build_context_prompt_with_breakdown(
+    conn: &rusqlite::Connection,
+    context: &Option<serde_json::Value>,
+    session_id: Option<&str>,
+) -> (String, bool, ContextBreakdown) {
+    let (ctx, is_workshop) = build_context_prompt(conn, context, session_id);
+    (ctx, is_workshop, ContextBreakdown::default())
+}
+
 /// Build deep context from database
 /// Build deep context from database
 /// ADR-0062 D7: `session_id` is the session-scoped identity source for this
@@ -24081,5 +24155,206 @@ mod tests_1002_rule_26_look_back {
             "{}",
             rule
         );
+    }
+}
+
+
+// #1030 piece 1: the `[PROMPT-PARTS]` log line and the wire guard.
+#[cfg(test)]
+mod tests_1030_prompt_parts {
+    use super::*;
+    use serial_test::serial;
+
+    const SENTINEL: &str = "ZQXSENTINEL1030ZQX";
+
+    /// Native tool definitions (OpenAI shape) for the richest runtime with crew,
+    /// measured with Pane's Claude ratio. Measured figure and ceiling are named
+    /// in the PR body: measured 7,542 tokens, ceiling 7,570 (same small-headroom
+    /// convention as the prompt guard).
+    const WIRE_TOOLS_TOKEN_BUDGET: usize = 7_570;
+
+    fn ratio() -> crate::ai::context_budget::TokenEstimationRatio {
+        // Placeholder name: `for_model` only substring-matches "claude".
+        crate::ai::context_budget::TokenEstimationRatio::for_model("test-claude-ratio-fixture")
+    }
+
+    fn open_test_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory DB");
+        conn.execute_batch(
+            "CREATE TABLE ai_agents (
+                 id TEXT PRIMARY KEY, workspace_path TEXT NOT NULL,
+                 is_default INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1
+             );
+             CREATE TABLE projects (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, is_system INTEGER DEFAULT 0
+             );
+             CREATE TABLE notes (
+                 id TEXT PRIMARY KEY, project_id TEXT, folder_id TEXT, deleted_at TEXT
+             );
+             CREATE TABLE ai_memory (
+                 id TEXT PRIMARY KEY, layer TEXT, project_id TEXT, fact TEXT, category TEXT,
+                 is_active INTEGER NOT NULL DEFAULT 1,
+                 created_at TEXT NOT NULL DEFAULT (datetime('now')), last_referenced TEXT
+             );",
+        )
+        .expect("schema");
+        conn
+    }
+
+    struct Turn {
+        line: String,
+        parts: PromptParts,
+        system: String,
+        tools: Vec<crate::ai::tools::ToolDef>,
+    }
+
+    /// Builds one turn the way `ai_chat_stream` does: real context builder,
+    /// real `build_messages_with_context`, real parts and line functions.
+    /// `text` goes into every place a user could put text.
+    fn run_turn(text: &str) -> Turn {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", temp.path());
+        let conn = open_test_db();
+        conn.execute(
+            "INSERT INTO ai_agents (id, workspace_path, is_default, is_active) VALUES ('a1', 'a1', 1, 1)",
+            [],
+        )
+        .expect("seed agent");
+        let dir = temp.path().join(".pane/system").join("a1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SOUL.md"), format!("soul {} soul", text)).unwrap();
+        std::fs::write(dir.join("IDENTITY.md"), format!("identity {}", text)).unwrap();
+        conn.execute(
+            "INSERT INTO ai_memory (id, layer, project_id, fact, category) VALUES ('m1', 'personal', NULL, ?1, 'fact')",
+            rusqlite::params![format!("likes {}", text)],
+        )
+        .expect("seed memory");
+        let context = Some(serde_json::json!({
+            "currentView": "note_editor",
+            "noteId": "n-1",
+            "noteTitle": format!("Note {}", text),
+        }));
+        let (db_context, is_workshop, breakdown) =
+            build_context_prompt_with_breakdown(&conn, &context, None);
+
+        let tools = crate::ai::tools::get_pane_tools_for_runtime("anthropic", false, true, false);
+        let prompt = format!("You are an agent. {}", text);
+        let connections = format!("\n\n## Connections\n- {} (3 tools)\n", text);
+        let effective = format!("{}{}", prompt, connections);
+        let messages = build_messages_with_context(&effective, &[], &db_context, is_workshop, &tools);
+        let system = messages
+            .iter()
+            .find(|m| m.role == "system")
+            .expect("system message")
+            .content
+            .clone();
+        let daily = format!("daily {}", text);
+        let summary = format!("summary {}", text);
+        let parts = compute_prompt_parts(
+            &prompt,
+            &daily,
+            connections.chars().count(),
+            &system,
+            &db_context,
+            &tools,
+            breakdown,
+            Some(&summary),
+        );
+        let line = format_prompt_parts_line(&parts, ratio());
+        Turn { line, parts, system, tools }
+    }
+
+    /// Reads `name=NUMBER` out of the line.
+    fn field(line: &str, name: &str) -> Option<usize> {
+        let key = format!(" {}=", name);
+        let start = line.find(&key)? + key.len();
+        let digits: String = line[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn test_1_parts_line_has_every_part_and_they_add_up() {
+        let t = run_turn("hello");
+        assert!(t.line.starts_with("[PROMPT-PARTS]"), "line: {:?}", t.line);
+        for name in [
+            "prompt", "rules", "tools_section", "context", "connections", "tools_wire",
+            "identity", "memory",
+        ] {
+            let v = field(&t.line, name)
+                .unwrap_or_else(|| panic!("field {} missing from line {:?}", name, t.line));
+            assert!(v > 0, "field {} must be non-zero for a seeded turn: {:?}", name, t.line);
+        }
+        assert_eq!(field(&t.line, "identity_files"), Some(2), "line: {:?}", t.line);
+        assert_eq!(field(&t.line, "tools"), Some(t.tools.len()), "line: {:?}", t.line);
+        assert!(t.line.contains("soul:") && t.line.contains("identity:"), "line: {:?}", t.line);
+
+        // The parts add up to the real system message, and the rules figure is
+        // checked against an independent build of the rules block alone.
+        let p = &t.parts;
+        assert_eq!(
+            p.prompt_chars + p.connections_chars + p.rules_chars + p.tools_section_chars + p.context_chars,
+            p.system_chars
+        );
+        assert_eq!(p.system_chars, t.system.chars().count());
+        assert!(t.system.contains(&crate::ai::tools::generate_tools_section(&t.tools)));
+        let rules_alone = build_messages_with_context("", &[], "", false, &[]);
+        let alone = rules_alone[0].content.chars().count();
+        assert!(
+            p.rules_chars.abs_diff(alone) <= 200,
+            "rules {} vs independent rules block {}",
+            p.rules_chars,
+            alone
+        );
+        // Context breakdown is a subset of the context.
+        let c = &p.context;
+        assert!(c.identity_chars + c.memory_chars + c.project_notes_chars + c.pinned_chars <= p.context_chars);
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn test_2_parts_line_holds_no_content() {
+        let t = run_turn(SENTINEL);
+        // Non-vacuous: the sentinel really is in the turn.
+        assert!(t.system.contains(SENTINEL), "sentinel must reach the system message");
+        assert!(t.line.starts_with("[PROMPT-PARTS]") && field(&t.line, "context").is_some());
+        assert!(!t.line.contains(SENTINEL), "line leaks content: {:?}", t.line);
+        assert!(!t.line.contains("SOUL.md") && !t.line.contains(".md"), "line names a file: {:?}", t.line);
+        assert!(!t.line.contains('\n'), "line must be one line");
+        assert!(
+            t.line.chars().all(|c| c.is_ascii_alphanumeric() || " _=:,.()[]-".contains(c)),
+            "line holds something other than labels and numbers: {:?}",
+            t.line
+        );
+    }
+
+    fn measured_wire_tokens() -> usize {
+        let tools = crate::ai::tools::get_pane_tools_for_runtime("anthropic", false, true, false);
+        (tools_wire_chars(&tools) as f32 / ratio().chars_per_token).ceil() as usize
+    }
+
+    #[test]
+    fn test_3_native_tool_definitions_stay_under_the_wire_budget() {
+        let tokens = measured_wire_tokens();
+        assert!(tokens > 5_000, "sanity: wire measurement implausibly small ({})", tokens);
+        assert!(
+            tokens <= WIRE_TOOLS_TOKEN_BUDGET,
+            "native tool definitions (anthropic runtime with crew, OpenAI shape) are {} tokens, \
+             over the {}-token budget. Either raise it deliberately, or a tool grew.",
+            tokens,
+            WIRE_TOOLS_TOKEN_BUDGET
+        );
+    }
+
+    #[test]
+    fn test_4_wire_budget_check_trips_when_definitions_grow() {
+        let base = measured_wire_tokens();
+        assert!(base <= WIRE_TOOLS_TOKEN_BUDGET, "sanity: must start under budget");
+        let mut tools = crate::ai::tools::get_pane_tools_for_runtime("anthropic", false, true, false);
+        let pad = "x".repeat(((WIRE_TOOLS_TOKEN_BUDGET - base + 50) as f32 * 3.5).ceil() as usize);
+        tools[0].description.push_str(&pad);
+        let padded = (tools_wire_chars(&tools) as f32 / ratio().chars_per_token).ceil() as usize;
+        assert!(padded > WIRE_TOOLS_TOKEN_BUDGET, "padded definitions measured {}", padded);
+        assert!(!(padded <= WIRE_TOOLS_TOKEN_BUDGET));
     }
 }
