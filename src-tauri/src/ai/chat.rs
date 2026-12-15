@@ -24310,7 +24310,13 @@ mod tests_1030_prompt_parts {
                  id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, is_system INTEGER DEFAULT 0
              );
              CREATE TABLE notes (
-                 id TEXT PRIMARY KEY, project_id TEXT, folder_id TEXT, deleted_at TEXT
+                 id TEXT PRIMARY KEY, project_id TEXT, folder_id TEXT, deleted_at TEXT,
+                 title TEXT, file_path TEXT, body TEXT
+             );
+             CREATE TABLE note_context_pins (
+                 note_id TEXT PRIMARY KEY,
+                 pinned_at TEXT NOT NULL DEFAULT (datetime('now')),
+                 pinned_by TEXT NOT NULL DEFAULT 'user'
              );
              CREATE TABLE ai_memory (
                  id TEXT PRIMARY KEY, layer TEXT, project_id TEXT, fact TEXT, category TEXT,
@@ -24327,6 +24333,8 @@ mod tests_1030_prompt_parts {
         parts: PromptParts,
         system: String,
         tools: Vec<crate::ai::tools::ToolDef>,
+        base_prompt: String,
+        summary: String,
     }
 
     /// Builds one turn the way `ai_chat_stream` does: real context builder,
@@ -24350,8 +24358,20 @@ mod tests_1030_prompt_parts {
             rusqlite::params![format!("likes {}", text)],
         )
         .expect("seed memory");
+        // A project with one pinned note, so the project-notes block (the
+        // agent's soul, read for the project scope) and the pinned block both exist.
+        conn.execute("INSERT INTO projects (id, name) VALUES ('p1', 'Proj')", [])
+            .expect("seed project");
+        conn.execute(
+            "INSERT INTO notes (id, project_id, title, file_path, body) VALUES ('pin1', 'p1', 'Pinned title', 'pin1.md', ?1)",
+            rusqlite::params![format!("pinned body {}", text)],
+        )
+        .expect("seed pinned note");
+        conn.execute("INSERT INTO note_context_pins (note_id) VALUES ('pin1')", [])
+            .expect("seed pin");
         let context = Some(serde_json::json!({
             "currentView": "note_editor",
+            "projectId": "p1",
             "noteId": "n-1",
             "noteTitle": format!("Note {}", text),
         }));
@@ -24359,7 +24379,11 @@ mod tests_1030_prompt_parts {
             build_context_prompt_with_breakdown(&conn, &context, None);
 
         let tools = crate::ai::tools::get_pane_tools_for_runtime("anthropic", false, true, false);
-        let prompt = format!("You are an agent. {}", text);
+        let base_prompt = format!("You are an agent. {}", text);
+        let summary = format!("summary {}", text);
+        // Production appends the compaction summary to the system prompt before the
+        // system message is built (ai_chat_stream, "Previous Conversation Context").
+        let prompt = format!("{}\n\n## Previous Conversation Context\n{}\n", base_prompt, summary);
         let connections = format!("\n\n## Connections\n- {} (3 tools)\n", text);
         let effective = format!("{}{}", prompt, connections);
         let messages = build_messages_with_context(&effective, &[], &db_context, is_workshop, &tools);
@@ -24370,7 +24394,6 @@ mod tests_1030_prompt_parts {
             .content
             .clone();
         let daily = format!("daily {}", text);
-        let summary = format!("summary {}", text);
         let parts = compute_prompt_parts(
             &prompt,
             &daily,
@@ -24382,7 +24405,7 @@ mod tests_1030_prompt_parts {
             Some(&summary),
         );
         let line = format_prompt_parts_line(&parts, ratio());
-        Turn { line, parts, system, tools }
+        Turn { line, parts, system, tools, base_prompt, summary }
     }
 
     /// Reads `name=NUMBER` out of the line.
@@ -24400,7 +24423,7 @@ mod tests_1030_prompt_parts {
         assert!(t.line.starts_with("[PROMPT-PARTS]"), "line: {:?}", t.line);
         for name in [
             "prompt", "rules", "tools_section", "context", "connections", "tools_wire",
-            "identity", "memory",
+            "identity", "memory", "project_notes", "pinned", "summary",
         ] {
             let v = field(&t.line, name)
                 .unwrap_or_else(|| panic!("field {} missing from line {:?}", name, t.line));
@@ -24413,8 +24436,17 @@ mod tests_1030_prompt_parts {
         // The parts add up to the real system message, and the rules figure is
         // checked against an independent build of the rules block alone.
         let p = &t.parts;
+        // No part is counted twice: the summary is its own part, and the
+        // per-agent prompt is the prompt without it.
+        assert_eq!(p.prompt_chars, t.base_prompt.chars().count(), "prompt must exclude the summary");
+        assert!(p.summary_chars >= t.summary.chars().count(), "summary part must hold the summary");
         assert_eq!(
-            p.prompt_chars + p.connections_chars + p.rules_chars + p.tools_section_chars + p.context_chars,
+            p.prompt_chars
+                + p.summary_chars
+                + p.connections_chars
+                + p.rules_chars
+                + p.tools_section_chars
+                + p.context_chars,
             p.system_chars
         );
         assert_eq!(p.system_chars, t.system.chars().count());
@@ -24476,6 +24508,5 @@ mod tests_1030_prompt_parts {
         tools[0].description.push_str(&pad);
         let padded = (tools_wire_chars(&tools) as f32 / ratio().chars_per_token).ceil() as usize;
         assert!(padded > WIRE_TOOLS_TOKEN_BUDGET, "padded definitions measured {}", padded);
-        assert!(!(padded <= WIRE_TOOLS_TOKEN_BUDGET));
     }
 }
