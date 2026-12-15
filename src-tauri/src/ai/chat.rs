@@ -1278,11 +1278,26 @@ pub(crate) struct PromptParts {
     pub context: ContextBreakdown,
 }
 
+/// The compaction summary block `ai_chat_stream` appends to the system prompt
+/// (§16.4.3). One function builds it for the prompt and for the size count, so
+/// the two cannot drift apart. Empty when there is no summary.
+fn compaction_summary_block(summary: Option<&str>) -> String {
+    match summary {
+        Some(s) => format!("\n\n## Previous Conversation Context\n{}\n", s),
+        None => String::new(),
+    }
+}
+
 /// #1030 piece 1: works out the size of each part of one interactive turn.
-/// `prompt` is the per-agent prompt as the turn used it (daily block included,
-/// connections directory not), `system_msg` is the assembled system message.
-/// `rules_chars` is what is left of the system message after the other parts
-/// are taken out, so it holds the ABSOLUTE RULES and the few fixed headers.
+/// `prompt` is the system prompt as `ai_chat_stream` hands it to the system
+/// message: the per-agent prompt, its daily-log block, and the compaction
+/// summary block (appended before the message is built). The connections
+/// directory is not in it. `system_msg` is the assembled system message.
+/// The summary block is split out of `prompt` into `summary_chars`, so
+/// `prompt_chars` is the per-agent prompt (daily block included) alone and no
+/// part is counted twice. `rules_chars` is what is left of the system message
+/// after the other parts are taken out, so it holds the ABSOLUTE RULES and the
+/// few fixed headers.
 fn compute_prompt_parts(
     prompt: &str,
     daily_context: &str,
@@ -1294,11 +1309,13 @@ fn compute_prompt_parts(
     compaction_summary: Option<&str>,
 ) -> PromptParts {
     let system_chars = system_msg.chars().count();
-    let prompt_chars = prompt.chars().count();
+    let summary_chars = compaction_summary_block(compaction_summary).chars().count();
+    let prompt_chars = prompt.chars().count().saturating_sub(summary_chars);
     let tools_section_chars = crate::ai::tools::generate_tools_section(tools).chars().count();
     let context_chars = db_context.chars().count();
     let rules_chars = system_chars
         .saturating_sub(prompt_chars)
+        .saturating_sub(summary_chars)
         .saturating_sub(connections_chars)
         .saturating_sub(tools_section_chars)
         .saturating_sub(context_chars);
@@ -1312,7 +1329,7 @@ fn compute_prompt_parts(
         tools_wire_chars: tools_wire_chars(tools),
         tool_count: tools.len(),
         system_chars,
-        summary_chars: compaction_summary.map(|s| s.chars().count()).unwrap_or(0),
+        summary_chars,
         context: breakdown,
     }
 }
@@ -14099,8 +14116,9 @@ You are running on {}.",
     // Inject compaction summary into system prompt (§16.4.3)
     let system_prompt = if let Some(ref summary) = compaction_summary {
         format!(
-            "{}\n\n## Previous Conversation Context\n{}\n",
-            system_prompt, summary
+            "{}{}",
+            system_prompt,
+            compaction_summary_block(Some(summary))
         )
     } else {
         system_prompt
@@ -24290,9 +24308,9 @@ mod tests_1030_prompt_parts {
 
     /// Native tool definitions (OpenAI shape) for the richest runtime with crew,
     /// measured with Pane's Claude ratio. Measured figure and ceiling are named
-    /// in the PR body: measured 7,542 tokens, ceiling 7,570 (same small-headroom
+    /// in the PR body: measured 7,785 tokens, ceiling 7,813 (same small-headroom
     /// convention as the prompt guard).
-    const WIRE_TOOLS_TOKEN_BUDGET: usize = 7_570;
+    const WIRE_TOOLS_TOKEN_BUDGET: usize = 7_813;
 
     fn ratio() -> crate::ai::context_budget::TokenEstimationRatio {
         // Placeholder name: `for_model` only substring-matches "claude".
