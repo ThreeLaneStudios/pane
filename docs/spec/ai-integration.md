@@ -496,7 +496,7 @@ Always confirm destructive actions (delete, move) before executing.
 Use tools proactively when the user's intent is clear.
 ```
 
-**What the system message says about tools (#1030).** Every tool reaches the provider as a native definition: name, description, and the full parameter schema. For the API runtimes (`anthropic`, `openrouter`, `venice`, the constant `NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES`) the system message does not repeat them. Its "## Available Tools" section is the header and one intro line, and nothing when no tools are sent. For `ollama` and `openclaw` the section still lists every tool with its description and parameters, until their own live checks pass. The native tool list is the same for every runtime as before. *Code status:* the code does this. `generate_tools_prompt_section` picks the form from the resolved `tools` slice and the dispatching agent's runtime, and `build_messages_with_context_for_runtime` calls it. NOT BUILT: the same change for `ollama` and `openclaw`, and for job turns, which `prepare_job_dispatch` builds with `build_messages_with_context` and no runtime, so they keep the full section (#1030).
+**What the system message says about tools (#1030).** Every tool reaches the provider as a native definition: name, description, and the full parameter schema. For the API runtimes (`anthropic`, `openrouter`, `venice`, the constant `NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES`) the system message does not repeat them. Its "## Available Tools" section is the header and one intro line, and nothing when no tools are sent. For `openclaw` the section is also the header and one intro line. For `ollama` the section still lists every tool until its own live checks pass. The native tool list is the same for every runtime as before. *Code status:* the code does this for `anthropic`, `openrouter`, `venice`, and `openclaw`. `generate_tools_prompt_section` picks the form from the resolved `tools` slice and the dispatching agent's runtime, and `build_messages_with_context_for_runtime` calls it. NOT BUILT: the same change for `ollama`, and for job turns, which `prepare_job_dispatch` builds with `build_messages_with_context` and no runtime, so they keep the full section (#1030, #1041).
 
 ### 4.2.1 Privileged WebView rendering boundary
 > **Status:** BUILT (v0.68.50, #2144)
@@ -1678,8 +1678,8 @@ calls.
 > reaches the simple tier in the first place (two independent fixes for two independent
 > desyncs — neither alone closes both failure modes).
 >
-> **#1030 piece 2:** the prompt still reads only the resolved `tools` slice. For the three
-> API runtimes it now writes the header and intro line instead of the full list, and still
+> **#1030 pieces 2 and 3a:** the prompt still reads only the resolved `tools` slice. For the three
+> API runtimes and `openclaw` it now writes the header and intro line instead of the full list, and still
 > writes nothing for an empty slice, so the empty-slice rule above holds for every runtime.
 > *Code status:* the code does this (`generate_tools_prompt_section`).
 

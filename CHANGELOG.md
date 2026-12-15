@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Chats with OpenClaw agents now send each tool's description once instead of twice, so each message uses about 3,100 fewer tokens. Background jobs are not changed yet. (#1030)
+
 ## [1.0.101] - 2026-12-15
 
 - Chats on Anthropic, OpenRouter, and Venice now send each tool's description once instead of twice, so each message uses about 3,350 fewer tokens. Background jobs are not changed yet. (#1030)

@@ -1576,10 +1576,10 @@ const TOOLS_SECTION_INTRO: &str = "\n\n## Available Tools\n\nTools are called au
 
 /// #1030 piece 2: runtimes whose requests already carry every tool as a native
 /// definition that the provider honours, so the system message does not repeat
-/// the tools. Same shape as `WEB_TOOL_RUNTIME_ALLOWLIST`. Ollama and OpenClaw
-/// are not in it yet: they stay on the full section until their own live
-/// checks pass (piece 3).
-pub const NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES: [&str; 3] = ["anthropic", "openrouter", "venice"];
+/// the tools. Same shape as `WEB_TOOL_RUNTIME_ALLOWLIST`. `openclaw` joined it
+/// in piece 3a. Ollama is not in it yet: it stays on the full section until its
+/// own live checks pass (piece 3b).
+pub const NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES: [&str; 4] = ["anthropic", "openrouter", "venice", "openclaw"];
 
 /// #1030 piece 2: the tools part of the system message for one dispatch.
 ///
@@ -24956,8 +24956,9 @@ mod tests_1030_drop_tools_section {
     /// change to the shipped constant cannot move this pin with it.
     const INTRO_FROM_MAIN: &str = "\n\n## Available Tools\n\nTools are called automatically through the native API \u{2014} decide when to use them based on what the user asks.\n";
 
-    /// Runtimes that must stay on the full section until piece 3.
-    const NOT_YET_ALLOWLISTED: [&str; 2] = ["ollama", "openclaw"];
+    /// Runtimes that must stay on the full section: `ollama` until its own live
+    /// checks pass (piece 3b), and a runtime nobody has heard of.
+    const NOT_YET_ALLOWLISTED: [&str; 2] = ["ollama", "some-unknown-runtime"];
 
     /// One tool list per runtime, the way `ai_chat_stream` resolves it.
     fn tools_for(runtime: &str) -> Vec<ToolDef> {
@@ -24977,8 +24978,8 @@ mod tests_1030_drop_tools_section {
     }
 
     #[test]
-    fn allowlist_is_exactly_the_three_api_runtimes() {
-        assert_eq!(NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES, ["anthropic", "openrouter", "venice"]);
+    fn allowlist_is_exactly_the_three_api_runtimes_and_openclaw() {
+        assert_eq!(NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES.as_slice(), ["anthropic", "openrouter", "venice", "openclaw"].as_slice());
         for r in NOT_YET_ALLOWLISTED {
             assert!(!NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES.contains(&r), "{} must stay on the full section", r);
         }
@@ -24997,11 +24998,11 @@ mod tests_1030_drop_tools_section {
         }
     }
 
-    /// Test 2 at the generator: the stage is pinned. Ollama and OpenClaw still
-    /// get today's full section, and so does a runtime nobody has heard of.
+    /// Test 2 at the generator: the stage is pinned. Ollama still gets the full
+    /// section, and so does a runtime nobody has heard of.
     #[test]
     fn not_yet_allowlisted_runtimes_keep_the_full_section() {
-        for runtime in ["ollama", "openclaw", "some-unknown-runtime"] {
+        for runtime in NOT_YET_ALLOWLISTED {
             let tools = tools_for(runtime);
             let section = generate_tools_prompt_section(runtime, &tools);
             assert_eq!(section, generate_tools_section(&tools), "runtime={}", runtime);
