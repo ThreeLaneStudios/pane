@@ -24965,6 +24965,30 @@ mod tests_1030_drop_tools_section {
         }
     }
 
+    /// Rule 24 as `main` writes it, with the date and the time left to fill in.
+    /// Pinned in full, so a one-character edit to its fixed text fails.
+    const RULE_24_FIXED: &str = r#"24. DATES — Today's date is {date}, current local time is {time} (UTC offset included). Use this to reason about relative times ("in 20 minutes", "this evening", whether it's too late to ping someone). Due dates default to the future — never set a past date unless the user explicitly asks for one. If they say "set a due date" without specifying, ASK when it's due, don't guess."#;
+
+    /// Finding 4: the whole of rule 24, not only its first words, is `main`'s
+    /// text for every runtime. The date and the time are the only free parts.
+    #[test]
+    fn rule_24_text_is_byte_identical_to_main_for_every_runtime() {
+        let (p0, rest) = RULE_24_FIXED.split_once("{date}").expect("date slot");
+        let (p1, p2) = rest.split_once("{time}").expect("time slot");
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw"] {
+            let system = system_for(runtime, &tools_for(runtime), CONTEXT, false);
+            let at = system.rfind("24. DATES").expect("rule 24 present");
+            let rule = &system[at..];
+            let after_date = rule.strip_prefix(p0).expect("rule 24 opening changed");
+            let date_end = after_date.find(p1).expect("rule 24 middle changed");
+            let date = &after_date[..date_end];
+            assert!(date.len() == 10 && date.chars().all(|c| c.is_ascii_digit() || c == '-'), "date slot: {:?}", date);
+            let after_mid = &after_date[date_end + p1.len()..];
+            let time_end = after_mid.find(p2).expect("rule 24 ending changed");
+            assert_eq!(&after_mid[time_end..], p2, "runtime={}: text after rule 24's time changed", runtime);
+        }
+    }
+
     /// Rule 24 is still the last text of the system message after the change.
     #[test]
     fn rule_24_is_still_the_tail_for_an_api_runtime() {

@@ -8,7 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
-- Chats on Anthropic, OpenRouter, and Venice now send each tool's description once instead of twice, so each message uses about 3,350 fewer tokens. (#1030)
+- Chats on Anthropic, OpenRouter, and Venice now send each tool's description once instead of twice, so each message uses about 3,350 fewer tokens. Background jobs are not changed yet. (#1030)
+- AI Health: the Cache Prefix row now says whether Pane's own inputs changed, not whether the provider's cache hit. (#1030)
 - Chats: on Anthropic models, direct or through OpenRouter, Pane now reuses the cached start of the conversation when your messages are less than five minutes apart. Before, the clock inside Pane's instructions changed that start every minute, so every message paid to store it again and none paid the lower read price. (#1030)
 - internal: the request log now prints a hash of the exact start of each cached request, so a miss can be traced. (#1030)
 - Connections: the page no longer shows "Sign-in lasts until" when Pane can renew the sign-in by itself. The date was when a short-lived token ended, not when you would be signed out. (#1011)

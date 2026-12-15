@@ -301,3 +301,29 @@ describe("ADR-0070 Decision 2 (#3195 PR D) — T5: the Account & Sync tab is not
     expect(source).toMatch(/\{#if activeTab === 'account' && accountEnabled\}/);
   });
 });
+
+describe('#1030 Piece 2: the AI Health inputs row says what Pane compared, not what the provider cached (source-level)', () => {
+  const source = readFileSync(resolve(__dirname, 'Settings.svelte'), 'utf-8');
+  const rowStart = source.indexOf('budgetStats.cache_prefix_tokens');
+  const row = source.slice(source.lastIndexOf('<div class="health-row">', rowStart), source.indexOf('</div>', rowStart) + 6);
+
+  it('finds the row', () => {
+    expect(rowStart).toBeGreaterThan(0);
+    expect(row).toContain('health-label');
+  });
+
+  it('labels the row "Inputs", not "Cache Prefix"', () => {
+    expect(row).toContain('<span class="health-label"');
+    expect(row).toMatch(/health-label"[^>]*>Inputs</);
+    expect(row).not.toContain('Cache Prefix');
+  });
+
+  it('shows "unchanged" for the stable flag, not "stable"', () => {
+    expect(row).toContain('● unchanged');
+    expect(row).not.toContain('● stable');
+  });
+
+  it('explains in a tooltip that it does not report a provider cache hit', () => {
+    expect(row).toMatch(/title="[^"]*does not show whether the provider's cache hit[^"]*"/);
+  });
+});
