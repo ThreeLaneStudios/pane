@@ -1310,7 +1310,7 @@ fn compaction_summary_block(summary: Option<&str>) -> String {
 /// part is counted twice. `rules_chars` is what is left of the system message
 /// after the other parts are taken out, so it holds the ABSOLUTE RULES and the
 /// few fixed headers.
-fn compute_prompt_parts(
+pub(crate) fn compute_prompt_parts(
     prompt: &str,
     daily_context: &str,
     connections_chars: usize,
@@ -1349,10 +1349,25 @@ fn compute_prompt_parts(
     }
 }
 
+/// #3036 PR 3: the `[PROMPT-SIZE]` line for one system message. One builder, so
+/// the interactive turn and the job turn (#1041) print the same shape. Sizes
+/// only, never text.
+pub(crate) fn format_prompt_size_line(
+    system_content: &str,
+    ratio: crate::ai::context_budget::TokenEstimationRatio,
+) -> String {
+    format!(
+        "[PROMPT-SIZE] system_chars={} system_tokens_est={} (chars_per_token={})",
+        system_content.chars().count(),
+        ratio.estimate_tokens(system_content),
+        ratio.chars_per_token
+    )
+}
+
 /// #1030 piece 1: the `[PROMPT-PARTS]` line. Estimated tokens per part (Pane's
 /// own estimate, same ratio as `[PROMPT-SIZE]`), counts, and fixed role labels.
 /// Never any text.
-fn format_prompt_parts_line(
+pub(crate) fn format_prompt_parts_line(
     parts: &PromptParts,
     ratio: crate::ai::context_budget::TokenEstimationRatio,
 ) -> String {
@@ -14616,12 +14631,7 @@ You are running on {}.",
     // caching fix (PR 7, note_header reordering) landed.
     if let Some(system_msg) = full_messages.iter().find(|m| m.role == "system") {
         let ratio = crate::ai::context_budget::TokenEstimationRatio::for_model(&model);
-        eprintln!(
-            "[PROMPT-SIZE] system_chars={} system_tokens_est={} (chars_per_token={})",
-            system_msg.content.chars().count(),
-            ratio.estimate_tokens(&system_msg.content),
-            ratio.chars_per_token
-        );
+        eprintln!("{}", format_prompt_size_line(&system_msg.content, ratio));
         // #1030 piece 1: where those characters come from, by part. Sizes,
         // counts, and fixed role labels only, never text.
         let parts = compute_prompt_parts(
@@ -24682,6 +24692,16 @@ mod tests_1030_prompt_parts {
         assert_eq!(
             format_prompt_parts_line(&parts, ratio()),
             "[PROMPT-PARTS] prompt=200 rules=1000 tools_section=100 context=400 connections=10 tools_wire=2000 (est tokens, chars_per_token=3.5; daily=20 tools=4 identity=100 identity_files=2 identity_largest=soul identity_by_role=soul:60,identity:40 memory=30 project_notes=40 pinned=20 context_other=210 summary=0 system_total=1710)"
+        );
+    }
+
+    /// Test P3b (pin, #1041). The `[PROMPT-SIZE]` line keeps its exact shape.
+    #[test]
+    fn prompt_size_line_keeps_its_exact_shape_1041() {
+        let system = "x".repeat(350);
+        assert_eq!(
+            format_prompt_size_line(&system, ratio()),
+            "[PROMPT-SIZE] system_chars=350 system_tokens_est=100 (chars_per_token=3.5)"
         );
     }
 

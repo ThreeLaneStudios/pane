@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: job runs now log the size of each part of their prompt, the same line chat turns already log. Nothing the model sees changed. (#1041)
 - Background jobs on Anthropic, OpenRouter, Venice, and OpenClaw agents now send each tool's description once instead of twice, so each request in a job run uses about 3,000 fewer tokens. (#1041)
 - Chats with OpenClaw agents now send each tool's description once instead of twice, so each message uses about 3,100 fewer tokens. (#1030)
 

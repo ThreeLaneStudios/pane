@@ -7737,6 +7737,57 @@ pub(crate) fn allowed_since_last_run_note(names: &[String]) -> Option<String> {
 const JOB_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane started it from a saved job, so the last message is that job's saved brief, not a message typed in chat just now.";
 const WAKE_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane started it because one or more jobs from this chat finished. The last message holds their results, not a message typed in chat.";
 
+/// #1041: the fixed label a job's kind prints under. A kind outside the known
+/// five prints as `other`, so no stored text can reach a log line.
+fn job_kind_log_label(kind: &str) -> &'static str {
+    match kind {
+        "once" => "once",
+        "recurring" => "recurring",
+        "heartbeat" => "heartbeat",
+        "spawn" => "spawn",
+        "wake" => "wake",
+        _ => "other",
+    }
+}
+
+/// #1041: the lines a job turn prints about its own system message: a fixed
+/// `[JOB-PROMPT]` label line, then the `[PROMPT-SIZE]` and `[PROMPT-PARTS]`
+/// lines built by the same functions `ai_chat_stream` uses. `prompt` is the
+/// agent prompt and run statement without the connections directory, whose size
+/// is `connections_chars` and is its own part. `runtime` is the key the builder got, empty for a
+/// smart-routed turn. Sizes and fixed labels only, never text.
+fn job_prompt_log_lines(
+    kind: &str,
+    runtime: &str,
+    prompt: &str,
+    connections_chars: usize,
+    system_content: &str,
+    tools: &[ToolDef],
+    model: &str,
+) -> Vec<String> {
+    let ratio = crate::ai::context_budget::TokenEstimationRatio::for_model(model);
+    let parts = crate::ai::chat::compute_prompt_parts(
+        prompt,
+        "",
+        connections_chars,
+        system_content,
+        "",
+        tools,
+        runtime,
+        crate::ai::chat::ContextBreakdown::default(),
+        None,
+    );
+    vec![
+        format!(
+            "[JOB-PROMPT] kind={} runtime={}",
+            job_kind_log_label(kind),
+            if runtime.is_empty() { "none" } else { runtime }
+        ),
+        crate::ai::chat::format_prompt_size_line(system_content, ratio),
+        crate::ai::chat::format_prompt_parts_line(&parts, ratio),
+    ]
+}
+
 /// #940: the one place the statement is chosen. It depends on the job's kind
 /// only, never on the brief or any other text. It travels in the system
 /// message, which `apply_budget` pins at the front (#989), so the statement
@@ -7911,6 +7962,11 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
     }
 
     let mut system_prompt = default_system_prompt();
+    // #1041: for the `[PROMPT-PARTS]` line, the same prompt without the
+    // connections directory (its own part), and the directory's size. Built
+    // beside `system_prompt` from the same pieces, so the model sees no change.
+    let agent_prompt = system_prompt.clone();
+    let mut connections_chars = 0usize;
     // §41.6, §2.3 of Reed's PR 2 scope audit — mirrors `ai_chat_stream`'s
     // identical append (`chat.rs`): the connections directory, so a job
     // turn gets the same "what's connected" awareness an interactive turn
@@ -7919,6 +7975,7 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
         let conn = db.lock().map_err(|e| format!("prepare_job_dispatch lock (directory): {}", e))?;
         let directory = crate::ai::tools::generate_connections_directory(&conn);
         if !directory.is_empty() {
+            connections_chars = directory.chars().count();
             system_prompt.push_str(&directory);
         }
     }
@@ -7926,6 +7983,7 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
     // only: never stored as a chat row, never drawn, never in the brief.
     system_prompt.push_str("\n\n");
     system_prompt.push_str(job_run_statement(&job.kind));
+    let prompt_without_directory = format!("{}\n\n{}", agent_prompt, job_run_statement(&job.kind));
     // Brief stays LAST — same position a freshly-typed user message
     // occupies interactively (design note carried from the cleanup-sprint
     // audit, §36.4.5).
@@ -7983,6 +8041,28 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
     let prompt_runtime = if resolution.provider_override.is_none() { dispatch_cfg.runtime_type.as_str() } else { "" };
     let full_messages =
         build_messages_with_context_for_runtime(&system_prompt, &turn_messages, "", false, &tools, prompt_runtime);
+
+    // #1041: the same size lines a chat turn prints, for this job turn's system
+    // message. The `prompt` part leaves out the connections directory, which is
+    // its own part: its size is subtracted from the one string the builder got.
+    let prompt_log_lines = match full_messages.iter().find(|m| m.role == "system") {
+        Some(system_msg) => {
+            let lines = job_prompt_log_lines(
+                &job.kind,
+                prompt_runtime,
+                &prompt_without_directory,
+                connections_chars,
+                &system_msg.content,
+                &tools,
+                &resolved_model,
+            );
+            for line in &lines {
+                eprintln!("{}", line);
+            }
+            lines
+        }
+        None => Vec::new(),
+    };
 
     // C17b (§36.4.5, #3120 PR 1 — mandatory together with C17a, never landed
     // separately: adding real history without a budget pass is a regression
@@ -8090,7 +8170,7 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
         full_messages,
         tools,
         own_turn_session_id: job.session_id.clone(),
-        prompt_log_lines: Vec::new(),
+        prompt_log_lines,
     })
 }
 
@@ -17878,6 +17958,17 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             );
         }
         assert!(line_starting_1041(&prep, "[PROMPT-PARTS]").contains("connections="));
+    }
+
+    /// Test P5. A kind the scheduler does not know prints as `other`, so no
+    /// stored text can reach a log line; the five known kinds print as they are.
+    #[test]
+    fn job_kind_log_label_never_echoes_unknown_text_1041() {
+        for kind in ["once", "recurring", "heartbeat", "spawn", "wake"] {
+            assert_eq!(job_kind_log_label(kind), kind);
+        }
+        assert_eq!(job_kind_log_label(SENTINEL_1041), "other");
+        assert_eq!(job_kind_log_label(""), "other");
     }
 
     /// Test P4. A smart-routed job names no runtime in the `[JOB-PROMPT]` line,
