@@ -951,11 +951,11 @@ CREATE VIRTUAL TABLE chat_archive_fts USING fts5(
 
 #### 5.14.3 Search Architecture
 
-> **Status:** BUILT (v0.63.0, #678, changed by #1002): `search_memory` searches the archive FTS index on every call. Context snippets PENDING.
+> **Status:** BUILT (v0.63.0, #678, changed by #1002): `search_memory` searches the archive FTS index on every call. Context snippets BUILT as a separate tool, `read_chat_context`, not inline in the search result (this differs from the inline wording under "Transcript snippet format" below).
 
 > **Note (#1679):** `search_memory` note results include the note UUID as `[{uuid}] {title}` (matching `search_notes` format) so the AI can chain directly to `read_note` without a separate lookup.
 
-**One-tier search:** `search_memory` always searches everything: active messages, archived messages, all facts, and all notes. The agent does not choose a depth, and the archive is never gated behind an argument. *Code status:* `execute_search_memory` (`tools.rs`) runs the `chat_archive_fts` pass on every call. A `deep` argument from an older prompt or another runtime is accepted and ignored, and the tool definition no longer shows it to the model. Archive hits are labelled `[archive/<role> @<created_at>]`, live hits `[chat/<role> @<created_at>]`. `read_project_chat` (`execute_read_project_chat`) reads the live rows first and, when fewer than `limit` were found, fills the rest from `chat_archive` for the same project, newest first, shown in time order and labelled `[archive/<role>]`.
+**One-tier search:** `search_memory` always searches everything: active messages, archived messages, all facts, and all notes. The agent does not choose a depth, and the archive is never gated behind an argument. *Code status:* `execute_search_memory` (`tools.rs`) runs the `chat_archive_fts` pass on every call. A `deep` argument from an older prompt or another runtime is accepted and ignored, and the tool definition no longer shows it to the model. Every chat and archive hit line is built by one function (`memory_message_result`) and reads `[chat/<role> @<created_at> id=<message id> chat=<chat id>]` or `[archive/...]` with the same fields, so a hit can be opened with `read_chat_context`. `search_memory` takes an optional `scope`: `all` (default) or `this_chat`, which searches only the chat in the call's `context` key `sessionId` (chat and archive hits of that chat only; notes and facts are not searched). With no current chat, `this_chat` answers `No current chat to search.` and never falls back to `all`; any other `scope` value is an error. `read_project_chat` (`execute_read_project_chat`) reads the live rows first and, when fewer than `limit` were found, fills the rest from `chat_archive` for the same project, newest first, shown in time order and labelled `[archive/<role>]`.
 
 ```
 search_memory({ query: "float therapy business" })
@@ -963,6 +963,8 @@ search_memory({ query: "float therapy business" })
 ```
 
 **Transcript snippet format:** When search returns a transcript match, it includes surrounding context (2 messages before and after the match) so the AI can understand the conversation flow, not just an isolated message.
+
+*Code status (#1002):* the surrounding messages come from the separate read tool `read_chat_context(message_id, before, after)` (`execute_read_chat_context`), not from the search result. It finds the message in `chat_messages_local`, else in `chat_archive`, and returns up to `before` earlier and `after` later messages of the same `thread_id`, across both tables, oldest first, with the asked-for message marked. Defaults are 2 and 2, at most 10 each (larger values are clamped), and each message is cut at 500 characters with a marker. Live rows that are `synthetic`, `continued`, or consent cards are skipped (archive rows carry no such flags). An unknown id returns `No message with that id.`. Like `search_memory`, it does not look at a chat's project or hidden state.
 
 #### 5.14.4 AI Access to History
 
