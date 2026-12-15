@@ -7711,6 +7711,10 @@ struct JobDispatchPrep<R: tauri::Runtime> {
     full_messages: Vec<ChatMessage>,
     tools: Vec<ToolDef>,
     own_turn_session_id: String,
+    /// #1041: the prompt-size lines this turn printed, kept so a test can read
+    /// exactly what was logged. Sizes and fixed labels only.
+    #[allow(dead_code)]
+    prompt_log_lines: Vec<String>,
 }
 
 /// #937: the model-only line added to a re-run's last message after the user
@@ -8086,6 +8090,7 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
         full_messages,
         tools,
         own_turn_session_id: job.session_id.clone(),
+        prompt_log_lines: Vec::new(),
     })
 }
 
@@ -17756,6 +17761,157 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert!(tail.trim_start().starts_with("24. DATES"), "tail: {:?}", tail);
         assert!(!head.contains("24. DATES") && head.contains("## Available Tools"));
         assert!(system.ends_with(tail));
+    }
+
+    // ─── #1041 piece 2: the job turn logs its own prompt sizes ──────────────
+
+    const SENTINEL_1041: &str = "ZQXJOBSENTINEL1041ZQX";
+
+    /// Reads `name=NUMBER` out of a log line.
+    fn line_field_1041(line: &str, name: &str) -> Option<usize> {
+        let key = format!(" {}=", name);
+        let start = line.find(&key)? + key.len();
+        let digits: String = line[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    }
+
+    fn line_starting_1041<'a>(prep: &'a JobDispatchPrep<tauri::test::MockRuntime>, tag: &str) -> &'a str {
+        let hits: Vec<&String> = prep.prompt_log_lines.iter().filter(|l| l.starts_with(tag)).collect();
+        assert_eq!(hits.len(), 1, "exactly one {} line expected, got {:?}", tag, prep.prompt_log_lines);
+        hits[0].as_str()
+    }
+
+    /// Estimated tokens for `chars`, the way the line does it.
+    fn est_1041(chars: usize, model: &str) -> usize {
+        let ratio = crate::ai::context_budget::TokenEstimationRatio::for_model(model);
+        (chars as f32 / ratio.chars_per_token).ceil() as usize
+    }
+
+    /// Test P1 (red on the old code: no line is printed). A real job turn
+    /// prints the `[PROMPT-SIZE]`, `[PROMPT-PARTS]`, and `[JOB-PROMPT]` lines.
+    /// `tools_section` is the intro size on anthropic and the full section size
+    /// on ollama; `system_total` is the system message's estimate; the prompt
+    /// part excludes the connections directory, which is its own part.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn job_turn_prints_prompt_parts_that_match_the_system_message_1041() {
+        let _kc = KeychainGuard::set();
+        store_keys_1041();
+        for (runtime, kind) in [("anthropic", "once"), ("ollama", "once"), ("openrouter", "wake")] {
+            let conn = make_conn();
+            let job = claim_for_runtime_1041(&conn, runtime, kind, false);
+            seed_connection_937(&conn, "c-1041", "Plain Service");
+            let (prep, _db) = prepare_937(conn, &job).await;
+            let ctx = format!("runtime={} kind={}", runtime, kind);
+            let system = &prep.full_messages[0].content;
+            let sys_tokens = est_1041(system.chars().count(), &prep.model);
+
+            let size = line_starting_1041(&prep, "[PROMPT-SIZE]");
+            assert_eq!(line_field_1041(size, "system_chars"), Some(system.chars().count()), "{}: {}", ctx, size);
+            assert_eq!(line_field_1041(size, "system_tokens_est"), Some(sys_tokens), "{}: {}", ctx, size);
+
+            let parts = line_starting_1041(&prep, "[PROMPT-PARTS]");
+            assert_eq!(line_field_1041(parts, "system_total"), Some(sys_tokens), "{}: {}", ctx, parts);
+            let section = crate::ai::tools::generate_tools_prompt_section(runtime, &prep.tools);
+            assert_eq!(
+                line_field_1041(parts, "tools_section"),
+                Some(est_1041(section.chars().count(), &prep.model)),
+                "{}: {}",
+                ctx,
+                parts
+            );
+            let full = crate::ai::tools::generate_tools_section(&prep.tools);
+            if runtime == "ollama" {
+                assert_eq!(section, full, "{}", ctx);
+            } else {
+                assert!(section.chars().count() < full.chars().count() / 10, "{}", ctx);
+            }
+            assert_eq!(line_field_1041(parts, "tools"), Some(prep.tools.len()), "{}: {}", ctx, parts);
+            assert!(line_field_1041(parts, "tools_wire").unwrap_or(0) > 0, "{}: {}", ctx, parts);
+            assert!(line_field_1041(parts, "connections").unwrap_or(0) > 0, "{}: {}", ctx, parts);
+            assert!(line_field_1041(parts, "rules").unwrap_or(0) > 0, "{}: {}", ctx, parts);
+            // The prompt part is the agent prompt and the run statement, with the
+            // connections directory taken out of it.
+            let statement = if kind == "wake" { WAKE_STATEMENT_940 } else { STATEMENT_940 };
+            let prompt_chars = default_system_prompt().chars().count() + 2 + statement.chars().count();
+            assert_eq!(line_field_1041(parts, "prompt"), Some(est_1041(prompt_chars, &prep.model)), "{}: {}", ctx, parts);
+            // The parts add up to the total, within one token of rounding each.
+            let sum: usize = ["prompt", "rules", "tools_section", "context", "connections"]
+                .iter()
+                .map(|n| line_field_1041(parts, n).unwrap())
+                .sum();
+            assert!(sum.abs_diff(sys_tokens) <= 5, "{}: parts sum {} vs total {}: {}", ctx, sum, sys_tokens, parts);
+
+            let job_line = line_starting_1041(&prep, "[JOB-PROMPT]");
+            assert_eq!(job_line, format!("[JOB-PROMPT] kind={} runtime={}", kind, runtime), "{}", ctx);
+        }
+    }
+
+    /// Test P2 (red on the old code: no line, so the content checks have
+    /// nothing to hold). The lines hold no brief, no connection name, no file
+    /// name: labels and numbers only. Non-vacuous: the sentinels are really in
+    /// the system message and the brief.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn job_prompt_lines_hold_no_text_1041() {
+        let _kc = KeychainGuard::set();
+        store_keys_1041();
+        let conn = make_conn();
+        let agent = seed_runtime_agent_1041(&conn, "anthropic");
+        let origin = create_session_internal(&conn, "workspace", &agent, "user", true, None).unwrap().id;
+        let brief = format!("brief {}", SENTINEL_1041);
+        let job_id = create_job_with_brief_940(&conn, "once", None, &brief, &agent, Some(&origin));
+        let job = claim_810(&conn, &job_id);
+        seed_connection_937(&conn, "c-1041", &format!("Service {}", SENTINEL_1041));
+        let (prep, _db) = prepare_937(conn, &job).await;
+        assert!(prep.full_messages[0].content.contains(SENTINEL_1041), "the connection name must reach the system message");
+        assert!(last_text_937(&prep).contains(SENTINEL_1041), "the brief must reach the turn");
+        assert!(!prep.prompt_log_lines.is_empty(), "the turn must print lines");
+        for line in &prep.prompt_log_lines {
+            assert!(!line.contains(SENTINEL_1041), "line leaks content: {:?}", line);
+            assert!(!line.contains('\n'), "line must be one line: {:?}", line);
+            assert!(!line.contains(".md") && !line.contains("sk-"), "line names a file or key: {:?}", line);
+            assert!(
+                line.chars().all(|c| c.is_ascii_alphanumeric() || " _=:;,.()[]-".contains(c)),
+                "line holds something other than labels and numbers: {:?}",
+                line
+            );
+        }
+        assert!(line_starting_1041(&prep, "[PROMPT-PARTS]").contains("connections="));
+    }
+
+    /// Test P4. A smart-routed job names no runtime in the `[JOB-PROMPT]` line,
+    /// and its `tools_section` is the full section, as the prompt is.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn smart_routed_job_logs_no_runtime_and_the_full_section_1041() {
+        let _kc = KeychainGuard::set();
+        crate::keychain::store_password("ai_anthropic_key", "sk-anthropic-primary-1041").expect("mock keychain store");
+        let mut server = mockito::Server::new_async().await;
+        let _classifier = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_body(r#"{"message":{"content":"YES"}}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let conn = make_conn();
+        seed_agent(&conn, "p4-1041-agent", "anthropic", None);
+        crate::database::set_ai_setting(&conn, "internal_provider", "ollama").unwrap();
+        crate::database::set_ai_setting(&conn, "internal_endpoint", &server.url()).unwrap();
+        crate::database::set_ai_setting(&conn, "simple_tier_model", "test-simple-model").unwrap();
+        let sid = seed_job_session(&conn, "p4-1041-agent", "schedule");
+        seed_job_row(&conn, "job-p4-1041", "once", "p4-1041-agent", &sid, None, "2020-01-01 00:00:00", 0);
+        conn.execute("UPDATE agent_jobs SET brief = 'Whats 2 plus 2' WHERE id = 'job-p4-1041'", []).unwrap();
+        let claimed = claimed_job_from_row(load_claimed_job_row(&conn, "job-p4-1041").unwrap());
+        let app = tauri::test::mock_app();
+        let db = Arc::new(Mutex::new(DbConn::new(conn)));
+        let prep = prepare_job_dispatch(&db, &app.handle(), &claimed).await.expect("prepare_job_dispatch must succeed");
+        assert!(matches!(prep.provider_for_streaming, AiProvider::Ollama { .. }));
+        assert_eq!(line_starting_1041(&prep, "[JOB-PROMPT]"), "[JOB-PROMPT] kind=once runtime=none");
+        let full = crate::ai::tools::generate_tools_section(&prep.tools);
+        let parts = line_starting_1041(&prep, "[PROMPT-PARTS]");
+        assert_eq!(line_field_1041(parts, "tools_section"), Some(est_1041(full.chars().count(), &prep.model)), "{}", parts);
     }
 }
 
