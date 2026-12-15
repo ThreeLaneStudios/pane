@@ -84,7 +84,10 @@ pub(crate) const SYSTEM_CACHE_TAIL_OPENING: &str = "\n\n24. DATES \u{2014} Today
 /// so a note that quotes the same words cannot move the split. No match gives
 /// the whole text and `None`. `head` plus `tail` is always the input, byte for byte.
 pub(crate) fn split_system_cache_tail(content: &str) -> (&str, Option<&str>) {
-    (content, None)
+    match content.rfind(SYSTEM_CACHE_TAIL_OPENING) {
+        Some(at) => (&content[..at], Some(&content[at..])),
+        None => (content, None),
+    }
 }
 
 /// #1030: the system message as text parts, cache marker on the first part only.
@@ -104,8 +107,37 @@ pub(crate) fn system_text_blocks(content: &str) -> Vec<Value> {
 
 /// #1030: the `[CACHE-PREFIX]` request log line. Hashes and byte counts only.
 /// `None` when the system content is not a list of text parts (Venice, Ollama).
-pub(crate) fn cache_prefix_log_line(_tools: Option<&Value>, _system: &Value) -> Option<String> {
-    None
+pub(crate) fn cache_prefix_log_line(tools: Option<&Value>, system: &Value) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let parts = system.as_array()?;
+    let head = parts.first()?["text"].as_str()?;
+    let tail_bytes = parts.get(1).and_then(|p| p["text"].as_str()).map_or(0, str::len);
+    let hash_of = |bytes: &[u8]| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    };
+    let tools_hash = match tools {
+        Some(t) => hash_of(t.to_string().as_bytes()),
+        None => "none".to_string(),
+    };
+    Some(format!(
+        "[CACHE-PREFIX] tools_hash={} head_hash={} head_bytes={} tail_bytes={}",
+        tools_hash,
+        hash_of(head.as_bytes()),
+        head.len(),
+        tail_bytes
+    ))
+}
+
+/// #1030: prints the `[CACHE-PREFIX]` line for a request about to be sent. Two
+/// turns with the same `head_hash` and a `[CACHE]` read tell whether the
+/// provider matched the start. Nothing is printed for a plain-string system
+/// message (Venice).
+pub(crate) fn log_cache_prefix(tools: Option<&Value>, system: &Value) {
+    if let Some(line) = cache_prefix_log_line(tools, system) {
+        eprintln!("{}", line);
+    }
 }
 
 /// #3081: Anthropic-style `cache_control` prompt-caching markers, applied to the
@@ -611,6 +643,8 @@ impl OpenRouterProvider {
             body["tools"] = formatted_tools;
             body["tool_choice"] = json!("auto");
         }
+        // #1030: hashes and byte counts of the cached start, no text.
+        log_cache_prefix(body.get("tools"), &body["messages"][0]["content"]);
 
         // ADR-0065 D2: Venice-only body injection. Exactly one field — no
         // `enable_web_search`, `enable_web_scraping`, `character_slug`, etc.
@@ -1066,6 +1100,8 @@ async fn stream_openrouter_inner<R: tauri::Runtime>(
         body["tools"] = json!(formatted_tools);
         body["tool_choice"] = json!("auto");
     }
+    // #1030: hashes and byte counts of the cached start, no text.
+    log_cache_prefix(body.get("tools"), &body["messages"][0]["content"]);
 
     // #512: base_url is Option<&str>; openrouter_api_base() now returns an
     // owned String (it may read PANE_TEST_OPENROUTER_BASE_URL at runtime, so

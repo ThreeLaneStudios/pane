@@ -1960,6 +1960,12 @@ fn build_context_prompt_with_breakdown(
 }
 
 
+/// #1030: rule 24, word for word, with the date and the time left to fill in.
+/// `build_messages_with_context_at` appends it as the last text of the system
+/// message. It opens with `openrouter::SYSTEM_CACHE_TAIL_OPENING` (minus the two
+/// leading newlines), which is how the request builders find it.
+const RULE_24_DATES: &str = r#"24. DATES — Today's date is {current_date}, current local time is {current_time} (UTC offset included). Use this to reason about relative times ("in 20 minutes", "this evening", whether it's too late to ping someone). Due dates default to the future — never set a past date unless the user explicitly asks for one. If they say "set a due date" without specifying, ASK when it's due, don't guess."#;
+
 /// Build full message list with system prompt + context
 ///
 /// #2309: `is_workshop` replaces the old `onboarding_active` (ai_settings.onboarding_completed)
@@ -2067,8 +2073,6 @@ For other system notes (Soul, Rules), use append_to_note normally when needed.
 23. TOOL PARAMETERS — When tools accept a project_id or note_id, you can pass either the name OR the UUID. The backend will resolve names to UUIDs automatically. You do NOT need to ask the user for UUIDs.
 
 
-24. DATES — Today's date is {current_date}, current local time is {current_time} (UTC offset included). Use this to reason about relative times ("in 20 minutes", "this evening", whether it's too late to ping someone). Due dates default to the future — never set a past date unless the user explicitly asks for one. If they say "set a due date" without specifying, ASK when it's due, don't guess.
-
 25. NOTES AND TASKS ARE THE SAME — every note is also a task, with status (cabinet, todo, in_progress, review, done). For "see all notes"/"list everything", call list_notes with no status filter. Don't distinguish "notes" from "tasks" — same entity.
 
 26. SEARCH TOOLS — search_notes finds notes by title/content; search_memory recalls facts, daily logs, and past conversations (it covers archived conversations too); list_daily_logs lists past logs by date instead of guessing formats in search_notes.
@@ -2093,10 +2097,6 @@ Use when they genuinely help readability — don't overuse. Only write ::status[
 Note: you can only see the OPEN note's content (currentView is "note_editor"). In a list view, ask the user to open the note first, or ask which one.
 
 "#);
-
-    // Inject current date and time into rules
-    system = system.replace("{current_date}", &current_date);
-    system = system.replace("{current_time}", &current_time);
 
     // #2309: Inject memory protection rule based on the backend-derived workshop check
     // (is_workshop_session, via build_context_prompt's return value) — NOT the old
@@ -2208,6 +2208,19 @@ Note: you can only see the OPEN note's content (currentView is "note_editor"). I
         }
         system.push_str(&rest_context);
     }
+
+    // #1030: rule 24 (the date and the local time) is the LAST text of the system
+    // message. The time changes every minute, and a provider's prompt cache only
+    // reads bytes that are identical from the start, so anything after the clock
+    // can never be read from the cache. Putting it last leaves everything before
+    // it byte-identical from turn to turn. The words are unchanged; only the
+    // position moved. `split_system_cache_tail` finds this paragraph by its opening.
+    system.push_str("\n\n");
+    system.push_str(
+        &RULE_24_DATES
+            .replace("{current_date}", &current_date)
+            .replace("{current_time}", &current_time),
+    );
 
     full_messages.push(ChatMessage {
         role: "system".to_string(),

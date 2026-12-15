@@ -148,11 +148,7 @@ impl AnthropicProvider {
         
         // §26 Prompt Caching: Convert system to content array with cache_control on last block
         if let Some(system) = system_msg {
-            body["system"] = json!([{
-                "type": "text",
-                "text": system,
-                "cache_control": { "type": "ephemeral" }
-            }]);
+            body["system"] = anthropic_system_blocks(&system);
         }
         
         let req = client
@@ -288,11 +284,7 @@ impl AnthropicProvider {
         
         // §26 Prompt Caching: Convert system to content array with cache_control on last block
         if let Some(system) = system_msg {
-            body["system"] = json!([{
-                "type": "text",
-                "text": system,
-                "cache_control": { "type": "ephemeral" }
-            }]);
+            body["system"] = anthropic_system_blocks(&system);
         }
         
         // Add tools if provided
@@ -302,6 +294,9 @@ impl AnthropicProvider {
             body["tools"] = formatted_tools;
             body["tool_choice"] = json!({"type": "auto"});
         }
+        
+        // #1030: hashes and byte counts of the cached start, no text.
+        super::openrouter::log_cache_prefix(body.get("tools"), &body["system"]);
         
         eprintln!("[ANTHROPIC] Request body: {}", serde_json::to_string_pretty(&body).unwrap_or_default());
         
@@ -485,12 +480,11 @@ pub async fn stream_anthropic<R: tauri::Runtime>(
     
     // §26 Prompt Caching: Convert system to content array with cache_control on last block
     if let Some(system) = system_msg {
-        body["system"] = json!([{
-            "type": "text",
-            "text": system,
-            "cache_control": { "type": "ephemeral" }
-        }]);
+        body["system"] = anthropic_system_blocks(&system);
     }
+    
+    // #1030: hashes and byte counts of the cached start, no text.
+    super::openrouter::log_cache_prefix(body.get("tools"), &body["system"]);
     
     // Fix 3: Log full body keys and tool count to stderr
     eprintln!("[ANTHROPIC-STREAM] Body keys: {:?}", body.as_object().map(|o| o.keys().collect::<Vec<_>>()));
@@ -1061,7 +1055,7 @@ mod tests_1030_system_blocks {
     #[test]
     fn all_three_request_sites_use_the_shared_builder() {
         let src = include_str!("anthropic.rs");
-        let production = &src[..src.find("#[cfg(test)]").expect("a test module")];
+        let production = &src[..src.find("\n#[cfg(test)]\n").expect("a test module")];
         let call = ["body[\"system\"] = anthropic_system_blocks", "("].concat();
         assert_eq!(production.matches(&call).count(), 3, "chat, chat_with_tools, and the stream");
         let inline = ["\"text\": ", "system,"].concat();
