@@ -198,8 +198,7 @@ describe('#897 chat keys off its session project, not the page', () => {
   it('(b) Home session on page A: no context.projectId key, deskProjectId is A, rows say workspace', async () => {
     await openSessionWithPageOnA('workspace');
     const context = await send('hello');
-    expect('projectId' in context && context.projectId !== undefined).toBe(false);
-    expect(context.projectId).not.toBe('workspace');
+    expect(Object.prototype.hasOwnProperty.call(context, 'projectId')).toBe(false);
     expect(context.deskProjectId).toBe(PROJ_A.id);
     const call = (apiMod.sendChatMessage as any).mock.calls.at(-1);
     expect(call[1]).toBe('workspace');
@@ -208,7 +207,7 @@ describe('#897 chat keys off its session project, not the page', () => {
   it('(c) a __recovered__ session acts as Home', async () => {
     await openSessionWithPageOnA('__recovered__');
     const context = await send('hello');
-    expect(context.projectId).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(context, 'projectId')).toBe(false);
     expect(context.deskProjectId).toBe(PROJ_A.id);
     const call = (apiMod.sendChatMessage as any).mock.calls.at(-1);
     expect(call[1]).toBe('workspace');
