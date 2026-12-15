@@ -2030,9 +2030,9 @@ pub(crate) fn build_messages_with_context_for_runtime(
 }
 
 /// The same as `build_messages_with_context_for_runtime` with no runtime named,
-/// so the tools always get the full section. Tests only: production always
-/// knows the runtime and calls the `_for_runtime` form.
-#[cfg(test)]
+/// so the tools always get the full section. `ai_chat_stream` calls the
+/// `_for_runtime` form. Job turns (`scheduler.rs`) still call this one, so they
+/// keep the full section until that call site passes its runtime (#1030).
 pub(crate) fn build_messages_with_context(
     system_prompt: &str,
     messages: &[ChatMessage],
