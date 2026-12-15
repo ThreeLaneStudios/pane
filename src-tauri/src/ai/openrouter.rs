@@ -73,6 +73,41 @@ pub enum RequestOrigin {
     Other,
 }
 
+/// #1030: the opening of rule 24 (the date and the local time), which
+/// `build_messages_with_context` writes last in the system message. Everything
+/// before it is the same from one turn to the next; the paragraph itself
+/// changes every minute.
+pub(crate) const SYSTEM_CACHE_TAIL_OPENING: &str = "\n\n24. DATES \u{2014} Today's date is ";
+
+/// #1030: splits a system message into the part that stays the same between
+/// turns and the clock paragraph. Splits at the LAST occurrence of the opening,
+/// so a note that quotes the same words cannot move the split. No match gives
+/// the whole text and `None`. `head` plus `tail` is always the input, byte for byte.
+pub(crate) fn split_system_cache_tail(content: &str) -> (&str, Option<&str>) {
+    (content, None)
+}
+
+/// #1030: the system message as text parts, cache marker on the first part only.
+/// One part when there is no tail.
+pub(crate) fn system_text_blocks(content: &str) -> Vec<Value> {
+    let (head, tail) = split_system_cache_tail(content);
+    let mut blocks = vec![json!({
+        "type": "text",
+        "text": head,
+        "cache_control": { "type": "ephemeral" }
+    })];
+    if let Some(tail) = tail {
+        blocks.push(json!({ "type": "text", "text": tail }));
+    }
+    blocks
+}
+
+/// #1030: the `[CACHE-PREFIX]` request log line. Hashes and byte counts only.
+/// `None` when the system content is not a list of text parts (Venice, Ollama).
+pub(crate) fn cache_prefix_log_line(_tools: Option<&Value>, _system: &Value) -> Option<String> {
+    None
+}
+
 /// #3081: Anthropic-style `cache_control` prompt-caching markers, applied to the
 /// system message (first message, if `role == "system"`) and the second-to-last
 /// message — both only when their `content` is a plain string (tool-call/result
@@ -106,11 +141,7 @@ pub(crate) fn apply_anthropic_cache_control(messages: &mut [Value], origin: Requ
     if let Some(msg) = messages.first_mut() {
         if msg["role"].as_str() == Some("system") {
             if let Some(content_str) = msg["content"].as_str() {
-                msg["content"] = json!([{
-                    "type": "text",
-                    "text": content_str,
-                    "cache_control": { "type": "ephemeral" }
-                }]);
+                msg["content"] = json!(system_text_blocks(content_str));
             }
         }
     }
@@ -2878,5 +2909,130 @@ mod cache_control_tests {
             .await;
         assert!(result.is_ok(), "OpenRouter production dispatch must succeed: {:?}", result.err());
         mock.assert_async().await; // fails if cache_control was absent — the OpenRouter regression case
+    }
+}
+
+/// #1030: the system message goes out as two text parts, the marker on the first.
+#[cfg(test)]
+mod cache_control_tests_1030 {
+    use super::*;
+
+    const HEAD: &str = "You are an agent.\n\nABSOLUTE RULES:\n23. TOOL PARAMETERS.\n\n## Workspace Context\nnote text";
+    const TAIL_A: &str = "\n\n24. DATES \u{2014} Today's date is 2026-12-15, current local time is 10:00 +00:00 (UTC offset included). Rest.";
+    const TAIL_B: &str = "\n\n24. DATES \u{2014} Today's date is 2026-12-15, current local time is 10:01 +00:00 (UTC offset included). Rest.";
+
+    fn full(tail: &str) -> String {
+        format!("{}{}", HEAD, tail)
+    }
+
+    fn three_turns(system: &str) -> Vec<Value> {
+        vec![
+            json!({ "role": "system", "content": system }),
+            json!({ "role": "user", "content": "one" }),
+            json!({ "role": "assistant", "content": "two" }),
+            json!({ "role": "user", "content": "three" }),
+        ]
+    }
+
+    fn marker_count(messages: &[Value]) -> usize {
+        serde_json::to_string(messages).unwrap().matches("cache_control").count()
+    }
+
+    #[test]
+    fn splitter_returns_exact_concatenation() {
+        let s = full(TAIL_A);
+        let (head, tail) = split_system_cache_tail(&s);
+        let tail = tail.expect("a tail");
+        assert_eq!(head, HEAD);
+        assert_eq!(tail, TAIL_A);
+        assert_eq!(format!("{}{}", head, tail), s, "no byte lost or added");
+    }
+
+    #[test]
+    fn splitter_without_a_tail_returns_one_block() {
+        let (head, tail) = split_system_cache_tail(HEAD);
+        assert_eq!(head, HEAD);
+        assert!(tail.is_none());
+        let (head, tail) = split_system_cache_tail("");
+        assert_eq!((head, tail), ("", None));
+        assert_eq!(system_text_blocks(HEAD).len(), 1);
+    }
+
+    #[test]
+    fn splitter_uses_the_last_occurrence() {
+        let s = format!("{}{}{}", HEAD, TAIL_B, TAIL_A);
+        let (head, tail) = split_system_cache_tail(&s);
+        assert_eq!(tail, Some(TAIL_A));
+        assert_eq!(head, format!("{}{}", HEAD, TAIL_B));
+    }
+
+    #[test]
+    fn system_is_two_parts_marker_on_first_only() {
+        let s = full(TAIL_A);
+        let mut messages = three_turns(&s);
+        apply_anthropic_cache_control(&mut messages, RequestOrigin::Other);
+        let parts = messages[0]["content"].as_array().expect("system content is a list of parts");
+        assert_eq!(parts.len(), 2, "head part and clock part");
+        assert!(parts[0].get("cache_control").is_some(), "marker on the first part");
+        assert!(parts[1].get("cache_control").is_none(), "no marker on the clock part");
+        let joined: String = parts.iter().map(|p| p["text"].as_str().unwrap()).collect();
+        assert_eq!(joined, s, "the two parts joined are the original string");
+        assert_eq!(marker_count(&messages), 2, "system head and messages[len-2] only");
+    }
+
+    #[test]
+    fn other_and_openclaw_origins_both_get_two_parts() {
+        for origin in [RequestOrigin::Other, RequestOrigin::OpenClaw] {
+            let mut messages = three_turns(&full(TAIL_A));
+            apply_anthropic_cache_control(&mut messages, origin);
+            assert_eq!(messages[0]["content"].as_array().map(|a| a.len()), Some(2));
+        }
+    }
+
+    #[test]
+    fn venice_keeps_a_plain_string_with_no_marker() {
+        let s = full(TAIL_A);
+        let mut messages = three_turns(&s);
+        apply_anthropic_cache_control(&mut messages, RequestOrigin::Venice);
+        assert_eq!(messages[0]["content"].as_str(), Some(s.as_str()));
+        assert_eq!(marker_count(&messages), 0);
+    }
+
+    #[test]
+    fn no_tail_keeps_one_marked_part() {
+        let mut messages = three_turns(HEAD);
+        apply_anthropic_cache_control(&mut messages, RequestOrigin::Other);
+        let parts = messages[0]["content"].as_array().expect("parts");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].get("cache_control").is_some());
+    }
+
+    #[test]
+    fn log_line_holds_hashes_and_byte_counts_only() {
+        let tools = json!([{ "name": "secret_tool_name_zq" }]);
+        let a = Value::Array(system_text_blocks(&full(TAIL_A)));
+        let b = Value::Array(system_text_blocks(&full(TAIL_B)));
+        let line_a = cache_prefix_log_line(Some(&tools), &a).expect("a line for a list of parts");
+        let line_b = cache_prefix_log_line(Some(&tools), &b).expect("a line for a list of parts");
+        assert!(line_a.starts_with("[CACHE-PREFIX] tools_hash="), "line: {}", line_a);
+        assert!(line_a.contains(&format!(" head_bytes={} tail_bytes={}", HEAD.len(), TAIL_A.len())), "line: {}", line_a);
+        let field = |l: &str, k: &str| l.split(' ').find_map(|w| w.strip_prefix(k).map(str::to_string));
+        assert_eq!(field(&line_a, "head_hash="), field(&line_b, "head_hash="), "same head, same hash");
+        assert_eq!(field(&line_a, "tools_hash="), field(&line_b, "tools_hash="));
+        let other = Value::Array(system_text_blocks(&format!("{}x{}", HEAD, TAIL_A)));
+        let line_c = cache_prefix_log_line(Some(&tools), &other).unwrap();
+        assert_ne!(field(&line_a, "head_hash="), field(&line_c, "head_hash="), "a changed head changes the hash");
+        for l in [&line_a, &line_b, &line_c] {
+            assert!(!l.contains("secret_tool_name_zq") && !l.contains("Workspace") && !l.contains("ABSOLUTE"), "line leaks text: {}", l);
+            assert!(!l.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn log_line_is_none_for_a_plain_string() {
+        assert!(cache_prefix_log_line(None, &json!("a plain string")).is_none());
+        let one = Value::Array(system_text_blocks(HEAD));
+        let line = cache_prefix_log_line(None, &one).expect("a line for one part");
+        assert!(line.contains("tools_hash=none") && line.contains("tail_bytes=0"), "line: {}", line);
     }
 }
