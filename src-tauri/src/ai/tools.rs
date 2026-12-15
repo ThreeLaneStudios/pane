@@ -2397,8 +2397,11 @@ mod connection_offering_tests_553 {
 // providers that don't emit structured tool calls).
 // ---------------------------------------------------------------------------
 use super::provider::*;
+// #1041: the runtime-unnamed builder exists in test builds only.
+#[cfg(test)]
+use super::chat::build_messages_with_context;
 use super::chat::{
-    check_external_content_taint, check_args_parsed, navigate_needs_fallback_result, build_messages_with_context,
+    check_external_content_taint, check_args_parsed, navigate_needs_fallback_result,
     generate_tool_patterns_from_registry, tool_bypass_patterns, classify_message_complexity,
     resolve_model_for_message, find_or_create_todays_daily_note, build_bare_project_navigate_action,
     build_show_view_navigate_action,
