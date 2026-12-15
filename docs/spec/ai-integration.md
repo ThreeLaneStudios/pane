@@ -4209,6 +4209,8 @@ line measures the actual string sent to the provider). Lets a before/after compa
 Reed, or Matt instrumenting a real session per §9A's original recommendation) be read
 directly off the logs without re-deriving anything.
 
+Right after it, `ai_chat_stream` logs one `[PROMPT-PARTS]` line with the estimated tokens of each part (prompt, rules, tools section, context, connections directory, native tool definitions) and, for the context, the identity files by fixed role, memory, project notes, and pinned notes; it holds sizes, counts, and fixed labels, never text. *Code status:* the code does this for interactive turns (`compute_prompt_parts` and `format_prompt_parts_line` in `chat.rs`); NOT BUILT: the same line on job turns (#1030). A second guard, `tests_1030_prompt_parts`, caps the native tool definitions the way `tests_3036_pr3_token_budget` caps the prompt.
+
 ---
 
 ## 27. Context Budget State
