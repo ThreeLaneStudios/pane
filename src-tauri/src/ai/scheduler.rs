@@ -17538,14 +17538,16 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         prepare_937(conn, &job).await.0
     }
 
-    /// Test 1 (red on the old code). On the three API runtimes a job turn's
-    /// system message carries the header and the intro once, and no tool text.
+    /// Test 1 (red on the old code). On the runtimes in
+    /// `NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES` (the three API runtimes and
+    /// `openclaw`) a job turn's system message carries the header and the intro
+    /// once, and no tool text.
     #[tokio::test]
     #[serial(keychain_override)]
     async fn job_turn_on_an_api_runtime_carries_the_intro_once_and_no_tool_text() {
         let _kc = KeychainGuard::set();
         store_keys_1041();
-        for runtime in ["anthropic", "openrouter", "venice"] {
+        for runtime in ["anthropic", "openrouter", "venice", "openclaw"] {
             for kind in ["once", "wake"] {
                 let prep = prep_for_runtime_1041(runtime, kind, false).await;
                 let system = &prep.full_messages[0];
@@ -17623,19 +17625,18 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         }
     }
 
-    /// Test 3 (pin, passes before and after). Ollama and OpenClaw job turns keep
-    /// the full section, byte for byte.
+    /// Test 3 (pin, passes before and after). An Ollama job turn keeps the full
+    /// section, byte for byte. `openclaw` is not here: it is in the allowlist and
+    /// gets the intro only (test 1).
     #[tokio::test]
     #[serial(keychain_override)]
-    async fn job_turn_on_ollama_and_openclaw_keeps_the_full_section() {
+    async fn job_turn_on_ollama_keeps_the_full_section() {
         let _kc = KeychainGuard::set();
         store_keys_1041();
-        for runtime in ["ollama", "openclaw"] {
-            let prep = prep_for_runtime_1041(runtime, "once", false).await;
-            let full = crate::ai::tools::generate_tools_section(&prep.tools);
-            assert!(prep.full_messages[0].content.contains(&full), "runtime={}: the full section is missing", runtime);
-            assert!(prep.full_messages[0].content.contains("Params:"), "runtime={}", runtime);
-        }
+        let prep = prep_for_runtime_1041("ollama", "once", false).await;
+        let full = crate::ai::tools::generate_tools_section(&prep.tools);
+        assert!(prep.full_messages[0].content.contains(&full), "ollama: the full section is missing");
+        assert!(prep.full_messages[0].content.contains("Params:"), "ollama");
     }
 
     /// Test 4 (pin). The prompt and the wire name the same tools, in order
@@ -17658,8 +17659,9 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
 
     /// Test 5 (pin). The wire tool list is the one `origin/main` sends, for
     /// five runtimes, with and without a crew. The literals are SHA-256 of
-    /// `serde_json::to_string(&prep.tools)`, taken from this test run on
-    /// `origin/main` (v1.0.101) before the call site changed.
+    /// `serde_json::to_string(&prep.tools)`, taken from this test run before the
+    /// call site changed. The prompt allowlist (#1049) does not touch the wire
+    /// tool list, so the literals did not change when `openclaw` joined it.
     #[tokio::test]
     #[serial(keychain_override)]
     async fn job_wire_tool_list_is_unchanged() {
