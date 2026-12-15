@@ -1576,10 +1576,10 @@ const TOOLS_SECTION_INTRO: &str = "\n\n## Available Tools\n\nTools are called au
 
 /// #1030 piece 2: runtimes whose requests already carry every tool as a native
 /// definition that the provider honours, so the system message does not repeat
-/// the tools. Same shape as `WEB_TOOL_RUNTIME_ALLOWLIST`. Ollama and OpenClaw
-/// are not in it yet: they stay on the full section until their own live
-/// checks pass (piece 3).
-pub const NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES: [&str; 3] = ["anthropic", "openrouter", "venice"];
+/// the tools. Same shape as `WEB_TOOL_RUNTIME_ALLOWLIST`. `openclaw` joined it
+/// in piece 3a. Ollama is not in it yet: it stays on the full section until its
+/// own live checks pass (piece 3b).
+pub const NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES: [&str; 4] = ["anthropic", "openrouter", "venice", "openclaw"];
 
 /// #1030 piece 2: the tools part of the system message for one dispatch.
 ///
