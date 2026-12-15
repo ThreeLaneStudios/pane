@@ -24979,7 +24979,7 @@ mod tests_1030_drop_tools_section {
 
     #[test]
     fn allowlist_is_exactly_the_three_api_runtimes_and_openclaw() {
-        assert_eq!(NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES, ["anthropic", "openrouter", "venice", "openclaw"]);
+        assert_eq!(NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES.as_slice(), ["anthropic", "openrouter", "venice", "openclaw"].as_slice());
         for r in NOT_YET_ALLOWLISTED {
             assert!(!NATIVE_TOOLS_ONLY_PROMPT_RUNTIMES.contains(&r), "{} must stay on the full section", r);
         }
