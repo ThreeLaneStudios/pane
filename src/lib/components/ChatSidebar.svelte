@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { chatSidebarOpen, activeChatThreadId, activeSessionOrigin, activeProject, activeNote, activeNotebook, projects, jobSessionBackTarget } from '$lib/stores/app';
+  import { chatSidebarOpen, activeChatThreadId, activeSessionOrigin, activeSessionProjectId, activeProject, activeNote, activeNotebook, projects, jobSessionBackTarget } from '$lib/stores/app';
   import { goToJobSessionBackTarget, shouldShowJobSessionBackButton } from '$lib/services/jobSessionBack';
   import { get } from 'svelte/store';
   import { canvasState } from '$lib/stores/canvas';
@@ -188,8 +188,17 @@
   }
 
   // Reactive current project ID
-  let currentProjectId = $derived($activeProject?.id);
-  let currentProjectName = $derived($activeProject?.name || 'General');
+  // #897 (§42.2, §42.9): the chat keys off the OPEN SESSION's project, not
+  // the page's. 'workspace', '__recovered__', empty, and null (not resolved
+  // yet) all mean Home. No fallback to $activeProject or the canvas project.
+  let currentProjectId = $derived(
+    $activeSessionProjectId && $activeSessionProjectId !== 'workspace' && $activeSessionProjectId !== '__recovered__'
+      ? $activeSessionProjectId
+      : undefined
+  );
+  let currentProjectName = $derived(
+    (currentProjectId ? $projects.find((p) => p.id === currentProjectId)?.name : undefined) || 'General'
+  );
   let isNavigating = $state(false);
 
   // D22 (#2649 family): Home never mounts SessionDropdownHeader (showHeader
@@ -225,7 +234,7 @@
   // so a session switch re-enters the loading state instead of carrying the
   // previous session's resolved-ness forward.
   let homeAgentsLoaded = $state(false);
-  let isHomeSurface = $derived(layoutMode === 'centered' && $activeProject === null);
+  let isHomeSurface = $derived(layoutMode === 'centered' && currentProjectId === undefined);
 
   // D22/#2643 root-cause fix: on real Home, $sessionStore.activeSession is
   // undefined when this effect first fires — nothing populates the session
@@ -633,6 +642,7 @@
       // #3155 C49b: mirror the resolved session's own origin — see
       // `activeSessionOrigin`'s own doc comment (`$lib/stores/app.ts`).
       $activeSessionOrigin = session.origin ?? null;
+      $activeSessionProjectId = session.project_id ?? null; // #897
       
       const endTime = Date.now();
       console.log('[NAV-DIAG] loadOrCreateThread END: projectId=' + (projectId || 'undefined') + ' → threadId=' + threadId + ' took ' + (endTime - startTime) + 'ms');
@@ -710,6 +720,7 @@
     // #3155 C49b: mirror the switched-to session's own origin — see
     // `activeSessionOrigin`'s own doc comment (`$lib/stores/app.ts`).
     $activeSessionOrigin = session.origin ?? null;
+    $activeSessionProjectId = session.project_id ?? null; // #897
     // §36.7 (#3050 PR 6): this is the ONE session-switch path that bypasses
     // `navigateTo` entirely (SessionsDrawer/SessionDropdownHeader call this
     // directly, not navigateTo — see this function's own doc comment above)
@@ -1443,10 +1454,11 @@
       streamingMessageId = assistantMessage.id;
       // isStreaming already true from above
 
-      const canvasProject = $canvasState.context.projectName;
-      const canvasProjectId = $canvasState.context.projectId;
+      // #897: the Desk's project travels separately as `deskProjectId`; the
+      // session's project drives `projectId` and `projectName`.
+      const deskProjectId = $canvasState.context.projectId;
       let folderNames: string[] = [];
-      const ctxProjectName = canvasProject || currentProjectName;
+      const ctxProjectName = currentProjectName;
       if (ctxProjectName) {
         try {
           const allProjects = await api.listProjects();
@@ -1465,7 +1477,10 @@
       }
 
       const context = {
-        currentView: $canvasState.view, projectId: canvasProjectId || currentProjectId,
+        currentView: $canvasState.view,
+        // Home is an ABSENT key, never 'workspace': the backend reads it as a project.
+        ...(currentProjectId ? { projectId: currentProjectId } : {}),
+        deskProjectId,
         projectName: ctxProjectName, navigationContext: navigationContext || undefined,
         noteId: ctxNoteId, noteTitle: ctxNoteTitle,
         noteContent: noteContent ? noteContent.substring(0, 500) : undefined,

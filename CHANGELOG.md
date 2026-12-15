@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: The chat now takes its project from the open session instead of the page, for saved messages, write limits, context, memory, greeting, and attachments. The Desk's project is sent separately as `deskProjectId`. No change to what you see on normal paths.
+
 ## [1.0.102] - 2026-12-15
 
 - internal: job runs now log the size of each part of their prompt, the same line chat turns already log. Nothing the model sees changed. (#1041)

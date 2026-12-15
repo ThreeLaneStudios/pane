@@ -106,6 +106,16 @@ export const jobSessionBackTarget = writable<string | null>(null);
  */
 export const activeSessionOrigin = writable<string | null>(null);
 
+/**
+ * #897 (part of #799), spec `docs/spec/home-views.md` §42.2 and §42.9: the
+ * open session's own `project_id`, mirrored at every site that sets
+ * `activeChatThreadId` (same pattern as `activeSessionOrigin`). The chat
+ * keys off this, not off the page's `activeProject`. `'workspace'` and
+ * `'__recovered__'` mean Home; `null` means not resolved yet and is also
+ * read as Home. There is deliberately no fallback to `activeProject`.
+ */
+export const activeSessionProjectId = writable<string | null>(null);
+
 // Category collapsed state (persisted in localStorage)
 export const collapsedCategories = writable<Set<string>>(new Set());
 
