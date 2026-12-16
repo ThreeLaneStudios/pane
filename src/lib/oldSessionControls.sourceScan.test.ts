@@ -57,3 +57,23 @@ describe('the old session controls are gone (#905c)', () => {
     expect(sidebar).not.toMatch(/handleSessionSwitch|showHeader/);
   });
 });
+
+// Two pins that lived in the deleted `SessionDropdownHeader.test.ts` but are about
+// files that stay, so they moved here rather than going with it.
+describe('pins kept from the deleted header test (#905c)', () => {
+  it('D-5: +page.svelte startResize caps the chat column at 900, not 700', () => {
+    const source = read('src/routes/+page.svelte');
+    const at = source.indexOf('function startResize');
+    expect(at).toBeGreaterThan(-1);
+    const block = source.slice(at, at + 400);
+    expect(block).toContain('Math.min(900,');
+    expect(block).not.toContain('Math.min(700,');
+  });
+
+  it('ChatPanel.svelte has no onResetThread, new-thread button, or "Start a new conversation" confirm', () => {
+    const source = read('src/lib/components/ChatPanel.svelte');
+    expect(source).not.toContain('onResetThread');
+    expect(source).not.toContain('new-thread-btn');
+    expect(source).not.toContain("confirm('Start a new conversation");
+  });
+});

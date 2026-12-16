@@ -812,3 +812,97 @@ describe('copy', () => {
     expect(attrs).not.toMatch(/Zorblat|Quill/);
   });
 });
+
+// ─── #905c: behaviours the deleted Sessions drawer and session header tests covered ──
+
+describe('the New session picker lists only agents that can start a session (ported from the drawer and header tests, #905c)', () => {
+  async function pickerNames(open: SessionListItem): Promise<string> {
+    items = [open];
+    openIt(open);
+    await mount();
+    await fireEvent.click(screen.getByTestId('ss-new-line'));
+    await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+    return screen.getByTestId('ns-sheet').textContent ?? '';
+  }
+  const conn = (runtime_type: string, connected: boolean) =>
+    ({ runtime_type, connected, masked_credential: null, endpoint: null, error: null, agents: [] }) as any;
+  const gateway = (o: Partial<Agent> = {}) =>
+    agent({ id: 'oc1', name: 'Gateway One', is_default: false, runtime_type: 'openclaw', runtime_ref: 'oc-main', source: 'openclaw', ...o });
+
+  it('mixed scenario: agents of two connected runtimes both show', async () => {
+    vi.mocked(api.getAgents).mockResolvedValue([agent(), gateway()]);
+    vi.mocked(api.listRuntimeConnections).mockResolvedValue([conn('openrouter', true), conn('openclaw', true)]);
+    const text = await pickerNames(item({ id: 'o', title: 'Open' }));
+    expect(text).toContain('Zorblat Prime');
+    expect(text).toContain('Gateway One');
+  });
+
+  it('a disconnected runtime leaves its agent out, and the other runtime\'s agent still shows', async () => {
+    vi.mocked(api.getAgents).mockResolvedValue([agent(), gateway()]);
+    vi.mocked(api.listRuntimeConnections).mockResolvedValue([conn('openrouter', true), conn('openclaw', false)]);
+    const text = await pickerNames(item({ id: 'o', title: 'Open' }));
+    expect(text).toContain('Zorblat Prime');
+    expect(text).not.toContain('Gateway One');
+  });
+
+  it('an inactive agent is left out even on a connected runtime', async () => {
+    vi.mocked(api.getAgents).mockResolvedValue([agent(), agent({ id: 'ina', name: 'Sleepy Agent', is_default: false, is_active: false })]);
+    const text = await pickerNames(item({ id: 'o', title: 'Open' }));
+    expect(text).toContain('Zorblat Prime');
+    expect(text).not.toContain('Sleepy Agent');
+  });
+
+  it('real subagents (role sub with a runtime ref) are left out; local agents and non-sub agents with a runtime ref stay', async () => {
+    vi.mocked(api.getAgents).mockResolvedValue([
+      agent(),
+      agent({ id: 'loc', name: 'Local Helper', is_default: false, role: 'sub', runtime_ref: null }),
+      gateway({ id: 'oc2', name: 'Gateway Main', role: 'main' }),
+      gateway({ id: 'sub1', name: 'Gateway Subagent', role: 'sub' }),
+    ]);
+    vi.mocked(api.listRuntimeConnections).mockResolvedValue([conn('openrouter', true), conn('openclaw', true)]);
+    const text = await pickerNames(item({ id: 'o', title: 'Open' }));
+    expect(text).toContain('Local Helper');
+    expect(text).toContain('Gateway Main');
+    expect(text).not.toContain('Gateway Subagent');
+  });
+
+  it('the list closes when New session starts (ported from the header\'s "dropdown closes after New Session")', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await openPanel();
+    expect(screen.getByTestId('ss-panel')).toBeTruthy();
+    await fireEvent.click(screen.getByTestId('ss-new-panel'));
+    await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+    expect(screen.queryByTestId('ss-panel')).toBeNull();
+  });
+});
+
+describe('crew chip states beyond one member (ported from the header\'s crew-state tests, #905c)', () => {
+  it('four crew members: three chips and "+1", and the tooltip names all four', async () => {
+    const names = ['Quill Second', 'Rune Third', 'Sage Fourth', 'Tern Fifth'];
+    vi.mocked(api.getAgents).mockResolvedValue([
+      agent(),
+      ...names.map((name, i) => agent({ id: `c${i}`, name, is_default: false })),
+    ]);
+    const o = item({ id: 'o', title: 'Open', crew_agent_ids: JSON.stringify(names.map((_, i) => `c${i}`)) });
+    items = [o];
+    openIt(o);
+    await mount();
+    const btn = await screen.findByTestId('ss-crew-btn');
+    expect(btn.querySelectorAll('.ss-av')).toHaveLength(4);
+    expect(btn.textContent).toContain('+1');
+    for (const name of names) expect(btn.getAttribute('title')).toContain(name);
+  });
+
+  it('no crew: the "Crew" add chip shows and no member chips', async () => {
+    const o = item({ id: 'o', title: 'Open', crew_agent_ids: null });
+    items = [o];
+    openIt(o);
+    await mount();
+    const add = await screen.findByTestId('ss-crew-add-btn');
+    expect(add.textContent).toContain('Crew');
+    expect(screen.queryByTestId('ss-crew-btn')).toBeNull();
+  });
+});
