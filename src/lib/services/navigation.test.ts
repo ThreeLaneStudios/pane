@@ -13,7 +13,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { canvasState } from '$lib/stores/canvas';
-import { projects, activeSessionOrigin, activeSessionProjectId } from '$lib/stores/app';
+import { projects, activeChatThreadId, activeSessionOrigin, activeSessionProjectId } from '$lib/stores/app';
 import * as api from '$lib/api';
 
 // ── Mock $lib/api ─────────────────────────────────────────────────────────────
@@ -21,6 +21,8 @@ vi.mock('$lib/api', () => ({
   getNoteRaw: vi.fn(),
   getActiveSession: vi.fn().mockResolvedValue({ id: 'thread-test', project_id: 'workspace', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true }),
   switchSession: vi.fn(),
+  // #899: the launch resolution (`openSession.ts`) checks a remembered id here.
+  listSessions: vi.fn().mockResolvedValue([]),
   getChatMessages: vi.fn().mockResolvedValue([]),
   setViewingSession: vi.fn().mockResolvedValue(undefined),
 }));
@@ -223,15 +225,19 @@ describe('navigateTo — sessionId override (§36.7, #3050 PR 6)', () => {
     expect(vi.mocked(api.setViewingSession)).toHaveBeenCalledWith('thread-target');
   });
 
-  /// Control: the default path (no sessionId) is unchanged — still uses
-  /// getActiveSession, never switchSession. Regression pin for the normal
-  /// (non-notification) navigation path.
-  it('resolves via getActiveSession when sessionId is absent (unchanged default)', async () => {
+  /// #899: REVERSED ON PURPOSE. This test used to pin the old default
+  /// ("resolves via getActiveSession when sessionId is absent"). Matt's
+  /// ruling on #799, spec §42.2: the Desk changes, the session does not.
+  /// With a session open and no sessionId, navigateTo keeps the open
+  /// session and resolves nothing.
+  it('keeps the open session when sessionId is absent (#899 reverses the old default, #799 ruling)', async () => {
+    activeChatThreadId.set('thread-open');
+
     const result = await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
 
-    expect(vi.mocked(api.getActiveSession)).toHaveBeenCalledWith(TEST_PROJECT_ID);
+    expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
     expect(vi.mocked(api.switchSession)).not.toHaveBeenCalled();
-    expect(result.threadId).toBe('thread-active');
+    expect(result.threadId).toBe('thread-open');
   });
 });
 
@@ -264,6 +270,9 @@ describe('navigateTo — setViewingSession on every path (§36.7, #3050 PR 6)', 
   /// assertion reddens (never called).
   it('calls setViewingSession with the resolved thread id on a project switch', async () => {
     vi.mocked(api.getActiveSession).mockResolvedValue({ id: 'thread-project-abc', project_id: TEST_PROJECT_ID, title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
+    // #899: fixture only. The Desk no longer resolves a session, so the
+    // thread on screen is the open one; set it first. Assertion unchanged.
+    activeChatThreadId.set('thread-project-abc');
 
     await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
 
@@ -276,6 +285,9 @@ describe('navigateTo — setViewingSession on every path (§36.7, #3050 PR 6)', 
   /// this assertion reddens.
   it('calls setViewingSession with the resolved thread id on Home navigation', async () => {
     vi.mocked(api.getActiveSession).mockResolvedValue({ id: 'thread-workspace-home', project_id: 'workspace', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
+    // #899: fixture only. The Desk no longer resolves a session, so the
+    // thread on screen is the open one; set it first. Assertion unchanged.
+    activeChatThreadId.set('thread-workspace-home');
 
     await navigateTo({ view: 'home' });
 
@@ -307,6 +319,9 @@ describe('navigateTo — setViewingSession on every path (§36.7, #3050 PR 6)', 
   /// no reason."
   it('does NOT call setViewingSession with null for a non-Settings view', async () => {
     vi.mocked(api.getActiveSession).mockResolvedValue({ id: 'thread-trash', project_id: 'workspace', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
+    // #899: fixture only. The Desk no longer resolves a session, so the
+    // thread on screen is the open one; set it first. Assertion unchanged.
+    activeChatThreadId.set('thread-trash');
 
     await navigateTo({ view: 'trash' });
 
@@ -328,10 +343,25 @@ describe('navigateTo — activeSessionProjectId mirror (#897)', () => {
     seedProjects();
   });
 
-  it('sets the store from the resolved default session project_id', async () => {
-    vi.mocked(api.getActiveSession).mockResolvedValue({ id: 'thread-p', project_id: TEST_PROJECT_ID, title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
+  /// #899 rework: the store is mirrored when a session is OPENED. With
+  /// nothing open, the launch resolution opens Home's active session and
+  /// the store takes that session's project, not the destination's.
+  it('sets the store from the session the launch resolution opens', async () => {
+    activeChatThreadId.set(null);
+    // Answers with the surface it was asked for, so a resolution keyed off
+    // the destination would put TEST_PROJECT_ID in the store.
+    vi.mocked(api.getActiveSession).mockImplementation(async (pid: string) => ({ id: 'thread-p', project_id: pid, title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any));
     await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
-    expect(get(activeSessionProjectId)).toBe(TEST_PROJECT_ID);
+    expect(get(activeSessionProjectId)).toBe('workspace');
+  });
+
+  /// #899: a kept session keeps its own project in the store; the Desk's
+  /// project does not leak in.
+  it('leaves the store on the open session project when the Desk moves', async () => {
+    activeChatThreadId.set('thread-open-b');
+    activeSessionProjectId.set('proj-b');
+    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
+    expect(get(activeSessionProjectId)).toBe('proj-b');
   });
 
   it('sets the store from a resolvedSession handed in by the caller', async () => {
@@ -346,11 +376,241 @@ describe('navigateTo — activeSessionProjectId mirror (#897)', () => {
     expect(get(activeSessionProjectId)).toBe('proj-switched');
   });
 
+  /// #899 rework: the failure is now reached through the launch path
+  /// (nothing open, Home's active session fails to resolve).
   it('the navigateToSafe failure fallback sets the store to workspace', async () => {
+    activeChatThreadId.set(null);
     vi.mocked(api.getActiveSession).mockRejectedValue(new Error('boom'));
     activeSessionProjectId.set(TEST_PROJECT_ID);
     const result = await navigateToSafe({ view: 'kanban', projectId: TEST_PROJECT_ID });
     expect(result.success).toBe(false);
     expect(get(activeSessionProjectId)).toBe('workspace');
+  });
+});
+
+// ── navigateTo — the Desk changes, the session does not (#899, part of #799) ──
+//
+// Spec `docs/spec/home-views.md` §42.2 (Matt's ruling on #799): clicking a
+// project, a folder, Home, All Tasks, Trash, or All Projects changes only
+// what the main region shows. It never changes the open session. Without a
+// `sessionId`, STEP 3 keeps the open session; only when nothing is open
+// (launch, or the first navigation after a failure) does it run the launch
+// resolution in `openSession.ts`.
+
+const OPEN_THREAD = 'thread-open-1';
+const OPEN_PROJECT = 'proj-open-b';
+
+function homeActive(id = 'thread-home-active') {
+  return { id, project_id: 'workspace', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any;
+}
+
+describe('navigateTo — keeps the open session (#899)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    vi.mocked(api.getActiveSession).mockResolvedValue(homeActive('thread-would-change'));
+    vi.mocked(api.switchSession).mockResolvedValue({ id: 'thread-would-switch', project_id: 'proj-x', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    vi.mocked(api.getChatMessages).mockResolvedValue([]);
+    vi.mocked(api.setViewingSession).mockResolvedValue(undefined);
+    seedProjects();
+    activeChatThreadId.set(OPEN_THREAD);
+    activeSessionOrigin.set('user');
+    activeSessionProjectId.set(OPEN_PROJECT);
+  });
+
+  /// T1: a project and a folder destination keep the thread.
+  it.each([
+    { label: 'kanban with a project', dest: { view: 'kanban' as const, projectId: TEST_PROJECT_ID } },
+    { label: 'notes_browser with a folder', dest: { view: 'notes_browser' as const, projectId: TEST_PROJECT_ID, folderId: 'folder-1' } },
+  ])('T1: $label keeps the open thread and resolves nothing', async ({ dest }) => {
+    const result = await navigateTo(dest);
+
+    expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
+    expect(vi.mocked(api.switchSession)).not.toHaveBeenCalled();
+    expect(vi.mocked(api.listSessions)).not.toHaveBeenCalled();
+    expect(result.threadId).toBe(OPEN_THREAD);
+    expect(get(activeChatThreadId)).toBe(OPEN_THREAD);
+    expect(get(activeSessionOrigin)).toBe('user');
+    expect(get(activeSessionProjectId)).toBe(OPEN_PROJECT);
+    expect(vi.mocked(api.getChatMessages)).toHaveBeenCalledWith(OPEN_THREAD, 50);
+  });
+
+  /// T2: every non-project page keeps the thread.
+  it.each(['home', 'trash', 'project_list', 'all_tasks', 'calendar'] as const)(
+    'T2: %s keeps the open thread and resolves nothing',
+    async (view) => {
+      const result = await navigateTo({ view });
+
+      expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
+      expect(vi.mocked(api.switchSession)).not.toHaveBeenCalled();
+      expect(result.threadId).toBe(OPEN_THREAD);
+      expect(get(activeChatThreadId)).toBe(OPEN_THREAD);
+      expect(get(activeSessionProjectId)).toBe(OPEN_PROJECT);
+    },
+  );
+
+  /// T2 companion (§42.2 "Home clears the Desk and keeps the session").
+  it('T2: Home clears the Desk project and keeps the session', async () => {
+    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
+    await navigateTo({ view: 'home' });
+
+    const { activeProject } = await import('$lib/stores/app');
+    expect(get(activeProject)).toBeNull();
+    expect(get(activeChatThreadId)).toBe(OPEN_THREAD);
+  });
+
+  /// T3: the viewing pointer follows the open thread, is null on Settings,
+  /// and comes back to the open thread when the user leaves Settings.
+  it('T3: setViewingSession gets the open thread, null on Settings, the open thread again after', async () => {
+    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
+    await navigateTo({ view: 'settings' });
+    await navigateTo({ view: 'trash' });
+
+    expect(vi.mocked(api.setViewingSession).mock.calls).toEqual([[OPEN_THREAD], [null], [OPEN_THREAD]]);
+    expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
+  });
+
+  /// The stale-navigation check still applies on the kept path.
+  it('a superseded navigation still cancels on the kept path', async () => {
+    let release!: () => void;
+    vi.mocked(api.getChatMessages).mockImplementationOnce(() => new Promise((r) => { release = () => r([]); }));
+
+    const first = navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
+    await Promise.resolve();
+    await Promise.resolve();
+    const second = navigateTo({ view: 'trash' });
+    release();
+
+    expect((await first).threadId).toBe('');
+    expect((await second).threadId).toBe(OPEN_THREAD);
+  });
+});
+
+describe('navigateTo — nothing open: the launch resolution (#899)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    vi.mocked(api.getActiveSession).mockResolvedValue(homeActive());
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    vi.mocked(api.getChatMessages).mockResolvedValue([]);
+    vi.mocked(api.setViewingSession).mockResolvedValue(undefined);
+    seedProjects();
+    activeChatThreadId.set(null);
+    activeSessionOrigin.set(null);
+    activeSessionProjectId.set(null);
+  });
+
+  /// T4: nothing open and nothing remembered. Even a project destination
+  /// resolves Home's active session, once (what launch does today).
+  it('T4: nothing open, nothing remembered: a project navigation resolves Home active session once', async () => {
+    const result = await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
+
+    expect(vi.mocked(api.getActiveSession)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.getActiveSession)).toHaveBeenCalledWith('workspace');
+    expect(vi.mocked(api.switchSession)).not.toHaveBeenCalled();
+    expect(result.threadId).toBe('thread-home-active');
+    expect(get(activeChatThreadId)).toBe('thread-home-active');
+    expect(get(activeSessionProjectId)).toBe('workspace');
+  });
+
+  /// T4 companion: after a failure, `navigateToSafe` leaves the 'workspace'
+  /// sentinel (not a real session). The next navigation runs the launch
+  /// resolution instead of keeping the sentinel.
+  it('T4: the first navigation after a failure runs the launch resolution', async () => {
+    vi.mocked(api.getActiveSession).mockRejectedValueOnce(new Error('boom'));
+    const failed = await navigateToSafe({ view: 'home' });
+    expect(failed.success).toBe(false);
+    expect(get(activeChatThreadId)).toBe('workspace');
+
+    const result = await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
+
+    expect(vi.mocked(api.getActiveSession)).toHaveBeenLastCalledWith('workspace');
+    expect(result.threadId).toBe('thread-home-active');
+  });
+
+  /// T5 through navigateTo: a remembered valid session reopens at launch.
+  it('T5: a remembered valid session is reopened at launch with switchSession', async () => {
+    const remembered = { id: 'sess-last', project_id: 'proj-last', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any;
+    localStorage.setItem('pane-open-session', JSON.stringify({ id: 'sess-last', projectId: 'proj-last' }));
+    vi.mocked(api.listSessions).mockResolvedValue([remembered]);
+    vi.mocked(api.switchSession).mockResolvedValue({ ...remembered, is_active: true });
+
+    const result = await navigateTo({ view: 'home' });
+
+    expect(vi.mocked(api.switchSession)).toHaveBeenCalledWith('sess-last');
+    expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
+    expect(result.threadId).toBe('sess-last');
+    expect(get(activeSessionProjectId)).toBe('proj-last');
+  });
+
+  /// T6 through navigateTo: a remembered hidden session is not un-hidden.
+  it('T6: a remembered session that is no longer listed falls back to Home, switchSession never called', async () => {
+    localStorage.setItem('pane-open-session', JSON.stringify({ id: 'sess-hidden', projectId: 'proj-last' }));
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+
+    const result = await navigateTo({ view: 'home' });
+
+    // The check ran against the remembered session's own surface...
+    expect(vi.mocked(api.listSessions)).toHaveBeenCalledWith('proj-last');
+    // ...and the unlisted id was never handed to switch_session.
+    expect(vi.mocked(api.switchSession)).not.toHaveBeenCalled();
+    expect(result.threadId).toBe('thread-home-active');
+  });
+});
+
+describe('navigateTo — remembering the open session (#899, T7)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    vi.mocked(api.getActiveSession).mockResolvedValue(homeActive());
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    vi.mocked(api.getChatMessages).mockResolvedValue([]);
+    vi.mocked(api.setViewingSession).mockResolvedValue(undefined);
+    seedProjects();
+    activeChatThreadId.set('thread-before');
+  });
+
+  /// T7 (a): a non-job session opened by id is written.
+  it('T7: a non-job sessionId open writes the remembered session', async () => {
+    vi.mocked(api.switchSession).mockResolvedValue({ id: 'sess-user', project_id: 'proj-u', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
+
+    await navigateTo({ view: 'home', sessionId: 'sess-user' });
+
+    expect(JSON.parse(localStorage.getItem('pane-open-session')!)).toEqual({ id: 'sess-user', projectId: 'proj-u' });
+  });
+
+  /// T7 (b): paired with (a), so this is not vacuous. A job session opened
+  /// by id (origin `schedule`) is never written.
+  it('T7: a job sessionId open (origin schedule) does not overwrite the remembered session', async () => {
+    vi.mocked(api.switchSession).mockResolvedValueOnce({ id: 'sess-user', project_id: 'proj-u', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
+    await navigateTo({ view: 'home', sessionId: 'sess-user' });
+    vi.mocked(api.switchSession).mockResolvedValueOnce({ id: 'sess-job', project_id: 'proj-j', title: '', origin: 'schedule', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any);
+
+    await navigateTo({ view: 'home', sessionId: 'sess-job' });
+
+    expect(get(activeChatThreadId)).toBe('sess-job');
+    expect(JSON.parse(localStorage.getItem('pane-open-session')!)).toEqual({ id: 'sess-user', projectId: 'proj-u' });
+  });
+
+  /// T7 (c): the launch resolution writes the session it opens.
+  it('T7: the session the launch resolution opens is written', async () => {
+    activeChatThreadId.set(null);
+
+    await navigateTo({ view: 'home' });
+
+    expect(JSON.parse(localStorage.getItem('pane-open-session')!)).toEqual({ id: 'thread-home-active', projectId: 'workspace' });
+  });
+
+  /// T7 (d): the navigateToSafe fallback does not write anything.
+  it('T7: the navigateToSafe fallback writes nothing; the next good launch resolution does', async () => {
+    activeChatThreadId.set(null);
+    vi.mocked(api.getActiveSession).mockRejectedValueOnce(new Error('boom'));
+
+    await navigateToSafe({ view: 'home' });
+    expect(localStorage.getItem('pane-open-session')).toBeNull();
+
+    await navigateTo({ view: 'home' });
+    expect(JSON.parse(localStorage.getItem('pane-open-session')!)).toEqual({ id: 'thread-home-active', projectId: 'workspace' });
   });
 });
