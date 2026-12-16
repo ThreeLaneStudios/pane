@@ -36,7 +36,7 @@
 -->
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { createLocalAgent, checkNameCollision, listRuntimeConnections, type RuntimeConnectionInfo } from '$lib/api';
+  import { createLocalAgent, checkNameCollision, listRuntimeConnections, switchSession, type RuntimeConnectionInfo } from '$lib/api';
   import { openExternalUrl } from '$lib/utils/externalLink';
   import type { Agent } from '$lib/types';
   import { WORKSHOP_SCOPE_ID } from '$lib/constants';
@@ -50,7 +50,7 @@
   import WorkshopReview from './WorkshopReview.svelte';
   import SearchableModelSelect from './SearchableModelSelect.svelte';
   import { sessionStore } from '$lib/stores/sessionStore';
-  import { navigateTo } from '$lib/services/navigation';
+  import { openSessionInChat } from '$lib/services/openInChat';
 
   // ── Props ────────────────────────────────────────────────────────────────
   /**
@@ -408,16 +408,17 @@
     // #475: closing the overlay alone left the user on Settings' Agents
     // list (a settings screen) under a button labelled "Just Start
     // Chatting." Create a fresh session bound to the agent just created
-    // and land on Home with it open — same `sessionStore.createSession` +
-    // `navigateTo({ view: 'home', sessionId })` shape ChatPanel.svelte's
-    // read-only "start new session" path and NotificationPanel.svelte's
-    // click-to-open already use. 'workspace' is the existing no-project
-    // sentinel (see ChatPanel.svelte's own default-agent auto-create call).
+    // and land on Home with it open. #904: `switchSession` then
+    // `openSessionInChat`, the one way a given session is put in the chat;
+    // this overlay lives in Settings, so it closes Settings and shows Home.
+    // 'workspace' is the existing no-project sentinel (see ChatPanel.svelte's
+    // own default-agent auto-create call).
     seedingError = '';
     try {
       if (createdAgent) {
-        const session = await sessionStore.createSession('workspace', createdAgent.id);
-        await navigateTo({ view: 'home', sessionId: session.id });
+        const created = await sessionStore.createSession('workspace', createdAgent.id);
+        const session = await switchSession(created.id);
+        await openSessionInChat(session);
       }
       onClose();
     } catch (e: any) {

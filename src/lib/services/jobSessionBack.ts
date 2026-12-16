@@ -5,8 +5,8 @@
  * the Scheduled panel's "Open session" link (`scheduledPanel.ts`'s
  * `openScheduledJobSession`) and the notification bell
  * (`NotificationPanel.svelte`'s `target_kind === 'session'` case).
- * Pulled out as pure, dependency-free functions (own `get`/`navigateTo`/
- * `api` imports, no component state) so both call sites — AND the
+ * Pulled out as pure, dependency-free functions (own `get`/
+ * `openSessionInChat`/`api` imports, no component state) so both call sites — AND the
  * `Cmd+[` keyboard shortcut (`+page.svelte`) AND the back button
  * (`ChatPanel.svelte`'s header, wired through `ChatSidebar.svelte`) —
  * share exactly one implementation of "what does going back actually
@@ -22,8 +22,7 @@
  */
 import { get } from 'svelte/store';
 import { jobSessionBackTarget } from '$lib/stores/app';
-import { navigateTo } from '$lib/services/navigation';
-import { sessionStore } from '$lib/stores/sessionStore';
+import { openSessionInChat } from '$lib/services/openInChat';
 import * as api from '$lib/api';
 
 /**
@@ -88,31 +87,25 @@ export function isJobSessionOrigin(activeSessionOrigin: string | null): boolean 
 
 /**
  * The back action itself — one-deep, idempotent on a second call (see
- * this module's own doc comment). Mirrors the EXACT frontend path both
+ * this module's own doc comment). Mirrors the EXACT frontend path the
  * entry points already use to get INTO a job session
- * (`switchSession` + `navigateTo`, origin-guarded `demote_and_promote`
- * on the backend) — never a different mechanism for the return trip.
+ * (`switchSession` + `openSessionInChat`, origin-guarded
+ * `demote_and_promote` on the backend) — never a different mechanism for
+ * the return trip. #904 (§42.12): the chat goes back; the Desk stays.
  */
 export async function goToJobSessionBackTarget(): Promise<void> {
   const target = get(jobSessionBackTarget);
   if (!target) {
     return;
   }
-  // Cleared FIRST: if `switchSession`/`navigateTo` below throws, the back
+  // Cleared FIRST: if `switchSession`/`openSessionInChat` below throws, the back
   // target is still gone — a failed return trip must not leave a stale
   // target a later, unrelated action could silently jump to.
   jobSessionBackTarget.set(null);
 
   const session = await api.switchSession(target);
-  // #3166 C58: without this, going back would leave `sessionStore`'s
-  // `activeSession` pinned on the job session being left, instead of
-  // correcting to whatever is now actually open — the same staleness
-  // bug the forward (bell/card) entry path had, in the other direction.
-  sessionStore.setActiveSessionFromSwitch(session);
-  const isHome = !session.project_id || session.project_id === 'workspace';
-  if (isHome) {
-    await navigateTo({ view: 'home', sessionId: target, resolvedSession: session });
-  } else {
-    await navigateTo({ view: 'kanban', projectId: session.project_id, sessionId: target, resolvedSession: session });
-  }
+  // #3166 C58: `openSessionInChat` sets `sessionStore`'s `activeSession` to
+  // whatever is now actually open, so the header does not stay pinned on
+  // the job session being left.
+  await openSessionInChat(session);
 }

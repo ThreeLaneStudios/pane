@@ -7,7 +7,7 @@
   import { sidebarCollapsed, activeChatThreadId } from '$lib/stores/app';
   import { navigateTo } from '$lib/services/navigation';
   import { recordJobSessionEntry } from '$lib/services/jobSessionBack';
-  import { sessionStore } from '$lib/stores/sessionStore';
+  import { openSessionInChat } from '$lib/services/openInChat';
   import { parseStoredTimestamp } from '$lib/utils/time';
   import { get } from 'svelte/store';
   import type { Session } from '$lib/types';
@@ -110,40 +110,24 @@
           console.error('[NOTIF] Subtask routing failed:', routingErr);
         }
       } else if (notif.target_kind === 'session') {
-        // §36.7 (#3050 PR 6): the first `target_kind = 'session'` — opens
-        // the project (or Home) and lands on `target_id` as the active
-        // session. Safe for a job-origin (hidden spawn/schedule) session:
-        // `switchSession`'s own backend guard (Ruling 2) resolves and
-        // returns it WITHOUT promoting it or demoting the project's real
-        // active interactive session — no dead click, no destructive click.
+        // §36.7 (#3050 PR 6): the first `target_kind = 'session'` — lands
+        // on `target_id` in the chat. Safe for a job-origin (hidden
+        // spawn/schedule) session: `switchSession`'s own backend guard
+        // (Ruling 2) resolves and returns it WITHOUT promoting it or
+        // demoting the project's real active interactive session — no dead
+        // click, no destructive click. #904 (§42.12): only the chat
+        // switches; the Desk stays where it is.
         try {
           // #3151 PR1 Commit F: the bell is the SECOND job-session entry
           // point — read the current session BEFORE switching, same as
           // the Jobs card's own `openScheduledJobSession` (`scheduledPanel.ts`).
           const previousSessionId = get(activeChatThreadId);
           const session = await invoke<Session>('switch_session', { sessionId: notif.target_id });
-          // #3166 C58: the bell is a job-session entry point that
-          // bypasses `SessionDropdownHeader`'s own `switchSession`/
-          // `loadSessions` — without this, `sessionStore.activeSession`
-          // stays pinned on the project's ordinary interactive session
-          // (its `$effect` only re-fires on a `projectId` change, which
-          // this isn't, when the job session shares the user's current
-          // project) while the message body correctly shows the job
-          // session's content. Reuses the response `switch_session`
-          // ALREADY returned — no second round trip.
-          sessionStore.setActiveSessionFromSwitch(session);
           panelOpen = false;
-          const isHome = !session.project_id || session.project_id === 'workspace';
-          // Two literal-`view` call sites, not a ternary on `view` itself —
-          // `userReachableScan.ts`'s static analyzer requires `view` to be
-          // a literal string at every `navigateTo` call site so the
-          // user-reachable-view set stays derivable without running the
-          // app (see that module's own doc comment).
-          if (isHome) {
-            await navigateTo({ view: 'home', sessionId: notif.target_id, resolvedSession: session });
-          } else {
-            await navigateTo({ view: 'kanban', projectId: session.project_id, sessionId: notif.target_id, resolvedSession: session });
-          }
+          // Reuses the response `switch_session` ALREADY returned — no
+          // second round trip (#938). `openSessionInChat` also sets the
+          // header's session (#3166 C58).
+          await openSessionInChat(session);
           recordJobSessionEntry(previousSessionId, notif.target_id);
         } catch (routingErr) {
           console.error('[NOTIF] Session routing failed:', routingErr);

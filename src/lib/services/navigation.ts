@@ -8,6 +8,35 @@ import { rememberOpenSession, resolveLaunchSession } from '$lib/services/openSes
 
 let navigationGeneration = 0;
 
+/**
+ * #904: one counter for everything that changes what the chat shows.
+ * `navigateTo` and `openSessionInChat` both take a number from here, so the
+ * later of two overlapping calls wins and the earlier one stops before it
+ * touches the chat.
+ */
+export function beginChatChange(): number {
+  return ++navigationGeneration;
+}
+
+/** True while `gen` is still the latest chat change. */
+export function isLatestChatChange(gen: number): boolean {
+  return gen === navigationGeneration;
+}
+
+/**
+ * The 50 newest messages of a session, in display order, with hidden rows
+ * left out. The one loader `navigateTo` and `openSessionInChat` share (#904).
+ */
+export async function loadVisibleMessages(threadId: string): Promise<any[]> {
+  const messages = (await api.getChatMessages(threadId, 50)) ?? [];
+  messages.reverse(); // DB returns DESC, display needs ASC
+  // #3166 C55: shared with ChatSidebar.svelte's `loadMessages` via
+  // `isVisibleLoadedMessage` — this filter used to be a hand-rolled,
+  // independent copy with NO `synthetic` exclusion at all, which is
+  // half of why the two loaders disagreed about a job-brief row.
+  return messages.filter(isVisibleLoadedMessage);
+}
+
 export interface NavigateDestination {
   view: CanvasViewType;
   projectId?: string;
@@ -16,25 +45,9 @@ export interface NavigateDestination {
   taskId?: string;
   searchQuery?: string;
   tagName?: string;
-  /**
-   * §36.7 (#3050 PR 6): a specific session to land on, overriding STEP 3's
-   * default `getActiveSession(projectId)` resolution. The one caller today
-   * is a notification's click-to-open (`NotificationPanel.svelte`,
-   * `target_kind = 'session'`) — "open this exact session," not "open
-   * whatever this project's active session happens to be." Safe for a
-   * job-origin (hidden) session id too: `api.switchSession` no-ops the
-   * promote/demote mutation for those (Ruling 2's guard), it still
-   * resolves and returns the session for display.
-   */
-  sessionId?: string;
-  /**
-   * #938: the session a caller already got back from `api.switchSession`
-   * for `sessionId`. When present, STEP 3 uses it and does not send
-   * `switch_session` a second time. Callers that read the session first
-   * (to learn its `project_id`) pass it; a caller that does not, leaves it
-   * out and STEP 3 resolves the session itself, as before.
-   */
-  resolvedSession?: { id: string; origin?: Session['origin'] | null; project_id?: string };
+  // #904 (§42.12): no `sessionId` or `resolvedSession`. A destination is a
+  // Desk place only. Opening a specific session is `openSessionInChat`
+  // (`openInChat.ts`), which never moves the Desk.
 }
 
 export interface NavigateOptions {
@@ -69,7 +82,7 @@ export async function navigateTo(
   options: NavigateOptions = {}
 ): Promise<NavigationResult> {
   const { skipMessageLoad = false, clearMessages = true, forceReload = false } = options;
-  const gen = ++navigationGeneration;
+  const gen = beginChatChange();
   
   console.log('[NAV] navigateTo:', destination.view, 'projectId:', destination.projectId, 'gen:', gen);
 
@@ -134,27 +147,19 @@ export async function navigateTo(
   }
   
   // STEP 3: Resolve thread ID. #899 (§42.2, Matt's ruling on #799): the
-  // Desk changes, the session does not. Three cases:
-  // - A `sessionId` (§36.7's click-to-open, #3050 PR 6, and the job-open
-  //   paths): open exactly that session, as before.
-  // - No `sessionId` and a session is open: keep it. Nothing is resolved and
-  //   the origin and project stores stay as they are.
-  // - No `sessionId` and nothing open (launch, or after `navigateToSafe`'s
-  //   'workspace' sentinel): the launch resolution in `openSession.ts`.
+  // Desk changes, the session does not. Two cases:
+  // - A session is open: keep it. Nothing is resolved and the origin and
+  //   project stores stay as they are.
+  // - Nothing open (launch, or after `navigateToSafe`'s 'workspace'
+  //   sentinel): the launch resolution in `openSession.ts`.
+  // #904: opening a specific session is `openSessionInChat`, not this.
   const openThreadId = get(activeChatThreadId);
   const hasOpenSession = !!openThreadId && openThreadId !== 'workspace';
-  let session: { id: string; origin?: Session['origin'] | null; project_id?: string } | null;
-  if (destination.sessionId) {
-    session = destination.resolvedSession ?? await api.switchSession(destination.sessionId);
-  } else if (hasOpenSession) {
-    session = null;
-  } else {
-    session = await resolveLaunchSession();
-  }
+  const session: Session | null = hasOpenSession ? null : await resolveLaunchSession();
   const threadId = session ? session.id : (openThreadId as string);
   
   // Check if stale
-  if (gen !== navigationGeneration) {
+  if (!isLatestChatChange(gen)) {
     console.log('[NAV] Stale navigation cancelled (after thread resolution), gen:', gen, 'current:', navigationGeneration);
     return { threadId: '', messages: [], shouldClearMessages: false, shouldLoadMessages: false };
   }
@@ -181,11 +186,10 @@ export async function navigateTo(
   // 'settings'` guard around <ChatSidebar>) — nothing is "open" there, so
   // this is chat-view teardown, not a session switch; every other view
   // keeps ChatSidebar mounted showing `threadId`. This one call site
-  // covers every `navigateTo` caller: project switch, Home, the
-  // notification click-to-open's `sessionId` override, and the project/
-  // notes/trash/etc. navigations that resolve a session alongside their
-  // own canvas view — a future `navigateTo` caller gets this for free
-  // without adding its own call site.
+  // covers every `navigateTo` caller: project switch, Home, and the
+  // project/notes/trash/etc. navigations — a future `navigateTo` caller
+  // gets this for free without adding its own call site. #904:
+  // `openSessionInChat` is the other writer, for a session it opens.
   try {
     await api.setViewingSession(destination.view === 'settings' ? null : threadId);
   } catch (e) {
@@ -202,22 +206,13 @@ export async function navigateTo(
   
   if (shouldLoad) {
     console.log('[NAV] Loading messages for threadId:', threadId);
-    messages = await api.getChatMessages(threadId, 50);
+    messages = await loadVisibleMessages(threadId);
     
     // Check if stale after async message load
-    if (gen !== navigationGeneration) {
+    if (!isLatestChatChange(gen)) {
       console.log('[NAV] Stale navigation cancelled (after message load), gen:', gen, 'current:', navigationGeneration);
       return { threadId: '', messages: [], shouldClearMessages: false, shouldLoadMessages: false };
     }
-    
-    messages = messages ?? [];
-    messages.reverse(); // DB returns DESC, display needs ASC
-    
-    // #3166 C55: shared with ChatSidebar.svelte's `loadMessages` via
-    // `isVisibleLoadedMessage` — this filter used to be a hand-rolled,
-    // independent copy with NO `synthetic` exclusion at all, which is
-    // half of why the two loaders disagreed about a job-brief row.
-    messages = messages.filter(isVisibleLoadedMessage);
   } else {
     console.log('[NAV] Skipping loadMessages —', skipMessageLoad ? 'skipMessageLoad=true' : `threadId unchanged (${threadId}) and forceReload=false`);
   }

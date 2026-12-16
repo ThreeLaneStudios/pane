@@ -8,7 +8,8 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, waitFor } from '@testing-library/svelte/svelte5';
 import NotificationPanel from './NotificationPanel.svelte';
-import { activeChatThreadId, jobSessionBackTarget } from '$lib/stores/app';
+import { get } from 'svelte/store';
+import { activeChatThreadId, activeSessionOrigin, jobSessionBackTarget } from '$lib/stores/app';
 import { sessionStore } from '$lib/stores/sessionStore';
 
 beforeAll(() => {
@@ -30,7 +31,10 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
 }));
-vi.mock('$lib/services/navigation', () => ({
+// #904: the real module with only `navigateTo` replaced, so the helpers
+// `openSessionInChat` shares with it are real.
+vi.mock('$lib/services/navigation', async (importOriginal) => ({
+  ...((await importOriginal()) as object),
   navigateTo: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -94,16 +98,18 @@ describe('NotificationPanel: the consent bell (#553 4d)', () => {
     expect(invokeMock).toHaveBeenCalledWith('switch_session', { sessionId: 'sess-job-target' });
   });
 
-  /// #938: the bell reads the session itself, then hands it to `navigateTo`,
-  /// which must not send `switch_session` again.
-  it('hands the session it already read to navigateTo', async () => {
+  /// #938: the bell reads the session itself and opens it in the chat,
+  /// which must not send `switch_session` again. #904 (§42.12): the Desk
+  /// does not move, so `navigateTo` is not called at all.
+  it('sends switch_session once and opens the session it read in the chat', async () => {
     const { navigateTo } = await import('$lib/services/navigation');
     vi.mocked(navigateTo).mockClear();
     const { component } = render(NotificationPanel, { panelOpen: true, onRefreshBadge: vi.fn() });
     await (component as any).handleRowClick(changeBell);
-    expect(navigateTo).toHaveBeenCalledWith({
-      view: 'kanban', projectId: 'proj-x', sessionId: 'sess-job-target',
-      resolvedSession: expect.objectContaining({ id: 'sess-job-target', origin: 'schedule' }),
-    });
+    expect(invokeMock.mock.calls.filter((c) => c[0] === 'switch_session')).toHaveLength(1);
+    expect(get(activeChatThreadId)).toBe('sess-job-target');
+    expect(get(activeSessionOrigin)).toBe('schedule');
+    expect(invokeMock).toHaveBeenCalledWith('set_viewing_session', { sessionId: 'sess-job-target' });
+    expect(navigateTo).not.toHaveBeenCalled();
   });
 });

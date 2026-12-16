@@ -268,27 +268,12 @@ export interface SessionOpenDeps {
    *  click: it is the ONLY mechanism that resolves a job-origin session
    *  WITHOUT demoting the project's real active interactive session. */
   switchSession: (sessionId: string) => Promise<{ id: string; project_id: string }>;
-  /** `navigateTo`, the same imperative navigation helper
-   *  `NotificationPanel.svelte`'s `target_kind === 'session'` case uses. */
-  navigateTo: (dest: {
-    view: 'home' | 'kanban';
-    projectId?: string;
-    sessionId?: string;
-    /** #938: the session `switchSession` returned, so `navigateTo` does not send it again. */
-    resolvedSession?: { id: string; project_id: string };
-  }) => Promise<unknown>;
-  /**
-   * #3166 C58: `sessionStore.setActiveSessionFromSwitch` — the Jobs
-   * card is a job-session entry point that bypasses
-   * `SessionDropdownHeader`'s own `switchSession`/`loadSessions`
-   * (its `$effect` only re-fires on a `projectId` change), so without
-   * this call the header kept showing the project's ordinary session's
-   * stale name after opening a job session in the SAME project. Takes
-   * whatever `switchSession` above already returned — no second round
-   * trip. Optional so this file's own earlier tests (which don't
-   * exercise this side effect) keep working unchanged.
-   */
-  setActiveSession?: (session: { id: string; project_id: string }) => void;
+  /** #904 (§42.12): `openSessionInChat` (`$lib/services/openInChat.ts`),
+   *  the one way every job-open path puts a session in the chat. It is
+   *  handed the session `switchSession` already returned (#938: no second
+   *  `switch_session`), sets the header's session (#3166 C58), and leaves
+   *  the Desk where it is. Injected for the same reason as `switchSession`. */
+  openInChat: (session: { id: string; project_id: string }) => Promise<unknown>;
   /**
    * #3151 PR1 Commit F: the chat view's own current session, read ONCE
    * before switching — handed to `recordBackTarget` below so the back
@@ -303,17 +288,17 @@ export interface SessionOpenDeps {
    * dependency," and `$lib/services/jobSessionBack.ts`'s real
    * `recordJobSessionEntry` imports `$lib/api`. The real caller
    * (`ScheduledPanel.svelte`) wires the real function in; tests inject
-   * a spy, same as `switchSession`/`navigateTo` above.
+   * a spy, same as `switchSession`/`openInChat` above.
    */
   recordBackTarget?: (previousSessionId: string | null, targetSessionId: string) => void;
 }
 
 /**
- * Row click → open that schedule's session, via the EXACT SAME frontend
- * path a notification's click-to-open already uses
- * (`NotificationPanel.svelte`'s `target_kind === 'session'` case):
- * `switchSession` (PR 6's origin-guarded `demote_and_promote`) then
- * `navigateTo`. Never a new command, never a new guard — task item 4.
+ * Row click → open that schedule's session in the chat, via the EXACT SAME
+ * path a notification's click-to-open uses (`NotificationPanel.svelte`'s
+ * `target_kind === 'session'` case): `switchSession` (PR 6's origin-guarded
+ * `demote_and_promote`) then `openSessionInChat`. Never a new command,
+ * never a new guard — task item 4. #904 (§42.12): the Desk does not move.
  *
  * Extracted as a pure, dependency-injected function (not inline in
  * `ScheduledPanel.svelte`) so it has a real Vitest surface without
@@ -327,13 +312,7 @@ export async function openScheduledJobSession(
   // was a moment ago," the one-deep back target.
   const previousSessionId = deps.getCurrentSessionId?.() ?? null;
   const session = await deps.switchSession(row.session_id);
-  deps.setActiveSession?.(session);
-  const isHome = !session.project_id || session.project_id === 'workspace';
-  if (isHome) {
-    await deps.navigateTo({ view: 'home', sessionId: row.session_id, resolvedSession: session });
-  } else {
-    await deps.navigateTo({ view: 'kanban', projectId: session.project_id, sessionId: row.session_id, resolvedSession: session });
-  }
+  await deps.openInChat(session);
   deps.recordBackTarget?.(previousSessionId, row.session_id);
 }
 

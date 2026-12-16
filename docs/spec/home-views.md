@@ -170,6 +170,7 @@ Rules that hold for everything below (Matt, #799):
 - **Narrow windows.** When the Jobs column, the chat, and the Desk cannot all fit, the chat folds to its strip first, then Jobs closes.
 - **Opening a job's session switches the chat and leaves the Desk as it was (Matt, Dec 12).** This holds from the Jobs column, from a notification, and from the back button. Today each of those also moves the page to Home or the job's project board; that jump is removed.
 - **If the chat is folded**, opening a job unfolds it. **From Settings**, opening a job closes Settings and shows Home. That is the only case where opening a job changes the Desk.
+- **One open path (#904).** `openSessionInChat` (`src/lib/services/openInChat.ts`) is the one way a given session is put in the chat. The Jobs row, a notification, a job receipt, the back button, and "Just Start Chatting" each send `switch_session`, then hand it the session. It sets the open session, tells the backend that session is being viewed, unfolds the chat, and never moves the Desk except to leave Settings for Home. `navigateTo` no longer takes a session.
 - **Creating a job from a session does not navigate.** The "Scheduled" chip and the update in that session stay as today.
 - **A job that fires raises a notification** that routes to the job's session, with today's exceptions (no finished bell while that session is open, for example).
 - **A job session's limits follow its job's group**, Home or a project, like any session.

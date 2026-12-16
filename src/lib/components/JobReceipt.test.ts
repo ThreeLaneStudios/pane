@@ -7,15 +7,22 @@ import { resolve } from 'node:path';
 import JobReceipt from './JobReceipt.svelte';
 import { receiptAnchor } from '$lib/jobReceipt';
 import type { JobReceiptFields } from '$lib/api';
+import { canvasState } from '$lib/stores/canvas';
+import { activeChatThreadId } from '$lib/stores/app';
 
-const { switchSessionMock, navigateToMock } = vi.hoisted(() => ({ switchSessionMock: vi.fn(), navigateToMock: vi.fn() }));
+const { switchSessionMock, navigateToMock, setViewingSessionMock } = vi.hoisted(() => ({ switchSessionMock: vi.fn(), navigateToMock: vi.fn(), setViewingSessionMock: vi.fn() }));
 vi.mock('$lib/api', () => ({
   switchSession: switchSessionMock,
   getActiveSession: vi.fn(),
-  setViewingSession: vi.fn().mockResolvedValue(undefined),
+  setViewingSession: setViewingSessionMock,
   getChatMessages: vi.fn().mockResolvedValue([]),
 }));
-vi.mock('$lib/services/navigation', () => ({ navigateTo: navigateToMock }));
+// #904: the real module with only `navigateTo` replaced, so the helpers
+// `openSessionInChat` shares with it are real.
+vi.mock('$lib/services/navigation', async (importOriginal) => ({
+  ...((await importOriginal()) as object),
+  navigateTo: navigateToMock,
+}));
 vi.mock('$lib/stores/sessionStore', () => ({ sessionStore: { setActiveSessionFromSwitch: vi.fn() } }));
 
 const base: JobReceiptFields = {
@@ -29,6 +36,8 @@ const draw = (fields: Partial<JobReceiptFields>, content = HEADER + 'Found three
 beforeEach(() => {
   switchSessionMock.mockReset().mockResolvedValue({ id: 'sess-job', project_id: 'workspace' });
   navigateToMock.mockReset().mockResolvedValue(undefined);
+  setViewingSessionMock.mockReset().mockResolvedValue(undefined);
+  canvasState.set({ view: 'kanban', data: {}, context: { projectId: 'proj-q' } as any });
   receiptAnchor.set(null);
 });
 
@@ -86,7 +95,10 @@ describe('JobReceipt', () => {
   it('Open session switches to the job session and records the anchor; an unsettled run opens at the end', async () => {
     const { getByRole, unmount } = draw({});
     await fireEvent.click(getByRole('button', { name: 'Open session' }));
-    await vi.waitFor(() => expect(navigateToMock).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-job', resolvedSession: { id: 'sess-job', project_id: 'workspace' } }));
+    // #904 (§42.12): the chat switches to the job session; the Desk stays.
+    await vi.waitFor(() => expect(setViewingSessionMock).toHaveBeenCalledWith('sess-job'));
+    expect(get(activeChatThreadId)).toBe('sess-job');
+    expect(navigateToMock).not.toHaveBeenCalled();
     expect(switchSessionMock).toHaveBeenCalledWith('sess-job');
     expect(get(receiptAnchor)).toEqual({ sessionId: 'sess-job', messageId: 'own-1' });
     unmount();
@@ -108,13 +120,16 @@ describe('JobReceipt', () => {
 describe('JobReceipt: one press of Open session (#938)', () => {
   it('sends switch_session once, with the real navigateTo', async () => {
     // The real navigateTo, not the mock: the count only means something if the
-    // code that used to send the second command is in the run.
+    // code that used to send the second command is in the run. #904: only the
+    // Settings case still calls navigateTo (to show Home), so open from there.
     const actual = await vi.importActual<typeof import('$lib/services/navigation')>('$lib/services/navigation');
     navigateToMock.mockImplementation(actual.navigateTo);
+    canvasState.set({ view: 'settings', data: {}, context: {} as any });
     const { getByRole } = draw({});
     await fireEvent.click(getByRole('button', { name: 'Open session' }));
     await vi.waitFor(() => expect(navigateToMock).toHaveBeenCalled());
     await navigateToMock.mock.results[0].value;
+    expect(navigateToMock).toHaveBeenCalledWith({ view: 'home' });
     expect(switchSessionMock).toHaveBeenCalledTimes(1);
   });
 

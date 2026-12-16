@@ -339,57 +339,58 @@ describe('#3050 PR 8 — 24-hour time formatting (Matt\'s override of the sheet\
   });
 });
 
-describe('#3050 PR 8 — openScheduledJobSession (row click -> switch_session + navigateTo, task item 4)', () => {
-  it('calls switchSession with the row\'s session_id, then navigateTo({ view: "home" }) for a workspace-scoped session', async () => {
+describe('#3050 PR 8 — openScheduledJobSession (row click -> switch_session + open in the chat, task item 4)', () => {
+  // #904 (§42.12): the row click switches only the chat. The session
+  // `switchSession` returned goes to `openInChat`; nothing moves the Desk,
+  // whether the session is Home's or a project's.
+  it('calls switchSession with the row\'s session_id, then hands a workspace-scoped session to openInChat', async () => {
     const switchSession = vi.fn().mockResolvedValue({ id: 'sess-1', project_id: 'workspace' });
-    const navigateTo = vi.fn().mockResolvedValue(undefined);
+    const openInChat = vi.fn().mockResolvedValue(undefined);
 
-    await openScheduledJobSession(row({ session_id: 'sess-1' }), { switchSession, navigateTo });
+    await openScheduledJobSession(row({ session_id: 'sess-1' }), { switchSession, openInChat });
 
     expect(switchSession).toHaveBeenCalledWith('sess-1');
-    // #938: the session `switchSession` already returned is handed on, so
-    // `navigateTo` does not send `switch_session` a second time.
-    expect(navigateTo).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-1', resolvedSession: { id: 'sess-1', project_id: 'workspace' } });
+    expect(openInChat).toHaveBeenCalledWith({ id: 'sess-1', project_id: 'workspace' });
   });
 
-  it('calls navigateTo({ view: "kanban", projectId }) for a project-scoped session', async () => {
+  it('hands a project-scoped session to openInChat the same way (no project board)', async () => {
     const switchSession = vi.fn().mockResolvedValue({ id: 'sess-2', project_id: 'proj-cabinet' });
-    const navigateTo = vi.fn().mockResolvedValue(undefined);
+    const openInChat = vi.fn().mockResolvedValue(undefined);
 
-    await openScheduledJobSession(row({ session_id: 'sess-2' }), { switchSession, navigateTo });
+    await openScheduledJobSession(row({ session_id: 'sess-2' }), { switchSession, openInChat });
 
-    expect(navigateTo).toHaveBeenCalledWith({ view: 'kanban', projectId: 'proj-cabinet', sessionId: 'sess-2', resolvedSession: { id: 'sess-2', project_id: 'proj-cabinet' } });
+    expect(openInChat).toHaveBeenCalledWith({ id: 'sess-2', project_id: 'proj-cabinet' });
   });
 
-  /** Mutation guard: a row click that navigates WITHOUT first calling
+  /** Mutation guard: a row click that opens WITHOUT first calling
    *  switchSession would never go through PR 6's origin guard at all
    *  (the backend's own `demote_and_promote` origin-guard mutation is
    *  covered by PR 6's own test suite — this test instead pins the
    *  FRONTEND wiring: switchSession must be called, not bypassed). */
-  it('never calls navigateTo before switchSession resolves (no bypass of the origin guard)', async () => {
+  it('never calls openInChat before switchSession resolves (no bypass of the origin guard)', async () => {
     const callOrder: string[] = [];
     const switchSession = vi.fn().mockImplementation(async () => {
       callOrder.push('switchSession');
       return { id: 'sess-3', project_id: 'workspace' };
     });
-    const navigateTo = vi.fn().mockImplementation(async () => {
-      callOrder.push('navigateTo');
+    const openInChat = vi.fn().mockImplementation(async () => {
+      callOrder.push('openInChat');
     });
 
-    await openScheduledJobSession(row({ session_id: 'sess-3' }), { switchSession, navigateTo });
+    await openScheduledJobSession(row({ session_id: 'sess-3' }), { switchSession, openInChat });
 
-    expect(callOrder).toEqual(['switchSession', 'navigateTo']);
+    expect(callOrder).toEqual(['switchSession', 'openInChat']);
   });
 
   // #3151 PR1 Commit F — the one-deep back target is recorded on entry.
   it('records the back target with the PREVIOUS session id, read before switching', async () => {
     const switchSession = vi.fn().mockResolvedValue({ id: 'sess-job', project_id: 'proj-x' });
-    const navigateTo = vi.fn().mockResolvedValue(undefined);
+    const openInChat = vi.fn().mockResolvedValue(undefined);
     const recordBackTarget = vi.fn();
 
     await openScheduledJobSession(row({ session_id: 'sess-job' }), {
       switchSession,
-      navigateTo,
+      openInChat,
       getCurrentSessionId: () => 'sess-was-here',
       recordBackTarget,
     });
@@ -399,34 +400,38 @@ describe('#3050 PR 8 — openScheduledJobSession (row click -> switch_session + 
 
   it('with no getCurrentSessionId/recordBackTarget deps supplied (e.g. this file\'s own earlier tests), the row click still succeeds — both are optional', async () => {
     const switchSession = vi.fn().mockResolvedValue({ id: 'sess-job', project_id: 'proj-x' });
-    const navigateTo = vi.fn().mockResolvedValue(undefined);
+    const openInChat = vi.fn().mockResolvedValue(undefined);
 
     await expect(
-      openScheduledJobSession(row({ session_id: 'sess-job' }), { switchSession, navigateTo })
+      openScheduledJobSession(row({ session_id: 'sess-job' }), { switchSession, openInChat })
     ).resolves.toBeUndefined();
   });
 
-  // #3166 C58: the Jobs card bypasses SessionDropdownHeader's own
-  // switchSession/loadSessions path too — same fix as the bell.
-  it('calls setActiveSession with the Session switchSession resolved, reusing it rather than fetching again', async () => {
+  // #3166 C58, moved by #904: `openSessionInChat` now sets the header's
+  // session itself, so the row hands it the Session switchSession already
+  // resolved, with no second fetch.
+  it('hands openInChat the Session switchSession resolved, reusing it rather than fetching again', async () => {
     const resolvedSession = { id: 'sess-job', project_id: 'proj-x', title: 'Morning brief' };
     const switchSession = vi.fn().mockResolvedValue(resolvedSession);
-    const navigateTo = vi.fn().mockResolvedValue(undefined);
-    const setActiveSession = vi.fn();
+    const openInChat = vi.fn().mockResolvedValue(undefined);
 
-    await openScheduledJobSession(row({ session_id: 'sess-job' }), { switchSession, navigateTo, setActiveSession });
+    await openScheduledJobSession(row({ session_id: 'sess-job' }), { switchSession, openInChat });
 
-    expect(setActiveSession).toHaveBeenCalledWith(resolvedSession);
+    expect(openInChat).toHaveBeenCalledWith(resolvedSession);
+    expect(openInChat).toHaveBeenCalledTimes(1);
     expect(switchSession).toHaveBeenCalledTimes(1);
   });
 
-  it('with no setActiveSession dep supplied, the row click still succeeds — optional, same as getCurrentSessionId/recordBackTarget', async () => {
-    const switchSession = vi.fn().mockResolvedValue({ id: 'sess-job', project_id: 'proj-x' });
-    const navigateTo = vi.fn().mockResolvedValue(undefined);
+  it('PIN: a failed switchSession rejects and opens nothing, records nothing', async () => {
+    const switchSession = vi.fn().mockRejectedValue(new Error('gone'));
+    const openInChat = vi.fn();
+    const recordBackTarget = vi.fn();
 
     await expect(
-      openScheduledJobSession(row({ session_id: 'sess-job' }), { switchSession, navigateTo })
-    ).resolves.toBeUndefined();
+      openScheduledJobSession(row({ session_id: 'sess-job' }), { switchSession, openInChat, getCurrentSessionId: () => 'sess-was-here', recordBackTarget })
+    ).rejects.toThrow('gone');
+    expect(openInChat).not.toHaveBeenCalled();
+    expect(recordBackTarget).not.toHaveBeenCalled();
   });
 });
 
