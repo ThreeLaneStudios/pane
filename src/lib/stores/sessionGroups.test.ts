@@ -25,7 +25,7 @@ vi.mock('$lib/api', () => ({
 import * as api from '$lib/api';
 import { projects, activeChatThreadId } from '$lib/stores/app';
 import { sessionStore } from '$lib/stores/sessionStore';
-import { groupSessions, sessionGroups, refreshSessionGroups, resetSessionGroups } from './sessionGroups';
+import { groupSessions, sessionGroups, sessionGroupsFailed, refreshSessionGroups, resetSessionGroups } from './sessionGroups';
 
 let n = 0;
 function item(o: Partial<SessionListItem> = {}): SessionListItem {
@@ -190,6 +190,35 @@ describe('sessionGroups store', () => {
     unsub();
   });
 
+  it('sets the failed state and keeps the old list when a refresh fails, then clears it on the next success', async () => {
+    const unsub = await started();
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(get(sessionGroupsFailed)).toBe(false);
+    vi.mocked(api.listAllSessions).mockRejectedValueOnce(new Error('secret-path /home/x boom'));
+    const ok = await refreshSessionGroups();
+    await tick();
+    expect(ok).toBe(false);
+    expect(get(sessionGroupsFailed)).toBe(true);
+    expect(ids(get(sessionGroups)[1].visible)).toEqual(['a']);
+    // The failed state is a plain flag: no error text rides in it.
+    expect(get(sessionGroupsFailed)).toBe(true);
+    vi.mocked(api.listAllSessions).mockResolvedValueOnce([item({ id: 'b', project_id: 'p1' })]);
+    const ok2 = await refreshSessionGroups();
+    await tick();
+    expect(ok2).toBe(true);
+    expect(get(sessionGroupsFailed)).toBe(false);
+    expect(ids(get(sessionGroups)[1].visible)).toEqual(['b']);
+    err.mockRestore();
+    unsub();
+  });
+
+  it('reports success to a caller of refreshSessionGroups, and true before the store has started', async () => {
+    expect(await refreshSessionGroups()).toBe(true);
+    const unsub = await started();
+    expect(await refreshSessionGroups()).toBe(true);
+    unsub();
+  });
+
   it('refreshes on create', async () => {
     const unsub = await started();
     await sessionStore.createSession('p1', 'agent-1');
@@ -255,7 +284,7 @@ describe('sessionGroups store', () => {
     unsub();
   });
 
-  it('refreshes on an explicit request (first message sent)', async () => {
+  it('refreshes on an explicit request', async () => {
     const unsub = await started();
     await refreshSessionGroups();
     await tick();
