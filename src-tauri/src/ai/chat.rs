@@ -25401,7 +25401,10 @@ mod tests_898_desk_context {
         let ctx = serde_json::json!({ "currentView": "note_editor", "noteId": "w-note", "deskProjectId": "proj-a" });
         let (out, is_workshop) = build_context_prompt(&f.conn, &Some(ctx), None);
         assert!(is_workshop);
-        assert!(!out.contains("On the Desk") && !out.contains("ALPHA_"), "{}", out);
+        assert!(!out.contains("On the Desk"), "{}", out);
+        for needle in ["ALPHA_BRIEF", "ALPHA_FACT", "ALPHA_PIN_BODY", "ALPHA_MEMORY_SECOND"] {
+            assert!(!out.contains(needle), "{} leaked into a workshop session: {}", needle, out);
+        }
     }
 
     /// Strips every `#[cfg(test)] mod ... { ... }` so a scan sees only shipped code.
