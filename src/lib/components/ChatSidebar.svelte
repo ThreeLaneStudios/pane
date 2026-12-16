@@ -4,6 +4,7 @@
   import { goToJobSessionBackTarget, shouldShowJobSessionBackButton } from '$lib/services/jobSessionBack';
   import { get } from 'svelte/store';
   import { canvasState } from '$lib/stores/canvas';
+  import { deskProjectForStamp } from '$lib/utils/deskStamp';
   // probe: instrument all $activeNote write sites — investigating #2214 delete-close latch
   const DEBUG = typeof localStorage !== 'undefined' && localStorage.getItem('pane-debug') === '1';
   function logAnSet(caller: string, newVal: unknown): void {
@@ -888,7 +889,7 @@
    * Creates stream callbacks for sendMessage.
    * Captures threadId and messageId at call time for nav-away safety.
    */
-  function createStreamCallbacks(threadIdForStream: string, msgId: string, projectIdForStream: string | null = null) {
+  function createStreamCallbacks(threadIdForStream: string, msgId: string, projectIdForStream: string | null = null, deskProjectIdForStream: string | null = null) {
     return {
       onChunk: (text: string) => {
         // ISSUE 3 DIAGNOSTIC: Log chunk arrival
@@ -985,7 +986,7 @@
           const toolCallsJson = toolCalls?.length ? JSON.stringify(toolCalls) : null;
           const toolResultsJson = toolResults?.length ? JSON.stringify(toolResults) : null;
           try {
-            await api.saveAssistantMessage(persistThreadId, projectIdForStream || 'workspace', displayText, msgId, toolCallsJson, toolResultsJson, model || null, image_attachment_ids?.join(',') || null);
+            await api.saveAssistantMessage(persistThreadId, projectIdForStream || 'workspace', displayText, msgId, toolCallsJson, toolResultsJson, model || null, image_attachment_ids?.join(',') || null, deskProjectIdForStream);
             console.log('[CHAT-PERSIST] Assistant message saved to thread:', persistThreadId);
             streamManager.setPendingResult(persistThreadId);
           } catch (e) {
@@ -1213,6 +1214,7 @@
               toolResultsJson,
               null, // model not available on error path
               partial.image_attachment_ids?.join(',') || null,
+              deskProjectIdForStream,
             );
             console.log('[CHAT-PERSIST] Partial stream saved on error for thread:', persistThreadId);
           } catch (e) {
@@ -1428,17 +1430,22 @@
 
       isStreaming = true;  // Set BEFORE any await to guard effects — must be outside !isRetry gate
 
+      // #901 (§42.10): captured ONCE, at send time, and carried by parameter.
+      // The same allow-list helper feeds the wire value below.
+      const deskProjectId = deskProjectForStamp($canvasState);
+
       if (!isRetry) {
         const userMessage: ChatMessage = {
           id: `temp-${Date.now()}`, thread_id: $activeChatThreadId || 'temp',
           role: 'user', content, created_at: new Date().toISOString(),
           attachment_ids: attachmentIds,
+          desk_project_id: deskProjectId,
         };
         allMessages = [...allMessages, userMessage];
 
         console.log('[CHAT-PERSIST] Saving user message, threadId:', $activeChatThreadId, 'content:', content.substring(0, 50));
         try {
-          const savedUserMsgId = await api.sendChatMessage($activeChatThreadId, currentProjectId || 'workspace', content, undefined, attachmentIds);
+          const savedUserMsgId = await api.sendChatMessage($activeChatThreadId, currentProjectId || 'workspace', content, undefined, attachmentIds, deskProjectId);
           // Update local message with actual DB ID (fixes #618 — extraction needs real ID)
           allMessages = allMessages.map(m => 
             m.id === userMessage.id ? { ...m, id: savedUserMsgId } : m
@@ -1452,6 +1459,7 @@
       const assistantMessage: ChatMessage = {
         id: `assistant-${Date.now()}`, thread_id: $activeChatThreadId || 'temp',
         role: 'assistant', content: '', created_at: new Date().toISOString(),
+        desk_project_id: deskProjectId,
       };
       allMessages = [...allMessages, assistantMessage];
       streamingMessageId = assistantMessage.id;
@@ -1459,7 +1467,6 @@
 
       // #897: the Desk's project travels separately as `deskProjectId`; the
       // session's project drives `projectId` and `projectName`.
-      const deskProjectId = $canvasState.context.projectId;
       let folderNames: string[] = [];
       const ctxProjectName = currentProjectName;
       if (ctxProjectName) {
@@ -1540,7 +1547,7 @@
       const streamId = await invoke('ai_chat_stream', { messages: cleanHistory, context, sessionId: sessionIdForStream }) as string;
       console.log('[CHAT] Started stream:', streamId);
 
-      streamManager.startStream(streamId, threadIdForStream, projectIdForStream, createStreamCallbacks(threadIdForStream, assistantMessage.id, projectIdForStream));
+      streamManager.startStream(streamId, threadIdForStream, projectIdForStream, createStreamCallbacks(threadIdForStream, assistantMessage.id, projectIdForStream, deskProjectId));
     } catch (error) {
       console.error('Failed to send message:', error);
       const failedStreamId = streamingMessageId;

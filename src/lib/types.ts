@@ -395,6 +395,9 @@ export interface ChatMessage {
   // spec-covered-by: #2030 (ADR-0059 D5, §24.8) — per-message agent attribution
   agent_id?: string | null;
   agent_name?: string | null;
+  // #901 (§42.10): the project on the Desk when this message was sent. Null
+  // or absent for a spanning view or a message sent before #900.
+  desk_project_id?: string | null;
   // §36.2.1 (#3050 PR 3): `load_chat_messages`'s SELECT now returns both
   // (Reed's scope audit §3.6 — the columns existed since migration v93 but
   // nothing selected them, so neither flag could ever reach the UI).
