@@ -8,8 +8,9 @@
  * keep `projectId`, and the component resolves names, so a rename cannot go
  * stale.
  *
- * Nothing renders this store until #905. It makes no backend call until first
- * subscribed.
+ * It makes no backend call until first subscribed. It stops watching and
+ * fetching when the last subscriber leaves (#905b: the switcher subscribes only
+ * while its list is open), and starts again on the next subscriber.
  */
 
 import { derived, get, writable, type Readable } from 'svelte/store';
@@ -93,6 +94,10 @@ let scheduledPromise: Promise<boolean> | null = null;
 let inFlight = false;
 let dirty = false;
 let unsubs: Array<() => void> = [];
+/** Live subscribers. The store watches only while this is above zero. */
+let subscribers = 0;
+/** Bumped by a reset, so an unsubscribe from before the reset cannot lower the new count. */
+let epoch = 0;
 
 /** True when the last refresh failed. The last good list stays; the next success clears it. */
 const failed = writable(false);
@@ -171,21 +176,42 @@ function start(): void {
   void refreshSessionGroups();
 }
 
-/** The grouped list. First subscription starts the store. */
+/** Stop watching. The loaded list is kept, so the next open shows it while the fresh one loads. */
+function stop(): void {
+  for (const u of unsubs) u();
+  unsubs = [];
+  started = false;
+  scheduledPromise = null;
+  dirty = false; // an in-flight fetch finishes, but starts no second loop
+}
+
+/** The grouped list. First subscription starts the store; the last unsubscribe stops it. */
 export const sessionGroups: Readable<SessionGroup[]> = {
   subscribe(run, invalidate) {
+    subscribers += 1;
     if (!started) start();
-    return groups.subscribe(run, invalidate);
+    const unsubscribe = groups.subscribe(run, invalidate);
+    const mine = epoch;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      unsubscribe();
+      if (mine !== epoch) return; // a reset already stopped this store
+      subscribers -= 1;
+      if (subscribers <= 0) {
+        subscribers = 0;
+        stop();
+      }
+    };
   },
 };
 
 /** Test and teardown helper: stop watching and forget the loaded list. */
 export function resetSessionGroups(): void {
-  for (const u of unsubs) u();
-  unsubs = [];
-  started = false;
-  scheduledPromise = null;
-  dirty = false;
+  stop();
+  subscribers = 0;
+  epoch += 1;
   failed.set(false);
   rawItems.set([]);
 }

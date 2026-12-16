@@ -1,0 +1,769 @@
+/**
+ * SessionSwitcher.test.ts: #905 piece 905b (part of #799), spec
+ * `docs/spec/home-views.md` §42.8.
+ *
+ * The one session switcher, in the composer. Assertions are on rendered rows
+ * and attributes, not on `groupSessions`. The old header and drawer are not
+ * mounted here.
+ */
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within, cleanup } from '@testing-library/svelte/svelte5';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { get } from 'svelte/store';
+import type { Agent, Project, Session, SessionListItem } from '$lib/types';
+
+const calls: string[] = [];
+
+vi.mock('$lib/api', async (orig) => ({
+  ...(await orig<typeof import('$lib/api')>()),
+  getAgents: vi.fn(),
+  listRuntimeConnections: vi.fn(),
+  listAllSessions: vi.fn(),
+  listSessions: vi.fn(async () => []),
+  switchSession: vi.fn(),
+  hideSession: vi.fn(async () => {}),
+  unhideSession: vi.fn(async () => {}),
+  renameSession: vi.fn(async () => {}),
+  createSession: vi.fn(),
+  createSessionWithCrew: vi.fn(),
+  updateSessionCrew: vi.fn(),
+}));
+vi.mock('$lib/services/openInChat', () => ({
+  openSessionInChat: vi.fn(async (s: Session) => { calls.push(`open:${s.id}`); }),
+}));
+
+import * as api from '$lib/api';
+import { openSessionInChat } from '$lib/services/openInChat';
+import { projects, activeChatThreadId, jobSessionBackTarget, activeSessionOrigin } from '$lib/stores/app';
+import { openSessionRecord } from '$lib/stores/openSessionRecord';
+import { sessionStore } from '$lib/stores/sessionStore';
+import { resetSessionGroups, sessionGroupsFailed } from '$lib/stores/sessionGroups';
+import SessionSwitcher from './SessionSwitcher.svelte';
+
+beforeAll(() => {
+  globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} } as any;
+  // vitest-setup replaces `window` with a bare stub (dispatchEvent is a no-op there).
+  const win = globalThis.window as any;
+  if (!win.addEventListener) win.addEventListener = globalThis.addEventListener?.bind(globalThis) ?? (() => {});
+  if (!win.removeEventListener) win.removeEventListener = globalThis.removeEventListener?.bind(globalThis) ?? (() => {});
+  if (!win.document) win.document = globalThis.document;
+});
+
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
+let n = 0;
+function item(o: Partial<SessionListItem> = {}): SessionListItem {
+  n += 1;
+  return {
+    id: `s${n}`, project_id: 'workspace', title: `Title ${n}`, origin: 'user',
+    created_at: '2026-12-01T10:00:00Z', last_active_at: `2026-12-01T10:00:${String(10 + n).padStart(2, '0')}Z`,
+    hidden_at: null, is_active: false, agent_id: 'ag1', crew_agent_ids: null, has_messages: true, ...o,
+  } as SessionListItem;
+}
+function agent(o: Partial<Agent> = {}): Agent {
+  return {
+    id: 'ag1', name: 'Zorblat Prime', slug: 'zp', role: 'main', is_default: true, is_active: true,
+    workspace_path: '', config_json: '{}', source: 'local', runtime_type: 'openrouter', runtime_ref: null,
+    created_at: '', updated_at: '', ...o,
+  } as Agent;
+}
+const proj = (id: string, name: string) => ({ id, name, sort_order: 0, created_at: '', updated_at: '' }) as Project;
+
+let items: SessionListItem[] = [];
+
+function openIt(s: SessionListItem | Session, origin: string | null = null) {
+  activeChatThreadId.set(s.id);
+  activeSessionOrigin.set((origin ?? s.origin) as any);
+  openSessionRecord.set(s as Session);
+}
+
+async function mount(props: Record<string, unknown> = {}) {
+  const r = render(SessionSwitcher, { props });
+  await tick();
+  return r;
+}
+async function openPanel() {
+  await fireEvent.click(screen.getByTestId('ss-trigger'));
+  await tick();
+  await tick();
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  calls.length = 0;
+  n = 0;
+  resetSessionGroups();
+  sessionStore.reset();
+  jobSessionBackTarget.set(null);
+  activeChatThreadId.set(null);
+  activeSessionOrigin.set(null);
+  openSessionRecord.set(null);
+  projects.set([proj('p1', 'Pane Marketing'), proj('p2', 'Pane App')]);
+  items = [];
+  vi.mocked(api.listAllSessions).mockImplementation(async () => [...items]);
+  vi.mocked(api.getAgents).mockResolvedValue([agent(), agent({ id: 'ag2', name: 'Quill Second', is_default: false })]);
+  vi.mocked(api.listRuntimeConnections).mockResolvedValue([
+    { runtime_type: 'openrouter', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] } as any,
+  ]);
+  vi.mocked(openSessionInChat).mockImplementation(async (s: Session) => { calls.push(`open:${s.id}`); });
+  vi.mocked(api.switchSession).mockImplementation(async (id: string) => {
+    calls.push(`switch:${id}`);
+    const found = items.find((i) => i.id === id);
+    return (found ?? item({ id })) as unknown as Session;
+  });
+});
+afterEach(() => { cleanup(); resetSessionGroups(); });
+
+describe('closed state', () => {
+  it('shows the open session name, its group, and the captain initials from the open record', async () => {
+    const a = item({ id: 'A', title: 'Week 50 planning' });
+    items = [a];
+    openIt(a);
+    await mount();
+    const t = screen.getByTestId('ss-trigger');
+    await waitFor(() => expect(t.textContent).toContain('ZP'));
+    expect(t.textContent).toContain('Home');
+    expect(t.textContent).toContain('Week 50 planning');
+  });
+
+  it('reads the open record, not sessionStore.activeSession', async () => {
+    const a = item({ id: 'A', title: 'The open one' });
+    const other = item({ id: 'B', title: 'Header session' });
+    items = [a, other];
+    openIt(a);
+    sessionStore.setActiveSessionFromSwitch(other as unknown as Session);
+    await mount();
+    expect(screen.getByTestId('ss-trigger').textContent).toContain('The open one');
+    expect(screen.getByTestId('ss-trigger').textContent).not.toContain('Header session');
+  });
+
+  it('names a project session by its project', async () => {
+    const a = item({ id: 'A', title: 'Launch plan', project_id: 'p1' });
+    items = [a];
+    openIt(a);
+    await mount();
+    expect(screen.getByTestId('ss-trigger').textContent).toContain('Pane Marketing');
+  });
+
+  it('shows a neutral line when no session is open', async () => {
+    await mount();
+    expect(screen.getByTestId('ss-trigger').textContent).toContain('Choose a session');
+  });
+
+  it('a job session open shows the job cue and its name, and the list does not hold it', async () => {
+    const job = item({ id: 'J', title: 'Daily digest', origin: 'schedule', project_id: 'p1' });
+    const normal = item({ id: 'N', title: 'Normal chat' });
+    items = [normal]; // the backend leaves job sessions out
+    openIt(job);
+    await mount();
+    expect(screen.getByTestId('ss-job-cue').textContent).toContain('Job session');
+    expect(screen.getByTestId('ss-trigger').textContent).toContain('Daily digest');
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    expect(within(panel).queryByText('Daily digest')).toBeNull();
+    expect(within(panel).getByText('Normal chat')).toBeTruthy();
+  });
+
+  it('no job cue for an ordinary session', async () => {
+    const a = item({ id: 'A' });
+    items = [a];
+    openIt(a);
+    await mount();
+    expect(screen.queryByTestId('ss-job-cue')).toBeNull();
+  });
+});
+
+describe('the open list', () => {
+  it('lists Home first, then projects in the projects-store order, each with its sessions', async () => {
+    items = [
+      item({ id: 'a', title: 'In app', project_id: 'p2' }),
+      item({ id: 'b', title: 'In marketing', project_id: 'p1' }),
+      item({ id: 'c', title: 'In home', project_id: 'workspace' }),
+    ];
+    openIt(items[2]);
+    await mount();
+    await openPanel();
+    const groups = screen.getAllByRole('group').map((g) => g.getAttribute('aria-label'));
+    expect(groups).toEqual(['Home', 'Pane Marketing', 'Pane App']);
+  });
+
+  it('lists the open empty session, and leaves out another empty one', async () => {
+    const open = item({ id: 'o', title: 'Open and empty', has_messages: false });
+    const other = item({ id: 'e', title: 'Other empty', has_messages: false });
+    items = [open, other];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    expect(within(panel).getAllByText('Open and empty').length).toBeGreaterThan(0);
+    expect(within(panel).queryByText('Other empty')).toBeNull();
+  });
+
+  it('puts hidden sessions in each group\'s Hidden list, and recovered ones in Home\'s', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    items = [
+      open,
+      item({ id: 'h1', title: 'Hidden in project', project_id: 'p1', hidden_at: '2026-12-02T00:00:00Z' }),
+      item({ id: 'r1', title: 'Recovered one', project_id: '__recovered__', hidden_at: '2026-12-02T00:00:00Z', origin: 'recovered' }),
+    ];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    // Hidden rows are not shown until the group's Hidden list is opened.
+    expect(within(panel).queryByText('Recovered one')).toBeNull();
+    const home = within(panel).getByRole('group', { name: 'Home' });
+    await fireEvent.click(within(home).getByRole('button', { name: /Hidden \(1\)/ }));
+    expect(within(home).getByText('Recovered one')).toBeTruthy();
+    const proj1 = within(panel).getByRole('group', { name: 'Pane Marketing' });
+    await fireEvent.click(within(proj1).getByRole('button', { name: /Pane Marketing/ }));
+    expect(within(proj1).queryByText('Recovered one')).toBeNull();
+    await fireEvent.click(within(proj1).getByRole('button', { name: /Hidden \(1\)/ }));
+    expect(within(proj1).getByText('Hidden in project')).toBeTruthy();
+  });
+
+  it('search narrows the rows by title and drops groups with no match', async () => {
+    const open = item({ id: 'o', title: 'Weekly planning' });
+    items = [open, item({ id: 'b', title: 'Brand ideas', project_id: 'p1' }), item({ id: 'c', title: 'Taxes' })];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    await fireEvent.input(within(panel).getByRole('searchbox', { name: 'Search sessions' }), { target: { value: 'brand' } });
+    expect(within(panel).getByText('Brand ideas')).toBeTruthy();
+    expect(within(panel).queryByText('Weekly planning')).toBeNull();
+    expect(within(panel).queryByText('Taxes')).toBeNull();
+    expect(within(panel).queryByRole('group', { name: 'Home' })).toBeNull();
+    await fireEvent.input(within(panel).getByRole('searchbox'), { target: { value: 'zzz-no-match' } });
+    expect(within(panel).getByText(/No sessions match/)).toBeTruthy();
+  });
+
+  it('each row shows its captain', async () => {
+    const a = item({ id: 'a', title: 'Alpha', agent_id: 'ag2' });
+    items = [a];
+    openIt(a);
+    await mount();
+    await openPanel();
+    const row = within(screen.getByTestId('ss-panel')).getByText('Alpha').closest('.session-row') as HTMLElement;
+    expect(within(row).getByTestId('session-row-crew-cluster').textContent).toContain('QS');
+  });
+});
+
+describe('row menu', () => {
+  it('has exactly Rename and Hide, and no move item', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    const b = item({ id: 'b', title: 'Other row' });
+    items = [open, b];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const row = within(screen.getByTestId('ss-panel')).getByText('Other row').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    const menu = within(row).getByRole('menu');
+    const labels = within(menu).getAllByRole('menuitem').map((m) => m.textContent!.replace(/\s+/g, ' ').trim());
+    expect(labels).toEqual(['✏ Rename', 'Hide — reversible']);
+    expect(menu.textContent!.toLowerCase()).not.toMatch(/move|delete|remove/);
+  });
+
+  it('a hidden row offers Unhide and nothing else', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    items = [open, item({ id: 'h', title: 'Tucked away', hidden_at: '2026-12-02T00:00:00Z' })];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    await fireEvent.click(within(panel).getByRole('button', { name: /Hidden \(1\)/ }));
+    const row = within(panel).getByText('Tucked away').closest('.session-row') as HTMLElement;
+    expect(within(row).getByRole('button', { name: 'Unhide session' })).toBeTruthy();
+    expect(within(row).queryByRole('button', { name: 'Session options' })).toBeNull();
+  });
+
+  it('Hide is disabled on the open row and a short reason shows', async () => {
+    const open = item({ id: 'o', title: 'Open row' });
+    items = [open, item({ id: 'b', title: 'Second' })];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const row = within(screen.getByTestId('ss-panel')).getAllByText('Open row')[0].closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    const hide = within(row).getByRole('menuitem', { name: /Hide/ }) as HTMLButtonElement;
+    expect(hide.disabled).toBe(true);
+    expect(screen.getByTestId('ss-open-note').textContent).toMatch(/open/i);
+    await fireEvent.click(hide);
+    expect(api.hideSession).not.toHaveBeenCalled();
+  });
+
+  it('Hide is disabled for the only visible session of a group', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    const lone = item({ id: 'l', title: 'Lone project row', project_id: 'p1' });
+    items = [open, lone];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    await fireEvent.click(within(panel).getByRole('button', { name: /Pane Marketing/ }));
+    const row = within(panel).getByText('Lone project row').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    expect((within(row).getByRole('menuitem', { name: /Hide/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('hide, unhide, and rename each cause one list refresh and call the backend', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    const b = item({ id: 'b', title: 'Row B' });
+    const c = item({ id: 'c', title: 'Row C' });
+    const h = item({ id: 'h', title: 'Row H', hidden_at: '2026-12-02T00:00:00Z' });
+    items = [open, b, c, h];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    const listCalls = () => vi.mocked(api.listAllSessions).mock.calls.length;
+
+    let before = listCalls();
+    let row = within(panel).getByText('Row B').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    await fireEvent.click(within(row).getByRole('menuitem', { name: /Hide/ }));
+    await waitFor(() => expect(api.hideSession).toHaveBeenCalledWith('b'));
+    await tick(); await tick();
+    expect(listCalls()).toBe(before + 1);
+
+    await fireEvent.click(within(panel).getByRole('button', { name: /Hidden/ }));
+    before = listCalls();
+    row = within(panel).getByText('Row H').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Unhide session' }));
+    await waitFor(() => expect(api.unhideSession).toHaveBeenCalledWith('h'));
+    await tick(); await tick();
+    expect(listCalls()).toBe(before + 1);
+
+    before = listCalls();
+    row = within(panel).getByText('Row C').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    await fireEvent.click(within(row).getByRole('menuitem', { name: /Rename/ }));
+    const input = within(row).getByLabelText('Rename session') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'Row C renamed' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(api.renameSession).toHaveBeenCalledWith('c', 'Row C renamed'));
+    await tick(); await tick();
+    expect(api.switchSession).not.toHaveBeenCalled(); // Enter in the rename box must not also pick the row
+    expect(listCalls()).toBe(before + 1);
+  });
+
+  it('a failed rename keeps the old title on the closed line and in the open record, and shows the error', async () => {
+    const open = item({ id: 'o', title: 'Old title' });
+    items = [open];
+    openIt(open);
+    vi.mocked(api.renameSession).mockRejectedValueOnce(new Error('disk full'));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    const row = within(panel).getByText('Old title').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    await fireEvent.click(within(row).getByRole('menuitem', { name: /Rename/ }));
+    const input = within(row).getByLabelText('Rename session') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'Unsaved new name' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(api.renameSession).toHaveBeenCalledWith('o', 'Unsaved new name'));
+    await tick(); await tick();
+    expect(screen.getByText('Could not rename that session.')).toBeTruthy();
+    expect(get(openSessionRecord)?.title).toBe('Old title');
+    expect(screen.getByTestId('ss-trigger').textContent).toContain('Old title');
+    expect(screen.getByTestId('ss-trigger').textContent).not.toContain('Unsaved new name');
+    err.mockRestore();
+  });
+
+  it('after a row action in another project, the open session is still the one in the header store', async () => {
+    const open = item({ id: 'o', title: 'Open home' });
+    const other = item({ id: 'x', title: 'Project row', project_id: 'p1' });
+    const other2 = item({ id: 'y', title: 'Second project row', project_id: 'p1' });
+    items = [open, other, other2];
+    openIt(open);
+    sessionStore.setActiveSessionFromSwitch(open as unknown as Session);
+    // The store reload for project p1 would make its own active session the header's session.
+    vi.mocked(api.listSessions).mockResolvedValue([{ ...other, is_active: true } as unknown as Session]);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    await fireEvent.click(within(panel).getByRole('button', { name: /Pane Marketing/ }));
+    const row = within(panel).getByText('Project row').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    await fireEvent.click(within(row).getByRole('menuitem', { name: /Hide/ }));
+    await waitFor(() => expect(api.hideSession).toHaveBeenCalledWith('x'));
+    await tick(); await tick();
+    expect(get(sessionStore).activeSession?.id).toBe('o');
+    expect(get(openSessionRecord)?.id).toBe('o');
+  });
+});
+
+describe('switching', () => {
+  it('sends switch_session first, then clears the back target, then opens the session', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    const target = item({ id: 't', title: 'Target row', project_id: 'p1' });
+    items = [open, target];
+    openIt(open);
+    jobSessionBackTarget.set('prev');
+    vi.mocked(openSessionInChat).mockImplementation(async (s: Session) => {
+      calls.push(`open:${s.id};back=${get(jobSessionBackTarget)}`);
+    });
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    await fireEvent.click(within(panel).getByRole('button', { name: /Pane Marketing/ }));
+    await fireEvent.click(within(panel).getByText('Target row'));
+    await waitFor(() => expect(calls.length).toBe(2));
+    expect(calls).toEqual(['switch:t', 'open:t;back=null']);
+    // The list closes after a pick.
+    expect(screen.queryByTestId('ss-panel')).toBeNull();
+  });
+
+  it('hands over the session record that switch_session returned', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    const target = item({ id: 't', title: 'Target' });
+    items = [open, target];
+    openIt(open);
+    const fresh = { ...target, title: 'Fresh from backend' } as unknown as Session;
+    vi.mocked(api.switchSession).mockResolvedValue(fresh);
+    await mount();
+    await openPanel();
+    await fireEvent.click(within(screen.getByTestId('ss-panel')).getByText('Target'));
+    await waitFor(() => expect(openSessionInChat).toHaveBeenCalled());
+    expect(vi.mocked(openSessionInChat).mock.calls[0][0]).toBe(fresh);
+  });
+
+  it('a failed switch opens nothing, keeps the back target, and tells the user', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    const target = item({ id: 't', title: 'Target' });
+    items = [open, target];
+    openIt(open);
+    jobSessionBackTarget.set('prev');
+    vi.mocked(api.switchSession).mockRejectedValue(new Error('boom'));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await mount();
+    await openPanel();
+    await fireEvent.click(within(screen.getByTestId('ss-panel')).getByText('Target'));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/could not open/i));
+    expect(openSessionInChat).not.toHaveBeenCalled();
+    expect(get(jobSessionBackTarget)).toBe('prev');
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it('works when the open session is a job session', async () => {
+    const job = item({ id: 'J', title: 'A job', origin: 'spawn' });
+    const target = item({ id: 't', title: 'Back to chat' });
+    items = [target];
+    openIt(job);
+    jobSessionBackTarget.set('t');
+    await mount();
+    await openPanel();
+    await fireEvent.click(within(screen.getByTestId('ss-panel')).getByText('Back to chat'));
+    await waitFor(() => expect(calls).toContain('open:t'));
+    expect(get(jobSessionBackTarget)).toBeNull();
+  });
+});
+
+describe('new session', () => {
+  async function startNew(openItem: SessionListItem) {
+    items = [openItem];
+    openIt(openItem);
+    await mount();
+    await fireEvent.click(screen.getByTestId('ss-new-line'));
+    await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+  }
+
+  it('from a Home session creates in Home and opens the result', async () => {
+    const created = item({ id: 'new1', title: '' }) as unknown as Session;
+    vi.mocked(api.createSession).mockResolvedValue(created);
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(created);
+    await startNew(item({ id: 'o', title: 'Open' }));
+    await fireEvent.click(screen.getByTestId('ns-start-btn'));
+    await waitFor(() => expect(openSessionInChat).toHaveBeenCalled());
+    expect(vi.mocked(api.createSessionWithCrew).mock.calls[0] ?? vi.mocked(api.createSession).mock.calls[0]).toBeTruthy();
+    const call = (vi.mocked(api.createSessionWithCrew).mock.calls[0] ?? vi.mocked(api.createSession).mock.calls[0]) as unknown[];
+    expect(call[0]).toBe('workspace');
+  });
+
+  it('from a project session creates in that project', async () => {
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(item({ id: 'new2' }) as unknown as Session);
+    vi.mocked(api.createSession).mockResolvedValue(item({ id: 'new2' }) as unknown as Session);
+    await startNew(item({ id: 'o', title: 'Open', project_id: 'p2' }));
+    await fireEvent.click(screen.getByTestId('ns-start-btn'));
+    await waitFor(() => expect(openSessionInChat).toHaveBeenCalled());
+    const call = (vi.mocked(api.createSessionWithCrew).mock.calls[0] ?? vi.mocked(api.createSession).mock.calls[0]) as unknown[];
+    expect(call[0]).toBe('p2');
+  });
+
+  it('from a recovered session creates in Home', async () => {
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(item({ id: 'new3' }) as unknown as Session);
+    vi.mocked(api.createSession).mockResolvedValue(item({ id: 'new3' }) as unknown as Session);
+    await startNew(item({ id: 'o', title: 'Open', project_id: '__recovered__', origin: 'recovered' }));
+    await fireEvent.click(screen.getByTestId('ns-start-btn'));
+    await waitFor(() => expect(openSessionInChat).toHaveBeenCalled());
+    const call = (vi.mocked(api.createSessionWithCrew).mock.calls[0] ?? vi.mocked(api.createSession).mock.calls[0]) as unknown[];
+    expect(call[0]).toBe('workspace');
+  });
+
+  it('a failed create shows a plain error and opens nothing', async () => {
+    vi.mocked(api.createSessionWithCrew).mockRejectedValue(new Error('nope'));
+    vi.mocked(api.createSession).mockRejectedValue(new Error('nope'));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await startNew(item({ id: 'o', title: 'Open' }));
+    await fireEvent.click(screen.getByTestId('ns-start-btn'));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/could not start/i));
+    expect(openSessionInChat).not.toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it('the line button keeps its full text for screen readers when it compacts to a plus', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    const btn = screen.getByTestId('ss-new-line');
+    expect(btn.textContent).toBe('+ New session');
+    expect(screen.getByRole('button', { name: '+ New session' })).toBe(btn);
+    // The compact "+" hides the words by clipping them, never by removing them.
+    const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
+    expect(src).toMatch(/data-compact[^{]*\.ss-new--line \.ss-new-text[\s\S]*?clip-path: inset\(50%\)/);
+    expect(src).not.toMatch(/@container composer/);
+    expect(src).not.toMatch(/\.ss-new-text\s*\{[^}]*display:\s*none/);
+  });
+
+  it('the trigger has a minimum width so the label cannot collapse to a bare caret', () => {
+    const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
+    expect(src).toMatch(/\.ss-trigger \{[^}]*min-width: var\(--ss-trigger-min, \d+px\)/);
+    expect(src).toMatch(/\.ss-name \{[^}]*text-overflow: ellipsis/);
+  });
+
+  it('the panel also has a + New session button', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await openPanel();
+    await fireEvent.click(screen.getByTestId('ss-new-panel'));
+    await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+  });
+});
+
+describe('crew chip', () => {
+  it('opens the crew popover and saves through updateSessionCrew', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    vi.mocked(api.updateSessionCrew).mockResolvedValue({ ...o, crew_agent_ids: '["ag2"]' } as unknown as Session);
+    await mount();
+    const btn = await screen.findByTestId('ss-crew-add-btn');
+    await fireEvent.click(btn);
+    expect(screen.getByText(/Applies to the next job/)).toBeTruthy();
+    await fireEvent.click(screen.getByText('Quill Second'));
+    await fireEvent.click(screen.getByTestId('ecp-save-btn'));
+    await waitFor(() => expect(api.updateSessionCrew).toHaveBeenCalledWith('o', ['ag2']));
+    await waitFor(() => expect(get(openSessionRecord)?.crew_agent_ids).toBe('["ag2"]'));
+  });
+
+  it('shows the crew members as chips when the session has a crew', async () => {
+    const o = item({ id: 'o', title: 'Open', crew_agent_ids: '["ag2"]' });
+    items = [o];
+    openIt(o);
+    await mount();
+    const btn = await screen.findByTestId('ss-crew-btn');
+    expect(btn.textContent).toContain('QS');
+  });
+
+  it('an OpenClaw captain shows "own crew" with no button', async () => {
+    vi.mocked(api.getAgents).mockResolvedValue([agent({ id: 'oc', name: 'Gateway One', runtime_type: 'openclaw', runtime_ref: 'x' })]);
+    const o = item({ id: 'o', title: 'Open', agent_id: 'oc' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await waitFor(() => expect(screen.getByTestId('ss-own-crew')).toBeTruthy());
+    expect(screen.queryByTestId('ss-crew-btn')).toBeNull();
+    expect(screen.queryByTestId('ss-crew-add-btn')).toBeNull();
+  });
+});
+
+describe('failed state', () => {
+  it('shows a plain failed line with the last good list still visible, and Try again refreshes', async () => {
+    const o = item({ id: 'o', title: 'Kept visible' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    expect(within(panel).getByText('Kept visible')).toBeTruthy();
+    expect(within(panel).queryByTestId('ss-failed')).toBeNull();
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(api.listAllSessions).mockRejectedValueOnce(new Error('db locked'));
+    const { refreshSessionGroups } = await import('$lib/stores/sessionGroups');
+    await refreshSessionGroups();
+    await waitFor(() => expect(get(sessionGroupsFailed)).toBe(true));
+    const failed = await within(panel).findByTestId('ss-failed');
+    expect(failed.textContent).toMatch(/could not refresh/i);
+    expect(failed.textContent).not.toContain('db locked');
+    expect(within(panel).getByText('Kept visible')).toBeTruthy();
+    const before = vi.mocked(api.listAllSessions).mock.calls.length;
+    await fireEvent.click(within(failed).getByRole('button', { name: /Try again/ }));
+    await waitFor(() => expect(vi.mocked(api.listAllSessions).mock.calls.length).toBe(before + 1));
+    await waitFor(() => expect(within(panel).queryByTestId('ss-failed')).toBeNull());
+    err.mockRestore();
+  });
+});
+
+describe('group store use', () => {
+  it('makes no list call while the panel is closed, and stops watching after it closes', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    expect(api.listAllSessions).not.toHaveBeenCalled();
+    await openPanel();
+    expect(api.listAllSessions).toHaveBeenCalledTimes(1);
+    await fireEvent.keyDown(screen.getByTestId('ss-panel'), { key: 'Escape' });
+    await tick();
+    activeChatThreadId.set('another');
+    await tick(); await tick();
+    expect(api.listAllSessions).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('keyboard and roles', () => {
+  it('the trigger announces a popup and its state', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    const t = screen.getByTestId('ss-trigger');
+    expect(t.tagName).toBe('BUTTON');
+    expect(t.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(t.getAttribute('aria-expanded')).toBe('false');
+    expect(t.getAttribute('aria-label')).toMatch(/Switch session/);
+    await openPanel();
+    expect(t.getAttribute('aria-expanded')).toBe('true');
+    const panel = screen.getByRole('dialog', { name: 'Sessions' });
+    expect(panel).toBeTruthy();
+  });
+
+  it('opens with the keyboard, moves with arrows, selects with Enter, and Escape closes with focus back on the trigger', async () => {
+    const open = item({ id: 'o', title: 'Open one' });
+    const second = item({ id: 't', title: 'Second one' });
+    items = [open, second];
+    openIt(open);
+    await mount();
+    const trigger = screen.getByTestId('ss-trigger');
+    trigger.focus();
+    await fireEvent.keyDown(trigger, { key: 'Enter' }); // a button's Enter opens through click
+    await fireEvent.click(trigger);
+    await tick(); await tick();
+    const panel = screen.getByTestId('ss-panel');
+    const search = within(panel).getByRole('searchbox');
+    await waitFor(() => expect(document.activeElement).toBe(search));
+    await fireEvent.keyDown(panel, { key: 'ArrowDown' });
+    const focusables = () => Array.from(panel.querySelectorAll<HTMLElement>('[data-ss-nav], .session-row'));
+    expect(focusables().length).toBeGreaterThan(2);
+    expect(document.activeElement).toBe(focusables()[1]);
+    // Move down to the "Second one" row and press Enter.
+    const rowEl = within(panel).getByText('Second one').closest('.session-row') as HTMLElement;
+    while (document.activeElement !== rowEl) {
+      const before = document.activeElement;
+      await fireEvent.keyDown(panel, { key: 'ArrowDown' });
+      if (document.activeElement === before) break;
+    }
+    expect(document.activeElement).toBe(rowEl);
+    await fireEvent.keyDown(rowEl, { key: 'Enter' });
+    await waitFor(() => expect(calls).toContain('open:t'));
+    expect(screen.queryByTestId('ss-panel')).toBeNull();
+
+    // Escape closes and returns focus to the trigger.
+    await fireEvent.click(trigger);
+    await tick();
+    await fireEvent.keyDown(screen.getByTestId('ss-panel'), { key: 'Escape' });
+    expect(screen.queryByTestId('ss-panel')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('ArrowUp from the first stop stays put, and arrows do not steal keys from the rename input', async () => {
+    const open = item({ id: 'o', title: 'Open one' });
+    const b = item({ id: 'b', title: 'Rename me' });
+    items = [open, b];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    const search = within(panel).getByRole('searchbox');
+    await fireEvent.keyDown(panel, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(search);
+    const row = within(panel).getByText('Rename me').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    await fireEvent.click(within(row).getByRole('menuitem', { name: /Rename/ }));
+    const input = within(row).getByLabelText('Rename session') as HTMLInputElement;
+    input.focus();
+    await fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(input);
+    // Escape inside the rename input cancels the rename and leaves the panel open.
+    await fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.getByTestId('ss-panel')).toBeTruthy();
+  });
+
+  it('Enter on a row\'s options button does not also pick the row', async () => {
+    const open = item({ id: 'o', title: 'Open one' });
+    const b = item({ id: 'b', title: 'Other row' });
+    items = [open, b];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const row = within(screen.getByTestId('ss-panel')).getByText('Other row').closest('.session-row') as HTMLElement;
+    const opts = within(row).getByRole('button', { name: 'Session options' });
+    await fireEvent.keyDown(opts, { key: 'Enter' });
+    await fireEvent.keyDown(opts, { key: ' ' });
+    expect(api.switchSession).not.toHaveBeenCalled();
+    // Enter on the row itself still picks it.
+    await fireEvent.keyDown(row, { key: 'Enter' });
+    await waitFor(() => expect(api.switchSession).toHaveBeenCalledWith('b'));
+  });
+
+  it('every control has an accessible name', async () => {
+    const open = item({ id: 'o', title: 'Open one' });
+    items = [open, item({ id: 'h', title: 'Tucked', hidden_at: '2026-12-02T00:00:00Z' })];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const nameless = Array.from(document.querySelectorAll('button, input')).filter((el) => {
+      const label = el.getAttribute('aria-label') ?? '';
+      return !label && !(el.textContent ?? '').trim() && !el.getAttribute('title') && !el.getAttribute('placeholder');
+    });
+    expect(nameless.map((e) => e.outerHTML)).toEqual([]);
+  });
+});
+
+describe('copy', () => {
+  it('names no specific agent or provider in the component source outside comments', () => {
+    const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
+    const code = src
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('//'))
+      .join('\n');
+    expect(code).not.toMatch(/claude|gpt|openai|anthropic|gemini|mistral|llama|grok|kimi/i);
+  });
+
+  it('uses no emoji and no em dash in the component source', () => {
+    const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
+    expect(src).not.toMatch(/\p{Extended_Pictographic}/u);
+    expect(src).not.toContain('—');
+  });
+
+  it('shows no agent name in static labels, placeholders, or titles', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await openPanel();
+    const attrs = Array.from(document.querySelectorAll('[aria-label],[placeholder],[title]'))
+      .map((e) => [e.getAttribute('aria-label'), e.getAttribute('placeholder')].join(' '))
+      .join(' ');
+    expect(attrs).not.toMatch(/Zorblat|Quill/);
+  });
+});
