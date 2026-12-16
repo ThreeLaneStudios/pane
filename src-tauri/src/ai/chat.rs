@@ -25834,9 +25834,10 @@ mod tests_902_list_all_sessions {
     }
 
     #[test]
+    #[serial_test::serial(pane_test_root)]
     fn list_all_sessions_leaves_out_sessions_of_a_deleted_project() {
-        let root = std::path::Path::new("/tmp/ptr-902");
-        std::fs::create_dir_all(root).unwrap();
+        let _test_root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", _test_root.path());
         let conn = migrated();
         seed_project(&conn, "gone-proj");
         seed_project(&conn, "live-proj");
@@ -25869,10 +25870,19 @@ mod tests_902_list_all_sessions {
     #[test]
     fn list_all_sessions_carries_agent_id_and_self_heals_a_null_agent() {
         let conn = migrated();
-        let s = session(&conn, "workspace", "user");
-        conn.execute("UPDATE chat_sessions SET agent_id = NULL WHERE id = ?1", rusqlite::params![&s]).unwrap();
+        // Same pattern as `insert_session(.., None)` elsewhere in this file: a legacy row
+        // is seeded by an INSERT that binds no agent.
+        let s = "legacy-null-agent-session".to_string();
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, agent_id) VALUES (?1, 'workspace', ?2)",
+            rusqlite::params![&s, Option::<&str>::None],
+        ).expect("seed legacy session");
+        let before: Option<String> = conn
+            .query_row("SELECT agent_id FROM chat_sessions WHERE id = ?1", rusqlite::params![&s], |r| r.get(0))
+            .expect("read seeded row");
+        assert!(before.is_none(), "sanity: the seeded row must have NULL agent_id before the call");
         let items = list(conn);
-        let row = items.iter().find(|i| i.session.id == s).unwrap();
+        let row = items.iter().find(|i| i.session.id == s).expect("seeded session must be listed");
         assert!(row.session.agent_id.is_some(), "NULL agent_id must be self-healed");
     }
 
