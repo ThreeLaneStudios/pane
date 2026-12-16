@@ -1652,6 +1652,7 @@ pub fn run() {
             ai::chat::create_session_with_crew,
             ai::chat::update_session_crew,
             ai::chat::list_sessions,
+            ai::chat::list_all_sessions,
             ai::chat::switch_session,
             ai::chat::hide_session,
             ai::chat::unhide_session,

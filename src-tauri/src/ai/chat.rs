@@ -17068,6 +17068,23 @@ pub fn list_sessions(
 }
 
 
+/// #902 (stub, red-first): replaced by the real query in the next commit.
+#[derive(Debug, Serialize, Clone)]
+pub struct SessionListItem {
+    #[serde(flatten)]
+    pub session: Session,
+    pub has_messages: bool,
+}
+
+/// #902 (stub, red-first).
+pub const GREETING_ID_PREFIXES: [&str; 2] = ["", ""];
+
+#[tauri::command]
+pub fn list_all_sessions(_db: State<'_, DbState>) -> Result<Vec<SessionListItem>, String> {
+    Ok(Vec::new())
+}
+
+
 /// Switch to a different session for a surface (§30.2.3).
 /// One transaction: demote current active, promote target. Switching to a hidden session unhides it.
 #[tauri::command]
@@ -25565,5 +25582,266 @@ mod tests_900_desk_stamp {
         .expect("read_project_chat should run");
         assert!(!out.contains("quokka9001"), "a Home message must not appear in the Desk project's chat: {}", out);
         assert_eq!(out, "[user] made-up wallaby9002 words", "only the project's own message");
+    }
+}
+
+// ─── #902: `list_all_sessions` (grouped session list, backend) ───
+#[cfg(test)]
+mod tests_902_list_all_sessions {
+    use super::*;
+    use crate::database::DbState;
+    use tauri::Manager;
+
+    fn migrated() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path, runtime_type, model, created_at, updated_at) \
+             VALUES ('cap', 'cap', 'cap', 'main', 1, 1, 'cap', 'anthropic', 'test-model', datetime('now'), datetime('now'))",
+            [],
+        ).expect("seed agent");
+        conn
+    }
+
+    fn seed_project(conn: &rusqlite::Connection, id: &str) {
+        conn.execute("INSERT INTO projects (id, name) VALUES (?1, ?1)", rusqlite::params![id])
+            .expect("seed project");
+    }
+
+    fn session(conn: &rusqlite::Connection, project: &str, origin: &str) -> String {
+        create_session_internal(conn, project, "cap", origin, false, None).expect("create session").id
+    }
+
+    /// (id, role, synthetic, continued, consent card)
+    fn msg(conn: &rusqlite::Connection, sid: &str, id: &str, role: &str, synthetic: i64, continued: i64, card: bool) {
+        let card_id: Option<String> = if card {
+            let rid = format!("req-{}", id);
+            conn.execute(
+                "INSERT INTO connection_consent_requests (id, connection_id, job_id, reason) VALUES (?1, NULL, 'j', 'jobs_may_act_off')",
+                rusqlite::params![&rid],
+            ).expect("seed consent request");
+            Some(rid)
+        } else {
+            None
+        };
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, role, content, thread_id, synthetic, continued, consent_request_id) \
+             VALUES (?1, 'workspace', ?2, 'text', ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, role, sid, synthetic, continued, card_id],
+        ).expect("seed message");
+    }
+
+    fn list(conn: rusqlite::Connection) -> Vec<SessionListItem> {
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db = app.state::<DbState>();
+        list_all_sessions(db).expect("list_all_sessions must succeed")
+    }
+
+    fn has_messages_of(items: &[SessionListItem], sid: &str) -> bool {
+        items.iter().find(|i| i.session.id == sid)
+            .unwrap_or_else(|| panic!("session {} must be in the list", sid))
+            .has_messages
+    }
+
+    #[test]
+    fn list_all_sessions_returns_home_and_every_project_in_one_call() {
+        let conn = migrated();
+        seed_project(&conn, "p1");
+        seed_project(&conn, "p2");
+        let a = session(&conn, "workspace", "user");
+        let b = session(&conn, "p1", "user");
+        let c = session(&conn, "p2", "user");
+        let items = list(conn);
+        for id in [&a, &b, &c] {
+            assert!(items.iter().any(|i| &i.session.id == id), "{} missing", id);
+        }
+        assert_eq!(items.len(), 3);
+    }
+
+    #[test]
+    fn list_all_sessions_excludes_spawn_and_schedule_sessions() {
+        let conn = migrated();
+        let keep = session(&conn, "workspace", "user");
+        let spawn = session(&conn, "workspace", "spawn");
+        let sched = session(&conn, "workspace", "schedule");
+        let hidden_spawn = session(&conn, "workspace", "spawn");
+        let hidden_sched = session(&conn, "workspace", "schedule");
+        conn.execute(
+            "UPDATE chat_sessions SET hidden_at = datetime('now') WHERE id IN (?1, ?2)",
+            rusqlite::params![&hidden_spawn, &hidden_sched],
+        ).unwrap();
+        let items = list(conn);
+        let ids: Vec<&str> = items.iter().map(|i| i.session.id.as_str()).collect();
+        assert_eq!(ids, vec![keep.as_str()], "only the non-job session may be returned, got {:?} (spawn {}, sched {})", ids, spawn, sched);
+    }
+
+    #[test]
+    fn list_all_sessions_marks_hidden_with_hidden_at_and_returns_hidden_rows() {
+        let conn = migrated();
+        let visible = session(&conn, "workspace", "user");
+        let hidden = session(&conn, "workspace", "user");
+        conn.execute("UPDATE chat_sessions SET hidden_at = '2026-01-01 00:00:00' WHERE id = ?1", rusqlite::params![&hidden]).unwrap();
+        let items = list(conn);
+        let v = items.iter().find(|i| i.session.id == visible).expect("visible row");
+        let h = items.iter().find(|i| i.session.id == hidden).expect("hidden row must be returned");
+        assert!(v.session.hidden_at.is_none());
+        assert_eq!(h.session.hidden_at.as_deref(), Some("2026-01-01 00:00:00"));
+    }
+
+    #[test]
+    fn list_all_sessions_has_messages_false_for_empty_session() {
+        let conn = migrated();
+        let s = session(&conn, "workspace", "user");
+        assert!(!has_messages_of(&list(conn), &s));
+    }
+
+    #[test]
+    fn list_all_sessions_has_messages_false_for_a_greeting_only_session() {
+        for greeting in ["greeting-1", "project-greeting-1"] {
+            let conn = migrated();
+            let s = session(&conn, "workspace", "user");
+            msg(&conn, &s, greeting, "assistant", 0, 0, false);
+            assert!(!has_messages_of(&list(conn), &s), "{} alone must not count", greeting);
+        }
+    }
+
+    #[test]
+    fn list_all_sessions_has_messages_true_for_an_agent_first_session() {
+        let conn = migrated();
+        let s = session(&conn, "workspace", "user");
+        msg(&conn, &s, "ext-1b2c3d", "assistant", 0, 0, false);
+        assert!(has_messages_of(&list(conn), &s));
+    }
+
+    #[test]
+    fn list_all_sessions_has_messages_true_for_greeting_plus_an_agent_row() {
+        let conn = migrated();
+        let s = session(&conn, "workspace", "user");
+        msg(&conn, &s, "greeting-1", "assistant", 0, 0, false);
+        msg(&conn, &s, "ext-9", "assistant", 0, 0, false);
+        assert!(has_messages_of(&list(conn), &s));
+    }
+
+    #[test]
+    fn list_all_sessions_has_messages_true_for_an_assistant_reply_with_no_user_row() {
+        let conn = migrated();
+        let s = session(&conn, "workspace", "user");
+        msg(&conn, &s, "msg-1700000000000-abc", "assistant", 0, 0, false);
+        assert!(has_messages_of(&list(conn), &s));
+    }
+
+    #[test]
+    fn list_all_sessions_has_messages_false_for_synthetic_continued_and_consent_card_rows() {
+        for role in ["user", "assistant"] {
+            for (kind, syn, cont, card) in [("synthetic", 1, 0, false), ("continued", 0, 1, false), ("card", 0, 0, true)] {
+                let conn = migrated();
+                let s = session(&conn, "workspace", "user");
+                msg(&conn, &s, &format!("row-{}-{}", kind, role), role, syn, cont, card);
+                assert!(!has_messages_of(&list(conn), &s), "a {} {} row alone must not count", kind, role);
+            }
+        }
+    }
+
+    #[test]
+    fn list_all_sessions_has_messages_true_for_a_plain_user_row() {
+        let conn = migrated();
+        let s = session(&conn, "workspace", "user");
+        msg(&conn, &s, "msg-1700000000000-xyz", "user", 0, 0, false);
+        assert!(has_messages_of(&list(conn), &s));
+    }
+
+    #[test]
+    fn list_all_sessions_has_messages_true_after_greeting_plus_user_row() {
+        let conn = migrated();
+        let s = session(&conn, "workspace", "user");
+        msg(&conn, &s, "greeting-1", "assistant", 0, 0, false);
+        msg(&conn, &s, "msg-1-u", "user", 0, 0, false);
+        assert!(has_messages_of(&list(conn), &s));
+    }
+
+    #[test]
+    fn list_all_sessions_leaves_out_sessions_of_a_deleted_project() {
+        let root = std::path::Path::new("/tmp/ptr-902");
+        std::fs::create_dir_all(root).unwrap();
+        let conn = migrated();
+        seed_project(&conn, "gone-proj");
+        seed_project(&conn, "live-proj");
+        let orphan = session(&conn, "gone-proj", "user");
+        let live = session(&conn, "live-proj", "user");
+        crate::projects::delete_project_internal("gone-proj", &conn).expect("delete project");
+        // raw orphan row whose project never existed
+        let raw = session(&conn, "never-existed", "user");
+        // workshop-scope rows
+        let workshop = session(&conn, "__workshop_session__", "user");
+        let items = list(conn);
+        let ids: Vec<&str> = items.iter().map(|i| i.session.id.as_str()).collect();
+        assert!(ids.contains(&live.as_str()));
+        for gone in [&orphan, &raw, &workshop] {
+            assert!(!ids.contains(&gone.as_str()), "{} must be left out", gone);
+        }
+    }
+
+    #[test]
+    fn list_all_sessions_keeps_recovered_rows_with_their_project_id() {
+        let conn = migrated();
+        let r = session(&conn, "__recovered__", "recovered");
+        conn.execute("UPDATE chat_sessions SET hidden_at = datetime('now') WHERE id = ?1", rusqlite::params![&r]).unwrap();
+        let items = list(conn);
+        let row = items.iter().find(|i| i.session.id == r).expect("recovered row must be returned");
+        assert_eq!(row.session.project_id, "__recovered__");
+        assert_eq!(row.session.origin, "recovered");
+    }
+
+    #[test]
+    fn list_all_sessions_carries_agent_id_and_self_heals_a_null_agent() {
+        let conn = migrated();
+        let s = session(&conn, "workspace", "user");
+        conn.execute("UPDATE chat_sessions SET agent_id = NULL WHERE id = ?1", rusqlite::params![&s]).unwrap();
+        let items = list(conn);
+        let row = items.iter().find(|i| i.session.id == s).unwrap();
+        assert!(row.session.agent_id.is_some(), "NULL agent_id must be self-healed");
+    }
+
+    #[test]
+    fn list_all_sessions_orders_by_last_active_desc() {
+        let conn = migrated();
+        let old = session(&conn, "workspace", "user");
+        let new = session(&conn, "workspace", "user");
+        let mid = session(&conn, "workspace", "user");
+        for (id, ts) in [(&old, "2026-01-01 00:00:00"), (&mid, "2026-02-01 00:00:00"), (&new, "2026-03-01 00:00:00")] {
+            conn.execute("UPDATE chat_sessions SET last_active_at = ?1 WHERE id = ?2", rusqlite::params![ts, id]).unwrap();
+        }
+        let items = list(conn);
+        let ids: Vec<&str> = items.iter().map(|i| i.session.id.as_str()).collect();
+        assert_eq!(ids, vec![new.as_str(), mid.as_str(), old.as_str()]);
+    }
+
+    #[test]
+    fn list_all_sessions_serializes_flat_with_has_messages_beside_agent_id_and_crew_agent_ids() {
+        let conn = migrated();
+        let s = session(&conn, "workspace", "user");
+        msg(&conn, &s, "msg-1-u", "user", 0, 0, false);
+        let items = list(conn);
+        let v = serde_json::to_value(&items).unwrap();
+        let o = v[0].as_object().expect("row is a flat object");
+        for key in ["id", "project_id", "agent_id", "crew_agent_ids", "hidden_at", "has_messages"] {
+            assert!(o.contains_key(key), "flat row must carry {}", key);
+        }
+        assert_eq!(o["has_messages"], serde_json::json!(true));
+        assert!(!o.contains_key("session"), "Session must be flattened, not nested");
+    }
+
+    #[test]
+    fn greeting_id_prefixes_match_the_frontend_constants() {
+        let ts = include_str!("../../../src/lib/constants.ts");
+        assert_eq!(GREETING_ID_PREFIXES.len(), 2);
+        for (name, rust) in [
+            ("GREETING_ID_PREFIX", GREETING_ID_PREFIXES[0]),
+            ("PROJECT_GREETING_ID_PREFIX", GREETING_ID_PREFIXES[1]),
+        ] {
+            let needle = format!("export const {} = '{}';", name, rust);
+            assert!(!rust.is_empty() && ts.contains(&needle), "constants.ts must contain `{}`", needle);
+        }
     }
 }
