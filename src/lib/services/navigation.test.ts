@@ -388,7 +388,7 @@ describe('navigateTo — activeSessionProjectId mirror (#897)', () => {
   });
 });
 
-// ── navigateTo — the Desk changes, the session does not (#899, part of #799) ──
+// ── navigateTo: the Desk changes, the session does not (#899, part of #799) ──
 //
 // Spec `docs/spec/home-views.md` §42.2 (Matt's ruling on #799): clicking a
 // project, a folder, Home, All Tasks, Trash, or All Projects changes only
@@ -404,7 +404,7 @@ function homeActive(id = 'thread-home-active') {
   return { id, project_id: 'workspace', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any;
 }
 
-describe('navigateTo — keeps the open session (#899)', () => {
+describe('navigateTo: keeps the open session (#899)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
@@ -487,7 +487,7 @@ describe('navigateTo — keeps the open session (#899)', () => {
   });
 });
 
-describe('navigateTo — nothing open: the launch resolution (#899)', () => {
+describe('navigateTo: nothing open, the launch resolution (#899)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
@@ -559,7 +559,7 @@ describe('navigateTo — nothing open: the launch resolution (#899)', () => {
   });
 });
 
-describe('navigateTo — remembering the open session (#899, T7)', () => {
+describe('navigateTo: remembering the open session (#899, T7)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();

@@ -162,7 +162,7 @@ export async function navigateTo(
   if (session) {
     activeChatThreadId.set(threadId);
     // #3155 C49b: mirror the resolved session's own `origin` alongside its
-    // id — `showBackButton`'s active-session-origin gate (`ChatSidebar.svelte`)
+    // id: `showBackButton`'s active-session-origin gate (`ChatSidebar.svelte`)
     // reads this, not a fresh fetch, so it's always in lockstep with
     // `activeChatThreadId` through this ONE choke point every `navigateTo`
     // caller already goes through.
