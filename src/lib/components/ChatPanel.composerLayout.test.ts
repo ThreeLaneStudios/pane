@@ -94,9 +94,15 @@ describe('one composer box, message box on top, one row under it', () => {
   });
 
   it('the list opens from the row and is a sibling-level panel, not inside the message box flow', async () => {
-    render(ChatPanel, baseProps());
+    const { container } = render(ChatPanel, baseProps());
     await fireEvent.click(screen.getByTestId('ss-trigger'));
-    expect(await screen.findByTestId('ss-panel')).toBeTruthy();
+    const panel = await screen.findByTestId('ss-panel');
+    const ta = container.querySelector('textarea.message-input') as HTMLElement;
+    const box = screen.getByTestId('composer-box');
+    expect(ta.contains(panel)).toBe(false);
+    expect(panel.contains(ta)).toBe(false);
+    expect(box.contains(panel)).toBe(true); // anchored by the composer box
+    expect(ta.compareDocumentPosition(panel) & FOLLOWING).toBeTruthy(); // after the message box, not above it
   });
 });
 
