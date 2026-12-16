@@ -55,7 +55,7 @@ export async function openSessionInChat(session: Session): Promise<void> {
   try {
     await api.setViewingSession(session.id);
   } catch (e) {
-    console.warn('[OPEN-IN-CHAT] setViewingSession failed (non-fatal — notification gating may be stale):', e);
+    console.warn('[OPEN-IN-CHAT] setViewingSession failed (non-fatal, notification gating may be stale):', e);
   }
   if (!isLatestChatChange(gen)) {
     console.log('[OPEN-IN-CHAT] Superseded before loading messages:', session.id);

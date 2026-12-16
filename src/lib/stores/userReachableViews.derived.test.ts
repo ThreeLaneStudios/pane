@@ -163,7 +163,7 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
   // `goToJobSessionBackTarget`) no longer move the Desk: opening a job's
   // session switches only the chat (`openSessionInChat`). The board stays
   // reachable through the two user controls above.
-  it("'kanban' is reached through exactly two real call sites — Sidebar.svelte's selectProject() and CanvasRenderer.svelte's handleTaskClick (#2874 item F); the job-open paths no longer open a board (#904) — confirmed by citation count and path, not asserted", () => {
+  it("'kanban' is reached through exactly two real call sites: Sidebar.svelte's selectProject() and CanvasRenderer.svelte's handleTaskClick (#2874 item F); the job-open paths no longer open a board (#904); confirmed by citation count and path, not asserted", () => {
     const kanbanCitations = scanResult.citations.get('kanban') ?? [];
     expect(kanbanCitations.length).toBe(2);
     expect(kanbanCitations.map((c) => c.path)).toEqual(
