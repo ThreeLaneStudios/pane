@@ -544,9 +544,13 @@ mod tests {
         // `Some(ref old_version) if old_version == "100"` arm (migrate_v101,
         // triggers that keep `chat_fts` current, plus a one-time rebuild) is
         // that new migration arm.
+        // #900 (§42.10): bumped 101 → 102. The new
+        // `Some(ref old_version) if old_version == "101"` arm (migrate_v102,
+        // `chat_messages_local.desk_project_id`, nullable TEXT, no backfill)
+        // is that new migration arm.
 
         const LOWEST_SUPPORTED_VERSION: u32 = 62;
-        const CURRENT_VERSION: u32 = 101;
+        const CURRENT_VERSION: u32 = 102;
         
         // Parse SCHEMA_VERSION from migrations.rs
         let schema_version: u32 = crate::migrations::SCHEMA_VERSION.parse().expect("SCHEMA_VERSION should parse as u32");
@@ -3045,7 +3049,10 @@ mod tests {
     fn make_v99_chat_db() -> Connection {
         let conn = setup_test_db();
         crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
-        for col in ["job_run_outcome", "job_run_id"] {
+        // #900: `desk_project_id` (v102) comes off too. Left on, the v99 arm
+        // would re-add the two v100 columns after it and the column order
+        // would differ from a fresh install.
+        for col in ["desk_project_id", "job_run_outcome", "job_run_id"] {
             if column_exists(&conn, "chat_messages_local", col) {
                 conn.execute_batch(&format!("ALTER TABLE chat_messages_local DROP COLUMN {};", col))
                     .expect("take the v100 column off to make a v99 table");
@@ -3307,6 +3314,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             app.state::<crate::database::DbState>(),
         )
         .expect("save_chat_message should succeed");
@@ -3527,7 +3535,7 @@ mod tests {
     fn r5_schema_version_literal_appears_once_1002() {
         let src = include_str!("migrations.rs");
         let needle = format!("\"{}\"", crate::migrations::SCHEMA_VERSION);
-        assert_eq!(crate::migrations::SCHEMA_VERSION, "101", "#1002 bumps the schema to 101");
+        assert_eq!(crate::migrations::SCHEMA_VERSION, "102", "#900 bumps the schema to 102");
         assert_eq!(src.matches(&needle).count(), 1, "the version literal must appear only in the SCHEMA_VERSION constant");
     }
 

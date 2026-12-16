@@ -30,7 +30,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// hardcoded-per-arm assertions (which all check "lands at the current schema
 /// version", not a specific historical one) can track this constant instead of
 /// duplicating and re-drifting the literal on every bump. #2564 B1 fix, Commit 2.
-pub(crate) const SCHEMA_VERSION: &str = "101";
+pub(crate) const SCHEMA_VERSION: &str = "102";
 
 /// 27 tables with CRR enabled (must call crsql_as_crr after creation)
 pub(crate) const CRR_TABLES: [&str; 27] = [
@@ -185,7 +185,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(25, 26, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(26, 27, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(27, 28, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(28, 28, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(28, 29, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(29, 29, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -237,7 +238,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(25, 26, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(26, 27, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(27, 28, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(28, 28, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(28, 29, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(29, 29, "migrate_v102", conn, migrate_v102, app_handle)?;
 
             verify_crr_tables(conn)?;
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -282,7 +284,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(26, 27, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(27, 28, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(28, 29, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(29, 29, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(29, 30, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(30, 30, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -328,7 +331,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(26, 27, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(27, 28, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(28, 29, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(29, 29, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(29, 30, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(30, 30, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -376,7 +380,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(26, 27, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(27, 28, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(28, 29, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(29, 29, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(29, 30, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(30, 30, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -429,7 +434,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(26, 27, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(27, 28, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(28, 29, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(29, 29, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(29, 30, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(30, 30, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -488,7 +494,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(26, 27, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(27, 28, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(28, 29, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(29, 29, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(29, 30, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(30, 30, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -544,7 +551,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(26, 27, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(27, 28, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(28, 29, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(29, 29, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(29, 30, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(30, 30, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -600,7 +608,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(26, 27, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(27, 28, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(28, 29, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(29, 29, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(29, 30, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(30, 30, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -643,7 +652,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(24, 25, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(25, 26, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(26, 27, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(27, 27, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(27, 28, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(28, 28, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -690,7 +700,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(23, 24, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(24, 25, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(25, 26, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(26, 26, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(26, 27, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(27, 27, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -734,7 +745,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(23, 24, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(24, 25, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(25, 26, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(26, 26, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(26, 27, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(27, 27, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -777,7 +789,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(23, 24, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(24, 25, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(25, 26, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(26, 26, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(26, 27, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(27, 27, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -818,7 +831,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(23, 24, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(24, 25, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(25, 26, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(26, 26, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(26, 27, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(27, 27, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -858,7 +872,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(22, 23, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(23, 24, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(24, 25, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(25, 25, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(25, 26, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(26, 26, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -897,7 +912,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(21, 22, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(22, 23, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(23, 24, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(24, 24, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(24, 25, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(25, 25, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -935,7 +951,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(20, 21, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(21, 22, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(22, 23, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(23, 23, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(23, 24, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(24, 24, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -977,7 +994,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(19, 20, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(20, 21, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(21, 22, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(22, 22, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(22, 23, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(23, 23, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1013,7 +1031,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(18, 19, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(19, 20, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(20, 21, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(21, 21, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(21, 22, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(22, 22, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1050,7 +1069,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(17, 18, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(18, 19, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(19, 20, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(20, 20, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(20, 21, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(21, 21, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1087,7 +1107,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(16, 17, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(17, 18, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(18, 19, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(19, 19, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(19, 20, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(20, 20, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1122,7 +1143,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(15, 16, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(16, 17, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(17, 18, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(18, 18, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(18, 19, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(19, 19, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1156,7 +1178,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(14, 15, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(15, 16, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(16, 17, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(17, 17, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(17, 18, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(18, 18, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1190,7 +1213,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(13, 14, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(14, 15, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(15, 16, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(16, 16, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(16, 17, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(17, 17, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1222,7 +1246,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(12, 13, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(13, 14, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(14, 15, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(15, 15, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(15, 16, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(16, 16, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1254,7 +1279,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(11, 12, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(12, 13, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(13, 14, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(14, 14, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(14, 15, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(15, 15, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1285,7 +1311,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(10, 11, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(11, 12, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(12, 13, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(13, 13, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(13, 14, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(14, 14, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1315,7 +1342,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(9, 10, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(10, 11, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(11, 12, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(12, 12, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(12, 13, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(13, 13, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1343,7 +1371,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(8, 9, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(9, 10, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(10, 11, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(11, 11, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(11, 12, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(12, 12, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1370,7 +1399,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(7, 8, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(8, 9, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(9, 10, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(10, 10, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(10, 11, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(11, 11, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1396,7 +1426,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(6, 7, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(7, 8, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(8, 9, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(9, 9, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(9, 10, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(10, 10, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1421,7 +1452,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(5, 6, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(6, 7, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(7, 8, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(8, 8, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(8, 9, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(9, 9, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1445,7 +1477,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(4, 5, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(5, 6, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(6, 7, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(7, 7, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(7, 8, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(8, 8, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1468,7 +1501,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(3, 4, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(4, 5, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(5, 6, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(6, 6, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(6, 7, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(7, 7, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1489,7 +1523,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(2, 3, "migrate_v98", conn, migrate_v98, app_handle)?;
             migration_step(3, 4, "migrate_v99", conn, migrate_v99, app_handle)?;
             migration_step(4, 5, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(5, 5, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(5, 6, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(6, 6, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1515,7 +1550,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(2, 3, "migrate_v99", conn, migrate_v99, app_handle)?;
 
             migration_step(3, 4, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(4, 4, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(4, 5, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(5, 5, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1537,7 +1573,8 @@ pub(crate) fn run_migrations_with_progress(
             migration_step(1, 2, "migrate_v99", conn, migrate_v99, app_handle)?;
 
             migration_step(2, 3, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(3, 3, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(3, 4, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(4, 4, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1557,7 +1594,8 @@ pub(crate) fn run_migrations_with_progress(
             }
 
             migration_step(1, 2, "migrate_v100", conn, migrate_v100, app_handle)?;
-            migration_step(2, 2, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(2, 3, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(3, 3, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
@@ -1576,11 +1614,31 @@ pub(crate) fn run_migrations_with_progress(
                 eprintln!("[MIGRATIONS] WARNING: pre-migration backup failed: {}", e);
             }
 
-            migration_step(1, 1, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(1, 2, "migrate_v101", conn, migrate_v101, app_handle)?;
+            migration_step(2, 2, "migrate_v102", conn, migrate_v102, app_handle)?;
             verify_crr_tables(conn)?;
 
             set_schema_version(conn, SCHEMA_VERSION)?;
             eprintln!("[MIGRATIONS] ✓ v100 → {} migration applied", SCHEMA_VERSION);
+        }
+        Some(ref old_version) if old_version == "101" => {
+            // v101→v102: `chat_messages_local.desk_project_id`, nullable
+            // TEXT, no backfill (#900, §42.10): the project that was on the
+            // Desk when a Home message was sent. This is the ONLY step in the
+            // v101→v102 chain: no upstream migrate_v* re-run needed since
+            // those already ran to get this install to v101.
+            eprintln!("[MIGRATIONS] Schema version v101 → {}: the Desk stamp on chat rows (#900)", SCHEMA_VERSION);
+
+            let db_path = crate::database::get_db_path();
+            if let Err(e) = crate::backup::create_migration_backup(&db_path, "v101-to-v102", app_handle) {
+                eprintln!("[MIGRATIONS] WARNING: pre-migration backup failed: {}", e);
+            }
+
+            migration_step(1, 1, "migrate_v102", conn, migrate_v102, app_handle)?;
+            verify_crr_tables(conn)?;
+
+            set_schema_version(conn, SCHEMA_VERSION)?;
+            eprintln!("[MIGRATIONS] ✓ v101 → {} migration applied", SCHEMA_VERSION);
         }
         Some(ref old_version) => {
             // Version mismatch with no migration handler
@@ -2433,6 +2491,10 @@ fn create_users_tables(conn: &Connection) -> Result<(), String> {
 // row). Their words are checked in Rust when a later PR writes them (finished, failed, stopped, could_not_start). No
 // SQL comment sits next to them: SQLite's `DROP COLUMN` cannot rewrite a
 // table whose last columns follow one, and the v99 test helper drops them.
+// `desk_project_id` (#900, v102) is the project that was on the Desk when a
+// Home message was sent (NULL means none). It is never the row's own
+// `project_id`. It stays last, with no SQL comment after it, for the same
+// `DROP COLUMN` reason; the v99 and v101 test helpers drop it.
 fn create_chat_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS chat_messages_local (
@@ -2456,7 +2518,8 @@ fn create_chat_tables(conn: &Connection) -> Result<(), String> {
             -- §41.2, build PR 1: marks a Pane-authored consent card row (§41.9, lands PR 4)
             consent_request_id TEXT REFERENCES connection_consent_requests(id),
             job_run_id  TEXT,
-            job_run_outcome TEXT
+            job_run_outcome TEXT,
+            desk_project_id TEXT
         );
 
         CREATE INDEX IF NOT EXISTS idx_chat_local_project ON chat_messages_local(project_id, created_at);
@@ -6440,6 +6503,23 @@ fn migrate_v101(conn: &Connection) -> Result<(), String> {
         rows,
         started.elapsed().as_millis()
     );
+    Ok(())
+}
+
+/// v101→v102 (#900, §42.10): one nullable TEXT column on
+/// `chat_messages_local`, `desk_project_id`, the project that was on the Desk
+/// when a Home message was sent. The extraction worker uses it as the project
+/// only when the row's own project is Home. It is never written to
+/// `project_id`. No backfill: an old row keeps NULL, which means no project,
+/// as today. `chat_messages_local` is per-device, not a CRR table, so a plain
+/// `ADD COLUMN` is the whole change; the `chat_fts` triggers name only
+/// `rowid` and `content`, so they are unaffected. Idempotent through
+/// `add_column_if_missing`; the column is last in the fresh-install DDL too,
+/// so the two paths agree (`test_v102_chat_messages_fresh_install_parity_900`).
+fn migrate_v102(conn: &Connection) -> Result<(), String> {
+    eprintln!("[MIGRATION-v102] Starting: chat_messages_local.desk_project_id (#900)");
+    add_column_if_missing(conn, "chat_messages_local", "desk_project_id", "TEXT")?;
+    eprintln!("[MIGRATION-v102] ✓ Done: desk_project_id added to chat_messages_local (existing rows have NULL)");
     Ok(())
 }
 
