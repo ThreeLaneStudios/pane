@@ -19,6 +19,7 @@
   import * as api from '$lib/api';
   import { getMemoryContext } from '$lib/chat-memory';
   import { invoke } from '@tauri-apps/api/core';
+  import { newGreetingId } from '$lib/constants';
   import { listen } from '@tauri-apps/api/event';
   import { streamManager } from '$lib/services/streamManager';
   import { navigateTo } from '$lib/services/navigation';
@@ -571,7 +572,7 @@
           const provider = config?.provider;
           if (!provider || provider === '' || provider === 'none') {
             // No provider — show static welcome instead of blank screen (preserved verbatim, spec-covered-by: #2082)
-            const welcomeId = `greeting-${Date.now()}`;
+            const welcomeId = newGreetingId('home');
             await invoke('save_chat_message', {
               id: welcomeId,
               threadId,
@@ -595,7 +596,7 @@
           const agentName = await resolveGreetingAgentName();
           const greetingText = `Hey there, I'm ${agentName}. Very nice to meet you. What would you like to do first?`;
 
-          const greetingId = `greeting-${Date.now()}`;
+          const greetingId = newGreetingId('home');
           await invoke('save_chat_message', {
             id: greetingId,
             threadId,
@@ -1369,7 +1370,7 @@
       // #2604 RC-B: resolve session's BOUND agent, not the default agent (see resolveGreetingAgentName)
       const agentName = await resolveGreetingAgentName();
       const greetingText = `Hey there, I'm ${agentName}. I'm here to help with ${projName}. Where would you like to start?`;
-      const greetingId = `project-greeting-${Date.now()}`;
+      const greetingId = newGreetingId('project');
 
       await invoke('save_chat_message', {
         id: greetingId,

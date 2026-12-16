@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: New backend command `list_all_sessions` returns every non-job session across Home and all projects, with whether each has messages (the app's own greeting does not count), and greeting message ids now come from one shared helper with unchanged values. Nothing shows until the session switcher uses it (#902). (#799)
 - Facts from a Home chat now file under the project that was open when you sent the message. Save to Memory on a Home message uses that message's project; an older message with no stored project files to the agent's memory. (#901)
 - internal: Each chat message now has room to store the project that was on the Desk when it was sent (database v102). Memory picked up from a Home message goes to that project, and a project's own messages are unchanged. Nothing shows until the chat sends that project (#901). (#900)
 - Clicking a project, a folder, Home, All Tasks, Trash, or All Projects no longer changes your conversation: the chat you have open stays open. When you open Pane, it reopens the last conversation you had open (never a job's own session). On a project page with a Home conversation open, the session menu now lists your Home conversations. (#899)
