@@ -258,6 +258,10 @@ test('#905b a long label in a narrower box compacts "+ New session" first, then 
       const f = await rowFits(page);
       return f.scroll <= f.client + 0.5;
     }, { message: `row fits at box ${boxWidth}px` }).toBe(true);
+    // What the user sees, not scrollWidth: Send is inside the box's right edge.
+    const sendRight = (await page.locator('.composer-row .send-btn').boundingBox())!;
+    const boxNow = (await page.locator('[data-testid="composer-box"]').boundingBox())!;
+    expect(sendRight.x + sendRight.width, `Send inside the box at ${boxWidth}px`).toBeLessThanOrEqual(boxNow.x + boxNow.width + 0.5);
     levels.push((await row.getAttribute('data-compact')) ?? '');
   }
   // Never shallower as the box narrows, and the order is respected: "+ New

@@ -2122,6 +2122,7 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
+    max-width: 100%;
   }
   .composer-row-spacer { flex: 1; min-width: 0; }
 
@@ -2129,16 +2130,16 @@
      drop to the icon alone, only when `fitComposerRow` found the row did not
      fit without it. The text stays in the page, and the buttons keep their
      aria-label, so the accessible name is unchanged. */
-  .composer-row[data-compact='3'],
-  .composer-row[data-compact='4'] { gap: 6px; }
-  .composer-row[data-compact='3'] .composer-action-btn:not(.attach-file-btn),
-  .composer-row[data-compact='4'] .composer-action-btn:not(.attach-file-btn) {
+  /* `:global` on the row: Svelte drops a scoped attribute selector for an
+     attribute the template does not write (the action sets it at run time),
+     so without it these rules were compiled away. */
+  :global(.composer-row:is([data-compact='3'], [data-compact='4'])) { gap: 6px; }
+  :global(.composer-row:is([data-compact='3'], [data-compact='4'])) .composer-action-btn:not(.attach-file-btn) {
       width: 44px;
       padding: 0;
       justify-content: center;
   }
-  .composer-row[data-compact='3'] .composer-action-btn .composer-btn-label,
-  .composer-row[data-compact='4'] .composer-action-btn .composer-btn-label {
+  :global(.composer-row:is([data-compact='3'], [data-compact='4'])) .composer-action-btn .composer-btn-label {
       position: absolute;
       width: 1px;
       height: 1px;

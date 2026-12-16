@@ -74,16 +74,25 @@ describe('pickCompactionLevel', () => {
   });
 });
 
-/** A row whose scrollWidth at each compaction level comes from a table. */
+/**
+ * A row whose items' right edges, per compaction level, come from a table. The
+ * real boxes are what is measured, so scrollWidth is left at a lying value (it
+ * always says the row fits) to prove it is not trusted.
+ */
+function rect(left: number, right: number): DOMRect {
+  return { left, right, x: left, y: 0, top: 0, bottom: 44, width: right - left, height: 44, toJSON() {} } as DOMRect;
+}
 function fakeRow(required: number[], available: number): HTMLElement {
   const row = document.createElement('div');
+  const first = document.createElement('button');
+  const last = document.createElement('button');
+  row.append(first, last);
+  const level = () => Number(row.dataset.compact ?? '0');
+  row.getBoundingClientRect = () => rect(10, 10 + available);
+  first.getBoundingClientRect = () => rect(10, 54);
+  last.getBoundingClientRect = () => rect(10 + required[level()] - 40, 10 + required[level()]);
   Object.defineProperty(row, 'clientWidth', { get: () => available });
-  Object.defineProperty(row, 'scrollWidth', {
-    get: () => {
-      const level = Number(row.dataset.compact ?? '0');
-      return Math.max(available, required[level]);
-    },
-  });
+  Object.defineProperty(row, 'scrollWidth', { get: () => available });
   return row;
 }
 
@@ -111,6 +120,32 @@ describe('measureCompactionLevel', () => {
   it('stays at 0 when it fits', () => {
     const row = fakeRow([300, 290, 280, 270, 260], 400);
     expect(measureCompactionLevel(row)).toBe(0);
+  });
+});
+
+describe('measureCompactionLevel reads real boxes', () => {
+  it('compacts when an item sticks out of the row even though scrollWidth says it fits', () => {
+    const row = fakeRow([420, 380, 340, 300, 260], 320);
+    expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
+    expect(measureCompactionLevel(row)).toBe(3);
+  });
+
+  it('looks through a display: contents wrapper and ignores items out of the flow', () => {
+    const row = document.createElement('div');
+    const wrap = document.createElement('div');
+    wrap.style.display = 'contents';
+    const inner = document.createElement('button');
+    const popup = document.createElement('div');
+    popup.style.position = 'absolute';
+    wrap.append(inner, popup);
+    row.append(wrap);
+    row.getBoundingClientRect = () => rect(0, 300);
+    inner.getBoundingClientRect = () => rect(0, 250);
+    popup.getBoundingClientRect = () => rect(0, 900);
+    wrap.getBoundingClientRect = () => rect(0, 0);
+    expect(measureCompactionLevel(row)).toBe(0);
+    inner.getBoundingClientRect = () => rect(0, 340);
+    expect(measureCompactionLevel(row)).toBe(MAX_COMPACT_LEVEL);
   });
 });
 
@@ -142,11 +177,8 @@ describe('fitComposerRow action', () => {
     const { cbs } = stubObservers();
     let available = 500;
     const required = [500, 440, 380, 330, 300];
-    const row = document.createElement('div');
-    Object.defineProperty(row, 'clientWidth', { get: () => available });
-    Object.defineProperty(row, 'scrollWidth', {
-      get: () => Math.max(available, required[Number(row.dataset.compact ?? '0')]),
-    });
+    const row = fakeRow(required, 0);
+    row.getBoundingClientRect = () => rect(10, 10 + available);
     fitComposerRow(row);
     expect(row.dataset.compact).toBe('0');
 

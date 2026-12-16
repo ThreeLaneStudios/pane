@@ -172,8 +172,20 @@ describe('narrow composer rules (real layout is checked in the Playwright spec)'
     const src = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
     expect(src).not.toMatch(/container-type: inline-size/);
     expect(src).not.toMatch(/@media/);
-    expect(src).toMatch(/\.composer-row\[data-compact/);
+    expect(src).toMatch(/\.composer-row:is\(\[data-compact/);
     expect(src).not.toMatch(/@container composer/);
+  });
+
+  it('the compiled stylesheet keeps the level 3 and 4 rules (Svelte drops a scoped selector on an attribute the template never writes)', async () => {
+    const { compile } = await import('svelte/compiler');
+    const src = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
+    const css = compile(src, { filename: 'ChatPanel.svelte', css: 'external' }).css?.code ?? '';
+    // Svelte keeps a dropped rule as a comment, so look only at live rules.
+    const live = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(live).toMatch(/data-compact=["']3["']/);
+    expect(live).toMatch(/data-compact=["']4["']/);
+    expect(live).toMatch(/composer-btn-label/);
+    expect(css).not.toMatch(/\(unused\)[^\n]*data-compact/);
   });
 
   it('Send keeps its accessible name and its click when the label is clipped', async () => {

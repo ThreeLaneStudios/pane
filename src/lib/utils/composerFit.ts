@@ -19,7 +19,7 @@
 
 export const MAX_COMPACT_LEVEL = 4;
 
-/** Rounding slack: scrollWidth and clientWidth are integers. */
+/** Rounding slack for sub-pixel layout. */
 const EPSILON = 0.5;
 
 /**
@@ -36,19 +36,54 @@ export function pickCompactionLevel(required: number[], available: number): numb
 }
 
 /**
+ * The row's items as they are laid out: its children, looking through any
+ * `display: contents` wrapper (the session switcher uses them, so its parts
+ * are the row's items), and skipping anything out of the flow (an absolutely
+ * positioned list or error) or not rendered.
+ */
+function flowItems(parent: Element, out: Element[] = []): Element[] {
+  for (const child of Array.from(parent.children)) {
+    const style = getComputedStyle(child);
+    if (style.display === 'none') continue;
+    if (style.position === 'absolute' || style.position === 'fixed') continue;
+    if (style.display === 'contents') { flowItems(child, out); continue; }
+    out.push(child);
+  }
+  return out;
+}
+
+/**
+ * How far the row's items reach past the row's left edge, from the real
+ * rendered boxes (`getBoundingClientRect`). This is what the user sees: an
+ * item that sticks out of the row counts however its own overflow is
+ * handled, so it cannot disagree with the screen the way `scrollWidth` can
+ * (a flex item allowed to paint outside its box).
+ */
+function contentExtent(row: HTMLElement): number {
+  const left = row.getBoundingClientRect().left;
+  let right = left;
+  for (const item of flowItems(row)) {
+    const r = item.getBoundingClientRect();
+    if (r.width <= 0 && r.height <= 0) continue;
+    right = Math.max(right, r.right);
+  }
+  return right - left;
+}
+
+/**
  * Measures the row at each level, starting from level 0 every time (so a stale
  * deeper level never skews the result), stops at the first level that fits,
- * and leaves the row at the chosen level. All the reads happen before paint.
+ * and leaves the row at the chosen level. Setting the attribute is followed by
+ * a layout read, which forces the level to be applied before it is measured.
  * The row's own size does not depend on its level, so this does not feed back
  * into the observers.
  */
 export function measureCompactionLevel(row: HTMLElement): number {
-  const available = row.clientWidth;
+  const available = row.getBoundingClientRect().width;
   const required: number[] = [];
   for (let level = 0; level <= MAX_COMPACT_LEVEL; level++) {
     row.dataset.compact = String(level);
-    // scrollWidth is the content's extent, and never less than clientWidth.
-    required.push(row.scrollWidth);
+    required.push(contentExtent(row));
     if (required[level] <= available + EPSILON) break;
   }
   const chosen = pickCompactionLevel(required, available);
