@@ -63,6 +63,27 @@ fn tool_calls_json_uses_web_tools(tool_calls_json: &str) -> bool {
     })
 }
 
+/// #900 (§42.10): the project an assistant row's facts are extracted into.
+///
+/// - The row's own project is real: it wins, and the Desk stamp is ignored.
+/// - The row's own project is Home and the stamp, trimmed, is real: the stamp.
+/// - Otherwise: the row's own value, unchanged (today's behaviour).
+///
+/// "Home" and "real" are decided only by `tools::normalize_home_sentinel`
+/// (`'workspace'`, `''`, or a NULL column is Home), so a stamp of
+/// `'workspace'` or `''` counts as no stamp.
+pub(crate) fn effective_extraction_project(row_project: Option<&str>, desk: Option<&str>) -> Option<String> {
+    let row_is_home = row_project
+        .and_then(crate::ai::tools::normalize_home_sentinel)
+        .is_none();
+    if row_is_home {
+        if let Some(stamp) = desk.map(str::trim).and_then(crate::ai::tools::normalize_home_sentinel) {
+            return Some(stamp.to_string());
+        }
+    }
+    row_project.map(str::to_string)
+}
+
 /// §4.6.9 — fetches the (user_message, assistant_response, project_id) tuple for
 /// an extraction job, plus whether the assistant turn used a web tool. Extracted
 /// from the worker loop's former inline block (same query pattern, unchanged)
@@ -78,14 +99,15 @@ pub(crate) fn load_extraction_pair(
     let job_user_message_id = job.user_message_id.as_deref();
     let job_thread_id = &job.thread_id;
 
-    // Get assistant message + its tool_calls (for used_web_tools detection).
-    let assistant_msg: Result<(String, Option<String>, Option<String>), _> = conn.query_row(
-        "SELECT content, project_id, tool_calls FROM chat_messages_local WHERE id = ?1",
+    // Get assistant message + its tool_calls (for used_web_tools detection),
+    // and the Desk stamp (#900).
+    let assistant_msg: Result<(String, Option<String>, Option<String>, Option<String>), _> = conn.query_row(
+        "SELECT content, project_id, tool_calls, desk_project_id FROM chat_messages_local WHERE id = ?1",
         params![job_message_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     );
 
-    let (assistant_response, proj_id, tool_calls_json) = match assistant_msg {
+    let (assistant_response, proj_id, tool_calls_json, desk_project_id) = match assistant_msg {
         Ok(msg) => msg,
         Err(e) => {
             return Err(format!("Message not found: {}", e));
@@ -125,7 +147,42 @@ pub(crate) fn load_extraction_pair(
         .unwrap_or_else(|_| String::from(""))
     };
 
-    Ok((user_message, assistant_response, proj_id, used_web_tools))
+    // #900 (§42.10): a Home row's facts take the project that was on the
+    // Desk. The fallback user-message lookup above stays on the raw row
+    // project: it is a lookup, not memory routing.
+    let mut effective = effective_extraction_project(proj_id.as_deref(), desk_project_id.as_deref());
+    if effective != proj_id {
+        // The stamp was taken. A stamp naming no project would be lost: the
+        // router finds no Memory note for it and marks the fact routed
+        // without writing it. Fall back to the row's own project instead.
+        let stamp = effective.as_deref().unwrap_or_default();
+        let exists: Result<bool, _> = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM projects WHERE id = ?1",
+            params![stamp],
+            |row| row.get(0),
+        );
+        match exists {
+            Ok(true) => {
+                eprintln!("[EXTRACTION] Home message {}: using Desk project {}", job_message_id, stamp);
+            }
+            Ok(false) => {
+                eprintln!(
+                    "[EXTRACTION] Home message {}: Desk project {} no longer exists, using the row's own project {:?}",
+                    job_message_id, stamp, proj_id
+                );
+                effective = proj_id.clone();
+            }
+            Err(e) => {
+                eprintln!(
+                    "[EXTRACTION] Home message {}: could not check Desk project {} ({}), using the row's own project {:?}",
+                    job_message_id, stamp, e, proj_id
+                );
+                effective = proj_id.clone();
+            }
+        }
+    }
+
+    Ok((user_message, assistant_response, effective, used_web_tools))
 }
 
 /// Enqueue an extraction job (called after AI response, replaces synchronous extraction)
@@ -887,7 +944,8 @@ mod extraction_tests {
                 project_id   TEXT,
                 tool_calls   TEXT,
                 tool_results TEXT,
-                created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+                created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                desk_project_id TEXT
             );",
         )
         .unwrap();
