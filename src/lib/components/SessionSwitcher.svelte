@@ -261,8 +261,12 @@
   const renameRow = (id: string, title: string) => {
     renameJustCommitted = true;
     setTimeout(() => { renameJustCommitted = false; }, 0);
-    openSessionRecord.update((r) => (r && r.id === id ? { ...r, title } : r));
-    return rowAction('rename', () => sessionStore.renameSession(id, title, storeScope(id)));
+    // The open record takes the new title only once the backend has saved it,
+    // so a failed rename leaves the closed line on the saved name.
+    return rowAction('rename', async () => {
+      await sessionStore.renameSession(id, title, storeScope(id));
+      openSessionRecord.update((r) => (r && r.id === id ? { ...r, title } : r));
+    });
   };
 
   async function startNew(): Promise<void> {
