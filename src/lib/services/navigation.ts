@@ -1,6 +1,6 @@
 import { get } from 'svelte/store';
 import { canvasState, type CanvasViewType } from '$lib/stores/canvas';
-import { activeProject, activeChatThreadId, activeSessionOrigin, projects } from '$lib/stores/app';
+import { activeProject, activeChatThreadId, activeSessionOrigin, activeSessionProjectId, projects } from '$lib/stores/app';
 import * as api from '$lib/api';
 import type { Session } from '$lib/types';
 import { isVisibleLoadedMessage } from '$lib/services/messageVisibility';
@@ -33,7 +33,7 @@ export interface NavigateDestination {
    * (to learn its `project_id`) pass it; a caller that does not, leaves it
    * out and STEP 3 resolves the session itself, as before.
    */
-  resolvedSession?: { id: string; origin?: Session['origin'] | null };
+  resolvedSession?: { id: string; origin?: Session['origin'] | null; project_id?: string };
 }
 
 export interface NavigateOptions {
@@ -154,6 +154,8 @@ export async function navigateTo(
   // `activeChatThreadId` through this ONE choke point every `navigateTo`
   // caller already goes through.
   activeSessionOrigin.set(session.origin ?? null);
+  // #897: mirror the resolved session's own project alongside its id.
+  activeSessionProjectId.set(session.project_id ?? null);
 
   // §36.7 (#3050 PR 6): tell the backend what's now on screen. Settings is
   // the one view with no ChatSidebar mounted at all (ADR-0063 D8, #2536
@@ -244,6 +246,8 @@ export async function navigateToSafe(
       activeChatThreadId.set('workspace');
       // #3155 C49b: the fallback thread is never a job session.
       activeSessionOrigin.set(null);
+      // #897: the fallback thread is the Home thread.
+      activeSessionProjectId.set('workspace');
       return { success: false, error: error.message || 'Navigation failed' };
     } catch (fallbackError) {
       return { success: false, error: 'Navigation and fallback both failed' };

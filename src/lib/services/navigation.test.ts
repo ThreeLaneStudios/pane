@@ -13,7 +13,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { canvasState } from '$lib/stores/canvas';
-import { projects, activeSessionOrigin } from '$lib/stores/app';
+import { projects, activeSessionOrigin, activeSessionProjectId } from '$lib/stores/app';
 import * as api from '$lib/api';
 
 // ── Mock $lib/api ─────────────────────────────────────────────────────────────
@@ -26,7 +26,7 @@ vi.mock('$lib/api', () => ({
 }));
 
 // ── Import navigateTo AFTER mock is set up ────────────────────────────────────
-import { navigateTo } from './navigation';
+import { navigateTo, navigateToSafe } from './navigation';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 const TEST_PROJECT_ID = 'proj-abc-123';
@@ -312,5 +312,45 @@ describe('navigateTo — setViewingSession on every path (§36.7, #3050 PR 6)', 
 
     expect(vi.mocked(api.setViewingSession)).toHaveBeenCalledWith('thread-trash');
     expect(vi.mocked(api.setViewingSession)).not.toHaveBeenCalledWith(null);
+  });
+});
+
+// ── navigateTo — activeSessionProjectId mirror (#897, part of #799) ──────────
+//
+// The chat keys off the open session's project (§42.2, §42.9). The store is
+// set at the same choke point as `activeChatThreadId`.
+
+describe('navigateTo — activeSessionProjectId mirror (#897)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    activeSessionProjectId.set(null);
+    vi.mocked(api.getChatMessages).mockResolvedValue([]);
+    seedProjects();
+  });
+
+  it('sets the store from the resolved default session project_id', async () => {
+    vi.mocked(api.getActiveSession).mockResolvedValue({ id: 'thread-p', project_id: TEST_PROJECT_ID, title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
+    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
+    expect(get(activeSessionProjectId)).toBe(TEST_PROJECT_ID);
+  });
+
+  it('sets the store from a resolvedSession handed in by the caller', async () => {
+    const handed = { id: 'thread-handed', project_id: 'proj-other', title: '', origin: 'schedule', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any;
+    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID, sessionId: 'thread-handed', resolvedSession: handed });
+    expect(get(activeSessionProjectId)).toBe('proj-other');
+  });
+
+  it('sets the store from a session resolved through switchSession', async () => {
+    vi.mocked(api.switchSession).mockResolvedValue({ id: 'thread-s', project_id: 'proj-switched', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any);
+    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID, sessionId: 'thread-s' });
+    expect(get(activeSessionProjectId)).toBe('proj-switched');
+  });
+
+  it('the navigateToSafe failure fallback sets the store to workspace', async () => {
+    vi.mocked(api.getActiveSession).mockRejectedValue(new Error('boom'));
+    activeSessionProjectId.set(TEST_PROJECT_ID);
+    const result = await navigateToSafe({ view: 'kanban', projectId: TEST_PROJECT_ID });
+    expect(result.success).toBe(false);
+    expect(get(activeSessionProjectId)).toBe('workspace');
   });
 });
