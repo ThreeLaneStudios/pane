@@ -89,3 +89,70 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
     });
   });
 }
+
+/**
+ * #905 piece 905b (part of #799): the composer's bottom row at every width.
+ *
+ * CI's screenshot of the one-box composer at 800px showed the session
+ * switcher collapsed to a bare caret and Send past the box's right edge. A
+ * screenshot compare only says "different"; these assertions say what must
+ * hold, with bounding boxes in the real engine, at the same three widths:
+ *  (a) Send is inside the composer box, (b) attach is inside it,
+ *  (c) the switcher label has a rendered width and text, (d) no two controls
+ *  in the row overlap horizontally.
+ * They are about the composer box only, not the sidebar, so the rule at the
+ * top of this file (no sidebar width or position assertion) is not touched.
+ */
+for (const [band, viewport] of Object.entries(VIEWPORTS)) {
+  test(`#905b composer row fits its box (${band}, ${viewport.width}px)`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await setupHomeView(page, { projects: MOCK_PROJECTS });
+    await page.waitForSelector('[data-testid="composer-row"]', { timeout: 10000 });
+
+    const box = await page.locator('[data-testid="composer-box"]').boundingBox();
+    expect(box).not.toBeNull();
+    const boxRight = box!.x + box!.width;
+    const EPS = 0.5;
+
+    const attach = await page.locator('[data-testid="attach-file-picker-btn"]').boundingBox();
+    const send = await page.locator('.composer-row .send-btn').boundingBox();
+    expect(attach, 'attach button is rendered').not.toBeNull();
+    expect(send, 'Send button is rendered').not.toBeNull();
+
+    // (a) and (b): fully inside the composer box.
+    for (const [name, b] of [['attach', attach!], ['send', send!]] as const) {
+      expect(b.width, `${name} has a width`).toBeGreaterThan(0);
+      expect(b.x, `${name} left edge inside the box`).toBeGreaterThanOrEqual(box!.x - EPS);
+      expect(b.x + b.width, `${name} right edge inside the box`).toBeLessThanOrEqual(boxRight + EPS);
+    }
+
+    // (c): the switcher label is readable, not collapsed to a bare caret.
+    const label = page.locator('[data-testid="ss-trigger"] .ss-name');
+    const labelBox = await label.boundingBox();
+    expect(labelBox, 'switcher label is rendered').not.toBeNull();
+    expect(labelBox!.width, 'switcher label has a rendered width').toBeGreaterThan(0);
+    expect(((await label.textContent()) ?? '').trim().length, 'switcher label has text').toBeGreaterThan(0);
+
+    // (d): no two controls in the row overlap horizontally, and every one is
+    // inside the box.
+    const controls = await page
+      .locator('[data-testid="composer-row"] button')
+      .evaluateAll((els) =>
+        els
+          .map((el) => {
+            const r = (el as HTMLElement).getBoundingClientRect();
+            return { id: (el as HTMLElement).dataset.testid ?? el.className, x: r.x, w: r.width };
+          })
+          .filter((c) => c.w > 0)
+          .sort((p, q) => p.x - q.x),
+      );
+    expect(controls.length).toBeGreaterThanOrEqual(4);
+    for (let i = 0; i < controls.length; i++) {
+      expect(controls[i].x + controls[i].w, `${controls[i].id} inside the box`).toBeLessThanOrEqual(boxRight + EPS);
+      if (i > 0) {
+        const prev = controls[i - 1];
+        expect(prev.x + prev.w, `${prev.id} does not overlap ${controls[i].id}`).toBeLessThanOrEqual(controls[i].x + EPS);
+      }
+    }
+  });
+}
