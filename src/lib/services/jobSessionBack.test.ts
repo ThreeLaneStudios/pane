@@ -19,12 +19,21 @@ import {
 import * as api from '$lib/api';
 import { navigateTo } from '$lib/services/navigation';
 import { sessionStore } from '$lib/stores/sessionStore';
+import { canvasState } from '$lib/stores/canvas';
+import { activeChatThreadId } from '$lib/stores/app';
 
 vi.mock('$lib/api', () => ({
   switchSession: vi.fn(),
+  // #904: the back action opens the session through `openSessionInChat`,
+  // which tells the backend what is viewed and loads the messages.
+  setViewingSession: vi.fn().mockResolvedValue(undefined),
+  getChatMessages: vi.fn().mockResolvedValue([]),
 }));
 
-vi.mock('$lib/services/navigation', () => ({
+// #904: the real module, with only `navigateTo` replaced, so the shared
+// generation counter and message-load helper `openSessionInChat` uses are real.
+vi.mock('$lib/services/navigation', async (importOriginal) => ({
+  ...((await importOriginal()) as object),
   navigateTo: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -66,17 +75,23 @@ describe('goToJobSessionBackTarget — one-deep, second call is a no-op', () => 
     await goToJobSessionBackTarget();
 
     expect(api.switchSession).toHaveBeenCalledWith('sess-previous');
-    expect(navigateTo).toHaveBeenCalledWith({ view: 'kanban', projectId: 'proj-x', sessionId: 'sess-previous', resolvedSession: { id: 'sess-previous', project_id: 'proj-x' } });
+    // #904 (§42.12): going back switches only the chat; the Desk stays.
+    expect(navigateTo).not.toHaveBeenCalled();
+    expect(get(activeChatThreadId)).toBe('sess-previous');
     expect(get(jobSessionBackTarget)).toBeNull();
   });
 
-  it('routes to Home when the target session has no real project', async () => {
+  it('#904: a Home target switches the chat to it and leaves the Desk where it is', async () => {
+    canvasState.set({ view: 'kanban', data: {}, context: { projectId: 'proj-q' } as any });
+    const before = structuredClone(get(canvasState));
     jobSessionBackTarget.set('sess-home');
     (api.switchSession as any).mockResolvedValue({ id: 'sess-home', project_id: 'workspace' });
 
     await goToJobSessionBackTarget();
 
-    expect(navigateTo).toHaveBeenCalledWith({ view: 'home', sessionId: 'sess-home', resolvedSession: { id: 'sess-home', project_id: 'workspace' } });
+    expect(navigateTo).not.toHaveBeenCalled();
+    expect(get(activeChatThreadId)).toBe('sess-home');
+    expect(get(canvasState)).toEqual(before);
   });
 
   it('a second call with no target set is a safe no-op — no switchSession, no navigateTo', async () => {

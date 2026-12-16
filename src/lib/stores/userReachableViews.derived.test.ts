@@ -156,35 +156,20 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
   // (clicking a project in the sidebar vs. clicking a task on the
   // Calendar) — two citations is the correct count now, not a bug.
   //
-  // #3050 PR 8 update: a FOURTH real citation — `scheduledPanel.ts`'s
-  // `openScheduledJobSession` (the Home Scheduled panel's row-click path,
-  // task item 4). Confirmed by direct execution against the real tree:
-  // the scanner's own literal-`view`-string requirement is still
-  // satisfied (`view: 'kanban'` appears literally at that call site, even
-  // though it's reached through an injected `deps.navigateTo` parameter
-  // rather than a direct import — the scanner matches on the literal
-  // text, not the identifier's declaration site, same as every other
-  // citation here). Four citations is the correct count now, not a
-  // regression: `ScheduledPanel.svelte`'s row click, like
-  // `NotificationPanel.svelte`'s before it, opens a job-origin session
-  // that may resolve to a project — same shape, new real caller.
-  // #3151 PR1 Commit F update: a FIFTH real citation —
-  // `jobSessionBack.ts`'s `goToJobSessionBackTarget`, the one-deep back
-  // action shared by the back button (`ChatPanel.svelte`'s header) and
-  // the `Cmd+[` shortcut (`+page.svelte`). Same shape as
-  // `scheduledPanel.ts`'s own citation directly above it: a job-origin
-  // session being returned to that may resolve to a project board, not a
-  // new kind of navigation.
-  it("'kanban' is reached through exactly five real call sites — Sidebar.svelte's selectProject(), CanvasRenderer.svelte's handleTaskClick (#2874 item F), NotificationPanel.svelte's click-to-open session routing (§36.7, #3050 PR 6), scheduledPanel.ts's openScheduledJobSession (§36.3.8, #3050 PR 8), and jobSessionBack.ts's goToJobSessionBackTarget (#3151 PR1 Commit F) — confirmed by citation count and path, not asserted", () => {
+  // #904 update (§42.12): back to TWO. The three job-open citations that
+  // #3050 PR 6, #3050 PR 8, and #3151 PR1 Commit F added
+  // (`NotificationPanel.svelte`'s session click, `scheduledPanel.ts`'s
+  // `openScheduledJobSession`, and `jobSessionBack.ts`'s
+  // `goToJobSessionBackTarget`) no longer move the Desk: opening a job's
+  // session switches only the chat (`openSessionInChat`). The board stays
+  // reachable through the two user controls above.
+  it("'kanban' is reached through exactly two real call sites — Sidebar.svelte's selectProject() and CanvasRenderer.svelte's handleTaskClick (#2874 item F); the job-open paths no longer open a board (#904) — confirmed by citation count and path, not asserted", () => {
     const kanbanCitations = scanResult.citations.get('kanban') ?? [];
-    expect(kanbanCitations.length).toBe(5);
+    expect(kanbanCitations.length).toBe(2);
     expect(kanbanCitations.map((c) => c.path)).toEqual(
       expect.arrayContaining([
         expect.stringMatching(/Sidebar\.svelte$/),
         expect.stringMatching(/CanvasRenderer\.svelte$/),
-        expect.stringMatching(/NotificationPanel\.svelte$/),
-        expect.stringMatching(/scheduledPanel\.ts$/),
-        expect.stringMatching(/jobSessionBack\.ts$/),
       ]),
     );
   });

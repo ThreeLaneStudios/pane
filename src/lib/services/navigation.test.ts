@@ -169,11 +169,12 @@ describe('api.getNoteRaw (#1811)', () => {
 
 // ── navigateTo — sessionId override (§36.7, #3050 PR 6) ──────────────────────
 //
-// A notification's click-to-open needs "land on THIS exact session," not
-// "land on whatever this project's active session happens to be" — the
-// default STEP 3 resolution (`getActiveSession`) answers the wrong
-// question for that one caller. `destination.sessionId`, when present,
-// routes STEP 3 through `api.switchSession` instead.
+// #904 (§42.12): `navigateTo` no longer takes a `sessionId` or a
+// `resolvedSession`. Opening a specific session is `openSessionInChat`
+// (`openInChat.ts`), which never moves the Desk. The three sessionId tests
+// that were here moved to `openInChat.test.ts` (thread and stores set from
+// the session, no second `switch_session`, the viewing slot set to the
+// session). The #899 test below stays as it was.
 
 describe('navigateTo — sessionId override (§36.7, #3050 PR 6)', () => {
   beforeEach(() => {
@@ -182,47 +183,6 @@ describe('navigateTo — sessionId override (§36.7, #3050 PR 6)', () => {
     vi.mocked(api.switchSession).mockResolvedValue({ id: 'thread-target', project_id: 'proj-abc-123', title: '', origin: 'schedule', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any);
     vi.mocked(api.getChatMessages).mockResolvedValue([]);
     seedProjects();
-  });
-
-  /// Mutation (actually run — see report): changed STEP 3 back to
-  /// unconditionally call `getActiveSession`, ignoring `destination.
-  /// sessionId`. Failure: this test's own `toHaveBeenCalledWith` assertion
-  /// on `switchSession` reddens (never called), and the resolved threadId
-  /// assertion reddens too (`'thread-active'` instead of `'thread-target'`).
-  it('resolves the thread via switchSession when sessionId is provided, not getActiveSession', async () => {
-    const result = await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID, sessionId: 'session-target-1' });
-
-    expect(vi.mocked(api.switchSession)).toHaveBeenCalledWith('session-target-1');
-    expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
-    expect(result.threadId).toBe('thread-target');
-  });
-
-  /// #938: a caller that already ran `switch_session` hands the session on.
-  /// `navigateTo` then must not send the command a second time, and must use
-  /// the handed session for the thread id and the origin.
-  /// Mutation (actually run): made `navigateTo` ignore `resolvedSession`.
-  /// Failure: `switchSession` is called, so this reddens.
-  it('does not call switchSession again when the caller passes resolvedSession (#938)', async () => {
-    const handed = { id: 'thread-handed', project_id: 'proj-abc-123', title: '', origin: 'schedule', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any;
-    const result = await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID, sessionId: 'thread-handed', resolvedSession: handed });
-
-    expect(vi.mocked(api.switchSession)).not.toHaveBeenCalled();
-    expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
-    expect(result.threadId).toBe('thread-handed');
-    expect(vi.mocked(api.setViewingSession)).toHaveBeenCalledWith('thread-handed');
-    expect(get(activeSessionOrigin)).toBe('schedule');
-  });
-
-  /// #3114 (Reed's audit): PATH 1 of the "every navigation path" set —
-  /// notification click-to-open. `0` frontend call sites for
-  /// `set_viewing_session` before this fix (confirmed by grep, Reed's audit
-  /// and this PR's own report). Mutation (actually run — see report):
-  /// removed the `api.setViewingSession(...)` call from `navigateTo`.
-  /// Failure: this assertion reddens (`setViewingSession` never called).
-  it('calls setViewingSession with the resolved thread id on the notification click-to-open path', async () => {
-    await navigateTo({ view: 'home', projectId: TEST_PROJECT_ID, sessionId: 'session-target-1' });
-
-    expect(vi.mocked(api.setViewingSession)).toHaveBeenCalledWith('thread-target');
   });
 
   /// #899: REVERSED ON PURPOSE. This test used to pin the old default
@@ -364,17 +324,9 @@ describe('navigateTo — activeSessionProjectId mirror (#897)', () => {
     expect(get(activeSessionProjectId)).toBe('proj-b');
   });
 
-  it('sets the store from a resolvedSession handed in by the caller', async () => {
-    const handed = { id: 'thread-handed', project_id: 'proj-other', title: '', origin: 'schedule', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any;
-    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID, sessionId: 'thread-handed', resolvedSession: handed });
-    expect(get(activeSessionProjectId)).toBe('proj-other');
-  });
-
-  it('sets the store from a session resolved through switchSession', async () => {
-    vi.mocked(api.switchSession).mockResolvedValue({ id: 'thread-s', project_id: 'proj-switched', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any);
-    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID, sessionId: 'thread-s' });
-    expect(get(activeSessionProjectId)).toBe('proj-switched');
-  });
+  // #904: the two sessionId cases that were here (a handed-in
+  // `resolvedSession`, a session resolved through `switchSession`) moved to
+  // `openInChat.test.ts`, which sets the store from the opened session.
 
   /// #899 rework: the failure is now reached through the launch path
   /// (nothing open, Home's active session fails to resolve).
@@ -571,27 +523,8 @@ describe('navigateTo: remembering the open session (#899, T7)', () => {
     activeChatThreadId.set('thread-before');
   });
 
-  /// T7 (a): a non-job session opened by id is written.
-  it('T7: a non-job sessionId open writes the remembered session', async () => {
-    vi.mocked(api.switchSession).mockResolvedValue({ id: 'sess-user', project_id: 'proj-u', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
-
-    await navigateTo({ view: 'home', sessionId: 'sess-user' });
-
-    expect(JSON.parse(localStorage.getItem('pane-open-session')!)).toEqual({ id: 'sess-user', projectId: 'proj-u' });
-  });
-
-  /// T7 (b): paired with (a), so this is not vacuous. A job session opened
-  /// by id (origin `schedule`) is never written.
-  it('T7: a job sessionId open (origin schedule) does not overwrite the remembered session', async () => {
-    vi.mocked(api.switchSession).mockResolvedValueOnce({ id: 'sess-user', project_id: 'proj-u', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true } as any);
-    await navigateTo({ view: 'home', sessionId: 'sess-user' });
-    vi.mocked(api.switchSession).mockResolvedValueOnce({ id: 'sess-job', project_id: 'proj-j', title: '', origin: 'schedule', created_at: '', last_active_at: '', hidden_at: null, is_active: false } as any);
-
-    await navigateTo({ view: 'home', sessionId: 'sess-job' });
-
-    expect(get(activeChatThreadId)).toBe('sess-job');
-    expect(JSON.parse(localStorage.getItem('pane-open-session')!)).toEqual({ id: 'sess-user', projectId: 'proj-u' });
-  });
+  // #904: T7 (a) and (b), a session opened by id, moved to
+  // `openInChat.test.ts` with the open itself (same pair, same assertions).
 
   /// T7 (c): the launch resolution writes the session it opens.
   it('T7: the session the launch resolution opens is written', async () => {

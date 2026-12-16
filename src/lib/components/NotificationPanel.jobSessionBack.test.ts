@@ -29,7 +29,10 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
 }));
-vi.mock('$lib/services/navigation', () => ({
+// #904: the real module with only `navigateTo` replaced, so the helpers
+// `openSessionInChat` shares with it are real.
+vi.mock('$lib/services/navigation', async (importOriginal) => ({
+  ...((await importOriginal()) as object),
   navigateTo: vi.fn().mockResolvedValue(undefined),
 }));
 
