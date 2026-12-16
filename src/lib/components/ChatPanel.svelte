@@ -7,6 +7,7 @@
   import * as api from '$lib/api';
   import type { ChatMessage, Session } from '$lib/types';
   import type { JobReceiptFields } from '$lib/api';
+  import { resolveSaveMemoryProject } from '$lib/utils/deskStamp';
   import SessionDropdownHeader from '$lib/components/SessionDropdownHeader.svelte';
   import ReadOnlySessionNotice from '$lib/components/ReadOnlySessionNotice.svelte';
   import ConsentCard from '$lib/components/ConsentCard.svelte';
@@ -432,7 +433,7 @@
         fact: saveMemoryFact.trim(),
         category: saveMemoryCategory,
         sourceMessageId: saveMemoryMessage.id || null,
-        projectId: projectId === '__global__' ? null : projectId,
+        projectId: resolveSaveMemoryProject(projectId, saveMemoryMessage),
       });
       closeSaveMemory();
       window.dispatchEvent(new CustomEvent('pane-memory-changed'));

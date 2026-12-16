@@ -1511,7 +1511,7 @@ export async function getChatMessages(threadId: string, limit: number = 50, offs
   return invoke('load_chat_messages', { sessionId, limit, offset }) as Promise<ChatMessage[]>;
 }
 
-export async function sendChatMessage(threadId: string, projectId: string, content: string, id?: string, attachmentIds?: string): Promise<string> {
+export async function sendChatMessage(threadId: string, projectId: string, content: string, id?: string, attachmentIds?: string, deskProjectId?: string | null): Promise<string> {
   const surface = projectId || 'workspace';
   const sessionId = threadId || 'workspace';
   const messageId = id || `msg-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
@@ -1526,6 +1526,8 @@ export async function sendChatMessage(threadId: string, projectId: string, conte
     toolResults: null,
     model: null,
     tokenCount: null,
+    // #901 (§42.10): the Desk's project at send time, never the row's projectId.
+    deskProjectId: deskProjectId || null,
   });
   return messageId;
 }
@@ -1545,6 +1547,8 @@ export async function saveAssistantMessage(
   // and already persists whatever is passed; nobody on the assistant
   // side ever passed a non-null value in.
   attachmentIds?: string | null,
+  // #901 (§42.10): the Desk's project captured at send time. Last argument.
+  deskProjectId?: string | null,
 ): Promise<string> {
   const surface = projectId || 'workspace';
   const sessionId = threadId || 'workspace';
@@ -1560,6 +1564,7 @@ export async function saveAssistantMessage(
     toolResults: toolResults || null,
     model: model || null,
     tokenCount: null,
+    deskProjectId: deskProjectId || null,
   });
   return messageId;
 }
