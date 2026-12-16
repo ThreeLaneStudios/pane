@@ -21,6 +21,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { streamManager } from '$lib/services/streamManager';
   import { navigateTo } from '$lib/services/navigation';
+  import { rememberOpenSession } from '$lib/services/openSession';
   import { buildStreamErrorContent, hasPartialText } from '$lib/utils/streamErrorContent';
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
   import ChatPanel from './ChatPanel.svelte';
@@ -643,6 +644,7 @@
       // `activeSessionOrigin`'s own doc comment (`$lib/stores/app.ts`).
       $activeSessionOrigin = session.origin ?? null;
       $activeSessionProjectId = session.project_id ?? null; // #897
+      rememberOpenSession(session); // #899: job sessions are skipped
       
       const endTime = Date.now();
       console.log('[NAV-DIAG] loadOrCreateThread END: projectId=' + (projectId || 'undefined') + ' → threadId=' + threadId + ' took ' + (endTime - startTime) + 'ms');
@@ -721,6 +723,7 @@
     // `activeSessionOrigin`'s own doc comment (`$lib/stores/app.ts`).
     $activeSessionOrigin = session.origin ?? null;
     $activeSessionProjectId = session.project_id ?? null; // #897
+    rememberOpenSession(session); // #899: job sessions are skipped
     // §36.7 (#3050 PR 6): this is the ONE session-switch path that bypasses
     // `navigateTo` entirely (SessionsDrawer/SessionDropdownHeader call this
     // directly, not navigateTo — see this function's own doc comment above)

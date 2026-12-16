@@ -4,6 +4,7 @@ import { activeProject, activeChatThreadId, activeSessionOrigin, activeSessionPr
 import * as api from '$lib/api';
 import type { Session } from '$lib/types';
 import { isVisibleLoadedMessage } from '$lib/services/messageVisibility';
+import { rememberOpenSession, resolveLaunchSession } from '$lib/services/openSession';
 
 let navigationGeneration = 0;
 
@@ -132,13 +133,25 @@ export async function navigateTo(
     activeProject.set(null);
   }
   
-  // STEP 3: Resolve thread ID — a specific session override (§36.7's
-  // click-to-open, #3050 PR 6) takes priority over the default "this
-  // project's active session" resolution (§30.2.4 re-key).
-  const session = destination.sessionId
-    ? (destination.resolvedSession ?? await api.switchSession(destination.sessionId))
-    : await api.getActiveSession(destination.projectId || 'workspace');
-  const threadId = session.id;
+  // STEP 3: Resolve thread ID. #899 (§42.2, Matt's ruling on #799): the
+  // Desk changes, the session does not. Three cases:
+  // - A `sessionId` (§36.7's click-to-open, #3050 PR 6, and the job-open
+  //   paths): open exactly that session, as before.
+  // - No `sessionId` and a session is open: keep it. Nothing is resolved and
+  //   the origin and project stores stay as they are.
+  // - No `sessionId` and nothing open (launch, or after `navigateToSafe`'s
+  //   'workspace' sentinel): the launch resolution in `openSession.ts`.
+  const openThreadId = get(activeChatThreadId);
+  const hasOpenSession = !!openThreadId && openThreadId !== 'workspace';
+  let session: { id: string; origin?: Session['origin'] | null; project_id?: string } | null;
+  if (destination.sessionId) {
+    session = destination.resolvedSession ?? await api.switchSession(destination.sessionId);
+  } else if (hasOpenSession) {
+    session = null;
+  } else {
+    session = await resolveLaunchSession();
+  }
+  const threadId = session ? session.id : (openThreadId as string);
   
   // Check if stale
   if (gen !== navigationGeneration) {
@@ -146,16 +159,21 @@ export async function navigateTo(
     return { threadId: '', messages: [], shouldClearMessages: false, shouldLoadMessages: false };
   }
   
-  const previousThreadId = get(activeChatThreadId);
-  activeChatThreadId.set(threadId);
-  // #3155 C49b: mirror the resolved session's own `origin` alongside its
-  // id — `showBackButton`'s active-session-origin gate (`ChatSidebar.svelte`)
-  // reads this, not a fresh fetch, so it's always in lockstep with
-  // `activeChatThreadId` through this ONE choke point every `navigateTo`
-  // caller already goes through.
-  activeSessionOrigin.set(session.origin ?? null);
-  // #897: mirror the resolved session's own project alongside its id.
-  activeSessionProjectId.set(session.project_id ?? null);
+  if (session) {
+    activeChatThreadId.set(threadId);
+    // #3155 C49b: mirror the resolved session's own `origin` alongside its
+    // id — `showBackButton`'s active-session-origin gate (`ChatSidebar.svelte`)
+    // reads this, not a fresh fetch, so it's always in lockstep with
+    // `activeChatThreadId` through this ONE choke point every `navigateTo`
+    // caller already goes through.
+    activeSessionOrigin.set(session.origin ?? null);
+    // #897: mirror the resolved session's own project alongside its id.
+    activeSessionProjectId.set(session.project_id ?? null);
+    // #899: remember it for the next launch. Job sessions are skipped.
+    rememberOpenSession(session);
+  } else {
+    console.log('[NAV] Keeping the open session:', threadId);
+  }
 
   // §36.7 (#3050 PR 6): tell the backend what's now on screen. Settings is
   // the one view with no ChatSidebar mounted at all (ADR-0063 D8, #2536
