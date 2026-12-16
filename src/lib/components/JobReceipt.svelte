@@ -9,10 +9,9 @@
   import * as api from '$lib/api';
   import type { JobReceiptFields } from '$lib/api';
   import type { Session } from '$lib/types';
-  import { navigateTo } from '$lib/services/navigation';
+  import { openSessionInChat } from '$lib/services/openInChat';
   import { activeChatThreadId } from '$lib/stores/app';
   import { recordJobSessionEntry } from '$lib/services/jobSessionBack';
-  import { sessionStore } from '$lib/stores/sessionStore';
   import { canOpenSession, receiptAnchor, receiptJobName, receiptLine, receiptStatusWord } from '$lib/jobReceipt';
 
   interface Props {
@@ -33,9 +32,8 @@
     try {
       const previous = get(activeChatThreadId);
       const session = await api.switchSession(sessionId);
-      sessionStore.setActiveSessionFromSwitch(session as Session);
-      const home = !session.project_id || session.project_id === 'workspace';
-      await navigateTo(home ? { view: 'home', sessionId, resolvedSession: session } : { view: 'kanban', projectId: session.project_id, sessionId, resolvedSession: session });
+      // #904 (§42.12): the chat switches to the job's session; the Desk stays.
+      await openSessionInChat(session as Session);
       recordJobSessionEntry(previous, sessionId);
     } catch {
       receiptAnchor.set(null);

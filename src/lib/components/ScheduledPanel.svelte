@@ -21,7 +21,8 @@
    * state are `scheduledPanel.ts`'s pure functions (own Vitest coverage).
    *
    * ROW CLICK: `switch_session` (PR 6's origin-guarded
-   * `demote_and_promote`) + `navigateTo` — the EXACT frontend path
+   * `demote_and_promote`) + `openSessionInChat` (#904: the chat switches,
+   * the Desk stays) — the EXACT frontend path
    * `NotificationPanel.svelte`'s `target_kind === 'session'` case
    * already uses for a job-origin session (§36.7). Never a new command,
    * never a new guard.
@@ -57,11 +58,10 @@
   import { onMount, onDestroy } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import * as api from '$lib/api';
-  import { navigateTo } from '$lib/services/navigation';
+  import { openSessionInChat } from '$lib/services/openInChat';
   import { get } from 'svelte/store';
   import { projects, activeChatThreadId } from '$lib/stores/app';
   import { recordJobSessionEntry } from '$lib/services/jobSessionBack';
-  import { sessionStore } from '$lib/stores/sessionStore';
   import type { Session } from '$lib/types';
   import { matchesSearchQuery } from '$lib/utils/searchMatch';
   import SearchableSelect from './SearchableSelect.svelte';
@@ -450,21 +450,19 @@
     try {
       await openScheduledJobSession(row, {
         switchSession: api.switchSession,
-        navigateTo,
-        // #3151 PR1 Commit F: the Jobs card entry point for the one-deep
-        // back button/Cmd+[ — see jobSessionBack.ts's own doc comment.
-        getCurrentSessionId: () => get(activeChatThreadId),
-        recordBackTarget: recordJobSessionEntry,
-        // #3166 C58: the Jobs card bypasses SessionDropdownHeader's own
-        // switch path too — same fix as the bell (NotificationPanel.svelte).
-        // `SessionOpenDeps.setActiveSession`'s own param type is the same
-        // deliberately-narrow `{id, project_id}` shape `switchSession`'s
-        // own dep type uses (test-mock convenience) — the real backend
+        // #904 (§42.12): the chat switches to the job's session; the Desk
+        // stays. `SessionOpenDeps.openInChat`'s param type is the same
+        // deliberately-narrow `{id, project_id}` shape `switchSession`'s own
+        // dep type uses (test-mock convenience) — the real backend
         // `switch_session` command this always feeds from (`api.switchSession`,
         // typed `Promise<Session>` in api.ts) genuinely returns a full
         // `Session`, so this cast is honest at the one real call site,
         // not a widening of the test-facing interface.
-        setActiveSession: (session) => sessionStore.setActiveSessionFromSwitch(session as Session),
+        openInChat: (session) => openSessionInChat(session as Session),
+        // #3151 PR1 Commit F: the Jobs card entry point for the one-deep
+        // back button/Cmd+[ — see jobSessionBack.ts's own doc comment.
+        getCurrentSessionId: () => get(activeChatThreadId),
+        recordBackTarget: recordJobSessionEntry,
       });
     } catch (e) {
       console.error('[ScheduledPanel] openRow failed:', e);

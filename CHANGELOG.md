@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Opening a job's session from the Jobs panel, a notification, a job result, or the back button now switches only the chat; the page you were looking at stays where it was. If the chat was folded, it opens. From Settings, Settings closes and Home shows with the job's session in the chat. (#904)
 - internal: New session list store that groups sessions by project plus Home, with a Hidden list per group, leaves out sessions with no messages unless open, refreshes when sessions or projects change or a message is sent, and reports when a refresh failed. Nothing shows until the session switcher uses it (#903). (#799)
 - internal: New backend command `list_all_sessions` returns every non-job session across Home and all projects, with whether each has messages (the app's own greeting does not count), and greeting message ids now come from one shared helper with unchanged values. Nothing shows until the session switcher uses it (#902). (#799)
 - Facts from a Home chat now file under the project that was open when you sent the message. Save to Memory on a Home message uses that message's project; an older message with no stored project files to the agent's memory. (#901)
