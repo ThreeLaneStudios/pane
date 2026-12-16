@@ -81,7 +81,9 @@ name: pane-driver proof (#585 PR 2 of 4)
 #   STATE 7 -- `click` resolves the EXACT `text=` query `read` reports
 #     for a real `role="radio"` control, and the radio is genuinely
 #     SELECTED afterward -- not merely that the click returned (#641).
-#     Opens Home > Sessions > New Session (`AgentPickerRows.svelte`'s
+#     Opens the New Session sheet from Home's composer row (the
+#     switcher's "+ New session" button, `testid=ss-new-line`;
+#     `AgentPickerRows.svelte`'s
 #     captain radiogroup -- a `<button role="radio">` whose visible text
 #     is split across sibling `<span>` children with no text node
 #     directly under the button itself, the exact shape four testers hit
@@ -457,20 +459,18 @@ jobs:
             echo "✅ STATE 6: press verifiably changed the screen (before/after screenshots decode to different pixels, the dialog closed)"
           fi
 
-          echo "=== Open the New Session sheet (Home > Sessions > New Session) -- the real role=radio control STATE 7 below exercises ==="
-          if ! node e2e/pane-driver/cli.ts click "title=Open Sessions" > /tmp/pane-driver-open-sessions.json; then
-            echo "❌ pane-driver click \"title=Open Sessions\" failed:"; cat /tmp/pane-driver-open-sessions.json; exit 1
-          fi
-          node -e "
-            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-open-sessions.json', 'utf8'));
-            if (!d.ok) { console.error('❌ click \"title=Open Sessions\" returned ok:false -- ' + d.error); process.exit(1); }
-          "
-          if ! node e2e/pane-driver/cli.ts click "title=New Session" > /tmp/pane-driver-open-new-session.json; then
-            echo "❌ pane-driver click \"title=New Session\" failed:"; cat /tmp/pane-driver-open-new-session.json; exit 1
+          echo "=== Open the New Session sheet (Home composer row > + New session) -- the real role=radio control STATE 7 below exercises ==="
+          # One click: the session switcher's "+ New session" button in the
+          # composer row (SessionSwitcher.svelte, testid=ss-new-line). The
+          # query is a testid, so it resolves to exactly that one button
+          # (the panel's own "+ New session" button, ss-new-panel, only
+          # exists while the switcher panel is open, which it is not here).
+          if ! node e2e/pane-driver/cli.ts click "testid=ss-new-line" > /tmp/pane-driver-open-new-session.json; then
+            echo "❌ pane-driver click \"testid=ss-new-line\" failed:"; cat /tmp/pane-driver-open-new-session.json; exit 1
           fi
           node -e "
             const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-open-new-session.json', 'utf8'));
-            if (!d.ok) { console.error('❌ click \"title=New Session\" returned ok:false -- ' + d.error); process.exit(1); }
+            if (!d.ok) { console.error('❌ click \"testid=ss-new-line\" returned ok:false -- ' + d.error); process.exit(1); }
           "
 
           echo "=== wait for the sheet to actually mount (polls read for testid=ns-sheet -- real content, never a blind sleep, rule 8's own posture) ==="
