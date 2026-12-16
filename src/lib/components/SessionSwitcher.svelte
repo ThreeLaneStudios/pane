@@ -382,7 +382,7 @@
       {:else if crewAgents.length === 0}
         <button type="button" class="ss-crew ss-crew--add" bind:this={crewBtnEl} onclick={openEditCrew} data-testid="ss-crew-add-btn" aria-label="Add crew to this session">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-          Crew
+          <span class="ss-crew-label">Crew</span>
         </button>
       {:else}
         <button type="button" class="ss-crew" bind:this={crewBtnEl} onclick={openEditCrew} title={cappedCrew.tooltipText} data-testid="ss-crew-btn" aria-label="Edit this session's crew">
@@ -394,7 +394,7 @@
       {/if}
     {/if}
 
-    <button type="button" class="ss-new" data-testid="ss-new-line" onclick={startNew}>+ New session</button>
+    <button type="button" class="ss-new ss-new--line" data-testid="ss-new-line" onclick={startNew}>+<span class="ss-new-text"> New session</span></button>
   </div>
 
   {#if errorMsg}
@@ -529,7 +529,10 @@
     display: contents;
   }
   .ss-trigger {
-    min-width: 0;
+    /* The label may shorten with an ellipsis but the trigger never shrinks
+       below ~96px, so it cannot collapse to a bare caret. */
+    min-width: var(--ss-trigger-min, 96px);
+    flex: 0 1 auto;
     height: 44px;
     display: flex;
     align-items: center;
@@ -571,7 +574,8 @@
     flex-shrink: 0;
   }
   .ss-name {
-    min-width: 0;
+    min-width: 3ch;
+    flex: 0 1 auto;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -628,7 +632,11 @@
     border-radius: 9px;
   }
   .ss-own-crew {
-    flex-shrink: 0;
+    flex-shrink: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: 12px;
     color: var(--fg-3, #8b8b90);
   }
@@ -644,6 +652,7 @@
     font-size: 13px;
     white-space: nowrap;
     flex: none;
+    position: relative;
     cursor: pointer;
   }
   .ss-new:hover { color: var(--fg-1, #f0ede8); }
@@ -654,6 +663,40 @@
     border: 1px solid rgba(0, 228, 228, 0.5);
     color: var(--accent, #00e4e4);
     font-size: 12px;
+  }
+
+  /* Narrow composer. Container queries on the composer box
+     (`container-name: composer`, set in ChatPanel), not the window width, so
+     the same rule holds in a slide-over, a side panel, or a wide window.
+     Shrink order as the box narrows: the label truncates first (above); then
+     "+ New session" gives way to a "+" (its text stays for screen readers);
+     then the crew chip compacts and the job cue hides; then Send and Stop
+     (in ChatPanel) drop to icon only. */
+  @container composer (max-width: 480px) {
+    .ss-new--line {
+      width: 36px;
+      padding: 0;
+      font-size: 18px;
+      line-height: 1;
+    }
+    .ss-new--line .ss-new-text {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+  }
+  @container composer (max-width: 400px) {
+    .ss-crew { max-width: 44px; overflow: hidden; }
+    .ss-crew .ss-crew-label { display: none; }
+    .ss-own-crew { max-width: 3.5rem; }
+    .ss-job-cue { display: none; }
+    .ss-ring { display: none; }
+  }
+  @container composer (max-width: 300px) {
+    .ss-trigger { --ss-trigger-min: 80px; padding: 0 8px; gap: 6px; }
   }
 
   .ss-error {

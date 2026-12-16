@@ -1530,7 +1530,7 @@
             aria-label="Stop this turn"
           >
             <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>
-            Stop
+            <span class="composer-btn-label">Stop</span>
           </button>
         {:else}
           <button
@@ -1542,7 +1542,7 @@
             aria-label="Send message"
           >
             <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 1.5 14.5 8 1.5 14.5 4 8z"/></svg>
-            Send
+            <span class="composer-btn-label">Send</span>
           </button>
         {/if}
         {/if}
@@ -2107,6 +2107,10 @@
     border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
     border-radius: 14px;
     background: rgba(255, 255, 255, 0.03);
+    /* The row's narrow-width rules (here and in SessionSwitcher) key off this
+       box's own width, not the window's. */
+    container-type: inline-size;
+    container-name: composer;
   }
 
   /* The row: attach, the switcher line, "+ New session", then Send at the
@@ -2118,7 +2122,27 @@
     gap: 8px;
     min-width: 0;
   }
-  .composer-row-spacer { flex: 1; }
+  .composer-row-spacer { flex: 1; min-width: 0; }
+
+  /* Last step of the shrink order (see SessionSwitcher's container rules):
+     Send and Stop drop to the icon alone. The text stays in the page, and the
+     buttons keep their aria-label, so the accessible name is unchanged. */
+  @container composer (max-width: 340px) {
+    .composer-row { gap: 6px; }
+    .composer-action-btn:not(.attach-file-btn) {
+      width: 44px;
+      padding: 0;
+      justify-content: center;
+    }
+    .composer-action-btn .composer-btn-label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+  }
 
   /* ADR-0062 D5: composer stays visible, dashed + disabled, restating the
      read-only reason — removing it would read as broken. */
@@ -2145,6 +2169,7 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+    position: relative;
     height: 44px;
     padding: 0 18px;
     border-radius: 10px;
