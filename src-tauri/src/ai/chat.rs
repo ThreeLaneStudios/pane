@@ -16231,15 +16231,20 @@ pub fn save_chat_message(
     tool_results: Option<String>,
     model: Option<String>,
     token_count: Option<i64>,
+    // #900 (§42.10): the project on the Desk when a Home message was sent.
+    // Its own column only; never written to `project_id`. A caller that does
+    // not send it (greetings, onboarding) gets `None`.
+    desk_project_id: Option<String>,
     db: State<DbState>,
 ) -> Result<(), String> {
     eprintln!(
-        "[CHAT-SAVE] id={}, project_id={}, thread_id={}, role={}, content_len={}",
+        "[CHAT-SAVE] id={}, project_id={}, thread_id={}, role={}, content_len={}, desk_project_id={:?}",
         id,
         project_id,
         thread_id,
         role,
-        content.len()
+        content.len(),
+        desk_project_id
     );
     let conn = db.0.lock().unwrap();
 
@@ -16269,8 +16274,8 @@ pub fn save_chat_message(
     };
 
     match conn.execute(
-        "INSERT OR REPLACE INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, attachment_ids, tool_calls, tool_results, model, token_count, agent_id) VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), ?6, ?7, ?8, ?9, ?10, ?11)",
-        rusqlite::params![id, project_id, thread_id, role, content, attachment_ids, tool_calls, tool_results, model, token_count, agent_id],
+        "INSERT OR REPLACE INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, attachment_ids, tool_calls, tool_results, model, token_count, agent_id, desk_project_id) VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        rusqlite::params![id, project_id, thread_id, role, content, attachment_ids, tool_calls, tool_results, model, token_count, agent_id, desk_project_id],
     ) {
         Ok(rows) => {
             eprintln!("[CHAT-SAVE] Success, {} row(s) affected", rows);
@@ -16322,10 +16327,12 @@ pub fn load_chat_messages(
     // typing the three column names; both row-mappers below call the
     // shared `map_bookkeeping_columns` fragment at offset 12 (this query
     // family's own 12 columns — id through agent_name — are unchanged).
+    // #900 (§42.10): `m.desk_project_id` follows the shared columns, at
+    // offset 16 in both row-mappers. It is not part of the shared constant.
     let query = if after.is_some() {
-        format!("SELECT m.id, m.thread_id, m.role, m.content, m.created_at, m.attachment_ids, m.tool_calls, m.tool_results, m.model, m.token_count, m.agent_id, a.name AS agent_name, {} FROM chat_messages_local m LEFT JOIN ai_agents a ON m.agent_id = a.id WHERE m.thread_id = ?1 AND m.created_at > ?2 ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3 OFFSET ?4", crate::ai::tools::CHAT_MESSAGE_BOOKKEEPING_COLUMNS)
+        format!("SELECT m.id, m.thread_id, m.role, m.content, m.created_at, m.attachment_ids, m.tool_calls, m.tool_results, m.model, m.token_count, m.agent_id, a.name AS agent_name, {}, m.desk_project_id FROM chat_messages_local m LEFT JOIN ai_agents a ON m.agent_id = a.id WHERE m.thread_id = ?1 AND m.created_at > ?2 ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3 OFFSET ?4", crate::ai::tools::CHAT_MESSAGE_BOOKKEEPING_COLUMNS)
     } else {
-        format!("SELECT m.id, m.thread_id, m.role, m.content, m.created_at, m.attachment_ids, m.tool_calls, m.tool_results, m.model, m.token_count, m.agent_id, a.name AS agent_name, {} FROM chat_messages_local m LEFT JOIN ai_agents a ON m.agent_id = a.id WHERE m.thread_id = ?1 ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?2 OFFSET ?3", crate::ai::tools::CHAT_MESSAGE_BOOKKEEPING_COLUMNS)
+        format!("SELECT m.id, m.thread_id, m.role, m.content, m.created_at, m.attachment_ids, m.tool_calls, m.tool_results, m.model, m.token_count, m.agent_id, a.name AS agent_name, {}, m.desk_project_id FROM chat_messages_local m LEFT JOIN ai_agents a ON m.agent_id = a.id WHERE m.thread_id = ?1 ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?2 OFFSET ?3", crate::ai::tools::CHAT_MESSAGE_BOOKKEEPING_COLUMNS)
     };
 
     let mut stmt = conn
@@ -16351,6 +16358,7 @@ pub fn load_chat_messages(
                         "token_count": row.get::<_, Option<i64>>(9).unwrap_or(None),
                         "agent_id": row.get::<_, Option<String>>(10).unwrap_or(None),
                         "agent_name": row.get::<_, Option<String>>(11).unwrap_or(None),
+                        "desk_project_id": row.get::<_, Option<String>>(16)?,
                     });
                     // §36.2.1/§3.6 (#3050 PR 3, Reed's scope audit): without
                     // these two columns in this exact SELECT, neither the
@@ -16399,6 +16407,7 @@ pub fn load_chat_messages(
                     "token_count": row.get::<_, Option<i64>>(9).unwrap_or(None),
                     "agent_id": row.get::<_, Option<String>>(10).unwrap_or(None),
                     "agent_name": row.get::<_, Option<String>>(11).unwrap_or(None),
+                    "desk_project_id": row.get::<_, Option<String>>(16)?,
                 });
                 // #3104: same shared fragment, same offset 12, as the
                 // `after.is_some()` branch above.
@@ -25445,4 +25454,116 @@ mod tests_898_desk_context {
 
     const GOLDEN_HOME: &str = "Current view: home\n\nAll projects: Alpha (2 notes), Beta (2 notes), Gamma (0 notes)\n\n### Your Projects\nUse read_project_memory to get full details about any project.\n- Alpha \u{2014} ALPHA_MEMORY_FIRST\n- Beta \u{2014} BETA_MEMORY_FIRST\n- Gamma\n";
     const GOLDEN_PROJECT_B: &str = "Current view: note_editor\nProject: Beta\nProject brief: BETA_BRIEF\n\nNotes in view (2):\n- Beta Pin [cabinet] (id: pin-b)\n- Memory [cabinet] (id: mem-b)\n\nAll projects: Alpha (2 notes), Beta (2 notes), Gamma (0 notes)\n\n\n## System Notes (from AI folders)\n## Project \u{2014} Memory Notes\nBETA_MEMORY_FIRST\n\nBETA_MEMORY_SECOND\n\n\n\n## Pinned Notes\nThe following notes are pinned for context:\n\n### Beta Pin\nBETA_PIN_BODY\n\n### This Project\n- [fact] BETA_FACT\n";
+}
+
+// #900 (§42.10): the Desk stamp on the message row. `save_chat_message`
+// writes the project that was on the Desk to its own column,
+// `desk_project_id`, and `load_chat_messages` returns it. The row's own
+// `project_id` never takes the stamp, so a Home message does not leak into a
+// project's chat reads.
+#[cfg(test)]
+mod tests_900_desk_stamp {
+    use super::*;
+    use tauri::Manager;
+
+    const SESSION: &str = "sess-home-900";
+
+    fn app_with_project(project_id: &str) -> tauri::App<tauri::test::MockRuntime> {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        conn.execute("INSERT INTO projects (id, name) VALUES (?1, 'Desk Project')", [project_id])
+            .expect("seed project");
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id) VALUES (?1, 'workspace')",
+            [SESSION],
+        )
+        .expect("seed Home session");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        app
+    }
+
+    fn save(app: &tauri::App<tauri::test::MockRuntime>, id: &str, content: &str, desk: Option<&str>) {
+        save_chat_message(
+            id.to_string(),
+            "workspace".to_string(),
+            SESSION.to_string(),
+            "user".to_string(),
+            content.to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            desk.map(str::to_string),
+            app.state::<DbState>(),
+        )
+        .expect("save_chat_message");
+    }
+
+    /// Test 5: the stamp round-trips through the two real commands, in both
+    /// branches of `load_chat_messages`. No stamp reads back as null. The
+    /// row's own project stays Home.
+    #[test]
+    fn desk_stamp_round_trips_through_save_and_load_900() {
+        let app = app_with_project("proj-desk-900");
+        save(&app, "msg-stamped", "made-up stamped text", Some("proj-desk-900"));
+        save(&app, "msg-plain", "made-up plain text", None);
+
+        for after in [None, Some("2000-01-01 00:00:00".to_string())] {
+            let rows = load_chat_messages(SESSION.to_string(), None, after.clone(), None, app.state::<DbState>())
+                .expect("load_chat_messages");
+            let stamped = rows.iter().find(|m| m["id"] == "msg-stamped").expect("stamped row");
+            assert_eq!(stamped["desk_project_id"], serde_json::json!("proj-desk-900"), "after={:?}", after);
+            let plain = rows.iter().find(|m| m["id"] == "msg-plain").expect("plain row");
+            assert!(plain.get("desk_project_id").is_some(), "the key is always present, after={:?}", after);
+            assert_eq!(plain["desk_project_id"], serde_json::Value::Null, "after={:?}", after);
+        }
+
+        let db = app.state::<DbState>();
+        let conn = db.0.lock().unwrap();
+        let own: String = conn
+            .query_row("SELECT project_id FROM chat_messages_local WHERE id = 'msg-stamped'", [], |r| r.get(0))
+            .expect("stamped row");
+        assert_eq!(own, "workspace", "the stamp is never written to the row's own project");
+    }
+
+    /// PIN P1: a stamped Home message never reaches a project's chat read.
+    /// `read_project_chat` for the stamped project finds nothing. (This test
+    /// calls `save_chat_message` with the new argument, so it cannot compile
+    /// before #900; the property it pins is that the stamp stays out of
+    /// `project_id`.)
+    #[test]
+    fn pin_p1_stamped_home_message_does_not_leak_into_project_chat_900() {
+        let app = app_with_project("proj-desk-900");
+        save(&app, "msg-leak", "made-up quokka9001 words", Some("proj-desk-900"));
+        // One message of the project's own, so the read has a row to return.
+        save_chat_message(
+            "msg-own".to_string(),
+            "proj-desk-900".to_string(),
+            "sess-project-900".to_string(),
+            "user".to_string(),
+            "made-up wallaby9002 words".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            app.state::<DbState>(),
+        )
+        .expect("save the project's own message");
+
+        let db = app.state::<DbState>();
+        let out = crate::ai::tools::execute_single_tool(
+            "read_project_chat",
+            &serde_json::json!({ "project_id": "proj-desk-900" }),
+            &db,
+            &None,
+            app.handle(),
+        )
+        .expect("read_project_chat should run");
+        assert!(!out.contains("quokka9001"), "a Home message must not appear in the Desk project's chat: {}", out);
+        assert_eq!(out, "[user] made-up wallaby9002 words", "only the project's own message");
+    }
 }
