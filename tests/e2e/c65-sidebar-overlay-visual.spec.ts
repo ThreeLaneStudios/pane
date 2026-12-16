@@ -156,3 +156,118 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
     }
   });
 }
+
+/**
+ * #905b: the shrink rule is "only when the row does not fit". The row measures
+ * its own content (ComposerRow's `data-compact`, set by `fitComposerRow`), so
+ * the words stay spelled out whenever they fit and the order holds at any
+ * width: label ellipsis, then "+ New session" to "+", then the crew chip, then
+ * Send and Stop to the icon alone.
+ */
+async function openComposer(page: import('@playwright/test').Page, width: number) {
+  await page.setViewportSize({ width, height: 900 });
+  await setupHomeView(page, { projects: MOCK_PROJECTS });
+  await page.waitForSelector('[data-testid="composer-row"]', { timeout: 10000 });
+}
+
+/** Rendered width of an element's text span versus its natural (unclipped) width. */
+async function textFits(page: import('@playwright/test').Page, selector: string) {
+  return page.locator(selector).first().evaluate((el) => {
+    const e = el as HTMLElement;
+    const style = getComputedStyle(e);
+    const clipped = style.clipPath !== 'none' || e.getBoundingClientRect().width <= 1.5;
+    return { rendered: e.getBoundingClientRect().width, natural: e.scrollWidth, clipped };
+  });
+}
+
+for (const width of [1000, 1400]) {
+  test(`#905b words stay spelled out when they fit (${width}px)`, async ({ page }) => {
+    await openComposer(page, width);
+    const newText = await textFits(page, '[data-testid="ss-new-line"] .ss-new-text');
+    expect(newText.clipped, '"New session" is not clipped away').toBe(false);
+    expect(newText.rendered, '"New session" is fully visible').toBeGreaterThanOrEqual(newText.natural - 0.5);
+    const sendText = await textFits(page, '.composer-row .send-btn .composer-btn-label');
+    expect(sendText.clipped, 'Send word is not clipped away').toBe(false);
+    expect(sendText.rendered, 'Send word is fully visible').toBeGreaterThanOrEqual(sendText.natural - 0.5);
+    await expect(page.locator('[data-testid="composer-row"]')).toHaveAttribute('data-compact', '0');
+  });
+}
+
+test('#905b at 800px "+ New session" is compact and Send is icon-only, names kept', async ({ page }) => {
+  await openComposer(page, 800);
+  const newBtn = page.locator('[data-testid="ss-new-line"]');
+  const newBox = await newBtn.boundingBox();
+  const newText = await page.locator('[data-testid="ss-new-line"] .ss-new-text').boundingBox();
+  expect(newText!.width, '"New session" words are hidden').toBeLessThanOrEqual(1.5);
+  expect(newBox!.width, 'the "+" control is compact').toBeLessThanOrEqual(40);
+  expect(await newBtn.textContent()).toContain('New session'); // still in the page for screen readers
+
+  const sendBox = await page.locator('.composer-row .send-btn').boundingBox();
+  const sendWord = await page.locator('.composer-row .send-btn .composer-btn-label').boundingBox();
+  expect(sendWord!.width, 'Send word is hidden').toBeLessThanOrEqual(1.5);
+  expect(sendBox!.width, 'Send is icon-sized').toBeLessThanOrEqual(48);
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /New session/ })).toBeVisible();
+
+  const label = await page.locator('[data-testid="ss-trigger"] .ss-name').boundingBox();
+  expect(label!.width, 'switcher label keeps its minimum').toBeGreaterThanOrEqual(3 * 7);
+  const trigger = await page.locator('[data-testid="ss-trigger"]').boundingBox();
+  expect(trigger!.width, 'trigger keeps its minimum').toBeGreaterThanOrEqual(80 - 0.5);
+});
+
+/**
+ * The fixture cannot open a named session, so a long label is set by replacing
+ * the label span's text, which is what the app does when it opens a session
+ * whose title is long. The box is then narrowed by styling the composer box
+ * itself (not the window) to push the content past the row.
+ */
+async function setLongLabel(page: import('@playwright/test').Page) {
+  await page.locator('[data-testid="ss-trigger"] .ss-name').evaluate((el) => {
+    el.textContent = 'Home \u00b7 Week 50 planning with the whole crew and every follow-up from the review';
+  });
+}
+async function rowFits(page: import('@playwright/test').Page) {
+  return page.locator('[data-testid="composer-row"]').evaluate((el) => {
+    const e = el as HTMLElement;
+    return { scroll: e.scrollWidth, client: e.clientWidth };
+  });
+}
+
+test('#905b a long label at 1000px truncates first and the words stay', async ({ page }) => {
+  await openComposer(page, 1000);
+  await setLongLabel(page);
+  const row = page.locator('[data-testid="composer-row"]');
+  await expect(row).toHaveAttribute('data-compact', '0');
+  const fit = await rowFits(page);
+  expect(fit.scroll, 'row content fits its box').toBeLessThanOrEqual(fit.client + 0.5);
+  const name = await textFits(page, '[data-testid="ss-trigger"] .ss-name');
+  expect(name.natural, 'label is truncated (ellipsis)').toBeGreaterThan(name.rendered + 1);
+  expect(name.rendered, 'label keeps its minimum').toBeGreaterThanOrEqual(3 * 7);
+  const newText = await textFits(page, '[data-testid="ss-new-line"] .ss-new-text');
+  expect(newText.rendered, '"New session" still fully visible').toBeGreaterThanOrEqual(newText.natural - 0.5);
+});
+
+test('#905b a long label in a narrower box compacts "+ New session" first, then Send', async ({ page }) => {
+  await openComposer(page, 1000);
+  await setLongLabel(page);
+  const row = page.locator('[data-testid="composer-row"]');
+  const levels: string[] = [];
+  for (const boxWidth of [400, 340, 300]) {
+    await page.locator('[data-testid="composer-box"]').evaluate((el, w) => { (el as HTMLElement).style.width = `${w}px`; }, boxWidth);
+    await expect.poll(async () => {
+      const f = await rowFits(page);
+      return f.scroll <= f.client + 0.5;
+    }, { message: `row fits at box ${boxWidth}px` }).toBe(true);
+    levels.push((await row.getAttribute('data-compact')) ?? '');
+  }
+  // Never shallower as the box narrows, and the order is respected: "+ New
+  // session" compacts before Send loses its word.
+  const nums = levels.map(Number);
+  expect(nums[1]).toBeGreaterThanOrEqual(nums[0]);
+  expect(nums[2]).toBeGreaterThanOrEqual(nums[1]);
+  expect(nums[2], 'the narrowest box needed at least the first step').toBeGreaterThanOrEqual(1);
+  const sendWord = await page.locator('.composer-row .send-btn .composer-btn-label').boundingBox();
+  const newText = await page.locator('[data-testid="ss-new-line"] .ss-new-text').boundingBox();
+  if (nums[2] < 3) expect(sendWord!.width, 'Send keeps its word until the row needs the last step').toBeGreaterThan(1.5);
+  expect(newText!.width, '"New session" is the "+" by then').toBeLessThanOrEqual(1.5);
+});

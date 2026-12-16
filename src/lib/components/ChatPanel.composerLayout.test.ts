@@ -168,10 +168,12 @@ describe('kept as it works today', () => {
 });
 
 describe('narrow composer rules (real layout is checked in the Playwright spec)', () => {
-  it('the composer box is the named container the row rules key off', () => {
+  it('the row rules key off the measured level, not a container or window width', () => {
     const src = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
-    expect(src).toMatch(/\.composer-box \{[^}]*container-type: inline-size;[^}]*container-name: composer;/);
-    expect(src).toMatch(/@container composer \(max-width: \d+px\)/);
+    expect(src).not.toMatch(/container-type: inline-size/);
+    expect(src).not.toMatch(/@media/);
+    expect(src).toMatch(/\.composer-row\[data-compact/);
+    expect(src).not.toMatch(/@container composer/);
   });
 
   it('Send keeps its accessible name and its click when the label is clipped', async () => {

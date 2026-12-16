@@ -525,7 +525,8 @@ describe('new session', () => {
     expect(screen.getByRole('button', { name: '+ New session' })).toBe(btn);
     // The compact "+" hides the words by clipping them, never by removing them.
     const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
-    expect(src).toMatch(/@container composer \(max-width: \d+px\)[\s\S]*?\.ss-new--line \.ss-new-text[\s\S]*?clip-path: inset\(50%\)/);
+    expect(src).toMatch(/data-compact[^{]*\.ss-new--line \.ss-new-text[\s\S]*?clip-path: inset\(50%\)/);
+    expect(src).not.toMatch(/@container composer/);
     expect(src).not.toMatch(/\.ss-new-text\s*\{[^}]*display:\s*none/);
   });
 

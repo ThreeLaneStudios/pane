@@ -117,4 +117,29 @@ describe('Start new session from the read-only notice', () => {
     await waitFor(() => expect(err).toHaveBeenCalled());
     err.mockRestore();
   });
+
+  it('a failed create shows the user the same plain error the switcher shows', async () => {
+    vi.mocked(createSessionInGroup).mockRejectedValueOnce(new Error('nope'));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    render(ChatPanel, baseProps({ readOnlyState: { reason: 'agent', agent } }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Start new session' }));
+    await waitFor(() => expect(screen.getByText('Could not start a new session.')).toBeTruthy());
+    err.mockRestore();
+  });
+
+  it('shows the same plain error when no agent exists to start one', async () => {
+    const api = await import('$lib/api');
+    vi.mocked(api.getAgents).mockResolvedValueOnce([]);
+    render(ChatPanel, baseProps({ readOnlyState: { reason: 'agent', agent } }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Start new session' }));
+    await waitFor(() => expect(screen.getByText('No agent is available to start a session.')).toBeTruthy());
+  });
+});
+
+describe('the composer row measures its own fit', () => {
+  it('carries a compaction level for the CSS to key off, starting at 0 (nothing shrunk)', async () => {
+    const { container } = render(ChatPanel, baseProps());
+    const row = container.querySelector('[data-testid="composer-row"]') as HTMLElement;
+    await waitFor(() => expect(row.getAttribute('data-compact')).toBe('0'));
+  });
 });
