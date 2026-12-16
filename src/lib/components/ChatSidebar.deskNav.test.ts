@@ -12,7 +12,7 @@
  *    second is not vacuous).
  */
 
-import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ChatSidebar from './ChatSidebar.svelte';
 import * as appStoreMod from '$lib/stores/app';
@@ -57,6 +57,18 @@ beforeAll(() => {
   if (!win.document) {
     win.document = globalThis.document;
   }
+  // vitest-setup.ts stubs `window.dispatchEvent` as a no-op. `navigateTo`
+  // hands its result to ChatSidebar through `window.dispatchEvent`
+  // ('pane-navigation-complete'), so forward it to the real target the
+  // listeners above are on. Without this the PIN below would never reach
+  // the handler it pins.
+  originalDispatch = win.dispatchEvent;
+  win.dispatchEvent = (event: Event) => globalThis.dispatchEvent(event);
+});
+
+let originalDispatch: ((event: Event) => boolean) | undefined;
+afterAll(() => {
+  (globalThis.window as any).dispatchEvent = originalDispatch;
 });
 
 vi.mock('@tauri-apps/plugin-shell', () => ({ open: vi.fn() }));
@@ -221,7 +233,13 @@ describe('#899 PIN: a Desk navigation during a stream keeps the chat intact', ()
       ...STORED_DESC.map((m) => ({ ...m })),
     ]);
 
+    const navComplete = vi.fn();
+    globalThis.addEventListener('pane-navigation-complete', navComplete);
     await navigateTo({ view: 'kanban', projectId: PROJ_B.id });
+    globalThis.removeEventListener('pane-navigation-complete', navComplete);
+    // The navigation-complete handler really ran for the open thread.
+    expect(navComplete).toHaveBeenCalledTimes(1);
+    expect(navComplete.mock.calls[0][0].detail.threadId).toBe(THREAD);
 
     await waitFor(() => {
       const ids = threadMessages().map((m) => m.id);
@@ -254,14 +272,15 @@ describe('#899 remembering the open session from ChatSidebar (T7 pair)', () => {
     );
     const addSpy = vi.spyOn(window, 'addEventListener');
     render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
-    // Two listeners: the Home agent re-resolve ($effect) and, after
-    // streamManager.init, the onboarding greeting that calls loadOrCreateThread.
+    // Three listeners: ChatPanel's own, ChatSidebar's Home agent re-resolve
+    // ($effect), and, last, after streamManager.init, ChatSidebar's
+    // onboarding greeting, the one that calls loadOrCreateThread.
     await waitFor(() =>
-      expect(addSpy.mock.calls.filter((c) => c[0] === 'pane-onboarding-complete')).toHaveLength(2),
+      expect(addSpy.mock.calls.filter((c) => c[0] === 'pane-onboarding-complete')).toHaveLength(3),
     );
     addSpy.mockRestore();
 
-    window.dispatchEvent(new CustomEvent('pane-onboarding-complete'));
+    globalThis.dispatchEvent(new CustomEvent('pane-onboarding-complete'));
 
     await waitFor(() =>
       expect(JSON.parse(localStorage.getItem('pane-open-session') ?? 'null')).toEqual({ id: 'sess-home', projectId: 'workspace' }),
