@@ -1489,23 +1489,8 @@ fn build_context_prompt_with_breakdown(
             }
 
             // Inject project brief into context (#2156)
-            if let Ok(description) = conn.query_row(
-                "SELECT description FROM projects WHERE id = ?1",
-                [&project_id],
-                |row| row.get::<_, Option<String>>(0),
-            ) {
-                if let Some(ref desc) = description {
-                    let trimmed = desc.trim();
-                    if !trimmed.is_empty() {
-                        // Soft-truncate at ~500 chars for context injection only (storage untouched)
-                        let injected = if trimmed.chars().count() > 500 {
-                            format!("{}\u{2026}", trimmed.chars().take(500).collect::<String>())
-                        } else {
-                            trimmed.to_string()
-                        };
-                        ctx.push_str(&format!("Project brief: {}\n", injected));
-                    }
-                }
+            if let Some(injected) = project_brief_for_context(conn, project_id) {
+                ctx.push_str(&format!("Project brief: {}\n", injected));
             }
 
             // Get folders in project
@@ -1721,28 +1706,11 @@ fn build_context_prompt_with_breakdown(
 
     // Load project-specific memories if in a project context
     if let Some(ref pid) = project_id_for_memory {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, fact, category FROM ai_memory WHERE project_id = ?1 AND is_active = 1 ORDER BY created_at DESC LIMIT 30"
-        ) {
-            if let Ok(rows) = stmt.query_map(params![pid], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-            }) {
-                let mut project_memories = Vec::new();
-                let mut referenced_ids = Vec::new();
-                for row in rows.flatten() {
-                    referenced_ids.push(row.0.clone());
-                    project_memories.push(format!("- [{}] {}", row.2, row.1));
-                }
-                if !project_memories.is_empty() {
-                    memories_text.push_str("\n### This Project\n");
-                    for mem in &project_memories {
-                        memories_text.push_str(&format!("{}\n", mem));
-                    }
-                    // Update last_referenced for loaded project memories
-                    for mid in &referenced_ids {
-                        conn.execute("UPDATE ai_memory SET last_referenced = datetime('now') WHERE id = ?1", params![mid]).ok();
-                    }
-                }
+        let project_memories = project_memory_facts_for_context(conn, pid);
+        if !project_memories.is_empty() {
+            memories_text.push_str("\n### This Project\n");
+            for mem in &project_memories {
+                memories_text.push_str(&format!("{}\n", mem));
             }
         }
     }
@@ -1906,50 +1874,11 @@ fn build_context_prompt_with_breakdown(
     // Load pinned notes for project context (#471, #2156)
     let ctx_len_before_pins = ctx.chars().count();
     if let Some(ref pid) = project_id_for_memory {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT n.title, n.file_path, n.body FROM note_context_pins p
-             JOIN notes n ON p.note_id = n.id
-             WHERE n.project_id = ?1 AND n.deleted_at IS NULL
-             ORDER BY p.pinned_at DESC",
-        ) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![pid], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            }) {
-                let pins: Vec<(String, String, Option<String>)> = rows.flatten().collect();
-                if !pins.is_empty() {
-                    ctx.push_str(
-                        "\n\n## Pinned Notes\nThe following notes are pinned for context:\n",
-                    );
-                    for (title, file_path, body) in &pins {
-                        // Prefer body over file read — body-first pattern (#2156)
-                        let content = body
-                            .as_deref()
-                            .filter(|b| !b.trim().is_empty())
-                            .map(|b| b.to_string())
-                            .or_else(|| crate::database::read_note_content(file_path).ok());
-
-                        if let Some(content) = content {
-                            let truncated = if content.chars().count() > 4000 {
-                                let safe: String = content.chars().take(4000).collect();
-                                format!("{}... [truncated]", safe)
-                            } else {
-                                content
-                            };
-                            ctx.push_str(&format!("\n### {}\n{}\n", title, truncated));
-                        } else {
-                            eprintln!(
-                                "[context] PINNED NOTE CONTENT MISSING: '{}' (file_path='{}', body=None/empty)",
-                                title, file_path
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        ctx.push_str(&pinned_notes_for_context(
+            conn,
+            pid,
+            "\n\n## Pinned Notes\nThe following notes are pinned for context:\n",
+        ));
     }
 
     breakdown.pinned_chars = ctx.chars().count().saturating_sub(ctx_len_before_pins);
@@ -1986,7 +1915,179 @@ fn build_context_prompt_with_breakdown(
     breakdown.memory_chars = memories_text.chars().count();
     ctx.push_str(&memories_text);
 
+    // #898: the Desk project's block goes last, so the bytes ahead of it do not move.
+    if let Some(ref c) = context {
+        ctx.push_str(&desk_project_context(conn, c, project_id_for_memory.as_deref(), is_workshop));
+    }
+
     (ctx, is_workshop, breakdown)
+}
+
+/// The project brief as injected into context: trimmed, soft-truncated at about
+/// 500 characters (storage untouched). `None` when the project has no brief.
+fn project_brief_for_context(conn: &rusqlite::Connection, project_id: &str) -> Option<String> {
+    let description = conn
+        .query_row(
+            "SELECT description FROM projects WHERE id = ?1",
+            [&project_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()??;
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(if trimmed.chars().count() > 500 {
+        format!("{}\u{2026}", trimmed.chars().take(500).collect::<String>())
+    } else {
+        trimmed.to_string()
+    })
+}
+
+/// A project's active memory facts (newest first, at most 30), as `- [category] fact`
+/// lines. Marks the loaded facts as referenced.
+fn project_memory_facts_for_context(conn: &rusqlite::Connection, pid: &str) -> Vec<String> {
+    let mut facts = Vec::new();
+    let mut referenced_ids = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, fact, category FROM ai_memory WHERE project_id = ?1 AND is_active = 1 ORDER BY created_at DESC LIMIT 30"
+    ) {
+        if let Ok(rows) = stmt.query_map(params![pid], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        }) {
+            for row in rows.flatten() {
+                referenced_ids.push(row.0.clone());
+                facts.push(format!("- [{}] {}", row.2, row.1));
+            }
+        }
+    }
+    // Update last_referenced for loaded project memories
+    for mid in &referenced_ids {
+        conn.execute("UPDATE ai_memory SET last_referenced = datetime('now') WHERE id = ?1", params![mid]).ok();
+    }
+    facts
+}
+
+/// A project's pinned notes (newest pin first, 4,000 characters each), after `header`.
+/// Empty when nothing is pinned.
+fn pinned_notes_for_context(conn: &rusqlite::Connection, pid: &str, header: &str) -> String {
+    let mut out = String::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT n.title, n.file_path, n.body FROM note_context_pins p
+         JOIN notes n ON p.note_id = n.id
+         WHERE n.project_id = ?1 AND n.deleted_at IS NULL
+         ORDER BY p.pinned_at DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![pid], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        }) {
+            let pins: Vec<(String, String, Option<String>)> = rows.flatten().collect();
+            if !pins.is_empty() {
+                out.push_str(header);
+                for (title, file_path, body) in &pins {
+                    // Prefer body over file read — body-first pattern (#2156)
+                    let content = body
+                        .as_deref()
+                        .filter(|b| !b.trim().is_empty())
+                        .map(|b| b.to_string())
+                        .or_else(|| crate::database::read_note_content(file_path).ok());
+
+                    if let Some(content) = content {
+                        let truncated = if content.chars().count() > 4000 {
+                            let safe: String = content.chars().take(4000).collect();
+                            format!("{}... [truncated]", safe)
+                        } else {
+                            content
+                        };
+                        out.push_str(&format!("\n### {}\n{}\n", title, truncated));
+                    } else {
+                        eprintln!(
+                            "[context] PINNED NOTE CONTENT MISSING: '{}' (file_path='{}', body=None/empty)",
+                            title, file_path
+                        );
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The block for the project on the Desk (spec 42.9), or an empty string.
+///
+/// Reads the Desk key from `context`, looks the project up in the database (a
+/// top-level, non-system project only, so the name is never the frontend's), and
+/// adds nothing for a workshop session or when the Desk project is the session's
+/// own. A Home session (`session_project_id` is `None`) gets the project's id,
+/// brief, memory facts, Memory.md, and pinned notes. A project session gets the
+/// name and a line saying its content cannot be changed from that session.
+/// Context only: never a permission input.
+fn desk_project_context(
+    conn: &rusqlite::Connection,
+    context: &serde_json::Value,
+    session_project_id: Option<&str>,
+    is_workshop: bool,
+) -> String {
+    if is_workshop {
+        return String::new();
+    }
+    let desk_id = match context.get("deskProjectId").and_then(|v| v.as_str()).map(str::trim) {
+        Some(id) if !id.is_empty() => id,
+        _ => return String::new(),
+    };
+    if session_project_id == Some(desk_id) {
+        return String::new();
+    }
+    let (id, name): (String, String) = match conn.query_row(
+        "SELECT id, name FROM projects WHERE id = ?1 AND (parent_id IS NULL OR parent_id = '') AND is_system = 0",
+        [desk_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ) {
+        Ok(found) => found,
+        Err(_) => return String::new(),
+    };
+    if session_project_id == Some(id.as_str()) {
+        return String::new();
+    }
+
+    let mut block = format!("\n\n## On the Desk: {}\n", name);
+    if session_project_id.is_some() {
+        block.push_str(
+            "This project's content cannot be changed from this session. Tell the user to use that project's session or a Home session.\n",
+        );
+        eprintln!("[AI-CONTEXT] Desk project named for a project session: {}", id);
+        return block;
+    }
+
+    block.push_str(&format!(
+        "Project id: {} (pass it as project_id when the user says \"this project\").\n",
+        id
+    ));
+    if let Some(brief) = project_brief_for_context(conn, &id) {
+        block.push_str(&format!("Project brief: {}\n", brief));
+    }
+    let facts = project_memory_facts_for_context(conn, &id);
+    if !facts.is_empty() {
+        block.push_str("\n### Desk project memory\n");
+        for fact in &facts {
+            block.push_str(&format!("{}\n", fact));
+        }
+    }
+    let memory_md = load_project_memory_for_context(conn, &id, &crate::database::get_projects_path());
+    if !memory_md.trim().is_empty() {
+        block.push_str(&format!("\n### Desk project Memory.md\n{}\n", memory_md.trim()));
+    }
+    block.push_str(&pinned_notes_for_context(
+        conn,
+        &id,
+        "\n### Desk project pinned notes\nThe following notes are pinned on this project:\n",
+    ));
+    eprintln!("[AI-CONTEXT] Desk project context added for a Home session: {}", id);
+    block
 }
 
 

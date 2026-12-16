@@ -10033,6 +10033,26 @@ fn execute_move_folder(params: &serde_json::Value, db: &DbState) -> Result<Strin
 }
 
 
+/// #898: what an agent is told when it is asked to change another project's
+/// content. One ending for every refusal, so the agent says it cannot and points
+/// the user to that project's session or a Home session (spec 42.9).
+const CROSS_PROJECT_REFUSAL_ENDING: &str =
+    "Tell the user you cannot do this here, and that they should use that project's session or a Home session.";
+
+fn cross_project_modify_refusal() -> String {
+    format!(
+        "Cannot modify resources in another project. You're currently working in this project's chat. {}",
+        CROSS_PROJECT_REFUSAL_ENDING
+    )
+}
+
+fn cross_project_schedule_refusal() -> String {
+    format!(
+        "Cannot schedule a job on another project. You're currently working in this project's chat. {}",
+        CROSS_PROJECT_REFUSAL_ENDING
+    )
+}
+
 /// §4A.5 ("Tool Read/Write Marking & the Project-Scoped Write Guard",
 /// docs/spec/ai-integration.md — promoted out of §4A.4 by the #3036
 /// follow-up; see that section for why) cross-project write guard —
@@ -10126,10 +10146,7 @@ pub(crate) fn check_cross_project_write_permission(
             let resolved_note_pid =
                 resolve_project_id(conn, &note_pid).unwrap_or_else(|_| note_pid.clone());
             if resolved_note_pid != session_pid {
-                return Err(
-                    "Cannot modify resources in another project. You're currently working in this project's chat."
-                        .to_string(),
-                );
+                return Err(cross_project_modify_refusal());
             }
             Ok(())
         }
@@ -10146,20 +10163,14 @@ pub(crate) fn check_cross_project_write_permission(
             let resolved_note_pid =
                 resolve_project_id(conn, &note_pid).unwrap_or_else(|_| note_pid.clone());
             if resolved_note_pid != session_pid {
-                return Err(
-                    "Cannot modify resources in another project. You're currently working in this project's chat."
-                        .to_string(),
-                );
+                return Err(cross_project_modify_refusal());
             }
             // 2b: target check
             if let Some(target) = params.get("target_project").and_then(|v| v.as_str()) {
                 let resolved_target =
                     resolve_project_id(conn, target).unwrap_or_else(|_| target.to_string());
                 if resolved_target != session_pid {
-                    return Err(
-                        "Cannot modify resources in another project. You're currently working in this project's chat."
-                            .to_string(),
-                    );
+                    return Err(cross_project_modify_refusal());
                 }
             }
             Ok(())
@@ -10177,20 +10188,14 @@ pub(crate) fn check_cross_project_write_permission(
             let resolved_folder_pid =
                 resolve_project_id(conn, &folder_pid).unwrap_or_else(|_| folder_pid.clone());
             if resolved_folder_pid != session_pid {
-                return Err(
-                    "Cannot modify resources in another project. You're currently working in this project's chat."
-                        .to_string(),
-                );
+                return Err(cross_project_modify_refusal());
             }
             // 2b: target check
             if let Some(target) = params.get("target_project").and_then(|v| v.as_str()) {
                 let resolved_target =
                     resolve_project_id(conn, target).unwrap_or_else(|_| target.to_string());
                 if resolved_target != session_pid {
-                    return Err(
-                        "Cannot modify resources in another project. You're currently working in this project's chat."
-                            .to_string(),
-                    );
+                    return Err(cross_project_modify_refusal());
                 }
             }
             Ok(())
@@ -10220,7 +10225,7 @@ pub(crate) fn check_cross_project_write_permission(
                     let resolved_tool_pid =
                         resolve_project_id(conn, tool_pid).unwrap_or_else(|_| tool_pid.to_string());
                     if resolved_tool_pid != session_pid {
-                        Err("Cannot modify resources in another project. You're currently working in this project's chat.".to_string())
+                        Err(cross_project_modify_refusal())
                     } else {
                         Ok(())
                     }
@@ -10241,7 +10246,7 @@ pub(crate) fn check_cross_project_write_permission(
                 let resolved_tool_pid =
                     resolve_project_id(conn, tool_pid).unwrap_or_else(|_| tool_pid.to_string());
                 if resolved_tool_pid != session_pid {
-                    Err("Cannot schedule a job on another project. You're currently working in this project's chat.".to_string())
+                    Err(cross_project_schedule_refusal())
                 } else {
                     Ok(())
                 }
@@ -10291,7 +10296,7 @@ pub(crate) fn check_cross_project_write_permission(
                 }
             };
             if mismatch {
-                Err("Cannot modify resources in another project. You're currently working in this project's chat.".to_string())
+                Err(cross_project_modify_refusal())
             } else {
                 Ok(())
             }
@@ -10316,10 +10321,7 @@ pub(crate) fn check_cross_project_write_permission(
                 let resolved_note_pid =
                     resolve_project_id(conn, &note_pid).unwrap_or_else(|_| note_pid.clone());
                 if resolved_note_pid != session_pid {
-                    Err(
-                        "Cannot modify resources in another project. You're currently working in this project's chat."
-                            .to_string(),
-                    )
+                    Err(cross_project_modify_refusal())
                 } else {
                     Ok(())
                 }
