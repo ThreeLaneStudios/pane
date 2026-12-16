@@ -600,3 +600,76 @@ describe('SessionRow — crew chip cluster (#3050 PR 10)', () => {
     expect(container.querySelector('[data-testid="session-row-crew-cluster"]')).toBeNull();
   });
 });
+
+// ─── #905c: the disabled Hide's reason, and Enter on inner controls ─────────
+
+describe('SessionRow — hideDisabledReason (#905c)', () => {
+  async function openMenu(props: Record<string, unknown>) {
+    const { container } = render(SessionRow, { session: mkSession(), ...props } as never);
+    await fireEvent.click(container.querySelector('.menu-btn') as HTMLButtonElement);
+    return container.querySelector('.hide-item') as HTMLButtonElement;
+  }
+
+  it('the disabled Hide shows the reason the caller gives', async () => {
+    const hideItem = await openMenu({ isLastVisible: true, hideDisabledReason: 'This session is open. Switch to another to hide it.' });
+    expect(hideItem.disabled).toBe(true);
+    expect(hideItem.title).toBe('This session is open. Switch to another to hide it.');
+  });
+
+  it('with no reason given, the disabled Hide keeps the only-visible-session text', async () => {
+    const hideItem = await openMenu({ isLastVisible: true });
+    expect(hideItem.title).toBe('Cannot hide the only visible session');
+  });
+
+  it('an enabled Hide ignores the reason', async () => {
+    const hideItem = await openMenu({ isLastVisible: false, hideDisabledReason: 'not shown' });
+    expect(hideItem.title).toBe('Hide this session (reversible)');
+  });
+});
+
+describe('SessionRow — Enter and Space on inner controls do not also pick the row (#905c)', () => {
+  it('Enter in the rename box renames and does not call onSwitch', async () => {
+    const onRename = vi.fn();
+    const onSwitch = vi.fn();
+    const { container } = render(SessionRow, { session: mkSession({ title: 'Old' }), onRename, onSwitch });
+    await fireEvent.dblClick(container.querySelector('.session-title')!);
+    const input = container.querySelector('.rename-input') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'New' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onRename).toHaveBeenCalledWith('sess-test-1', 'New');
+    expect(onSwitch).not.toHaveBeenCalled();
+  });
+
+  it('Space typed in the rename box does not call onSwitch', async () => {
+    const onSwitch = vi.fn();
+    const { container } = render(SessionRow, { session: mkSession(), onSwitch });
+    await fireEvent.dblClick(container.querySelector('.session-title')!);
+    await fireEvent.keyDown(container.querySelector('.rename-input') as HTMLInputElement, { key: ' ' });
+    expect(onSwitch).not.toHaveBeenCalled();
+  });
+
+  it('Enter and Space on the options button do not call onSwitch', async () => {
+    const onSwitch = vi.fn();
+    const { container } = render(SessionRow, { session: mkSession(), onSwitch });
+    const btn = container.querySelector('.menu-btn') as HTMLButtonElement;
+    await fireEvent.keyDown(btn, { key: 'Enter' });
+    await fireEvent.keyDown(btn, { key: ' ' });
+    expect(onSwitch).not.toHaveBeenCalled();
+  });
+
+  it('Enter on the Unhide button does not call onSwitch', async () => {
+    const onSwitch = vi.fn();
+    const { container } = render(SessionRow, { session: mkSession({ hidden_at: '2026-07-02T00:00:00Z' }), onSwitch });
+    await fireEvent.keyDown(container.querySelector('.unhide-btn') as HTMLButtonElement, { key: 'Enter' });
+    expect(onSwitch).not.toHaveBeenCalled();
+  });
+
+  it('Enter and Space on the row itself still call onSwitch', async () => {
+    const onSwitch = vi.fn();
+    const { container } = render(SessionRow, { session: mkSession(), onSwitch });
+    const row = container.querySelector('.session-row') as HTMLElement;
+    await fireEvent.keyDown(row, { key: 'Enter' });
+    await fireEvent.keyDown(row, { key: ' ' });
+    expect(onSwitch).toHaveBeenCalledTimes(2);
+  });
+});
