@@ -176,7 +176,7 @@ function openWithRecord(s: any) {
   sessionStore.setActiveSessionFromSwitch(s);
 }
 
-/** The writes a path that does not touch `sessionStore` makes (`handleSessionSwitch`, `loadOrCreateThread`). */
+/** The writes a path that does not touch `sessionStore` makes (`openSessionLikeSwitcher`, `loadOrCreateThread`). */
 function openWithoutRecord(s: any) {
   activeChatThreadId.set(s.id);
   activeSessionOrigin.set(s.origin ?? null);

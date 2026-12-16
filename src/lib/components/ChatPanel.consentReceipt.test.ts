@@ -120,7 +120,6 @@ describe('ChatPanel: the receipt says the job needs an OK (#553 4d, frame 8)', (
     const { container } = render(ChatPanel, {
       messages: [chipMessage()],
       onSendMessage: vi.fn(),
-      showHeader: false,
       projectId: 'project-test',
       activeThreadId: 'thread-open-1',
     });
@@ -136,7 +135,6 @@ describe('ChatPanel: the receipt says the job needs an OK (#553 4d, frame 8)', (
     const { container } = render(ChatPanel, {
       messages: [chipMessage()],
       onSendMessage: vi.fn(),
-      showHeader: false,
       projectId: 'project-test',
       activeThreadId: 'thread-open-1',
     });

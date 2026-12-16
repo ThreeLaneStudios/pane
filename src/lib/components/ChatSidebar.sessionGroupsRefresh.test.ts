@@ -15,6 +15,7 @@ import { canvasState } from '$lib/stores/canvas';
 import * as apiMod from '$lib/api';
 import { streamManager } from '$lib/services/streamManager';
 import { sessionGroups, resetSessionGroups } from '$lib/stores/sessionGroups';
+import { openSessionLikeSwitcher } from '$lib/test-helpers/openSessionLikeSwitcher';
 
 const { invokeMock, chatPanelProps } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -148,7 +149,7 @@ async function openSession() {
   appStoreMod.activeProject.set(PROJ_A);
   const { component } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
   appStoreMod.activeChatThreadId.set('sess-sg-1');
-  await (component as any).handleSessionSwitch(mkSession('workspace'));
+  await openSessionLikeSwitcher(mkSession('workspace'));
   return component;
 }
 

@@ -36,6 +36,7 @@ import ChatPanel from './ChatPanel.svelte';
 import * as sessionStoreMod from '$lib/stores/sessionStore';
 import * as appStoreMod from '$lib/stores/app';
 import * as apiMod from '$lib/api';
+import { openSessionLikeSwitcher } from '$lib/test-helpers/openSessionLikeSwitcher';
 
 // ─── Global polyfills (mirrors ChatSidebar.homeLockBanner.test.ts) ─────────
 
@@ -230,7 +231,7 @@ describe('ChatSidebar — Home bound-agent name resolution (#2643)', () => {
 
     // Drives loadMessages(), which loads the mocked live message with no
     // agent_name, exercising the exact fallback window from the audit.
-    await (component as any).handleSessionSwitch(mkHomeSession());
+    await openSessionLikeSwitcher(mkHomeSession());
 
     await waitFor(() => {
       const sender = container.querySelector('.chat-sender');
@@ -255,7 +256,7 @@ describe('ChatSidebar — Home bound-agent name resolution (#2643)', () => {
     // Simulates NAV resolution setting the thread id AFTER mount.
     appStoreMod.activeChatThreadId.set('sess-home-unbound');
 
-    await (component as any).handleSessionSwitch(mkHomeSession({ id: 'sess-home-unbound', agent_id: null }));
+    await openSessionLikeSwitcher(mkHomeSession({ id: 'sess-home-unbound', agent_id: null }));
 
     // resolveBoundAgent() returns null for an unbound session →
     // homeBoundAgentName stays null → ChatPanel's fallback chain reaches the
@@ -266,12 +267,8 @@ describe('ChatSidebar — Home bound-agent name resolution (#2643)', () => {
     });
   });
 
-  it('project surface does not use Home bound agent name: header-driven name wins over boundAgentNameProp', async () => {
-    // Project surface = showHeader=true (ChatSidebar's own gate: showHeader
-    // && $activeProject !== null — see ChatSidebar.svelte's ChatPanel
-    // invocation). Setting $activeProject here mirrors that real-world gate
-    // even though ChatPanel itself only consumes the resulting `showHeader`
-    // boolean, not the store directly.
+  it('project surface does not use Home bound agent name: the open session\'s own agent name wins', async () => {
+    // Project surface: $activeProject is set (a project page is on screen).
     appStoreMod.activeProject.set({
       id: 'project-test',
       name: 'Test Project',
@@ -281,10 +278,8 @@ describe('ChatSidebar — Home bound-agent name resolution (#2643)', () => {
     } as any);
     appStoreMod.activeChatThreadId.set('sess-header-agent-1');
 
-    // Session bound to "HeaderAgent" — SessionDropdownHeader resolves this
-    // itself (activeSession.agent_id → allAgents.find, the same
-    // resolveBoundAgent() helper Home uses) and surfaces it via its own
-    // onBoundAgentChange callback once it mounts (showHeader=true).
+    // Session bound to "HeaderAgent" (activeSession.agent_id → allAgents.find,
+    // the same resolveBoundAgent() helper Home uses).
     const headerAgent = activeAgent({ id: 'agent-header-1', name: 'HeaderAgent' });
     const projectSession = mkHomeSession({
       id: 'sess-header-agent-1',
@@ -309,24 +304,14 @@ describe('ChatSidebar — Home bound-agent name resolution (#2643)', () => {
       id: 'msg-live-project-1',
       thread_id: 'sess-header-agent-1',
     });
+    (apiMod.getChatMessages as any).mockResolvedValue([liveMessage]);
 
-    // Mount ChatPanel directly (rather than ChatSidebar) so boundAgentNameProp
-    // can be set explicitly to "PropAgent" — simulating what a Home-style prop
-    // would pass — while showHeader=true mounts the REAL SessionDropdownHeader,
-    // which drives internalBoundAgentName to "HeaderAgent" via its own
-    // onBoundAgentChange callback. Per the $derived ternary in ChatPanel.svelte
-    // (`showHeader ? internalBoundAgentName : (boundAgentNameProp ?? null)`),
-    // the header-driven value must win — proving boundAgentNameProp cannot
-    // leak onto project surfaces even when explicitly set to a conflicting
-    // name, not merely when left at its null default.
-    const { container } = render(ChatPanel, {
-      messages: [liveMessage],
-      onSendMessage: vi.fn(),
-      showHeader: true,
-      projectId: 'project-test',
-      projectName: 'Test Project',
-      boundAgentNameProp: 'PropAgent',
-    });
+    // #905c: the session header is gone, so the name no longer arrives through
+    // a header callback. The real ChatSidebar resolves the open project
+    // session's own bound agent ("HeaderAgent") for every page and hands it
+    // to ChatPanel; the session is opened the way the switcher opens it.
+    const { container } = render(ChatSidebar, { layoutMode: 'sidebar' });
+    await openSessionLikeSwitcher(projectSession);
 
     await waitFor(() => {
       const sender = container.querySelector('.chat-sender');

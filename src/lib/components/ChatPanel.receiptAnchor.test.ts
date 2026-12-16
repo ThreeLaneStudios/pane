@@ -35,7 +35,7 @@ const msg = (id: string, thread: string, role: 'user' | 'assistant' = 'assistant
 });
 const sessionMessages = [msg('first-1', SESS), msg('own-1', SESS), msg('last-1', SESS)];
 const props = (messages: unknown[], activeThreadId: string) =>
-  ({ messages, onSendMessage: vi.fn(), showHeader: false, projectId: 'project-test', activeThreadId }) as any;
+  ({ messages, onSendMessage: vi.fn(), projectId: 'project-test', activeThreadId }) as any;
 
 let scrolled: string[];
 beforeEach(() => {

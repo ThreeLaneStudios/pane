@@ -46,7 +46,7 @@ function msg(extra: Record<string, any> = {}) {
 }
 
 async function saveFrom(projectId: string, message: any) {
-  render(ChatPanel, { messages: [message], onSendMessage: vi.fn(), showHeader: false, projectId } as any);
+  render(ChatPanel, { messages: [message], onSendMessage: vi.fn(), projectId } as any);
   await fireEvent.click(await screen.findByTitle('Save to Memory'));
   const confirm = await screen.findByRole('button', { name: /^save$/i });
   await fireEvent.click(confirm);

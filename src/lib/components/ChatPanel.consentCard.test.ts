@@ -85,7 +85,6 @@ function baseProps(messages: any[]) {
   return {
     messages,
     onSendMessage: vi.fn(),
-    showHeader: false,
     projectId: 'project-test',
     activeThreadId: 'thread-job-1',
   };

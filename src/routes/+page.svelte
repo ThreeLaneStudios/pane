@@ -4,7 +4,6 @@
   import Templates from '$lib/components/Templates.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import ChatSidebar from '$lib/components/ChatSidebar.svelte';
-  import SessionsDrawer from '$lib/components/SessionsDrawer.svelte';
   import ScheduledPanel from '$lib/components/ScheduledPanel.svelte';
   import CanvasRenderer from '$lib/components/CanvasRenderer.svelte';
   import Onboarding from '$lib/components/Onboarding.svelte';
@@ -33,7 +32,7 @@
   import { goToJobSessionBackTarget } from '$lib/services/jobSessionBack';
   import { deriveResponsiveState } from '$lib/utils/responsiveLayout';
   import * as api from '$lib/api';
-  import type { NoteMeta, Session } from '$lib/types';
+  import type { NoteMeta } from '$lib/types';
   import { get } from 'svelte/store';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -68,10 +67,6 @@
     console.log(`[PANE-DEBUG] $activeNote SET in ${caller} | old="${oldId}" new="${newId}"`);
     console.log('[PANE-DEBUG] stack:', new Error().stack?.split('\n').slice(1, 5).join('\n'));
   }
-
-  // Ref to ChatSidebar so we can forward its handleSessionSwitch to SessionsDrawer.
-  // (#395 fix: home drawer needs the same reload callback the project dropdown uses)
-  let chatSidebarRef: { handleSessionSwitch: (s: Session) => Promise<void> } | undefined;
 
   let saveTimeout: ReturnType<typeof setTimeout>;
   let showQuickSwitcher = $state(false);
@@ -679,26 +674,15 @@
           always — a fixed 352px flex-row sibling, mounted BEFORE
           ChatSidebar so it sits to its left. ChatSidebar (flex:1,
           layoutMode="centered") absorbs every width change — the panel
-          never moves or resizes, same mechanism SessionsDrawer already
-          uses on the right (that file's own header, lines 5-8), mirrored
-          onto this side. Design sheet README "Layout rules" + Notes #1/#2.
+          never moves or resizes. Design sheet README "Layout rules" + Notes
+          #1/#2.
         -->
         <ScheduledPanel />
       {/if}
       <ChatSidebar
-        bind:this={chatSidebarRef}
         layoutMode={$canvasState.view === 'home' ? 'centered' : 'sidebar'}
         alwaysOpen={$canvasState.view === 'home'}
       />
-      {#if $canvasState.view === 'home'}
-        <!--
-          onSessionSwitch is REQUIRED — wires home drawer to the same reload handler
-          the project dropdown uses (ChatSidebar.handleSessionSwitch).
-          BUG-1 fix: this prop was missing, so switching sessions never reloaded messages.
-          (#395 fix)
-        -->
-        <SessionsDrawer onSessionSwitch={(s) => chatSidebarRef!.handleSessionSwitch(s)} />
-      {/if}
     </div>
     {#if !$chatSidebarOpen && $canvasState.view !== 'home'}
       <!-- #3182 C64: matches the `.chat-panel`'s own
@@ -857,7 +841,7 @@
   .chat-panel.home-view {
     flex: 1;
     display: flex;
-    flex-direction: row; /* ChatSidebar (flex:1 centered) + SessionsDrawer side-by-side */
+    flex-direction: row; /* the Jobs panel + ChatSidebar (flex:1 centered) side-by-side */
     border-left: none;
   }
 

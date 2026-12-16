@@ -57,7 +57,7 @@ beforeEach(() => {
   });
 });
 
-const props = (messages: unknown[]) => ({ messages, onSendMessage: vi.fn(), showHeader: false, projectId: 'project-test', activeThreadId: T }) as any;
+const props = (messages: unknown[]) => ({ messages, onSendMessage: vi.fn(), projectId: 'project-test', activeThreadId: T }) as any;
 const chipText = (c: HTMLElement) => c.querySelector('[data-job-id="job-1"] .schedule-chip-text')?.textContent ?? '';
 
 describe('ChatPanel: the job receipt (#810 PR 2)', () => {

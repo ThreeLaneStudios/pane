@@ -8,7 +8,6 @@
   import type { ChatMessage, Session } from '$lib/types';
   import type { JobReceiptFields } from '$lib/api';
   import { resolveSaveMemoryProject } from '$lib/utils/deskStamp';
-  import SessionDropdownHeader from '$lib/components/SessionDropdownHeader.svelte';
   import ReadOnlySessionNotice from '$lib/components/ReadOnlySessionNotice.svelte';
   import { fitComposerRow } from '$lib/utils/composerFit';
   import SessionSwitcher from '$lib/components/SessionSwitcher.svelte';
@@ -94,12 +93,12 @@
      */
     onStop?: () => void;
     placeholder?: string;
-    projectName?: string;
     projectId?: string;
     disabled?: boolean;
-    showHeader?: boolean;
-    headerTitle?: string;
-    headerSubtitle?: string;
+    /**
+     * Folds the chat. When set, the temporary fold button shows (#925 replaces
+     * it); a surface that cannot fold passes nothing.
+     */
     onClose?: () => void;
     memoryIndicator?: string;
     memoryToast?: string;
@@ -119,8 +118,12 @@
     navError?: string | null;
     onClearNavError?: () => void;
     onOpenSettings?: () => void;
-    /** Called after a session switch; ChatSidebar loads messages for the new session. */
-    onSessionSwitch?: (session: Session) => void;
+    /**
+     * Mounts the session switcher in the composer row. Only the real chat
+     * (ChatSidebar) turns it on. The onboarding workshop chat has no sessions,
+     * so it leaves this off (the default).
+     */
+    showSessionSwitcher?: boolean;
     onLoadOlder?: () => Promise<boolean>;
     hasMoreMessages?: boolean;
     loadingOlder?: boolean;
@@ -150,33 +153,23 @@
      */
     jobAwareHint?: string | null;
     /**
-     * D22 (#2649 family): externally-computed read-only/lock state for
-     * surfaces where SessionDropdownHeader never mounts (showHeader=false),
-     * i.e. Home. ChatSidebar computes this via the shared
-     * `sessionReadOnlyCheck.checkSessionReadOnly()` helper (the same logic
-     * SessionDropdownHeader uses internally) and passes it straight through.
-     * Ignored when showHeader is true — SessionDropdownHeader's own
-     * onReadOnlyChange callback is the source of truth in that case.
+     * D22 (#2649 family): the read-only/lock state of the open session.
+     * ChatSidebar computes it via the shared
+     * `sessionReadOnlyCheck.checkSessionReadOnly()` helper, for every page,
+     * and passes it straight through.
      */
     readOnlyState?: { reason: 'agent' | 'provider'; agent: Agent } | null;
     /**
-     * #2643: externally-computed bound-agent name for surfaces where
-     * SessionDropdownHeader never mounts (showHeader=false), i.e. Home.
-     * ChatSidebar resolves this via `resolveBoundAgent()` (the shared,
-     * pure helper exported from sessionReadOnlyCheck.ts) and passes it
-     * straight through. Ignored when showHeader is true —
-     * SessionDropdownHeader's own onBoundAgentChange callback is the
-     * source of truth in that case.
+     * #2643: the open session's bound agent name, for every page. ChatSidebar
+     * resolves it via `resolveBoundAgent()` (the shared, pure helper exported
+     * from sessionReadOnlyCheck.ts) and passes it straight through.
      */
     boundAgentNameProp?: string | null;
     /**
-     * #2604: externally-computed "has the agent roster loaded at least once"
-     * flag for surfaces where SessionDropdownHeader never mounts (Home).
-     * ChatSidebar resolves this alongside `boundAgentNameProp` via its own
-     * `getAgents()` call and passes it straight through. Ignored when
-     * showHeader is true — SessionDropdownHeader's own onAgentsLoadedChange
-     * callback is the source of truth in that case. See
-     * `internalAgentsLoaded`/`sessionAgentsLoaded` below.
+     * #2604: "has the agent roster loaded at least once" for the open
+     * session, for every page. ChatSidebar resolves it alongside
+     * `boundAgentNameProp` via its own `getAgents()` call. See
+     * `sessionAgentsLoaded` below.
      */
     agentsLoadedProp?: boolean;
     /**
@@ -210,8 +203,7 @@
      * `handleNavigateFromStream`/`decideNavigationAction` is the one real
      * mechanism, scoped to live-stream `navigate` payloads today); this
      * callback is the hand-off, the same shape every other cross-
-     * component action in this component already uses (`onSessionSwitch`,
-     * `onChipInserted`, …). `undefined` = the caller doesn't support it
+     * component action in this component already uses (`onChipInserted`, …). `undefined` = the caller doesn't support it
      * (e.g. `WorkshopReview.svelte`'s onboarding chat, which never renders
      * job output) — `handleLinkClick` below just does nothing for a
      * `pane://note/` href in that case, same as it already does for any
@@ -249,12 +241,8 @@
     // override it) and ChatSidebar.svelte's own 'Ask anything about your
     // notes…'/'…about this project…' template (fixed at that call site).
     placeholder = 'Message your agents…',
-    projectName,
     projectId = '__global__',
     disabled = false,
-    showHeader = false,
-    headerTitle = 'AI CHAT',
-    headerSubtitle = '',
     onClose,
     memoryIndicator = '',
     memoryToast = '',
@@ -267,7 +255,7 @@
     navError = null,
     onClearNavError,
     onOpenSettings,
-    onSessionSwitch,
+    showSessionSwitcher = false,
     onLoadOlder,
     hasMoreMessages = true,
     loadingOlder = false,
@@ -291,43 +279,23 @@
   let isDragOver = $state(false);
   let pendingAttachments: Array<{id: string; filename: string; mime_type: string; size: number; path: string; previewUrl?: string}> = $state([]);
   let mainAgentName = $state('Pane'); // Default fallback
-  // #2604 RC-B: the ACTIVE SESSION's own bound agent name (via
-  // SessionDropdownHeader's onBoundAgentChange — same `boundAgent` derivation
-  // used for the binding line: `activeSession.agent_id` → `allAgents.find`).
-  // This is what the speaker-label fallback must use, NEVER `mainAgentName`
-  // (the app-wide default) — see docs/audits/2026-08-20-c8-session-binding
-  // -investigation.md Root Cause B / fix spec #2604.
-  let internalBoundAgentName = $state<string | null>(null);
-  // #2643: on Home, SessionDropdownHeader never mounts, so
-  // internalBoundAgentName never updates via onBoundAgentChange. Fall back
-  // to the externally-computed `boundAgentNameProp` ChatSidebar passes in
-  // (resolved via the shared `resolveBoundAgent()` helper) in that case —
-  // same mirrored pattern as `readOnlyState` below.
-  let sessionBoundAgentName = $derived(
-    showHeader ? internalBoundAgentName : (boundAgentNameProp ?? null)
-  );
-  // #2604: mirrors SessionDropdownHeader's `agentsLoaded` (project surfaces)
-  // or ChatSidebar's equivalent Home-surface flag (agentsLoadedProp) —
-  // true once the agent roster has resolved at least once for the CURRENT
-  // session-open. While false, `sessionBoundAgentName` being null does NOT
-  // mean "no bound agent"; it means "haven't checked yet", so the render
+  // #2604 RC-B / #2643: the OPEN SESSION's own bound agent name, resolved by
+  // ChatSidebar for every page (`resolveBoundAgent()`). This is what the
+  // speaker-label fallback must use, NEVER `mainAgentName` (the app-wide
+  // default) — see docs/audits/2026-08-20-c8-session-binding-investigation.md
+  // Root Cause B / fix spec #2604.
+  let sessionBoundAgentName = $derived(boundAgentNameProp ?? null);
+  // #2604: true once the agent roster has resolved at least once for the
+  // CURRENT session-open. While false, `sessionBoundAgentName` being null does
+  // NOT mean "no bound agent"; it means "haven't checked yet", so the render
   // below must not fall through to the 'Pane' literal in that window.
-  let internalAgentsLoaded = $state(false);
-  let sessionAgentsLoaded = $derived(
-    showHeader ? internalAgentsLoaded : agentsLoadedProp
-  );
+  let sessionAgentsLoaded = $derived(agentsLoadedProp);
 
-  // ADR-0063 D6: derived, never-stored read-only state — the active session's
-  // bound agent is inactive, or its own runtime is genuinely disconnected. Set
-  // by SessionDropdownHeader's onReadOnlyChange (it already loads the agent +
-  // runtime-connection facts for the binding line, so this reuses that fetch
-  // instead of duplicating it here).
-  let internalReadOnlyState = $state<{ reason: 'agent' | 'provider'; agent: Agent } | null>(null);
-  // D22 (#2649 family): when showHeader is false (Home), SessionDropdownHeader
-  // never mounts, so internalReadOnlyState never updates via onReadOnlyChange.
-  // Fall back to the externally-computed `readOnlyStateProp` ChatSidebar passes
-  // in from the shared sessionReadOnlyCheck helper in that case.
-  let readOnlyState = $derived(showHeader ? internalReadOnlyState : (readOnlyStateProp ?? null));
+  // ADR-0063 D6 / D22: derived, never-stored read-only state — the open
+  // session's bound agent is inactive, or its own runtime is genuinely
+  // disconnected. Computed by ChatSidebar from the shared sessionReadOnlyCheck
+  // helper and passed in.
+  let readOnlyState = $derived(readOnlyStateProp ?? null);
   // #2563 B2 fix: previously read `ai_settings.provider` (the retired global
   // scalar) via `aiLoadConfig()`, which could disagree with the bound agent's
   // own identity. The banner's label is now derived directly from the bound
@@ -760,7 +728,6 @@
           attributedAgentName: attributed,
           sessionBoundAgentName,
           sessionAgentsLoaded,
-          showHeader,
           ts: performance.now(),
         });
       }
@@ -1087,24 +1054,10 @@
 </script>
 
 <div class="chat-panel" ondragover={handleDragOver} ondragleave={handleDragLeave} ondrop={handleDrop} class:drag-over={isDragOver}>
-  {#if showHeader}
-    <!-- §395 PR7: SessionDropdownHeader replaces the old .chat-header div.
-         onClose is threaded through so the collapse button still works. -->
-    <SessionDropdownHeader
-      projectId={!projectId || projectId === '__global__' ? 'workspace' : projectId}
-      projectName={headerTitle}
-      {onClose}
-      {onSessionSwitch}
-      onReadOnlyChange={(state) => { internalReadOnlyState = state; }}
-      onBoundAgentChange={(name) => { internalBoundAgentName = name; }}
-      onAgentsLoadedChange={(loaded) => { internalAgentsLoaded = loaded; }}
-    />
-  {/if}
-
-  {#if onClose && !showHeader}
+  {#if onClose}
     <!-- TEMPORARY fold button (#905b, Matt's ruling on #905). The old header's
-         fold button is the only other one, and it is gone with the header in
-         905c, so this stands in until the final layout (#925) replaces it with
+         fold button went with the header in #905c, so this is the only fold
+         control on every page until the final layout (#925) replaces it with
          the chat's own fold control. Remove it in #925. -->
     <div class="fold-row">
       <button type="button" class="fold-btn" onclick={onClose} aria-label="Fold the chat" title="Fold the chat">
@@ -1282,11 +1235,9 @@
                  or before the next loadMessages() reload); 2) genuine legacy-NULL
                  copy (ADR-0059 D5: written before attribution shipped, or no
                  session/bound agent found at all) — NEVER mainAgentName.
-                 #2643: sessionBoundAgentName is now a $derived value sourced
-                 from either SessionDropdownHeader's onBoundAgentChange callback
-                 (project surfaces, showHeader=true) or the externally-resolved
-                 boundAgentNameProp ChatSidebar passes in for Home
-                 (showHeader=false), mirroring the readOnlyState prop pattern.
+                 #2643: sessionBoundAgentName is a $derived value sourced from
+                 the boundAgentNameProp ChatSidebar passes in, for every page,
+                 mirroring the readOnlyState prop pattern.
                  #2604: `senderName === null` means the agent roster hasn't
                  finished its first load for this session-open yet — render the
                  neutral thinking-pulse treatment instead of the 'Pane' literal,
@@ -1473,9 +1424,8 @@
        list opens above the box. The row is also there when the composer is
        read-only, or a locked session could not be left: attach and Send are not
        shown then, as before, and the switcher line and "+ New session" stay.
-       `onSessionSwitch` is passed only by the real chat (ChatSidebar), not by
-       the onboarding workshop chat, which has no sessions; 905c replaces this
-       gate when that prop is deleted. -->
+       `showSessionSwitcher` is turned on only by the real chat (ChatSidebar),
+       not by the onboarding workshop chat, which has no sessions. -->
   <div class="input-area">
     <div class="composer-box" data-testid="composer-box">
       {#if readOnlyState}
@@ -1511,7 +1461,7 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
         </button>
         {/if}
-        {#if onSessionSwitch}
+        {#if showSessionSwitcher}
           <SessionSwitcher />
         {/if}
         <div class="composer-row-spacer"></div>
@@ -1669,8 +1619,8 @@
   .fold-btn:hover { color: var(--fg-1, #e0e0e0); background: rgba(255, 255, 255, 0.06); }
   .fold-btn:focus-visible { outline: 2px solid var(--accent, #00e4e4); outline-offset: 1px; }
 
-  /* §395 PR7: Old chat header styles removed — replaced by SessionDropdownHeader.
-     (.chat-header / .chat-title / .chat-header-actions / reset-thread button / .header-subtitle) */
+  /* §395 PR7: Old chat header styles removed. The session header itself went
+     in #905c; the session switcher in the composer is the one session control. */
 
   .collapse-btn {
     display: flex;

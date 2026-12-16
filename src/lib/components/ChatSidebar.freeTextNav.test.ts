@@ -137,6 +137,7 @@ vi.mock('$lib/services/streamManager', () => ({
 }));
 
 import { sessionStore } from '$lib/stores/sessionStore';
+import { openSessionLikeSwitcher } from '$lib/test-helpers/openSessionLikeSwitcher';
 
 afterEach(() => {
   (sessionStore as any).__set({ sessions: [], activeSession: null, loading: false, error: null });
@@ -155,7 +156,7 @@ describe('#3044 item 4 — chat free-text phrases reach the agent, not a local n
 
     const { container, component } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
     appStoreMod.activeChatThreadId.set('sess-freetext-1');
-    await (component as any).handleSessionSwitch(mkHomeSession());
+    await openSessionLikeSwitcher(mkHomeSession());
 
     const textarea = await screen.findByPlaceholderText(/./) as HTMLTextAreaElement;
     await fireEvent.input(textarea, { target: { value: 'go to home' } });
@@ -180,7 +181,7 @@ describe('#3044 item 4 — chat free-text phrases reach the agent, not a local n
 
     const { component } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
     appStoreMod.activeChatThreadId.set('sess-freetext-1');
-    await (component as any).handleSessionSwitch(mkHomeSession());
+    await openSessionLikeSwitcher(mkHomeSession());
 
     const textarea = await screen.findByPlaceholderText(/./) as HTMLTextAreaElement;
     await fireEvent.input(textarea, { target: { value: 'show tasks' } });

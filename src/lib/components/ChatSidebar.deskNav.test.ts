@@ -7,9 +7,10 @@
  *    navigation-complete handler (#2051) already does this. After #899 every
  *    navigation without a `sessionId` is a same-thread navigation, so this
  *    pins that the new path still lands in that branch.
- * 2. The remember calls in `handleSessionSwitch` and `loadOrCreateThread`:
- *    a non-job session is written, a job session is not (paired, so the
- *    second is not vacuous).
+ * 2. The remember call in `loadOrCreateThread`. (The remember calls of the
+ *    deleted `handleSessionSwitch`, a non-job session written and a job
+ *    session not, are now the paired T7 tests of `openSessionInChat` in
+ *    `$lib/services/openInChat.test.ts`, #905c.)
  */
 
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
@@ -20,6 +21,7 @@ import { canvasState } from '$lib/stores/canvas';
 import * as apiMod from '$lib/api';
 import { streamManager } from '$lib/services/streamManager';
 import { navigateTo } from '$lib/services/navigation';
+import { openSessionLikeSwitcher } from '$lib/test-helpers/openSessionLikeSwitcher';
 
 const { invokeMock, chatPanelProps } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -206,7 +208,7 @@ async function mountWithOpenSession() {
     context: { ...s.context, projectId: PROJ_A.id, projectName: PROJ_A.name },
   }));
   const { component } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
-  await (component as any).handleSessionSwitch(mkSession());
+  await openSessionLikeSwitcher(mkSession());
   return component;
 }
 
@@ -253,18 +255,7 @@ describe('#899 PIN: a Desk navigation during a stream keeps the chat intact', ()
   });
 });
 
-describe('#899 remembering the open session from ChatSidebar (T7 pair)', () => {
-  it('handleSessionSwitch to a non-job session writes the remembered session', async () => {
-    await mountWithOpenSession();
-    expect(JSON.parse(localStorage.getItem('pane-open-session')!)).toEqual({ id: THREAD, projectId: PROJ_A.id });
-  });
-
-  it.each(['spawn', 'schedule'])('handleSessionSwitch to a job session (origin %s) does not overwrite it', async (origin) => {
-    const component = await mountWithOpenSession();
-    await (component as any).handleSessionSwitch(mkSession({ id: 'sess-job', origin, project_id: PROJ_B.id }));
-    expect(JSON.parse(localStorage.getItem('pane-open-session')!)).toEqual({ id: THREAD, projectId: PROJ_A.id });
-  });
-
+describe('#899 remembering the open session from ChatSidebar', () => {
   it('loadOrCreateThread (onboarding complete, nothing open) writes the session it opens', async () => {
     (apiMod.getChatMessages as any).mockResolvedValue([]);
     invokeMock.mockImplementation(async (cmd: string) =>

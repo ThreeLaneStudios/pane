@@ -21,6 +21,7 @@ import ChatSidebar from './ChatSidebar.svelte';
 import * as sessionStoreMod from '$lib/stores/sessionStore';
 import * as appStoreMod from '$lib/stores/app';
 import * as apiMod from '$lib/api';
+import { openSessionLikeSwitcher } from '$lib/test-helpers/openSessionLikeSwitcher';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -198,7 +199,7 @@ describe('ChatSidebar (Home) — #2604 first-message-after-session-open agent na
     const { container, component } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
 
     appStoreMod.activeChatThreadId.set('sess-home-race-1');
-    await (component as any).handleSessionSwitch(mkHomeSession());
+    await openSessionLikeSwitcher(mkHomeSession());
 
     // Real outcome assertion #1: while getAgents() is unresolved, the
     // Home-mirrored path must not fall through to 'Pane' — same guarantee

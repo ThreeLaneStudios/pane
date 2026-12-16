@@ -49,7 +49,6 @@ function baseProps(overrides: Record<string, any> = {}) {
   return {
     messages: [],
     onSendMessage: vi.fn(),
-    showHeader: false,
     projectId: 'project-test',
     ...overrides,
   };
