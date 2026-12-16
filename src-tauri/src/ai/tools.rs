@@ -25138,3 +25138,167 @@ mod tests_1030_drop_tools_section {
         assert_eq!(names, expected);
     }
 }
+
+/// #898 (Part of #799): the refusal ending, and the guard that the Desk key
+/// never reaches a permission or tool path.
+#[cfg(test)]
+mod tests_898_refusal_and_desk_key {
+    use super::*;
+    use crate::notes::WORKSHOP_SCOPE_ID as _WORKSHOP;
+    use tauri::Manager;
+
+    const POINTER: &str = "use that project's session or a Home session";
+
+    fn guard_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory DB");
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT);
+             CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '',
+                 file_path TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL, deleted_at TEXT);
+             CREATE TABLE agent_jobs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL);
+             INSERT INTO projects (id, name) VALUES ('proj-a', 'ProjectA'), ('proj-b', 'ProjectB');
+             INSERT INTO projects (id, name, parent_id) VALUES ('fld-a', 'FolderA', 'proj-a'), ('fld-b', 'FolderB', 'proj-b');
+             INSERT INTO notes (id, title, project_id) VALUES ('note-a', 'NoteA', 'proj-a'), ('note-b', 'NoteB', 'proj-b');
+             INSERT INTO agent_jobs (id, project_id) VALUES ('job-b', 'proj-b');",
+        )
+        .expect("schema");
+        conn
+    }
+
+    /// (h) Every refusing site, driven through the guard: the prefix stays,
+    /// the pointer is added, and the eight modify sites share one text.
+    #[test]
+    fn h_every_refusal_site_ends_with_the_pointer() {
+        let conn = guard_db();
+        let sites: Vec<(&str, &str, serde_json::Value)> = vec![
+            ("1 note_id write tool", "edit_note", serde_json::json!({ "note_id": "note-b" })),
+            ("2 move_note source", "move_note", serde_json::json!({ "note_id": "note-b" })),
+            ("3 move_note target", "move_note", serde_json::json!({ "note_id": "note-a", "target_project": "proj-b" })),
+            ("4 move_folder source", "move_folder", serde_json::json!({ "folder_id": "fld-b" })),
+            ("5 move_folder target", "move_folder", serde_json::json!({ "folder_id": "fld-a", "target_project": "proj-b" })),
+            ("6 create_note", "create_note", serde_json::json!({ "project_id": "proj-b" })),
+            ("7 cancel_job", "cancel_job", serde_json::json!({ "job_id": "job-b" })),
+            ("8 generate_image", "generate_image", serde_json::json!({ "note_id": "note-b" })),
+        ];
+        let mut texts = Vec::new();
+        for (label, tool, params) in &sites {
+            let err = check_cross_project_write_permission(&conn, tool, params, "proj-a")
+                .expect_err(&format!("{} must be refused", label));
+            assert!(err.starts_with("Cannot modify resources in another project"), "{}: {}", label, err);
+            assert!(err.contains(POINTER), "{} lacks the pointer: {}", label, err);
+            texts.push(err);
+        }
+        assert!(texts.windows(2).all(|w| w[0] == w[1]), "the eight sites must share one text: {:?}", texts);
+        let sched = check_cross_project_write_permission(
+            &conn,
+            "schedule_job",
+            &serde_json::json!({ "project_id": "proj-b" }),
+            "proj-a",
+        )
+        .expect_err("schedule_job must be refused");
+        assert!(sched.starts_with("Cannot schedule a job on another project"), "{}", sched);
+        assert!(sched.contains(POINTER), "schedule_job lacks the pointer: {}", sched);
+        for t in texts.iter().chain(std::iter::once(&sched)) {
+            assert!(!t.contains('\u{2014}'), "no em dash in a refusal: {}", t);
+        }
+    }
+
+    fn setup() -> (tauri::App<tauri::test::MockRuntime>, tempfile::TempDir) {
+        let fs_dir = tempfile::TempDir::new().expect("scratch fs dir");
+        unsafe { std::env::set_var("PANE_TEST_ROOT", fs_dir.path()) };
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        (app, fs_dir)
+    }
+
+    /// (i) PIN: `deskProjectId` does not move the write limit. A project
+    /// session still cannot write to the Desk project's note; a Home session
+    /// (no `projectId`) still can.
+    #[test]
+    #[serial_test::serial]
+    fn i_pin_desk_key_does_not_change_the_write_limit() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        db.0.lock().unwrap().execute(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path, runtime_type, model) \
+             VALUES ('default-agent', 'default-agent', 'default-agent', 'main', 1, 1, 'default-agent', 'anthropic', 'test-model')",
+            [],
+        ).expect("seed agent");
+        let mk = |name: &str| {
+            crate::projects::create_project_internal(
+                &crate::projects::CreateProjectRequest {
+                    name: name.to_string(),
+                    description: None,
+                    color: None,
+                    category: None,
+                    first_folder_name: None,
+                    is_favorite: None,
+                    agent_id: "default-agent".to_string(),
+                },
+                &db,
+            )
+            .expect("make project")
+        };
+        let a = mk("ProjA");
+        let b = mk("ProjB");
+        let note_b = {
+            let conn = db.0.lock().unwrap();
+            crate::notes::create_note_internal(
+                &conn,
+                crate::notes::CreateNoteRequest {
+                    project_id: b.id.clone(),
+                    folder_id: None,
+                    title: "B Note".to_string(),
+                    content: Some("seed".to_string()),
+                    tags: None,
+                    status: Some("cabinet".to_string()),
+                    priority: None,
+                    due_date: None,
+                    parent_id: None,
+                },
+            )
+            .expect("make note")
+            .id
+        };
+        let params = serde_json::json!({ "note_id": note_b, "content": "edit" });
+
+        let project_ctx = Some(serde_json::json!({ "projectId": a.id, "deskProjectId": b.id }));
+        let refused = execute_single_tool("edit_note", &params, &db, &project_ctx, &app.handle());
+        assert!(
+            refused.as_ref().err().map_or(false, |e| e.contains("Cannot modify resources in another project")),
+            "a project session must still be refused: {:?}",
+            refused
+        );
+
+        let home_ctx = Some(serde_json::json!({ "deskProjectId": b.id }));
+        let allowed = execute_single_tool("edit_note", &params, &db, &home_ctx, &app.handle());
+        assert!(allowed.is_ok(), "a Home session must still be allowed: {:?}", allowed);
+    }
+
+    /// (j, tools.rs half) Shipped code in `tools.rs` never names the Desk key.
+    #[test]
+    fn j_desk_key_is_absent_from_shipped_tools_code() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai/tools.rs");
+        let src = std::fs::read_to_string(path).expect("read tools.rs");
+        let mut shipped = String::new();
+        let mut lines = src.lines().peekable();
+        while let Some(line) = lines.next() {
+            if line == "#[cfg(test)]" && lines.peek().map_or(false, |n| n.starts_with("mod ")) {
+                for l in lines.by_ref() {
+                    if l == "}" {
+                        break;
+                    }
+                }
+                continue;
+            }
+            shipped.push_str(line);
+            shipped.push('\n');
+        }
+        let needle = ["desk", "ProjectId"].concat();
+        assert_eq!(shipped.matches(needle.as_str()).count(), 0, "tools.rs must not read the Desk key");
+        // Guard against a vacuous scan: the real dispatch function is in the slice.
+        assert!(shipped.contains("pub(crate) fn execute_single_tool"));
+    }
+}
