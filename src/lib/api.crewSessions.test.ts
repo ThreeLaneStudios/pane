@@ -102,3 +102,15 @@ describe('api.updateSessionCrew', () => {
     });
   });
 });
+
+// #903: the wrapper for the grouped session list.
+describe('api.listAllSessions', () => {
+  it('invokes list_all_sessions with no arguments and returns the rows', async () => {
+    const rows = [{ id: 's1', has_messages: true }];
+    const invokeSpy = vi.spyOn(tauriCore, 'invoke').mockResolvedValue(rows);
+    const { listAllSessions } = await import('$lib/api');
+    const out = await listAllSessions();
+    expect(invokeSpy).toHaveBeenCalledWith('list_all_sessions');
+    expect(out).toEqual(rows);
+  });
+});

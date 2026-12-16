@@ -23,6 +23,7 @@ import {
   updateSessionCrew as apiUpdateSessionCrew,
 } from '$lib/api';
 import { filterOutWorkshopSessions } from '$lib/utils/agentDisplay';
+import { refreshSessionGroups } from '$lib/stores/sessionGroups';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -125,6 +126,7 @@ function createSessionStore() {
         : await apiCreateSession(projectId, agentId);
       // Reload to get the full sorted list
       await loadSessions(projectId, true); // always fetch with include_hidden=true; showHidden controls display only
+      void refreshSessionGroups(); // #903: no-op until the grouped list is loaded
       return session;
     } catch (err: any) {
       const msg = `[sessionStore] createSession failed for ${projectId}: ${err?.message ?? err}`;
@@ -145,6 +147,7 @@ function createSessionStore() {
     try {
       const session = await apiUpdateSessionCrew(sessionId, crewAgentIds);
       await loadSessions(projectId, true);
+      void refreshSessionGroups(); // #903: no-op until the grouped list is loaded
       return session;
     } catch (err: any) {
       const msg = `[sessionStore] updateSessionCrew failed for ${sessionId}: ${err?.message ?? err}`;
@@ -163,6 +166,7 @@ function createSessionStore() {
     try {
       const session = await apiSwitchSession(sessionId);
       await loadSessions(projectId, true); // always fetch with include_hidden=true; showHidden controls display only
+      void refreshSessionGroups(); // #903: no-op until the grouped list is loaded
       return session;
     } catch (err: any) {
       const msg = `[sessionStore] switchSession failed for ${sessionId}: ${err?.message ?? err}`;
@@ -181,6 +185,7 @@ function createSessionStore() {
     try {
       await apiHideSession(sessionId);
       await loadSessions(projectId, true); // always fetch with include_hidden=true; showHidden controls display only, never fetching
+      void refreshSessionGroups(); // #903: no-op until the grouped list is loaded
     } catch (err: any) {
       const msg = `[sessionStore] hideSession failed for ${sessionId}: ${err?.message ?? err}`;
       console.error(msg);
@@ -197,6 +202,7 @@ function createSessionStore() {
     try {
       await apiUnhideSession(sessionId);
       await loadSessions(projectId, true); // reload with hidden visible so the unhidden row stays in list
+      void refreshSessionGroups(); // #903: no-op until the grouped list is loaded
     } catch (err: any) {
       const msg = `[sessionStore] unhideSession failed for ${sessionId}: ${err?.message ?? err}`;
       console.error(msg);
@@ -225,6 +231,7 @@ function createSessionStore() {
       await apiRenameSession(sessionId, title);
       // Reload to get backend-trimmed value
       await loadSessions(projectId, true); // always fetch with include_hidden=true; showHidden controls display only
+      void refreshSessionGroups(); // #903: no-op until the grouped list is loaded
     } catch (err: any) {
       const msg = `[sessionStore] renameSession failed for ${sessionId}: ${err?.message ?? err}`;
       console.error(msg);

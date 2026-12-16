@@ -1,5 +1,5 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
-import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary, ConnectionSummary, ConnectionDetail, EditAddressCheck, ProbeOutcome, KeySource, OAuthSignInOutcome, OAuthSubmitOutcome, ConsentCardData, RunJobAgainOutcome } from '$lib/types';
+import type { NoteMeta, NoteContent, TagInfo, NotebookInfo, Template, TrashItem, Attachment, Task, TaskStatus, TaskPriority, Project, ProjectStats, NoteSearchResult, User, ChatThread, ChatMessage, ChatMemory, NoteContextResult, CategoryWithColor, GratitudeEntry, Session, SessionListItem, Agent, CreateLocalAgentRequest, SheetData, SheetColumn, SheetRow, SheetCell, SheetCardSummary, SecretSummary, ConnectionSummary, ConnectionDetail, EditAddressCheck, ProbeOutcome, KeySource, OAuthSignInOutcome, OAuthSubmitOutcome, ConsentCardData, RunJobAgainOutcome } from '$lib/types';
 // #2972 stage 3 (§34.1.2): the one shared app-sender helper every app-
 // initiated mutation below dispatches the data-changed event through,
 // instead of each call site hand-rolling its own bare
@@ -1419,6 +1419,15 @@ export async function updateSessionCrew(sessionId: string, crewAgentIds: string[
 /** List sessions for a surface, newest first. Excludes hidden by default. */
 export async function listSessions(projectId: string, includeHidden?: boolean): Promise<Session[]> {
   return invoke('list_sessions', { projectId, includeHidden: includeHidden ?? false }) as Promise<Session[]>;
+}
+
+/**
+ * #903: every non-job session across Home, recovered, and every existing
+ * project, hidden or not, newest-opened first, each with `has_messages`.
+ * Feeds the grouped session list (`stores/sessionGroups.ts`).
+ */
+export async function listAllSessions(): Promise<SessionListItem[]> {
+  return invoke('list_all_sessions') as Promise<SessionListItem[]>;
 }
 
 /**
