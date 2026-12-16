@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import { chatSidebarOpen, activeChatThreadId, activeSessionOrigin, activeSessionProjectId, activeProject, activeNote, activeNotebook, projects, jobSessionBackTarget } from '$lib/stores/app';
   import { goToJobSessionBackTarget, shouldShowJobSessionBackButton } from '$lib/services/jobSessionBack';
   import { get } from 'svelte/store';
@@ -23,11 +23,12 @@
   import { listen } from '@tauri-apps/api/event';
   import { streamManager } from '$lib/services/streamManager';
   import { navigateTo } from '$lib/services/navigation';
-  import { rememberOpenSession } from '$lib/services/openSession';
+  import { rememberOpenSession, isJobSessionOrigin } from '$lib/services/openSession';
   import { buildStreamErrorContent, hasPartialText } from '$lib/utils/streamErrorContent';
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
   import ChatPanel from './ChatPanel.svelte';
   import { sessionStore } from '$lib/stores/sessionStore';
+  import { openSessionRecord, syncOpenSessionRecord } from '$lib/stores/openSessionRecord';
   import { refreshSessionGroups } from '$lib/stores/sessionGroups';
   import { createLockRecheck, resolveBoundAgent, agentRuntimeType } from '$lib/services/sessionReadOnlyCheck';
   import { subscribeConnectionChanges } from '$lib/services/connectionChangeSignal';
@@ -238,8 +239,9 @@
   // so a session switch re-enters the loading state instead of carrying the
   // previous session's resolved-ness forward.
   let homeAgentsLoaded = $state(false);
-  let isHomeSurface = $derived(layoutMode === 'centered' && currentProjectId === undefined);
 
+  // History, superseded by #905a (resolveOpenSessionBinding, below): the
+  // resolution no longer depends on the Home layout or on 'workspace'.
   // D22/#2643 root-cause fix: on real Home, $sessionStore.activeSession is
   // undefined when this effect first fires — nothing populates the session
   // store on Home (SessionsDrawer.svelte manages its own local session list
@@ -279,12 +281,12 @@
   });
   // #740 PR 3b: the resolved Home session and the runtime its bound agent uses.
   // Plain (non-reactive) fields: only the event handler reads them. They are
-  // set by resolveHomeBoundAgent and cleared when it starts a new resolution.
+  // set by resolveOpenSessionBinding and cleared when it starts a new resolution.
   let homeSession: Session | null = null;
   let homeBoundRuntime: string | null = null;
   // A connection change for the bound agent's own runtime re-runs the same
   // bounded chain as the retry (one counter token, one timer). It never calls
-  // resolveHomeBoundAgent, so the speaker label does not flash (#2604).
+  // resolveOpenSessionBinding, so the speaker label does not flash (#2604).
   const unsubscribeConnections = subscribeConnectionChanges(runtimeType => {
     if (!homeSession || homeSession.id !== $activeChatThreadId) return;
     if (homeBoundRuntime === null || runtimeType !== homeBoundRuntime) return;
@@ -295,98 +297,138 @@
     homeLockRecheck.cancel();
   });
 
-  async function resolveHomeBoundAgent(): Promise<void> {
+  // #905a (§42.8): the chat resolves the lock banner and the bound agent's
+  // name for the OPEN session on every page, not only on the Home layout.
+  // The session comes from its record (`openSessionRecord`), or, for a
+  // non-job session with no record, from `sessionStore.getActiveSession` for
+  // the session's own project with an id check. `switch_session` promotes
+  // every non-job session it opens, so that lookup finds an open non-job
+  // session; it is never used for a job session, which is in no list.
+  // `threadChanged` is true for a new open session: the previous session's
+  // lock and name are cleared at once, before anything is fetched.
+  // `refetch` (onboarding) reads a non-job session again even with a
+  // record, because its bound agent may have just been created.
+  async function resolveOpenSessionBinding(threadChanged: boolean, refetch = false): Promise<void> {
     const threadId = $activeChatThreadId;
-    const onHome = isHomeSurface;
     // #740: a new resolution supersedes any pending re-check or in-flight result.
     homeLockRecheck.cancel();
     homeSession = null;
     homeBoundRuntime = null;
-    if (!onHome || !threadId) {
+    // #2604: back to the loading state, so ChatPanel does not carry a
+    // resolved-ness forward while this one is in flight.
+    homeAgentsLoaded = false;
+    if (threadChanged || !threadId || threadId === 'workspace') {
       homeReadOnlyState = null;
       homeBoundAgentName = null;
-      // #2604: not on Home / no thread yet — there's nothing to load, so this
-      // isn't a "still loading" state. Leaving it true would let a stale
-      // resolved name/false leak across an unrelated surface; leaving it
-      // false would (correctly) keep ChatPanel in the neutral loading
-      // treatment, which is also fine since ChatPanel only consults
-      // agentsLoadedProp when showHeader is false AND there's an actual
-      // thread to render messages for.
-      homeAgentsLoaded = false;
+    }
+    // Nothing open, or `navigateToSafe`'s 'workspace' sentinel (not a session).
+    if (!threadId || threadId === 'workspace') return;
+
+    const record = untrack(() => get(openSessionRecord));
+    let session: Session | null = record && record.id === threadId ? record : null;
+    const isJob = isJobSessionOrigin(session?.origin ?? untrack(() => $activeSessionOrigin));
+
+    if (!session && isJob) {
+      // A job session is opened only through `openSessionInChat`, which
+      // writes its record. Without one there is nothing safe to fetch.
+      console.warn('[OPEN-SESSION] No record for the open job session, lock and name stay empty:', threadId);
       return;
     }
-    // #2604: a new thread just became active on Home — reset to the loading
-    // state so ChatPanel doesn't carry the PREVIOUS session's resolved
-    // bound-agent name/loaded-flag forward while this one is still in
-    // flight (same false-null-vs-not-loaded ambiguity this fix targets,
-    // just on session switch instead of session open).
-    homeAgentsLoaded = false;
-    try {
-      const session = await sessionStore.getActiveSession('workspace');
-      // Staleness guard: bail if the thread changed again while this
-      // resolution was in flight (rapid nav), or if the surface's active
-      // session doesn't match the thread id we keyed off (race between NAV
-      // setting $activeChatThreadId and the session promote landing).
-      if ($activeChatThreadId !== threadId || session.id !== threadId) return;
-      // #740: bounded re-check on "unknown"; stale results are dropped by the
-      // helper's counter token plus thread check. Does not re-run this function.
-      homeSession = session;
-      homeLockRecheck.run(session);
+    if (!session || (refetch && !isJob)) {
+      const projectId = untrack(() => $activeSessionProjectId) || 'workspace';
       try {
-        const allAgents = await api.getAgents();
-        const boundAgent = resolveBoundAgent(session, allAgents);
-        if ($activeChatThreadId === threadId) homeBoundRuntime = agentRuntimeType(boundAgent);
-        homeBoundAgentName = boundAgent?.name ?? null;
-        homeAgentsLoaded = true;
-        // #2604 probe: mirrors SessionDropdownHeader's probe for the Home
-        // surface — confirms whether Home hits the same load-order window.
-        // #2682: gated behind the existing `DEBUG` (pane-debug localStorage)
-        // flag — was previously unconditional, polluting production console
-        // output on every Home session's agent-roster load.
-        if (DEBUG) {
-          console.log('[2604-PROBE] ChatSidebar (Home) agentsLoaded=true (getAgents resolved)', {
-            agentCount: allAgents.length,
-            threadId,
-            boundAgentName: homeBoundAgentName,
-            ts: performance.now(),
-          });
+        const fetched = await sessionStore.getActiveSession(projectId);
+        // Staleness guard: the thread changed while this was in flight.
+        if ($activeChatThreadId !== threadId) {
+          restoreOpenSessionRecord();
+          return;
+        }
+        if (fetched.id === threadId) {
+          session = fetched;
+        } else if (!session) {
+          // The project's active session is not the open one: apply nothing.
+          console.warn('[OPEN-SESSION] Active session of', projectId, 'is', fetched.id, 'not the open', threadId, '- lock and name stay empty');
+          return;
         }
       } catch (e) {
-        console.error('[HOME-AGENT-NAME] Failed to resolve bound agent name:', e);
-        homeBoundAgentName = null;
-        homeAgentsLoaded = true;
+        if ($activeChatThreadId !== threadId) {
+          restoreOpenSessionRecord();
+          return;
+        }
+        console.error('[HOME-SESSION] Failed to resolve the open session:', threadId, 'project:', projectId, e);
+        if (!session) {
+          homeReadOnlyState = null;
+          homeBoundAgentName = null;
+          homeAgentsLoaded = true;
+          return;
+        }
+      }
+    }
+
+    // #740: bounded re-check on "unknown"; stale results are dropped by the
+    // helper's counter token plus thread check. Does not re-run this function.
+    homeSession = session;
+    homeLockRecheck.run(session);
+    try {
+      const allAgents = await api.getAgents();
+      if ($activeChatThreadId !== threadId) return;
+      const boundAgent = resolveBoundAgent(session, allAgents);
+      homeBoundRuntime = agentRuntimeType(boundAgent);
+      homeBoundAgentName = boundAgent?.name ?? null;
+      homeAgentsLoaded = true;
+      // #2604 probe, gated behind `DEBUG` (pane-debug localStorage) (#2682).
+      if (DEBUG) {
+        console.log('[2604-PROBE] ChatSidebar (Home) agentsLoaded=true (getAgents resolved)', {
+          agentCount: allAgents.length,
+          threadId,
+          boundAgentName: homeBoundAgentName,
+          ts: performance.now(),
+        });
       }
     } catch (e) {
-      console.error('[HOME-SESSION] Failed to resolve active session for Home thread:', threadId, e);
-      homeReadOnlyState = null;
+      if ($activeChatThreadId !== threadId) return;
+      console.error('[HOME-AGENT-NAME] Failed to resolve bound agent name:', e);
       homeBoundAgentName = null;
       homeAgentsLoaded = true;
     }
   }
 
+  // #905a 3(c): `sessionStore.getActiveSession` writes the project's active
+  // session into `sessionStore.activeSession`. When that lands after another
+  // session was opened, put the open session's record back.
+  function restoreOpenSessionRecord(): void {
+    const record = get(openSessionRecord);
+    if (record && record.id === get(activeChatThreadId) && get(sessionStore).activeSession?.id !== record.id) {
+      console.log('[OPEN-SESSION] Restoring the open session after a late fetch:', record.id);
+      sessionStore.setActiveSessionFromSwitch(record);
+    }
+  }
+
+  // #905a: the record follows the open thread. Declared before the
+  // resolution effect so a thread change sees the record of the session
+  // just opened (`openSessionInChat` and the launch write the thread and
+  // `sessionStore` in one synchronous run).
   $effect(() => {
-    // Reads $activeChatThreadId/isHomeSurface synchronously so Svelte tracks
-    // them as this effect's reactive dependencies — resolveHomeBoundAgent()
-    // re-reads the same values itself, so this re-fires the effect on every
-    // thread/surface change exactly as the original inline body did.
+    syncOpenSessionRecord($activeChatThreadId, $sessionStore.activeSession ?? null);
+  });
+
+  // Keyed on the open thread only. `sessionStore` is read untracked, so a
+  // `loadSessions` write does not re-run it and the label does not flash
+  // (#2604). A store write of the same id does not notify, so a Desk change
+  // (same session) does not re-run it either.
+  $effect(() => {
     void $activeChatThreadId;
-    void isHomeSurface;
-    resolveHomeBoundAgent();
+    untrack(() => resolveOpenSessionBinding(true));
   });
 
   // #2794: onboarding creates the first agent (Onboarding.svelte
-  // ensureMainAgent()) entirely outside the $activeChatThreadId lifecycle —
-  // the thread id is already set at app boot, before onboarding runs, and
-  // never changes again across onboarding completion, so the effect above
-  // never re-fires on its own. Re-invoking resolveHomeBoundAgent() here, in
-  // response to the 'pane-onboarding-complete' event already dispatched at
-  // Onboarding.svelte, closes that gap: it re-resolves the now-existing
-  // default agent using the exact same logic, so homeBoundAgentName stops
-  // being permanently null and resolveSenderName() (ChatPanel.svelte) stops
-  // falling through to the 'Pane' literal for the rest of that session-open.
+  // ensureMainAgent()) outside the thread lifecycle: the thread id is set at
+  // app boot and does not change across onboarding, so the effect above does
+  // not re-fire. This re-resolves the open session, on any page, once the
+  // agent exists, reading a non-job session again so its new binding is seen.
   $effect(() => {
     const handlePaneOnboardingComplete = () => {
-      resolveHomeBoundAgent();
+      resolveOpenSessionBinding(false, true);
     };
     window.addEventListener('pane-onboarding-complete', handlePaneOnboardingComplete);
     return () => {
@@ -423,7 +465,15 @@
       // thread hasn't changed (e.g. Project → Folder within the same project resolves the
       // same session/threadId, so no wipe is needed and the streaming placeholder survives).
       const isSameThread = previousThreadId !== '' && threadId === previousThreadId;
-      
+
+      // #905a: on a thread change, "load older" starts from the top of the
+      // new session, as `loadMessages` does on a switch. A same-thread event
+      // (a Desk change) keeps the paging it has.
+      if (!isSameThread) {
+        messageOffset = 0;
+        hasMoreMessages = true;
+      }
+
       if (shouldClearMessages && !isSameThread) {
         // Patch 2 (#2051): Protect the streaming placeholder — even on a genuine session
         // switch, never remove the live in-flight message from allMessages. onDone will
@@ -440,6 +490,9 @@
         const newMessages = messages.filter((m: ChatMessage) => !existingIds.has(m.id));
         allMessages = [...allMessages, ...newMessages];
         previousThreadId = threadId;
+        // #905a: a reply still being written for this thread is re-attached,
+        // as `loadMessages` does (one shared function).
+        readoptActiveStream(threadId);
       }
 
       // Patch 3 (#2051): Wire consumePendingResult into the nav-complete handler.
@@ -749,6 +802,34 @@
     shouldShowJobSessionBackButton($jobSessionBackTarget, $activeSessionOrigin)
   );
 
+  /**
+   * If StreamManager has an active stream for this thread but this component
+   * has no streaming state (it was recreated, or the session was left and
+   * opened again), re-adopt the stream. Shared by `loadMessages` and the
+   * nav-complete handler (#905a).
+   */
+  function readoptActiveStream(threadId: string): void {
+    if (!streamManager.isStreamingThread(threadId) || isStreaming) return;
+    console.log('[CHAT-PERSIST] Re-adopting active stream for thread:', threadId);
+    const currentBuffer = streamManager.getBuffer(threadId);
+    const placeholderId = `adopted-${Date.now()}`;
+    streamingMessageId = placeholderId;
+    isStreaming = true;
+
+    // Add placeholder with current buffer content
+    allMessages = [...allMessages, {
+      id: placeholderId,
+      thread_id: threadId,
+      role: 'assistant' as const,
+      content: currentBuffer || '',
+      created_at: new Date().toISOString(),
+    }];
+
+    // Re-register callbacks so stream updates go to THIS component
+    const newCallbacks = createStreamCallbacks(threadId, placeholderId);
+    streamManager.reattachCallbacks(threadId, newCallbacks);
+  }
+
   async function loadMessages(threadId: string) {
     const startTime = Date.now();
     console.log('[NAV-DIAG] loadMessages START: threadId=' + threadId + ' at ' + startTime);
@@ -812,29 +893,8 @@
         console.log('[CHAT-UI-DIAG] After freshFiltered assignment: count=' + freshFiltered.length + ', lastMsg=' + (freshFiltered.length > 0 ? freshFiltered[freshFiltered.length - 1].content.substring(0, 50) : 'none'));
       }
 
-      // If StreamManager has an active stream for this thread but we have no
-      // streaming state (component was recreated), re-adopt the stream
-      if (streamManager.isStreamingThread(threadId) && !isStreaming) {
-        console.log('[CHAT-PERSIST] Re-adopting active stream for thread:', threadId);
-        const currentBuffer = streamManager.getBuffer(threadId);
-        const placeholderId = `adopted-${Date.now()}`;
-        streamingMessageId = placeholderId;
-        isStreaming = true;
+      readoptActiveStream(threadId);
 
-        // Add placeholder with current buffer content
-        allMessages = [...allMessages, {
-          id: placeholderId,
-          thread_id: threadId,
-          role: 'assistant' as const,
-          content: currentBuffer || '',
-          created_at: new Date().toISOString(),
-        }];
-
-        // Re-register callbacks so stream updates go to THIS component
-        const newCallbacks = createStreamCallbacks(threadId, placeholderId);
-        streamManager.reattachCallbacks(threadId, newCallbacks);
-      }
-      
       // Seed project greeting for empty threads (#1541)
       await seedProjectGreetingIfNeeded(threadId);
 

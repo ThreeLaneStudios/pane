@@ -5,6 +5,7 @@ import * as api from '$lib/api';
 import type { Session } from '$lib/types';
 import { isVisibleLoadedMessage } from '$lib/services/messageVisibility';
 import { rememberOpenSession, resolveLaunchSession } from '$lib/services/openSession';
+import { sessionStore } from '$lib/stores/sessionStore';
 
 let navigationGeneration = 0;
 
@@ -176,6 +177,9 @@ export async function navigateTo(
     activeSessionProjectId.set(session.project_id ?? null);
     // #899: remember it for the next launch. Job sessions are skipped.
     rememberOpenSession(session);
+    // #905a: the chat reads the open session's record from here, as it does
+    // for a session `openSessionInChat` opens. A kept session writes nothing.
+    sessionStore.setActiveSessionFromSwitch(session);
   } else {
     console.log('[NAV] Keeping the open session:', threadId);
   }
