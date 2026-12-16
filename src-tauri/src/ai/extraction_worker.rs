@@ -1977,6 +1977,24 @@ mod desk_stamp_900_tests {
         project
     }
 
+    /// The pure rule, case by case (tests 6 to 8 at the function level).
+    #[test]
+    fn effective_extraction_project_rule_900() {
+        // A real row project wins; the stamp is ignored.
+        assert_eq!(effective_extraction_project(Some("proj-a"), Some("proj-b")), Some("proj-a".to_string()));
+        assert_eq!(effective_extraction_project(Some("proj-a"), None), Some("proj-a".to_string()));
+        // A Home row with a real stamp takes the stamp, trimmed.
+        assert_eq!(effective_extraction_project(Some("workspace"), Some("proj-b")), Some("proj-b".to_string()));
+        assert_eq!(effective_extraction_project(Some(""), Some(" proj-b ")), Some("proj-b".to_string()));
+        assert_eq!(effective_extraction_project(None, Some("proj-b")), Some("proj-b".to_string()));
+        // No usable stamp: the row value, unchanged.
+        for desk in [None, Some(""), Some("workspace"), Some("  "), Some(" workspace ")] {
+            assert_eq!(effective_extraction_project(Some("workspace"), desk), Some("workspace".to_string()), "{:?}", desk);
+            assert_eq!(effective_extraction_project(Some(""), desk), Some(String::new()), "{:?}", desk);
+            assert_eq!(effective_extraction_project(None, desk), None, "{:?}", desk);
+        }
+    }
+
     /// Test 6: a Home row with a stamp gives the stamped project.
     #[test]
     fn home_row_with_desk_stamp_extracts_into_the_desk_project_900() {
