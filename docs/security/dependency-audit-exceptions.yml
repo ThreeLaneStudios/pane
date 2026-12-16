@@ -78,9 +78,11 @@
     SUID/SGID bits preserved during ZIP extraction (privilege-escalation
     shape).
     Pane's own zip is 9.9.0, which is patched. The flagged copy is zip 4.6.1,
-    pulled in only by tauri-plugin-updater 2.12.0 for Windows targets. Pane
-    has no Windows build, so that code does not ship. No updater release
-    that was checked moves off zip 4. Cargo.lock is not platform-filtered, so
+    pulled in only by tauri-plugin-updater 2.12.0 for Windows targets. Pane's
+    release workflow has no Windows job, so that code does not ship.
+    crates.io lists zip ^9 for tauri-plugin-updater 2.14.1 (read 2026-12-16,
+    not built). Moving the updater to that version is tracked in #1060 and
+    should let this entry be removed. Cargo.lock is not platform-filtered, so
     cargo-audit keeps reporting it. This exception must be fixed, not
     renewed, before any Windows build ships.
   added: 2026-11-10
@@ -93,9 +95,11 @@
     ZipArchive::extract() can create symlinks whose targets resolve outside
     the destination directory.
     Pane's own zip is 9.9.0, which is patched. The flagged copy is zip 4.6.1,
-    pulled in only by tauri-plugin-updater 2.12.0 for Windows targets. Pane
-    has no Windows build, so that code does not ship. No updater release
-    that was checked moves off zip 4. Cargo.lock is not platform-filtered, so
+    pulled in only by tauri-plugin-updater 2.12.0 for Windows targets. Pane's
+    release workflow has no Windows job, so that code does not ship.
+    crates.io lists zip ^9 for tauri-plugin-updater 2.14.1 (read 2026-12-16,
+    not built). Moving the updater to that version is tracked in #1060 and
+    should let this entry be removed. Cargo.lock is not platform-filtered, so
     cargo-audit keeps reporting it. This exception must be fixed, not
     renewed, before any Windows build ships.
   added: 2026-11-10
@@ -108,9 +112,11 @@
     Permissions applied through unconfined symlink targets during
     extraction.
     Pane's own zip is 9.9.0, which is patched. The flagged copy is zip 4.6.1,
-    pulled in only by tauri-plugin-updater 2.12.0 for Windows targets. Pane
-    has no Windows build, so that code does not ship. No updater release
-    that was checked moves off zip 4. Cargo.lock is not platform-filtered, so
+    pulled in only by tauri-plugin-updater 2.12.0 for Windows targets. Pane's
+    release workflow has no Windows job, so that code does not ship.
+    crates.io lists zip ^9 for tauri-plugin-updater 2.14.1 (read 2026-12-16,
+    not built). Moving the updater to that version is tracked in #1060 and
+    should let this entry be removed. Cargo.lock is not platform-filtered, so
     cargo-audit keeps reporting it. This exception must be fixed, not
     renewed, before any Windows build ships.
   added: 2026-11-10
