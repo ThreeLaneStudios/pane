@@ -28,6 +28,7 @@
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
   import ChatPanel from './ChatPanel.svelte';
   import { sessionStore } from '$lib/stores/sessionStore';
+  import { refreshSessionGroups } from '$lib/stores/sessionGroups';
   import { createLockRecheck, resolveBoundAgent, agentRuntimeType } from '$lib/services/sessionReadOnlyCheck';
   import { subscribeConnectionChanges } from '$lib/services/connectionChangeSignal';
   import { jobAwareEmptyStateHint } from '$lib/scheduledPanel';
@@ -1452,6 +1453,8 @@
             m.id === userMessage.id ? { ...m, id: savedUserMsgId } : m
           );
           console.log('[CHAT-PERSIST] User message saved successfully, ID:', savedUserMsgId);
+          // #903: the has-messages flag just flipped, so the grouped list re-fetches (no-op until a screen loads it).
+          void refreshSessionGroups();
         } catch (e) {
           console.error('[CHAT-PERSIST] User save FAILED:', e);
         }

@@ -89,42 +89,62 @@ const groups = derived(
 );
 
 let started = false;
-let scheduled = false;
+let scheduledPromise: Promise<boolean> | null = null;
 let inFlight = false;
 let dirty = false;
 let unsubs: Array<() => void> = [];
 
-async function runFetch(): Promise<void> {
-  if (inFlight) {
+/** True when the last refresh failed. The last good list stays; the next success clears it. */
+const failed = writable(false);
+export const sessionGroupsFailed: Readable<boolean> = { subscribe: failed.subscribe };
+
+let current: Promise<boolean> | null = null;
+
+/** One fetch loop. Resolves true when the last fetch of the loop succeeded. */
+async function runFetch(): Promise<boolean> {
+  if (inFlight && current) {
     dirty = true;
-    return;
+    return current;
   }
   inFlight = true;
-  try {
-    rawItems.set(await listAllSessions());
-  } catch (err: any) {
-    console.error(`[sessionGroups] list_all_sessions failed: ${err?.message ?? err}`);
-  } finally {
-    inFlight = false;
-    if (dirty) {
-      dirty = false;
-      void runFetch();
+  current = (async () => {
+    let ok = true;
+    try {
+      do {
+        dirty = false;
+        try {
+          rawItems.set(await listAllSessions());
+          failed.set(false);
+          ok = true;
+        } catch (err: any) {
+          // Log for the terminal. Only a flag reaches the store, never the text.
+          console.error(`[sessionGroups] list_all_sessions failed: ${err?.message ?? err}`);
+          failed.set(true);
+          ok = false;
+        }
+      } while (dirty);
+    } finally {
+      inFlight = false;
+      current = null;
     }
-  }
+    return ok;
+  })();
+  return current;
 }
 
 /**
  * Ask for a re-fetch. A no-op until the store has been subscribed. Several
- * calls in one tick become one backend call.
+ * calls in one tick become one backend call. Resolves false when the fetch
+ * failed; true otherwise, and true when the store has not started.
  */
-export function refreshSessionGroups(): Promise<void> {
-  if (!started) return Promise.resolve();
-  if (scheduled) return Promise.resolve();
-  scheduled = true;
-  return Promise.resolve().then(() => {
-    scheduled = false;
+export function refreshSessionGroups(): Promise<boolean> {
+  if (!started) return Promise.resolve(true);
+  if (scheduledPromise) return scheduledPromise;
+  scheduledPromise = Promise.resolve().then(() => {
+    scheduledPromise = null;
     return runFetch();
   });
+  return scheduledPromise;
 }
 
 const projectKey = (list: Project[]) => list.map((p) => `${p.id}\u0000${p.name}`).join('\u0001');
@@ -164,7 +184,8 @@ export function resetSessionGroups(): void {
   for (const u of unsubs) u();
   unsubs = [];
   started = false;
-  scheduled = false;
+  scheduledPromise = null;
   dirty = false;
+  failed.set(false);
   rawItems.set([]);
 }
