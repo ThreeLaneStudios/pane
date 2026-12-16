@@ -1989,7 +1989,7 @@ fn pinned_notes_for_context(conn: &rusqlite::Connection, pid: &str, header: &str
             if !pins.is_empty() {
                 out.push_str(header);
                 for (title, file_path, body) in &pins {
-                    // Prefer body over file read — body-first pattern (#2156)
+                    // Prefer body over file read: body-first pattern (#2156)
                     let content = body
                         .as_deref()
                         .filter(|b| !b.trim().is_empty())
