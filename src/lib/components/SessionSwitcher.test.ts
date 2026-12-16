@@ -349,6 +349,30 @@ describe('row menu', () => {
     expect(listCalls()).toBe(before + 1);
   });
 
+  it('a failed rename keeps the old title on the closed line and in the open record, and shows the error', async () => {
+    const open = item({ id: 'o', title: 'Old title' });
+    items = [open];
+    openIt(open);
+    vi.mocked(api.renameSession).mockRejectedValueOnce(new Error('disk full'));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    const row = within(panel).getByText('Old title').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    await fireEvent.click(within(row).getByRole('menuitem', { name: /Rename/ }));
+    const input = within(row).getByLabelText('Rename session') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'Unsaved new name' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(api.renameSession).toHaveBeenCalledWith('o', 'Unsaved new name'));
+    await tick(); await tick();
+    expect(screen.getByText('Could not rename that session.')).toBeTruthy();
+    expect(get(openSessionRecord)?.title).toBe('Old title');
+    expect(screen.getByTestId('ss-trigger').textContent).toContain('Old title');
+    expect(screen.getByTestId('ss-trigger').textContent).not.toContain('Unsaved new name');
+    err.mockRestore();
+  });
+
   it('after a row action in another project, the open session is still the one in the header store', async () => {
     const open = item({ id: 'o', title: 'Open home' });
     const other = item({ id: 'x', title: 'Project row', project_id: 'p1' });
