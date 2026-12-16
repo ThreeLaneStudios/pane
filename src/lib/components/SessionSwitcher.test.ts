@@ -43,6 +43,11 @@ import SessionSwitcher from './SessionSwitcher.svelte';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} } as any;
+  // vitest-setup replaces `window` with a bare stub (dispatchEvent is a no-op there).
+  const win = globalThis.window as any;
+  if (!win.addEventListener) win.addEventListener = globalThis.addEventListener?.bind(globalThis) ?? (() => {});
+  if (!win.removeEventListener) win.removeEventListener = globalThis.removeEventListener?.bind(globalThis) ?? (() => {});
+  if (!win.document) win.document = globalThis.document;
 });
 
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -101,6 +106,7 @@ beforeEach(() => {
   vi.mocked(api.listRuntimeConnections).mockResolvedValue([
     { runtime_type: 'openrouter', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] } as any,
   ]);
+  vi.mocked(openSessionInChat).mockImplementation(async (s: Session) => { calls.push(`open:${s.id}`); });
   vi.mocked(api.switchSession).mockImplementation(async (id: string) => {
     calls.push(`switch:${id}`);
     const found = items.find((i) => i.id === id);
@@ -211,6 +217,7 @@ describe('the open list', () => {
     await fireEvent.click(within(home).getByRole('button', { name: /Hidden \(1\)/ }));
     expect(within(home).getByText('Recovered one')).toBeTruthy();
     const proj1 = within(panel).getByRole('group', { name: 'Pane Marketing' });
+    await fireEvent.click(within(proj1).getByRole('button', { name: /Pane Marketing/ }));
     expect(within(proj1).queryByText('Recovered one')).toBeNull();
     await fireEvent.click(within(proj1).getByRole('button', { name: /Hidden \(1\)/ }));
     expect(within(proj1).getByText('Hidden in project')).toBeTruthy();
@@ -338,6 +345,7 @@ describe('row menu', () => {
     await fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => expect(api.renameSession).toHaveBeenCalledWith('c', 'Row C renamed'));
     await tick(); await tick();
+    expect(api.switchSession).not.toHaveBeenCalled(); // Enter in the rename box must not also pick the row
     expect(listCalls()).toBe(before + 1);
   });
 
@@ -443,6 +451,7 @@ describe('new session', () => {
   it('from a Home session creates in Home and opens the result', async () => {
     const created = item({ id: 'new1', title: '' }) as unknown as Session;
     vi.mocked(api.createSession).mockResolvedValue(created);
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(created);
     await startNew(item({ id: 'o', title: 'Open' }));
     await fireEvent.click(screen.getByTestId('ns-start-btn'));
     await waitFor(() => expect(openSessionInChat).toHaveBeenCalled());
@@ -500,7 +509,7 @@ describe('crew chip', () => {
     openIt(o);
     vi.mocked(api.updateSessionCrew).mockResolvedValue({ ...o, crew_agent_ids: '["ag2"]' } as unknown as Session);
     await mount();
-    const btn = await screen.findByTestId('ss-crew-btn');
+    const btn = await screen.findByTestId('ss-crew-add-btn');
     await fireEvent.click(btn);
     expect(screen.getByText(/Applies to the next job/)).toBeTruthy();
     await fireEvent.click(screen.getByText('Quill Second'));
@@ -606,7 +615,7 @@ describe('keyboard and roles', () => {
     const search = within(panel).getByRole('searchbox');
     await waitFor(() => expect(document.activeElement).toBe(search));
     await fireEvent.keyDown(panel, { key: 'ArrowDown' });
-    const focusables = () => Array.from(panel.querySelectorAll<HTMLElement>('[data-ss-nav]'));
+    const focusables = () => Array.from(panel.querySelectorAll<HTMLElement>('[data-ss-nav], .session-row'));
     expect(focusables().length).toBeGreaterThan(2);
     expect(document.activeElement).toBe(focusables()[1]);
     // Move down to the "Second one" row and press Enter.
@@ -650,6 +659,23 @@ describe('keyboard and roles', () => {
     // Escape inside the rename input cancels the rename and leaves the panel open.
     await fireEvent.keyDown(input, { key: 'Escape' });
     expect(screen.getByTestId('ss-panel')).toBeTruthy();
+  });
+
+  it('Enter on a row\'s options button does not also pick the row', async () => {
+    const open = item({ id: 'o', title: 'Open one' });
+    const b = item({ id: 'b', title: 'Other row' });
+    items = [open, b];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const row = within(screen.getByTestId('ss-panel')).getByText('Other row').closest('.session-row') as HTMLElement;
+    const opts = within(row).getByRole('button', { name: 'Session options' });
+    await fireEvent.keyDown(opts, { key: 'Enter' });
+    await fireEvent.keyDown(opts, { key: ' ' });
+    expect(api.switchSession).not.toHaveBeenCalled();
+    // Enter on the row itself still picks it.
+    await fireEvent.keyDown(row, { key: 'Enter' });
+    await waitFor(() => expect(api.switchSession).toHaveBeenCalledWith('b'));
   });
 
   it('every control has an accessible name', async () => {

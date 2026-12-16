@@ -10,11 +10,13 @@
   import { resolveSaveMemoryProject } from '$lib/utils/deskStamp';
   import SessionDropdownHeader from '$lib/components/SessionDropdownHeader.svelte';
   import ReadOnlySessionNotice from '$lib/components/ReadOnlySessionNotice.svelte';
+  import SessionSwitcher from '$lib/components/SessionSwitcher.svelte';
+  import { createSessionInGroup } from '$lib/services/createSessionInGroup';
   import ConsentCard from '$lib/components/ConsentCard.svelte';
   import JobReceipt from '$lib/components/JobReceipt.svelte';
   import { receiptAnchor } from '$lib/jobReceipt';
   import { formatModelName } from '$lib/utils/modelNames';
-  import { FRESH_SESSION_HINT, FRESH_SESSION_HINT_HOME, sessionStore } from '$lib/stores/sessionStore';
+  import { FRESH_SESSION_HINT, FRESH_SESSION_HINT_HOME } from '$lib/stores/sessionStore';
   import { isSystemNoiseMessage } from '$lib/services/messageVisibility';
   import { renderMarkdown } from '$lib/utils/markdown';
   import { getAgents } from '$lib/api';
@@ -337,7 +339,8 @@
       const agents = await getAgents();
       const defaultAgent = agents.find(a => a.is_default) ?? agents[0];
       if (!defaultAgent) return;
-      await sessionStore.createSession(projectId === '__global__' ? 'workspace' : projectId, defaultAgent.id);
+      // #905b: the one create-and-open function, so the chat follows the new session.
+      await createSessionInGroup(projectId === '__global__' ? 'workspace' : projectId, defaultAgent.id);
     } catch (e) {
       console.error('[ChatPanel] failed to start new session from read-only notice:', e);
     }
@@ -1093,6 +1096,18 @@
     />
   {/if}
 
+  {#if onClose && !showHeader}
+    <!-- TEMPORARY fold button (#905b, Matt's ruling on #905). The old header's
+         fold button is the only other one, and it is gone with the header in
+         905c, so this stands in until the final layout (#925) replaces it with
+         the chat's own fold control. Remove it in #925. -->
+    <div class="fold-row">
+      <button type="button" class="fold-btn" onclick={onClose} aria-label="Fold the chat" title="Fold the chat">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9,18 15,12 9,6"></polyline></svg>
+      </button>
+    </div>
+  {/if}
+
   {#if reconnectIndicator}
     <!-- §22C.12.4: Passive reconnect indicator — does NOT block input (#945) -->
     <div class="reconnect-indicator" role="status" aria-live="polite">
@@ -1447,6 +1462,15 @@
     />
   {/if}
 
+  {#if onSessionSwitch}
+    <!-- #905b: the session switcher, above the composer row, and mounted when
+         the composer is read-only too, or a locked session could not be left.
+         `onSessionSwitch` is passed only by the real chat (ChatSidebar), not by
+         the onboarding workshop chat, which has no sessions. The switcher opens
+         sessions itself; 905c replaces this gate when that prop is deleted. -->
+    <SessionSwitcher />
+  {/if}
+
   <div class="input-area">
     {#if readOnlyState}
       <div class="input-area--off">
@@ -1606,6 +1630,27 @@
     flex-direction: column;
     flex-shrink: 0;
   }
+
+  .fold-row {
+    display: flex;
+    justify-content: flex-end;
+    flex-shrink: 0;
+    padding: 6px 8px 0;
+  }
+  .fold-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--fg-3, rgba(255, 255, 255, 0.5));
+    cursor: pointer;
+  }
+  .fold-btn:hover { color: var(--fg-1, #e0e0e0); background: rgba(255, 255, 255, 0.06); }
+  .fold-btn:focus-visible { outline: 2px solid var(--accent, #00e4e4); outline-offset: 1px; }
 
   /* §395 PR7: Old chat header styles removed — replaced by SessionDropdownHeader.
      (.chat-header / .chat-title / .chat-header-actions / reset-thread button / .header-subtitle) */

@@ -30,6 +30,11 @@ import ChatPanel from './ChatPanel.svelte';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} } as any;
+  // vitest-setup replaces `window` with a bare stub (dispatchEvent is a no-op there).
+  const win = globalThis.window as any;
+  if (!win.addEventListener) win.addEventListener = globalThis.addEventListener?.bind(globalThis) ?? (() => {});
+  if (!win.removeEventListener) win.removeEventListener = globalThis.removeEventListener?.bind(globalThis) ?? (() => {});
+  if (!win.document) win.document = globalThis.document;
 });
 beforeEach(() => vi.clearAllMocks());
 
