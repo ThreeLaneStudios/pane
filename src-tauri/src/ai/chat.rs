@@ -17068,20 +17068,93 @@ pub fn list_sessions(
 }
 
 
-/// #902 (stub, red-first): replaced by the real query in the next commit.
+/// #902: one row of `list_all_sessions`: today's `Session` JSON plus one flat
+/// boolean. `Session` itself is unchanged.
 #[derive(Debug, Serialize, Clone)]
 pub struct SessionListItem {
     #[serde(flatten)]
     pub session: Session,
+    /// True when the session holds any conversation row (user or assistant;
+    /// not synthetic, not continued, not a consent card) except the app's own
+    /// greeting. A session where an agent wrote first IS true.
     pub has_messages: bool,
 }
 
-/// #902 (stub, red-first).
-pub const GREETING_ID_PREFIXES: [&str; 2] = ["", ""];
+/// #902: id prefixes of the app's own greeting rows (Home with no provider,
+/// Home greeting, project greeting). The frontend writes them through
+/// `newGreetingId` in `src/lib/constants.ts`; the parity test
+/// `greeting_id_prefixes_match_the_frontend_constants` ties the two together,
+/// and the has-messages SQL below is built from this list, never typed twice.
+pub const GREETING_ID_PREFIXES: [&str; 2] = ["greeting-", "project-greeting-"];
 
+/// Builds the `has_messages` EXISTS probe from `GREETING_ID_PREFIXES`.
+fn has_messages_sql() -> String {
+    let not_greeting: String = GREETING_ID_PREFIXES
+        .iter()
+        .map(|p| format!(" AND m.id NOT LIKE '{}%'", p))
+        .collect();
+    format!(
+        "EXISTS (SELECT 1 FROM chat_messages_local m \
+         WHERE m.thread_id = s.id AND m.role IN ('user','assistant') \
+         AND m.synthetic = 0 AND m.continued = 0 AND m.consent_request_id IS NULL{})",
+        not_greeting
+    )
+}
+
+/// #902 (ADR-0072, §42.8): every non-job session across Home, recovered, and
+/// every existing project, hidden or not, newest-opened first. Sessions of a
+/// deleted project and workshop-scope rows are left out. `list_sessions` is
+/// unchanged and stays the one-project read.
 #[tauri::command]
-pub fn list_all_sessions(_db: State<'_, DbState>) -> Result<Vec<SessionListItem>, String> {
-    Ok(Vec::new())
+pub fn list_all_sessions(db: State<'_, DbState>) -> Result<Vec<SessionListItem>, String> {
+    eprintln!("[list_all_sessions] called");
+    let conn =
+        db.0.lock()
+            .map_err(|e| format!("list_all_sessions lock: {}", e))?;
+
+    let columns = SESSION_SELECT_COLUMNS
+        .split(", ")
+        .map(|c| format!("s.{}", c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!(
+        "SELECT {}, {} AS has_messages FROM chat_sessions s \
+         WHERE s.origin NOT IN ('spawn', 'schedule') \
+         AND (s.project_id IN ('workspace', '__recovered__') \
+              OR EXISTS (SELECT 1 FROM projects p WHERE p.id = s.project_id)) \
+         ORDER BY s.last_active_at DESC",
+        columns,
+        has_messages_sql()
+    );
+
+    let mut stmt = conn
+        .prepare(&query)
+        .map_err(|e| format!("list_all_sessions prepare: {}", e))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(SessionListItem {
+                session: session_from_row(row)?,
+                has_messages: row.get::<_, i64>(10)? != 0,
+            })
+        })
+        .map_err(|e| format!("list_all_sessions query: {}", e))?;
+
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(|e| format!("list_all_sessions row: {}", e))?);
+    }
+    drop(stmt);
+
+    // ADR-0062 D3.4 self-heal, same as `list_sessions`.
+    for item in items.iter_mut() {
+        if item.session.agent_id.is_none() {
+            item.session.agent_id =
+                crate::agents::resolve_and_selfheal_session_agent(&conn, &item.session.id)?;
+        }
+    }
+
+    eprintln!("[list_all_sessions] Returning {} sessions", items.len());
+    Ok(items)
 }
 
 
@@ -25617,7 +25690,7 @@ mod tests_902_list_all_sessions {
         let card_id: Option<String> = if card {
             let rid = format!("req-{}", id);
             conn.execute(
-                "INSERT INTO connection_consent_requests (id, connection_id, job_id, reason) VALUES (?1, NULL, 'j', 'jobs_may_act_off')",
+                "INSERT INTO connection_consent_requests (id, connection_id, job_id, run_id, reason) VALUES (?1, NULL, 'j', 'r', 'jobs_may_act_off')",
                 rusqlite::params![&rid],
             ).expect("seed consent request");
             Some(rid)

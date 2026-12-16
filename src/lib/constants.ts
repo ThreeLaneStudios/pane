@@ -59,3 +59,25 @@ export const WORKSHOP_SESSION_SCOPE_ID = '__workshop_session__';
  * hardcoding their own string.
  */
 export const DEFAULT_CAPTAIN_LABEL = 'DEFAULT CAPTAIN';
+
+/**
+ * #902: the app's own greeting rows are the only assistant rows the backend's
+ * `list_all_sessions` `has_messages` rule ignores, and it recognises them by
+ * id prefix. These two prefixes mirror `GREETING_ID_PREFIXES` in
+ * `src-tauri/src/ai/chat.rs` (a Rust test reads this file and fails if they
+ * drift). Every greeting writer must build its id with `newGreetingId`; a
+ * vitest source-scan fails on any inline greeting id.
+ */
+export const GREETING_ID_PREFIX = 'greeting-';
+export const PROJECT_GREETING_ID_PREFIX = 'project-greeting-';
+
+/** Greeting id for a Home greeting (`'home'`) or a project greeting (`'project'`). */
+export function newGreetingId(kind: 'home' | 'project'): string {
+  const prefix = kind === 'project' ? PROJECT_GREETING_ID_PREFIX : GREETING_ID_PREFIX;
+  return `${prefix}${Date.now()}`;
+}
+
+/** True when `id` was built by `newGreetingId`. */
+export function isGreetingId(id: string): boolean {
+  return id.startsWith(GREETING_ID_PREFIX) || id.startsWith(PROJECT_GREETING_ID_PREFIX);
+}
