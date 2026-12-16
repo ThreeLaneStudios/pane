@@ -24,6 +24,13 @@ import { setupHomeView } from './home-fixtures';
  * replaced — see docs/spec/ui-layout.md's "Hover-expand is the wide
  * state, overlaid, not pushed" subsection.
  *
+ * Note, Dec 16, 2026 (#905, Kitteh's finding on PR #1073): the sidebar rule
+ * above stands for every SIDEBAR test. The "#905b composer row" tests lower
+ * in this file are bounding-box tests of the composer box only, not the
+ * sidebar. They were added in #905 because jsdom has no layout engine, and
+ * they live here because this is the one spec the real-engine CI job runs; a
+ * new spec file would need a workflow change.
+ *
  * WebKit specifically, not Chromium — Tauri on macOS is WKWebView,
  * same reasoning as this directory's other WebKit-only specs.
  *
@@ -63,10 +70,16 @@ const MOCK_PROJECTS = [
   { id: 'proj_2', name: 'Personal Journal', category: 'Personal', is_favorite: true, parent_id: null, sort_order: 1, created_at: now, updated_at: now },
 ];
 
+// #1074: the six toHaveScreenshot tests below (narrow, medium, wide, each at
+// rest and on hover) are skipped for the one chat, one Desk milestone by
+// Matt's ruling of Dec 16, 2026: Home's layout changes all milestone, so new
+// screenshots are taken once, when the new UI is done. The baselines are stale
+// from PR #1073 and are left as they are on purpose. Switch these back on
+// under #1074 (regenerate on macos-latest, remove the skips).
 for (const [band, viewport] of Object.entries(VIEWPORTS)) {
   test.describe(`#3190 C65 final — sidebar overlay visual (${band}, ${viewport.width}px)`, () => {
     test(`${band} at rest`, async ({ page }) => {
-      test.skip(true, 'skipped for the milestone');
+      test.skip(true, '#1074: skipped for the one chat, one Desk milestone by Matt\'s ruling of Dec 16, 2026; baselines are stale from PR #1073; switch back on under #1074');
       await page.setViewportSize(viewport);
       await setupHomeView(page, { projects: MOCK_PROJECTS });
       await page.waitForSelector('.sidebar', { timeout: 10000 });
@@ -80,7 +93,7 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
     });
 
     test(`${band} on hover`, async ({ page }) => {
-      test.skip(true, 'skipped for the milestone');
+      test.skip(true, '#1074: skipped for the one chat, one Desk milestone by Matt\'s ruling of Dec 16, 2026; baselines are stale from PR #1073; switch back on under #1074');
       await page.setViewportSize(viewport);
       await setupHomeView(page, { projects: MOCK_PROJECTS });
       await page.waitForSelector('.sidebar', { timeout: 10000 });

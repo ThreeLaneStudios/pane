@@ -13,7 +13,9 @@ import { resolve } from 'node:path';
 const SPEC = resolve(__dirname, '../../tests/e2e/c65-sidebar-overlay-visual.spec.ts');
 
 function screenshotSection(src: string): string {
-  const start = src.indexOf('test.describe(`#3190 C65 final');
+  // Start at the comment block above the loop, so the comment is in scope.
+  const marker = src.indexOf('test.describe(`#3190 C65 final');
+  const start = marker < 0 ? -1 : src.lastIndexOf('\n\n', marker);
   const end = src.indexOf('#905 piece 905b');
   expect(start, 'screenshot describe block not found').toBeGreaterThan(-1);
   expect(end, '#905b marker not found').toBeGreaterThan(start);
