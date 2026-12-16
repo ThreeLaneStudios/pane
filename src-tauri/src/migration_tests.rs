@@ -3653,4 +3653,155 @@ mod tests {
             std::env::remove_var("PANE_TEST_DB");
         }
     }
+
+    // ─── #900 (§42.10) v102: the Desk stamp on the chat message row ─────────
+    //
+    // v102 adds one nullable TEXT column to `chat_messages_local`,
+    // `desk_project_id`: the project that was on the Desk when a Home message
+    // was sent. No backfill: every old row keeps NULL, which means "no
+    // project" (agent memory), as today. The table is per-device (not in
+    // `CRR_TABLES`). It is never written to the row's own `project_id`.
+
+    /// A real v101 database: a fresh install with `desk_project_id` taken off
+    /// `chat_messages_local`, stamped "101", holding one old Home row.
+    fn make_v101_chat_db_900() -> Connection {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        if column_exists(&conn, "chat_messages_local", "desk_project_id") {
+            conn.execute_batch("ALTER TABLE chat_messages_local DROP COLUMN desk_project_id;")
+                .expect("take the v102 column off to make a v101 table");
+        }
+        conn.execute("UPDATE ai_settings SET value = '101' WHERE key = 'schema_version'", [])
+            .expect("stamp v101");
+        assert!(!column_exists(&conn, "chat_messages_local", "desk_project_id"), "the v101 table has no desk_project_id");
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at)
+             VALUES ('old-home', 'workspace', 'sess-old-900', 'user', 'made-up old home text', '2026-12-10 09:00:00')",
+            [],
+        )
+        .expect("seed an old Home row");
+        conn
+    }
+
+    /// Test 1: a fresh install has `desk_project_id` as nullable TEXT, the
+    /// last column of `chat_messages_local`.
+    #[test]
+    fn test_fresh_install_v102_has_desk_project_id_last_900() {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        let cols = chat_columns_810(&conn);
+        let last = cols.last().expect("chat_messages_local has columns");
+        assert_eq!(last.0, "desk_project_id", "desk_project_id must be the last column: {:?}", cols);
+        assert_eq!((last.1.as_str(), last.2, last.3), ("TEXT", 0, 0), "desk_project_id is nullable TEXT, not a key");
+    }
+
+    /// Test 2: the v101 to v102 arm adds the column, leaves the old row NULL,
+    /// stamps the version, and a second run is a no-op.
+    #[test]
+    fn test_v101_to_v102_adds_desk_project_id_and_leaves_old_rows_null_900() {
+        let conn = make_v101_chat_db_900();
+        crate::migrations::run_migrations(&conn).expect("v101 to v102 migration should succeed");
+
+        assert_eq!(get_schema_version(&conn), Some(crate::migrations::SCHEMA_VERSION.to_string()));
+        assert_eq!(crate::migrations::SCHEMA_VERSION, "102");
+        assert!(column_exists(&conn, "chat_messages_local", "desk_project_id"), "v102 must add desk_project_id");
+        let (content, own, desk): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT content, project_id, desk_project_id FROM chat_messages_local WHERE id = 'old-home'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("the old row must survive");
+        assert_eq!(content, "made-up old home text");
+        assert_eq!(own, "workspace", "the row's own project is untouched");
+        assert_eq!(desk, None, "an old row is not backfilled");
+        assert_eq!(chat_trigger_names_1002(&conn), CHAT_FTS_TRIGGERS_1002.to_vec(), "the v101 triggers stay");
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must still match the table");
+
+        crate::migrations::run_migrations(&conn).expect("second run at v102 should be idempotent");
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM chat_messages_local", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(get_schema_version(&conn), Some("102".to_string()));
+    }
+
+    /// Test 3: the v101 to v102 arm and a fresh install give the same column
+    /// list for `chat_messages_local`, in order.
+    #[test]
+    fn test_v102_chat_messages_fresh_install_parity_900() {
+        let fresh = setup_test_db();
+        crate::migrations::run_migrations(&fresh).expect("fresh install should succeed");
+        let migrated = make_v101_chat_db_900();
+        crate::migrations::run_migrations(&migrated).expect("v101 to v102 migration should succeed");
+        assert!(
+            chat_columns_810(&fresh).iter().any(|c| c.0 == "desk_project_id"),
+            "both paths must have the column, not just agree with each other"
+        );
+        assert_eq!(chat_columns_810(&migrated), chat_columns_810(&fresh), "column list must match, in order");
+    }
+
+    /// PIN P2: the stamp lives on the message row only. `extraction_queue`
+    /// gets no `desk_project_id` column.
+    #[test]
+    fn pin_p2_extraction_queue_has_no_desk_project_id_900() {
+        let conn = setup_test_db();
+        crate::migrations::run_migrations(&conn).expect("fresh install should succeed");
+        assert!(table_exists(&conn, "extraction_queue"));
+        assert!(!column_exists(&conn, "extraction_queue", "desk_project_id"), "no extraction_queue column for the stamp");
+    }
+
+    /// Test 4: the REAL `tests/fixtures/upgrade-from-v101.db` fixture (built
+    /// by `scripts/build-v101-fixture.sh`, verified by
+    /// `scripts/verify-upgrade-fixture.sh`), not an in-memory downgrade.
+    #[test]
+    #[serial_test::serial(pane_test_root, keychain_override)]
+    fn test_upgrade_from_v101_fixture_migrates_cleanly_to_v102_900() {
+        use std::path::PathBuf;
+        use tempfile::TempDir;
+
+        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/upgrade-from-v101.db");
+        assert!(fixture_path.exists(), "upgrade-from-v101.db fixture not found at {:?}; see scripts/build-v101-fixture.sh", fixture_path);
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let scratch_path = temp_dir.path().join("scratch-upgrade-v101.db");
+        std::fs::copy(&fixture_path, &scratch_path).expect("copy fixture to scratch path");
+        unsafe {
+            std::env::set_var("PANE_TEST_MODE", "1");
+            std::env::set_var("PANE_TEST_DB", scratch_path.to_str().unwrap());
+            std::env::set_var("PANE_TEST_ROOT", temp_dir.path());
+        }
+        let _kc = crate::keychain::test_support::KeychainGuard::set();
+
+        let conn = rusqlite::Connection::open(&scratch_path).expect("open fixture db");
+        let version_before: String = conn
+            .query_row("SELECT value FROM ai_settings WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_before, "101", "fixture must be stamped at v101 before migration");
+        assert!(!column_exists(&conn, "chat_messages_local", "desk_project_id"), "a v101 fixture has no desk_project_id");
+        assert_eq!(chat_trigger_names_1002(&conn), CHAT_FTS_TRIGGERS_1002.to_vec(), "a v101 fixture has the chat_fts triggers");
+        let notes_before: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        let rows_before = chat_rows_1002(&conn);
+        assert!(!rows_before.is_empty(), "the fixture holds chat rows");
+
+        let result = crate::migrations::run_migrations(&conn);
+        assert!(result.is_ok(), "v101 to {} migration on the real fixture must succeed: {:?}", crate::migrations::SCHEMA_VERSION, result);
+
+        let version_after: String = conn
+            .query_row("SELECT value FROM ai_settings WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_after, crate::migrations::SCHEMA_VERSION);
+        assert!(column_exists(&conn, "chat_messages_local", "desk_project_id"));
+        let stamped: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_messages_local WHERE desk_project_id IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stamped, 0, "no existing row is given a stamp");
+        assert_eq!(chat_rows_1002(&conn), rows_before, "no chat row is rewritten or lost");
+        chat_fts_integrity_ok_1002(&conn).expect("chat_fts must match chat_messages_local after the upgrade");
+        let notes_after: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes_after, notes_before, "pre-existing notes must survive the v101 to v102 migration untouched");
+
+        unsafe {
+            std::env::remove_var("PANE_TEST_MODE");
+            std::env::remove_var("PANE_TEST_DB");
+        }
+    }
 }

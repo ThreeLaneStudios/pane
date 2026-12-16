@@ -1926,3 +1926,140 @@ mod extraction_tests {
         assert_eq!(count, 1, "a schedule-session (origin='schedule') message must still be queued — only 'spawn' is excluded");
     }
 }
+
+// #900 (§42.10): the Desk stamp. A Home row's facts take the project that was
+// on the Desk when the message was sent (`chat_messages_local.desk_project_id`).
+// A project row's facts never use the stamp. With no usable stamp the result
+// is today's row value. These tests run on the real migrated schema.
+#[cfg(test)]
+mod desk_stamp_900_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    const DESK: &str = "proj-desk-900";
+
+    fn migrated_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        conn.execute("INSERT INTO projects (id, name) VALUES (?1, 'Desk Project')", [DESK])
+            .expect("seed the Desk project");
+        conn.execute("INSERT INTO projects (id, name) VALUES ('proj-a-900', 'Project A')", [])
+            .expect("seed project A");
+        conn
+    }
+
+    fn seed_pair(conn: &Connection, row_project: &str, desk: Option<&str>) -> ExtractionJob {
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, desk_project_id)
+             VALUES ('user-900', ?1, 'thread-900', 'user', 'made-up user words', ?2)",
+            rusqlite::params![row_project, desk],
+        )
+        .expect("seed user row");
+        conn.execute(
+            "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, desk_project_id)
+             VALUES ('asst-900', ?1, 'thread-900', 'assistant', 'made-up reply', ?2)",
+            rusqlite::params![row_project, desk],
+        )
+        .expect("seed assistant row");
+        ExtractionJob {
+            id: 1,
+            thread_id: "thread-900".to_string(),
+            message_id: "asst-900".to_string(),
+            user_message_id: Some("user-900".to_string()),
+            attempts: 0,
+        }
+    }
+
+    fn project_for(row_project: &str, desk: Option<&str>) -> Option<String> {
+        let conn = migrated_db();
+        let job = seed_pair(&conn, row_project, desk);
+        let (_u, _a, project, _w) = load_extraction_pair(&conn, &job).expect("load_extraction_pair");
+        project
+    }
+
+    /// Test 6: a Home row with a stamp gives the stamped project.
+    #[test]
+    fn home_row_with_desk_stamp_extracts_into_the_desk_project_900() {
+        assert_eq!(project_for("workspace", Some(DESK)), Some(DESK.to_string()));
+        assert_eq!(project_for("", Some(DESK)), Some(DESK.to_string()), "'' is Home too");
+        assert_eq!(project_for("workspace", Some("  proj-desk-900  ")), Some(DESK.to_string()), "the stamp is trimmed");
+    }
+
+    /// Test 7: a project row keeps its own project; the stamp is ignored.
+    #[test]
+    fn project_row_ignores_the_desk_stamp_900() {
+        assert_eq!(project_for("proj-a-900", Some(DESK)), Some("proj-a-900".to_string()));
+        assert_eq!(project_for("proj-a-900", None), Some("proj-a-900".to_string()));
+    }
+
+    /// Test 8: a Home row with no usable stamp gives today's row value. A
+    /// stamp of `'workspace'`, `''`, or blank counts as none.
+    #[test]
+    fn home_row_without_a_usable_stamp_is_unchanged_900() {
+        for desk in [None, Some(""), Some("workspace"), Some("   ")] {
+            assert_eq!(project_for("workspace", desk), Some("workspace".to_string()), "stamp {:?}", desk);
+            assert_eq!(project_for("", desk), Some(String::new()), "stamp {:?}", desk);
+        }
+    }
+
+    /// Extra test (Kitteh's risk note): a Home row stamped with an id that
+    /// names no project. The router finds no Memory note for a missing
+    /// project and marks the fact routed without writing it
+    /// (`memory_router.rs`, `get_project_memory_path` returns `Ok(None)`), so
+    /// the fact would be lost. The worker falls back to the row's own
+    /// project, which is today's behaviour (agent memory).
+    #[test]
+    fn home_row_stamped_with_a_missing_project_falls_back_to_the_row_900() {
+        assert_eq!(project_for("workspace", Some("proj-deleted-900")), Some("workspace".to_string()));
+    }
+
+    /// Test 9: end to end through the worker's input and the real extraction
+    /// call. A Home row stamped with the Desk project gives facts whose
+    /// project is the Desk project. That project is what the worker writes
+    /// to `ai_memory.project_id`, which is what the router reads. A personal
+    /// fact still has no project.
+    #[tokio::test]
+    async fn home_row_stamp_reaches_the_extracted_facts_900() {
+        let conn = migrated_db();
+        let job = seed_pair(&conn, "workspace", Some(DESK));
+        let (user, assistant, project, used_web) = load_extraction_pair(&conn, &job).expect("load_extraction_pair");
+        assert_eq!(project.as_deref(), Some(DESK));
+
+        let facts = r#"[{"fact":"The made-up launch is on Friday","category":"fact","confidence":5,"is_personal":false,"attribution":"user","source":"user","scope":"durable"},{"fact":"The user is a made-up gardener","category":"identity","confidence":5,"is_personal":true,"attribution":"user","source":"user","scope":"durable"}]"#;
+        let body = serde_json::json!({
+            "model": "test-model",
+            "message": { "role": "assistant", "content": facts },
+            "done": true
+        })
+        .to_string();
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .create_async()
+            .await;
+
+        let entries = ai_extract_memory_with_db(
+            user,
+            assistant,
+            project,
+            Some(job.message_id.clone()),
+            "ollama".to_string(),
+            "test-model".to_string(),
+            String::new(),
+            Some(server.url()),
+            None,
+            used_web,
+            None,
+        )
+        .await
+        .expect("extraction against the mock");
+
+        let fact = entries.iter().find(|e| e.category == "fact").expect("the fact");
+        assert_eq!(fact.project_id.as_deref(), Some(DESK), "a Home fact files under the Desk project");
+        let identity = entries.iter().find(|e| e.category == "identity").expect("the identity fact");
+        assert_eq!(identity.project_id, None, "a personal fact keeps no project");
+    }
+}
