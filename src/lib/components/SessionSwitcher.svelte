@@ -394,7 +394,7 @@
       {/if}
     {/if}
 
-    <button type="button" class="ss-new ss-new--line" data-testid="ss-new-line" onclick={startNew}>+<span class="ss-new-text"> New session</span></button>
+    <button type="button" class="ss-new ss-new--line" data-testid="ss-new-line" onclick={startNew}>+{" "}<span class="ss-new-text">New session</span></button>
   </div>
 
   {#if errorMsg}

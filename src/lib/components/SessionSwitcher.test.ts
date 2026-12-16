@@ -515,6 +515,26 @@ describe('new session', () => {
     err.mockRestore();
   });
 
+  it('the line button keeps its full text for screen readers when it compacts to a plus', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    const btn = screen.getByTestId('ss-new-line');
+    expect(btn.textContent).toBe('+ New session');
+    expect(screen.getByRole('button', { name: '+ New session' })).toBe(btn);
+    // The compact "+" hides the words by clipping them, never by removing them.
+    const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
+    expect(src).toMatch(/@container composer \(max-width: \d+px\)[\s\S]*?\.ss-new--line \.ss-new-text[\s\S]*?clip-path: inset\(50%\)/);
+    expect(src).not.toMatch(/\.ss-new-text\s*\{[^}]*display:\s*none/);
+  });
+
+  it('the trigger has a minimum width so the label cannot collapse to a bare caret', () => {
+    const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
+    expect(src).toMatch(/\.ss-trigger \{[^}]*min-width: var\(--ss-trigger-min, \d+px\)/);
+    expect(src).toMatch(/\.ss-name \{[^}]*text-overflow: ellipsis/);
+  });
+
   it('the panel also has a + New session button', async () => {
     const o = item({ id: 'o', title: 'Open' });
     items = [o];

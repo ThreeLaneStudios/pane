@@ -10,6 +10,8 @@
  * change them.
  */
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 
 vi.mock('@tauri-apps/plugin-shell', () => ({ open: vi.fn() }));
@@ -162,5 +164,25 @@ describe('kept as it works today', () => {
     expect(screen.queryByTestId('attach-file-picker-btn')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Send message' })).toBeNull();
     expect(screen.getByText(/Composer disabled while Zed is deactivated/)).toBeTruthy();
+  });
+});
+
+describe('narrow composer rules (real layout is checked in the Playwright spec)', () => {
+  it('the composer box is the named container the row rules key off', () => {
+    const src = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
+    expect(src).toMatch(/\.composer-box \{[^}]*container-type: inline-size;[^}]*container-name: composer;/);
+    expect(src).toMatch(/@container composer \(max-width: \d+px\)/);
+  });
+
+  it('Send keeps its accessible name and its click when the label is clipped', async () => {
+    const onSendMessage = vi.fn();
+    render(ChatPanel, baseProps({ onSendMessage }));
+    await waitFor(() => expect(screen.getByTestId('ss-trigger')).toBeTruthy());
+    const ta = document.querySelector('textarea.message-input') as HTMLTextAreaElement;
+    await fireEvent.input(ta, { target: { value: 'hello' } });
+    const send = screen.getByRole('button', { name: 'Send message' });
+    expect(send.querySelector('.composer-btn-label')?.textContent).toBe('Send');
+    await fireEvent.click(send);
+    expect(onSendMessage).toHaveBeenCalled();
   });
 });
