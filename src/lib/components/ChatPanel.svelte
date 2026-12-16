@@ -1082,7 +1082,7 @@
     <!-- §395 PR7: SessionDropdownHeader replaces the old .chat-header div.
          onClose is threaded through so the collapse button still works. -->
     <SessionDropdownHeader
-      projectId={projectId || '__global__'}
+      projectId={!projectId || projectId === '__global__' ? 'workspace' : projectId}
       projectName={headerTitle}
       {onClose}
       {onSessionSwitch}
