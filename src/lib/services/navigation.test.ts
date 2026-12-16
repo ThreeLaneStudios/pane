@@ -15,6 +15,7 @@ import { get } from 'svelte/store';
 import { canvasState } from '$lib/stores/canvas';
 import { projects, activeChatThreadId, activeSessionOrigin, activeSessionProjectId } from '$lib/stores/app';
 import * as api from '$lib/api';
+import { sessionStore } from '$lib/stores/sessionStore';
 
 // ── Mock $lib/api ─────────────────────────────────────────────────────────────
 vi.mock('$lib/api', () => ({
@@ -545,5 +546,42 @@ describe('navigateTo: remembering the open session (#899, T7)', () => {
 
     await navigateTo({ view: 'home' });
     expect(JSON.parse(localStorage.getItem('pane-open-session')!)).toEqual({ id: 'thread-home-active', projectId: 'workspace' });
+  });
+});
+
+// #905a (part of #799): the launch branch also puts the session it opens in
+// `sessionStore.activeSession`, so the chat has the open session's record.
+describe('navigateTo: the launch writes the session store (#905a)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    vi.mocked(api.getActiveSession).mockResolvedValue(homeActive());
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    vi.mocked(api.getChatMessages).mockResolvedValue([]);
+    vi.mocked(api.setViewingSession).mockResolvedValue(undefined);
+    seedProjects();
+    sessionStore.reset();
+  });
+
+  it('10: a launch writes the session it opens to sessionStore.activeSession', async () => {
+    activeChatThreadId.set(null);
+
+    await navigateTo({ view: 'home' });
+
+    expect(get(sessionStore).activeSession?.id).toBe('thread-home-active');
+  });
+
+  it('10 PIN: a Desk change with a session open writes nothing to the session store and runs no launch resolution', async () => {
+    activeChatThreadId.set(OPEN_THREAD);
+    activeSessionOrigin.set('user');
+    activeSessionProjectId.set(OPEN_PROJECT);
+    const before = get(sessionStore);
+
+    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
+
+    expect(get(sessionStore)).toBe(before);
+    expect(vi.mocked(api.getActiveSession)).not.toHaveBeenCalled();
+    expect(vi.mocked(api.listSessions)).not.toHaveBeenCalled();
+    expect(vi.mocked(api.switchSession)).not.toHaveBeenCalled();
   });
 });
