@@ -76,30 +76,45 @@
   scope: cargo-tauri
   reason: >
     SUID/SGID bits preserved during ZIP extraction (privilege-escalation
-    shape). Same reachability finding and same coordinated-bump deferral as
-    RUSTSEC-2026-0429 above — see that entry for the full trace.
+    shape).
+    Pane's own zip is 9.9.0, which is patched. The flagged copy is zip 4.6.1,
+    pulled in only by tauri-plugin-updater 2.12.0 for Windows targets. Pane
+    has no Windows build, so that code does not ship. No updater release
+    that was checked moves off zip 4. Cargo.lock is not platform-filtered, so
+    cargo-audit keeps reporting it. This exception must be fixed, not
+    renewed, before any Windows build ships.
   added: 2026-11-10
-  review_by: 2026-12-15
+  review_by: 2027-01-15
 
 - id: RUSTSEC-2026-0368
   package: zip
   scope: cargo-tauri
   reason: >
     ZipArchive::extract() can create symlinks whose targets resolve outside
-    the destination directory. Same reachability finding and same
-    coordinated-bump deferral as RUSTSEC-2026-0429 above.
+    the destination directory.
+    Pane's own zip is 9.9.0, which is patched. The flagged copy is zip 4.6.1,
+    pulled in only by tauri-plugin-updater 2.12.0 for Windows targets. Pane
+    has no Windows build, so that code does not ship. No updater release
+    that was checked moves off zip 4. Cargo.lock is not platform-filtered, so
+    cargo-audit keeps reporting it. This exception must be fixed, not
+    renewed, before any Windows build ships.
   added: 2026-11-10
-  review_by: 2026-12-15
+  review_by: 2027-01-15
 
 - id: RUSTSEC-2026-0369
   package: zip
   scope: cargo-tauri
   reason: >
     Permissions applied through unconfined symlink targets during
-    extraction. Same reachability finding and same coordinated-bump
-    deferral as RUSTSEC-2026-0429 above.
+    extraction.
+    Pane's own zip is 9.9.0, which is patched. The flagged copy is zip 4.6.1,
+    pulled in only by tauri-plugin-updater 2.12.0 for Windows targets. Pane
+    has no Windows build, so that code does not ship. No updater release
+    that was checked moves off zip 4. Cargo.lock is not platform-filtered, so
+    cargo-audit keeps reporting it. This exception must be fixed, not
+    renewed, before any Windows build ships.
   added: 2026-11-10
-  review_by: 2026-12-15
+  review_by: 2027-01-15
 
 - id: RUSTSEC-2024-0429
   package: glib
