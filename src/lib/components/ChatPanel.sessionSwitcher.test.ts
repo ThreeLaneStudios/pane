@@ -44,13 +44,13 @@ function baseProps(o: Record<string, any> = {}) {
 const agent = { id: 'a1', name: 'Zed', is_default: true, is_active: true, runtime_type: 'openrouter', role: 'main' };
 
 describe('the switcher in the composer', () => {
-  it('is mounted before the composer row', async () => {
+  it('is mounted inside the composer row, after the message box', async () => {
     const { container } = render(ChatPanel, baseProps());
     await waitFor(() => expect(screen.getByTestId('ss-trigger')).toBeTruthy());
-    const bar = container.querySelector('.session-switcher') as HTMLElement;
-    const input = container.querySelector('.input-area') as HTMLElement;
-    expect(bar).not.toBeNull();
-    expect(bar.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const row = container.querySelector('[data-testid="composer-row"]') as HTMLElement;
+    const ta = container.querySelector('textarea.message-input') as HTMLElement;
+    expect(row.contains(screen.getByTestId('ss-trigger'))).toBe(true);
+    expect(ta.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('is still mounted and usable when the composer is read-only', async () => {

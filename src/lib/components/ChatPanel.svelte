@@ -1462,80 +1462,92 @@
     />
   {/if}
 
-  {#if onSessionSwitch}
-    <!-- #905b: the session switcher, above the composer row, and mounted when
-         the composer is read-only too, or a locked session could not be left.
-         `onSessionSwitch` is passed only by the real chat (ChatSidebar), not by
-         the onboarding workshop chat, which has no sessions. The switcher opens
-         sessions itself; 905c replaces this gate when that prop is deleted. -->
-    <SessionSwitcher />
-  {/if}
-
+  <!-- #905b: ONE composer box (design frames A and F). The message box is on
+       top and grows with its text. Under it is ONE row: attach, the session
+       switcher line, "+ New session", and Send at the right end. The switcher's
+       list opens above the box. The row is also there when the composer is
+       read-only, or a locked session could not be left: attach and Send are not
+       shown then, as before, and the switcher line and "+ New session" stay.
+       `onSessionSwitch` is passed only by the real chat (ChatSidebar), not by
+       the onboarding workshop chat, which has no sessions; 905c replaces this
+       gate when that prop is deleted. -->
   <div class="input-area">
-    {#if readOnlyState}
-      <div class="input-area--off">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7.5" width="9" height="6.5" rx="1.6" /><path d="M5.6 7.5V5.6a2.4 2.4 0 014.8 0v1.9" /></svg>
-        <span>Composer disabled while {readOnlyState.reason === 'provider' ? `${readOnlyProvider} is disconnected` : `${readOnlyState.agent.name} is deactivated`}</span>
-      </div>
-    {:else}
-      <button
-        type="button"
-        class="composer-action-btn attach-file-btn"
-        onclick={handleAttachFilePicker}
-        disabled={disabled}
-        title="Attach a file"
-        aria-label="Attach a file"
-        data-testid="attach-file-picker-btn"
-      >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-      </button>
-      <textarea
-        bind:value={messageInput}
-        bind:this={textareaEl}
-        onkeydown={handleKeyDown}
-        onpaste={handleFilePaste}
-        oninput={autoResize}
-        placeholder={placeholder}
-        rows="3"
-        class="message-input"
-        disabled={disabled}
-        spellcheck="true"
-      ></textarea>
-      <!-- §36.2.3 (#3050 PR 6, Ruling 4's composer sentence): Send/Stop
-           occupy the SAME slot, toggling on `isStreaming` — not a Stop
-           button that pops in and out of an otherwise-empty composer
-           (the "floating button" live-test note). Idle → Send (new; the
-           composer was Enter-only before this, zero buttons while idle).
-           Streaming → Stop (unchanged behavior — the loop checks the
-           cancel flag at the top of every iteration and before every tool
-           call past the first in a batch; a tool call already in flight
-           completes, its result is saved, then the turn ends with
-           "Stopped by you after N tool calls." §36.2.1). -->
-      {#if isStreaming && onStop}
-        <button
-          type="button"
-          class="composer-action-btn stop-turn-btn"
-          onclick={onStop}
-          title="Stop this turn"
-          aria-label="Stop this turn"
-        >
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>
-          Stop
-        </button>
+    <div class="composer-box" data-testid="composer-box">
+      {#if readOnlyState}
+        <div class="input-area--off">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7.5" width="9" height="6.5" rx="1.6" /><path d="M5.6 7.5V5.6a2.4 2.4 0 014.8 0v1.9" /></svg>
+          <span>Composer disabled while {readOnlyState.reason === 'provider' ? `${readOnlyProvider} is disconnected` : `${readOnlyState.agent.name} is deactivated`}</span>
+        </div>
       {:else}
+        <textarea
+          bind:value={messageInput}
+          bind:this={textareaEl}
+          onkeydown={handleKeyDown}
+          onpaste={handleFilePaste}
+          oninput={autoResize}
+          placeholder={placeholder}
+          rows="3"
+          class="message-input"
+          disabled={disabled}
+          spellcheck="true"
+        ></textarea>
+      {/if}
+      <div class="composer-row" data-testid="composer-row">
+        {#if !readOnlyState}
         <button
           type="button"
-          class="composer-action-btn send-btn"
-          onclick={sendMessage}
-          disabled={disabled || sendDisabled || (!messageInput.trim() && pendingAttachments.length === 0)}
-          title="Send message"
-          aria-label="Send message"
+          class="composer-action-btn attach-file-btn"
+          onclick={handleAttachFilePicker}
+          disabled={disabled}
+          title="Attach a file"
+          aria-label="Attach a file"
+          data-testid="attach-file-picker-btn"
         >
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 1.5 14.5 8 1.5 14.5 4 8z"/></svg>
-          Send
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
         </button>
-      {/if}
-    {/if}
+        {/if}
+        {#if onSessionSwitch}
+          <SessionSwitcher />
+        {/if}
+        <div class="composer-row-spacer"></div>
+        {#if !readOnlyState}
+        <!-- §36.2.3 (#3050 PR 6, Ruling 4's composer sentence): Send/Stop
+             occupy the SAME slot, toggling on `isStreaming` — not a Stop
+             button that pops in and out of an otherwise-empty composer
+             (the "floating button" live-test note). Idle → Send (new; the
+             composer was Enter-only before this, zero buttons while idle).
+             Streaming → Stop (unchanged behavior — the loop checks the
+             cancel flag at the top of every iteration and before every tool
+             call past the first in a batch; a tool call already in flight
+             completes, its result is saved, then the turn ends with
+             "Stopped by you after N tool calls." §36.2.1). -->
+        {#if isStreaming && onStop}
+          <button
+            type="button"
+            class="composer-action-btn stop-turn-btn"
+            onclick={onStop}
+            title="Stop this turn"
+            aria-label="Stop this turn"
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>
+            Stop
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="composer-action-btn send-btn"
+            onclick={sendMessage}
+            disabled={disabled || sendDisabled || (!messageInput.trim() && pendingAttachments.length === 0)}
+            title="Send message"
+            aria-label="Send message"
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 1.5 14.5 8 1.5 14.5 4 8z"/></svg>
+            Send
+          </button>
+        {/if}
+        {/if}
+      </div>
+    </div>
   </div>
 </div>
 
@@ -2079,12 +2091,34 @@
 
   .input-area {
     flex-shrink: 0;
-    display: flex;
-    align-items: flex-end;
-    gap: 8px;
     padding: 16px;
     border-top: none;
   }
+
+  /* #905b, design frames A and F: ONE box. The message box on top (it grows
+     with its text), then one row under it. `position: relative` anchors the
+     switcher's list, which opens above the whole box. */
+  .composer-box {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 14px 10px;
+    border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.03);
+  }
+
+  /* The row: attach, the switcher line, "+ New session", then Send at the
+     right end. `min-width: 0` lets the session name shorten with an ellipsis
+     in a narrow window. */
+  .composer-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .composer-row-spacer { flex: 1; }
 
   /* ADR-0062 D5: composer stays visible, dashed + disabled, restating the
      read-only reason — removing it would read as broken. */
@@ -2094,6 +2128,7 @@
     align-items: center;
     gap: 8px;
     min-height: 44px;
+    box-sizing: border-box;
     padding: 10px 14px;
     border: 1px dashed var(--border-strong, rgba(255, 255, 255, 0.18));
     border-radius: 12px;
@@ -2110,8 +2145,8 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
-    height: 36px;
-    padding: 0 14px;
+    height: 44px;
+    padding: 0 18px;
     border-radius: 10px;
     font-size: 13px;
     font-weight: 500;
@@ -2125,7 +2160,7 @@
      as a toolbar affordance beside the textarea, not a third competing
      primary action. */
   .attach-file-btn {
-    width: 36px;
+    width: 44px;
     padding: 0;
     justify-content: center;
     border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.18));
@@ -2174,12 +2209,13 @@
   }
 
   .message-input {
-    flex: 1;
-    min-height: 100px;
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 56px;
     max-height: 300px;
-    padding: 10px 14px;
-    border: 1px solid rgba(0, 228, 228, 0.2);
-    border-radius: 12px;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: 0;
     background: transparent;
     color: #E0E0E0;
     font-size: 14px;
@@ -2219,7 +2255,7 @@
     overflow-x: hidden;
   }
 
-  .message-input:focus { border-color: rgba(0, 228, 228, 0.5); }
+  .composer-box:focus-within { border-color: rgba(0, 228, 228, 0.5); }
   .message-input::placeholder { color: rgba(224, 224, 224, 0.4); }
   .message-input:disabled { opacity: 0.5; cursor: not-allowed; }
 

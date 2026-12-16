@@ -516,16 +516,13 @@
 </div>
 
 <style>
-  .session-switcher {
-    position: relative;
-    flex-shrink: 0;
-    padding: 8px 16px 0;
-  }
+  /* The switcher's parts are items of the composer's row (ChatPanel's
+     `.composer-row`): the trigger, the crew chip, and "+ New session" sit
+     between attach and Send. The list is positioned against the composer box
+     (`.composer-box`, `position: relative`), so it opens above the whole box. */
+  .session-switcher,
   .ss-line {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
+    display: contents;
   }
   .ss-trigger {
     min-width: 0;
@@ -656,7 +653,11 @@
   }
 
   .ss-error {
-    margin: 6px 2px 0;
+    position: absolute;
+    left: 14px;
+    right: 14px;
+    bottom: calc(100% + 4px);
+    margin: 0;
     font-size: 12px;
     color: #f0a0a0;
   }
@@ -664,8 +665,8 @@
   /* The list opens above the composer, inside the chat's width. */
   .ss-panel {
     position: absolute;
-    left: 16px;
-    right: 16px;
+    left: 0;
+    right: 0;
     bottom: calc(100% + 4px);
     max-width: 420px;
     max-height: min(60vh, 520px);
