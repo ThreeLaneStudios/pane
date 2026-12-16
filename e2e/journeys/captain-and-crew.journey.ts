@@ -45,15 +45,12 @@
 // new this round — a real, connected crew candidate, never Scout's
 // default/captain status).
 //
-// Entry point traced directly against `src/routes/+page.svelte` and
-// `SessionsDrawer.svelte`: Home mounts `<SessionsDrawer>` (never
-// `SessionDropdownHeader.svelte`, which only mounts inside a project's
-// own dropdown) whenever `$canvasState.view === 'home'`, closed by
-// default (`let open = $state(false)`). Its "New Session" button calls
-// `handleNewSession()`, which loads the connected-agent roster and opens
-// `NewSessionSheet.svelte` — the same captain/crew sheet
-// `SessionDropdownHeader.svelte`'s own "New Session" button opens inside
-// a project, reused unchanged here. Nothing in this journey touches a
+// Entry point (#905c): the session switcher in the chat box
+// (`SessionSwitcher.svelte`, mounted by `ChatPanel.svelte` on every page).
+// Its "+ New session" button loads the connected-agent roster and opens
+// `NewSessionSheet.svelte`, the captain/crew sheet. (Before #905c this went
+// through the Sessions drawer on Home and the session header on project
+// pages, both removed.) Nothing in this journey touches a
 // project or its board (Matt's ruling on #470: the hover-only project
 // board is a real app gap, fixed separately — this journey never needs
 // one, confirmed against Reed's scope before writing a single step).
@@ -92,13 +89,6 @@ import { runJourney, type JourneyStep, type Journey } from './_runner';
 
 const PREREQUISITE = `**Before you start:** connect a provider in Settings › AI.`;
 
-// Carries the workspace session count measured at the end of step 2
-// (sheet open, nothing clicked yet) forward to step 3's check — a plain
-// module-level closure variable, not component/app state; see step 2's
-// own comment for why the session count, not a name, is what step 3
-// asserts against (#503 round 2, item 1).
-let sessionCountBeforeStart = -1;
-
 const steps: JourneyStep[] = [
   {
     name: 'see-captain-and-crew',
@@ -120,16 +110,15 @@ const steps: JourneyStep[] = [
   {
     name: 'open-new-session',
     title: `Open New Session.`,
-    caption: `Back on Home, open Sessions and click “New Session.” Scout is already selected as captain — add Juno as crew so it can take on jobs for this session too.`,
+    caption: `Back on Home, click “+ New session” in the chat box. Scout is already selected as captain — add Juno as crew so it can take on jobs for this session too.`,
     action: async (tauriPage) => {
       // Leave Settings — `<Sidebar>`'s own "Home" nav button is mounted
       // unconditionally (outside the view-specific main/chat area), so
       // it's reachable from any screen.
       await tauriPage.getByTitle('Home').click();
-      // SessionsDrawer only mounts on Home, closed by default — this is
-      // the real click path a reader takes to reach it.
-      await tauriPage.getByTitle('Open Sessions').click();
-      await tauriPage.getByTitle('New Session').click();
+      // The switcher's "+ New session" sits in the chat box — the real
+      // click path a reader takes to reach the sheet.
+      await tauriPage.click('[data-testid="ss-new-line"]');
       await tauriPage.waitForSelector('[data-testid="ns-sheet"]', 10000);
       // #503 round 2, item 3: a real crew pick, not a described
       // hypothetical — Juno (seeded this round, never Scout's
@@ -160,20 +149,12 @@ const steps: JourneyStep[] = [
       expect(await tauriPage.textContent('[data-testid="ns-footer-text"]')).toBe('Scout + 1 crew');
       expect(await tauriPage.isVisible('[data-testid="ns-start-btn"]')).toBe(true);
 
-      // #503 round 2, item 1: captured here — sheet open, Start not yet
-      // clicked — so the NEXT step can assert the Start click's own
-      // delta, not an absolute count that happens to collide with
-      // whatever the app's own boot-time default session already
-      // produced before this journey's first action ever ran.
-      sessionCountBeforeStart = await tauriPage.count(
-        '[data-testid="sessions-drawer"] .sd-list > .sd-row:not(.sd-row--recovered)',
-      );
     },
   },
   {
     name: 'session-started',
     title: `Your session is ready.`,
-    caption: `Click “Start session.” Pane starts a new chat with your captain and crew. Your new session is the one highlighted at the top of the list — the session Pane already had open before you started this one shares its name, so position, not the name, is what shows you which one is new.`,
+    caption: `Click “Start session.” Pane starts a new chat with your captain and crew. Your new session is the one open in the chat box, with its crew shown beside its name.`,
     action: async (tauriPage) => {
       // #503 round 2, item 2: two REAL clicks, synchronous and back-to-
       // back inside ONE `evaluate()` round trip — not two separate
@@ -181,7 +162,7 @@ const steps: JourneyStep[] = [
       // this at all: each one is its own IPC round trip, and by the time
       // the first one's promise resolves, `handleStart()`'s own
       // synchronous body has already run to completion, including
-      // `agentPickerOpen = false` (`SessionsDrawer.handleAgentPicked`) —
+      // the sheet is closed (`SessionSwitcher.svelte`'s `onConfirm`) —
       // which unmounts this entire sheet, Start button included, well
       // before a second, separately-dispatched click could ever reach
       // it (a second `tauriPage.click()` on a selector that's already
@@ -207,7 +188,7 @@ const steps: JourneyStep[] = [
         `(function(){ var el = document.querySelector('[data-testid="ns-start-btn"]'); el.click(); el.click(); return true; })()`,
       );
       await tauriPage.getByPlaceholder('Message your agents…').waitFor(10000);
-      await tauriPage.waitForSelector('[data-testid="session-row-crew-cluster"]', 10000);
+      await tauriPage.waitForSelector('[data-testid="ss-crew-btn"]', 10000);
     },
     check: async (tauriPage) => {
       // The sheet is gone — this is the real post-start screen, not a
@@ -216,42 +197,16 @@ const steps: JourneyStep[] = [
       // Home's composer is open and writable — a real session is active.
       expect(await tauriPage.getByPlaceholder('Message your agents…').isVisible()).toBe(true);
 
-      // #503 round 2, item 1: the retargeted check. Exactly one new row
-      // — not two (which the double-click above would have produced
-      // without `NewSessionSheet.svelte`'s new guard), not zero, and
-      // never compared against a name the boot-time default session
-      // legitimately shares with this one.
-      const sessionCountAfterStart = await tauriPage.count(
-        '[data-testid="sessions-drawer"] .sd-list > .sd-row:not(.sd-row--recovered)',
-      );
-      expect(sessionCountAfterStart).toBe(sessionCountBeforeStart + 1);
-
-      // #503 round 2, item 5: the new session is the one highlighted at
-      // the top of the list — proven structurally, not by name. Creating
-      // a session always demotes every other workspace session and
-      // promotes the new one (`create_session_internal`'s own
-      // `demote_and_promote`, unconditional), and `sortSessions` always
-      // sorts the active session first — so the first `.sd-row` in the
-      // list carrying `.session-row.is-active` can only be the session
-      // this step's own click just created, regardless of what name it
-      // happens to display.
-      expect(
-        await tauriPage.isVisible(
-          '[data-testid="sessions-drawer"] .sd-list > .sd-row:first-child .session-row.is-active',
-        ),
-      ).toBe(true);
-      // That same top/active row shows a real crew cluster — Juno's
-      // chip alongside Scout's, proof the crew pick from the previous
-      // step actually landed on THIS session, not merely that some
-      // session somewhere has a captain chip (the pre-#503-round-2
-      // check's own flaw: the boot-time default session also resolves a
-      // captain chip, so an unscoped `session-row-crew-cluster` check
-      // passed whether or not the Start click did anything at all).
-      expect(
-        await tauriPage.isVisible(
-          '[data-testid="sessions-drawer"] .sd-list > .sd-row:first-child [data-testid="session-row-crew-cluster"]',
-        ),
-      ).toBe(true);
+      // #905c: the old check counted rows in the Sessions drawer (exactly one
+      // new row, not two from the double click). The switcher lists a session
+      // with no messages only while it is the open one, so a fresh session
+      // adds no row to count and the same proof cannot be made through the
+      // list. What the switcher does show, structurally and not by name: the
+      // open session has a crew (Juno beside Scout), so it is the session
+      // this step's click just created (the boot-time default session has
+      // none and shows "+ Crew" instead).
+      expect(await tauriPage.isVisible('[data-testid="ss-crew-btn"]')).toBe(true);
+      expect(await tauriPage.isVisible('[data-testid="ss-crew-add-btn"]')).toBe(false);
     },
   },
 ];

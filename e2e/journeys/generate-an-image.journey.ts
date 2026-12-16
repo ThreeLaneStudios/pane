@@ -174,11 +174,12 @@ const steps: JourneyStep[] = [
   {
     name: 'start-a-session-with-lumen',
     title: `Start a session with Lumen.`,
-    caption: `Back on Home, open Sessions and click “New Session.” Choose Lumen as captain — the agent connected to OpenRouter.`,
+    caption: `Back on Home, click “+ New session” in the chat box. Choose Lumen as captain — the agent connected to OpenRouter.`,
     action: async (tauriPage) => {
       await tauriPage.getByTitle('Home').click();
-      await tauriPage.getByTitle('Open Sessions').click();
-      await tauriPage.getByTitle('New Session').click();
+      // The session switcher sits in the chat box (#905); its "+ New session"
+      // opens the same captain/crew sheet.
+      await tauriPage.click('[data-testid="ss-new-line"]');
       await tauriPage.waitForSelector('[data-testid="ns-sheet"]', 10000);
       // Lumen (seeded this PR, runtime_type='openrouter') is the only
       // agent in the captain list's SECOND provider group
