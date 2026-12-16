@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: Each chat message now has room to store the project that was on the Desk when it was sent (database v102). Memory picked up from a Home message goes to that project, and a project's own messages are unchanged. Nothing shows until the chat sends that project (#901). (#900)
 - Clicking a project, a folder, Home, All Tasks, Trash, or All Projects no longer changes your conversation: the chat you have open stays open. When you open Pane, it reopens the last conversation you had open (never a job's own session). On a project page with a Home conversation open, the session menu now lists your Home conversations. (#899)
 - internal: A Home session with a project's item on the Desk now gets that project's brief, memory, and pinned notes, and a project session is told the name of another project on the Desk. Refusals to change another project now tell the agent to point you to that project's session or a Home session. Nothing shows until the Desk's project reaches Home sessions (#899). (#898)
 - internal: The chat now takes its project from the open session instead of the page, for saved messages, write limits, context, memory, greeting, and attachments. The Desk's project is sent separately as `deskProjectId`. No change to what you see on normal paths.
