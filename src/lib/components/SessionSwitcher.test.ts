@@ -294,6 +294,51 @@ describe('row menu', () => {
     expect(api.hideSession).not.toHaveBeenCalled();
   });
 
+  it('the open row\'s disabled Hide gives the real reason, not the only-visible text (#905c)', async () => {
+    const open = item({ id: 'o', title: 'Open row' });
+    items = [open, item({ id: 'b', title: 'Second' })];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const row = within(screen.getByTestId('ss-panel')).getAllByText('Open row')[0].closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    const hide = within(row).getByRole('menuitem', { name: /Hide/ }) as HTMLButtonElement;
+    expect(hide.title).toBe('This session is open. Switch to another session to hide it.');
+    expect(hide.title).not.toMatch(/only visible/);
+  });
+
+  it('a group\'s only visible session that is not open keeps the only-visible reason (#905c)', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    const lone = item({ id: 'l', title: 'Lone project row', project_id: 'p1' });
+    items = [open, lone];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    await fireEvent.click(within(panel).getByRole('button', { name: /Pane Marketing/ }));
+    const row = within(panel).getByText('Lone project row').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    const hide = within(row).getByRole('menuitem', { name: /Hide/ }) as HTMLButtonElement;
+    expect(hide.title).toBe('Cannot hide the only visible session');
+  });
+
+  it('Enter in a row\'s rename box renames it and does not switch to it (#905c)', async () => {
+    const open = item({ id: 'o', title: 'Open one' });
+    const b = item({ id: 'b', title: 'Other row' });
+    items = [open, b];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const row = within(screen.getByTestId('ss-panel')).getByText('Other row').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    await fireEvent.click(within(row).getByRole('menuitem', { name: /Rename/ }));
+    const input = within(row).getByLabelText('Rename session') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'Renamed' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(api.renameSession).toHaveBeenCalledWith('b', 'Renamed'));
+    expect(api.switchSession).not.toHaveBeenCalled();
+  });
+
   it('Hide is disabled for the only visible session of a group', async () => {
     const open = item({ id: 'o', title: 'Open' });
     const lone = item({ id: 'l', title: 'Lone project row', project_id: 'p1' });
