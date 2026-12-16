@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: A Home session with a project's item on the Desk now gets that project's brief, memory, and pinned notes, and a project session is told the name of another project on the Desk. Refusals to change another project now tell the agent to point you to that project's session or a Home session. Nothing shows until the Desk's project reaches Home sessions (#899). (#898)
 - internal: The chat now takes its project from the open session instead of the page, for saved messages, write limits, context, memory, greeting, and attachments. The Desk's project is sent separately as `deskProjectId`. No change to what you see on normal paths.
 
 ## [1.0.102] - 2026-12-15
