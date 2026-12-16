@@ -372,6 +372,14 @@ export interface Session {
   crew_agent_ids: string | null;
 }
 
+/**
+ * #902/#903: one row of `list_all_sessions`: the `Session` JSON plus a flat
+ * `has_messages` (any conversation row except the app's own greeting).
+ */
+export interface SessionListItem extends Session {
+  has_messages: boolean;
+}
+
 export interface ChatThread {
   id: string;
   project_id?: string;

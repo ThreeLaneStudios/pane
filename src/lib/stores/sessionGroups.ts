@@ -1,0 +1,170 @@
+/**
+ * sessionGroups.ts — #903 (ADR-0072, §42.8): the grouped session list.
+ *
+ * One list of sessions, grouped by project plus Home. Each group has a visible
+ * list and a Hidden list. Sessions with no messages are left out, except the
+ * open one. The backend decides `has_messages` (#902); nothing here looks at
+ * message ids or text. Names are never stored: rows keep `agent_id` and groups
+ * keep `projectId`, and the component resolves names, so a rename cannot go
+ * stale.
+ *
+ * Nothing renders this store until #905. It makes no backend call until first
+ * subscribed.
+ */
+
+import { derived, get, writable, type Readable } from 'svelte/store';
+import { listAllSessions } from '$lib/api';
+import { projects, activeChatThreadId } from '$lib/stores/app';
+import type { Project, SessionListItem } from '$lib/types';
+
+/** Home's project id. */
+export const HOME_PROJECT_ID = 'workspace';
+/** Recovered sessions live under this id; they go in Home's Hidden list. */
+export const RECOVERED_PROJECT_ID = '__recovered__';
+
+export interface SessionGroup {
+  /** `'workspace'` for Home, otherwise a project id. */
+  projectId: string;
+  visible: SessionListItem[];
+  hidden: SessionListItem[];
+}
+
+function sortRows(rows: SessionListItem[], openSessionId: string | null): SessionListItem[] {
+  return [...rows].sort((a, b) => {
+    if (openSessionId !== null) {
+      if (a.id === openSessionId && b.id !== openSessionId) return -1;
+      if (b.id === openSessionId && a.id !== openSessionId) return 1;
+    }
+    return a.last_active_at < b.last_active_at ? 1 : a.last_active_at > b.last_active_at ? -1 : 0;
+  });
+}
+
+/**
+ * Pure grouping. Home first, then `projects` in order. A session with an
+ * unknown project is dropped. A session with `has_messages === false` is
+ * dropped unless it is the open one. Recovered sessions go in Home's hidden
+ * list. Dropped means "not in the list", never deleted or hidden.
+ */
+export function groupSessions(
+  items: SessionListItem[],
+  projectList: Project[],
+  openSessionId: string | null,
+): SessionGroup[] {
+  const order = [HOME_PROJECT_ID];
+  for (const p of projectList) {
+    if (p.id !== HOME_PROJECT_ID && p.id !== RECOVERED_PROJECT_ID && !order.includes(p.id)) order.push(p.id);
+  }
+  const buckets = new Map<string, { visible: SessionListItem[]; hidden: SessionListItem[] }>(
+    order.map((id) => [id, { visible: [], hidden: [] }]),
+  );
+
+  for (const item of items) {
+    if (!item.has_messages && item.id !== openSessionId) continue;
+    if (item.project_id === RECOVERED_PROJECT_ID) {
+      buckets.get(HOME_PROJECT_ID)!.hidden.push(item);
+      continue;
+    }
+    const bucket = buckets.get(item.project_id);
+    if (!bucket) continue;
+    (item.hidden_at === null ? bucket.visible : bucket.hidden).push(item);
+  }
+
+  return order.map((projectId) => {
+    const b = buckets.get(projectId)!;
+    return {
+      projectId,
+      visible: sortRows(b.visible, openSessionId),
+      hidden: sortRows(b.hidden, openSessionId),
+    };
+  });
+}
+
+// ─── Store ───────────────────────────────────────────────────────────────────
+
+const rawItems = writable<SessionListItem[]>([]);
+
+const groups = derived(
+  [rawItems, projects, activeChatThreadId],
+  ([$items, $projects, $open]) => groupSessions($items, $projects, $open),
+);
+
+let started = false;
+let scheduled = false;
+let inFlight = false;
+let dirty = false;
+let unsubs: Array<() => void> = [];
+
+async function runFetch(): Promise<void> {
+  if (inFlight) {
+    dirty = true;
+    return;
+  }
+  inFlight = true;
+  try {
+    rawItems.set(await listAllSessions());
+  } catch (err: any) {
+    console.error(`[sessionGroups] list_all_sessions failed: ${err?.message ?? err}`);
+  } finally {
+    inFlight = false;
+    if (dirty) {
+      dirty = false;
+      void runFetch();
+    }
+  }
+}
+
+/**
+ * Ask for a re-fetch. A no-op until the store has been subscribed. Several
+ * calls in one tick become one backend call.
+ */
+export function refreshSessionGroups(): Promise<void> {
+  if (!started) return Promise.resolve();
+  if (scheduled) return Promise.resolve();
+  scheduled = true;
+  return Promise.resolve().then(() => {
+    scheduled = false;
+    return runFetch();
+  });
+}
+
+const projectKey = (list: Project[]) => list.map((p) => `${p.id}\u0000${p.name}`).join('\u0001');
+
+function start(): void {
+  started = true;
+  let lastKey = projectKey(get(projects));
+  let lastOpen = get(activeChatThreadId);
+  // Project rename or delete, and every session switch, re-fetch. The first
+  // emission of each subscription is the current value, not a change.
+  unsubs = [
+    projects.subscribe((list) => {
+      const key = projectKey(list);
+      if (key === lastKey) return;
+      lastKey = key;
+      void refreshSessionGroups();
+    }),
+    activeChatThreadId.subscribe((id) => {
+      if (id === lastOpen) return;
+      lastOpen = id;
+      void refreshSessionGroups();
+    }),
+  ];
+  void refreshSessionGroups();
+}
+
+/** The grouped list. First subscription starts the store. */
+export const sessionGroups: Readable<SessionGroup[]> = {
+  subscribe(run, invalidate) {
+    if (!started) start();
+    return groups.subscribe(run, invalidate);
+  },
+};
+
+/** Test and teardown helper: stop watching and forget the loaded list. */
+export function resetSessionGroups(): void {
+  for (const u of unsubs) u();
+  unsubs = [];
+  started = false;
+  scheduled = false;
+  dirty = false;
+  rawItems.set([]);
+}
