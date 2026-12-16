@@ -129,8 +129,10 @@ describe('Start new session from the read-only notice', () => {
 
   it('shows the same plain error when no agent exists to start one', async () => {
     const api = await import('$lib/api');
-    vi.mocked(api.getAgents).mockResolvedValueOnce([]);
     render(ChatPanel, baseProps({ readOnlyState: { reason: 'agent', agent } }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Start new session' })).toBeTruthy());
+    vi.mocked(api.getAgents).mockReset();
+    vi.mocked(api.getAgents).mockResolvedValue([]);
     await fireEvent.click(screen.getByRole('button', { name: 'Start new session' }));
     await waitFor(() => expect(screen.getByText('No agent is available to start a session.')).toBeTruthy());
   });

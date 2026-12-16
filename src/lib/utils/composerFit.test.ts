@@ -40,8 +40,10 @@ describe('pickCompactionLevel', () => {
     const without = [400, 360, 340, 300, 280];
     const withChip = [460, 420, 340, 300, 280];
     expect(pickCompactionLevel(without, 410)).toBe(0);
-    expect(pickCompactionLevel(withChip, 410)).toBe(1);
+    expect(pickCompactionLevel(withChip, 425)).toBe(1);
+    expect(pickCompactionLevel(withChip, 410)).toBe(2);
     expect(pickCompactionLevel(withChip, 345)).toBe(2);
+    expect(pickCompactionLevel(withChip, 335)).toBe(3);
   });
 
   it('is monotone in the available width: a wider row never compacts more', () => {

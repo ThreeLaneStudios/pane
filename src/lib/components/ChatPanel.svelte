@@ -10,6 +10,7 @@
   import { resolveSaveMemoryProject } from '$lib/utils/deskStamp';
   import SessionDropdownHeader from '$lib/components/SessionDropdownHeader.svelte';
   import ReadOnlySessionNotice from '$lib/components/ReadOnlySessionNotice.svelte';
+  import { fitComposerRow } from '$lib/utils/composerFit';
   import SessionSwitcher from '$lib/components/SessionSwitcher.svelte';
   import { createSessionInGroup } from '$lib/services/createSessionInGroup';
   import ConsentCard from '$lib/components/ConsentCard.svelte';
@@ -338,11 +339,15 @@
     try {
       const agents = await getAgents();
       const defaultAgent = agents.find(a => a.is_default) ?? agents[0];
-      if (!defaultAgent) return;
+      if (!defaultAgent) {
+        showErrorToast('No agent is available to start a session.');
+        return;
+      }
       // #905b: the one create-and-open function, so the chat follows the new session.
       await createSessionInGroup(projectId === '__global__' ? 'workspace' : projectId, defaultAgent.id);
     } catch (e) {
       console.error('[ChatPanel] failed to start new session from read-only notice:', e);
+      showErrorToast('Could not start a new session.');
     }
   }
 
@@ -1492,7 +1497,7 @@
           spellcheck="true"
         ></textarea>
       {/if}
-      <div class="composer-row" data-testid="composer-row">
+      <div class="composer-row" data-testid="composer-row" use:fitComposerRow>
         {#if !readOnlyState}
         <button
           type="button"
@@ -2107,10 +2112,6 @@
     border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
     border-radius: 14px;
     background: rgba(255, 255, 255, 0.03);
-    /* The row's narrow-width rules (here and in SessionSwitcher) key off this
-       box's own width, not the window's. */
-    container-type: inline-size;
-    container-name: composer;
   }
 
   /* The row: attach, the switcher line, "+ New session", then Send at the
@@ -2124,24 +2125,26 @@
   }
   .composer-row-spacer { flex: 1; min-width: 0; }
 
-  /* Last step of the shrink order (see SessionSwitcher's container rules):
-     Send and Stop drop to the icon alone. The text stays in the page, and the
-     buttons keep their aria-label, so the accessible name is unchanged. */
-  @container composer (max-width: 340px) {
-    .composer-row { gap: 6px; }
-    .composer-action-btn:not(.attach-file-btn) {
+  /* Step 4 of the shrink order (see SessionSwitcher's rules): Send and Stop
+     drop to the icon alone, only when `fitComposerRow` found the row did not
+     fit without it. The text stays in the page, and the buttons keep their
+     aria-label, so the accessible name is unchanged. */
+  .composer-row[data-compact='3'],
+  .composer-row[data-compact='4'] { gap: 6px; }
+  .composer-row[data-compact='3'] .composer-action-btn:not(.attach-file-btn),
+  .composer-row[data-compact='4'] .composer-action-btn:not(.attach-file-btn) {
       width: 44px;
       padding: 0;
       justify-content: center;
-    }
-    .composer-action-btn .composer-btn-label {
+  }
+  .composer-row[data-compact='3'] .composer-action-btn .composer-btn-label,
+  .composer-row[data-compact='4'] .composer-action-btn .composer-btn-label {
       position: absolute;
       width: 1px;
       height: 1px;
       overflow: hidden;
       clip-path: inset(50%);
       white-space: nowrap;
-    }
   }
 
   /* ADR-0062 D5: composer stays visible, dashed + disabled, restating the

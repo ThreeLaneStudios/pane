@@ -157,7 +157,7 @@ Rules that hold for everything below (Matt, #799):
 
 - **Chat on the left, Desk on the right, by default.** A setting in Settings swaps the sides.
 - **One divider** between the chat and the Desk: a hairline, teal on hover. Dragging it grows one side and shrinks the other.
-- **Each side has a minimum width.** The chat's minimum keeps the session switcher and Send visible. "+ New session" tucks into the switcher when the chat is narrow.
+- **Each side has a minimum width.** The chat's minimum keeps the session switcher and Send visible. When the composer row does not fit, it shrinks in order: the session name shortens with an ellipsis, then "+ New session" becomes a "+", then the crew chip compacts, then Send and Stop show only the icon. Each step applies only when the steps before it were not enough, so the words stay whenever they fit.
 - **Dragged below its minimum, the chat snaps shut to a strip.** There is no half-collapsed state. Clicking the strip, or dragging it back, restores the last width. Double-clicking the divider resets to the one default width.
 - **When the window cannot fit both minimums, the chat folds to its strip by itself.**
 - **The chat is never drawn over the Desk.** This replaces today's narrow-window chat overlay and fixed 900px auto-close for the chat. The left menu's own narrow-window rules are unchanged.

@@ -665,39 +665,33 @@
     font-size: 12px;
   }
 
-  /* Narrow composer. Container queries on the composer box
-     (`container-name: composer`, set in ChatPanel), not the window width, so
-     the same rule holds in a slide-over, a side panel, or a wide window.
-     Shrink order as the box narrows: the label truncates first (above); then
+  /* Narrow composer. The row measures its own content (`fitComposerRow` in
+     ChatPanel) and sets `data-compact` on it: a step applies only when the
+     steps before it were not enough, never from a window or box width.
+     Order: the label truncates first (above, plain flex shrink); level 1
      "+ New session" gives way to a "+" (its text stays for screen readers);
-     then the crew chip compacts and the job cue hides; then Send and Stop
-     (in ChatPanel) drop to icon only. */
-  @container composer (max-width: 480px) {
-    .ss-new--line {
-      width: 36px;
-      padding: 0;
-      font-size: 18px;
-      line-height: 1;
-    }
-    .ss-new--line .ss-new-text {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
+     level 2 the crew chip compacts and the job cue hides; level 3 Send and
+     Stop (in ChatPanel) drop to icon only; level 4 the trigger tightens. */
+  :global(.composer-row:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-new--line {
+    width: 36px;
+    padding: 0;
+    font-size: 18px;
+    line-height: 1;
   }
-  @container composer (max-width: 400px) {
-    .ss-crew { max-width: 44px; overflow: hidden; }
-    .ss-crew .ss-crew-label { display: none; }
-    .ss-own-crew { max-width: 3.5rem; }
-    .ss-job-cue { display: none; }
-    .ss-ring { display: none; }
+  :global(.composer-row:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-new--line .ss-new-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
-  @container composer (max-width: 300px) {
-    .ss-trigger { --ss-trigger-min: 80px; padding: 0 8px; gap: 6px; }
-  }
+  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-crew { max-width: 44px; overflow: hidden; }
+  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-crew .ss-crew-label { display: none; }
+  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-own-crew { max-width: 3.5rem; }
+  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-job-cue { display: none; }
+  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-ring { display: none; }
+  :global(.composer-row[data-compact='4']) .ss-trigger { --ss-trigger-min: 80px; padding: 0 8px; gap: 6px; }
 
   .ss-error {
     position: absolute;
