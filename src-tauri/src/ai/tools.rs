@@ -25304,3 +25304,52 @@ mod tests_898_refusal_and_desk_key {
         assert!(shipped.contains("pub(crate) fn execute_single_tool"));
     }
 }
+
+/// #907 (Part of #799): the three old view tools are gone. Red first.
+#[cfg(test)]
+mod tests_907_remove_old_nav_tools {
+    use super::*;
+
+    const REMOVED: [&str; 3] = ["navigate_kanban", "navigate_calendar", "set_filter"];
+
+    /// R1: none of the three names is registered on any runtime, with and without crew.
+    #[test]
+    fn r1_removed_nav_tools_are_not_registered_on_any_runtime() {
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw", "some-unknown-runtime"] {
+            for crew in [false, true] {
+                let names: Vec<String> =
+                    get_pane_tools_for_runtime(runtime, false, crew, false).into_iter().map(|t| t.name).collect();
+                for gone in REMOVED {
+                    assert!(!names.iter().any(|n| n == gone), "runtime={} crew={}: {} is still registered", runtime, crew, gone);
+                }
+            }
+        }
+        assert!(!get_pane_tools().iter().any(|t| REMOVED.contains(&t.name.as_str())));
+    }
+
+    /// R3: the executor no longer knows the removed names.
+    #[test]
+    fn r3_execute_single_tool_rejects_removed_names_as_unknown() {
+        let app = tauri::test::mock_app();
+        let db = crate::database::DbState::new_empty_for_test();
+        for gone in REMOVED {
+            let res = execute_single_tool(gone, &json!({"tab": "all"}), &db, &None, app.handle());
+            let err = res.expect_err("a removed tool must not execute");
+            assert!(err.starts_with("Unknown tool:"), "{}: got {:?}", gone, err);
+        }
+    }
+
+    /// R5: `navigate` no longer offers "kanban" as a named screen, and no tool
+    /// description names a removed tool.
+    #[test]
+    fn r5_navigate_description_drops_kanban_and_no_description_names_a_removed_tool() {
+        let tools = get_pane_tools_for_runtime("anthropic", false, true, false);
+        let nav = tools.iter().find(|t| t.name == "navigate").expect("navigate");
+        assert!(!nav.description.to_lowercase().contains("kanban"), "navigate description: {}", nav.description);
+        for t in &tools {
+            for gone in REMOVED {
+                assert!(!t.description.contains(gone), "{} description names {}", t.name, gone);
+            }
+        }
+    }
+}
