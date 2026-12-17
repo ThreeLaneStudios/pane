@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A Home chat now uses the project open on the Desk when you say "this project", even if you had another project open earlier in the same conversation. (#1081)
 - A project the agent creates now starts with the same agent as the chat or job that created it, not always the default agent. (#1097)
 - Hiding a session no longer lets a scheduled or spawned job session become your next open session at launch. (#1080)
 - Fixed the chat box's bottom row when a job's session is open: the "Job session" tag and the arrow no longer spill onto the crew button. The session name now comes first in the switcher ("Week 50 planning · Home"), is cut at about 32 characters if it is very long, and hovering it shows the whole name. As the box narrows, the group goes first, then "+ New session" becomes a "+", then the crew button and Send shrink, then the ring and the "Job session" tag hide, and only then does the name shorten. The open list no longer has a second "+ New session" button, because the one in the chat box is always there. A message you send with only a file, and an image the agent sends with no text, no longer show an empty bubble above the file. (#1078, #1079, #1083)

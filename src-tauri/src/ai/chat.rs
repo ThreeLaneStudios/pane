@@ -2072,6 +2072,9 @@ fn desk_project_context(
         return block;
     }
 
+    block.push_str(
+        "This is the project open on the Desk now. In this message, \"this project\" means it, whatever project was open earlier in this conversation. Earlier messages may have been written while another project was open, and only this block says which project is open now. Do not ask which project is meant: use this one unless the user names a different one.\n",
+    );
     block.push_str(&format!(
         "Project id: {} (pass it as project_id when the user says \"this project\").\n",
         id
