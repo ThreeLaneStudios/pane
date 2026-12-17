@@ -24,11 +24,6 @@ export function boardTabFolders(projects: Project[], projectId: string | undefin
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** A tab row shows only when the project has two or more folders. */
-export function showsTabRow(tabFolders: Project[]): boolean {
-  return tabFolders.length >= 2;
-}
-
 /** `folderId` null means every card. Otherwise an exact `folder_id` match. */
 export function filterCardsByFolder<T extends Pick<Task, 'folder_id'>>(cards: T[], folderId: string | null): T[] {
   if (folderId === null) return cards;

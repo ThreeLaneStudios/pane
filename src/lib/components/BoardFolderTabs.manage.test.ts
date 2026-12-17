@@ -116,7 +116,7 @@ const folderIds = () => get(projects).filter(p => p.parent_id === PROJECT_ID).ma
 beforeEach(() => {
   rowsOverride = null;
   mockData.tasks = [
-    card('c-a1', 'Alpha one', F.alpha, 'cabinet'),
+    card('c-a1', 'First card', F.alpha, 'cabinet'),
     card('c-b1', 'Beta one', F.beta, 'cabinet'),
     card('c-g1', 'General one', F.general, 'review'),
   ];
@@ -124,8 +124,8 @@ beforeEach(() => {
   activeNote.set(null);
   activeProject.set(PROJECT_ROW as any);
   vi.spyOn(api, 'getSheetCardSummaries').mockResolvedValue([]);
-  win.innerWidth = 1000;
-  win.innerHeight = 800;
+  (globalThis as any).innerWidth = 1000;
+  (globalThis as any).innerHeight = 800;
 });
 
 afterEach(() => {
@@ -407,7 +407,7 @@ describe('#912 Edit Name', () => {
     const update = vi.spyOn(api, 'updateFolder').mockResolvedValue(renamed as any);
     const read = vi.spyOn(api, 'getProjectOrFolder').mockResolvedValue(renamed as any);
     const { container } = await mountBoard({ folderId: F.alpha, folderName: 'Alpha' });
-    expect(cardText(container, 'Alpha one')).toContain('Alpha');
+    expect(cardText(container, 'First card')).toContain('Alpha');
     const events: unknown[] = [];
     const onEvent = (e: Event) => events.push(e);
     window.addEventListener('pane-data-changed', onEvent);
@@ -431,8 +431,8 @@ describe('#912 Edit Name', () => {
     expect(tabByName(container, 'Zeta').getAttribute('aria-selected')).toBe('true');
     expect(get(canvasState).context.folderId).toBe(F.alpha);
     expect(get(canvasState).context.folderName).toBe('Zeta');
-    expect(cardText(container, 'Alpha one')).toContain('Zeta');
-    expect(cardText(container, 'Alpha one')).not.toContain('Alpha');
+    expect(cardText(container, 'First card')).toContain('Zeta');
+    expect(cardText(container, 'First card')).not.toContain('Alpha');
     expect(dialog('Rename folder')).toBeNull();
     expect(document.activeElement).toBe(tabByName(container, 'Zeta'));
   });
@@ -608,7 +608,7 @@ describe('#912 the folder mutations have one home', () => {
       if (file.endsWith(join('lib', 'api.ts'))) continue;
       const text = readFileSync(file, 'utf8');
       for (const fn of Object.keys(callers)) {
-        if (new RegExp(`\\b${fn}\\s*\\(`).test(text)) callers[fn].push(file.split('/').pop() as string);
+        if (new RegExp(`(?<!function\\s)\\b${fn}\\s*\\(`).test(text)) callers[fn].push(file.split('/').pop() as string);
       }
     }
     for (const fn of Object.keys(callers)) {

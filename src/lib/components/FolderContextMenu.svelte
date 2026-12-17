@@ -11,12 +11,21 @@
    *     parent for every other folder.
    *
    * Modeled on ProjectContextMenu.svelte pattern.
+   *
+   * #912: the board's folder tab row opens this too. The box is kept inside the
+   * window by measuring it (`fitMenuToWindow`). Keyboard: the first item has
+   * focus on open, Up, Down, Home, and End move, Escape closes and puts focus
+   * back on `opener`, and a click outside closes. The disabled Delete also
+   * shows its reason as a line, not only as a tooltip. The lower-case "project
+   * settings" keeps the pane-driver's case-sensitive title match on one element.
    */
 
+  import { onMount } from 'svelte';
   import type { Project } from '$lib/types';
+  import { fitMenuToWindow } from '$lib/utils/menuClamp';
 
   const DEFAULT_FOLDER_DELETE_TOOLTIP =
-    'This is the default folder. Choose a different default in Project Settings to delete it.';
+    'This is the default folder. Choose a different default in project settings to delete it.';
 
   // Folder = Project with parent_id set
   interface Props {
@@ -26,9 +35,53 @@
     onRename: (folder: Project) => void;
     onDelete: (folder: Project) => void;
     isDefaultFolder?: boolean;
+    /** The element that opened the menu: Escape puts focus back on it. */
+    opener?: HTMLElement | null;
   }
 
-  let { folder, position, onClose, onRename, onDelete, isDefaultFolder = false }: Props = $props();
+  let { folder, position, onClose, onRename, onDelete, isDefaultFolder = false, opener = null }: Props = $props();
+
+  let menuEl: HTMLDivElement | undefined = $state();
+
+  function items(): HTMLButtonElement[] {
+    return menuEl
+      ? Array.from(menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).filter(b => !b.disabled)
+      : [];
+  }
+
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      // Read before onClose(): the parent clears its copy when the menu closes.
+      const back = opener;
+      onClose();
+      back?.focus?.();
+      return;
+    }
+    const list = items();
+    if (list.length === 0) return;
+    const at = list.indexOf(document.activeElement as HTMLButtonElement);
+    let next: number;
+    if (e.key === 'ArrowDown') next = (at + 1) % list.length;
+    else if (e.key === 'ArrowUp') next = at <= 0 ? list.length - 1 : at - 1;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = list.length - 1;
+    else return;
+    e.preventDefault();
+    list[next].focus();
+  }
+
+  onMount(() => {
+    // A click anywhere outside the box closes it. Capture, so a handler on the
+    // page cannot swallow it first.
+    const onOutside = (e: MouseEvent) => {
+      if (menuEl && !menuEl.contains(e.target as Node)) onClose();
+    };
+    document.addEventListener('mousedown', onOutside, true);
+    items()[0]?.focus();
+    return () => document.removeEventListener('mousedown', onOutside, true);
+  });
 
   function handleRename() {
     onRename(folder);
@@ -42,25 +95,34 @@
   }
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="context-menu"
+  role="menu"
+  aria-label="Folder actions"
+  tabindex="-1"
+  bind:this={menuEl}
+  use:fitMenuToWindow={position}
   style:left="{position.x}px"
   style:top="{position.y}px"
   onclick={(e) => e.stopPropagation()}
+  onkeydown={onKeydown}
 >
-  <ul class="menu-items">
-    <li>
-      <button class="menu-item" onclick={handleRename}>
+  <ul class="menu-items" role="none">
+    <li role="none">
+      <button class="menu-item" role="menuitem" onclick={handleRename}>
         <svg class="menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
           <path d="M11.5 2.5a1.414 1.414 0 012 2L5 13H2v-3L11.5 2.5z"/>
         </svg>
         <span class="item-name">Edit Name</span>
       </button>
     </li>
-    <li class="menu-divider"></li>
-    <li>
+    <li class="menu-divider" role="none"></li>
+    <li role="none">
       <button
         class="menu-item delete-item"
+        role="menuitem"
+        aria-describedby={isDefaultFolder ? 'folder-menu-delete-reason' : undefined}
         class:disabled={isDefaultFolder}
         disabled={isDefaultFolder}
         title={isDefaultFolder ? DEFAULT_FOLDER_DELETE_TOOLTIP : undefined}
@@ -71,6 +133,9 @@
         </svg>
         <span class="item-name">Delete Folder</span>
       </button>
+      {#if isDefaultFolder}
+        <p class="menu-reason" id="folder-menu-delete-reason" data-testid="folder-menu-delete-reason">{DEFAULT_FOLDER_DELETE_TOOLTIP}</p>
+      {/if}
     </li>
   </ul>
 </div>
@@ -90,7 +155,8 @@
        matching backdrop bump. */
     z-index: 1600;
     min-width: 160px;
-    overflow: visible;
+    overflow-y: auto;
+    max-width: min(280px, calc(100vw - 16px));
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;
   }
 
@@ -150,6 +216,14 @@
   .delete-item:disabled {
     color: rgba(239, 68, 68, 0.4);
     cursor: not-allowed;
+  }
+
+  .menu-reason {
+    margin: 0;
+    padding: 2px 12px 8px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: #8b8b90;
   }
 
   .delete-item.disabled:hover,
