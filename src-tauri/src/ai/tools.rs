@@ -3547,42 +3547,48 @@ fn execute_append_to_note(
 
 
 /// ADR-0062 D7: ambient resolution rule shared by every session-scoped tool
-/// executor (D7's `execute_append_to_note`/`execute_edit_note`/`execute_create_project`
-/// sites) — "session agent where a session is in scope; designated default
-/// otherwise." Resolves the acting agent from `context.projectId`'s active
-/// session binding (self-healing a legacy NULL session via the shared helper),
-/// falling back to the designated default agent when no session is resolvable
-/// (e.g. a Home-surface tool call, or a project with no active session yet).
+/// executor. The acting agent is the agent of the session the call is running
+/// in (`context.sessionId`), for a chat turn and a job turn alike, so a job
+/// turn acts as the job's own agent (#1097). A session that no longer exists
+/// is an error, never a fallback to the default agent. Only a call with no
+/// session in scope falls back to the surface's active non-job session for
+/// `context.projectId`, then to the designated default agent.
 fn resolve_acting_agent_id(
     conn: &rusqlite::Connection,
     context: &Option<serde_json::Value>,
 ) -> Result<String, String> {
-    let project_id = context
-        .as_ref()
-        .and_then(|c| c.get("projectId"))
-        .and_then(|v| v.as_str());
-
-    if let Some(pid) = project_id {
-        let session_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM chat_sessions WHERE project_id = ?1 AND is_active = 1",
-                rusqlite::params![pid],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("resolve_acting_agent_id session lookup failed: {}", e))?;
-
-        if let Some(sid) = session_id {
-            if let Some(agent_id) =
-                crate::agents::resolve_and_selfheal_session_agent(conn, &sid)?
-            {
-                return Ok(agent_id);
+    let session_id: Option<String> = match current_chat_id(context) {
+        Some(sid) => Some(sid),
+        None => {
+            let project_id = context
+                .as_ref()
+                .and_then(|c| c.get("projectId"))
+                .and_then(|v| v.as_str());
+            match project_id {
+                Some(pid) => conn
+                    .query_row(
+                        &format!(
+                            "SELECT id FROM chat_sessions WHERE project_id = ?1 AND is_active = 1 AND {} \
+                             ORDER BY last_active_at DESC LIMIT 1",
+                            crate::ai::chat::SURFACE_ORIGIN_FILTER
+                        ),
+                        rusqlite::params![pid],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("resolve_acting_agent_id session lookup failed: {}", e))?,
+                None => None,
             }
+        }
+    };
+
+    if let Some(sid) = session_id {
+        if let Some(agent_id) = crate::agents::resolve_and_selfheal_session_agent(conn, &sid)? {
+            return Ok(agent_id);
         }
     }
 
-    // No session in scope, or the session/table has no agent to bind yet —
-    // fall back to the designated default (D7's ambient-resolution fallback).
+    // No session in scope, or no agent exists to bind yet: the designated default.
     crate::agents::resolve_designated_default_agent_id(conn)?.ok_or_else(|| {
         "No agent available to resolve (designated default and session binding both empty)"
             .to_string()
