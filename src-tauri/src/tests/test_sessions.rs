@@ -179,50 +179,7 @@ mod tests {
 
     fn cmd_hide(db: &DbState, session_id: &str) -> Result<(), String> {
         let conn = db.0.lock().map_err(|e| format!("lock: {}", e))?;
-        let (project_id, was_active): (String, bool) = conn.query_row(
-            "SELECT project_id, is_active FROM chat_sessions WHERE id = ?1",
-            params![session_id],
-            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
-        ).map_err(|e| format!("hide: session not found: {}", e))?;
-        conn.execute("BEGIN", []).map_err(|e| format!("BEGIN: {}", e))?;
-        if let Err(e) = conn.execute(
-            "UPDATE chat_sessions SET hidden_at = datetime('now'), is_active = 0 WHERE id = ?1",
-            params![session_id],
-        ) {
-            let _ = conn.execute("ROLLBACK", []);
-            return Err(format!("hide UPDATE: {}", e));
-        }
-        if was_active {
-            use rusqlite::OptionalExtension;
-            let next: Option<String> = conn.query_row(
-                "SELECT id FROM chat_sessions WHERE project_id = ?1 AND hidden_at IS NULL ORDER BY last_active_at DESC LIMIT 1",
-                params![&project_id],
-                |row| row.get(0),
-            ).optional().map_err(|e| format!("hide next query: {}", e))?;
-            match next {
-                Some(nid) => {
-                    if let Err(e) = conn.execute(
-                        "UPDATE chat_sessions SET is_active = 1, last_active_at = datetime('now') WHERE id = ?1",
-                        params![&nid],
-                    ) {
-                        let _ = conn.execute("ROLLBACK", []);
-                        return Err(format!("hide promote-next: {}", e));
-                    }
-                }
-                None => {
-                    let new_id = uuid::Uuid::new_v4().to_string();
-                    if let Err(e) = conn.execute(
-                        "INSERT INTO chat_sessions (id, project_id, title, origin, created_at, last_active_at, is_active) VALUES (?1, ?2, '', 'user', datetime('now'), datetime('now'), 1)",
-                        params![&new_id, &project_id],
-                    ) {
-                        let _ = conn.execute("ROLLBACK", []);
-                        return Err(format!("hide create-new: {}", e));
-                    }
-                }
-            }
-        }
-        conn.execute("COMMIT", []).map_err(|e| format!("COMMIT: {}", e))?;
-        Ok(())
+        crate::ai::chat::hide_session_in_conn(&conn, session_id)
     }
 
     fn cmd_rename(db: &DbState, session_id: &str, title: &str) -> Result<(), String> {

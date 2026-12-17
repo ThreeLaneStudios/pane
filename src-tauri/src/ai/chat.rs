@@ -17144,13 +17144,13 @@ pub fn list_sessions(
     // 9-column SELECTs) — see that constant's doc comment for why.
     let query = if include_hidden {
         format!(
-            "SELECT {} FROM chat_sessions WHERE project_id = ?1 AND origin NOT IN ('spawn', 'schedule') ORDER BY last_active_at DESC",
-            SESSION_SELECT_COLUMNS
+            "SELECT {} FROM chat_sessions WHERE project_id = ?1 AND {} ORDER BY last_active_at DESC",
+            SESSION_SELECT_COLUMNS, SURFACE_ORIGIN_FILTER
         )
     } else {
         format!(
-            "SELECT {} FROM chat_sessions WHERE project_id = ?1 AND hidden_at IS NULL AND origin NOT IN ('spawn', 'schedule') ORDER BY last_active_at DESC",
-            SESSION_SELECT_COLUMNS
+            "SELECT {} FROM chat_sessions WHERE project_id = ?1 AND hidden_at IS NULL AND {} ORDER BY last_active_at DESC",
+            SESSION_SELECT_COLUMNS, SURFACE_ORIGIN_FILTER
         )
     };
 
@@ -17314,6 +17314,30 @@ pub fn switch_session(session_id: String, db: State<'_, DbState>) -> Result<Sess
 }
 
 
+/// The one origin rule for "can this session be a surface's active or next
+/// session" (#1080): job sessions (spawn, schedule) never are (§36.11).
+pub(crate) const SURFACE_ORIGIN_FILTER: &str = "origin NOT IN ('spawn', 'schedule')";
+
+/// The most-recent visible, non-job session of a surface: the one place that
+/// decides which session becomes active next (#1080). Sessions with no
+/// messages are not skipped.
+pub(crate) fn next_surface_session_id(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        &format!(
+            "SELECT id FROM chat_sessions WHERE project_id = ?1 AND hidden_at IS NULL AND {} \
+             ORDER BY last_active_at DESC LIMIT 1",
+            SURFACE_ORIGIN_FILTER
+        ),
+        rusqlite::params![project_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("next_surface_session_id query: {}", e))
+}
+
 /// Hide a session (§30.2.5). Sets hidden_at=datetime('now').
 /// If hiding the active session, promotes the most-recent visible session for that surface.
 /// If no visible session exists, creates a new one so the surface is never left without an active session.
@@ -17323,6 +17347,13 @@ pub fn hide_session(session_id: String, db: State<'_, DbState>) -> Result<(), St
     let conn =
         db.0.lock()
             .map_err(|e| format!("hide_session lock: {}", e))?;
+    hide_session_in_conn(&conn, &session_id)
+}
+
+/// Body of `hide_session`, extracted (#1080) so tests run the production code
+/// instead of a hand-copied command.
+pub(crate) fn hide_session_in_conn(conn: &rusqlite::Connection, session_id: &str) -> Result<(), String> {
+    let session_id = session_id.to_string();
 
     // Load the session to know its surface and whether it's active
     let (project_id, was_active): (String, bool) = conn
@@ -17349,15 +17380,13 @@ pub fn hide_session(session_id: String, db: State<'_, DbState>) -> Result<(), St
 
     if was_active {
         // Find the most-recent visible session for this surface (excluding the one we just hid)
-        let next_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM chat_sessions WHERE project_id = ?1 AND hidden_at IS NULL \
-                 ORDER BY last_active_at DESC LIMIT 1",
-                rusqlite::params![&project_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("hide_session next-visible query: {}", e))?;
+        let next_id: Option<String> = match next_surface_session_id(conn, &project_id) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", []);
+                return Err(format!("hide_session next-visible: {}", e));
+            }
+        };
 
         match next_id {
             Some(next) => {
@@ -17489,7 +17518,10 @@ pub(crate) fn get_or_create_active_session_id(
     // Try to find the existing active session
     let existing: Option<String> = conn
         .query_row(
-            "SELECT id FROM chat_sessions WHERE project_id = ?1 AND is_active = 1",
+            &format!(
+                "SELECT id FROM chat_sessions WHERE project_id = ?1 AND is_active = 1 AND {}",
+                SURFACE_ORIGIN_FILTER
+            ),
             rusqlite::params![project_id],
             |row| row.get(0),
         )
@@ -17498,6 +17530,24 @@ pub(crate) fn get_or_create_active_session_id(
 
     if let Some(id) = existing {
         return Ok(id);
+    }
+
+    // #1080: a stale active job row (spawn or schedule) is ignored here. Prefer
+    // an existing normal session; `demote_and_promote` clears the stale flag.
+    if let Some(next) = next_surface_session_id(conn, project_id)? {
+        conn.execute("BEGIN", [])
+            .map_err(|e| format!("get_or_create_active_session_id BEGIN: {}", e))?;
+        if let Err(e) = demote_and_promote(conn, project_id, &next) {
+            let _ = conn.execute("ROLLBACK", []);
+            return Err(e);
+        }
+        conn.execute("COMMIT", [])
+            .map_err(|e| format!("get_or_create_active_session_id COMMIT: {}", e))?;
+        eprintln!(
+            "[get_or_create_active_session_id] Promoted existing session id={} for surface={} (no active non-job session)",
+            next, project_id
+        );
+        return Ok(next);
     }
 
     // No active session — create one (lazy safety net).
@@ -17548,6 +17598,136 @@ pub fn get_active_session(project_id: String, db: State<'_, DbState>) -> Result<
         id, project_id
     );
     load_session_by_id(&conn, &id)
+}
+
+#[cfg(test)]
+mod hide_never_promotes_job_session_tests_1080 {
+    use super::*;
+
+    fn make_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, is_default, is_active, workspace_path, runtime_type, model, created_at, updated_at) \
+             VALUES ('agent-1', 'Agent One', 'agent-1', 1, 1, 'agent-1', 'anthropic', 'test-model', datetime('now'), datetime('now'))",
+            [],
+        )
+        .expect("seed agent-1");
+        conn
+    }
+
+    /// INSERT-only seed with an explicit recency, so ordering is deterministic.
+    fn seed(conn: &rusqlite::Connection, id: &str, origin: &str, active: bool, last_active_at: &str) {
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, title, origin, created_at, last_active_at, is_active, agent_id) \
+             VALUES (?1, 'workspace', '', ?2, ?3, ?3, ?4, 'agent-1')",
+            rusqlite::params![id, origin, last_active_at, active as i64],
+        )
+        .expect("seed session");
+    }
+
+    fn is_active(conn: &rusqlite::Connection, id: &str) -> bool {
+        conn.query_row("SELECT is_active FROM chat_sessions WHERE id = ?1", [id], |r| r.get::<_, i64>(0))
+            .expect("row") != 0
+    }
+
+    fn origin_of(conn: &rusqlite::Connection, id: &str) -> String {
+        conn.query_row("SELECT origin FROM chat_sessions WHERE id = ?1", [id], |r| r.get(0)).expect("row")
+    }
+
+    fn active_job_rows(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM chat_sessions WHERE is_active = 1 AND origin IN ('spawn', 'schedule')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn total_rows(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM chat_sessions", [], |r| r.get(0)).unwrap()
+    }
+
+    fn active_rows(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM chat_sessions WHERE is_active = 1", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn hide_session_does_not_promote_newer_job_session() {
+        let conn = make_conn();
+        seed(&conn, "A", "user", true, "2026-01-01 10:00:00");
+        seed(&conn, "J", "schedule", false, "2026-01-01 11:00:00");
+        hide_session_in_conn(&conn, "A").expect("hide");
+        assert!(!is_active(&conn, "J"), "a job session must never be promoted by hide");
+        assert_eq!(active_job_rows(&conn), 0);
+    }
+
+    #[test]
+    fn hide_session_skips_job_sessions_of_both_origins() {
+        let conn = make_conn();
+        seed(&conn, "A", "user", true, "2026-01-01 10:00:00");
+        seed(&conn, "B", "user", false, "2026-01-01 08:00:00");
+        seed(&conn, "S", "spawn", false, "2026-01-01 11:00:00");
+        seed(&conn, "J", "schedule", false, "2026-01-01 12:00:00");
+        hide_session_in_conn(&conn, "A").expect("hide");
+        assert!(is_active(&conn, "B"), "the older normal session must be promoted");
+        assert_eq!(active_job_rows(&conn), 0);
+        assert_eq!(active_rows(&conn), 1);
+    }
+
+    #[test]
+    fn hide_session_creates_new_user_session_when_only_job_sessions_remain() {
+        let conn = make_conn();
+        seed(&conn, "A", "user", true, "2026-01-01 10:00:00");
+        seed(&conn, "S", "spawn", false, "2026-01-01 11:00:00");
+        seed(&conn, "J", "schedule", false, "2026-01-01 12:00:00");
+        hide_session_in_conn(&conn, "A").expect("hide");
+        let new_id: String = conn
+            .query_row(
+                "SELECT id FROM chat_sessions WHERE is_active = 1 AND project_id = 'workspace'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("exactly one active session");
+        assert!(!["A", "S", "J"].contains(&new_id.as_str()), "a brand new session must be created");
+        assert_eq!(origin_of(&conn, &new_id), "user");
+        assert_eq!(active_job_rows(&conn), 0);
+    }
+
+    #[test]
+    fn launch_after_hide_does_not_resolve_a_job_session() {
+        let conn = make_conn();
+        seed(&conn, "A", "user", true, "2026-01-01 10:00:00");
+        seed(&conn, "J", "schedule", false, "2026-01-01 11:00:00");
+        hide_session_in_conn(&conn, "A").expect("hide");
+        let resolved = get_or_create_active_session_id(&conn, "workspace").expect("resolve");
+        assert_ne!(resolved, "J");
+        assert_eq!(origin_of(&conn, &resolved), "user");
+    }
+
+    #[test]
+    fn get_or_create_active_session_id_heals_stale_active_job_session() {
+        let conn = make_conn();
+        seed(&conn, "J", "schedule", true, "2026-01-01 11:00:00");
+        let resolved = get_or_create_active_session_id(&conn, "workspace").expect("resolve");
+        assert_ne!(resolved, "J");
+        assert!(!["spawn", "schedule"].contains(&origin_of(&conn, &resolved).as_str()));
+        assert!(!is_active(&conn, "J"), "the stale job flag must be cleared");
+        assert_eq!(active_rows(&conn), 1, "exactly one active row");
+    }
+
+    #[test]
+    fn get_or_create_active_session_id_prefers_existing_non_job_session_over_creating() {
+        let conn = make_conn();
+        seed(&conn, "B", "user", false, "2026-01-01 08:00:00");
+        seed(&conn, "J", "spawn", true, "2026-01-01 11:00:00");
+        let before = total_rows(&conn);
+        let resolved = get_or_create_active_session_id(&conn, "workspace").expect("resolve");
+        assert_eq!(resolved, "B");
+        assert!(is_active(&conn, "B"));
+        assert!(!is_active(&conn, "J"));
+        assert_eq!(total_rows(&conn), before, "no new row may be created");
+    }
 }
 
 #[cfg(test)]
