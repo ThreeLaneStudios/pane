@@ -208,8 +208,15 @@ for (const width of [1000, 1400]) {
   });
 }
 
-test('#905b at 800px "+ New session" is compact and Send is icon-only, names kept', async ({ page }) => {
+// 800px used to give the composer box about 284px. #905c removed the Sessions
+// drawer's 44px strip from Home, so the same window now gives the box more
+// room and nothing needs to shrink there. The box is set to the old width
+// directly, as the narrower-box test below does, so the compact state is still
+// checked.
+test('#905b in a 284px box (800px before #905c) "+ New session" is compact and Send is icon-only, names kept', async ({ page }) => {
   await openComposer(page, 800);
+  await page.locator('[data-testid="composer-box"]').evaluate((el) => { (el as HTMLElement).style.width = '284px'; });
+  await expect(page.locator('[data-testid="composer-row"]')).not.toHaveAttribute('data-compact', '0');
   const newBtn = page.locator('[data-testid="ss-new-line"]');
   const newBox = await newBtn.boundingBox();
   const newText = await page.locator('[data-testid="ss-new-line"] .ss-new-text').boundingBox();

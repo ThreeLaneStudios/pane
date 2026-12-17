@@ -137,7 +137,6 @@ function baseProps(overrides: Partial<any> = {}) {
   return {
     messages: [] as any[],
     onSendMessage: vi.fn(),
-    showHeader: false,
     projectId: 'project-test',
     activeThreadId: 'thread-open-1',
     ...overrides,

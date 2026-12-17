@@ -41,7 +41,6 @@
     layoutMode?: 'centered' | 'sidebar';
     alwaysOpen?: boolean;
     showClose?: boolean;
-    showHeader?: boolean;
     homePlaceholder?: string;
   }
 
@@ -49,7 +48,6 @@
     layoutMode = 'sidebar',
     alwaysOpen = false,
     showClose = true,
-    showHeader = true,
     homePlaceholder = ''
   }: Props = $props();
 
@@ -206,73 +204,35 @@
   );
   let isNavigating = $state(false);
 
-  // D22 (#2649 family): Home never mounts SessionDropdownHeader (showHeader
-  // is gated on $activeProject !== null, which is always false on Home), so
-  // the lock banner + composer-disable state that SessionDropdownHeader
-  // normally computes for project-scoped sessions never fires there. Matt's
-  // ruling (Option B, surgical): compute the SAME read-only state
-  // independently on Home via the shared sessionReadOnlyCheck helper, and
-  // pass it into ChatPanel directly — no header/dropdown UI added, the clean
-  // Home look stays. See docs/audits/2026-08-22-d22-lock-banner-scope.md.
+  // The open session's lock state and bound agent, resolved for EVERY page by
+  // `resolveOpenSessionBinding` (below), and handed to ChatPanel as props.
+  // (The `home` prefix is historical: D22/#2649 and #2643 first added these for
+  // Home, which had no session header. The header is gone (#905c), so there is
+  // one path.)
+  // - `homeReadOnlyState`: the lock banner and composer-off state (D22).
   let homeReadOnlyState = $state<{ reason: 'agent' | 'provider'; agent: Agent } | null>(null);
-  // #2643: Home also never mounts SessionDropdownHeader, which is the ONLY
-  // thing that normally populates ChatPanel's bound-agent-name state (via
-  // its onBoundAgentChange callback) — so the speaker label fell through to
-  // the hardcoded 'Pane' literal on Home until a message's DB-sourced
-  // agent_name landed (i.e. until onDone). Same root-cause shape as D22
-  // above, same fix pattern: resolve the bound agent's name independently on
-  // Home and pass it into ChatPanel as a prop. Unlike homeReadOnlyState, this
-  // must resolve UNCONDITIONALLY — checkSessionReadOnly() only returns a
-  // value when the session IS locked, so the healthy/common case (which is
-  // what's happening during ordinary streaming) would otherwise discard the
-  // resolved name. resolveBoundAgent() is a pure, synchronous helper already
-  // exported from sessionReadOnlyCheck.ts — call it directly with a fresh
-  // getAgents() fetch instead of piggybacking on checkSessionReadOnly's
-  // result. See docs/audits/2026-08-22-2641-2643-card-colors-home-header-scope.md §2.4.
+  // - `homeBoundAgentName`: the speaker label (#2643). It resolves
+  //   UNCONDITIONALLY: `checkSessionReadOnly()` only returns a value when the
+  //   session IS locked, so the healthy case would otherwise lose the name.
+  //   `resolveBoundAgent()` is a pure helper in sessionReadOnlyCheck.ts, called
+  //   with a fresh `getAgents()` fetch.
   let homeBoundAgentName = $state<string | null>(null);
-  // #2604: mirrors SessionDropdownHeader's `agentsLoaded` — true once
-  // getAgents() has resolved (success or failure) at least once for the
-  // CURRENT thread-open on Home. `homeBoundAgentName === null` is ambiguous
-  // between "genuinely unbound" and "haven't checked yet"; this flag
-  // disambiguates for ChatPanel's speaker-label fallback (agentsLoadedProp).
-  // Reset to false alongside homeBoundAgentName on every thread change below
-  // so a session switch re-enters the loading state instead of carrying the
-  // previous session's resolved-ness forward.
+  // - `homeAgentsLoaded` (#2604): true once `getAgents()` has resolved (success
+  //   or failure) at least once for the CURRENT thread-open. `null` name is
+  //   ambiguous between "genuinely unbound" and "haven't checked yet"; this
+  //   flag tells them apart for ChatPanel's speaker-label fallback
+  //   (`agentsLoadedProp`). Reset to false with the name on every thread change.
   let homeAgentsLoaded = $state(false);
 
-  // History, superseded by #905a (resolveOpenSessionBinding, below): the
-  // resolution no longer depends on the Home layout or on 'workspace'.
-  // D22/#2643 root-cause fix: on real Home, $sessionStore.activeSession is
-  // undefined when this effect first fires — nothing populates the session
-  // store on Home (SessionsDrawer.svelte manages its own local session list
-  // and never touches sessionStore; only SessionDropdownHeader, a
-  // project-surface-only component, calls sessionStore.loadSessions). The
-  // thread instead resolves via the NAV event (pane-navigation-complete,
-  // navigation.ts) AFTER mount, which sets $activeChatThreadId — but the old
-  // effect keyed off $sessionStore.activeSession, so it never re-ran once NAV
-  // resolved. Keying off $activeChatThreadId instead means this effect reacts
-  // correctly when NAV sets it. The session itself is resolved via
-  // sessionStore.getActiveSession('workspace') — the same store action
-  // SessionDropdownHeader implicitly relies on via loadSessions, and the same
-  // 'workspace' surface constant loadOrCreateThread/navigateTo already use for
-  // Home. This also populates $sessionStore.activeSession as a side effect,
-  // which fixes isFreshSession and resolveGreetingAgentName's bound-agent
-  // lookup above — both read $sessionStore.activeSession and shared the exact
-  // same undefined-on-Home root cause.
-  //
-  // #2794: extracted from the inline $effect body into a standalone,
-  // directly-callable function. Root cause of #2794 (onboarding sender label
-  // stuck on "Pane"): this resolution previously only ran inside the $effect
-  // below, which is keyed on $activeChatThreadId/isHomeSurface. On a fresh
-  // install, navigation.ts sets $activeChatThreadId at app boot — BEFORE
-  // onboarding has created the first ai_agents row — so this resolves once
-  // to homeBoundAgentName=null/homeAgentsLoaded=true and never re-runs,
-  // because $activeChatThreadId never changes again across the onboarding
-  // flow (see docs/audits/2026-08-31-2794-2783-formal-diagnosis.md). Having
-  // this as a callable function lets a 'pane-onboarding-complete' listener
-  // (below) re-trigger the exact same resolution once the agent actually
-  // exists, without duplicating the logic or touching the effect's own
-  // thread-change trigger.
+  // #2794: the resolution is a callable function, not only an $effect body.
+  // Root cause of #2794 (onboarding sender label stuck on "Pane"): on a fresh
+  // install, navigation.ts sets $activeChatThreadId at app boot, BEFORE
+  // onboarding has created the first ai_agents row, so a resolution that ran
+  // once on a thread change resolved to a null name and never ran again,
+  // because the thread id never changes across the onboarding flow (see
+  // docs/audits/2026-08-31-2794-2783-formal-diagnosis.md). A
+  // 'pane-onboarding-complete' listener re-triggers the same resolution once
+  // the agent exists.
   const homeLockRecheck = createLockRecheck({
     apply: state => {
       homeReadOnlyState = state;
@@ -753,46 +713,6 @@
   });
 
 
-
-  /**
-   * Called by SessionDropdownHeader (project dropdown) and SessionsDrawer (home drawer)
-   * when the user switches to a different session.
-   * Sets the active thread id and reloads the message list for the new session.
-   * (#395 PR7, #395 fix)
-   *
-   * Exported so +page.svelte can pass it to SessionsDrawer as onSessionSwitch.
-   */
-  export async function handleSessionSwitch(session: Session) {
-    // #3155 C49b: this is the "manual navigation" choke point Reed's
-    // diagnosis named — the ONE session-switch path that bypasses
-    // `navigateTo` entirely (see this function's own doc comment below), so
-    // it is also the one path that previously never cleared a pending job-
-    // session back target. Before this fix, entering a job session via the
-    // Scheduled-panel card or the notification bell, then manually picking
-    // an unrelated session from the sidebar/drawer, left `jobSessionBackTarget`
-    // non-null — the floating back button then rendered on whatever session
-    // the user landed on (Matt's repro: it followed him onto Aurum). Cleared
-    // FIRST, unconditionally, before anything else in this function runs.
-    jobSessionBackTarget.set(null);
-    $activeChatThreadId = session.id;
-    // #3155 C49b: mirror the switched-to session's own origin — see
-    // `activeSessionOrigin`'s own doc comment (`$lib/stores/app.ts`).
-    $activeSessionOrigin = session.origin ?? null;
-    $activeSessionProjectId = session.project_id ?? null; // #897
-    rememberOpenSession(session); // #899: job sessions are skipped
-    // §36.7 (#3050 PR 6): this is the ONE session-switch path that bypasses
-    // `navigateTo` entirely (SessionsDrawer/SessionDropdownHeader call this
-    // directly, not navigateTo — see this function's own doc comment above)
-    // — so `navigateTo`'s own `setViewingSession` call never fires for it.
-    // Non-fatal on failure, same as navigateTo's own call: a stale gate
-    // means a notification fires it shouldn't, not a crash.
-    try {
-      await api.setViewingSession(session.id);
-    } catch (e) {
-      console.warn('[CHAT] setViewingSession failed (non-fatal):', e);
-    }
-    await loadMessages(session.id);
-  }
 
   // #3155 C49b: the actual predicate is `shouldShowJobSessionBackButton`
   // (`$lib/services/jobSessionBack.ts`) — extracted as a pure function so
@@ -1721,15 +1641,13 @@
       onSendMessage={handleSendMessage}
       onStop={handleStopTurn}
       placeholder={homePlaceholder || 'Message your agents…'}
-      projectName={currentProjectName}
-        projectId={currentProjectId || "__global__"}
-      showHeader={showHeader && $activeProject !== null && $activeProject?.name !== 'Pane System'}
-      headerTitle={currentProjectName}
+      projectId={currentProjectId || "__global__"}
+      showSessionSwitcher={true}
       readOnlyState={homeReadOnlyState}
       boundAgentNameProp={homeBoundAgentName}
       agentsLoadedProp={homeAgentsLoaded}
 
-      onClose={showClose ? closeSidebar : undefined}
+      onClose={showClose && !alwaysOpen ? closeSidebar : undefined}
       {memoryIndicator}
       {memoryToast}
       {memoryToastId}
@@ -1752,7 +1670,6 @@
       {navError}
       onClearNavError={() => navError = null}
       onOpenSettings={() => { navigateTo({ view: 'settings' }); }}
-      onSessionSwitch={handleSessionSwitch}
       activeThreadId={$activeChatThreadId}
       onChipInserted={(jobId, sessionId) => { void loadMessages(sessionId); }}
       onNoteLinkClick={navigateToNoteById}

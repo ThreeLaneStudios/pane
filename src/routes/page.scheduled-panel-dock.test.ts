@@ -10,7 +10,7 @@
  * `page.settings-no-chat-pane.test.ts` and
  * `Settings.provider-switch-model-refresh.test.ts`) — `+page.svelte`
  * requires a full Tauri window context and heavy child components
- * (ChatSidebar, SessionsDrawer, CanvasRenderer), so this asserts against
+ * (ChatSidebar, CanvasRenderer), so this asserts against
  * the source directly rather than mounting the component.
  */
 
@@ -29,7 +29,7 @@ describe('#3050 PR 8 — ScheduledPanel mounts docked on the left of Home', () =
     expect(pageSource).toMatch(/import ScheduledPanel from ['"]\$lib\/components\/ScheduledPanel\.svelte['"]/);
   });
 
-  it('ScheduledPanel is gated to the home view only, same as SessionsDrawer', () => {
+  it('ScheduledPanel is gated to the home view only', () => {
     const gateMatch = pageSource.match(/\{#if \$canvasState\.view === 'home'\}\s*(?:<!--[\s\S]*?-->\s*)?<ScheduledPanel/);
     expect(gateMatch).not.toBeNull();
   });
@@ -67,7 +67,7 @@ describe('#3050 PR 8 — ScheduledPanel holds a fixed 352px width, flex-shrink: 
 });
 
 describe('#3050 PR 8 — the squish is inherited for free from the existing .chat-panel.home-view flex row (unchanged by this PR)', () => {
-  it('.chat-panel.home-view is still flex-direction: row (ScheduledPanel + ChatSidebar + SessionsDrawer as flex-row siblings)', () => {
+  it('.chat-panel.home-view is still flex-direction: row (ScheduledPanel + ChatSidebar as flex-row siblings; the Sessions drawer is gone, #905c)', () => {
     const match = pageSource.match(/\.chat-panel\.home-view\s*\{([^}]*)\}/);
     expect(match).not.toBeNull();
     expect(match?.[1]).toMatch(/flex-direction:\s*row/);

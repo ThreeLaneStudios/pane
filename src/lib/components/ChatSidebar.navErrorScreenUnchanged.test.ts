@@ -154,6 +154,7 @@ vi.mock('$lib/services/streamManager', () => ({
 }));
 
 import { sessionStore } from '$lib/stores/sessionStore';
+import { openSessionLikeSwitcher } from '$lib/test-helpers/openSessionLikeSwitcher';
 
 afterEach(() => {
   (sessionStore as any).__set({ sessions: [], activeSession: null, loading: false, error: null });
@@ -177,7 +178,7 @@ describe('#3044 item 7 — a rejected navigate target shows the error banner AND
 
     const { container, component } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
     appStoreMod.activeChatThreadId.set('sess-naverr-1');
-    await (component as any).handleSessionSwitch(mkHomeSession());
+    await openSessionLikeSwitcher(mkHomeSession());
 
     // Send a real message — this is what causes ChatSidebar to call
     // streamManager.startStream(...), which our mock intercepts to capture

@@ -53,8 +53,8 @@ export function recordJobSessionEntry(previousSessionId: string | null | undefin
  * condition) is "somewhere to go back TO" — it says nothing about where
  * the user IS right now. Reed's diagnosis: a back target set while
  * entering a job session, then surviving a manual sidebar/drawer switch
- * (`ChatSidebar.svelte`'s `handleSessionSwitch`, which now clears the
- * target — see its own doc comment — but didn't before this fix)
+ * (the session switcher, which now clears the target before it opens the
+ * session, but the old switch handler didn't before this fix)
  * rendered the button on whatever unrelated session the user landed on
  * (Matt's repro: Aurum). `activeOrigin` is the SECOND, now-required
  * condition: the active session's own `origin` column must be

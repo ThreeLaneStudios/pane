@@ -42,6 +42,12 @@
      * a phantom session when the user hides the last visible session. (#395)
      */
     isLastVisible?: boolean;
+    /**
+     * The reason shown on the disabled Hide item. Only used while `isLastVisible`
+     * is true. The caller knows why (the open row, or a group's only visible
+     * session). Defaults to the only-visible-session text.
+     */
+    hideDisabledReason?: string;
     onSwitch?: (session: Session) => void;
     onHide?: (sessionId: string) => void;
     onUnhide?: (sessionId: string) => void;
@@ -53,6 +59,7 @@
     allAgents = [],
     compact = false,
     isLastVisible = false,
+    hideDisabledReason = 'Cannot hide the only visible session',
     onSwitch,
     onHide,
     onUnhide,
@@ -208,6 +215,14 @@
     startEdit();
   }
 
+  // Enter or Space picks the row only when the row itself has focus. The same
+  // keydown also bubbles up from the rename box, the options button, and the
+  // Unhide button, which handle their own keys (#905c).
+  function onRowKeydown(e: KeyboardEvent) {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') handleRowClick();
+  }
+
   function handleRowClick() {
     if (editing) return;
     onSwitch?.(session);
@@ -222,7 +237,7 @@
   onclick={handleRowClick}
   role="button"
   tabindex="0"
-  onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') handleRowClick(); }}
+  onkeydown={onRowKeydown}
 >
   <!-- Active left rail -->
   {#if session.is_active}
@@ -327,7 +342,7 @@
                 role="menuitem"
                 onclick={handleHide}
                 disabled={isLastVisible}
-                title={isLastVisible ? 'Cannot hide the only visible session' : 'Hide this session (reversible)'}
+                title={isLastVisible ? hideDisabledReason : 'Hide this session (reversible)'}
                 aria-disabled={isLastVisible}
               >
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

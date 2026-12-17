@@ -71,7 +71,6 @@ function baseProps(overrides: Record<string, any> = {}) {
   return {
     messages: [jobBriefMessage()],
     onSendMessage: vi.fn(),
-    showHeader: false,
     projectId: 'project-test',
     ...overrides,
   };

@@ -70,7 +70,7 @@
   // ── Handlers ───────────────────────────────────────────────────────────────
 
   // #3151 PR1 Commit F: exported (same convention `ChatSidebar.svelte`'s
-  // `handleSessionSwitch`/`navigateToNoteById` already use) so the back-
+  // `navigateToNoteById` already uses) so the back-
   // target recording on the bell's session-click path has a real,
   // directly-callable Vitest surface — not asserted only by proxy
   // through `jobSessionBack.test.ts`'s own pure-function tests.

@@ -36,6 +36,7 @@ import ChatSidebar from './ChatSidebar.svelte';
 import * as sessionStoreMod from '$lib/stores/sessionStore';
 import * as appStoreMod from '$lib/stores/app';
 import * as apiMod from '$lib/api';
+import { openSessionLikeSwitcher } from '$lib/test-helpers/openSessionLikeSwitcher';
 
 // ─── Global polyfills (mirrors ChatSidebar.homeAgentName.test.ts) ─────────
 
@@ -239,7 +240,7 @@ describe('ChatSidebar — Home bound-agent name re-resolves after onboarding com
     const { container, component } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
 
     appStoreMod.activeChatThreadId.set('sess-fresh-install-1');
-    await (component as any).handleSessionSwitch(mkFreshHomeSession());
+    await openSessionLikeSwitcher(mkFreshHomeSession());
 
     // Terminal state per the diagnosis: homeBoundAgentName stays null,
     // homeAgentsLoaded becomes true — the label falls through to 'Pane'.
@@ -288,7 +289,7 @@ describe('ChatSidebar — Home bound-agent name re-resolves after onboarding com
     const { container, component } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
 
     appStoreMod.activeChatThreadId.set('sess-fresh-install-1');
-    await (component as any).handleSessionSwitch(mkFreshHomeSession());
+    await openSessionLikeSwitcher(mkFreshHomeSession());
 
     await waitFor(() => {
       const sender = container.querySelector('.chat-sender');
@@ -324,7 +325,7 @@ describe('ChatSidebar — Home bound-agent name re-resolves after onboarding com
     const { container, component } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
 
     appStoreMod.activeChatThreadId.set('sess-fresh-install-1');
-    await (component as any).handleSessionSwitch(mkFreshHomeSession());
+    await openSessionLikeSwitcher(mkFreshHomeSession());
 
     await waitFor(() => {
       const sender = container.querySelector('.chat-sender');

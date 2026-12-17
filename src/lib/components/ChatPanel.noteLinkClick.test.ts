@@ -60,7 +60,6 @@ function baseProps(overrides: Record<string, any> = {}) {
       },
     ],
     onSendMessage: vi.fn(),
-    showHeader: false,
     projectId: 'project-test',
     ...overrides,
   };

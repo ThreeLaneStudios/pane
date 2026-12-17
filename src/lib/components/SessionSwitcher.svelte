@@ -21,8 +21,8 @@
    * until #906. The old header and drawer are still mounted until 905c.
    *
    * Hide is disabled on the open row and on a group's only visible session.
-   * `SessionRow` owns the disabled item's tooltip, so a note under the open
-   * row states the reason.
+   * `SessionRow` owns the disabled item's tooltip and takes the reason from
+   * here; a note under the open row says the same.
    */
   import { onMount } from 'svelte';
   import { get } from 'svelte/store';
@@ -212,7 +212,7 @@
   // ─── Actions ─────────────────────────────────────────────────────────────
 
   async function pick(id: string): Promise<void> {
-    if (busy || renameJustCommitted) return;
+    if (busy) return;
     closePanel(false);
     if (id === openId) return;
     busy = true;
@@ -253,14 +253,7 @@
   }
   const hideRow = (id: string) => rowAction('hide', () => sessionStore.hideSession(id, storeScope(id)));
   const unhideRow = (id: string) => rowAction('unhide', () => sessionStore.unhideSession(id, storeScope(id)));
-  /**
-   * `SessionRow` commits a rename on Enter and the same keydown then reaches
-   * the row, which would pick it. A pick in the same event is ignored.
-   */
-  let renameJustCommitted = false;
   const renameRow = (id: string, title: string) => {
-    renameJustCommitted = true;
-    setTimeout(() => { renameJustCommitted = false; }, 0);
     // The open record takes the new title only once the backend has saved it,
     // so a failed rename leaves the closed line on the saved name.
     return rowAction('rename', async () => {
@@ -343,13 +336,7 @@
     stops[next].focus();
   }
 
-  /**
-   * A row is a button that holds buttons (the options menu, Unhide). Enter or
-   * Space on an inner button must press that button, not also pick the row.
-   */
-  function guardInnerButtons(e: KeyboardEvent) {
-    if ((e.key === 'Enter' || e.key === ' ') && (e.target as HTMLElement).tagName === 'BUTTON') e.stopPropagation();
-  }
+  const OPEN_ROW_HIDE_REASON = 'This session is open. Switch to another session to hide it.';
 
   function retry() { void refreshSessionGroups(); }
 </script>
@@ -445,12 +432,13 @@
 
             {#if isExpanded(g.projectId)}
               {#each g.visible as item (item.id)}
-                <div class="ss-row" onkeydowncapture={guardInnerButtons} role="presentation">
+                <div class="ss-row" role="presentation">
                   <SessionRow
                     session={asRow(item)}
                     allAgents={agents}
                     compact={true}
                     isLastVisible={item.id === openId || g.totalVisible === 1}
+                    hideDisabledReason={item.id === openId ? OPEN_ROW_HIDE_REASON : undefined}
                     onSwitch={(s) => pick(s.id)}
                     onHide={hideRow}
                     onRename={renameRow}
@@ -473,7 +461,7 @@
                 {/if}
                 {#if hiddenShown(g.projectId)}
                   {#each g.hidden as item (item.id)}
-                    <div class="ss-row" onkeydowncapture={guardInnerButtons} role="presentation">
+                    <div class="ss-row" role="presentation">
                       <SessionRow
                         session={asRow(item)}
                         allAgents={agents}

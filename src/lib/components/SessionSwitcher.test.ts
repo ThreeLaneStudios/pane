@@ -294,6 +294,51 @@ describe('row menu', () => {
     expect(api.hideSession).not.toHaveBeenCalled();
   });
 
+  it('the open row\'s disabled Hide gives the real reason, not the only-visible text (#905c)', async () => {
+    const open = item({ id: 'o', title: 'Open row' });
+    items = [open, item({ id: 'b', title: 'Second' })];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const row = within(screen.getByTestId('ss-panel')).getAllByText('Open row')[0].closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    const hide = within(row).getByRole('menuitem', { name: /Hide/ }) as HTMLButtonElement;
+    expect(hide.title).toBe('This session is open. Switch to another session to hide it.');
+    expect(hide.title).not.toMatch(/only visible/);
+  });
+
+  it('a group\'s only visible session that is not open keeps the only-visible reason (#905c)', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    const lone = item({ id: 'l', title: 'Lone project row', project_id: 'p1' });
+    items = [open, lone];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const panel = screen.getByTestId('ss-panel');
+    await fireEvent.click(within(panel).getByRole('button', { name: /Pane Marketing/ }));
+    const row = within(panel).getByText('Lone project row').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    const hide = within(row).getByRole('menuitem', { name: /Hide/ }) as HTMLButtonElement;
+    expect(hide.title).toBe('Cannot hide the only visible session');
+  });
+
+  it('Enter in a row\'s rename box renames it and does not switch to it (#905c)', async () => {
+    const open = item({ id: 'o', title: 'Open one' });
+    const b = item({ id: 'b', title: 'Other row' });
+    items = [open, b];
+    openIt(open);
+    await mount();
+    await openPanel();
+    const row = within(screen.getByTestId('ss-panel')).getByText('Other row').closest('.session-row') as HTMLElement;
+    await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
+    await fireEvent.click(within(row).getByRole('menuitem', { name: /Rename/ }));
+    const input = within(row).getByLabelText('Rename session') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'Renamed' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(api.renameSession).toHaveBeenCalledWith('b', 'Renamed'));
+    expect(api.switchSession).not.toHaveBeenCalled();
+  });
+
   it('Hide is disabled for the only visible session of a group', async () => {
     const open = item({ id: 'o', title: 'Open' });
     const lone = item({ id: 'l', title: 'Lone project row', project_id: 'p1' });
@@ -765,5 +810,99 @@ describe('copy', () => {
       .map((e) => [e.getAttribute('aria-label'), e.getAttribute('placeholder')].join(' '))
       .join(' ');
     expect(attrs).not.toMatch(/Zorblat|Quill/);
+  });
+});
+
+// ─── #905c: behaviours the deleted Sessions drawer and session header tests covered ──
+
+describe('the New session picker lists only agents that can start a session (ported from the drawer and header tests, #905c)', () => {
+  async function pickerNames(open: SessionListItem): Promise<string> {
+    items = [open];
+    openIt(open);
+    await mount();
+    await fireEvent.click(screen.getByTestId('ss-new-line'));
+    await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+    return screen.getByTestId('ns-sheet').textContent ?? '';
+  }
+  const conn = (runtime_type: string, connected: boolean) =>
+    ({ runtime_type, connected, masked_credential: null, endpoint: null, error: null, agents: [] }) as any;
+  const gateway = (o: Partial<Agent> = {}) =>
+    agent({ id: 'oc1', name: 'Gateway One', is_default: false, runtime_type: 'openclaw', runtime_ref: 'oc-main', source: 'openclaw', ...o });
+
+  it('mixed scenario: agents of two connected runtimes both show', async () => {
+    vi.mocked(api.getAgents).mockResolvedValue([agent(), gateway()]);
+    vi.mocked(api.listRuntimeConnections).mockResolvedValue([conn('openrouter', true), conn('openclaw', true)]);
+    const text = await pickerNames(item({ id: 'o', title: 'Open' }));
+    expect(text).toContain('Zorblat Prime');
+    expect(text).toContain('Gateway One');
+  });
+
+  it('a disconnected runtime leaves its agent out, and the other runtime\'s agent still shows', async () => {
+    vi.mocked(api.getAgents).mockResolvedValue([agent(), gateway()]);
+    vi.mocked(api.listRuntimeConnections).mockResolvedValue([conn('openrouter', true), conn('openclaw', false)]);
+    const text = await pickerNames(item({ id: 'o', title: 'Open' }));
+    expect(text).toContain('Zorblat Prime');
+    expect(text).not.toContain('Gateway One');
+  });
+
+  it('an inactive agent is left out even on a connected runtime', async () => {
+    vi.mocked(api.getAgents).mockResolvedValue([agent(), agent({ id: 'ina', name: 'Sleepy Agent', is_default: false, is_active: false })]);
+    const text = await pickerNames(item({ id: 'o', title: 'Open' }));
+    expect(text).toContain('Zorblat Prime');
+    expect(text).not.toContain('Sleepy Agent');
+  });
+
+  it('real subagents (role sub with a runtime ref) are left out; local agents and non-sub agents with a runtime ref stay', async () => {
+    vi.mocked(api.getAgents).mockResolvedValue([
+      agent(),
+      agent({ id: 'loc', name: 'Local Helper', is_default: false, role: 'sub', runtime_ref: null }),
+      gateway({ id: 'oc2', name: 'Gateway Main', role: 'main' }),
+      gateway({ id: 'sub1', name: 'Gateway Subagent', role: 'sub' }),
+    ]);
+    vi.mocked(api.listRuntimeConnections).mockResolvedValue([conn('openrouter', true), conn('openclaw', true)]);
+    const text = await pickerNames(item({ id: 'o', title: 'Open' }));
+    expect(text).toContain('Local Helper');
+    expect(text).toContain('Gateway Main');
+    expect(text).not.toContain('Gateway Subagent');
+  });
+
+  it('the list closes when New session starts (ported from the header\'s "dropdown closes after New Session")', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await openPanel();
+    expect(screen.getByTestId('ss-panel')).toBeTruthy();
+    await fireEvent.click(screen.getByTestId('ss-new-panel'));
+    await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+    expect(screen.queryByTestId('ss-panel')).toBeNull();
+  });
+});
+
+describe('crew chip states beyond one member (ported from the header\'s crew-state tests, #905c)', () => {
+  it('four crew members: three chips and "+1", and the tooltip names all four', async () => {
+    const names = ['Quill Second', 'Rune Third', 'Sage Fourth', 'Tern Fifth'];
+    vi.mocked(api.getAgents).mockResolvedValue([
+      agent(),
+      ...names.map((name, i) => agent({ id: `c${i}`, name, is_default: false })),
+    ]);
+    const o = item({ id: 'o', title: 'Open', crew_agent_ids: JSON.stringify(names.map((_, i) => `c${i}`)) });
+    items = [o];
+    openIt(o);
+    await mount();
+    const btn = await screen.findByTestId('ss-crew-btn');
+    expect(btn.querySelectorAll('.ss-av')).toHaveLength(4);
+    expect(btn.textContent).toContain('+1');
+    for (const name of names) expect(btn.getAttribute('title')).toContain(name);
+  });
+
+  it('no crew: the "Crew" add chip shows and no member chips', async () => {
+    const o = item({ id: 'o', title: 'Open', crew_agent_ids: null });
+    items = [o];
+    openIt(o);
+    await mount();
+    const add = await screen.findByTestId('ss-crew-add-btn');
+    expect(add.textContent).toContain('Crew');
+    expect(screen.queryByTestId('ss-crew-btn')).toBeNull();
   });
 });

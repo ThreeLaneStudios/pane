@@ -36,7 +36,7 @@ beforeEach(() => vi.clearAllMocks());
 
 const agent = { id: 'a1', name: 'Zed', is_default: true, is_active: true, runtime_type: 'openrouter', role: 'main' };
 function baseProps(o: Record<string, any> = {}) {
-  return { messages: [], onSendMessage: vi.fn(), showHeader: false, projectId: 'project-test', onSessionSwitch: vi.fn(), ...o };
+  return { messages: [], onSendMessage: vi.fn(), projectId: 'project-test', showSessionSwitcher: true, ...o };
 }
 const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
 
@@ -88,7 +88,7 @@ describe('one composer box, message box on top, one row under it', () => {
   });
 
   it('without a session list (the onboarding chat) the row is attach and Send only', () => {
-    render(ChatPanel, baseProps({ onSessionSwitch: undefined }));
+    render(ChatPanel, baseProps({ showSessionSwitcher: false }));
     const row = screen.getByTestId('composer-row');
     expect(row.contains(screen.getByTestId('attach-file-picker-btn'))).toBe(true);
     expect(row.contains(screen.getByRole('button', { name: 'Send message' }))).toBe(true);

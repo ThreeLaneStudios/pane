@@ -39,7 +39,7 @@ beforeAll(() => {
 beforeEach(() => vi.clearAllMocks());
 
 function baseProps(o: Record<string, any> = {}) {
-  return { messages: [], onSendMessage: vi.fn(), showHeader: false, projectId: 'project-test', onSessionSwitch: vi.fn(), ...o };
+  return { messages: [], onSendMessage: vi.fn(), projectId: 'project-test', showSessionSwitcher: true, ...o };
 }
 const agent = { id: 'a1', name: 'Zed', is_default: true, is_active: true, runtime_type: 'openrouter', role: 'main' };
 
@@ -63,13 +63,33 @@ describe('the switcher in the composer', () => {
   });
 
   it('is not mounted on a chat surface that has no session list (the onboarding chat)', () => {
-    render(ChatPanel, baseProps({ onSessionSwitch: undefined }));
+    render(ChatPanel, baseProps({ showSessionSwitcher: false }));
     expect(screen.queryByTestId('ss-trigger')).toBeNull();
+    expect(screen.queryByTestId('ss-new-line')).toBeNull();
+  });
+
+  it('is off unless a surface turns it on', () => {
+    const { showSessionSwitcher: _omit, ...withoutIt } = baseProps();
+    render(ChatPanel, withoutIt);
+    expect(screen.queryByTestId('ss-trigger')).toBeNull();
+  });
+
+  it('the gate is the explicit prop, and the deleted onSessionSwitch prop is gone (#905c)', () => {
+    const src = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
+    expect(src).not.toMatch(/onSessionSwitch/);
+    expect(src).toMatch(/\{#if showSessionSwitcher\}/);
+  });
+
+  it('the real chat turns it on and the onboarding chat does not (source scan)', () => {
+    const sidebar = readFileSync(resolve(__dirname, 'ChatSidebar.svelte'), 'utf8');
+    const workshop = readFileSync(resolve(__dirname, 'WorkshopReview.svelte'), 'utf8');
+    expect(sidebar).toMatch(/showSessionSwitcher/);
+    expect(workshop).not.toMatch(/showSessionSwitcher/);
   });
 });
 
 describe('the temporary fold button (removed later by #925)', () => {
-  it('shows when the chat can be folded and there is no header, and folds on click', async () => {
+  it('shows whenever the chat can be folded, on every page, and folds on click', async () => {
     const onClose = vi.fn();
     render(ChatPanel, baseProps({ onClose }));
     const btn = screen.getByRole('button', { name: 'Fold the chat' });
@@ -82,9 +102,12 @@ describe('the temporary fold button (removed later by #925)', () => {
     expect(screen.queryByRole('button', { name: 'Fold the chat' })).toBeNull();
   });
 
-  it('is absent while the old header, which has its own fold button, is mounted', () => {
-    render(ChatPanel, baseProps({ onClose: vi.fn(), showHeader: true, headerTitle: 'P' }));
-    expect(screen.queryByRole('button', { name: 'Fold the chat' })).toBeNull();
+  it('is the only fold control, on a project page and on a Home session alike (#905c)', () => {
+    for (const projectId of ['proj-9', '__global__', undefined]) {
+      const { unmount } = render(ChatPanel, baseProps({ onClose: vi.fn(), projectId }));
+      expect(screen.getAllByRole('button', { name: /fold/i })).toHaveLength(1);
+      unmount();
+    }
   });
 
   it('carries a code comment naming #925', () => {

@@ -13,7 +13,7 @@
  *   - Message streaming
  *   - File attachment flow
  *   - Scroll-to-bottom behaviour
- *   - SessionDropdownHeader interactions
+ *   - the session switcher (see SessionSwitcher.test.ts)
  *
  * §395 PR B — design corrections
  */
@@ -83,7 +83,7 @@ vi.mock('$lib/api', () => ({
   ]),
 }));
 
-// Mock sessionStore so SessionDropdownHeader (sub-component) doesn't break.
+// Mock sessionStore for the sub-components that read it.
 vi.mock('$lib/stores/sessionStore', async (importOriginal) => {
   const original = await importOriginal() as any;
   const { writable } = await import('svelte/store');
@@ -106,7 +106,7 @@ vi.mock('$lib/stores/sessionStore', async (importOriginal) => {
       unhideSession: vi.fn().mockResolvedValue(undefined),
       renameSession: vi.fn().mockResolvedValue(undefined),
       reset: vi.fn(),
-      // Test-only setter (mirrors SessionDropdownHeader.test.ts's __set pattern).
+      // Test-only setter.
       __set: store.set,
     },
     sortSessions: original.sortSessions,
@@ -126,7 +126,6 @@ function baseProps() {
   return {
     messages: [] as any[],
     onSendMessage: vi.fn(),
-    showHeader: false,      // skip SessionDropdownHeader for these tests
     projectId: 'project-test',
   };
 }
@@ -205,9 +204,11 @@ describe('ChatPanel — D-4 fresh-session hint', () => {
 //
 // Pins the exact contradiction from Matt's DMG: the read-only banner's label
 // must be derived from the bound agent's own runtime (agentRuntimeType), the
-// same identity source the header uses — never from the retired
-// `ai_settings.provider` global scalar. showHeader=true so
-// SessionDropdownHeader's onReadOnlyChange wiring actually fires.
+// same identity source the old session header used — never from the retired
+// `ai_settings.provider` global scalar. Since #905c ChatSidebar computes the
+// lock state for every page and passes it in as `readOnlyState`; these cases
+// hand ChatPanel that state directly. (Which sessions are locked is pinned by
+// `ChatSidebar.homeLockBanner.test.ts` and `sessionReadOnlyCheck.test.ts`.)
 
 describe('ChatPanel — read-only banner runtime attribution', () => {
   function ocAgent(overrides: Partial<any> = {}) {
@@ -258,7 +259,7 @@ describe('ChatPanel — read-only banner runtime attribution', () => {
     });
   });
 
-  it('OC runtime disconnected: banner names "OpenClaw", agreeing with the header label', async () => {
+  it('OC runtime disconnected: banner names "OpenClaw", from the bound agent\'s own runtime', async () => {
     const agent = ocAgent();
     (apiMod.getAgents as any).mockResolvedValue([agent]);
     (apiMod.listRuntimeConnections as any).mockResolvedValue([
@@ -274,42 +275,32 @@ describe('ChatPanel — read-only banner runtime attribution', () => {
       error: null,
     });
 
-    render(ChatPanel, { ...baseProps(), showHeader: true });
+    render(ChatPanel, { ...baseProps(), readOnlyState: { reason: 'provider', agent } });
 
-    // Header binding line ("OpenClaw") and the read-only banner's "disconnected"
-    // text must both resolve to the SAME label — never "OpenRouter" or any
-    // other stale global-scalar value.
-    await waitFor(() => {
-      expect(screen.getAllByText('OpenClaw').length).toBeGreaterThan(0);
-    });
+    // The banner's label comes from the bound agent's own runtime, never
+    // "OpenRouter" or any other stale global-scalar value.
     await waitFor(() => {
       expect(screen.getByText(/OpenClaw connection is disconnected/)).toBeTruthy();
     });
     expect(screen.queryByText(/OpenRouter/)).toBeNull();
   });
 
-  it('OC runtime connected: no read-only banner at all', async () => {
+  it('the banner and the disabled composer follow the readOnlyState prop on and off (connected: no banner)', async () => {
     const agent = ocAgent();
     (apiMod.getAgents as any).mockResolvedValue([agent]);
-    (apiMod.listRuntimeConnections as any).mockResolvedValue([
-      { runtime_type: 'openclaw', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] },
-      { runtime_type: 'openrouter', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] },
-      { runtime_type: 'anthropic', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] },
-      { runtime_type: 'ollama', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] },
-    ]);
-    (sessionStoreMod.sessionStore as any).__set({
-      sessions: [mkSession()],
-      activeSession: mkSession(),
-      loading: false,
-      error: null,
-    });
+    const { container, rerender } = render(ChatPanel, { ...baseProps(), readOnlyState: null });
 
-    render(ChatPanel, { ...baseProps(), showHeader: true });
-
-    await waitFor(() => {
-      expect(screen.getAllByText('OpenClaw').length).toBeGreaterThan(0);
-    });
+    // Connected session: no banner, composer usable.
     expect(screen.queryByText('This session is read-only')).toBeNull();
+    expect(container.querySelector('textarea.message-input')).not.toBeNull();
+
+    await rerender({ readOnlyState: { reason: 'provider', agent } });
+    await waitFor(() => expect(screen.getByText(/OpenClaw connection is disconnected/)).toBeTruthy());
+    expect(container.querySelector('textarea.message-input')).toBeNull();
+
+    await rerender({ readOnlyState: null });
+    await waitFor(() => expect(screen.queryByText(/OpenClaw connection is disconnected/)).toBeNull());
+    expect(container.querySelector('textarea.message-input')).not.toBeNull();
   });
 });
 
@@ -317,10 +308,9 @@ describe('ChatPanel — read-only banner runtime attribution', () => {
 //
 // Pins Matt's repro 3 fix: a message's speaker label must resolve
 // message.agent_name → sessionBoundAgentName (the SESSION's own bound agent,
-// surfaced via SessionDropdownHeader's onBoundAgentChange) → generic
-// legacy-NULL copy — and must NEVER fall back to mainAgentName (the app-wide
-// default agent). showHeader=true so SessionDropdownHeader actually mounts
-// and its onBoundAgentChange callback fires.
+// handed in as `boundAgentNameProp`, which ChatSidebar resolves for every
+// page since #905c) → generic legacy-NULL copy — and must NEVER fall back to
+// mainAgentName (the app-wide default agent).
 
 describe('ChatPanel — #2604 RC-B speaker-label fallback', () => {
   function biffAgent(overrides: Partial<any> = {}) {
@@ -425,7 +415,7 @@ describe('ChatPanel — #2604 RC-B speaker-label fallback', () => {
       // agent_name intentionally absent
     };
 
-    const { container } = render(ChatPanel, { ...baseProps(), showHeader: true, messages: [liveMessage] });
+    const { container } = render(ChatPanel, { ...baseProps(), boundAgentNameProp: 'Biff', agentsLoadedProp: true, messages: [liveMessage] });
 
     await waitFor(() => {
       const sender = container.querySelector('.chat-sender');
@@ -460,7 +450,7 @@ describe('ChatPanel — #2604 RC-B speaker-label fallback', () => {
       tool_results: null,
     };
 
-    const { container } = render(ChatPanel, { ...baseProps(), showHeader: true, messages: [liveMessage] });
+    const { container } = render(ChatPanel, { ...baseProps(), boundAgentNameProp: 'Biff', agentsLoadedProp: true, messages: [liveMessage] });
 
     await waitFor(() => {
       const sender = container.querySelector('.chat-sender');
@@ -509,7 +499,7 @@ describe('ChatPanel — #2604 RC-B speaker-label fallback', () => {
       agent_name: 'HistoricalSubAgent',
     };
 
-    const { container } = render(ChatPanel, { ...baseProps(), showHeader: true, messages: [reloadedMessage] });
+    const { container } = render(ChatPanel, { ...baseProps(), boundAgentNameProp: 'Biff', agentsLoadedProp: true, messages: [reloadedMessage] });
 
     await waitFor(() => {
       const sender = container.querySelector('.chat-sender');

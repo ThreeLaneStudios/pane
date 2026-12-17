@@ -92,8 +92,8 @@ export const jobSessionBackTarget = writable<string | null>(null);
  * #3155 C49b: the ACTIVE session's own `origin` column, mirrored
  * reactively alongside `activeChatThreadId` at every site that resolves
  * a session (`navigation.ts`'s `navigateTo` STEP 3, and
- * `ChatSidebar.svelte`'s `loadOrCreateThread`/`handleSessionSwitch`,
- * which both already receive the full `Session` object with `origin` on
+ * `ChatSidebar.svelte`'s `loadOrCreateThread` and `openInChat.ts`'s
+ * `openSessionInChat`, which both already receive the full `Session` object with `origin` on
  * it). Added so `showBackButton` can gate on "is the session CURRENTLY
  * on screen actually a job session" (`origin IN ('spawn', 'schedule')`,
  * the existing §36.11 convention for a job's own dedicated session) —
