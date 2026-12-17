@@ -37,6 +37,15 @@ export interface SessionGroupOptions {
   flat: ProjectOption[];
 }
 
+/**
+ * The one test for "may this row be offered as a project": a root row (not a
+ * folder), not a system project, and not the one named "Pane System". Shared by
+ * the New session list and the board's "Move to..." list (#913, #914).
+ */
+export function isOfferedProject(p: Project): boolean {
+  return !p.parent_id && !p.is_system && p.name !== SYSTEM_PROJECT_NAME;
+}
+
 const byName = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: 'base' }) || (a < b ? -1 : a > b ? 1 : 0);
 
 export function buildSessionGroupOptions(
@@ -47,9 +56,7 @@ export function buildSessionGroupOptions(
   const q = query.trim();
   const categoryColor = new Map(categories.map((c) => [c.category, c.color]));
 
-  const eligible = projects.filter(
-    (p) => !p.parent_id && !p.is_system && p.name !== SYSTEM_PROJECT_NAME && matchesSearchQuery(p.name, q),
-  );
+  const eligible = projects.filter((p) => isOfferedProject(p) && matchesSearchQuery(p.name, q));
 
   const named = new Map<string, Project[]>();
   const other: Project[] = [];

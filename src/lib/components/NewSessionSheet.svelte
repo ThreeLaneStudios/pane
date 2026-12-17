@@ -61,9 +61,9 @@
   import { agentInitials, groupAgentsByProvider } from '$lib/utils/agentDisplay';
   import { DEFAULT_CAPTAIN_LABEL } from '$lib/constants';
   import { matchesSearchQuery } from '$lib/utils/searchMatch';
-  import { tick } from 'svelte';
   import type { CategoryWithColor, Project } from '$lib/types';
   import { buildSessionGroupOptions, HOME_OPTION_ID, HOME_OPTION_LABEL } from '$lib/utils/sessionGroupOptions';
+  import GroupedSearchSelect from './GroupedSearchSelect.svelte';
 
   interface Props {
     /** Pre-filtered (connected-runtime) agent roster — same input the call site computes via filterConnectedAgents(). */
@@ -84,76 +84,22 @@
 
   let { agents, projects = [], categories = [], onConfirm, onCancel }: Props = $props();
 
-  const uid = $props.id();
-  const listId = `${uid}-ns-projects`;
-  const optId = (i: number) => `${uid}-ns-opt-${i}`;
-
-  // #906: Name and Project. The dropdown always opens on Home.
+  // #906: Name and Project. The dropdown always opens on Home. The dropdown
+  // itself is the shared GroupedSearchSelect (#913); this sheet keeps its data
+  // and the window-level Escape rule below, which reads the bound `pickerOpen`.
   let nameInput = $state('');
   let selectedProjectId = $state(HOME_OPTION_ID);
   let pickerOpen = $state(false);
   let projectQuery = $state('');
-  let activeIndex = $state(0);
   const allOptions = $derived(buildSessionGroupOptions(projects, categories));
   const shown = $derived(buildSessionGroupOptions(projects, categories, pickerOpen ? projectQuery : ''));
   const selectedProjectLabel = $derived(allOptions.flat.find((o) => o.id === selectedProjectId)?.label ?? HOME_OPTION_LABEL);
   const selectedProjectColor = $derived(allOptions.flat.find((o) => o.id === selectedProjectId)?.color ?? null);
-  const indexOfOption = (id: string) => shown.flat.findIndex((o) => o.id === id);
+  const leadingOptions = $derived(shown.home ? [{ id: shown.home.id, label: shown.home.label, color: null }] : []);
+  const groupedOptions = $derived(shown.groups.map((g) => ({ name: g.name, color: g.color, options: g.projects })));
 
-  function openPicker() {
-    if (pickerOpen) return;
-    projectQuery = '';
-    pickerOpen = true;
-    const at = allOptions.flat.findIndex((o) => o.id === selectedProjectId);
-    activeIndex = at >= 0 ? at : 0;
-    void scrollActiveIntoView();
-  }
-  function closePicker() {
-    pickerOpen = false;
-    projectQuery = '';
-  }
   function pickProject(id: string) {
     selectedProjectId = id;
-    closePicker();
-  }
-  async function scrollActiveIntoView() {
-    await tick();
-    document.getElementById(optId(activeIndex))?.scrollIntoView?.({ block: 'nearest' });
-  }
-  function onPickerInput(e: Event) {
-    projectQuery = (e.currentTarget as HTMLInputElement).value;
-    pickerOpen = true;
-    activeIndex = 0;
-    void scrollActiveIntoView();
-  }
-  function onPickerKeydown(e: KeyboardEvent) {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (!pickerOpen) { openPicker(); return; }
-      const last = shown.flat.length - 1;
-      if (last < 0) return;
-      activeIndex = e.key === 'ArrowDown' ? Math.min(activeIndex + 1, last) : Math.max(activeIndex - 1, 0);
-      void scrollActiveIntoView();
-    } else if (e.key === 'Enter') {
-      if (!pickerOpen) return;
-      e.preventDefault();
-      const opt = shown.flat[activeIndex];
-      if (opt) pickProject(opt.id);
-    } else if (e.key === 'Escape') {
-      // The list closes first; the sheet's own window handler never sees this
-      // key. With the list already closed it falls through and closes the sheet.
-      if (pickerOpen) {
-        e.preventDefault();
-        e.stopPropagation();
-        closePicker();
-      }
-    } else if (e.key === 'Tab') {
-      closePicker();
-    }
-  }
-  function onPickerFocusOut(e: FocusEvent) {
-    const next = e.relatedTarget as Node | null;
-    if (!next || !(e.currentTarget as HTMLElement).contains(next)) closePicker();
   }
 
   let search = $state('');
@@ -246,7 +192,7 @@
     if (e.key === 'Escape') {
       e.stopPropagation();
       // An open project list closes first (#906); a second Escape closes the sheet.
-      if (pickerOpen) { closePicker(); return; }
+      if (pickerOpen) { pickerOpen = false; projectQuery = ''; return; }
       onCancel();
     }
   }
@@ -294,86 +240,21 @@
       <span class="ns-eyb">Project</span>
       <span class="ns-hint">Where this session belongs. Fixed once it starts.</span>
     </div>
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="ns-picker" onfocusout={onPickerFocusOut}>
-      <div class="ns-combo" class:ns-combo--open={pickerOpen}>
-        <span class="ns-dot" style:background={selectedProjectColor ?? 'var(--fg-3)'} aria-hidden="true"></span>
-        <input
-          type="text"
-          class="ns-combo-in"
-          role="combobox"
-          aria-label="Project"
-          aria-haspopup="listbox"
-          aria-expanded={pickerOpen}
-          aria-controls={listId}
-          aria-autocomplete="list"
-          aria-activedescendant={pickerOpen && shown.flat.length > 0 ? optId(activeIndex) : undefined}
-          autocomplete="off"
-          placeholder={pickerOpen ? 'Search projects' : undefined}
-          value={pickerOpen ? projectQuery : selectedProjectLabel}
-          onclick={openPicker}
-          oninput={onPickerInput}
-          onkeydown={onPickerKeydown}
-          data-testid="ns-project"
-        />
-        <svg class="ns-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="m7 10 5 5 5-5" />
-        </svg>
-      </div>
-      {#if pickerOpen}
-        <div class="ns-list" role="listbox" id={listId} aria-label="Project" data-testid="ns-project-list">
-          {#if shown.home}
-            {@const i = indexOfOption(shown.home.id)}
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <div
-              id={optId(i)}
-              role="option"
-              tabindex="-1"
-              class="ns-opt"
-              class:ns-opt--active={i === activeIndex}
-              aria-selected={shown.home.id === selectedProjectId}
-              onmousedown={(e) => e.preventDefault()}
-              onclick={() => pickProject(shown.home!.id)}
-            >
-              <span class="ns-dot" style:background="var(--fg-3)" aria-hidden="true"></span>
-              <span class="ns-opt-label">{shown.home.label}</span>
-              {#if shown.home.id === selectedProjectId}
-                <svg class="ns-tick" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l4.5 4.5L19 7" /></svg>
-              {/if}
-            </div>
-          {/if}
-          {#each shown.groups as group (group.name)}
-            <div role="group" aria-label={group.name}>
-              <div class="ns-ag-g ns-opt-g" aria-hidden="true">{group.name}</div>
-              {#each group.projects as p (p.id)}
-                {@const i = indexOfOption(p.id)}
-                <!-- svelte-ignore a11y_click_events_have_key_events -->
-                <div
-                  id={optId(i)}
-                  role="option"
-                  tabindex="-1"
-                  class="ns-opt ns-opt--indent"
-                  class:ns-opt--active={i === activeIndex}
-                  aria-selected={p.id === selectedProjectId}
-                  title={p.label}
-                  onmousedown={(e) => e.preventDefault()}
-                  onclick={() => pickProject(p.id)}
-                >
-                  <span class="ns-dot" style:background={p.color ?? 'var(--fg-3)'} aria-hidden="true"></span>
-                  <span class="ns-opt-label">{p.label}</span>
-                  {#if p.id === selectedProjectId}
-                    <svg class="ns-tick" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l4.5 4.5L19 7" /></svg>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          {/each}
-          {#if shown.flat.length === 0}
-            <div class="ns-empty">No project matches "{projectQuery}"</div>
-          {/if}
-        </div>
-      {/if}
-    </div>
+    <GroupedSearchSelect
+      leading={leadingOptions}
+      groups={groupedOptions}
+      selectedId={selectedProjectId}
+      selectedLabel={selectedProjectLabel}
+      selectedColor={selectedProjectColor}
+      bind:query={projectQuery}
+      bind:open={pickerOpen}
+      onChoose={pickProject}
+      ariaLabel="Project"
+      placeholder="Search projects"
+      testId="ns-project"
+      listTestId="ns-project-list"
+      emptyText={(q) => `No project matches "${q}"`}
+    />
     <p class="ns-cr-help ns-proj-note">A Home session can work in every project. A project session changes things in its project only.</p>
 
     <div class="ns-cap-h ns-sec-gap">
@@ -565,59 +446,6 @@
   }
   .ns-field:focus { border-color: var(--accent); }
 
-  .ns-picker { display: flex; flex-direction: column; gap: 6px; }
-  .ns-combo {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    height: 38px;
-    box-sizing: border-box;
-    padding: 0 12px;
-    border: 1px solid var(--border-faint, var(--border));
-    border-radius: 8px;
-    background: var(--surface-2, #121216);
-    color: var(--fg-3);
-    cursor: pointer;
-  }
-  .ns-combo:focus-within, .ns-combo--open { border-color: var(--accent); }
-  .ns-combo-in {
-    flex: 1;
-    min-width: 0;
-    background: transparent;
-    border: none;
-    outline: none;
-    color: var(--fg-1);
-    font-size: 13.5px;
-    cursor: pointer;
-    text-overflow: ellipsis;
-  }
-  .ns-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-  .ns-chev { flex-shrink: 0; color: var(--fg-3); }
-  .ns-list {
-    border: 1px solid var(--border-faint, var(--border));
-    border-radius: 10px;
-    padding: 4px;
-    background: var(--surface-2, #121216);
-    max-height: 240px;
-    overflow-y: auto;
-  }
-  .ns-opt {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    height: 36px;
-    padding: 0 10px;
-    border-radius: 7px;
-    font-size: 13px;
-    color: var(--fg-1);
-    cursor: pointer;
-  }
-  .ns-opt--indent { padding-left: 18px; }
-  .ns-opt:hover, .ns-opt--active { background: var(--overlay-hover, rgba(255, 255, 255, 0.06)); }
-  .ns-opt[aria-selected='true'] { background: var(--accent-soft); }
-  .ns-opt-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ns-tick { flex-shrink: 0; color: var(--accent); }
-  .ns-opt-g { padding-top: 10px; }
   .ns-proj-note { margin-top: -2px; color: var(--fg-4); }
 
   .ns-search {
