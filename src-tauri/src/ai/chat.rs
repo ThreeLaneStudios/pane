@@ -615,7 +615,7 @@ mod turn_in_flight_tests_3050_pr7 {
 /// "sheet", "cells"]), keep tokens of 3+ characters (drops connector noise
 /// like "to"/"an" that would otherwise match nearly every message; every
 /// token this PR's regression tests depend on — "set", "star", "home",
-/// "filter", "status", "priority", "cells", "kanban", "tasks", "projects",
+/// "status", "priority", "cells", "tasks", "projects",
 /// "view", "navigate", "show", "all" — clears that bar), dedupe across the
 /// whole registry. Deliberately uses `get_pane_tools_for_runtime("anthropic")`
 /// — the richest/superset runtime (includes `web_fetch`/`web_search`) — so
@@ -3028,23 +3028,20 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
     }
 }
 
-/// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view`
-/// / `set_filter`). Offered but a no-op in a proactive turn — see the
+/// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view`).
+/// Offered but a no-op in a proactive turn — see the
 /// `NAV_TOOLS.contains(...)` wrapper inside `run_agent_loop`'s tool-call
 /// loop, placed immediately after the `check_proactive_tool_policy` gate and
 /// before any of the three structurally-separate navigate-family branches
-/// (plain `navigate`, `show_view`, and the six-way navigate_home/.../
-/// set_filter match) that follow it.
-const NAV_TOOLS: [&str; 9] = [
+/// (plain `navigate`, `show_view`, and the four-way navigate_home/.../
+/// navigate_trash match) that follow it.
+const NAV_TOOLS: [&str; 6] = [
     "navigate",
     "show_view",
     "navigate_home",
     "navigate_all_projects",
     "navigate_all_tasks",
-    "navigate_kanban",
     "navigate_trash",
-    "navigate_calendar",
-    "set_filter",
 ];
 
 /// §36.5.1 — the dispatch-time half of the two-layer proactive-turn tool
@@ -8285,7 +8282,7 @@ mod proactive_turn_tests_3050_pr4 {
     ///   left: 1
     ///  right: 0
     /// ```
-    /// (the six-way navigate_home/…/set_filter block ran and set
+    /// (the four-way navigate_home/…/navigate_trash block ran and set
     /// `navigate_action`, which then rode along on the final `done:true`
     /// emit.) Restored and re-confirmed green after.
     #[tokio::test]
@@ -8369,6 +8366,96 @@ mod proactive_turn_tests_3050_pr4 {
              got: {:?}",
             *captured
         );
+    }
+
+    /// #907 R4: a model that still calls a removed view tool (old history, a
+    /// text fallback) gets the "not available" refusal. Nothing navigates and
+    /// no `pane-navigate` event is emitted. The offered set is built from the
+    /// real registry, so on old code the three names are offered and run.
+    #[tokio::test]
+    async fn r4_removed_nav_tools_are_refused_with_no_navigate_emit() {
+        use tauri::Listener;
+
+        let call_count = Arc::new(AtomicU64::new(0));
+        let call_count_for_mock = call_count.clone();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| {
+                let n = call_count_for_mock.fetch_add(1, Ordering::SeqCst) + 1;
+                match n {
+                    1 => w.write_all(pt_tool_call_body("navigate_kanban", "{}").as_bytes()),
+                    2 => w.write_all(pt_tool_call_body("navigate_calendar", "{}").as_bytes()),
+                    3 => w.write_all(pt_tool_call_body("set_filter", "{\"tab\":\"tasks\"}").as_bytes()),
+                    _ => w.write_all(pt_plain_text_body().as_bytes()),
+                }
+            })
+            .expect(4)
+            .create_async()
+            .await;
+
+        let app = tauri::test::mock_app();
+        let endpoint = server.url();
+
+        let navigate_payloads: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let for_stream = navigate_payloads.clone();
+        app.listen("ai-stream-chunk", move |event| {
+            let payload: serde_json::Value =
+                serde_json::from_str(event.payload()).expect("ai-stream-chunk payload must be valid JSON");
+            if !payload.get("navigate").map(|v| v.is_null()).unwrap_or(true) {
+                for_stream.lock().unwrap().push(payload);
+            }
+        });
+        let pane_navigate_emits = Arc::new(AtomicU64::new(0));
+        let for_nav = pane_navigate_emits.clone();
+        app.listen("pane-navigate", move |_| {
+            for_nav.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let offered: std::collections::HashSet<String> =
+            crate::ai::tools::get_pane_tools_for_runtime("ollama", false, true, false)
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+
+        let inputs = AgentLoopInputs {
+            app_handle: app.handle().clone(),
+            sid: "test-907-removed-nav".to_string(),
+            db_clone: crate::database::DbState::new_empty_for_test(),
+            context_clone: None,
+            provider_for_streaming: AiProvider::Ollama { endpoint: endpoint.clone() },
+            has_override: false,
+            primary_provider: AiProvider::Ollama { endpoint },
+            model: "test-model".to_string(),
+            api_key: String::new(),
+            openclaw_base_url: None,
+            thread_id: "test-907-removed-nav-thread".to_string(),
+            is_compaction: false,
+            dispatch_runtime_ref: None,
+            dispatch_runtime_type: "ollama".to_string(),
+            dispatch_agent_id_for_writeback: "test-agent".to_string(),
+            dispatch_agent_id_for_done: "test-agent".to_string(),
+            dispatch_agent_name_for_done: Some("Test Agent".to_string()),
+            offered_tool_names: offered,
+            max_tool_iterations: 20,
+            idle_timeout_seconds: 300,
+            full_messages: vec![pt_test_message("show me the board")],
+            tools: vec![],
+            own_turn_session_id: "test-session-907-removed-nav".to_string(),
+            own_turn_is_openclaw: false,
+            turn_origin: TurnOrigin::User,
+            continue_policy: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        run_agent_loop(inputs).await;
+        mock.assert_async().await;
+
+        assert_eq!(pane_navigate_emits.load(Ordering::SeqCst), 0, "a removed tool must not emit pane-navigate");
+        let captured = navigate_payloads.lock().unwrap();
+        assert_eq!(captured.len(), 0, "a removed tool must not set a navigate payload, got: {:?}", *captured);
     }
 
     /// Required test (§36.5.4): "Proactive + web fetch: `MUTATE_EXISTING_TOOLS`
@@ -12043,7 +12130,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         // proactive turn: a scheduled job never yanks the user's
                         // screen. Runs before any of the three navigate-family
                         // branches below (plain `navigate`, `show_view`, and the
-                        // six-way navigate_home/.../set_filter match), so for a
+                        // four-way navigate_home/.../navigate_trash match), so for a
                         // proactive turn none of them ever executes and
                         // `navigate_action` is never set — no `pane-navigate` emit.
                         // One wrapper, not three handler edits: all three blocks are
@@ -12562,19 +12649,13 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         if tool_call.name == "navigate_home"
                             || tool_call.name == "navigate_all_projects"
                             || tool_call.name == "navigate_all_tasks"
-                            || tool_call.name == "navigate_kanban"
                             || tool_call.name == "navigate_trash"
-                            || tool_call.name == "navigate_calendar"
-                            || tool_call.name == "set_filter"
                         {
                             let view = match tool_call.name.as_str() {
                                 "navigate_home" => "home",
                                 "navigate_all_projects" => "project_list",
                                 "navigate_all_tasks" => "all_tasks",
-                                "navigate_kanban" => "kanban",
                                 "navigate_trash" => "trash",
-                                "navigate_calendar" => "calendar",
-                                "set_filter" => "set_filter",
                                 _ => "home",
                             };
                             let tab = tool_call
@@ -12599,8 +12680,6 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 "navigate_home" => "Home",
                                 "navigate_all_projects" => "All Projects",
                                 "navigate_all_tasks" => "All Tasks",
-                                "navigate_kanban" => "Kanban",
-                                "set_filter" => &format!("filter: {}", tab),
                                 _ => "view",
                             };
                             tool_results_log.push(format!("Navigated to {}", label));
@@ -25269,7 +25348,7 @@ mod tests_1030_drop_tools_section {
     #[test]
     fn openclaw_prompt_names_no_tool_but_the_wire_still_carries_them() {
         let tools = tools_for("openclaw");
-        assert_eq!(tools.len(), 45, "the OpenClaw wire list changed (with crew)");
+        assert_eq!(tools.len(), 42, "the OpenClaw wire list changed (with crew)");
         let mut hasher = Sha256::new();
         for t in &tools {
             let v = serde_json::json!({"name": t.name, "description": t.description, "parameters": t.parameters});
@@ -25278,7 +25357,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "38a3e32007c3652cf5a0759e7fdd88b000af2008a74facfab1b907ba4507af99",
+            "612888e0e3d2c6705967db9530c90e34eee1a26bd89a55ebab2de253dfe3547a",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -26010,6 +26089,25 @@ mod tests_902_list_all_sessions {
         ] {
             let needle = format!("export const {} = '{}';", name, rust);
             assert!(!rust.is_empty() && ts.contains(&needle), "constants.ts must contain `{}`", needle);
+        }
+    }
+}
+
+/// #907 (Part of #799): `NAV_TOOLS` shrinks to the six tools that remain.
+#[cfg(test)]
+mod tests_907_nav_tools {
+    use super::*;
+
+    /// R2: exactly the six remaining navigation tools, each a registered tool.
+    #[test]
+    fn r2_nav_tools_is_exactly_the_six_remaining_and_each_is_registered() {
+        assert_eq!(
+            NAV_TOOLS.to_vec(),
+            vec!["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash"]
+        );
+        let registered: Vec<String> = crate::ai::tools::get_pane_tools().into_iter().map(|t| t.name).collect();
+        for n in NAV_TOOLS {
+            assert!(registered.iter().any(|r| r == n), "{} is in NAV_TOOLS but not registered", n);
         }
     }
 }

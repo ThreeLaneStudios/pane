@@ -434,9 +434,9 @@ Pane's taint protection (§4.6.3) covers every Pane-dispatched turn, proactive i
 
 ### §36.5.3 Navigation tools
 
-`navigate*`, `show_view`, `set_filter` are UI-driving tools. In a proactive turn they are **offered but no-op** (return `"Not available in a background job."`), so a scheduled job never yanks the user's screen. Offered-not-withheld because the model's instructions reference them and a tool error is clearer than a missing tool.
+`navigate*` and `show_view` are UI-driving tools. In a proactive turn they are **offered but no-op** (return `"Not available in a background job."`), so a scheduled job never yanks the user's screen. Offered-not-withheld because the model's instructions reference them and a tool error is clearer than a missing tool.
 
-(#799, §42.7, DRAFT, not built: the due-today tool joins this set when it is built, and `navigate_kanban`, `navigate_calendar`, and `set_filter` leave it. In a proactive turn a view tool is offered and does nothing, so a background job cannot move the Desk.)
+(#799, §42.7: `navigate_kanban`, `navigate_calendar`, and `set_filter` have left this set (BUILT, #907). DRAFT, not built: the due-today tool joins this set when it is built. In a proactive turn a view tool is offered and does nothing, so a background job cannot move the Desk.)
 
 ### §36.5.4 Tests
 

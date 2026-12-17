@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The agent no longer offers three view tools: a Kanban switch that reported success and did nothing, a card filter that nothing listened for, and a Calendar opener. Asking the agent to open a project still opens it. Asking it to filter cards or open the calendar now gets an honest answer.
+
 ## [1.0.103] - 2026-12-17
 
 - The New session window now has a Name field at the top, so you can name a session as you start it (leave it blank and the session is named as before; you can still rename it later). Under it, one searchable Project list replaces the old default: it always opens on Home, then shows your projects grouped by category, and you can type to find one or use the arrow keys, Enter, and Escape. The summary line at the bottom now starts with the project, for example "Home · Agent · works alone". The project and the captain are still fixed once the session starts. (#906)
