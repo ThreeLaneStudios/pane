@@ -1428,11 +1428,12 @@
       // #897: the Desk's project travels separately as `deskProjectId`; the
       // session's project drives `projectId` and `projectName`.
       let folderNames: string[] = [];
-      const ctxProjectName = currentProjectName;
-      if (ctxProjectName) {
+      // #1081: a Home session sends no project name and no folders ('General'
+      // is only a placeholder), and a project session finds its folders by id.
+      if (currentProjectId) {
         try {
           const allProjects = await api.listProjects();
-          const parent = allProjects.find((p: any) => p.name === ctxProjectName && !p.parent_id);
+          const parent = allProjects.find((p: any) => p.id === currentProjectId && !p.parent_id);
           if (parent) folderNames = allProjects.filter((p: any) => p.parent_id === parent.id).map((p: any) => p.name);
         } catch {}
       }
@@ -1451,7 +1452,8 @@
         // Home is an ABSENT key, never 'workspace': the backend reads it as a project.
         ...(currentProjectId ? { projectId: currentProjectId } : {}),
         deskProjectId,
-        projectName: ctxProjectName, navigationContext: navigationContext || undefined,
+        ...(currentProjectId ? { projectName: currentProjectName } : {}),
+        navigationContext: navigationContext || undefined,
         noteId: ctxNoteId, noteTitle: ctxNoteTitle,
         noteContent: noteContent ? noteContent.substring(0, 500) : undefined,
         taskId: $canvasState.context.taskId, searchQuery: $canvasState.context.searchQuery,

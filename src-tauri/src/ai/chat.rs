@@ -2072,6 +2072,9 @@ fn desk_project_context(
         return block;
     }
 
+    block.push_str(
+        "This is the project open on the Desk now. In this message, \"this project\" means it, whatever project was open earlier in this conversation. Earlier messages may have been written while another project was open, and only this block says which project is open now. Do not ask which project is meant: use this one unless the user names a different one.\n",
+    );
     block.push_str(&format!(
         "Project id: {} (pass it as project_id when the user says \"this project\").\n",
         id
@@ -25877,6 +25880,68 @@ mod tests_898_desk_context {
         assert!(out.contains("### Your Projects"), "Home's index must stay");
         assert!(out.contains("- Beta") && out.contains("- Gamma"), "index lists the other projects");
         assert!(!block.contains("BETA_"), "nothing of Beta in the Desk block");
+    }
+
+    /// The Home Desk-block text up to the brief line (#1081), exactly.
+    const HOME_DESK_HEAD_ALPHA: &str = "## On the Desk: Alpha\nThis is the project open on the Desk now. In this message, \"this project\" means it, whatever project was open earlier in this conversation. Earlier messages may have been written while another project was open, and only this block says which project is open now. Do not ask which project is meant: use this one unless the user names a different one.\nProject id: proj-a (pass it as project_id when the user says \"this project\").\n";
+    const OVERRIDE_SENTENCE: &str = "only this block says which project is open now";
+
+    /// (#1081) The Home Desk block says what it is, in one exact text.
+    #[test]
+    #[serial(pane_test_root)]
+    fn home_desk_block_golden_names_the_open_project_and_overrides_earlier_turns() {
+        let f = fixture();
+        let out = ctx_for(&f.conn, home(Some(serde_json::json!("proj-a"))));
+        let at = out.find(HDR_A).unwrap_or_else(|| panic!("no Desk block in: {}", out));
+        let end = at + out[at..].find("Project brief:").expect("brief line");
+        assert_eq!(&out[at..end], HOME_DESK_HEAD_ALPHA);
+        for banned in ["the Desk's project", "Home's project", "Currently viewing note:"] {
+            assert!(!out.contains(banned), "banned wording {:?}", banned);
+        }
+    }
+
+    /// (#1081) After the Desk changes, the system message names only the new
+    /// project, once, with the override sentence once.
+    #[test]
+    #[serial(pane_test_root)]
+    fn home_after_the_desk_changed_names_only_the_new_project_once() {
+        let f = fixture();
+        let history = vec![ChatMessage {
+            role: "assistant".to_string(),
+            content: "I put the note in Alpha.".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: None,
+        }];
+        let system_for = |desk: &str| -> String {
+            let db_context = ctx_for(&f.conn, home(Some(serde_json::json!(desk))));
+            build_messages_with_context("static prompt", &history, &db_context, false, &[])[0].content.clone()
+        };
+        let beta = system_for("proj-b");
+        assert_eq!(beta.matches("## On the Desk:").count(), 1);
+        assert!(beta.contains("## On the Desk: Beta\n"));
+        assert_eq!(beta.matches(OVERRIDE_SENTENCE).count(), 1, "{}", beta);
+        let block = &beta[beta.find("## On the Desk:").unwrap()..];
+        assert!(!block.contains("ALPHA_"), "Alpha's block leaked: {}", block);
+        let alpha = system_for("proj-a");
+        assert_eq!(alpha.matches(OVERRIDE_SENTENCE).count(), 1);
+    }
+
+    /// (#1081) PIN (green before and after): a project session's Desk block is
+    /// unchanged and claims nothing about "this project".
+    #[test]
+    #[serial(pane_test_root)]
+    fn project_session_desk_block_is_unchanged() {
+        let f = fixture();
+        let out = ctx_for(&f.conn, project_b(Some(serde_json::json!("proj-a"))));
+        let at = out.find(HDR_A).expect("Desk block");
+        assert_eq!(
+            &out[at..],
+            "## On the Desk: Alpha\nThis project's content cannot be changed from this session. Tell the user to use that project's session or a Home session.\n"
+        );
+        assert!(!out[at..].contains("this project\" means"));
     }
 
     /// (b) A project session with another project on the Desk is told the name

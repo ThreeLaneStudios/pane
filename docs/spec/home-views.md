@@ -147,6 +147,7 @@ Rules that hold for everything below (Matt, #799):
 - A project session gets its project's brief, pinned notes, and project memory, as today.
 - A Home session with a project's item on the Desk gets that project's brief, pinned notes, and memory for that message, and keeps Home's cross-project index.
 - A project session with another project on the Desk is told that project's name and the open note. It is not given that project's brief or memory.
+- In a Home session the project open on the Desk is named in the context for that message, and the context says it overrides what earlier messages in the conversation were about, and that the agent should not ask which project is meant. Home sends no project name (#1081).
 
 ## 42.10 Memory
 

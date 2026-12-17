@@ -277,4 +277,43 @@ describe('#897 chat keys off its session project, not the page', () => {
     expect(streamProject).toBeNull();
     expect(rowProject).toBe('workspace');
   });
+
+  it('(#1081 j) Home session on page A: context has no projectName key, still has deskProjectId, still no projectId', async () => {
+    await openSessionWithPageOnA('workspace');
+    const context = await send('hello');
+    expect(Object.prototype.hasOwnProperty.call(context, 'projectName')).toBe(false);
+    expect(context.deskProjectId).toBe(PROJ_A.id);
+    expect(Object.prototype.hasOwnProperty.call(context, 'projectId')).toBe(false);
+  });
+
+  it('(#1081 k) Home session with a real project named "General": no folders are sent', async () => {
+    const general = { id: 'proj-g', name: 'General', parent_id: null, created_at: '', updated_at: '' } as any;
+    const child = { id: 'proj-g-child', name: 'GeneralChild', parent_id: 'proj-g', created_at: '', updated_at: '' } as any;
+    (apiMod.listProjects as any).mockResolvedValue([PROJ_A, PROJ_B, general, child]);
+    try {
+      await openSessionWithPageOnA('workspace');
+      const context = await send('hello');
+      expect(context.folders).toBeUndefined();
+      expect(Object.prototype.hasOwnProperty.call(context, 'projectName')).toBe(false);
+    } finally {
+      (apiMod.listProjects as any).mockResolvedValue([]);
+    }
+  });
+
+  it('(#1081 l) project session: folders come from the session project by id, not by name', async () => {
+    const child = { id: 'proj-b-child', name: 'BetaChild', parent_id: 'proj-b', created_at: '', updated_at: '' } as any;
+    // A second top-level project that shares Beta's name must not be picked up.
+    const twin = { id: 'proj-twin', name: 'Beta', parent_id: null, created_at: '', updated_at: '' } as any;
+    const twinChild = { id: 'proj-twin-child', name: 'TwinChild', parent_id: 'proj-twin', created_at: '', updated_at: '' } as any;
+    (apiMod.listProjects as any).mockResolvedValue([twin, twinChild, PROJ_A, PROJ_B, child]);
+    try {
+      await openSessionWithPageOnA(PROJ_B.id);
+      const context = await send('hello');
+      expect(context.projectName).toBe('Beta');
+      expect(context.projectId).toBe(PROJ_B.id);
+      expect(context.folders).toEqual(['BetaChild']);
+    } finally {
+      (apiMod.listProjects as any).mockResolvedValue([]);
+    }
+  });
 });
