@@ -140,8 +140,8 @@ beforeEach(() => {
   mockData.noteContents[NOTE_ID] = 'Note body set up by the agent tool call';
   mockData.projects = [makeProject()];
 
-  // Start on Calendar — NotesBrowser has never been mounted this session.
-  canvasState.set({ view: 'calendar', data: {}, context: {} } as any);
+  // Start on All Tasks — NotesBrowser has never been mounted this session.
+  canvasState.set({ view: 'all_tasks', data: {}, context: {} } as any);
   activeProject.set(null);
   projects.set([makeProject()]);
   activeNote.set(null);

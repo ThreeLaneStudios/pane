@@ -6,7 +6,7 @@
  * statement — the same protection `NotesBrowser.svelte`'s onMount has
  * (dropping a note carried over from whatever view was active before
  * Kanban mounted), and the same bug: it ALSO wiped a note THIS SAME mount
- * was deliberately opening (Calendar opening a board card; a wiki-link
+ * was deliberately opening (a task click opening a board card; a wiki-link
  * click from Kanban's own editor panel navigating elsewhere and back —
  * see `CanvasRenderer.wikilink-unmounted-note-race.test.ts`).
  *

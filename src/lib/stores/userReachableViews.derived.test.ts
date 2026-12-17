@@ -139,6 +139,12 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
     expect(scanResult.citations.get('search_results')).toBeUndefined();
   });
 
+  it("#908: 'calendar' is NOT in the derived set: the scan finds no call site that opens the removed Calendar page, and the scan is not empty", () => {
+    expect(scanResult.views.size).toBeGreaterThan(0);
+    expect(scanResult.views).not.toContain('calendar');
+    expect(scanResult.citations.get('calendar')).toBeUndefined();
+  });
+
   it("'task_list' and 'dashboard' are NOT in the derived set — re-adding either to SHOW_VIEW_SCREENS (canvas.ts) or tools.rs fails the SHOW_VIEW_SCREENS-subset test above, because the derived scan (unlike a second hand list) has no entry to agree with", () => {
     expect(scanResult.views).not.toContain('task_list');
     expect(scanResult.views).not.toContain('dashboard');
@@ -146,15 +152,15 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
 
   // #2874 item F (already merged on `main` before this branch) added a
   // SECOND real, intentional call site for 'kanban' —
-  // CanvasRenderer.svelte's handleTaskClick, which opens a Calendar task's
+  // CanvasRenderer.svelte's handleTaskClick, which opens a search-result task's
   // project board directly, independent of Sidebar.svelte's own
   // selectProject(). Confirmed by direct execution against the real tree
   // (both before and after this branch's own #3044 changes — this is a
   // pre-existing collision from that merge, not something #3044
   // introduced): both call sites are genuine, literal, user-reachable
   // navigations to the SAME screen via two different real user actions
-  // (clicking a project in the sidebar vs. clicking a task on the
-  // Calendar) — two citations is the correct count now, not a bug.
+  // (clicking a project in the sidebar vs. clicking a task in
+  // search results) — two citations is the correct count now, not a bug.
   //
   // #904 update (§42.12): back to TWO. The three job-open citations that
   // #3050 PR 6, #3050 PR 8, and #3151 PR1 Commit F added
@@ -190,10 +196,9 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
     expect(scanResult.citations.get('note_list')).toBeUndefined();
   });
 
-  it('all other screens Matt\'s manual enumeration named (all_tasks, calendar, home, note_editor, notes_browser, project_config, project_list, settings, trash, kanban) are present in the derived set — the scan agrees with Matt everywhere except the note_list finding above', () => {
+  it('all other screens Matt\'s manual enumeration named (all_tasks, home, note_editor, notes_browser, project_config, project_list, settings, trash, kanban) are present in the derived set — the scan agrees with Matt everywhere except the note_list finding above', () => {
     const mattsLiteralTargets = [
       'all_tasks',
-      'calendar',
       'home',
       'note_editor',
       'notes_browser',

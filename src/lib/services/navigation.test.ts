@@ -390,7 +390,7 @@ describe('navigateTo: keeps the open session (#899)', () => {
   });
 
   /// T2: every non-project page keeps the thread.
-  it.each(['home', 'trash', 'project_list', 'all_tasks', 'calendar'] as const)(
+  it.each(['home', 'trash', 'project_list', 'all_tasks'] as const)(
     'T2: %s keeps the open thread and resolves nothing',
     async (view) => {
       const result = await navigateTo({ view });

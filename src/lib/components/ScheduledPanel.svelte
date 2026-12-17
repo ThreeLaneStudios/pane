@@ -326,7 +326,7 @@
      * elements (no outer `<svg>` wrapper), viewBox `0 0 24 24`, matching
      * the left menu's icon family exactly: stroke-width 2, round
      * linecap/linejoin, no fill, single colour (see Sidebar.svelte's
-     * `.nav-item svg` icons, e.g. the Calendar/Trash/Home glyphs at
+     * `.nav-item svg` icons, e.g. the Trash/Home glyphs at
      * ~Sidebar.svelte:818-877). Rendered via `{@html preset.icon}` at
      * BOTH render sites that iterate PRESETS (the Jobs panel empty-state
      * tiles and the New job modal's "Start from" cards) — this field is

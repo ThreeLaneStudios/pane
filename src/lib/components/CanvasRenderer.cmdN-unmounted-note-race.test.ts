@@ -5,8 +5,8 @@
  * hard FAIL) proved by execution that `noteService.createNewNote()` being
  * store-only does NOT make Cmd+N screen-independent end-to-end: its "open"
  * step writes `canvasState.view = 'note_editor'`, which — when fired from
- * a screen where `NotesBrowser.svelte` wasn't already mounted (Calendar,
- * All Tasks, Trash, Home, the project list, project_config) — makes
+ * a screen where `NotesBrowser.svelte` wasn't already mounted (All Tasks,
+ * Trash, Home, the project list, project_config) — makes
  * `CanvasRenderer.svelte` mount `NotesBrowser` for the FIRST time.
  * `NotesBrowser`'s own `onMount` ran `$activeNote = null;` unconditionally,
  * with no read of `canvasState.context.noteId` to recover — wiping the
@@ -20,7 +20,7 @@
  * This file proves it end-to-end, with the target screen GENUINELY
  * unmounted — not the shortcut ("mount NotesBrowser first, then call the
  * function") that let three fixes in a row ship broken. `CanvasRenderer`
- * is rendered for real, starting on `calendar` (where `NotesBrowser` has
+ * is rendered for real, starting on `all_tasks` (where `NotesBrowser` has
  * never been mounted); `noteService.createNewNote()` is called exactly as
  * `+page.svelte`'s Cmd+N keydown handler calls it; `CanvasRenderer`'s own
  * `{:else if}` branch chain is what actually swaps `NotesBrowser` into
@@ -133,8 +133,8 @@ beforeEach(() => {
   savedContent = '';
   readNoteHang = true;
 
-  // Start on Calendar — NotesBrowser has never been mounted this session.
-  canvasState.set({ view: 'calendar', data: {}, context: {} } as any);
+  // Start on All Tasks — NotesBrowser has never been mounted this session.
+  canvasState.set({ view: 'all_tasks', data: {}, context: {} } as any);
   activeProject.set(PROJECT); // Cmd+N requires an active project to create in
   projects.set([PROJECT]);
   activeNote.set(null);
@@ -177,12 +177,12 @@ afterEach(() => {
   activeNote.set(null);
 });
 
-describe('#3044 delta-2 — Cmd+N from Calendar (NotesBrowser genuinely unmounted at the time of the keypress)', () => {
+describe('#3044 delta-2 — Cmd+N from All Tasks (NotesBrowser genuinely unmounted at the time of the keypress)', () => {
   it('creates and opens the note; $activeNote survives NotesBrowser mounting for the first time', async () => {
     render(CanvasRenderer, { props: {} });
     await flushAsync();
 
-    // Sanity: we really are on Calendar, NotesBrowser's editor is not on screen.
+    // Sanity: we really are on All Tasks, NotesBrowser's editor is not on screen.
     expect(screen.queryByTestId('note-title-input')).toBeNull();
 
     // Exactly what +page.svelte's keydown handler calls.
@@ -198,7 +198,7 @@ describe('#3044 delta-2 — Cmd+N from Calendar (NotesBrowser genuinely unmounte
     expect(titleInput.value).toBe('Untitled');
   });
 
-  it('typing a title and body into the note created from Calendar actually saves — survives a reopen', async () => {
+  it('typing a title and body into the note created from All Tasks actually saves — survives a reopen', async () => {
     render(CanvasRenderer, { props: {} });
     await flushAsync();
 
@@ -215,7 +215,7 @@ describe('#3044 delta-2 — Cmd+N from Calendar (NotesBrowser genuinely unmounte
     expect(get(activeNote)?.meta?.id).toBe(NEW_NOTE_ID);
 
     const titleInput = await screen.findByTestId('note-title-input') as HTMLInputElement;
-    await fireEvent.input(titleInput, { target: { value: 'Note From Calendar' } });
+    await fireEvent.input(titleInput, { target: { value: 'Note From All Tasks' } });
     await fireEvent.blur(titleInput);
     await flushAsync();
 
@@ -223,7 +223,7 @@ describe('#3044 delta-2 — Cmd+N from Calendar (NotesBrowser genuinely unmounte
       expect(api.saveNote).toHaveBeenCalled();
     });
     const titleCall = (api.saveNote as any).mock.calls.at(-1);
-    expect(titleCall[3]).toBe('Note From Calendar');
+    expect(titleCall[3]).toBe('Note From All Tasks');
 
     // Reopen. Release the readNote hang now — this step legitimately needs
     // it to resolve, and the critical mount-race assertion above has already
@@ -235,9 +235,9 @@ describe('#3044 delta-2 — Cmd+N from Calendar (NotesBrowser genuinely unmounte
     await flushAsync();
 
     const reopened = get(activeNote);
-    expect(reopened?.meta?.title).toBe('Note From Calendar');
+    expect(reopened?.meta?.title).toBe('Note From All Tasks');
 
     const reopenedTitleInput = await screen.findByTestId('note-title-input') as HTMLInputElement;
-    expect(reopenedTitleInput.value).toBe('Note From Calendar');
+    expect(reopenedTitleInput.value).toBe('Note From All Tasks');
   });
 });

@@ -137,8 +137,8 @@ describe('#3044 (revisited) — "Cmd+N from Home" end to end, through the real s
     }
   });
 
-  it('on Calendar/All Tasks/Trash ($activeProject null): same outcome — not special-cased to Home only', async () => {
-    for (const view of ['calendar', 'all_tasks', 'trash', 'project_list']) {
+  it('on All Tasks/Trash ($activeProject null): same outcome — not special-cased to Home only', async () => {
+    for (const view of ['all_tasks', 'trash', 'project_list']) {
       activeProject.set(null);
       vi.clearAllMocks();
       await handleCmdN(view);

@@ -141,8 +141,7 @@ export async function navigateTo(
       // Don't fail navigation — user might be viewing a deleted project
     }
   } else if (destination.view === 'home' || destination.view === 'project_list' || 
-             destination.view === 'all_tasks' || destination.view === 'trash' || 
-             destination.view === 'calendar') {
+             destination.view === 'all_tasks' || destination.view === 'trash') {
     // Non-project views — clear active project
     activeProject.set(null);
   }

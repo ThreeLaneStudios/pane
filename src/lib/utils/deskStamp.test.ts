@@ -14,7 +14,7 @@ describe('deskProjectForStamp', () => {
     expect(deskProjectForStamp(state(view, 'P'))).toBe('P');
   });
 
-  it.each(['all_tasks', 'trash', 'project_list', 'home', 'calendar', 'today', 'search_results', 'settings', 'due_today', 'welcome', 'tag', 'tags-manage', 'task_detail', 'some_future_view'])(
+  it.each(['all_tasks', 'trash', 'project_list', 'home', 'today', 'search_results', 'settings', 'due_today', 'welcome', 'tag', 'tags-manage', 'task_detail', 'some_future_view'])(
     '%s stamps no project even when context.projectId is set',
     (view) => {
       expect(deskProjectForStamp(state(view, 'P'))).toBeNull();

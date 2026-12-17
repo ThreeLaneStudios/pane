@@ -8,7 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
-- The agent no longer offers three view tools: a Kanban switch that reported success and did nothing, a card filter that nothing listened for, and a Calendar opener. Asking the agent to open a project still opens it. Asking it to filter cards or open the calendar now gets an honest answer.
+- The agent no longer offers three view tools: a Kanban switch that reported success and did nothing, a card filter that nothing listened for, and a Calendar opener. Asking the agent to open a project still opens it. Asking it to filter cards or open the calendar now gets an honest answer. (#907)
+- The Calendar page and its left-menu item are gone. Due dates and date pickers work as before; All Tasks and the board still show what is due. (#908)
 
 ## [1.0.103] - 2026-12-17
 

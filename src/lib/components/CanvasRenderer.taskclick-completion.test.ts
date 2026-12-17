@@ -7,7 +7,7 @@
  * and this file tested the completion-signal fix against that destination
  * (NotesBrowser's `pendingSelectNoteId` queue).
  *
- * Item F changes the destination: clicking a Calendar task now opens that
+ * Item F changes the destination: clicking a task now opens that
  * project's **board** (`view: 'kanban'`, same view `Sidebar.svelte`'s
  * `selectProject` uses) with the task's **card open** — not the notes
  * browser. The underlying completion-signal mechanism this file was
@@ -110,7 +110,7 @@ function makeKanbanTask(): Task {
   } as any;
 }
 
-function makeCalendarTask(): Task {
+function makeSearchResultTask(): Task {
   const now = new Date();
   const dueDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-15`;
   return {
@@ -147,13 +147,16 @@ function makeTaskNoteMeta(): NoteMeta {
 }
 
 beforeEach(() => {
-  canvasState.set({ view: 'calendar', data: {}, context: {} } as any);
+  // #908: the Calendar page is gone; the task list this test clicks now comes
+  // from the search_results view, which also calls handleTaskClick.
+  canvasState.set({ view: 'search_results', data: {}, context: { searchQuery: 'Slow-Load' } } as any);
   activeProject.set(null);
   projects.set([makeProject()]);
   activeNote.set(null);
 
   vi.spyOn(api, 'listProjects').mockResolvedValue([makeProject()]);
-  vi.spyOn(api, 'listTasks').mockResolvedValue([makeCalendarTask()]);
+  vi.spyOn(api, 'searchNotes').mockResolvedValue([]);
+  vi.spyOn(api, 'listTasks').mockResolvedValue([makeSearchResultTask()]);
   vi.spyOn(api, 'listFolders').mockResolvedValue([]);
   vi.spyOn(api, 'getSheetCardSummaries').mockResolvedValue([]);
   vi.spyOn(api, 'getActiveSession').mockResolvedValue({ id: 'sess-taskclick' } as any);

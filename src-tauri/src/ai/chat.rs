@@ -8379,8 +8379,17 @@ mod proactive_turn_tests_3050_pr4 {
         let call_count = Arc::new(AtomicU64::new(0));
         let call_count_for_mock = call_count.clone();
         let mut server = mockito::Server::new_async().await;
+        // Every request body the loop sends, so the refusal text the model is
+        // shown can be asserted exactly (#908 carried item from #1094).
+        let request_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies_for_mock = request_bodies.clone();
         let mock = server
             .mock("POST", "/api/chat")
+            .match_request(move |request| {
+                let body = request.utf8_lossy_body().unwrap_or_default().into_owned();
+                bodies_for_mock.lock().unwrap().push(body);
+                true
+            })
             .with_status(200)
             .with_header("content-type", "application/x-ndjson")
             .with_chunked_body(move |w| {
@@ -8456,6 +8465,16 @@ mod proactive_turn_tests_3050_pr4 {
         assert_eq!(pane_navigate_emits.load(Ordering::SeqCst), 0, "a removed tool must not emit pane-navigate");
         let captured = navigate_payloads.lock().unwrap();
         assert_eq!(captured.len(), 0, "a removed tool must not set a navigate payload, got: {:?}", *captured);
+
+        // The model is told, in the exact `check_tool_offered` wording, that
+        // each removed tool is unavailable. The final request carries the
+        // whole history, including all three refusals.
+        let bodies = request_bodies.lock().unwrap();
+        let last = bodies.last().expect("the mock must have seen at least one request");
+        for name in ["navigate_kanban", "navigate_calendar", "set_filter"] {
+            let expected = format!("Tool '{}' is not available in this session.", name);
+            assert!(last.contains(&expected), "refusal text for {} missing from the last request body: {}", name, last);
+        }
     }
 
     /// Required test (§36.5.4): "Proactive + web fetch: `MUTATE_EXISTING_TOOLS`
