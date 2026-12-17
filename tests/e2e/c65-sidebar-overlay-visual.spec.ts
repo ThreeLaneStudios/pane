@@ -1276,7 +1276,7 @@ test('#912 the name dialog stays inside the window, in a narrow and in a short w
   await page.locator('[data-testid="folder-tabs"] [data-fit-trailing] button').click();
   const dialog = page.getByRole('dialog', { name: 'New folder' });
   await expect(dialog).toBeVisible();
-  await page.getByRole('textbox').fill('ads');
+  await dialog.getByRole('textbox').fill('ads');
   await expect(page.getByRole('alert')).toContainText("A folder named 'ads' already exists in this project.");
   for (const [W, H] of [[800, 600], [340, 260], [800, 240]] as const) {
     await page.setViewportSize({ width: W, height: H });
