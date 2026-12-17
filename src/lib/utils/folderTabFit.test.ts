@@ -30,7 +30,7 @@ describe('pickVisibleFolderTabs', () => {
   });
 
   it('overflow: the last ones go under More, the count equals the hidden number, and nothing is hidden that would fit', () => {
-    // 5 tabs of 100 + 4 gaps = 408. With 300 available: More (60) + gaps.
+    // 5 tabs of 100 + 4 gaps = 508. With 300 available: More (60) + gaps.
     // 2 tabs + More = 100+100+60 + 2*2 = 264 fits; 3 tabs + More = 100*3+60+6 = 366 does not.
     const input = base({ available: 300 });
     const fit = pickVisibleFolderTabs(input);
@@ -89,15 +89,16 @@ describe('pickVisibleFolderTabs', () => {
   });
 
   it('a nonzero trailingWidth is reserved when everything would otherwise fit', () => {
-    // 5 tabs = 408 wide. 420 available fits with no trailing, not with 40.
-    const input = base({ available: 420, trailingWidth: 40 });
+    // 5 tabs = 508 wide with their gaps. 540 fits with no trailing item, not with a 40 wide one.
+    expect(pickVisibleFolderTabs(base({ available: 540 })).hidden).toEqual([]);
+    const input = base({ available: 540, trailingWidth: 40 });
     const fit = pickVisibleFolderTabs(input);
     expect(fit.hidden.length).toBeGreaterThan(0);
     expect(used(input, fit)).toBeLessThanOrEqual(input.available);
   });
 
   it('a width exactly equal to the available width fits', () => {
-    const exact = base({ available: 408 });
+    const exact = base({ available: 508 });
     expect(pickVisibleFolderTabs(exact).hidden).toEqual([]);
     // 2 tabs + More = 264 exactly.
     const exactMore = base({ available: 264 });
@@ -105,8 +106,8 @@ describe('pickVisibleFolderTabs', () => {
   });
 
   it('half a pixel of slack is allowed, a whole pixel is not', () => {
-    expect(pickVisibleFolderTabs(base({ available: 407.5 })).hidden).toEqual([]);
-    expect(pickVisibleFolderTabs(base({ available: 407 })).hidden.length).toBeGreaterThan(0);
+    expect(pickVisibleFolderTabs(base({ available: 507.5 })).hidden).toEqual([]);
+    expect(pickVisibleFolderTabs(base({ available: 507 })).hidden.length).toBeGreaterThan(0);
   });
 
   it('a single tab (only All cards) has nothing to hide', () => {

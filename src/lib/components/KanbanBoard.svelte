@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { activeView, activeTaskId } from '$lib/stores/app';
+  import { activeView, activeTaskId, projects } from '$lib/stores/app';
   import type { Task, TaskStatus, Project } from '$lib/types';
   import * as api from '$lib/api';
   import { resolveDropIndex, normalizeInsertIndex, cardRectsFromElements, shouldShowIndicator } from '$lib/utils/dragReorderIndex';
@@ -10,6 +10,16 @@
   import { getStageColor } from '$lib/utils/stageColors';
   import TaskContextMenu from './TaskContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import BoardFolderTabs from './BoardFolderTabs.svelte';
+  import {
+    boardTabFolders,
+    showsTabRow,
+    filterCardsByFolder,
+    folderTabCounts,
+    effectiveBoardFolder,
+    reorderIntoSlots,
+    folderTabDomId,
+  } from '$lib/utils/boardFolderFilter';
 
   import Editor from './Editor.svelte';
   import * as noteService from '$lib/services/noteService';
@@ -40,6 +50,35 @@
   }
 
   let tasks: Task[] = $state([]);
+
+  // #910: the load effect keys off this derived id, not the whole `$canvasState`
+  // store. Any store write (a tab click writes `context.folderId`) would re-run
+  // an effect that reads the store, and loadTasks() swaps the columns for
+  // "Loading tasks..." (the #2951 class of bug).
+  const boardProjectId = $derived($canvasState.context.projectId);
+
+  // #910: the folder tabs come from `$projects` (which Sidebar keeps current),
+  // so a created, renamed, moved, or deleted folder updates the row with no
+  // listener here. The selected tab is `context.folderId`; anything that is not
+  // a tab (or any folder when there is no tab row) is All cards.
+  const tabFolders = $derived(boardTabFolders($projects, boardProjectId));
+  const tabRowShown = $derived(showsTabRow(tabFolders));
+  const effectiveFolderId = $derived(
+    tabRowShown ? effectiveBoardFolder($canvasState.context.folderId, tabFolders) : null,
+  );
+  const tabCounts = $derived(folderTabCounts(tasks, tabFolders));
+  // A cold start with an empty `$projects` must never clear a valid folder.
+  const projectsLoaded = $derived(!!boardProjectId && $projects.some(p => p.id === boardProjectId));
+
+  // The one writer for a tab click: `folderId` and `folderName` in the context
+  // and nothing else (no `view` key, no navigateTo), so nothing reloads.
+  function selectFolder(folderId: string | null) {
+    const folderName = folderId ? get(projects).find(p => p.id === folderId)?.name : undefined;
+    canvasState.update(state => ({
+      ...state,
+      context: { ...state.context, folderId: folderId ?? undefined, folderName },
+    }));
+  }
   let folderNameMap: Map<string, string> = $state(new Map());
   // #2339 PR 15a: card-face summaries (col/row/formula counts + col types)
   // for whichever visible tasks are sheet notes, keyed by note id. Fetched
@@ -397,12 +436,21 @@
   });
 
   $effect(() => {
-    const projectId = $canvasState.context.projectId;
+    const projectId = boardProjectId;
     if (projectId) {
       untrack(() => {
         void loadCollapsedColumns(projectId);
         loadTasks();
       });
+    }
+  });
+
+  // #910: a selected folder that is not a tab falls back to All cards, and the
+  // context is corrected once, but only after `$projects` holds the project.
+  $effect(() => {
+    if (!projectsLoaded) return;
+    if ($canvasState.context.folderId && effectiveFolderId === null) {
+      untrack(() => selectFolder(null));
     }
   });
 
@@ -512,14 +560,20 @@
     }
   }
 
+  // Cabinet order: sort_order, then newest first.
+  function sortCabinet(list: Task[]): Task[] {
+    return list.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || (new Date(b.created_at).getTime() - new Date(a.created_at).getTime()));
+  }
+
+  // #910: the one place the folder filter applies (counts, cards, reorder).
   function getTasksForColumn(status: TaskStatus): Task[] {
-    const filtered = tasks.filter(task => task.status === status);
+    const filtered = filterCardsByFolder(tasks, effectiveFolderId).filter(task => task.status === status);
     // Cabinet is a user-arranged shelf (drag-to-reorder, #2334) — must render
     // in sort_order order, not backend/array order. Task columns (todo/
     // in_progress/review/done) keep system ordering (priority/due_date) and
     // are intentionally left unsorted here.
     if (status === 'cabinet') {
-      return filtered.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || (new Date(b.created_at).getTime() - new Date(a.created_at).getTime()));
+      return sortCabinet(filtered);
     }
     return filtered;
   }
@@ -641,9 +695,18 @@
     const [moved] = reordered.splice(sourceIdx, 1);
     reordered.splice(insertIdx, 0, moved);
 
+    // #910: on a folder tab the shown cards swap into the slots they hold in
+    // the whole cabinet, and the whole list is renumbered, so the other
+    // folders' cards keep their order and no sort_order repeats. On All cards
+    // the subset is the whole list, so nothing changes.
+    const wholeCabinet = reorderIntoSlots(
+      sortCabinet(tasks.filter(t => t.status === 'cabinet')),
+      reordered,
+    );
+
     // Gap-based sort_orders (step 1000, matching the new-note-on-top gap scheme)
     // so future new-note inserts (COALESCE(MIN(sort_order), 0) - 1000) never collide.
-    const withOrders = reordered.map((t, idx) => ({ ...t, sort_order: idx * 1000 }));
+    const withOrders = wholeCabinet.map((t, idx) => ({ ...t, sort_order: idx * 1000 }));
     const orderById = new Map(withOrders.map(t => [t.id, t.sort_order]));
 
     // Optimistic local update — preserves the new Cabinet order immediately.
@@ -719,11 +782,11 @@
         return;
       }
 
-      // #2377: kanban-created notes go to the project default folder (General),
-      // deterministically. Omitting folder_id triggers the backend auto-assign in
-      // create_note_internal (notes.rs:129-148), which always resolves to the
-      // project's General folder — no unsorted listFolders[0] needed.
-      const newNoteMeta = await api.createNoteInProject(projectId, undefined, 'Untitled', 'cabinet');
+      // #2377: on All cards, omitting folder_id triggers the backend auto-assign
+      // (create_note_internal, notes.rs) to the project's default folder. #911: on
+      // a folder tab the note goes into that folder. This is the effective
+      // folder, never the raw context value, so a stale id is never sent.
+      const newNoteMeta = await api.createNoteInProject(projectId, effectiveFolderId ?? undefined, 'Untitled', 'cabinet');
 
       // Reload tasks to show the new note
       await loadTasks();
@@ -772,10 +835,12 @@
         console.error('No project context available');
         return;
       }
+      // #911: the folder on a folder tab; on All cards the key is absent (#2377).
       const sheetData = await api.createSheet({
         project_id: projectId,
         title: 'Untitled Sheet',
         status: 'cabinet',
+        ...(effectiveFolderId ? { folder_id: effectiveFolderId } : {}),
       });
       await loadTasks();
       const transformedNote: any = {
@@ -947,8 +1012,23 @@
 
 
 
+  {#if tabRowShown}
+    <BoardFolderTabs
+      folders={tabFolders}
+      allCount={tabCounts.all}
+      counts={tabCounts.byFolder}
+      selectedId={effectiveFolderId}
+      onselect={selectFolder}
+    />
+  {/if}
+
   <div class="kanban-split-view" bind:this={splitViewRef}>
-    <div class="kanban-left-panel" onclick={handleColumnsClick}>
+    <div
+      class="kanban-left-panel"
+      role={tabRowShown ? 'tabpanel' : undefined}
+      aria-labelledby={tabRowShown ? folderTabDomId(effectiveFolderId) : undefined}
+      onclick={handleColumnsClick}
+    >
     {#if loading}
       <div class="loading">Loading tasks...</div>
     {:else if error}

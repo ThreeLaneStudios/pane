@@ -58,10 +58,10 @@ Rules that hold for everything below (Matt, #799):
 
 - **Clicking a project in the left menu opens its board on the Desk**, the same as asking an agent for it. The chat does not move.
 - **The board is the real board** (`KanbanBoard.svelte`), in the one place it is mounted today. Dragging cards works as today.
-- **Folders are tabs that narrow the board (Matt, Dec 12).** The header has "All cards" and one tab per folder, each with its count. The tabs match the left menu's folder list: direct children that are not system folders. A tab filters the cards already loaded. It does not reload the board: the board's query has no folder filter and every card already carries its folder.
-- **Too many folders.** The tabs that fit show. The rest sit under a "More" menu at the end. The selected folder is always visible.
+- **Folders are tabs that narrow the board (Matt, Dec 12; BUILT, #910).** Under the board's header there is a row with "All cards" first and then one tab per folder, each with its count. The tabs are the project's folders: direct children of the project that are not system folders, ordered by name (Matt, Dec 17). The row is hidden for a project with fewer than two folders. "All cards" is selected when a project opens: the selected tab is kept in `context.folderId` and is not remembered after the user leaves the board. A tab filters the cards already loaded. It does not reload the board: the board's query has no folder filter and every card already carries its folder. A card with no folder, or in a folder that is not a tab, shows under "All cards" only and is never lost. A selected folder that is not a tab (system, another project's, deleted, or stale) falls back to "All cards", and the context is corrected once `$projects` holds the project. Cabinet reorder on a tab swaps the shown cards into the slots they hold in the whole cabinet and renumbers it all. Folder create, rename, and delete move to this row (a "+" at the end, right-click on a tab) with the reworked #912; the row is built to take them, and neither is in #910.
+- **Too many folders (BUILT, #910).** Which tabs fit is decided from measured boxes (`pickVisibleFolderTabs`), never from a window width. The rest sit under a "More" menu at the end, which shows the number of folders under it. "All cards" never goes under More, and the selected folder is always visible: choosing one from More brings it into the row. A name too long for the row is cut with an ellipsis. The row follows the keyboard pattern for tabs: Left, Right, Home, and End move and select, and the tab with focus is the only one in the tab order. Enter, Space, or Down on More opens its menu, and Escape closes it and returns focus.
 - **Clicking a folder in the left menu** opens the board on that folder's tab.
-- **New cards.** New Note, New Sheet, and Cmd+N on a folder tab create the card in that folder. On "All cards" the card goes to the project's default folder, as today.
+- **New cards (BUILT, #911).** New Note, New Sheet, and Cmd+N on a folder tab create the card in that folder. On "All cards" the card goes to the project's default folder, as today. The board sends the selected folder only when it is a tab, never a raw or stale id.
 - **A gear in the board header** opens project settings.
 - **"Move to…"** is added to a board card's menu, since the old folder view was the only place that had it.
 - **Scroll comes back.** Returning to a board in the same app run restores its scroll position: sideways across the columns where the window is too narrow for them, and up and down within each column.
@@ -95,9 +95,9 @@ Rules that hold for everything below (Matt, #799):
 
 ## 42.7 What the agent can do
 
-- **Opening a project (BUILT, #909):** `navigate({project_id})` opens the board (`kanban`), as a click on the project in the left menu does, side panel and all. The optional `folder_id` for a folder tab arrives with #910; #909 adds no parameter.
+- **Opening a project (BUILT, #909):** `navigate({project_id})` opens the board (`kanban`), as a click on the project in the left menu does, side panel and all. The optional `folder_id` for a folder tab arrives in the pull request after #910; #909 adds no parameter.
 - **Opening a note or sheet (BUILT, #909):** `navigate({note_id})` and chat note links open `note_editor`, with no timer. Its back control still goes to the old folder view until #920.
-- **`show_view` (BUILT, #909):** its screen list swaps `notes_browser` for `kanban`, in Rust and TypeScript in one change. Its default is `kanban`, and its `tab` parameter is gone; the `folder_id` that replaces it arrives with #910. The project is the one named, else the session's own project, else (in a Home session) the project open on the Desk, checked to be a real top-level project. If none can be found, the tool says a project must be named and nothing navigates; it never opens a blank board. `notes_browser` is refused visibly like any unknown view.
+- **`show_view` (BUILT, #909):** its screen list swaps `notes_browser` for `kanban`, in Rust and TypeScript in one change. Its default is `kanban`, and its `tab` parameter is gone; the `folder_id` that replaces it arrives in the pull request after #910. The project is the one named, else the session's own project, else (in a Home session) the project open on the Desk, checked to be a real top-level project. If none can be found, the tool says a project must be named and nothing navigates; it never opens a blank board. `notes_browser` is refused visibly like any unknown view.
 - **Page tools (BUILT, #909, #1093):** `navigate_home`, `navigate_all_projects`, `navigate_all_tasks`, and `navigate_trash` move the screen once, through the stream's done event. The `pane-navigate` event and both of its listeners are gone, so the page changes when the reply finishes, is ignored if the user moved to another session, and an agent reply cannot pull the user out of Settings. `navigate_home` means the chat with nothing on the Desk, and the session stays as it is.
 - **Due today:** one new reads tool with an optional `date`. It joins `NAV_TOOLS`.
 - **Removed (BUILT, #907):** `navigate_calendar` (§42.13), `navigate_kanban` (#800: it reports success and nothing happens), and `set_filter` (nothing listens for it, so it has never done anything). A repeated call to one of them is refused: "Tool 'X' is not available in this session."
@@ -208,7 +208,7 @@ Written red first. Kitteh's scopes on #799 name the red tests, the tests that mu
 - **Navigation never switches the session:** navigating to a project keeps the thread id.
 - **Opening a job never moves the Desk**, and marks the job's session as being viewed.
 - **One note host:** `note_editor` is drawn only by `DeskNote`, and no editor remains inside the board.
-- **The board does not reload on a tab switch**, and an open editor survives a data change.
+- **The board does not reload on a tab switch**, and an open editor survives a data change. A tab switch calls `listNotesForKanban` zero more times, never shows "Loading tasks...", and keeps the columns' and the open editor's DOM nodes (`KanbanBoard.folderTabs.test.ts`: "a tab switch calls listNotesForKanban zero more times", "the open editor's DOM node survives a tab switch", and "a canvasState write that only changes folderId does not re-run the load").
 - **No timers in navigation paths.**
 - **The view lists agree** across Rust and TypeScript, with an injection proof.
 - **Never silent:** every view request ends in a concrete action or a visible message.
@@ -233,8 +233,8 @@ One pull request each, after this docs PR merges. Each piece gets Kitteh's scope
 12. Retire `navigate_calendar`, `navigate_kanban`, and `set_filter` (BUILT, #907).
 13. Remove the Calendar page (BUILT, #908).
 14. Agent navigation lands on the board and the note view (BUILT, #909).
-15. Board folder tabs, with "More".
-16. New cards go into the selected folder.
+15. Board folder tabs, with "More" (BUILT, #910).
+16. New cards go into the selected folder (BUILT, #911).
 17. A folder in the left menu opens the board on its tab.
 18. The gear in the board header.
 19. `DeskNote` draws the note view, with the Board control.

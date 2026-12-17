@@ -17,34 +17,53 @@ export interface FolderTabCounts {
 }
 
 /** The project's folder tabs: direct children, not system, ordered by name. */
-export function boardTabFolders(_projects: Project[], _projectId: string | undefined): Project[] {
-  return [];
+export function boardTabFolders(projects: Project[], projectId: string | undefined): Project[] {
+  if (!projectId) return [];
+  return projects
+    .filter(p => p.parent_id === projectId && !p.is_system)
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /** A tab row shows only when the project has two or more folders. */
-export function showsTabRow(_tabFolders: Project[]): boolean {
-  return false;
+export function showsTabRow(tabFolders: Project[]): boolean {
+  return tabFolders.length >= 2;
 }
 
 /** `folderId` null means every card. Otherwise an exact `folder_id` match. */
-export function filterCardsByFolder<T extends Pick<Task, 'folder_id'>>(cards: T[], _folderId: string | null): T[] {
-  return cards;
+export function filterCardsByFolder<T extends Pick<Task, 'folder_id'>>(cards: T[], folderId: string | null): T[] {
+  if (folderId === null) return cards;
+  return cards.filter(card => card.folder_id === folderId);
 }
 
 /** Counts that equal the cards each tab shows (same predicate as the columns). */
-export function folderTabCounts(cards: Task[], _folders: Project[]): FolderTabCounts {
-  return { all: cards.length, byFolder: new Map() };
+export function folderTabCounts(cards: Task[], folders: Project[]): FolderTabCounts {
+  const byFolder = new Map<string, number>();
+  for (const folder of folders) {
+    byFolder.set(folder.id, filterCardsByFolder(cards, folder.id).length);
+  }
+  return { all: cards.length, byFolder };
 }
 
 /** The id if it is one of the tabs, else null (All cards). */
-export function effectiveBoardFolder(_folderId: string | undefined | null, _tabFolders: Project[]): string | null {
-  return null;
+export function effectiveBoardFolder(folderId: string | undefined | null, tabFolders: Project[]): string | null {
+  if (!folderId) return null;
+  return tabFolders.some(f => f.id === folderId) ? folderId : null;
 }
 
 /**
  * Puts a reordered subset back into the slots the subset held in the full
- * list, so the cards outside the subset keep their places.
+ * list, so the cards outside the subset keep their places. A subset card
+ * that is not in the full list is ignored, never added.
  */
-export function reorderIntoSlots<T extends { id: string }>(full: T[], _reorderedSubset: T[]): T[] {
-  return full;
+export function reorderIntoSlots<T extends { id: string }>(full: T[], reorderedSubset: T[]): T[] {
+  const inFull = new Set(full.map(c => c.id));
+  const queue = reorderedSubset.filter(c => inFull.has(c.id));
+  const subsetIds = new Set(queue.map(c => c.id));
+  let next = 0;
+  return full.map(c => (subsetIds.has(c.id) ? queue[next++] : c));
+}
+
+/** The DOM id of a tab button, shared by the row and the tabpanel's `aria-labelledby`. */
+export function folderTabDomId(folderId: string | null): string {
+  return folderId ? `folder-tab-${folderId}` : 'folder-tab-all';
 }

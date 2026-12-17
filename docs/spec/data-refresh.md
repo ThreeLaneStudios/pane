@@ -193,6 +193,8 @@ Counts are **files referencing the event name**, across both `src/` and `src-tau
 
 This is a strict superset of what `handleTaskMetaChanged` does today (patch-only, never insert/remove) — the donor pattern is reused for the patch branch; insert/remove are new.
 
+**The board's folder tabs (#910):** the tab list is derived from `$projects` (which `Sidebar.svelte` keeps current) and the tab counts from the patched `tasks`, so a folder created, renamed, moved, or deleted, and a card moved between folders, update the tabs with no new listener on the board.
+
 **Every other screen, same discipline — one handler, branch on `reason`, never a full reload:**
 - **Editor (note)** — `Editor.svelte:1895`'s `handleDataChanged`: on a matching `entity_id` with a foreign `origin_tag` (§34.4), refetch and patch metadata only (title/status fields) — content reload stays `pane-reload-editor`'s job (ruling 8), unchanged division of responsibility.
 - **Editor (sheet)** — same `Editor.svelte` instance when the open note is a sheet; metadata patch identical to the note case. Cell/grid content is `SheetGrid.svelte`'s concern, next bullet.

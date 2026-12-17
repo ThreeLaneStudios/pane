@@ -79,13 +79,17 @@ function seedCards() {
   ];
 }
 
+// A test that wants a different set of folders calls setProjects before it
+// mounts; mountBoard uses that set instead of the default one.
+let rowsOverride: any[] | null = null;
 function setProjects(rows: any[]) {
+  rowsOverride = rows;
   mockData.projects = rows;
   projects.set(rows as any);
 }
 
 async function mountBoard(context: Record<string, unknown> = {}, opts: { loadProjects?: boolean } = {}) {
-  const rows = [PROJECT_ROW, ...folderRows()];
+  const rows = rowsOverride ?? [PROJECT_ROW, ...folderRows()];
   mockData.projects = rows as any[];
   projects.set(opts.loadProjects === false ? [] : (rows as any));
   canvasState.set({
@@ -145,6 +149,7 @@ function stubLayout(rowWidth: { value: number }, tabWidth = 100, moreWidth = 60)
 }
 
 beforeEach(() => {
+  rowsOverride = null;
   seedCards();
   mockData.noteContents = {};
   mockData.nextId = 1;
@@ -409,7 +414,7 @@ describe('#910 the selection', () => {
 
 describe('#910 built for a later "+" and context menu, with nothing present that does nothing', () => {
   it('every folder tab and every More item carries data-folder-id and is a focusable button; the row has no "+" control and no context menu', async () => {
-    setProjects([PROJECT_ROW, ...['One', 'Two', 'Three', 'Four', 'Five', 'Six'].map((n, i) => row(`f-${i}`, n))]);
+    setProjects([PROJECT_ROW, ...['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot'].map((n, i) => row(`f-${i}`, n))]);
     const width = { value: 350 }; // All cards, One, then More (5 under it)
     stubLayout(width);
     const { container } = await mountBoard();
@@ -441,7 +446,7 @@ describe('#910 built for a later "+" and context menu, with nothing present that
 });
 
 describe('#910 More and the keyboard', () => {
-  const SIX = ['One', 'Two', 'Three', 'Four', 'Five', 'Six'];
+  const SIX = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot'];
   async function mountSix(width = { value: 350 }) {
     setProjects([PROJECT_ROW, ...SIX.map((n, i) => row(`f-${i}`, n))]);
     stubLayout(width);
@@ -456,7 +461,7 @@ describe('#910 More and the keyboard', () => {
 
   it('the folders that do not fit go under More, with the number of folders under it', async () => {
     const { container } = await mountSix();
-    expect(tabs(container).map(tabName)).toEqual(['All cards', 'One']);
+    expect(tabs(container).map(tabName)).toEqual(['All cards', 'Alpha']);
     const more = moreBtn(container);
     expect(more.getAttribute('aria-haspopup')).toBe('menu');
     expect(more.getAttribute('aria-expanded')).toBe('false');
@@ -464,7 +469,7 @@ describe('#910 More and the keyboard', () => {
     await fireEvent.click(more);
     expect(more.getAttribute('aria-expanded')).toBe('true');
     expect(Array.from(container.querySelectorAll('[role="menuitem"]')).map(i => i.querySelector('.folder-more-item-name')?.textContent))
-      .toEqual(['Two', 'Three', 'Four', 'Five', 'Six']);
+      .toEqual(['Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot']);
   });
 
   it('choosing a folder from More selects it, brings it into the row, and moves focus to its tab', async () => {
@@ -474,9 +479,9 @@ describe('#910 More and the keyboard', () => {
     await fireEvent.click(item);
     await tick();
     expect(get(canvasState).context.folderId).toBe('f-4');
-    expect(tabs(container).map(tabName)).toEqual(['All cards', 'Five']);
-    expect(tabByName(container, 'Five').getAttribute('aria-selected')).toBe('true');
-    expect(document.activeElement).toBe(tabByName(container, 'Five'));
+    expect(tabs(container).map(tabName)).toEqual(['All cards', 'Echo']);
+    expect(tabByName(container, 'Echo').getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(tabByName(container, 'Echo'));
     expect(container.querySelector('[role="menu"]')).toBeNull();
     expect(moreBtn(container).textContent).toContain('5');
   });
@@ -485,12 +490,12 @@ describe('#910 More and the keyboard', () => {
     const { container, width } = await mountSix({ value: 900 });
     expect(tabs(container).map(tabName)).toEqual(['All cards', ...SIX]);
     expect(container.querySelector('[aria-label="More folders"]')).toBeNull();
-    await fireEvent.click(tabByName(container, 'Six'));
+    await fireEvent.click(tabByName(container, 'Foxtrot'));
     width.value = 350;
     fireResize();
     await tick();
-    expect(tabs(container).map(tabName)).toEqual(['All cards', 'Six']);
-    expect(tabByName(container, 'Six').getAttribute('aria-selected')).toBe('true');
+    expect(tabs(container).map(tabName)).toEqual(['All cards', 'Foxtrot']);
+    expect(tabByName(container, 'Foxtrot').getAttribute('aria-selected')).toBe('true');
     expect(moreBtn(container).textContent).toContain('5');
   });
 
@@ -510,30 +515,30 @@ describe('#910 More and the keyboard', () => {
     expect(tabs(container).filter(t => t.tabIndex === 0)).toEqual([first]);
 
     await fireEvent.keyDown(first, { key: 'ArrowRight' });
-    expect(document.activeElement).toBe(tabByName(container, 'One'));
-    expect(tabByName(container, 'One').getAttribute('aria-selected')).toBe('true');
-    expect(tabs(container).filter(t => t.tabIndex === 0)).toEqual([tabByName(container, 'One')]);
+    await vi.waitFor(() => expect(document.activeElement).toBe(tabByName(container, 'Alpha')));
+    expect(tabByName(container, 'Alpha').getAttribute('aria-selected')).toBe('true');
+    expect(tabs(container).filter(t => t.tabIndex === 0)).toEqual([tabByName(container, 'Alpha')]);
 
     await fireEvent.keyDown(document.activeElement!, { key: 'ArrowLeft' });
-    expect(document.activeElement).toBe(first);
+    await vi.waitFor(() => expect(document.activeElement).toBe(first));
     expect(first.getAttribute('aria-selected')).toBe('true');
 
     // Wraps at the ends.
     await fireEvent.keyDown(first, { key: 'ArrowLeft' });
-    expect(document.activeElement).toBe(tabByName(container, 'Six'));
+    await vi.waitFor(() => expect(document.activeElement).toBe(tabByName(container, 'Foxtrot')));
     await fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
-    expect(document.activeElement).toBe(first);
+    await vi.waitFor(() => expect(document.activeElement).toBe(first));
 
     await fireEvent.keyDown(first, { key: 'End' });
-    expect(document.activeElement).toBe(tabByName(container, 'Six'));
+    await vi.waitFor(() => expect(document.activeElement).toBe(tabByName(container, 'Foxtrot')));
     await fireEvent.keyDown(document.activeElement!, { key: 'Home' });
-    expect(document.activeElement).toBe(first);
+    await vi.waitFor(() => expect(document.activeElement).toBe(first));
     expect(get(canvasState).context.folderId).toBeUndefined();
   });
 
   it('keyboard: from the last visible tab Right moves to More; the More menu opens with Enter and Down, Escape closes it and returns focus, choosing an item selects the folder and moves focus to its tab', async () => {
     const { container } = await mountSix();
-    const one = tabByName(container, 'One');
+    const one = tabByName(container, 'Alpha');
     one.focus();
     await fireEvent.keyDown(one, { key: 'ArrowRight' }); // All cards is first, so this goes to More? No: One is last visible.
     expect(document.activeElement).toBe(moreBtn(container));
@@ -567,7 +572,7 @@ describe('#910 More and the keyboard', () => {
     await fireEvent.click(items()[2]);
     await tick();
     expect(get(canvasState).context.folderId).toBe('f-3');
-    expect(document.activeElement).toBe(tabByName(container, 'Four'));
+    expect(document.activeElement).toBe(tabByName(container, 'Delta'));
   });
 
   it('a click outside closes the More menu', async () => {
@@ -582,7 +587,7 @@ describe('#910 More and the keyboard', () => {
   it('the same inputs give the same row: measuring again does not change what shows', async () => {
     const { container } = await mountSix();
     const before = tabs(container).map(tabName);
-    expect(before).toEqual(['All cards', 'One']);
+    expect(before).toEqual(['All cards', 'Alpha']);
     fireResize(); fireResize();
     await tick();
     expect(tabs(container).map(tabName)).toEqual(before);
