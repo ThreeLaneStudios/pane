@@ -101,7 +101,7 @@ const column = (c: HTMLElement, title: string) =>
   Array.from(c.querySelectorAll<HTMLElement>('.kanban-column')).find((x) => x.querySelector('.column-title')?.textContent === title)!;
 const columnTitles = (c: HTMLElement, title: string) =>
   Array.from(column(c, title).querySelectorAll('.pane-card')).map((el) => (el.textContent ?? '').trim());
-const menuOf = (c: HTMLElement) => c.querySelector<HTMLElement>('[role="menu"]');
+const menuOf = (c: HTMLElement) => c.querySelector<HTMLElement>('[data-testid="card-menu"]');
 const tabs = (c: HTMLElement) => Array.from(c.querySelectorAll<HTMLElement>('[role="tablist"] [role="tab"]'));
 const tabByName = (c: HTMLElement, name: string) => tabs(c).find((t) => t.querySelector('.folder-tab-name')?.textContent === name)!;
 const tabCount = (t: HTMLElement) => t.querySelector('.folder-tab-count')?.textContent;
@@ -117,11 +117,11 @@ async function openMoveList(c: HTMLElement, title: string) {
   const item = Array.from(menuOf(c)!.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((b) => b.textContent?.trim() === 'Move to...');
   expect(item, 'a "Move to..." item').toBeTruthy();
   await fireEvent.click(item!);
-  await vi.waitFor(() => expect(c.querySelector('[role="menu"] [role="listbox"]')).toBeTruthy());
+  await vi.waitFor(() => expect(c.querySelector('[data-testid="card-menu"] [role="listbox"]')).toBeTruthy());
 }
-const options = (c: HTMLElement) => Array.from(c.querySelectorAll<HTMLElement>('[role="menu"] [role="option"]'));
+const options = (c: HTMLElement) => Array.from(c.querySelectorAll<HTMLElement>('[data-testid="card-menu"] [role="option"]'));
 const optionByLabel = (c: HTMLElement, label: string) => options(c).find((o) => o.textContent?.trim() === label);
-const combo = (c: HTMLElement) => c.querySelector<HTMLInputElement>('[role="menu"] input[role="combobox"]');
+const combo = (c: HTMLElement) => c.querySelector<HTMLInputElement>('[data-testid="card-menu"] input[role="combobox"]');
 const writesAfter = (from: number) =>
   calls.slice(from).map((x) => x.cmd).filter((cmd) => !/^(get_|list_|read_|plugin:)/.test(cmd));
 
@@ -152,9 +152,9 @@ describe('#914 Move to... in the card menu', () => {
   it('choosing it shows the shared searchable dropdown: this project\'s folders first with the current one disabled, then other projects as headings with their folders', async () => {
     const { container } = await mountBoard();
     await openMoveList(container, 'General card');
-    expect(container.querySelectorAll('[role="menu"] [role="combobox"]')).toHaveLength(1);
-    expect(container.querySelectorAll('[role="menu"] [role="listbox"]')).toHaveLength(1);
-    const groups = Array.from(container.querySelectorAll<HTMLElement>('[role="menu"] [role="group"]'));
+    expect(container.querySelectorAll('[data-testid="card-menu"] [role="combobox"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="card-menu"] [role="listbox"]')).toHaveLength(1);
+    const groups = Array.from(container.querySelectorAll<HTMLElement>('[data-testid="card-menu"] [role="group"]'));
     expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual(['Move Project', 'Other Project']);
     expect(Array.from(groups[0].querySelectorAll('[role="option"]')).map((o) => o.textContent?.trim())).toEqual(['Alpha', 'Beta', 'General']);
     expect(Array.from(groups[1].querySelectorAll('[role="option"]')).map((o) => o.textContent?.trim())).toEqual(['Other One', 'Other Two']);
@@ -189,7 +189,7 @@ describe('#914 Move to... in the card menu', () => {
     const before = listSpy.mock.calls.length;
     const columnsBefore = container.querySelector('.kanban-columns');
     const nodeBefore = cardEl(container, 'General card');
-    const priorityBefore = nodeBefore!.textContent;
+    expect(nodeBefore!.textContent).toContain('HIGH');
     const seen: string[] = [];
     const mo = new MutationObserver((records) => {
       for (const r of records) r.addedNodes.forEach((n) => { if ((n.textContent ?? '').includes('Loading tasks...')) seen.push('loading'); });
@@ -208,8 +208,12 @@ describe('#914 Move to... in the card menu', () => {
     expect(container.querySelector('.kanban-columns')).toBe(columnsBefore);
     // Same node, same column (status kept), same face (priority kept).
     expect(cardEl(container, 'General card')).toBe(nodeBefore);
-    expect(columnTitles(container, 'To Do')).toContain('General card');
-    expect(cardEl(container, 'General card')!.textContent).toBe(priorityBefore);
+    expect(columnTitles(container, 'To Do').some((t) => t.includes('General card'))).toBe(true);
+    // The face keeps its priority and status and now names the new folder.
+    const face = cardEl(container, 'General card')!.textContent ?? '';
+    expect(face).toContain('HIGH');
+    expect(face).toContain('To Do');
+    expect(face).toContain('Beta');
   });
 
   it('on a folder tab the moved card leaves the tab and the tab\'s count falls; on All cards it stays', async () => {
@@ -278,9 +282,9 @@ describe('#914 Move to... in the card menu', () => {
     const nodeBefore = cardEl(container, 'General card');
     await openMoveList(container, 'General card');
     await fireEvent.click(optionByLabel(container, 'Alpha')!);
-    await vi.waitFor(() => expect(container.querySelector('[role="menu"] [role="alert"]')).toBeTruthy());
-    expect(container.querySelector('[role="menu"] [role="alert"]')!.textContent).toContain('Could not move this card.');
-    expect(container.querySelector('[role="menu"] [role="listbox"]')).toBeTruthy();
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="card-menu"] [role="alert"]')).toBeTruthy());
+    expect(container.querySelector('[data-testid="card-menu"] [role="alert"]')!.textContent).toContain('Could not move this card.');
+    expect(container.querySelector('[data-testid="card-menu"] [role="listbox"]')).toBeTruthy();
     expect(cardEl(container, 'General card')).toBe(nodeBefore);
     expect(tabCount(tabByName(container, 'Alpha'))).toBe('1');
     expect(tabCount(tabByName(container, 'General'))).toBe('2');
@@ -302,7 +306,7 @@ describe('#914 Move to... in the card menu', () => {
     expect(options(container).map((o) => o.textContent?.trim())).toEqual(['Alpha']);
     await fireEvent.input(input, { target: { value: 'zzz' } });
     expect(options(container)).toHaveLength(0);
-    expect(container.querySelector('[role="menu"] [role="listbox"]')!.textContent).toContain('No folder matches "zzz"');
+    expect(container.querySelector('[data-testid="card-menu"] [role="listbox"]')!.textContent).toContain('No folder matches "zzz"');
   });
 
   it('keyboard: the field has focus on open; Down, Up, and Enter choose; Escape closes the menu and puts focus back on the card; after a move that removes the card, focus is on the selected tab or the board, never on body', async () => {

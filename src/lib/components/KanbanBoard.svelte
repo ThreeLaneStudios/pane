@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy, untrack } from 'svelte';
+  import { onMount, onDestroy, untrack, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { activeView, activeTaskId, projects } from '$lib/stores/app';
   import type { Task, TaskStatus, Project } from '$lib/types';
@@ -29,6 +29,9 @@
   import { get } from 'svelte/store';
   import StatusBar from './StatusBar.svelte';
   import { canvasState } from '$lib/stores/canvas';
+  import { navigateTo } from '$lib/services/navigation';
+  import { rememberBoardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
+  import { applyMoveToTasks } from '$lib/utils/moveTargets';
   import { resolveHeaderButtonMode, type HeaderButtonMode } from '$lib/utils/newSheetButtonLayout';
   import { noteMetaToTask } from '$lib/utils/cardNormalizers';
   import {
@@ -95,6 +98,12 @@
 
   let contextMenuTask: Task | null = $state(null);
   let contextMenuPos: { x: number; y: number } | null = $state(null);
+  // #914: the card that opened the menu, so focus can go back to it.
+  let contextMenuOpener: HTMLElement | null = $state(null);
+  // #914: a visually hidden polite line that says where a moved card went.
+  let moveAnnouncement = $state('');
+  // #914: where focus goes when the moved card is no longer on screen.
+  let kanbanColumnsEl: HTMLElement | null = $state(null);
   let deleteConfirmTask: Task | null = $state(null);
 
   let loading = $state(false);
@@ -347,11 +356,70 @@
   function showTaskContextMenu(e: MouseEvent, task: Task) {
     contextMenuTask = task;
     contextMenuPos = { x: e.clientX, y: e.clientY };
+    contextMenuOpener = (e.target as HTMLElement | null)?.closest?.('.pane-card') as HTMLElement | null ?? null;
+  }
+
+  function closeTaskContextMenu() {
+    contextMenuTask = null;
+    contextMenuPos = null;
+    contextMenuOpener = null;
+  }
+
+  /**
+   * #914: moves a card with the one `move_note` command, called as
+   * NotesBrowser and AllTasksView call it. The card is patched in place only
+   * after the command resolves (no reload, no "Loading tasks...", same DOM
+   * nodes); the backend's echo repeats the same patch harmlessly. Status,
+   * priority, and sort order are never touched here. Resolves false on failure
+   * so the menu can say so and stay open.
+   */
+  async function handleMoveCard(task: Task, targetProjectId: string, targetFolderId: string): Promise<boolean> {
+    console.log('[KANBAN] Move card:', task.id, '->', targetProjectId, targetFolderId);
+    try {
+      await invoke('move_note', { noteId: task.id, targetProjectId, targetFolderId });
+    } catch (e) {
+      console.error('[KANBAN] Failed to move card:', task.id, e);
+      return false;
+    }
+    tasks = applyMoveToTasks(tasks, task.id, targetProjectId, targetFolderId, boardProjectId);
+    // The side panel's Folder pill would show the old folder, so a moved card
+    // that is open there closes (as Editor.handleFolderMove's moved path does).
+    if ($activeNote?.meta?.id === task.id) {
+      logAnSet('KanbanBoard.handleMoveCard', null);
+      $activeNote = null;
+    }
+    const all = get(projects);
+    const projectName = all.find(p => p.id === targetProjectId)?.name ?? '';
+    const folderName = all.find(p => p.id === targetFolderId)?.name ?? '';
+    moveAnnouncement = `Moved "${task.title || 'Untitled'}" to ${projectName} › ${folderName}`;
+    const opener = contextMenuOpener;
+    closeTaskContextMenu();
+    await tick();
+    // Focus is never left on the body: the card if it is still there, else the
+    // selected folder tab, else the board's columns.
+    if (opener && opener.isConnected) {
+      opener.focus();
+    } else {
+      const tab = tabRowShown ? document.getElementById(folderTabDomId(effectiveFolderId)) : null;
+      (tab ?? kanbanColumnsEl)?.focus();
+    }
+    return true;
+  }
+
+  /**
+   * #913: the gear. Records the board being left (the effective folder tab,
+   * never the raw context value) and opens the project's settings. No
+   * `sessionId`: the open chat keeps its session while the Desk changes.
+   */
+  function handleOpenProjectSettings() {
+    const projectId = boardProjectId;
+    if (!projectId) return;
+    rememberBoardReturn(projectId, effectiveFolderId);
+    navigateTo({ view: 'project_config', projectId });
   }
 
   function requestTaskDelete(task: Task) {
-    contextMenuTask = null;
-    contextMenuPos = null;
+    closeTaskContextMenu();
     deleteConfirmTask = task;
   }
 
@@ -417,6 +485,8 @@
     // Shared with NotesBrowser.svelte's onMount — see
     // noteService.clearStaleActiveNoteOnMount's own doc comment.
     noteService.clearStaleActiveNoteOnMount();
+    // #913: any board mounting ends a settings round trip.
+    clearBoardReturn();
     window.addEventListener('pane-new-task', handleNewTaskEvent);
     window.addEventListener('keydown', handleKeydown);
     window.addEventListener('pane-select-note', handlePaneSelectNote);
@@ -1007,6 +1077,23 @@
           {/if}
         </div>
       {/if}
+      <!-- #913: the gear is the last child of .kanban-actions at every header
+           width and never folds into the caret menu. "Project settings" (lower
+           case s) on purpose: the pane-driver's getByTitle('Settings') is a
+           case-sensitive substring match and must stay unique. -->
+      <button
+        class="project-settings-btn"
+        type="button"
+        aria-label="Project settings"
+        title="Project settings"
+        disabled={!boardProjectId}
+        onclick={handleOpenProjectSettings}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>
+        </svg>
+      </button>
     </div>
   </div>
 
@@ -1034,7 +1121,7 @@
     {:else if error}
       <div class="error">{error}</div>
     {:else}
-    <div class="kanban-columns">
+    <div class="kanban-columns" tabindex="-1" bind:this={kanbanColumnsEl}>
       {#each columns as column}
         <div
           class="kanban-column"
@@ -1170,13 +1257,22 @@
   </div>
 
   {#if contextMenuTask && contextMenuPos}
-    <TaskContextMenu
-      task={contextMenuTask}
-      position={contextMenuPos}
-      onClose={() => { contextMenuTask = null; contextMenuPos = null; }}
-      onDelete={(t) => requestTaskDelete(t)}
-    />
+    {#key contextMenuPos}
+      <TaskContextMenu
+        task={contextMenuTask}
+        position={contextMenuPos}
+        projects={$projects}
+        {boardProjectId}
+        opener={contextMenuOpener}
+        onClose={closeTaskContextMenu}
+        onDelete={(t) => requestTaskDelete(t)}
+        onMove={handleMoveCard}
+      />
+    {/key}
   {/if}
+
+  <!-- #914: says where a moved card went. Visually hidden, polite. -->
+  <div class="visually-hidden" aria-live="polite" role="status">{moveAnnouncement}</div>
 
   {#if deleteConfirmTask}
     <ConfirmDialog
@@ -1214,6 +1310,10 @@
     display: flex;
     align-items: center;
     gap: 12px;
+    /* #913: the name gives way (cut with an ellipsis) so the actions, with the
+       gear last, never leave the header. */
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
   .back-btn {
@@ -1240,12 +1340,58 @@
     font-weight: 600;
     color: #e0e0e0;
     margin: 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .kanban-actions {
     display: flex;
     align-items: center;
     gap: 12px;
+    flex: none;
+  }
+
+  /* #913: 32 by 32 like the header's other controls, never shrinks, always the
+     last child of .kanban-actions. */
+  .project-settings-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #A0A0A0;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .project-settings-btn:hover:not(:disabled) {
+    background: rgba(255,255,255,0.06);
+    color: #e0e0e0;
+  }
+
+  .project-settings-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  /* #914: read by screen readers, never seen. */
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
   }
 
 
