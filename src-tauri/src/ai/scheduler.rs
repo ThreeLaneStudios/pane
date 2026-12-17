@@ -17747,6 +17747,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     /// `serde_json::to_string(&prep.tools)`, taken from this test run before the
     /// call site changed. The prompt allowlist (#1049) does not touch the wire
     /// tool list, so the literals did not change when `openclaw` joined it.
+    /// The literals changed on purpose in #907, which removed three native tools.
     #[tokio::test]
     #[serial(keychain_override)]
     async fn job_wire_tool_list_is_unchanged() {
@@ -17762,16 +17763,16 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             }
         }
         let expected: [(&str, &str); 10] = [
-            ("anthropic/crew=false", "85bf51242f07e58fe7e824a81c3ea180cd80fc1052b8965ef6d63d7895beb1f7"),
-            ("anthropic/crew=true", "cee217db90fc45b06309a349875cdeccde8cb1f8dce0ea7dbd2c634630f8894c"),
-            ("openrouter/crew=false", "85bf51242f07e58fe7e824a81c3ea180cd80fc1052b8965ef6d63d7895beb1f7"),
-            ("openrouter/crew=true", "cee217db90fc45b06309a349875cdeccde8cb1f8dce0ea7dbd2c634630f8894c"),
-            ("venice/crew=false", "85bf51242f07e58fe7e824a81c3ea180cd80fc1052b8965ef6d63d7895beb1f7"),
-            ("venice/crew=true", "cee217db90fc45b06309a349875cdeccde8cb1f8dce0ea7dbd2c634630f8894c"),
-            ("ollama/crew=false", "85bf51242f07e58fe7e824a81c3ea180cd80fc1052b8965ef6d63d7895beb1f7"),
-            ("ollama/crew=true", "cee217db90fc45b06309a349875cdeccde8cb1f8dce0ea7dbd2c634630f8894c"),
-            ("openclaw/crew=false", "2ab7503fd3564470a6b37a173a87d3281bf5932e6589f318057a9af9789ce276"),
-            ("openclaw/crew=true", "a22cd3cc7c42aeb23d21300787dfee657819b9fd37c6f229072cb9a6bd6337ae"),
+            ("anthropic/crew=false", "7132b5952cd0e03613d9cd221aa65d4755ba4752e8e088366e373b20737554a4"),
+            ("anthropic/crew=true", "3e822fa4f7ecc67834a60cc1bebfd775e61889782a0729c79ded7ec64e02af1f"),
+            ("openrouter/crew=false", "7132b5952cd0e03613d9cd221aa65d4755ba4752e8e088366e373b20737554a4"),
+            ("openrouter/crew=true", "3e822fa4f7ecc67834a60cc1bebfd775e61889782a0729c79ded7ec64e02af1f"),
+            ("venice/crew=false", "7132b5952cd0e03613d9cd221aa65d4755ba4752e8e088366e373b20737554a4"),
+            ("venice/crew=true", "3e822fa4f7ecc67834a60cc1bebfd775e61889782a0729c79ded7ec64e02af1f"),
+            ("ollama/crew=false", "7132b5952cd0e03613d9cd221aa65d4755ba4752e8e088366e373b20737554a4"),
+            ("ollama/crew=true", "3e822fa4f7ecc67834a60cc1bebfd775e61889782a0729c79ded7ec64e02af1f"),
+            ("openclaw/crew=false", "e1f0e144a205ac8e9efdcd4563cea2f7e698c78ad392b692ba746c3da7faa876"),
+            ("openclaw/crew=true", "8a798b5e045f7cfcf366eee109ec41e2acaecf5a396e4e3fb459f95068581cdc"),
         ];
         let expected: Vec<(String, String)> = expected.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         assert_eq!(got, expected, "the job wire tool list changed");
