@@ -99,8 +99,8 @@ Rules that hold for everything below (Matt, #799):
 - **Opening a note or sheet:** `navigate({note_id})` and chat note links open `note_editor`, with no timer.
 - **`show_view`:** its screen list swaps `notes_browser` for `kanban`, in Rust and TypeScript in one change. Its default becomes `kanban`, and its `tab` parameter is replaced by `folder_id`.
 - **Due today:** one new reads tool with an optional `date`. It joins `NAV_TOOLS`.
-- **Removed:** `navigate_calendar` (§42.13), `navigate_kanban` (#800: it reports success and nothing happens), and `set_filter` (nothing listens for it, so it has never done anything).
-- **Pins that move.** The tool count goes from 44 to 41 when the three are removed, then to 42 with the due-today tool. `NAV_TOOLS` goes from 9 to 6, then to 7. `MUTATE_EXISTING_TOOLS` stays at 23.
+- **Removed (BUILT, #907):** `navigate_calendar` (§42.13), `navigate_kanban` (#800: it reports success and nothing happens), and `set_filter` (nothing listens for it, so it has never done anything). A repeated call to one of them is refused: "Tool 'X' is not available in this session."
+- **Pins that move.** The tool count goes from 45 to 42 when the three are removed (BUILT, #907), then to 43 with the due-today tool. `NAV_TOOLS` goes from 9 to 6 (BUILT, #907), then to 7. `MUTATE_EXISTING_TOOLS` stays at 23.
 - **One view per reply, and the user is told.** The first view opened in a reply wins. Later ones are refused with a truthful result, and Pane shows one plain line under that reply, drawn by Pane: "Only one view shows at a time."
 - **A note or sheet the agent creates opens on the Desk.** `create_note` already does this. `create_sheet` is treated exactly the same: notes and sheets are the same content container.
 - **Where a new note goes.** Unchanged: `create_note` and `create_sheet` need a real project. From a Home session with no project named, the agent asks which project to use or offers to create one.
@@ -225,7 +225,7 @@ One pull request each, after this docs PR merges. Each piece gets Kitteh's scope
 9. Opening a job switches only the chat.
 10. The session switcher.
 11. The New session group picker.
-12. Retire `navigate_calendar`, `navigate_kanban`, and `set_filter`.
+12. Retire `navigate_calendar`, `navigate_kanban`, and `set_filter` (BUILT, #907).
 13. Remove the Calendar page.
 14. Agent navigation lands on the board and the note view.
 15. Board folder tabs, with "More".

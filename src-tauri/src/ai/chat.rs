@@ -615,7 +615,7 @@ mod turn_in_flight_tests_3050_pr7 {
 /// "sheet", "cells"]), keep tokens of 3+ characters (drops connector noise
 /// like "to"/"an" that would otherwise match nearly every message; every
 /// token this PR's regression tests depend on — "set", "star", "home",
-/// "filter", "status", "priority", "cells", "kanban", "tasks", "projects",
+/// "status", "priority", "cells", "tasks", "projects",
 /// "view", "navigate", "show", "all" — clears that bar), dedupe across the
 /// whole registry. Deliberately uses `get_pane_tools_for_runtime("anthropic")`
 /// — the richest/superset runtime (includes `web_fetch`/`web_search`) — so
@@ -3028,23 +3028,20 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
     }
 }
 
-/// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view`
-/// / `set_filter`). Offered but a no-op in a proactive turn — see the
+/// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view`).
+/// Offered but a no-op in a proactive turn — see the
 /// `NAV_TOOLS.contains(...)` wrapper inside `run_agent_loop`'s tool-call
 /// loop, placed immediately after the `check_proactive_tool_policy` gate and
 /// before any of the three structurally-separate navigate-family branches
-/// (plain `navigate`, `show_view`, and the six-way navigate_home/.../
-/// set_filter match) that follow it.
-const NAV_TOOLS: [&str; 9] = [
+/// (plain `navigate`, `show_view`, and the four-way navigate_home/.../
+/// navigate_trash match) that follow it.
+const NAV_TOOLS: [&str; 6] = [
     "navigate",
     "show_view",
     "navigate_home",
     "navigate_all_projects",
     "navigate_all_tasks",
-    "navigate_kanban",
     "navigate_trash",
-    "navigate_calendar",
-    "set_filter",
 ];
 
 /// §36.5.1 — the dispatch-time half of the two-layer proactive-turn tool
@@ -8285,7 +8282,7 @@ mod proactive_turn_tests_3050_pr4 {
     ///   left: 1
     ///  right: 0
     /// ```
-    /// (the six-way navigate_home/…/set_filter block ran and set
+    /// (the four-way navigate_home/…/navigate_trash block ran and set
     /// `navigate_action`, which then rode along on the final `done:true`
     /// emit.) Restored and re-confirmed green after.
     #[tokio::test]
@@ -12133,7 +12130,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         // proactive turn: a scheduled job never yanks the user's
                         // screen. Runs before any of the three navigate-family
                         // branches below (plain `navigate`, `show_view`, and the
-                        // six-way navigate_home/.../set_filter match), so for a
+                        // four-way navigate_home/.../navigate_trash match), so for a
                         // proactive turn none of them ever executes and
                         // `navigate_action` is never set — no `pane-navigate` emit.
                         // One wrapper, not three handler edits: all three blocks are
@@ -12652,19 +12649,13 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         if tool_call.name == "navigate_home"
                             || tool_call.name == "navigate_all_projects"
                             || tool_call.name == "navigate_all_tasks"
-                            || tool_call.name == "navigate_kanban"
                             || tool_call.name == "navigate_trash"
-                            || tool_call.name == "navigate_calendar"
-                            || tool_call.name == "set_filter"
                         {
                             let view = match tool_call.name.as_str() {
                                 "navigate_home" => "home",
                                 "navigate_all_projects" => "project_list",
                                 "navigate_all_tasks" => "all_tasks",
-                                "navigate_kanban" => "kanban",
                                 "navigate_trash" => "trash",
-                                "navigate_calendar" => "calendar",
-                                "set_filter" => "set_filter",
                                 _ => "home",
                             };
                             let tab = tool_call
@@ -12689,8 +12680,6 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 "navigate_home" => "Home",
                                 "navigate_all_projects" => "All Projects",
                                 "navigate_all_tasks" => "All Tasks",
-                                "navigate_kanban" => "Kanban",
-                                "set_filter" => &format!("filter: {}", tab),
                                 _ => "view",
                             };
                             tool_results_log.push(format!("Navigated to {}", label));
@@ -25359,7 +25348,7 @@ mod tests_1030_drop_tools_section {
     #[test]
     fn openclaw_prompt_names_no_tool_but_the_wire_still_carries_them() {
         let tools = tools_for("openclaw");
-        assert_eq!(tools.len(), 45, "the OpenClaw wire list changed (with crew)");
+        assert_eq!(tools.len(), 42, "the OpenClaw wire list changed (with crew)");
         let mut hasher = Sha256::new();
         for t in &tools {
             let v = serde_json::json!({"name": t.name, "description": t.description, "parameters": t.parameters});
@@ -25368,7 +25357,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "38a3e32007c3652cf5a0759e7fdd88b000af2008a74facfab1b907ba4507af99",
+            "612888e0e3d2c6705967db9530c90e34eee1a26bd89a55ebab2de253dfe3547a",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);

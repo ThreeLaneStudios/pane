@@ -465,7 +465,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "navigate".to_string(),
-            description: "Navigate the UI to a specific note or project. Pass note_id to open a note (its project/folder resolve automatically), or project_id to open a project's board. For a named SCREEN (tasks, settings, kanban, home, etc.) use show_view or the dedicated navigate_* tools instead.".to_string(),
+            description: "Navigate the UI to a specific note or project. Pass note_id to open a note (its project/folder resolve automatically), or project_id to open a project's board. For a named SCREEN (tasks, settings, home, etc.) use show_view or the dedicated navigate_* tools instead.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -625,48 +625,12 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
             access: ToolAccess::Read,
         },
         ToolDef {
-            name: "navigate_kanban".to_string(),
-            description: "Switch to kanban board view for the current project. Use when the user asks for kanban or board view.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {},
-                "required": []
-            }),
-            access: ToolAccess::Read,
-        },
-        ToolDef {
             name: "navigate_trash".to_string(),
             description: "Navigate to the Trash view. Use when the user asks to see trash or deleted items.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {},
                 "required": []
-            }),
-            access: ToolAccess::Read,
-        },
-        ToolDef {
-            name: "navigate_calendar".to_string(),
-            description: "Navigate to the Calendar view. Use when the user asks to see the calendar or schedule.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {},
-                "required": []
-            }),
-            access: ToolAccess::Read,
-        },
-        ToolDef {
-            name: "set_filter".to_string(),
-            description: "Set the card view filter tab. Use when the user asks to filter by all, cabinet, or tasks.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "tab": {
-                        "type": "string",
-                        "enum": ["all", "cabinet", "tasks"],
-                        "description": "Filter tab to set"
-                    }
-                },
-                "required": ["tab"]
             }),
             access: ToolAccess::Read,
         },
@@ -1986,7 +1950,8 @@ mod sheets_tool_schema_tests {
         // #3050 PR 5: +1 for spawn_job, bringing the total to 43.
         // #3161 PR 1: +1 for generate_image (§39.3), bringing the total to 44.
         // #1002 (piece 4): +1 for read_chat_context, bringing the total to 45.
-        assert_eq!(tools.len(), 45, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context");
+        // #907: -3 for navigate_kanban, navigate_calendar, and set_filter, bringing the total to 42.
+        assert_eq!(tools.len(), 42, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context - 3 removed view tools");
     }
 
     // Test 2: each of the 8 sheet ToolDefs has the exact name string used in dispatch.
@@ -13696,10 +13661,7 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
         "navigate_home" => Ok("Navigation handled separately".to_string()),
         "navigate_all_projects" => Ok("Navigation handled separately".to_string()),
         "navigate_all_tasks" => Ok("Navigation handled separately".to_string()),
-        "navigate_kanban" => Ok("Navigation handled separately".to_string()),
         "navigate_trash" => Ok("Navigation handled separately".to_string()),
-        "navigate_calendar" => Ok("Navigation handled separately".to_string()),
-        "set_filter" => Ok("Navigation handled separately".to_string()),
         "move_note" => execute_move_note(params, db),
         "move_folder" => execute_move_folder(params, db),
         "list_daily_logs" => execute_list_daily_logs(params, db),
@@ -19012,14 +18974,12 @@ mod pr3053_item_c_tier_aware_tools_tests {
             let lower = phrase.to_lowercase();
             patterns.iter().any(|p| lower.contains(p.as_str()))
         };
-        let realistic_cases: [(&str, &str); 8] = [
+        let realistic_cases: [(&str, &str); 6] = [
             ("star_project", "star this project"),
             ("navigate_home", "go home"),
             ("show_view", "show tasks"),
             ("navigate_all_projects", "go to all projects"),
             ("navigate_all_tasks", "go to the tasks screen"),
-            ("navigate_kanban", "show the kanban board"),
-            ("set_filter", "filter by cabinet"),
             ("set_sheet_cells", "set these cells"),
         ];
         for (tool, phrase) in realistic_cases {
@@ -25060,10 +25020,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 47, "e8a3485218ddc9298bef01d9327e78dd368b836e8d1c21098752854ade0450c7"),
-            ("anthropic", true, 48, "7ce3a212a14446d8c2c40fcb4b1ec20874a498ee515cfc474fb04385ee94effc"),
-            ("openclaw", false, 44, "f54e6db0a3003953b81b3f78cd04c6088728899deb63a41349472f30d2aa11c9"),
-            ("openclaw", true, 45, "38a3e32007c3652cf5a0759e7fdd88b000af2008a74facfab1b907ba4507af99"),
+            ("anthropic", false, 44, "03d600871cbae0d3877c1514c55d7c974ee995f34b35e444b036852e963bbd40"),
+            ("anthropic", true, 45, "a0b86c4cee657071a1ce4ed572c76ce6e4f8181655b867ade1b75bd3d2a4e4d0"),
+            ("openclaw", false, 41, "88a90b23b7bdb21404bb568b2545f6787ac5bed56b4a6ae2ae1e7d64b4d5bfbb"),
+            ("openclaw", true, 42, "612888e0e3d2c6705967db9530c90e34eee1a26bd89a55ebab2de253dfe3547a"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
@@ -25107,10 +25067,7 @@ mod tests_1030_drop_tools_section {
         "navigate_home",
         "navigate_all_projects",
         "navigate_all_tasks",
-        "navigate_kanban",
         "navigate_trash",
-        "navigate_calendar",
-        "set_filter",
         "move_note",
         "move_folder",
         "list_daily_logs",
