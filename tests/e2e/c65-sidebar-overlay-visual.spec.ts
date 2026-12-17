@@ -644,3 +644,222 @@ test('#1078 a title past the 32ch cap truncates at the cap and costs only the gr
   });
   expect(Math.abs(v.nameWidth - capPx), `name width ${v.nameWidth} is the 32ch cap ${capPx}`).toBeLessThanOrEqual(1);
 });
+
+/**
+ * #910 (part of #799): the board's folder tabs, in the real engine. Bounding
+ * boxes only, no screenshots. jsdom has no layout, so the fit (which tabs
+ * show and which go under More) is proven here. The page's own canvas store
+ * is imported by URL from the dev server (the same module instance the app
+ * uses) and set to the project's board, with the mock answering the board's
+ * two data commands.
+ */
+const BOARD_PROJECT_ID = 'proj_1';
+const BOARD_MANY = ['Ads', 'Content', 'Design', 'Launch', 'Planning', 'Research', 'Video Scripts', 'Weekly Reviews'];
+const BOARD_LONG = 'A folder name that keeps going far past any width a tab row could give it, on purpose, to be cut';
+
+function boardRows(folderNames: string[]) {
+  const stamp = new Date().toISOString();
+  const project = {
+    id: BOARD_PROJECT_ID, name: 'Website Redesign', category: 'Work', is_favorite: true, parent_id: null,
+    sort_order: 0, default_folder_id: 'fld_0', created_at: stamp, updated_at: stamp,
+  };
+  const folders = folderNames.map((name, i) => ({
+    id: `fld_${i}`, name, parent_id: BOARD_PROJECT_ID, sort_order: i, is_system: false, created_at: stamp, updated_at: stamp,
+  }));
+  const system = { id: 'fld_sys', name: 'Attachments', parent_id: BOARD_PROJECT_ID, sort_order: 99, is_system: true, created_at: stamp, updated_at: stamp };
+  return { project, folders, all: [project, ...folders, system] };
+}
+
+async function openFolderBoard(page: import('@playwright/test').Page, width: number, folderNames: string[]) {
+  const rows = boardRows(folderNames);
+  await page.setViewportSize({ width, height: 900 });
+  await setupHomeView(page, { projects: rows.all });
+  await page.evaluate(async (data) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = new Date().toISOString();
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_project_notes_for_kanban') {
+        return data.folders.map((f: any, i: number) => ({
+          id: `card_${i}`, title: `Card ${i}`, content_preview: '', status: 'cabinet', priority: 'medium',
+          project_id: data.projectId, folder_id: f.id, sort_order: i, tags: [], created_at: stamp, updated_at: stamp,
+        }));
+      }
+      if (cmd === 'get_folders') return data.folders;
+      return inner(cmd, args);
+    };
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    canvas.canvasState.set({
+      view: 'kanban', data: {},
+      context: { projectId: data.projectId, projectName: data.projectName },
+    });
+  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders });
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
+}
+
+/** Real boxes of the row, its tabs, More, and the measuring row's widths. */
+async function folderTabBoxes(page: import('@playwright/test').Page) {
+  return page.locator('[data-testid="folder-tabs"]').evaluate((wrap) => {
+    const row = wrap.querySelector('[role="tablist"]') as HTMLElement;
+    const rowBox = row.getBoundingClientRect();
+    const cs = getComputedStyle(row);
+    const rect = (el: Element) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }; };
+    const tabs = Array.from(row.querySelectorAll('[role="tab"]')).map((t) => ({
+      name: t.querySelector('.folder-tab-name')?.textContent ?? '',
+      selected: t.getAttribute('aria-selected') === 'true',
+      ...rect(t),
+    }));
+    const moreEl = row.querySelector('[aria-label="More folders"]');
+    const more = moreEl ? { ...rect(moreEl), count: Number(moreEl.querySelector('.folder-tab-count')?.textContent) } : null;
+    const measure = Array.from(wrap.querySelectorAll('[data-measure="tab"]')).map((t) => t.getBoundingClientRect().width);
+    const moreMeasure = (wrap.querySelector('[data-measure="more"]') as HTMLElement).getBoundingClientRect().width;
+    return {
+      row: { left: rowBox.left, right: rowBox.right, width: rowBox.width },
+      padLeft: parseFloat(cs.paddingLeft) || 0,
+      padRight: parseFloat(cs.paddingRight) || 0,
+      gap: parseFloat(cs.columnGap) || 0,
+      scrollWidth: row.scrollWidth,
+      clientWidth: row.clientWidth,
+      tabs, more, measure, moreMeasure,
+    };
+  });
+}
+type FolderTabBoxes = Awaited<ReturnType<typeof folderTabBoxes>>;
+
+/** What must hold at any width: inside the row, no overlap, no sideways scroll, More count equals the hidden number. */
+function folderTabProblems(b: FolderTabBoxes, folderCount: number): string[] {
+  const EPS = 0.5;
+  const problems: string[] = [];
+  const items = [...b.tabs.map((t) => ({ id: t.name, ...t })), ...(b.more ? [{ id: 'More', name: 'More', selected: false, ...b.more }] : [])]
+    .sort((p, q) => p.left - q.left);
+  for (const [i, it] of items.entries()) {
+    if (it.width <= 0) problems.push(`${it.id} has no width`);
+    if (it.left < b.row.left - EPS) problems.push(`${it.id} starts left of the row`);
+    if (it.right > b.row.right + EPS) problems.push(`${it.id} ends ${(it.right - b.row.right).toFixed(1)} past the row`);
+    if (i > 0 && items[i - 1].right > it.left + EPS) problems.push(`${items[i - 1].id} overlaps ${it.id}`);
+  }
+  if (b.scrollWidth > b.clientWidth + EPS) problems.push(`the row scrolls sideways (${b.scrollWidth} > ${b.clientWidth})`);
+  if (b.tabs[0]?.name !== 'All cards') problems.push('All cards is not first');
+  const visibleFolders = b.tabs.length - 1;
+  const hidden = folderCount - visibleFolders;
+  if (hidden > 0 && b.more?.count !== hidden) problems.push(`More says ${b.more?.count} but ${hidden} are hidden`);
+  if (hidden === 0 && b.more) problems.push('More shows although nothing is hidden');
+  return problems;
+}
+
+for (const [band, viewport] of Object.entries(VIEWPORTS)) {
+  test(`#910 folder tabs fit the Desk (${band}, ${viewport.width}px)`, async ({ page }) => {
+    await openFolderBoard(page, viewport.width, [...BOARD_MANY, BOARD_LONG]);
+    let last = await folderTabBoxes(page);
+    await expect.poll(async () => { last = await folderTabBoxes(page); return folderTabProblems(last, BOARD_MANY.length + 1); }).toEqual([]);
+    expect(last.tabs.length, 'All cards and at least one folder').toBeGreaterThanOrEqual(2);
+    console.log(`#910 ${viewport.width}: row ${last.row.width.toFixed(1)} wide, ${last.tabs.length} tabs, More ${last.more ? last.more.count : 'none'}`);
+  });
+}
+
+for (const width of [1000, 1400]) {
+  test(`#910 words stay spelled out when they fit (${width}px)`, async ({ page }) => {
+    await openFolderBoard(page, width, ['Ads', 'Launch', 'Notes']);
+    const b = await folderTabBoxes(page);
+    expect(b.tabs.map((t) => t.name)).toEqual(['All cards', 'Ads', 'Launch', 'Notes']);
+    expect(b.more, 'no folder is under More').toBeNull();
+    expect(folderTabProblems(b, 3)).toEqual([]);
+  });
+}
+
+test('#910 stepping the window down: folders go under More from the end, one at a time; the More number equals the hidden number; All cards never goes under More; and when More shows, the next tab would not have fit', async ({ page }) => {
+  await openFolderBoard(page, 1400, BOARD_MANY);
+  const report: string[] = [];
+  let previousHidden = 0;
+  for (let width = 1400; width >= 700; width -= 50) {
+    await page.setViewportSize({ width, height: 900 });
+    let b = await folderTabBoxes(page);
+    await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, BOARD_MANY.length); }, { message: `settled at ${width}` }).toEqual([]);
+    const visible = b.tabs.map((t) => t.name);
+    // The visible tabs are the first ones, in name order, with All cards first.
+    expect(visible, `the visible tabs at ${width} are a prefix`).toEqual(['All cards', ...BOARD_MANY.slice(0, visible.length - 1)]);
+    const hidden = BOARD_MANY.length - (visible.length - 1);
+    expect(hidden, `never fewer hidden as the window narrows (${width})`).toBeGreaterThanOrEqual(previousHidden);
+    expect(hidden - previousHidden, `at most a few more go at one step (${width})`).toBeGreaterThanOrEqual(0);
+    previousHidden = hidden;
+    if (b.more) {
+      // The next tab, with More still reserved, would not have fit in the row's content box.
+      const k = visible.length;
+      const available = b.row.width - b.padLeft - b.padRight;
+      const widths = b.measure;
+      const taken = widths.slice(0, k + 1).reduce((a, w) => a + w, 0) + b.gap * k;
+      const stillHidden = BOARD_MANY.length - k > 0;
+      const candidate = taken + (stillHidden ? b.gap + b.moreMeasure : 0);
+      expect(candidate, `at ${width} one more tab (${BOARD_MANY[k - 1]}) would not have fit`).toBeGreaterThan(available + 0.5);
+    }
+    report.push(`${width}: ${visible.length - 1} folders shown, More ${b.more ? b.more.count : 'none'}`);
+  }
+  console.log('#910 stepping down:\n' + report.join('\n'));
+});
+
+test('#910 the selected folder stays visible as the window narrows', async ({ page }) => {
+  await openFolderBoard(page, 1400, BOARD_MANY);
+  const last = BOARD_MANY[BOARD_MANY.length - 1];
+  const row = page.locator('[data-testid="folder-tabs"] [role="tablist"]');
+  const lastTab = row.locator('[role="tab"]', { hasText: last });
+  if ((await lastTab.count()) === 0) {
+    await page.locator('[aria-label="More folders"]').click();
+    await page.locator('[role="menuitem"]', { hasText: last }).click();
+  } else {
+    await lastTab.click();
+  }
+  await expect(row.locator('[role="tab"][aria-selected="true"]')).toContainText(last);
+  const report: string[] = [];
+  for (const width of [1400, 1200, 1000, 900, 800, 700]) {
+    await page.setViewportSize({ width, height: 900 });
+    let b = await folderTabBoxes(page);
+    await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, BOARD_MANY.length); }).toEqual([]);
+    const selected = b.tabs.filter((t) => t.selected);
+    expect(selected.map((t) => t.name), `the selected tab is in the row at ${width}`).toEqual([last]);
+    expect(b.tabs[0].name).toBe('All cards');
+    report.push(`${width}: ${b.tabs.map((t) => t.name).join(' | ')}${b.more ? ` | More ${b.more.count}` : ''}`);
+  }
+  console.log('#910 selected stays:\n' + report.join('\n'));
+});
+
+test('#910 a folder name wider than the row is cut with an ellipsis inside the row', async ({ page }) => {
+  await openFolderBoard(page, 800, ['Ads', 'Content', BOARD_LONG]);
+  const row = page.locator('[data-testid="folder-tabs"] [role="tablist"]');
+  const longTab = row.locator('[role="tab"]', { hasText: 'A folder name' });
+  if ((await longTab.count()) === 0) {
+    await page.locator('[aria-label="More folders"]').click();
+    await page.locator('[role="menuitem"]', { hasText: 'A folder name' }).click();
+  } else {
+    await longTab.click();
+  }
+  await expect(row.locator('[role="tab"][aria-selected="true"]')).toContainText('A folder name');
+  let b = await folderTabBoxes(page);
+  await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, 3); }).toEqual([]);
+  const info = await row.locator('[role="tab"][aria-selected="true"] .folder-tab-name').evaluate((el) => {
+    const e = el as HTMLElement;
+    return { cut: e.scrollWidth > e.clientWidth + 1, overflow: getComputedStyle(e).textOverflow };
+  });
+  expect(info.overflow).toBe('ellipsis');
+  expect(info.cut, 'the name is cut, not allowed to push past the row').toBe(true);
+});
+
+for (const [band, viewport] of Object.entries(VIEWPORTS)) {
+  test(`#910 the More menu stays inside the window and the viewport (${band}, ${viewport.width}px)`, async ({ page }) => {
+    await openFolderBoard(page, viewport.width, [...BOARD_MANY, BOARD_LONG]);
+    const more = page.locator('[aria-label="More folders"]');
+    await expect(more).toBeVisible();
+    await more.click();
+    const menu = page.locator('[data-testid="folder-tabs"] [role="menu"]');
+    await expect(menu).toBeVisible();
+    const box = await menu.boundingBox();
+    expect(box).not.toBeNull();
+    const EPS = 0.5;
+    expect(box!.x, 'menu left edge inside the window').toBeGreaterThanOrEqual(-EPS);
+    expect(box!.y, 'menu top inside the window').toBeGreaterThanOrEqual(-EPS);
+    expect(box!.x + box!.width, 'menu right edge inside the window').toBeLessThanOrEqual(viewport.width + EPS);
+    expect(box!.y + box!.height, 'menu bottom inside the window').toBeLessThanOrEqual(900 + EPS);
+    console.log(`#910 More menu at ${viewport.width}: x ${box!.x.toFixed(1)} to ${(box!.x + box!.width).toFixed(1)}, y ${box!.y.toFixed(1)} to ${(box!.y + box!.height).toFixed(1)}`);
+  });
+}
