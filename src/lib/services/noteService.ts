@@ -60,7 +60,7 @@ export async function createNote(notebook?: string): Promise<NoteContent> {
  * straight into the note editor.
  *
  * Outside a project (`$activeProject` is null — Home, All Tasks,
- * Calendar, Trash, the project list): creates nothing and dispatches
+ * Trash, the project list): creates nothing and dispatches
  * `pane-new-note-blocked` on `window` instead; `+page.svelte` (always
  * mounted, the app root) listens for that and shows the message
  * "Open a project to make a note." exactly as Matt specified.

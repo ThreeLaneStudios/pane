@@ -4,7 +4,7 @@
  *
  * Scope note, read this first: Cmd+N while viewing the Kanban board
  * ("the board" — CHANGELOG.md's own term for `KanbanBoard.svelte`, e.g.
- * item F: "clicking a task from the Calendar opens that project's
+ * item F: "clicking a task from a list view opens that project's
  * board (`view: 'kanban'`)") is NOT part of #3044's fix. It never was.
  * `KanbanBoard.svelte` has registered its OWN `window` keydown listener
  * for Cmd+N since #424 (`fix(kanban): Cmd+N shortcut`, long before

@@ -74,7 +74,7 @@ pub const VALID_STATUS_VALUES: &[&str] = &["cabinet", "todo", "in_progress", "re
 /// config action) and no AI tool (not `show_view`, not any `navigate_*`)
 /// could reach either before #3036 PR2. `notes_browser` is `show_view`'s
 /// pre-existing default (used with `tab`). Deliberately excludes
-/// `home`/`project_list`/`all_tasks`/`calendar`/`trash`/`kanban` (already
+/// `home`/`project_list`/`all_tasks`/`trash`/`kanban` (already
 /// reachable via their own dedicated `navigate_*` tools — not duplicated
 /// here), `note_editor`/`note_list`/`search_results` (contextual, a
 /// rendering alias, or requires state `show_view` can't populate), and

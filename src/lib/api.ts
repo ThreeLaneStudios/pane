@@ -1274,7 +1274,7 @@ export async function listFolders(projectId: string): Promise<Project[]> {
 
 // #2972 stage 2 (§34.5 WARN closure, PR #3016): single-entity-by-id read for
 // a project OR a folder (a folder is a row in the same `projects` table—
-// backend's `get_project_or_folder` command). Lets Sidebar, CalendarView and
+// backend's `get_project_or_folder` command). Lets Sidebar and
 // NotesBrowser patch the one changed project/folder in place on a
 // `pane-data-changed` event instead of calling `get_projects()`/
 // `syncProjectsWithNotebooks()`/`listFolders()` to refetch a whole list.

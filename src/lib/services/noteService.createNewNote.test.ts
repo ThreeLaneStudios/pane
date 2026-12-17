@@ -27,7 +27,7 @@
  *   3. Outside a project ($activeProject is null): creates NOTHING and
  *      dispatches 'pane-new-note-blocked' on window instead — the signal
  *      +page.svelte turns into the "Open a project to make a note."
- *      message. This is the exact scenario Cmd+N from Home/Calendar/All
+ *      message. This is the exact scenario Cmd+N from Home/All
  *      Tasks/Trash/the project list hits.
  *   4. Works with zero components mounted — the core structural claim.
  *   5. RED-ON-REVERT: source-text guard against the old is_system/'AI'

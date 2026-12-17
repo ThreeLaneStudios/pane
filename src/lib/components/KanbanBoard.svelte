@@ -78,7 +78,7 @@
   let cabinetDropIndicatorIndex: number | null = $state(null);
   let cabinetColumnContentEl: HTMLDivElement | undefined = $state(undefined);
 
-  // #2874 item F: holds a noteId from a pane-select-note dispatch (Calendar
+  // #2874 item F: holds a noteId from a pane-select-note dispatch (a task
   // click → CanvasRenderer.handleTaskClick, same event NotesBrowser already
   // listens for) that arrived before `tasks` had finished loading. Resolved
   // by the $effect below once `tasks` transitions from empty to populated —
@@ -373,7 +373,7 @@
     // #3044 delta-2 (Reed): used to be an unconditional `$activeNote = null`
     // (clearing a stale carry-over from whatever view was active before
     // Kanban mounted) — which ALSO wiped a note THIS SAME mount was
-    // deliberately opening (Calendar opening a board card, or a wiki-link
+    // deliberately opening (a task click opening a board card, or a wiki-link
     // click from Kanban's own editor panel navigating elsewhere and back).
     // Shared with NotesBrowser.svelte's onMount — see
     // noteService.clearStaleActiveNoteOnMount's own doc comment.

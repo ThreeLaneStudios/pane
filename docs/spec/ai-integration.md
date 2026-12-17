@@ -3607,9 +3607,9 @@ banner shows, AND the screen doesn't change.)
 **Show_view's screen enumeration — every screen a user can reach, and
 what's reachable by which tool:**
 
-`CanvasRenderer.svelte` has a real render branch for 11 `CanvasViewType`
+`CanvasRenderer.svelte` has a real render branch for 10 `CanvasViewType`
 values: `home`, `project_list`, `notes_browser`, `note_editor`,
-`all_tasks`, `calendar`, `trash`, `kanban`, `search_results`, `settings`,
+`all_tasks`, `trash`, `kanban`, `search_results`, `settings`,
 `project_config`. Six declared `CanvasViewType` values have NO render
 branch at all and hit `CanvasRenderer.svelte`'s own `{:else}` fallback
 ("Unknown view: X") if ever set — `welcome`, `today`, `tag`,
@@ -3646,10 +3646,10 @@ change that removed their last citation, not by inspection alone:
   anywhere in `src/`) are deleted alongside them as the same class of
   defect.
 
-Of the remaining 11 renderable screens, `home`/`project_list`/
-`all_tasks`/`calendar`/`trash` are reachable via their own dedicated
+Of the remaining 10 renderable screens, `home`/`project_list`/
+`all_tasks`/`trash` are reachable via their own dedicated
 `navigate_home`/`navigate_all_projects`/`navigate_all_tasks`/
-`navigate_calendar`/`navigate_trash` tools; `kanban` via `navigate_kanban`
+`navigate_trash` tools; `kanban` via `navigate_kanban`
 (relies on ambient project context already in `canvasState`, a different
 mechanism than `show_view`'s explicit resolution — not duplicated into
 `show_view` to avoid two divergent paths for the same screen);

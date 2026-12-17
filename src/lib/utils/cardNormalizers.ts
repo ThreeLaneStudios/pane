@@ -9,7 +9,7 @@ import type { NoteMeta, Task, TaskStatus, TaskPriority } from '$lib/types';
 /**
  * Map a `NoteMeta` (single-entity read shape, e.g. `entityService.getNote()`'s
  * `.meta`) to a `Task` (#2972 stage 2, §34.5) — the shape KanbanBoard's/
- * AllTasksView's/CalendarView's `tasks` arrays use. Shared here (rather than
+ * AllTasksView's `tasks` arrays use. Shared here (rather than
  * duplicated per-screen) so a note fetched after a `pane-data-changed` event
  * is inserted/patched identically everywhere, matching the existing
  * `listNotesForKanban()` mapping (`api.ts`) field-for-field.

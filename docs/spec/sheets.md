@@ -26,7 +26,7 @@ locked design files.
 ### 33.1 Surfaces — where sheets appear
 
 Sheets appear on **every task surface**: Kanban board, project view, folder
-view, All Tasks, calendar, search, and due-date notifications. They carry
+view, All Tasks, search, and due-date notifications. They carry
 the full notes metadata surface (status, priority, due_date, tags, pinned).
 They are **excluded from AI-agent system folders in v1** — enforced at write
 time (§33.2.1), not by read-side filters.

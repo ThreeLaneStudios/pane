@@ -19,7 +19,6 @@ export type CanvasViewType =
   | 'kanban'         // Kanban board for a project
   | 'today'          // Today view (tasks due today)
   | 'all_tasks'      // All tasks view (list and kanban modes)
-  | 'calendar'       // Calendar view
   | 'search_results' // Search results
   | 'settings'       // Settings
   | 'project_config'   // Project configuration (v0.60.0 - renamed from project_settings)
@@ -59,7 +58,6 @@ export const RENDERED_CANVAS_VIEWS = [
   'notes_browser',
   'note_editor',
   'all_tasks',
-  'calendar',
   'trash',
   'kanban',
   'search_results',
@@ -96,7 +94,6 @@ export const USER_REACHABLE_VIEWS = [
   'notes_browser',
   'note_editor',
   'all_tasks',
-  'calendar',
   'trash',
   'kanban',
   'settings',
@@ -114,9 +111,9 @@ export const USER_REACHABLE_VIEWS = [
  *
  * Deliberately excluded, with reasons (see the #3036 PR2 PR body and the
  * #3043 ruling for the full writeup):
- * - `home`, `project_list`, `all_tasks`, `calendar`, `trash` — already
+ * - `home`, `project_list`, `all_tasks`, `trash` — already
  *   reachable via their own dedicated `navigate_home`/`navigate_all_
- *   projects`/`navigate_all_tasks`/`navigate_calendar`/`navigate_trash`
+ *   projects`/`navigate_all_tasks`/`navigate_trash`
  *   tools; not duplicated here so only one tool owns each screen.
  * - `kanban` — already reachable via `navigate_kanban` (which relies on
  *   ambient project context already in `canvasState`, a different

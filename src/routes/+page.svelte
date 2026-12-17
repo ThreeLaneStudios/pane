@@ -142,7 +142,7 @@
 
   // #3044 (revisited): noteService.createNewNote() dispatches this when
   // Cmd+N or the New Note button is pressed outside a project ($activeProject
-  // is null — Home, All Tasks, Calendar, Trash, the project list). This is
+  // is null — Home, All Tasks, Trash, the project list). This is
   // the ONLY place that message is shown, for either call site — the shared
   // function itself doesn't know about any toast UI, it just signals "blocked"
   // on window, same shape as the existing pane-show-templates event below.
@@ -358,10 +358,6 @@
         case 'trash':
           activeProject.set(null);
           navigateTo({ view: 'trash' });
-          break;
-        case 'calendar':
-          activeProject.set(null);
-          navigateTo({ view: 'calendar' });
           break;
         case 'kanban':
           window.dispatchEvent(new CustomEvent('pane-toggle-kanban'));

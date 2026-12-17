@@ -181,7 +181,7 @@ Rules that hold for everything below (Matt, #799):
 
 ## 42.13 Calendar is removed
 
-The Calendar page, its menu item, and the `navigate_calendar` tool are removed (Matt, Dec 12). Due dates and the date pickers stay.
+**BUILT (#908).** The Calendar page, its menu item, and the `navigate_calendar` tool are removed (Matt, Dec 12). The tool went in #907 and the page and menu item went in #908. Due dates and the date pickers stay.
 
 ## 42.14 History chips
 
@@ -226,7 +226,7 @@ One pull request each, after this docs PR merges. Each piece gets Kitteh's scope
 10. The session switcher.
 11. The New session group picker.
 12. Retire `navigate_calendar`, `navigate_kanban`, and `set_filter` (BUILT, #907).
-13. Remove the Calendar page.
+13. Remove the Calendar page (BUILT, #908).
 14. Agent navigation lands on the board and the note view.
 15. Board folder tabs, with "More".
 16. New cards go into the selected folder.

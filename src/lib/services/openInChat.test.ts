@@ -375,7 +375,7 @@ describe('#904: openSessionInChat', () => {
     expect(invokeMock.mock.calls.filter((c) => c[0] === 'switch_session')).toEqual([]);
   });
 
-  it.each(['kanban', 'home', 'notes_browser', 'trash', 'calendar', 'all_tasks'])(
+  it.each(['kanban', 'home', 'notes_browser', 'trash', 'all_tasks'])(
     'never writes canvasState when the Desk is %s',
     async (view) => {
       const openSessionInChat = await load();

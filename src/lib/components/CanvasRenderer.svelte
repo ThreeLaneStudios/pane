@@ -9,7 +9,6 @@
   import { navigateTo } from '$lib/services/navigation';
   import Editor from './Editor.svelte';
   import AllTasksView from './AllTasksView.svelte';
-  import CalendarView from './CalendarView.svelte';
   import Settings from './Settings.svelte';
   import KanbanBoard from './KanbanBoard.svelte';
   import ProjectsView from './ProjectsView.svelte';
@@ -154,7 +153,7 @@
   });
 
   // Watch for activeProject changes — only navigate to project_detail if user explicitly selected a project
-  // (not when sidebar navigates to today/trash/calendar/etc.)
+  // (not when sidebar navigates to today/trash/etc.)
   // Track lastProjectId to avoid redundant navigations
   let lastProjectId: string | null = $state(null);
   $effect(() => {
@@ -416,7 +415,6 @@
       case 'note_editor': return [...parts, 'Note'].join(' > ');
       case 'kanban': return [...parts, 'Kanban'].join(' > ');
       case 'all_tasks': return 'All Tasks';
-      case 'calendar': return 'Calendar';
       case 'trash': return 'Trash';
       case 'search_results': return `Search: "${context.searchQuery}"`;
       case 'settings': return 'Settings';
@@ -455,7 +453,7 @@
   <!-- Header bar removed per design -->
   
   <div class="canvas-content">
-    {#if isLoading && currentCanvasState.view !== 'all_tasks' && currentCanvasState.view !== 'trash' && currentCanvasState.view !== 'calendar' && currentCanvasState.view !== 'notes_browser' && currentCanvasState.view !== 'note_editor'}
+    {#if isLoading && currentCanvasState.view !== 'all_tasks' && currentCanvasState.view !== 'trash' && currentCanvasState.view !== 'notes_browser' && currentCanvasState.view !== 'note_editor'}
       <div class="loading-state">
         <div class="loading-spinner"></div>
         <span>Loading...</span>
@@ -487,9 +485,6 @@
     
     {:else if currentCanvasState.view === 'all_tasks'}
       <AllTasksView />
-    
-    {:else if currentCanvasState.view === 'calendar'}
-      <CalendarView onTaskSelect={handleTaskClick} refreshKey={refreshKey} />
     
     {:else if currentCanvasState.view === 'trash'}
       <Trash onClose={() => {

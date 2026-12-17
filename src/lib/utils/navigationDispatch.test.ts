@@ -100,7 +100,7 @@ describe('decideNavigationAction — #3036 PR2', () => {
   });
 
   describe('bare, project-free screen switches', () => {
-    for (const view of ['home', 'project_list', 'all_tasks', 'trash', 'calendar'] as const) {
+    for (const view of ['home', 'project_list', 'all_tasks', 'trash'] as const) {
       it(`view='${view}' with no project/note context opens that view`, () => {
         const decision = decideNavigationAction({ view });
         expect(decision).toEqual({ kind: 'open_view', view });
