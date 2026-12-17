@@ -2090,6 +2090,50 @@ fn desk_project_context(
     block
 }
 
+/// #909 STUB (behaviour-neutral, replaced in the fix commit). Navigation only:
+/// never a permission input.
+#[allow(dead_code)]
+fn desk_project_for_navigation(_conn: &rusqlite::Connection, _context: &serde_json::Value) -> Option<String> {
+    None
+}
+
+/// #909 STUB: `show_view` found no project to open.
+#[allow(dead_code)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ShowViewNeedsProject;
+
+/// #909 STUB (replaced in the fix commit): mimics today's lookup, parameter then
+/// the session's own project, and never calls `desk`.
+#[allow(dead_code)]
+pub(crate) fn resolve_show_view_project(
+    param: Option<&str>,
+    session_project: Option<&str>,
+    _desk: impl FnOnce() -> Option<String>,
+) -> Result<String, ShowViewNeedsProject> {
+    Ok(param.or(session_project).unwrap_or("").to_string())
+}
+
+/// #909 STUB: the navigate action for a note or sheet the agent just created.
+#[allow(dead_code)]
+pub(crate) fn created_item_navigate_action(
+    _conn: &rusqlite::Connection,
+    _tool_name: &str,
+    _result_msg: &str,
+) -> Option<serde_json::Value> {
+    None
+}
+
+/// #909 STUB: the answer to a `navigate` call made while a view is already pending.
+#[allow(dead_code)]
+pub(crate) fn navigate_pending_reply(
+    _pending: &serde_json::Value,
+    _target_note_id: Option<&str>,
+    _target_project_id: Option<&str>,
+    _label: &str,
+) -> String {
+    "Could not resolve a navigation target from the given input.".to_string()
+}
+
 
 /// #1030: rule 24, word for word, with the date and the time left to fill in.
 /// `build_messages_with_context_at` appends it as the last text of the system
