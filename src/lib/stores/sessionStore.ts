@@ -118,12 +118,16 @@ function createSessionStore() {
    * (`SessionDropdownHeader.svelte`) passes an explicit array (possibly
    * empty), routing through `apiCreateSessionWithCrew` instead.
    */
-  async function createSession(projectId: string, agentId: string, crewAgentIds?: string[]): Promise<Session> {
+  async function createSession(projectId: string, agentId: string, crewAgentIds?: string[], title?: string): Promise<Session> {
     update(s => ({ ...s, loading: true, error: null }));
     try {
-      const session = crewAgentIds !== undefined
-        ? await apiCreateSessionWithCrew(projectId, agentId, crewAgentIds)
-        : await apiCreateSession(projectId, agentId);
+      // #906: a title only travels on the crew path (the New session window's
+      // path), with an empty crew when none was chosen.
+      const session = title
+        ? await apiCreateSessionWithCrew(projectId, agentId, crewAgentIds ?? [], title)
+        : crewAgentIds !== undefined
+          ? await apiCreateSessionWithCrew(projectId, agentId, crewAgentIds)
+          : await apiCreateSession(projectId, agentId);
       // Reload to get the full sorted list
       await loadSessions(projectId, true); // always fetch with include_hidden=true; showHidden controls display only
       void refreshSessionGroups(); // #903: no-op until the grouped list is loaded

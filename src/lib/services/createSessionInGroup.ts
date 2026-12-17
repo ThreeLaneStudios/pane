@@ -4,8 +4,9 @@
  *
  * The one function that makes a new session in a group (Home or a project)
  * and puts it in the chat. The switcher's "+ New session" and the read-only
- * notice's "Start new session" both call it. Until #906 the switcher passes
- * the open session's group; #906 changes only where `projectId` comes from.
+ * notice's "Start new session" both call it. The switcher passes the group
+ * picked in the New session window (#906); the read-only notice passes the
+ * open session's own group.
  *
  * The backend's create makes the new session the group's active one, so no
  * `switch_session` is needed before it opens. The job back target is cleared
@@ -20,13 +21,14 @@ import type { Session } from '$lib/types';
 /**
  * `projectId` is `'workspace'` for Home. `crew` is the exact crew selection
  * from the New session sheet (an array, possibly empty), or `undefined` for
- * the plain create. Rejects with the backend error; nothing is opened then.
+ * the plain create. `title` is the sheet's optional Name, already trimmed;
+ * blank or absent leaves the session named as Pane names it. Rejects with the backend error; nothing is opened then.
  */
-export async function createSessionInGroup(projectId: string, agentId: string, crew?: string[]): Promise<Session> {
+export async function createSessionInGroup(projectId: string, agentId: string, crew?: string[], title?: string): Promise<Session> {
   if (!projectId) throw new Error('createSessionInGroup: a group (project id) is required');
   if (!agentId) throw new Error('createSessionInGroup: a captain (agent id) is required');
   console.log('[CREATE-SESSION] Creating in group:', projectId, 'crew:', crew?.length ?? 0);
-  const session = await sessionStore.createSession(projectId, agentId, crew);
+  const session = await sessionStore.createSession(projectId, agentId, crew, title || undefined);
   jobSessionBackTarget.set(null);
   await openSessionInChat(session);
   console.log('[CREATE-SESSION] Created and opened:', session.id);

@@ -16847,6 +16847,22 @@ pub(crate) fn create_session_internal(
     // schedule jobs) passes `None`.
     crew_agent_ids: Option<&str>,
 ) -> Result<Session, String> {
+    create_session_internal_titled(conn, project_id, agent_id, origin, promote, crew_agent_ids, "")
+}
+
+/// #906 (part of #799): `create_session_internal` with a title. `title` is
+/// stored verbatim, so the caller trims it. Only `create_session_with_crew`
+/// passes a non-empty one; every other path goes through
+/// `create_session_internal`, which passes `''` exactly as before.
+fn create_session_internal_titled(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    agent_id: &str,
+    origin: &str,
+    promote: bool,
+    crew_agent_ids: Option<&str>,
+    title: &str,
+) -> Result<Session, String> {
     let session_id = uuid::Uuid::new_v4().to_string();
 
     conn.execute("BEGIN", [])
@@ -16855,8 +16871,8 @@ pub(crate) fn create_session_internal(
     // Insert the new session (inactive initially; promoted below only if asked)
     let insert_result = conn.execute(
         "INSERT INTO chat_sessions (id, project_id, title, origin, created_at, last_active_at, is_active, agent_id, crew_agent_ids) \
-         VALUES (?1, ?2, '', ?3, datetime('now'), datetime('now'), 0, ?4, ?5)",
-        rusqlite::params![&session_id, project_id, origin, agent_id, crew_agent_ids],
+         VALUES (?1, ?2, ?6, ?3, datetime('now'), datetime('now'), 0, ?4, ?5)",
+        rusqlite::params![&session_id, project_id, origin, agent_id, crew_agent_ids, title],
     );
 
     if let Err(e) = insert_result {
@@ -16917,11 +16933,15 @@ pub fn create_session_with_crew(
     project_id: String,
     agent_id: String,
     crew_agent_ids: Vec<String>,
+    // #906 (part of #799): the New session window's optional Name. Trimmed
+    // here; absent, empty, or whitespace-only stores '' exactly as before.
+    title: Option<String>,
     db: State<'_, DbState>,
 ) -> Result<Session, String> {
+    let title = title.as_deref().map(str::trim).unwrap_or("");
     eprintln!(
-        "[create_session_with_crew] called with project_id={}, agent_id={}, crew_count={}",
-        project_id, agent_id, crew_agent_ids.len()
+        "[create_session_with_crew] called with project_id={}, agent_id={}, crew_count={}, titled={}",
+        project_id, agent_id, crew_agent_ids.len(), !title.is_empty()
     );
     let conn =
         db.0.lock()
@@ -16947,7 +16967,7 @@ pub fn create_session_with_crew(
         normalize_crew_for_storage(&crew_agent_ids)
     };
 
-    create_session_internal(&conn, &project_id, &agent_id, "user", true, crew_json.as_deref())
+    create_session_internal_titled(&conn, &project_id, &agent_id, "user", true, crew_json.as_deref(), title)
 }
 
 /// §36.17.4 (#3050 PR 10): the edit-crew popover's write path (header

@@ -17,8 +17,9 @@
    *
    * Picking a row sends `switch_session`, clears `jobSessionBackTarget`, then
    * hands the session to `openSessionInChat` (#904): one open path. "+ New
-   * session" goes through `createSessionInGroup`, in the open session's group
-   * until #906. The old header and drawer are still mounted until 905c.
+   * session" opens the New session window, which always opens on Home; what it
+   * returns (the chosen group and the optional Name) goes through
+   * `createSessionInGroup` (#906).
    *
    * Hide is disabled on the open row and on a group's only visible session.
    * `SessionRow` owns the disabled item's tooltip and takes the reason from
@@ -46,7 +47,7 @@
   import { isJobSessionOrigin } from '$lib/services/jobSessionBack';
   import { agentInitials, capCrewChips, filterConnectedAgents, parseCrewAgentIds } from '$lib/utils/agentDisplay';
   import { matchesSearchQuery } from '$lib/utils/searchMatch';
-  import type { Agent, Session, SessionListItem } from '$lib/types';
+  import type { Agent, CategoryWithColor, Session, SessionListItem } from '$lib/types';
 
   /** What the arrow keys step through: the search box, group heads, and rows. */
   const NAV_SELECTOR = '[data-ss-nav], .session-row';
@@ -69,6 +70,7 @@
 
   let sheetOpen = $state(false);
   let pickerAgents = $state<Agent[]>([]);
+  let categories = $state<CategoryWithColor[]>([]);
   let editCrewOpen = $state(false);
   let editCrewTop = $state(0);
   let editCrewLeft = $state(0);
@@ -100,7 +102,7 @@
     return $projects.find((p) => p.id === projectId)?.color ?? '#3DD6DC';
   }
 
-  /** The open session's group. A recovered session belongs to Home. Until #906. */
+  /** The open session's group. A recovered session belongs to Home. */
   const openGroupId = $derived(
     !record || record.project_id === RECOVERED_PROJECT_ID ? HOME_PROJECT_ID : record.project_id,
   );
@@ -266,7 +268,16 @@
     closePanel(false);
     errorMsg = null;
     try {
-      const [all, connections] = await Promise.all([api.getAgents(), api.listRuntimeConnections()]);
+      const [all, connections, cats] = await Promise.all([
+        api.getAgents(),
+        api.listRuntimeConnections(),
+        // Category colours are decoration: a failure here must not stop the window.
+        api.listCategories().catch((e) => {
+          console.error('[SESSION-SWITCHER] failed to load categories for New session:', e);
+          return [] as CategoryWithColor[];
+        }),
+      ]);
+      categories = cats;
       agents = all;
       pickerAgents = filterConnectedAgents(all, connections);
     } catch (e) {
@@ -280,10 +291,10 @@
     sheetOpen = true;
   }
 
-  async function confirmNew(agentId: string, crew: string[]): Promise<void> {
+  async function confirmNew(agentId: string, crew: string[], projectId: string, title: string): Promise<void> {
     sheetOpen = false;
     try {
-      await createSessionInGroup(openGroupId, agentId, crew);
+      await createSessionInGroup(projectId, agentId, crew, title);
     } catch (e) {
       console.error('[SESSION-SWITCHER] create failed:', e);
       errorMsg = 'Could not start a new session.';
@@ -488,7 +499,8 @@
   {#if sheetOpen}
     <NewSessionSheet
       agents={pickerAgents}
-      projectLabel={openGroupName || undefined}
+      projects={$projects}
+      {categories}
       onConfirm={confirmNew}
       onCancel={() => { sheetOpen = false; }}
     />

@@ -19,12 +19,13 @@ import NewSessionSheet from './NewSessionSheet.svelte';
 import type { Agent } from '$lib/types';
 import { DEFAULT_CAPTAIN_LABEL } from '$lib/constants';
 
-if (typeof (globalThis.window as any).addEventListener !== 'function') {
-  (globalThis.window as any).addEventListener = () => {};
-}
-if (typeof (globalThis.window as any).removeEventListener !== 'function') {
-  (globalThis.window as any).removeEventListener = () => {};
-}
+// vitest-setup.ts swaps `window` for a mock with no listener registry, so the
+// sheet's <svelte:window onkeydown> would never fire. Hand the mock's listener
+// calls to the real jsdom window, so a key that is not stopped on its way up
+// reaches the sheet's window handler, as it does in the app (#906's Escape test).
+const realWindow = document.defaultView as Window;
+(globalThis.window as any).addEventListener = (...a: Parameters<Window['addEventListener']>) => realWindow.addEventListener(...a);
+(globalThis.window as any).removeEventListener = (...a: Parameters<Window['removeEventListener']>) => realWindow.removeEventListener(...a);
 
 function mkAgent(overrides: Partial<Agent> = {}): Agent {
   return {
@@ -387,8 +388,9 @@ describe('NewSessionSheet — Project dropdown (#906)', () => {
 
   it('ArrowDown, ArrowDown, Enter picks the second option, closes the list, and updates the footer', async () => {
     const { combo, container, onCancel } = setupSheet();
-    await fireEvent.click(combo);
+    // The first ArrowDown opens the list on the selected option (Home); the second moves to the second.
     await fireEvent.keyDown(combo, { key: 'ArrowDown' });
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
     await fireEvent.keyDown(combo, { key: 'ArrowDown' });
     expect(combo.getAttribute('aria-activedescendant')).toBe(container.querySelectorAll('[role="option"]')[1].id);
     await fireEvent.keyDown(combo, { key: 'Enter' });
@@ -418,12 +420,28 @@ describe('NewSessionSheet — Project dropdown (#906)', () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
+  it('Escape on the Name field closes the window at once (no list to close)', async () => {
+    const { container, onCancel } = setupSheet();
+    await fireEvent.keyDown(container.querySelector('[data-testid="ns-name"]')!, { key: 'Escape' });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('reopening the list shows the picked project selected', async () => {
+    const { combo, container } = setupSheet();
+    await fireEvent.click(combo);
+    await fireEvent.click(Array.from(container.querySelectorAll('[role="option"]')).find((o) => o.textContent?.includes('Website'))!);
+    await fireEvent.click(combo);
+    const selected = Array.from(container.querySelectorAll('[role="option"][aria-selected="true"]'));
+    expect(selected.map((o) => o.textContent?.trim())).toEqual(['Website']);
+  });
+
   it('clicking an option picks it, and Start sends that project with the title and crew', async () => {
     const { combo, container, onConfirm } = setupSheet();
     await fireEvent.click(combo);
     const web = Array.from(container.querySelectorAll('[role="option"]')).find((o) => o.textContent?.includes('Website'))!;
     await fireEvent.click(web);
-    expect(web.getAttribute('aria-selected')).toBe('true');
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(combo.value).toBe('Website');
     const chip = Array.from(container.querySelectorAll('.ns-cc')).find((c) => c.textContent?.includes('Vanessa')) as HTMLElement;
     await fireEvent.click(chip);
     await fireEvent.input(container.querySelector('[data-testid="ns-name"]')!, { target: { value: 'Launch' } });

@@ -1400,8 +1400,12 @@ export async function createSession(projectId: string, agentId: string): Promise
  * forces `NULL` outright for an OpenClaw captain regardless of what's
  * sent (`create_session_with_crew`, `ai/chat.rs`).
  */
-export async function createSessionWithCrew(projectId: string, agentId: string, crewAgentIds: string[]): Promise<Session> {
-  return invoke('create_session_with_crew', { projectId, agentId, crewAgentIds }) as Promise<Session>;
+export async function createSessionWithCrew(projectId: string, agentId: string, crewAgentIds: string[], title?: string): Promise<Session> {
+  // #906: the optional Name from the New session window. Left out of the call
+  // when blank, so the backend names the session as it always has.
+  const args: Record<string, unknown> = { projectId, agentId, crewAgentIds };
+  if (title) args.title = title;
+  return invoke('create_session_with_crew', args) as Promise<Session>;
 }
 
 /**
