@@ -23561,6 +23561,24 @@ mod job_turn_guard_tests_3167 {
         let db = app.state::<DbState>();
         seed_default_agent(&db, "default-agent");
 
+        // #1097: the job's session must exist (a missing session is an error
+        // now). Seeded with INSERT, bound to the job's own agent.
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path, runtime_type, model) \
+                 VALUES ('job-agent', 'job-agent', 'job-agent', 'main', 0, 1, 'job-agent', 'anthropic', 'test-model')",
+                [],
+            )
+            .expect("seed job agent");
+            conn.execute(
+                "INSERT INTO chat_sessions (id, project_id, origin, is_active, agent_id) \
+                 VALUES ('job-session', 'workspace', 'schedule', 0, 'job-agent')",
+                [],
+            )
+            .expect("seed job session");
+        }
+
         let context = job_context("workspace");
         let params = serde_json::json!({ "name": "A Home Job's New Project" });
         let result = execute_single_tool("create_project", &params, &db, &context, &app.handle());
@@ -23570,6 +23588,18 @@ mod job_turn_guard_tests_3167 {
             "a Home job must be able to create a project, same as Home chat: {:?}",
             result
         );
+        let bound: String = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT s.agent_id FROM chat_sessions s JOIN projects p ON p.id = s.project_id \
+                 WHERE p.name = 'A Home Job''s New Project'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("new project's first session");
+        assert_eq!(bound, "job-agent");
         teardown();
     }
 }
@@ -25357,5 +25387,206 @@ mod tests_909_navigation_text {
     #[test]
     fn show_view_screens_constant_is_board_settings_project_config() {
         assert_eq!(SHOW_VIEW_SCREENS, ["kanban", "settings", "project_config"]);
+    }
+}
+
+/// #1097 (Part of #799): the acting agent comes from the turn's own session.
+#[cfg(test)]
+mod tests_1097_acting_agent {
+    use super::*;
+    use tauri::Manager;
+
+    fn setup() -> (tauri::App<tauri::test::MockRuntime>, tempfile::TempDir) {
+        let fs_dir = tempfile::TempDir::new().expect("scratch fs dir");
+        unsafe { std::env::set_var("PANE_TEST_ROOT", fs_dir.path()) };
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        (app, fs_dir)
+    }
+
+    fn seed_agent(db: &State<DbState>, id: &str, is_default: i32) {
+        db.0.lock().unwrap().execute(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path, runtime_type, model) \
+             VALUES (?1, ?1, ?1, 'main', ?2, 1, ?1, 'anthropic', 'test-model')",
+            rusqlite::params![id, is_default],
+        ).expect("seed agent");
+    }
+
+    fn seed_session(db: &State<DbState>, id: &str, project_id: &str, origin: &str, active: i32, agent: &str) {
+        db.0.lock().unwrap().execute(
+            "INSERT INTO chat_sessions (id, project_id, origin, is_active, agent_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, project_id, origin, active, agent],
+        ).expect("seed session");
+    }
+
+    fn make_project(db: &State<DbState>, name: &str) -> crate::database::Project {
+        crate::projects::create_project_internal(
+            &crate::projects::CreateProjectRequest {
+                name: name.to_string(),
+                description: None,
+                color: None,
+                category: None,
+                first_folder_name: None,
+                is_favorite: None,
+                agent_id: "default-agent".to_string(),
+            },
+            db,
+        )
+        .expect("make_project should succeed")
+    }
+
+    fn resolve(db: &State<DbState>, ctx: serde_json::Value) -> Result<String, String> {
+        let conn = db.0.lock().unwrap();
+        resolve_acting_agent_id(&conn, &Some(ctx))
+    }
+
+    fn first_session_agent(db: &State<DbState>, project_name: &str) -> String {
+        db.0.lock().unwrap().query_row(
+            "SELECT s.agent_id FROM chat_sessions s JOIN projects p ON p.id = s.project_id WHERE p.name = ?1",
+            rusqlite::params![project_name],
+            |r| r.get(0),
+        ).expect("new project's first session")
+    }
+
+    #[test]
+    fn stale_active_job_row_does_not_win_the_project_fallback() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        seed_agent(&db, "agent-b", 0);
+        let p = make_project(&db, "P");
+        db.0.lock().unwrap().execute("UPDATE chat_sessions SET is_active = 0 WHERE project_id = ?1", rusqlite::params![p.id]).unwrap();
+        seed_session(&db, "stale-job", &p.id, "schedule", 1, "agent-b");
+        assert_eq!(resolve(&db, serde_json::json!({ "projectId": p.id })).unwrap(), "default-agent");
+    }
+
+    #[test]
+    fn session_id_beats_the_project_lookup() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        seed_agent(&db, "agent-b", 0);
+        let p = make_project(&db, "P");
+        seed_session(&db, "s-b", &p.id, "user", 0, "agent-b");
+        assert_eq!(resolve(&db, serde_json::json!({ "sessionId": "s-b", "projectId": p.id })).unwrap(), "agent-b");
+    }
+
+    #[test]
+    fn home_session_with_no_project_key_returns_its_own_agent() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        seed_agent(&db, "agent-b", 0);
+        seed_session(&db, "home-s", "workspace", "user", 1, "agent-b");
+        assert_eq!(resolve(&db, serde_json::json!({ "sessionId": "home-s" })).unwrap(), "agent-b");
+    }
+
+    #[test]
+    fn job_context_returns_the_jobs_agent() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        seed_agent(&db, "agent-b", 0);
+        seed_session(&db, "job-s", "workspace", "spawn", 0, "agent-b");
+        let ctx = serde_json::json!({
+            "sessionId": "job-s", "dispatchAgentId": "agent-b", "ownJobId": "job-1", "jobProjectId": "workspace"
+        });
+        assert_eq!(resolve(&db, ctx).unwrap(), "agent-b");
+    }
+
+    #[test]
+    fn create_project_from_a_job_turn_binds_the_jobs_agent() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        seed_agent(&db, "agent-b", 0);
+        seed_session(&db, "job-s", "workspace", "schedule", 0, "agent-b");
+        let ctx = Some(serde_json::json!({ "sessionId": "job-s", "ownJobId": "job-1", "jobProjectId": "workspace" }));
+        let params = serde_json::json!({ "name": "From A Job" });
+        let r = execute_single_tool("create_project", &params, &db, &ctx, &app.handle());
+        assert!(r.is_ok(), "{:?}", r);
+        assert_eq!(first_session_agent(&db, "From A Job"), "agent-b");
+    }
+
+    #[test]
+    fn create_project_from_a_home_chat_binds_the_home_sessions_agent() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        seed_agent(&db, "agent-b", 0);
+        seed_session(&db, "home-s", "workspace", "user", 1, "agent-b");
+        let ctx = Some(serde_json::json!({ "sessionId": "home-s" }));
+        let params = serde_json::json!({ "name": "From Home Chat" });
+        let r = execute_single_tool("create_project", &params, &db, &ctx, &app.handle());
+        assert!(r.is_ok(), "{:?}", r);
+        assert_eq!(first_session_agent(&db, "From Home Chat"), "agent-b");
+    }
+
+    #[test]
+    fn a_missing_session_id_is_an_error_not_the_default() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        let r = resolve(&db, serde_json::json!({ "sessionId": "gone" }));
+        assert!(r.as_ref().err().map_or(false, |e| e.contains("does not exist")), "{:?}", r);
+    }
+
+    #[test]
+    fn fallback_query_uses_the_shared_origin_filter() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai/tools.rs");
+        let src = std::fs::read_to_string(path).expect("read tools.rs");
+        let mut shipped = String::new();
+        let mut lines = src.lines().peekable();
+        while let Some(line) = lines.next() {
+            if line == "#[cfg(test)]" && lines.peek().map_or(false, |n| n.starts_with("mod ")) {
+                for l in lines.by_ref() {
+                    if l == "}" {
+                        break;
+                    }
+                }
+                continue;
+            }
+            shipped.push_str(line);
+            shipped.push('\n');
+        }
+        let start = shipped.find("fn resolve_acting_agent_id(").expect("function text found");
+        let body = &shipped[start..];
+        let end = body.find("\n}\n").expect("function end found");
+        let body = &body[..end];
+        assert!(body.contains("SURFACE_ORIGIN_FILTER"), "fallback must use the shared origin rule");
+        let literal = ["origin NOT", " IN"].concat();
+        assert_eq!(shipped.matches(literal.as_str()).count(), 0, "no second copy of the origin rule in tools.rs");
+    }
+
+    // Pins (pass before and after).
+    #[test]
+    fn pin_hidden_session_still_resolves_its_agent() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        seed_agent(&db, "agent-b", 0);
+        let p = make_project(&db, "P");
+        db.0.lock().unwrap().execute("UPDATE chat_sessions SET is_active = 0 WHERE project_id = ?1", rusqlite::params![p.id]).unwrap();
+        seed_session(&db, "hid2", &p.id, "user", 1, "agent-b");
+        db.0.lock().unwrap().execute("UPDATE chat_sessions SET hidden_at = datetime('now') WHERE id = 'hid2'", []).unwrap();
+        assert_eq!(resolve(&db, serde_json::json!({ "sessionId": "hid2", "projectId": p.id })).unwrap(), "agent-b");
+    }
+
+    #[test]
+    fn pin_empty_session_id_falls_back_like_an_absent_one() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        assert_eq!(resolve(&db, serde_json::json!({ "sessionId": "" })).unwrap(), "default-agent");
+    }
+
+    #[test]
+    fn pin_no_session_and_no_project_returns_the_default() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "default-agent", 1);
+        assert_eq!(resolve(&db, serde_json::json!({})).unwrap(), "default-agent");
     }
 }
