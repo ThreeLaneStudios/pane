@@ -54,10 +54,6 @@ describe('decideNavigationAction — #3036 PR2', () => {
   });
 
   describe('bare project navigation (the headline bug fix)', () => {
-    it('project_id with no view/note_id opens that project\'s board (notes_browser) — BEFORE: the backend\'s stale "folder_detail" default made this unreachable, swallowed by the view-only switch', () => {
-      const decision = decideNavigationAction({ project_id: 'proj-123' });
-      expect(decision).toEqual({ kind: 'open_project', projectId: 'proj-123', view: 'notes_browser' });
-    });
 
     it('project_id with the backend\'s now-fixed "notes_browser" view produces the same decision explicitly', () => {
       const decision = decideNavigationAction({ project_id: 'proj-123', view: 'notes_browser' });
@@ -129,15 +125,7 @@ describe('decideNavigationAction — #3036 PR2', () => {
       });
     });
 
-    it("'kanban' is special-cased to a toggle event, not a view switch", () => {
-      const decision = decideNavigationAction({ view: 'kanban' });
-      expect(decision).toEqual({ kind: 'toggle_kanban' });
-    });
 
-    it("'set_filter' is special-cased with its tab carried through", () => {
-      const decision = decideNavigationAction({ view: 'set_filter', tab: 'tasks' });
-      expect(decision).toEqual({ kind: 'set_filter', tab: 'tasks' });
-    });
   });
 
   describe('item 4 — never silently does nothing', () => {

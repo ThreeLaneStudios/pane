@@ -1,36 +1,23 @@
 /**
  * CanvasRenderer.agentOpenNote-unmounted-note-race.test.ts — #3044
- * delta-2 (Reed), item 4: "the agent opening a note".
+ * delta-2 (Reed), item 4: "the agent opening a note"; reworked by #909.
  *
  * `ChatSidebar.svelte`'s `handleNavigateFromStream` `open_note` case is
  * the backend agent's `navigate({note_id, project_id})` tool landing in
- * the UI. Unlike `createNewNote()`/`selectNote()`, this case does NOT set
- * `$activeNote` and write `canvasState.view` back-to-back with no `await`
- * between them — it calls `navigateTo({view: 'notes_browser', ...})`
- * FIRST (mounting `NotesBrowser`, if it wasn't already), then, 500ms
- * later (`setTimeout`), fetches the note via `invoke('get_note', ...)`
- * and only THEN sets `$activeNote` — by which point `NotesBrowser`'s
- * onMount has long since run.
+ * the UI. Since #909 it calls `navigateTo({view: 'note_editor', ...})` and
+ * nothing more: the note view loads the note by id when it mounts.
  *
- * This file reproduces that exact sequence (same two calls, same 500ms
- * gap `ChatSidebar.svelte` itself uses — not a mocked shortcut) against a
- * real `CanvasRenderer`, starting on a screen where `NotesBrowser` has
- * never been mounted, to check whether this path shares the race the
- * other three (Cmd+N, wiki-link-from-AllTasks, wiki-link-from-Kanban) do.
- *
- * Per the task brief ("each shown failing before the change; if one
- * passes at base, say so honestly"): this one passes at base. Recorded
- * here as a regression guard — the sequencing that makes it already safe
- * (navigate-and-mount BEFORE fetch-and-set, not set-then-navigate) must
- * not change, and the shared `clearStaleActiveNoteOnMount` guard must not
- * break it either.
+ * This file runs that exact call against a real `CanvasRenderer`, starting
+ * on a screen where no note view has ever been mounted, to check the
+ * mount-then-note-appears race the other open paths (Cmd+N, wiki-link-
+ * from-AllTasks, wiki-link-from-Kanban) have. The old version of this file
+ * copied a 500 ms timer by hand; that path is gone.
  */
 
 import './_window-event-shim';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
-import { invoke } from '@tauri-apps/api/core';
 import { get } from 'svelte/store';
 import CanvasRenderer from './CanvasRenderer.svelte';
 import * as api from '$lib/api';
@@ -94,31 +81,17 @@ function makeProject(): Project {
 }
 
 /**
- * Mirrors ChatSidebar.svelte's `case 'open_note'` body exactly — same two
- * calls (`navigateTo` then, 500ms later, `invoke('get_note', ...)`), same
- * gap, same order of `$activeNote` write vs. the dispatched event.
+ * The agent's open-note path since #909: `ChatSidebar.svelte`'s `open_note`
+ * case calls `navigateTo` with the `note_editor` view and the note id, and
+ * nothing else (no timer, no `get_note`, no `activeNote.set`, no
+ * `pane-select-note` event). This is the real call, not a copy of it.
  */
 async function agentOpenNote() {
   await navigateTo({
-    view: 'notes_browser',
+    view: 'note_editor',
     projectId: PROJECT_ID,
     noteId: NOTE_ID,
     folderId: undefined,
-  });
-
-  await new Promise<void>((resolve) => {
-    setTimeout(async () => {
-      const noteData: any = await invoke('get_note', { noteId: NOTE_ID });
-      if (noteData) {
-        const nd = {
-          meta: { ...noteData.meta, slug: noteData.meta.id, notebook: 'Agent Project' },
-          content: noteData.content,
-        };
-        activeNote.set(nd);
-        window.dispatchEvent(new CustomEvent('pane-select-note', { detail: { noteId: NOTE_ID } }));
-      }
-      resolve();
-    }, 500);
   });
 }
 
@@ -164,8 +137,8 @@ afterEach(() => {
   activeNote.set(null);
 });
 
-describe('#3044 delta-2 — the agent opening a note (NotesBrowser genuinely unmounted) — passes at base', () => {
-  it('navigates, mounts NotesBrowser, then sets $activeNote 500ms later — the note is open and correct', async () => {
+describe('#3044 delta-2 / #909 — the agent opening a note (note view genuinely unmounted)', () => {
+  it('navigateTo note_editor mounts the note view and the note is open and correct, with no timer', async () => {
     render(CanvasRenderer, { props: {} });
     await flushAsync();
 

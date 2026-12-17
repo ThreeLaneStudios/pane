@@ -45,7 +45,6 @@ import type { CanvasViewType } from '$lib/stores/canvas';
 /** The raw `navigate` payload streamed back from the backend. */
 export interface NavigateStreamPayload {
   view?: string;
-  tab?: string;
   note_id?: string;
   project_id?: string;
   project_name?: string;
@@ -65,8 +64,6 @@ export type NavigationDecision =
   | { kind: 'open_note'; projectId: string; noteId: string; folderId?: string }
   | { kind: 'open_project'; projectId: string; view: CanvasViewType }
   | { kind: 'open_view'; view: CanvasViewType }
-  | { kind: 'toggle_kanban' }
-  | { kind: 'set_filter'; tab?: string }
   | { kind: 'error'; message: string };
 
 function isRenderedView(view: string): view is CanvasViewType {
@@ -109,11 +106,12 @@ export function decideNavigationAction(nav: NavigateStreamPayload): NavigationDe
   }
 
   // 2. Bare project navigation (#3036 PR2's headline fix) — opens that
-  // project's board. Defaults to 'notes_browser' when the backend sent no
-  // `view` (the common case: `navigate({project_id})`), or honors a real
-  // show_view screen (e.g. 'project_config') sent alongside the project id.
+  // project's board. Defaults to 'kanban' (#909: the board a click on the
+  // project in the left menu opens) when the backend sent no `view` (the
+  // common case: `navigate({project_id})`), or honors a real show_view
+  // screen (e.g. 'project_config') sent alongside the project id.
   if (nav.project_id) {
-    const view = nav.view || 'notes_browser';
+    const view = nav.view || 'kanban';
     if (!isRenderedView(view)) {
       return {
         kind: 'error',
@@ -130,11 +128,14 @@ export function decideNavigationAction(nav: NavigateStreamPayload): NavigationDe
   // they're valid CanvasViewType render branches, but no caller sends them
   // anymore).
   if (nav.view) {
+    // #909: the board needs a project. The backend never sends this shape
+    // (show_view with no project returns a "needs a project named" result and
+    // no navigation); this is the second defence, so a blank board never opens.
     if (nav.view === 'kanban') {
-      return { kind: 'toggle_kanban' };
-    }
-    if (nav.view === 'set_filter') {
-      return { kind: 'set_filter', tab: nav.tab };
+      return {
+        kind: 'error',
+        message: 'Navigation failed: the board needs a project, and none was given.',
+      };
     }
     if (!isRenderedView(nav.view)) {
       return {
