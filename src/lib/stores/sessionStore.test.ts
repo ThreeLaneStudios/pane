@@ -219,6 +219,30 @@ describe('sessionStore.createSession — crewAgentIds optional param (#3050 PR 1
   });
 });
 
+describe('sessionStore.createSession — optional title (#906)', () => {
+  beforeEach(() => {
+    sessionStore.reset();
+    vi.clearAllMocks();
+  });
+
+  it('a title is passed to apiCreateSessionWithCrew as the fourth argument', async () => {
+    const newSession = mkSession({ id: 'new-4', is_active: true });
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(newSession);
+    vi.mocked(api.listSessions).mockResolvedValue([newSession]);
+    await sessionStore.createSession('project-1', 'agent-1', ['c1'], 'Launch');
+    expect(api.createSessionWithCrew).toHaveBeenCalledWith('project-1', 'agent-1', ['c1'], 'Launch');
+  });
+
+  it('a title with no crew still goes through the crew path, with an empty crew', async () => {
+    const newSession = mkSession({ id: 'new-5', is_active: true });
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(newSession);
+    vi.mocked(api.listSessions).mockResolvedValue([newSession]);
+    await sessionStore.createSession('project-1', 'agent-1', undefined, 'Launch');
+    expect(api.createSessionWithCrew).toHaveBeenCalledWith('project-1', 'agent-1', [], 'Launch');
+    expect(api.createSession).not.toHaveBeenCalled();
+  });
+});
+
 /**
  * §36.17.4 (#3050 PR 10): the edit-crew popover's "Save crew" store action.
  */

@@ -194,7 +194,7 @@ const steps: JourneyStep[] = [
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('[data-testid="ns-sheet"]')).toBe(true);
-      expect(await tauriPage.textContent('[data-testid="ns-footer-text"]')).toBe('Lumen · works alone');
+      expect(await tauriPage.textContent('[data-testid="ns-footer-text"]')).toBe('Home · Lumen · works alone');
       expect(await tauriPage.isVisible('[data-testid="ns-start-btn"]')).toBe(true);
     },
   },

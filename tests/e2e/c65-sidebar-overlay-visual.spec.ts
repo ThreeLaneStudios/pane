@@ -297,3 +297,125 @@ test('#905b a long label in a narrower box compacts "+ New session" first, then 
   if (nums[2] < 3) expect(sendWord!.width, 'Send keeps its word until the row needs the last step').toBeGreaterThan(1.5);
   expect(newText!.width, '"New session" is the "+" by then').toBeLessThanOrEqual(1.5);
 });
+
+/**
+ * #906 (part of #799): the New session window's Project dropdown, in the real
+ * engine. jsdom has no layout, so these say what must hold on screen: the open
+ * list stays inside the window and the viewport at 900px high, the selected
+ * option is scrolled into view, and a long project name is cut by an ellipsis
+ * inside the row. Same header note as the #905b tests above: they are about
+ * the window, not the sidebar, and live here because this is the one spec the
+ * real-engine CI job runs.
+ */
+const LONG_NAME = 'An extremely long project name that goes on and on past the width of the list for sure ' + 'x'.repeat(40);
+const MANY_PROJECTS = [
+  ...Array.from({ length: 60 }, (_, i) => ({
+    id: `pm_${i}`,
+    name: `Project ${String(i).padStart(2, '0')}`,
+    category: ['Design', 'Work', 'Personal', 'Research'][i % 4],
+    is_favorite: false, parent_id: null, sort_order: i, created_at: now, updated_at: now,
+  })),
+  { id: 'pm_long', name: LONG_NAME, category: 'Work', is_favorite: false, parent_id: null, sort_order: 99, created_at: now, updated_at: now },
+  { id: 'pm_loose', name: 'Uncategorized one', category: null, is_favorite: false, parent_id: null, sort_order: 100, created_at: now, updated_at: now },
+];
+
+async function openNewSession(page: import('@playwright/test').Page, width: number) {
+  await page.setViewportSize({ width, height: 900 });
+  await setupHomeView(page, { projects: MANY_PROJECTS });
+  // The shared fixture's agents are not connected, so the New session window
+  // would refuse to open. Connect them here, on top of the fixture's mock, and
+  // reload so the new init script runs after the fixture's.
+  await page.addInitScript({
+    content: `(function () {
+      const inner = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+        if (cmd === 'get_agents') {
+          return Array.from({ length: 4 }, (_, i) => ({
+            id: 'agent-' + i, name: 'Agent ' + (i + 1), slug: 'agent-' + i, role: 'main', is_default: i === 0,
+            is_active: true, runtime_type: 'mock', runtime_ref: null, model: 'mock/model-' + i,
+            workspace_path: '', config_json: '{}', source: 'local', created_at: '', updated_at: '',
+          }));
+        }
+        if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] }];
+        return inner(cmd, args);
+      };
+    })();`,
+  });
+  await page.reload();
+  await page.waitForSelector('[data-testid="app-loaded"]', { timeout: 15000 });
+  await page.waitForSelector('[data-testid="composer-row"]', { timeout: 10000 });
+  await page.locator('[data-testid="ss-new-line"]').click();
+  await page.waitForSelector('[data-testid="ns-sheet"]', { timeout: 10000 });
+}
+type Box = { x: number; y: number; width: number; height: number };
+const inside = (inner: Box, outer: Box, eps = 0.5) =>
+  inner.x >= outer.x - eps && inner.y >= outer.y - eps &&
+  inner.x + inner.width <= outer.x + outer.width + eps && inner.y + inner.height <= outer.y + outer.height + eps;
+
+for (const width of [1400, 800]) {
+  test(`#906 the open project list stays inside the window and the viewport at 900px high (${width}px)`, async ({ page }) => {
+    await openNewSession(page, width);
+    const combo = page.getByRole('combobox');
+    await expect(combo).toHaveValue('Home');
+    await combo.click();
+    const list = page.getByRole('listbox');
+    await expect(list).toBeVisible();
+    const sheet = (await page.locator('[data-testid="ns-sheet"]').boundingBox())!;
+    const listBox = (await list.boundingBox())!;
+    const viewport = { x: 0, y: 0, width, height: 900 };
+    expect(inside(sheet, viewport), 'the window is inside the viewport').toBe(true);
+    expect(inside(listBox, sheet), 'the list is inside the window').toBe(true);
+    expect(inside(listBox, viewport), 'the list is inside the viewport').toBe(true);
+    expect(listBox.height, 'the list is a capped scroll box, not all 60+ rows').toBeLessThan(400);
+    // The Name field and the combobox itself are not covered by the list.
+    const comboBox = (await combo.boundingBox())!;
+    expect(listBox.y, 'the list opens below the combobox').toBeGreaterThanOrEqual(comboBox.y + comboBox.height - 0.5);
+  });
+}
+
+test('#906 the selected option is scrolled into view when the list opens and when the highlight moves', async ({ page }) => {
+  await openNewSession(page, 1400);
+  const combo = page.getByRole('combobox');
+  await combo.click();
+  const list = page.getByRole('listbox');
+  // Walk the highlight to the last option with the keyboard, then pick it.
+  for (let i = 0; i < 70; i++) await combo.press('ArrowDown');
+  const active = page.locator('[role="option"].ns-opt--active');
+  const within = async () => inside((await active.boundingBox())!, (await list.boundingBox())!);
+  expect(await within(), 'the highlighted option is inside the visible list').toBe(true);
+  await combo.press('Enter');
+  await expect(combo).toHaveValue('Uncategorized one');
+  // Reopen: the selected option is the one in view, not row one.
+  await combo.click();
+  const selected = page.locator('[role="option"][aria-selected="true"]');
+  await expect(selected).toHaveCount(1);
+  expect(inside((await selected.boundingBox())!, (await list.boundingBox())!), 'the selected option is inside the visible list').toBe(true);
+});
+
+test('#906 a long project name is cut by an ellipsis inside its row and the row stays inside the list', async ({ page }) => {
+  await openNewSession(page, 800);
+  const combo = page.getByRole('combobox');
+  await combo.click();
+  await combo.fill('extremely long');
+  const opt = page.getByRole('option');
+  await expect(opt).toHaveCount(1);
+  const list = page.getByRole('listbox');
+  expect(inside((await opt.boundingBox())!, (await list.boundingBox())!), 'the row is inside the list').toBe(true);
+  const label = opt.locator('.ns-opt-label');
+  const fit = await label.evaluate((el) => ({ client: el.clientWidth, scroll: el.scrollWidth, overflow: getComputedStyle(el).textOverflow }));
+  expect(fit.overflow).toBe('ellipsis');
+  expect(fit.scroll, 'the name is longer than its box, so it is cut').toBeGreaterThan(fit.client);
+  expect(await opt.getAttribute('title')).toBe(LONG_NAME);
+});
+
+test('#906 Escape closes the list first and the window second, in the real engine', async ({ page }) => {
+  await openNewSession(page, 1400);
+  const combo = page.getByRole('combobox');
+  await combo.click();
+  await expect(page.getByRole('listbox')).toBeVisible();
+  await combo.press('Escape');
+  await expect(page.getByRole('listbox')).toHaveCount(0);
+  await expect(page.locator('[data-testid="ns-sheet"]')).toBeVisible();
+  await combo.press('Escape');
+  await expect(page.locator('[data-testid="ns-sheet"]')).toHaveCount(0);
+});

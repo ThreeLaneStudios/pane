@@ -51,6 +51,18 @@ describe('createSessionInGroup', () => {
     expect(vi.mocked(openSessionInChat).mock.calls[0][0].id).toBe('n1');
   });
 
+  it('passes a title through to the create call (#906)', async () => {
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(sess({ id: 'n3', project_id: 'p1', title: 'Launch' }));
+    await createSessionInGroup('p1', 'a1', ['a2'], 'Launch');
+    expect(api.createSessionWithCrew).toHaveBeenCalledWith('p1', 'a1', ['a2'], 'Launch');
+  });
+
+  it('an empty title is not passed on (#906)', async () => {
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(sess({ id: 'n4', project_id: 'p1' }));
+    await createSessionInGroup('p1', 'a1', ['a2'], '');
+    expect(api.createSessionWithCrew).toHaveBeenCalledWith('p1', 'a1', ['a2']);
+  });
+
   it('with no crew argument uses the plain create call', async () => {
     vi.mocked(api.createSession).mockResolvedValue(sess({ id: 'n2' }));
     await createSessionInGroup('workspace', 'a1');

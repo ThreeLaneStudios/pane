@@ -146,7 +146,7 @@ const steps: JourneyStep[] = [
       // actually took effect in state, not just that the chip painted a
       // class (#503 round 2, item 3).
       expect(await tauriPage.isVisible('[data-testid="ns-crew-section"] .ns-cc--on')).toBe(true);
-      expect(await tauriPage.textContent('[data-testid="ns-footer-text"]')).toBe('Scout + 1 crew');
+      expect(await tauriPage.textContent('[data-testid="ns-footer-text"]')).toBe('Home · Scout + 1 crew');
       expect(await tauriPage.isVisible('[data-testid="ns-start-btn"]')).toBe(true);
 
     },

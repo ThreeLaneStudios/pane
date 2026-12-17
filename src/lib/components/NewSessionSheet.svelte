@@ -25,9 +25,18 @@
    * Chip area caps at `max-height:102px` (the real value in `crew.css` —
    * pinned as a pixel value, not computed from "three rows").
    *
-   * Footer reads back the choice: "<Captain> · works alone" (no crew),
-   * "<Captain> + N crew" (N crew), "<Captain> · own crew" (OpenClaw) —
-   * three distinct strings, not a generic template.
+   * Name and Project (#906, part of #799, spec §42.8): a Name field at the
+   * top (optional; blank leaves the title '' so the session is named as
+   * Pane names it) and one searchable Project dropdown under it, Home first
+   * then projects grouped by category (`sessionGroupOptions.ts`). It always
+   * opens on Home. The dropdown is a combobox (ArrowUp/ArrowDown, Enter,
+   * Escape closes the list first and the window second). The list sits in
+   * the flow under the input, so the sheet's own scroll never clips it.
+   *
+   * Footer reads back the choice, group first: "<Group> · <Captain> · works
+   * alone" (no crew), "<Group> · <Captain> + N crew" (N crew), "<Group> ·
+   * <Captain> · own crew" (OpenClaw) — three distinct strings, not a generic
+   * template.
    *
    * Start button (§503 round 2, item 2 — Reed's adjudication on PR #503,
    * accepted: the Start click itself only ever fires once in the
@@ -43,30 +52,109 @@
    * `onConfirm` call. No other behavior changes: cancel, Escape, and focus
    * are all untouched by this flag.
    *
-   * 620px wide, covers the drawer/surface only, with a scrim — the exact
-   * "covers the drawer only, not the whole window" geometry is a visual
-   * fact best confirmed at Matt's live 4d walkthrough, not a Vitest
-   * DOM-pixel assertion (Reed's scope audit, Commit 3 test guidance) —
-   * this component pins the 620px width and scrim/sheet DOM structure,
-   * not pixel positioning.
+   * 620px wide, centred over the whole window with a scrim. Layout is checked
+   * in the real engine (`tests/e2e/c65-sidebar-overlay-visual.spec.ts`), not
+   * by a Vitest DOM-pixel assertion.
    */
 
   import type { Agent } from '$lib/types';
   import { agentInitials, groupAgentsByProvider } from '$lib/utils/agentDisplay';
   import { DEFAULT_CAPTAIN_LABEL } from '$lib/constants';
   import { matchesSearchQuery } from '$lib/utils/searchMatch';
+  import { tick } from 'svelte';
+  import type { CategoryWithColor, Project } from '$lib/types';
+  import { buildSessionGroupOptions, HOME_OPTION_ID, HOME_OPTION_LABEL } from '$lib/utils/sessionGroupOptions';
 
   interface Props {
-    /** Pre-filtered (connected-runtime) agent roster — same input both call sites already compute via filterConnectedAgents(). */
+    /** Pre-filtered (connected-runtime) agent roster — same input the call site computes via filterConnectedAgents(). */
     agents: Agent[];
-    /** Optional surface label shown under "New session" (project name for the header trigger; omitted for the Home drawer trigger). */
-    projectLabel?: string;
-    /** Called with the chosen captain id and the exact crew selection (always an array — empty for "works alone" or an OpenClaw captain). */
-    onConfirm: (agentId: string, crewAgentIds: string[]) => void;
+    /** Every project, for the Project dropdown. Folders and system projects are filtered out inside. */
+    projects?: Project[];
+    /** Category colours for the dropdown's dots. Optional: a missing entry just means no category colour. */
+    categories?: CategoryWithColor[];
+    /**
+     * Called with the chosen captain id, the exact crew selection (always an
+     * array — empty for "works alone" or an OpenClaw captain), the chosen
+     * group (`'workspace'` for Home, else a project id), and the trimmed
+     * Name (`''` when left blank).
+     */
+    onConfirm: (agentId: string, crewAgentIds: string[], projectId: string, title: string) => void;
     onCancel: () => void;
   }
 
-  let { agents, projectLabel, onConfirm, onCancel }: Props = $props();
+  let { agents, projects = [], categories = [], onConfirm, onCancel }: Props = $props();
+
+  const uid = $props.id();
+  const listId = `${uid}-ns-projects`;
+  const optId = (i: number) => `${uid}-ns-opt-${i}`;
+
+  // #906: Name and Project. The dropdown always opens on Home.
+  let nameInput = $state('');
+  let selectedProjectId = $state(HOME_OPTION_ID);
+  let pickerOpen = $state(false);
+  let projectQuery = $state('');
+  let activeIndex = $state(0);
+  const allOptions = $derived(buildSessionGroupOptions(projects, categories));
+  const shown = $derived(buildSessionGroupOptions(projects, categories, pickerOpen ? projectQuery : ''));
+  const selectedProjectLabel = $derived(allOptions.flat.find((o) => o.id === selectedProjectId)?.label ?? HOME_OPTION_LABEL);
+  const selectedProjectColor = $derived(allOptions.flat.find((o) => o.id === selectedProjectId)?.color ?? null);
+  const indexOfOption = (id: string) => shown.flat.findIndex((o) => o.id === id);
+
+  function openPicker() {
+    if (pickerOpen) return;
+    projectQuery = '';
+    pickerOpen = true;
+    const at = allOptions.flat.findIndex((o) => o.id === selectedProjectId);
+    activeIndex = at >= 0 ? at : 0;
+    void scrollActiveIntoView();
+  }
+  function closePicker() {
+    pickerOpen = false;
+    projectQuery = '';
+  }
+  function pickProject(id: string) {
+    selectedProjectId = id;
+    closePicker();
+  }
+  async function scrollActiveIntoView() {
+    await tick();
+    document.getElementById(optId(activeIndex))?.scrollIntoView?.({ block: 'nearest' });
+  }
+  function onPickerInput(e: Event) {
+    projectQuery = (e.currentTarget as HTMLInputElement).value;
+    pickerOpen = true;
+    activeIndex = 0;
+    void scrollActiveIntoView();
+  }
+  function onPickerKeydown(e: KeyboardEvent) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!pickerOpen) { openPicker(); return; }
+      const last = shown.flat.length - 1;
+      if (last < 0) return;
+      activeIndex = e.key === 'ArrowDown' ? Math.min(activeIndex + 1, last) : Math.max(activeIndex - 1, 0);
+      void scrollActiveIntoView();
+    } else if (e.key === 'Enter') {
+      if (!pickerOpen) return;
+      e.preventDefault();
+      const opt = shown.flat[activeIndex];
+      if (opt) pickProject(opt.id);
+    } else if (e.key === 'Escape') {
+      // The list closes first; the sheet's own window handler never sees this
+      // key. With the list already closed it falls through and closes the sheet.
+      if (pickerOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closePicker();
+      }
+    } else if (e.key === 'Tab') {
+      closePicker();
+    }
+  }
+  function onPickerFocusOut(e: FocusEvent) {
+    const next = e.relatedTarget as Node | null;
+    if (!next || !(e.currentTarget as HTMLElement).contains(next)) closePicker();
+  }
 
   let search = $state('');
   let selectedCaptainId = $state(agents.find(a => a.is_default)?.id ?? agents[0]?.id ?? '');
@@ -134,9 +222,10 @@
 
   let footerText = $derived.by(() => {
     if (!selectedCaptain) return '';
-    if (isOpenClawCaptain) return `${selectedCaptain.name} · own crew`;
-    if (selectedCrew.size === 0) return `${selectedCaptain.name} · works alone`;
-    return `${selectedCaptain.name} + ${selectedCrew.size} crew`;
+    const group = selectedProjectLabel;
+    if (isOpenClawCaptain) return `${group} · ${selectedCaptain.name} · own crew`;
+    if (selectedCrew.size === 0) return `${group} · ${selectedCaptain.name} · works alone`;
+    return `${group} · ${selectedCaptain.name} + ${selectedCrew.size} crew`;
   });
 
   function handleStart() {
@@ -150,12 +239,14 @@
     if (!selectedCaptainId) return; // defensive guard only
     starting = true;
     const crewArr = isOpenClawCaptain ? [] : Array.from(selectedCrew);
-    onConfirm(selectedCaptainId, crewArr);
+    onConfirm(selectedCaptainId, crewArr, selectedProjectId, nameInput.trim());
   }
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.stopPropagation();
+      // An open project list closes first (#906); a second Escape closes the sheet.
+      if (pickerOpen) { closePicker(); return; }
       onCancel();
     }
   }
@@ -176,7 +267,6 @@
   <div class="ns-h">
     <div>
       <h3>New session</h3>
-      {#if projectLabel}<small>{projectLabel}</small>{/if}
     </div>
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <button type="button" class="ns-close" onclick={onCancel} aria-label="Close">
@@ -188,6 +278,105 @@
 
   <div class="ns-b">
     <div class="ns-cap-h">
+      <span class="ns-eyb">Name</span>
+      <span class="ns-hint">Optional. You can rename it later.</span>
+    </div>
+    <input
+      type="text"
+      class="ns-field"
+      bind:value={nameInput}
+      aria-label="Session name"
+      autocomplete="off"
+      data-testid="ns-name"
+    />
+
+    <div class="ns-cap-h ns-sec-gap">
+      <span class="ns-eyb">Project</span>
+      <span class="ns-hint">Where this session belongs. Fixed once it starts.</span>
+    </div>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="ns-picker" onfocusout={onPickerFocusOut}>
+      <div class="ns-combo" class:ns-combo--open={pickerOpen}>
+        <span class="ns-dot" style:background={selectedProjectColor ?? 'var(--fg-3)'} aria-hidden="true"></span>
+        <input
+          type="text"
+          class="ns-combo-in"
+          role="combobox"
+          aria-label="Project"
+          aria-haspopup="listbox"
+          aria-expanded={pickerOpen}
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-activedescendant={pickerOpen && shown.flat.length > 0 ? optId(activeIndex) : undefined}
+          autocomplete="off"
+          placeholder={pickerOpen ? 'Search projects' : undefined}
+          value={pickerOpen ? projectQuery : selectedProjectLabel}
+          onclick={openPicker}
+          oninput={onPickerInput}
+          onkeydown={onPickerKeydown}
+          data-testid="ns-project"
+        />
+        <svg class="ns-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m7 10 5 5 5-5" />
+        </svg>
+      </div>
+      {#if pickerOpen}
+        <div class="ns-list" role="listbox" id={listId} aria-label="Project" data-testid="ns-project-list">
+          {#if shown.home}
+            {@const i = indexOfOption(shown.home.id)}
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <div
+              id={optId(i)}
+              role="option"
+              tabindex="-1"
+              class="ns-opt"
+              class:ns-opt--active={i === activeIndex}
+              aria-selected={shown.home.id === selectedProjectId}
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => pickProject(shown.home!.id)}
+            >
+              <span class="ns-dot" style:background="var(--fg-3)" aria-hidden="true"></span>
+              <span class="ns-opt-label">{shown.home.label}</span>
+              {#if shown.home.id === selectedProjectId}
+                <svg class="ns-tick" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l4.5 4.5L19 7" /></svg>
+              {/if}
+            </div>
+          {/if}
+          {#each shown.groups as group (group.name)}
+            <div role="group" aria-label={group.name}>
+              <div class="ns-ag-g ns-opt-g" aria-hidden="true">{group.name}</div>
+              {#each group.projects as p (p.id)}
+                {@const i = indexOfOption(p.id)}
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <div
+                  id={optId(i)}
+                  role="option"
+                  tabindex="-1"
+                  class="ns-opt ns-opt--indent"
+                  class:ns-opt--active={i === activeIndex}
+                  aria-selected={p.id === selectedProjectId}
+                  title={p.label}
+                  onmousedown={(e) => e.preventDefault()}
+                  onclick={() => pickProject(p.id)}
+                >
+                  <span class="ns-dot" style:background={p.color ?? 'var(--fg-3)'} aria-hidden="true"></span>
+                  <span class="ns-opt-label">{p.label}</span>
+                  {#if p.id === selectedProjectId}
+                    <svg class="ns-tick" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l4.5 4.5L19 7" /></svg>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/each}
+          {#if shown.flat.length === 0}
+            <div class="ns-empty">No project matches "{projectQuery}"</div>
+          {/if}
+        </div>
+      {/if}
+    </div>
+    <p class="ns-cr-help ns-proj-note">A Home session can work in every project. A project session changes things in its project only.</p>
+
+    <div class="ns-cap-h ns-sec-gap">
       <span class="ns-eyb">Captain</span>
       <span class="ns-hint">Runs the session. Fixed once it starts.</span>
     </div>
@@ -333,7 +522,6 @@
 
   .ns-h > div { flex: 1; }
   .ns-h h3 { font-size: 16px; margin: 0; }
-  .ns-h small { font-size: 12px; color: var(--fg-3); }
 
   .ns-close {
     background: transparent;
@@ -362,6 +550,75 @@
   }
   .ns-eyb em { font-style: normal; text-transform: none; letter-spacing: 0; font-weight: 400; color: var(--fg-4); }
   .ns-hint { font-size: 11.5px; color: var(--fg-4); }
+
+  .ns-sec-gap { margin-top: 10px; }
+  .ns-field {
+    height: 36px;
+    box-sizing: border-box;
+    padding: 0 12px;
+    border: 1px solid var(--border-faint, var(--border));
+    border-radius: 8px;
+    background: transparent;
+    color: var(--fg-1);
+    font-size: 13px;
+    outline: none;
+  }
+  .ns-field:focus { border-color: var(--accent); }
+
+  .ns-picker { display: flex; flex-direction: column; gap: 6px; }
+  .ns-combo {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 38px;
+    box-sizing: border-box;
+    padding: 0 12px;
+    border: 1px solid var(--border-faint, var(--border));
+    border-radius: 8px;
+    background: var(--surface-2, #121216);
+    color: var(--fg-3);
+    cursor: pointer;
+  }
+  .ns-combo:focus-within, .ns-combo--open { border-color: var(--accent); }
+  .ns-combo-in {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--fg-1);
+    font-size: 13.5px;
+    cursor: pointer;
+    text-overflow: ellipsis;
+  }
+  .ns-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .ns-chev { flex-shrink: 0; color: var(--fg-3); }
+  .ns-list {
+    border: 1px solid var(--border-faint, var(--border));
+    border-radius: 10px;
+    padding: 4px;
+    background: var(--surface-2, #121216);
+    max-height: 240px;
+    overflow-y: auto;
+  }
+  .ns-opt {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 36px;
+    padding: 0 10px;
+    border-radius: 7px;
+    font-size: 13px;
+    color: var(--fg-1);
+    cursor: pointer;
+  }
+  .ns-opt--indent { padding-left: 18px; }
+  .ns-opt:hover, .ns-opt--active { background: var(--overlay-hover, rgba(255, 255, 255, 0.06)); }
+  .ns-opt[aria-selected='true'] { background: var(--accent-soft); }
+  .ns-opt-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ns-tick { flex-shrink: 0; color: var(--accent); }
+  .ns-opt-g { padding-top: 10px; }
+  .ns-proj-note { margin-top: -2px; color: var(--fg-4); }
 
   .ns-search {
     display: flex;
