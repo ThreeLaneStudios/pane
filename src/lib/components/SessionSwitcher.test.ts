@@ -19,6 +19,7 @@ vi.mock('$lib/api', async (orig) => ({
   ...(await orig<typeof import('$lib/api')>()),
   getAgents: vi.fn(),
   listRuntimeConnections: vi.fn(),
+  listCategories: vi.fn(async () => []),
   listAllSessions: vi.fn(),
   listSessions: vi.fn(async () => []),
   switchSession: vi.fn(),
@@ -529,14 +530,31 @@ describe('new session', () => {
     expect(call[0]).toBe('workspace');
   });
 
-  it('from a project session creates in that project', async () => {
+  it('from a project session the window still opens on Home and creates in Home (#906)', async () => {
     vi.mocked(api.createSessionWithCrew).mockResolvedValue(item({ id: 'new2' }) as unknown as Session);
     vi.mocked(api.createSession).mockResolvedValue(item({ id: 'new2' }) as unknown as Session);
     await startNew(item({ id: 'o', title: 'Open', project_id: 'p2' }));
+    expect((screen.getByRole('combobox') as HTMLInputElement).value).toBe('Home');
     await fireEvent.click(screen.getByTestId('ns-start-btn'));
     await waitFor(() => expect(openSessionInChat).toHaveBeenCalled());
     const call = (vi.mocked(api.createSessionWithCrew).mock.calls[0] ?? vi.mocked(api.createSession).mock.calls[0]) as unknown[];
-    expect(call[0]).toBe('p2');
+    expect(call[0]).toBe('workspace');
+  });
+
+  it('a chosen project and a typed name reach the create call (#906)', async () => {
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(item({ id: 'new5', project_id: 'p2' }) as unknown as Session);
+    await startNew(item({ id: 'o', title: 'Open' }));
+    await fireEvent.input(screen.getByTestId('ns-name'), { target: { value: ' Launch ' } });
+    await fireEvent.click(screen.getByRole('combobox'));
+    await fireEvent.click(screen.getByRole('option', { name: /Pane App/ }));
+    await fireEvent.click(screen.getByTestId('ns-start-btn'));
+    await waitFor(() => expect(openSessionInChat).toHaveBeenCalled());
+    expect(api.createSessionWithCrew).toHaveBeenCalledWith('p2', 'ag1', [], 'Launch');
+  });
+
+  it('the window no longer shows the open session\'s group under its title (#906)', async () => {
+    await startNew(item({ id: 'o', title: 'Open', project_id: 'p2' }));
+    expect(screen.getByTestId('ns-sheet').querySelector('.ns-h small')).toBeNull();
   });
 
   it('from a recovered session creates in Home', async () => {

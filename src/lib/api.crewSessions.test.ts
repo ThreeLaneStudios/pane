@@ -65,6 +65,30 @@ describe('api.createSessionWithCrew', () => {
   });
 });
 
+describe('api.createSessionWithCrew title (#906)', () => {
+  const backend = {
+    id: 's', project_id: 'p1', title: 'Launch', origin: 'user', created_at: '', last_active_at: '',
+    hidden_at: null, is_active: true, agent_id: 'agent-1', crew_agent_ids: null,
+  };
+
+  it('sends a given title as `title`', async () => {
+    const invokeSpy = vi.spyOn(tauriCore, 'invoke').mockResolvedValue(backend);
+    await createSessionWithCrew('p1', 'agent-1', [], 'Launch');
+    expect(invokeSpy).toHaveBeenCalledWith('create_session_with_crew', {
+      projectId: 'p1', agentId: 'agent-1', crewAgentIds: [], title: 'Launch',
+    });
+  });
+
+  it('sends no `title` key at all when the title is absent or empty', async () => {
+    const invokeSpy = vi.spyOn(tauriCore, 'invoke').mockResolvedValue(backend);
+    await createSessionWithCrew('p1', 'agent-1', []);
+    await createSessionWithCrew('p1', 'agent-1', [], '');
+    for (const call of invokeSpy.mock.calls) {
+      expect(call[1]).toEqual({ projectId: 'p1', agentId: 'agent-1', crewAgentIds: [] });
+    }
+  });
+});
+
 describe('api.updateSessionCrew', () => {
   it('invokes update_session_crew with the exact param shape — no agentId parameter at all (captain is immutable)', async () => {
     const invokeSpy = vi.spyOn(tauriCore, 'invoke').mockResolvedValue({

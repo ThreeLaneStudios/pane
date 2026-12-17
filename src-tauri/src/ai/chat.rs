@@ -17547,16 +17547,17 @@ mod crew_rw_tests_3050_pr10 {
         app.manage(DbState::new(conn));
         let db_state = app.state::<DbState>();
 
-        let s0 = create_session_with_crew("workspace".to_string(), "captain".to_string(), vec![], db_state.clone()).unwrap();
+        let s0 = create_session_with_crew("workspace".to_string(), "captain".to_string(), vec![], None, db_state.clone()).unwrap();
         assert_eq!(s0.crew_agent_ids, None, "zero crew must store NULL, not '[]'");
 
-        let s1 = create_session_with_crew("workspace".to_string(), "captain".to_string(), vec!["c1".into()], db_state.clone()).unwrap();
+        let s1 = create_session_with_crew("workspace".to_string(), "captain".to_string(), vec!["c1".into()], None, db_state.clone()).unwrap();
         let parsed1: Vec<String> = serde_json::from_str(&s1.crew_agent_ids.unwrap()).unwrap();
         assert_eq!(parsed1, vec!["c1".to_string()]);
 
         let s4 = create_session_with_crew(
             "workspace".to_string(), "captain".to_string(),
             vec!["c1".into(), "c2".into(), "c3".into(), "c4".into()],
+            None,
             db_state.clone(),
         ).unwrap();
         let parsed4: Vec<String> = serde_json::from_str(&s4.crew_agent_ids.unwrap()).unwrap();
@@ -17573,8 +17574,72 @@ mod crew_rw_tests_3050_pr10 {
         app.manage(DbState::new(conn));
         let db_state = app.state::<DbState>();
 
-        let s = create_session_with_crew("workspace".to_string(), "oc-captain".to_string(), vec!["c1".into()], db_state).unwrap();
+        let s = create_session_with_crew("workspace".to_string(), "oc-captain".to_string(), vec!["c1".into()], None, db_state).unwrap();
         assert_eq!(s.crew_agent_ids, None, "an OpenClaw captain must never receive a written crew");
+    }
+
+    fn raw_title_column(conn: &rusqlite::Connection, session_id: &str) -> String {
+        conn.query_row(
+            "SELECT title FROM chat_sessions WHERE id = ?1",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )
+        .expect("session row must exist")
+    }
+
+    // #906 (part of #799): the New session window's Name field.
+    #[test]
+    fn test_create_session_with_crew_title_none_blank_and_whitespace_store_empty_string() {
+        let conn = make_conn();
+        seed_agent(&conn, "captain", "anthropic");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db_state = app.state::<DbState>();
+
+        for title in [None, Some(String::new()), Some("   \t ".to_string())] {
+            let s = create_session_with_crew("workspace".to_string(), "captain".to_string(), vec![], title.clone(), db_state.clone()).unwrap();
+            assert_eq!(s.title, "", "a blank title ({:?}) must stay '' exactly as before", title);
+            assert_eq!(raw_title_column(&db_state.0.lock().unwrap(), &s.id), "");
+        }
+    }
+
+    #[test]
+    fn test_create_session_with_crew_title_is_trimmed_and_stored() {
+        let conn = make_conn();
+        seed_agent(&conn, "captain", "anthropic");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db_state = app.state::<DbState>();
+
+        let s = create_session_with_crew("workspace".to_string(), "captain".to_string(), vec![], Some("  Week 50 plan \n".to_string()), db_state.clone()).unwrap();
+        assert_eq!(s.title, "Week 50 plan");
+        assert_eq!(raw_title_column(&db_state.0.lock().unwrap(), &s.id), "Week 50 plan");
+    }
+
+    #[test]
+    fn test_create_session_with_crew_title_works_with_a_project_group_and_an_oc_captain() {
+        let conn = make_conn();
+        seed_agent(&conn, "oc-captain", "openclaw");
+        conn.execute(
+            "INSERT INTO projects (id, name) VALUES ('proj-t', 'T')",
+            [],
+        ).expect("seed project");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db_state = app.state::<DbState>();
+
+        let s = create_session_with_crew("proj-t".to_string(), "oc-captain".to_string(), vec!["x".into()], Some("Named".to_string()), db_state).unwrap();
+        assert_eq!(s.title, "Named");
+        assert_eq!(s.project_id, "proj-t");
+        assert_eq!(s.crew_agent_ids, None, "the own-crew rule still holds with a title");
+    }
+
+    #[test]
+    fn test_create_session_internal_still_inserts_a_blank_title() {
+        let conn = make_conn();
+        seed_agent(&conn, "captain", "anthropic");
+        let s = create_session_internal(&conn, "workspace", "captain", "schedule", false, None).unwrap();
+        assert_eq!(s.title, "");
     }
 
     #[test]
