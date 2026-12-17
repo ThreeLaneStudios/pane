@@ -206,6 +206,13 @@ describe('show_view (tools.rs) <-> canvas.ts SHOW_VIEW_SCREENS parity (#3036 PR2
     }
   });
 
+  it("#909: both sides are exactly ['kanban','settings','project_config'] and notes_browser is gone from both", () => {
+    expect(tsScreens).toEqual(['kanban', 'settings', 'project_config']);
+    expect(rsScreens).toEqual(['kanban', 'settings', 'project_config']);
+    expect(tsScreens).not.toContain('notes_browser');
+    expect(rsScreens).not.toContain('notes_browser');
+  });
+
   // ─── Proof the comparison mechanism actually fails on injection ──────────
   // (required by the task: "plus proof it fails when you inject a dead
   // name, in each direction" — not just that it currently passes).

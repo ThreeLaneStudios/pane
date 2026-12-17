@@ -72,9 +72,10 @@ pub const VALID_STATUS_VALUES: &[&str] = &["cabinet", "todo", "in_progress", "re
 /// (`Sidebar.svelte`'s settings nav item, `ProjectContextMenu.svelte`'s
 /// "Project Settings"/"Settings" actions, `ProjectsView.svelte`'s project
 /// config action) and no AI tool (not `show_view`, not any `navigate_*`)
-/// could reach either before #3036 PR2. `notes_browser` is `show_view`'s
-/// pre-existing default (used with `tab`). Deliberately excludes
-/// `home`/`project_list`/`all_tasks`/`trash`/`kanban` (already
+/// could reach either before #3036 PR2. `kanban` (a project's board) is
+/// `show_view`'s default since #909, which replaced `notes_browser` and
+/// removed `tab`. Deliberately excludes
+/// `home`/`project_list`/`all_tasks`/`trash` (already
 /// reachable via their own dedicated `navigate_*` tools — not duplicated
 /// here), `note_editor`/`note_list`/`search_results` (contextual, a
 /// rendering alias, or requires state `show_view` can't populate), and
@@ -94,7 +95,7 @@ pub const VALID_STATUS_VALUES: &[&str] = &["cabinet", "todo", "in_progress", "re
 /// honest limitation this creates: the parity test proves the two
 /// DECLARED lists agree, it cannot verify that its own source list is
 /// correct.
-pub const SHOW_VIEW_SCREENS: [&str; 3] = ["notes_browser", "settings", "project_config"];
+pub const SHOW_VIEW_SCREENS: [&str; 3] = ["kanban", "settings", "project_config"];
 
 /// Read/write classification for a registered tool (#3036 follow-up, Matt's
 /// ruling on the project-scoped write guard restructure — docs/audits/
@@ -465,7 +466,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "navigate".to_string(),
-            description: "Navigate the UI to a specific note or project. Pass note_id to open a note (its project/folder resolve automatically), or project_id to open a project's board. For a named SCREEN (tasks, settings, home, etc.) use show_view or the dedicated navigate_* tools instead.".to_string(),
+            description: "Open a note, or a project's board. Pass note_id to open a note (its project and folder resolve automatically), or project_id to open that project's board. For a named SCREEN (tasks, settings, home, etc.) use show_view or the dedicated navigate_* tools instead.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -571,23 +572,18 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "show_view".to_string(),
-            description: "Navigate the UI to show a screen — 'show tasks/notes/all', 'display tasks', 'open settings', etc. This navigates the app, it does NOT list items in chat. Defaults to the notes browser when 'view' is omitted (use 'tab' to filter). Pass view='settings' or view='project_config' for those screens ('tab' is ignored for both). For 'show the task list' as a full screen, use navigate_all_tasks instead — the real, user-reachable tasks screen.".to_string(),
+            description: "Open a project's board, or a settings screen. This navigates the app, it does NOT list items in chat. Defaults to the board when 'view' is omitted. The project is the one named in 'project_id', else this session's project, else the project open on the Desk; if none can be found, the tool says a project must be named. Pass view='project_config' for a project's settings, or view='settings' for app settings. For tasks across projects use navigate_all_tasks.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "view": {
                         "type": "string",
                         "enum": SHOW_VIEW_SCREENS,
-                        "description": "Which screen to show. Omit for the notes browser (use with 'tab' to filter). 'settings' = app settings. 'project_config' = a project's settings (uses 'project_id')."
-                    },
-                    "tab": {
-                        "type": "string",
-                        "enum": ["all", "cabinet", "tasks"],
-                        "description": "Which tab to show. Only meaningful when 'view' is omitted/'notes_browser'. 'tasks' = todo/in_progress/done notes. 'cabinet' = filed notes. 'all' = everything."
+                        "description": "Which screen to show. Omit for the project's board. 'settings' = app settings. 'project_config' = a project's settings."
                     },
                     "project_id": {
                         "type": "string",
-                        "description": "Project UUID or name. Use current project from context if not specified. Used by the default notes-browser view and by view='project_config'; ignored by 'settings'."
+                        "description": "Project UUID or name. Optional: defaults to this session's project, else the project open on the Desk. Ignored by 'settings'."
                     }
                 },
                 "required": []
@@ -596,7 +592,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "navigate_home".to_string(),
-            description: "Navigate the user to the Home dashboard view. Use when the user asks to go home or see the dashboard.".to_string(),
+            description: "Go Home: the chat, with nothing on the Desk. The chat and its session stay as they are. Use when the user asks to go home.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {},
@@ -21951,14 +21947,14 @@ mod tests_3036_pr2_navigate_and_show_view {
     /// v10.13.0, so `ChatSidebar.svelte`'s `handleNavigateFromStream`
     /// (whose view-only switch returned unconditionally on no match) could
     /// never match it, silently dropping every bare project navigation.
-    /// AFTER: emits the live `"notes_browser"` view.
+    /// AFTER (#909): emits the project's board, `"kanban"`.
     #[test]
-    fn test_build_bare_project_navigate_action_uses_notes_browser_not_dead_folder_detail() {
+    fn test_build_bare_project_navigate_action_uses_the_board_not_dead_folder_detail() {
         let project = make_test_project("Bare Nav Project");
         let action = build_bare_project_navigate_action(&project.id, &project.name);
         assert_eq!(
-            action["view"], "notes_browser",
-            "bare project navigation must target the live 'notes_browser' view, not the \
+            action["view"], "kanban",
+            "bare project navigation must target the project's board ('kanban'), not the \
              removed 'folder_detail' — got: {:?}",
             action
         );
@@ -21972,7 +21968,7 @@ mod tests_3036_pr2_navigate_and_show_view {
     /// the same correct action — the exact shape `navigate({"project_id":
     /// "Bare Nav Project 2"})`'s backend branch produces.
     #[test]
-    fn test_bare_project_navigate_resolves_by_name_and_opens_notes_browser() {
+    fn test_bare_project_navigate_resolves_by_name_and_opens_the_board() {
         let project = make_test_project("Bare Nav Project 2");
         let fs_dir = tempfile::TempDir::new().expect("scratch fs dir");
         unsafe { std::env::set_var("PANE_TEST_ROOT", fs_dir.path()) };
@@ -21989,7 +21985,7 @@ mod tests_3036_pr2_navigate_and_show_view {
         assert_eq!(resolved, project.id);
 
         let action = build_bare_project_navigate_action(&resolved, &project.name);
-        assert_eq!(action["view"], "notes_browser");
+        assert_eq!(action["view"], "kanban");
     }
 
     // ── §3: show_view reaches every screen in the enumeration ───────────
@@ -22006,23 +22002,23 @@ mod tests_3036_pr2_navigate_and_show_view {
     fn test_show_view_reaches_every_screen_in_its_enumeration() {
         let project = make_test_project("Show View Project");
 
-        // notes_browser (default) — carries project_id + tab, optionally folder_id.
-        let action = build_show_view_navigate_action("notes_browser", "tasks", &project.id, None);
-        assert_eq!(action["view"], "notes_browser");
+        // kanban (default) — the project's board, carries project_id, optionally folder_id.
+        let action = build_show_view_navigate_action("kanban", &project.id, None);
+        assert_eq!(action["view"], "kanban");
         assert_eq!(action["project_id"], project.id);
-        assert_eq!(action["tab"], "tasks");
+        assert!(action.get("tab").is_none());
 
         let action_with_folder =
-            build_show_view_navigate_action("notes_browser", "all", &project.id, Some("folder-123"));
+            build_show_view_navigate_action("kanban", &project.id, Some("folder-123"));
         assert_eq!(action_with_folder["folder_id"], "folder-123");
 
         // settings — global.
-        let action = build_show_view_navigate_action("settings", "all", "", None);
+        let action = build_show_view_navigate_action("settings", "", None);
         assert_eq!(action["view"], "settings");
         assert!(action.get("project_id").is_none());
 
         // project_config — carries the real project id.
-        let action = build_show_view_navigate_action("project_config", "all", &project.id, None);
+        let action = build_show_view_navigate_action("project_config", &project.id, None);
         assert_eq!(action["view"], "project_config");
         assert_eq!(action["project_id"], project.id);
     }
@@ -22041,7 +22037,7 @@ mod tests_3036_pr2_navigate_and_show_view {
     fn test_show_view_task_list_and_dashboard_are_rejected_visibly_not_redirected_silently() {
         let project = make_test_project("Show View Unreachable Project");
 
-        let action = build_show_view_navigate_action("task_list", "all", &project.id, None);
+        let action = build_show_view_navigate_action("task_list", &project.id, None);
         assert_eq!(
             action.get("view"), None,
             "task_list must NOT produce a 'view' key at all (neither 'task_list' nor a silent 'notes_browser' redirect): {:?}",
@@ -22053,7 +22049,7 @@ mod tests_3036_pr2_navigate_and_show_view {
             action
         );
 
-        let action = build_show_view_navigate_action("dashboard", "all", &project.id, None);
+        let action = build_show_view_navigate_action("dashboard", &project.id, None);
         assert_eq!(action.get("view"), None, "dashboard must NOT produce a 'view' key: {:?}", action);
         assert!(
             action.get("error").and_then(|e| e.as_str()).unwrap_or("").contains("dashboard"),
@@ -22069,7 +22065,7 @@ mod tests_3036_pr2_navigate_and_show_view {
     #[test]
     fn test_show_view_rejects_a_completely_invented_view_name_visibly() {
         let project = make_test_project("Show View Invented Name Project");
-        let action = build_show_view_navigate_action("totally_made_up_screen", "all", &project.id, None);
+        let action = build_show_view_navigate_action("totally_made_up_screen", &project.id, None);
         assert_eq!(action.get("view"), None, "an invented view name must never produce a 'view' key: {:?}", action);
         assert!(
             action.get("error").and_then(|e| e.as_str()).unwrap_or("").contains("totally_made_up_screen"),
@@ -22078,20 +22074,17 @@ mod tests_3036_pr2_navigate_and_show_view {
         );
     }
 
-    /// The explicit `"notes_browser"` arm (added #3043 round 2 — it used
-    /// to share the same `_` catch-all arm as every rejected value, which
-    /// was fine when the catch-all's behavior WAS notes_browser, but is
-    /// no longer fine now that the catch-all means rejection) still
-    /// produces the identical shape the enumeration test above already
+    /// The explicit `"kanban"` arm (a `"notes_browser"` arm until #909)
+    /// still produces the identical shape the enumeration test above already
     /// checks — this test exists only to name the regression directly:
-    /// if a future edit merges "notes_browser" back into the `_` arm,
-    /// EVERY bare project navigation breaks, not just the three
-    /// explicitly-tested unrecognized-view cases.
+    /// if a future edit merges "kanban" into the `_` rejection arm, EVERY
+    /// show_view board request breaks, not just the explicitly-tested
+    /// unrecognized-view cases.
     #[test]
-    fn test_show_view_notes_browser_explicit_arm_unaffected_by_the_rejection_path() {
-        let project = make_test_project("Show View Notes Browser Explicit Project");
-        let action = build_show_view_navigate_action("notes_browser", "tasks", &project.id, Some("folder-9"));
-        assert_eq!(action["view"], "notes_browser");
+    fn test_show_view_kanban_explicit_arm_unaffected_by_the_rejection_path() {
+        let project = make_test_project("Show View Board Explicit Project");
+        let action = build_show_view_navigate_action("kanban", &project.id, Some("folder-9"));
+        assert_eq!(action["view"], "kanban");
         assert_eq!(action["project_id"], project.id);
         assert_eq!(action["folder_id"], "folder-9");
         assert!(action.get("error").is_none());
@@ -22108,7 +22101,7 @@ mod tests_3036_pr2_navigate_and_show_view {
     fn test_show_view_screens_constant_is_the_pinned_three() {
         assert_eq!(
             crate::ai::tools::SHOW_VIEW_SCREENS,
-            ["notes_browser", "settings", "project_config"]
+            ["kanban", "settings", "project_config"]
         );
     }
 
@@ -22131,22 +22124,6 @@ mod tests_3036_pr2_navigate_and_show_view {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(enum_vals, expected);
-    }
-
-    /// show_view's `tab` must no longer be required — it's only meaningful
-    /// for the default `notes_browser` screen; `settings`/`project_config`
-    /// ignore it entirely.
-    #[test]
-    fn test_show_view_tab_is_not_required() {
-        let tools = crate::ai::tools::get_pane_tools();
-        let def = tools.iter().find(|t| t.name == "show_view").expect("show_view must be registered");
-        let required: Vec<String> = def.parameters["required"]
-            .as_array()
-            .expect("required must be an array")
-            .iter()
-            .map(|v| v.as_str().unwrap().to_string())
-            .collect();
-        assert!(!required.contains(&"tab".to_string()), "tab must be optional now that 'view' exists");
     }
 }
 
@@ -25020,10 +24997,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 44, "03d600871cbae0d3877c1514c55d7c974ee995f34b35e444b036852e963bbd40"),
-            ("anthropic", true, 45, "a0b86c4cee657071a1ce4ed572c76ce6e4f8181655b867ade1b75bd3d2a4e4d0"),
-            ("openclaw", false, 41, "88a90b23b7bdb21404bb568b2545f6787ac5bed56b4a6ae2ae1e7d64b4d5bfbb"),
-            ("openclaw", true, 42, "612888e0e3d2c6705967db9530c90e34eee1a26bd89a55ebab2de253dfe3547a"),
+            ("anthropic", false, 44, "bcf1ceb9bb684c40fd50ac0a89876b4d761c9c9aa6b497e7b4249eb2e735441d"),
+            ("anthropic", true, 45, "0d00c5c7aeb274049cf0f6ca70d54b39f88119ff7371ecd32ba79481d19baa76"),
+            ("openclaw", false, 41, "6afac178a0a636aba5bcfbfeb02a9226d882fb577062346b0d1d37d015a62657"),
+            ("openclaw", true, 42, "29c1b59e8d91b3570c713be1e5b4d62793b666b2652b6844f136e0c12f397eac"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
@@ -25308,5 +25285,77 @@ mod tests_907_remove_old_nav_tools {
                 assert!(!t.description.contains(gone), "{} description names {}", t.name, gone);
             }
         }
+    }
+}
+
+/// #909 (Fixes #1088, #1093; Part of #799): agent navigation lands on the
+/// board and the note view. Red-first tests for the tool text and the
+/// action shapes.
+#[cfg(test)]
+mod tests_909_navigation_text {
+    use super::*;
+
+    fn tool(name: &str) -> ToolDef {
+        get_pane_tools_for_runtime("anthropic", false, true, false)
+            .into_iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("{} must be registered", name))
+    }
+
+    #[test]
+    fn show_view_schema_has_no_tab_and_enum_is_kanban_settings_project_config() {
+        let def = tool("show_view");
+        let props = def.parameters["properties"].as_object().expect("properties");
+        assert!(!props.contains_key("tab"), "show_view must not declare 'tab': {:?}", props.keys().collect::<Vec<_>>());
+        let names: std::collections::BTreeSet<&str> = props.keys().map(|k| k.as_str()).collect();
+        assert_eq!(names, std::collections::BTreeSet::from(["view", "project_id"]), "no new parameter of any kind");
+        let enum_vals: Vec<&str> = def.parameters["properties"]["view"]["enum"]
+            .as_array()
+            .expect("enum")
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(enum_vals, vec!["kanban", "settings", "project_config"]);
+    }
+
+    #[test]
+    fn no_navigation_tool_description_says_dashboard_or_notes_browser() {
+        for name in ["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash"] {
+            let def = tool(name);
+            let text = serde_json::to_string(&serde_json::json!({"d": def.description, "p": def.parameters})).unwrap().to_lowercase();
+            assert!(!text.contains("dashboard"), "{} mentions the dashboard: {}", name, text);
+            assert!(!text.contains("notes browser") && !text.contains("notes_browser"), "{} mentions the notes browser: {}", name, text);
+            assert!(!text.contains("the desk's project") && !text.contains("home's project"), "{}: {}", name, text);
+        }
+        for name in ["navigate", "show_view"] {
+            assert!(tool(name).description.contains("board"), "{} description must say board", name);
+        }
+        let home = tool("navigate_home").description;
+        assert!(home.contains("nothing on the Desk"), "navigate_home must say what Home is: {}", home);
+    }
+
+    #[test]
+    fn bare_project_navigate_action_is_the_board() {
+        let action = build_bare_project_navigate_action("proj-1", "Alpha");
+        assert_eq!(action["view"], "kanban", "{:?}", action);
+        assert_eq!(action["project_id"], "proj-1");
+        assert_eq!(action["project_name"], "Alpha");
+    }
+
+    #[test]
+    fn show_view_kanban_builds_board_action_and_notes_browser_is_rejected() {
+        let board = build_show_view_navigate_action("kanban", "proj-1", None);
+        assert_eq!(board["view"], "kanban", "{:?}", board);
+        assert_eq!(board["project_id"], "proj-1");
+        assert!(board.get("error").is_none(), "{:?}", board);
+        assert!(board.get("tab").is_none(), "no tab key: {:?}", board);
+        let old = build_show_view_navigate_action("notes_browser", "proj-1", None);
+        assert!(old.get("error").is_some(), "notes_browser must be rejected visibly: {:?}", old);
+        assert!(old.get("view").is_none(), "{:?}", old);
+    }
+
+    #[test]
+    fn show_view_screens_constant_is_board_settings_project_config() {
+        assert_eq!(SHOW_VIEW_SCREENS, ["kanban", "settings", "project_config"]);
     }
 }

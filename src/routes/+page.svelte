@@ -337,39 +337,6 @@
     return () => window.removeEventListener('resize', handleResize);
   });
 
-  // AI navigation tool listener
-  $effect(() => {
-    let unlisten: (() => void) | null = null;
-    listen('pane-navigate', (event: any) => { console.log('[NAV] pane-navigate event received:', event.payload);
-      const { view, tab } = event.payload;
-      switch(view) {
-        case 'home':
-          activeProject.set(null);
-          navigateTo({ view: 'home' });
-          break;
-        case 'project_list':
-          activeProject.set(null);
-          navigateTo({ view: 'project_list' });
-          break;
-        case 'all_tasks':
-          activeProject.set(null);
-          navigateTo({ view: 'all_tasks' });
-          break;
-        case 'trash':
-          activeProject.set(null);
-          navigateTo({ view: 'trash' });
-          break;
-        case 'kanban':
-          window.dispatchEvent(new CustomEvent('pane-toggle-kanban'));
-          break;
-        case 'set_filter':
-          window.dispatchEvent(new CustomEvent('pane-set-filter', { detail: { tab } }));
-          break;
-      }
-    }).then(fn => { unlisten = fn; });
-    return () => { if (unlisten) unlisten(); };
-  });
-
   async function loadNotes() {
     try {
       // If no specific project/folder context, show all notes

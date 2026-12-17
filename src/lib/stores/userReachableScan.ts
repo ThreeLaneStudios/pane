@@ -19,12 +19,11 @@
  *
  * WHAT'S EXCLUDED, and why (by construction, not tuned to a target
  * answer):
- * - Any callback passed to `listen('pane-navigate', ...)`. The ONLY
- *   emitter of this Tauri event is the AI backend (`commands.rs`'s
- *   `navigate_home`/`navigate_all_projects`/.../`show_view` dispatch,
- *   confirmed by grep — zero other emit sites exist). A user never fires
- *   this event, so a call site inside this callback is the agent reading
- *   its own echo, not a user control.
+ * - Any callback passed to `listen('pane-navigate', ...)`. Since #909 nothing
+ *   emits this event and nothing listens for it (the agent's page tools move
+ *   the screen through the stream's done event only). The marker stays, so a
+ *   listener added back later is still read as the agent's echo, not as a
+ *   user control. (Before #909 the only emitter was the AI backend.)
  * - `handleNavigateFromStream` (ChatSidebar.svelte) — dispatches whatever
  *   `view` the AI chat stream's `navigate` payload named.
  *   `decideNavigationAction`'s own tests (`navigationDispatch.test.ts`)

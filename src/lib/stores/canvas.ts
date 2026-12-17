@@ -108,6 +108,8 @@ export const USER_REACHABLE_VIEWS = [
  * by `canvas.showViewParity.test.ts` — #3036 PR2's original screen
  * enumeration, narrowed by #3043 (Matt's ruling removed `task_list` and
  * `dashboard`: both render fine but no user control opens either one).
+ * #909 replaced `notes_browser` with `kanban` (a project's board, the default)
+ * and removed `show_view`'s `tab`.
  *
  * Deliberately excluded, with reasons (see the #3036 PR2 PR body and the
  * #3043 ruling for the full writeup):
@@ -115,10 +117,6 @@ export const USER_REACHABLE_VIEWS = [
  *   reachable via their own dedicated `navigate_home`/`navigate_all_
  *   projects`/`navigate_all_tasks`/`navigate_trash`
  *   tools; not duplicated here so only one tool owns each screen.
- * - `kanban` — already reachable via `navigate_kanban` (which relies on
- *   ambient project context already in `canvasState`, a different
- *   mechanism than `show_view`'s explicit `project_id` resolution); not
- *   duplicated here to avoid two divergent code paths for the same screen.
  * - `note_editor` — contextual to a specific note (reached via `navigate`'s
  *   `note_id`); not a "switch to a named screen" request. (`note_list`,
  *   the other contextual alias this bullet used to also name, was removed
@@ -142,7 +140,7 @@ export const USER_REACHABLE_VIEWS = [
  *   screen — `task_list` was never it.
  */
 export const SHOW_VIEW_SCREENS = [
-  'notes_browser',
+  'kanban',
   'settings',
   'project_config',
 ] as const satisfies readonly (typeof USER_REACHABLE_VIEWS)[number][];

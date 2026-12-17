@@ -17747,7 +17747,8 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     /// `serde_json::to_string(&prep.tools)`, taken from this test run before the
     /// call site changed. The prompt allowlist (#1049) does not touch the wire
     /// tool list, so the literals did not change when `openclaw` joined it.
-    /// The literals changed on purpose in #907, which removed three native tools.
+    /// The literals changed on purpose in #907, which removed three native tools. They changed again in #909, which reworded the
+    /// navigation tool descriptions and removed `tab` from `show_view`.
     #[tokio::test]
     #[serial(keychain_override)]
     async fn job_wire_tool_list_is_unchanged() {
@@ -17763,16 +17764,16 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             }
         }
         let expected: [(&str, &str); 10] = [
-            ("anthropic/crew=false", "7132b5952cd0e03613d9cd221aa65d4755ba4752e8e088366e373b20737554a4"),
-            ("anthropic/crew=true", "3e822fa4f7ecc67834a60cc1bebfd775e61889782a0729c79ded7ec64e02af1f"),
-            ("openrouter/crew=false", "7132b5952cd0e03613d9cd221aa65d4755ba4752e8e088366e373b20737554a4"),
-            ("openrouter/crew=true", "3e822fa4f7ecc67834a60cc1bebfd775e61889782a0729c79ded7ec64e02af1f"),
-            ("venice/crew=false", "7132b5952cd0e03613d9cd221aa65d4755ba4752e8e088366e373b20737554a4"),
-            ("venice/crew=true", "3e822fa4f7ecc67834a60cc1bebfd775e61889782a0729c79ded7ec64e02af1f"),
-            ("ollama/crew=false", "7132b5952cd0e03613d9cd221aa65d4755ba4752e8e088366e373b20737554a4"),
-            ("ollama/crew=true", "3e822fa4f7ecc67834a60cc1bebfd775e61889782a0729c79ded7ec64e02af1f"),
-            ("openclaw/crew=false", "e1f0e144a205ac8e9efdcd4563cea2f7e698c78ad392b692ba746c3da7faa876"),
-            ("openclaw/crew=true", "8a798b5e045f7cfcf366eee109ec41e2acaecf5a396e4e3fb459f95068581cdc"),
+            ("anthropic/crew=false", "f49129f17c8596ab8b3579c825c5a3ae44172f1e922c34030ad6122ed2feb30d"),
+            ("anthropic/crew=true", "758570e78f294d773cc7de31d140385c15f62ae737760c6db2e95322aba53422"),
+            ("openrouter/crew=false", "f49129f17c8596ab8b3579c825c5a3ae44172f1e922c34030ad6122ed2feb30d"),
+            ("openrouter/crew=true", "758570e78f294d773cc7de31d140385c15f62ae737760c6db2e95322aba53422"),
+            ("venice/crew=false", "f49129f17c8596ab8b3579c825c5a3ae44172f1e922c34030ad6122ed2feb30d"),
+            ("venice/crew=true", "758570e78f294d773cc7de31d140385c15f62ae737760c6db2e95322aba53422"),
+            ("ollama/crew=false", "f49129f17c8596ab8b3579c825c5a3ae44172f1e922c34030ad6122ed2feb30d"),
+            ("ollama/crew=true", "758570e78f294d773cc7de31d140385c15f62ae737760c6db2e95322aba53422"),
+            ("openclaw/crew=false", "5679cd26e9dad09d0dc8b4705eda30985ea94b9c966de664fdd483096dbaad1c"),
+            ("openclaw/crew=true", "8ae749d1d259dce685207c5435ab37766f0b53cf779de9894eb885950cbbd224"),
         ];
         let expected: Vec<(String, String)> = expected.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         assert_eq!(got, expected, "the job wire tool list changed");
@@ -17819,7 +17820,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     #[serial(keychain_override)]
     async fn job_rules_and_clock_are_unchanged_on_an_api_runtime() {
         use sha2::{Digest, Sha256};
-        const RULES_HEAD_HASH: &str = "4167e4e101806c421216d8ca7cac14ff4297aef61ba01e71a1721e17631f25a5";
+        const RULES_HEAD_HASH: &str = "9f36577957a82fda66f87f84471e25dc7bd707f41e7427abd7b20e2914ac1ee9";
         const RULE_24_FIXED: &str = r#"24. DATES — Today's date is {date}, current local time is {time} (UTC offset included). Use this to reason about relative times ("in 20 minutes", "this evening", whether it's too late to ping someone). Due dates default to the future — never set a past date unless the user explicitly asks for one. If they say "set a due date" without specifying, ASK when it's due, don't guess."#;
         let _kc = KeychainGuard::set();
         store_keys_1041();

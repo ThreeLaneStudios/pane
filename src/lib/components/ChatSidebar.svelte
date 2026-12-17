@@ -502,7 +502,6 @@
       await streamManager.init();
       streamManagerReady = true;
       
-      // Register pane-navigate listener for AI tool calls — now calls navigateTo()
       const { listen } = await import('@tauri-apps/api/event');
       // §5.4B: Memory extraction toast listener (#641)
       const unlistenMemory = await listen('memory-extracted', (event: any) => {
@@ -526,14 +525,9 @@
       });
       cleanupFunctions.push(unlistenMemory);
 
-      const unlisten = await listen('pane-navigate', async (event: any) => {
-        const { view } = event.payload;
-        console.log('[CHAT] pane-navigate received, view:', view);
-        
-        // Call navigateTo instead of manual state updates
-        await navigateTo({ view: view as CanvasViewType });
-      });
-      cleanupFunctions.push(unlisten);
+      // #909 (#1093): the agent's page tools move the screen through the stream's
+      // done event (`handleNavigateFromStream`) and nowhere else, so there is no
+      // separate navigation listener here.
 
       // §36.6 (#3050 PR 7): replaces the deleted §30.11.4 poll-and-reload.
       // The backend scheduler tick now drives OC transcript pickup for
@@ -1212,9 +1206,7 @@
    * (`ChatPanel`'s new `onNoteLinkClick` callback — see that prop's own
    * doc comment). A `pane://note/{id}` click only carries a note id, not
    * the `project_id`/`folder_id` a `navigate` stream payload already has
-   * — this resolves it via `get_note` (the same Tauri command
-   * `handleNavigateFromStream`'s own `open_note` case already calls,
-   * further down, for its 500ms-delayed `activeNote.set` step) and then
+   * — this resolves it via `get_note` and then
    * hands off to `handleNavigateFromStream` itself with a synthesized
    * payload shaped exactly like a real `navigate` stream event. **No
    * third parser/navigation path** — `decideNavigationAction`'s
@@ -1253,16 +1245,6 @@
         case 'error': {
           navError = decision.message;
           console.error('[NAV] ' + decision.message);
-          return;
-        }
-
-        case 'toggle_kanban': {
-          window.dispatchEvent(new CustomEvent('pane-toggle-kanban'));
-          return;
-        }
-
-        case 'set_filter': {
-          window.dispatchEvent(new CustomEvent('pane-set-filter', { detail: { tab: decision.tab } }));
           return;
         }
 
@@ -1305,20 +1287,14 @@
           const notebook = nav.folder_name ? `${nav.project_name || project.name}/${nav.folder_name}` : (nav.project_name || project.name);
           $activeNotebook = notebook;
 
+          // #909: the note view loads the note by id itself (the `note_editor`
+          // case in CanvasRenderer), so nothing is fetched or selected here.
           await navigateTo({
-            view: 'notes_browser',
+            view: 'note_editor',
             projectId: decision.projectId,
             noteId: decision.noteId,
             folderId: decision.folderId || undefined
           });
-
-          setTimeout(async () => {
-            try {
-              const noteData: any = await invoke('get_note', { noteId: decision.noteId });
-              if (noteData) { const _nd = { meta: { ...noteData.meta, slug: noteData.meta.id, notebook }, content: noteData.content }; logAnSet('ChatSidebar.nav[note+project]', _nd); activeNote.set(_nd); }
-              window.dispatchEvent(new CustomEvent('pane-select-note', { detail: { noteId: decision.noteId } }));
-            } catch (e) { console.error('[NAV] Failed:', e); }
-          }, 500);
           return;
         }
       }

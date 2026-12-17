@@ -3054,7 +3054,7 @@ $effect(() => {
 ```
 
 **Decision:** **KEEP (with modification)**
-**Reason:** StreamManager init is still needed. `pane-navigate` listener is still needed (AI tool calls trigger this).
+**Reason:** StreamManager init is still needed. The `pane-navigate` listener was needed while AI tool calls triggered it; #909 (#1093) removed the event and both listeners, and the stream's done event is the one navigation path.
 **Migration:** Replace `pane-navigate` handler body with `navigateTo()` call:
 
 ```svelte
@@ -3528,8 +3528,12 @@ this PR:
   construction, harmless only because both copies agreed) — removed.
 - **`show_view`** (`tools.rs`) — switches to a NAMED SCREEN with no entity
   id required. Its `view` param enum is the `SHOW_VIEW_SCREENS` Rust
-  constant: `notes_browser` (default, with `tab` filtering), `settings`,
-  `project_config`. (#3036 PR2 originally also added `task_list` and
+  constant: `kanban` (default; a project's board, #909 replaced
+  `notes_browser` and removed `tab`), `settings`, `project_config`. The
+  project is the one named, else the session's own project, else, in a
+  Home session, the project open on the Desk; with none, the tool answers
+  that a project must be named and nothing navigates (#909).
+  (#3036 PR2 originally also added `task_list` and
   `dashboard` here; #3043 removed both — see this subsection's ruling box
   above.)
 
@@ -3565,14 +3569,14 @@ silently did nothing, every time.** Fixed on both ends:
 - Frontend (`src/lib/utils/navigationDispatch.ts`'s
   `decideNavigationAction`, called by `ChatSidebar.svelte`'s
   `handleNavigateFromStream`): bare project navigation is checked BEFORE
-  any view-only switch, and defaults to `'notes_browser'` when no `view`
-  accompanies `project_id` — it can never again be shadowed by an
-  unmatched view string.
+  any view-only switch, and defaults to `'kanban'` (the board; `'notes_browser'`
+  until #909) when no `view` accompanies `project_id` — it can never again be
+  shadowed by an unmatched view string.
 
 **Never silent, by construction:** `decideNavigationAction` is a pure
 function with no bare `return` on "nothing matched" anywhere in it — every
 input produces either a concrete navigation action (`open_note`,
-`open_project`, `open_view`, `toggle_kanban`, `set_filter`) or an
+`open_project`, `open_view`; `toggle_kanban` and `set_filter` were removed in #909) or an
 `{ kind: 'error', message }` the caller (`ChatSidebar.svelte`) surfaces as
 a visible, dismissible banner in `ChatPanel.svelte` (reusing the
 `connectionError` banner's styling, without its Re-pair/Settings action —
@@ -3583,7 +3587,7 @@ a payload with no target at all (`navigate({})`).
 **#3043 round 2 — rejection must never mean "silently show something
 else" either.** `build_show_view_navigate_action` (`commands.rs`) keeps
 rejecting any `view` string other than `settings`/`project_config`/
-`notes_browser` — defense in depth is unchanged, and a model can still
+`kanban` (`notes_browser` until #909) — defense in depth is unchanged, and a model can still
 type `task_list`/`dashboard`/an invented name even though the schema
 enum no longer offers them. What changed: rejection used to silently
 substitute `"notes_browser"` — Reed's delta-2 audit ruled that
@@ -3649,12 +3653,10 @@ change that removed their last citation, not by inspection alone:
 Of the remaining 10 renderable screens, `home`/`project_list`/
 `all_tasks`/`trash` are reachable via their own dedicated
 `navigate_home`/`navigate_all_projects`/`navigate_all_tasks`/
-`navigate_trash` tools; `kanban` via `navigate_kanban`
-(relies on ambient project context already in `canvasState`, a different
-mechanism than `show_view`'s explicit resolution — not duplicated into
-`show_view` to avoid two divergent paths for the same screen);
+`navigate_trash` tools; `kanban` was reachable via `navigate_kanban`
+until #907 removed it, and is `show_view`'s default since #909;
 `note_editor` via `navigate`'s `note_id` (contextual, not a bare screen
-switch); `notes_browser` is `show_view`'s pre-existing default;
+switch); `notes_browser` was `show_view`'s default until #909;
 `search_results` requires live search-result state no bare navigation
 call can populate (served instead by `search_notes`/`search_memory` in
 chat) — and, #3043 round 2: it is also now excluded from
@@ -3695,7 +3697,8 @@ derives the SAME property mechanically: it scans every real
 `navigateTo(...)`/`canvasState.set(...)`/`canvasState.update(...)` call
 site across `src/`, extracts the literal `view` string each one sets, and
 EXCLUDES the agent's own navigation-dispatch code — any callback on the
-`pane-navigate` Tauri event (its only emitter is the AI backend), and
+`pane-navigate` Tauri event (its only emitter was the AI backend; #909 removed
+the emitter and both listeners, and the exclusion stays), and
 `ChatSidebar.svelte`'s `handleNavigateFromStream` (dispatches whatever the
 AI chat stream named) and `handleCanvasCommand` (dead AI dispatcher) —
 because the agent being ABLE to request a view is exactly what this list
@@ -3749,7 +3752,7 @@ navigate_and_show_view` in `commands.rs`, which builds the real per-screen
 `navigate_action` JSON through a real project (`create_project_internal`),
 never a raw `INSERT`).
 
-**#799 (§42, DRAFT; the removal of `navigate_kanban`, `navigate_calendar`, and `set_filter` is BUILT, #907): one chat, one Desk.** §42 (`docs/spec/home-views.md`, ADR-0072) keeps this subsection's two rulings and changes what the navigation tools do. The chat stops moving with the page, so what `navigate` and `show_view` open lands on the Desk, the main region, beside the same conversation. `navigate({project_id})` opens the project's board, with an optional `folder_id` for a folder tab; a note opens in `note_editor`; and `SHOW_VIEW_SCREENS` swaps `notes_browser` for `kanban` in Rust and TypeScript together. `navigate_kanban` (#800), `set_filter`, and `navigate_calendar` are removed, and one new reads tool shows what is due today. #3043 holds, with one named exception: the due-today view has no menu item and shows what the Due Today block already shows in a note. #3044 holds: there is no typed command and no button. Until each piece is built, the text above stands.
+**#799 (§42, DRAFT; the removal of `navigate_kanban`, `navigate_calendar`, and `set_filter` is BUILT, #907; agent navigation landing on the board and the note view is BUILT, #909): one chat, one Desk.** §42 (`docs/spec/home-views.md`, ADR-0072) keeps this subsection's two rulings and changes what the navigation tools do. The chat stops moving with the page, so what `navigate` and `show_view` open lands on the Desk, the main region, beside the same conversation. `navigate({project_id})` opens the project's board (BUILT, #909; the optional `folder_id` for a folder tab arrives with #910); a note opens in `note_editor` (BUILT, #909); and `SHOW_VIEW_SCREENS` swaps `notes_browser` for `kanban` in Rust and TypeScript together (BUILT, #909). `navigate_kanban` (#800), `set_filter`, and `navigate_calendar` are removed, and one new reads tool shows what is due today. #3043 holds, with one named exception: the due-today view has no menu item and shows what the Due Today block already shows in a note. #3044 holds: there is no typed command and no button. Until each piece is built, the text above stands.
 
 ---
 
