@@ -14,6 +14,7 @@
   import type { Project } from '$lib/types';
   import { projects } from '$lib/stores/app';
   import { fitFolderTabs, type FolderTabFit } from '$lib/utils/folderTabFit';
+  import { fitMenuToWindow } from '$lib/utils/menuClamp';
   import { folderTabDomId } from '$lib/utils/boardFolderFilter';
   import { folderNameError, parseFolderError } from '$lib/utils/folderNameRules';
   import { formatFolderDeleteMessage } from '$lib/folderDeletePreviewMessage';
@@ -82,8 +83,8 @@
   let moreFocused = $state(false);
   let menuOpen = $state(false);
   let pendingFocusKey: string | null = $state(null);
-  let menuAlignRight = $state(false);
-  let menuMaxHeight = $state<number | null>(null);
+  // Where the More list opens: under the More button, then pulled into the window by measuring.
+  let menuPoint = $state({ x: 0, y: 0 });
 
   function tabButton(key: string): HTMLButtonElement | null {
     if (!tablistEl) return null;
@@ -160,19 +161,13 @@
   }
 
   async function openMenu() {
-    if (!menuOpen) menuOpen = true;
+    if (!menuOpen) {
+      const box = moreBtnEl?.getBoundingClientRect();
+      if (box) menuPoint = { x: box.left, y: box.bottom + 6 };
+      menuOpen = true;
+    }
     await tick();
-    placeMenu();
     menuButtons()[0]?.focus();
-  }
-
-  /** Keeps the menu inside the window: right-align it near the right edge, cap its height. */
-  function placeMenu() {
-    if (!menuEl || !moreBtnEl) return;
-    const wrap = moreBtnEl.getBoundingClientRect();
-    const menuWidth = menuEl.getBoundingClientRect().width;
-    menuAlignRight = wrap.left + menuWidth > window.innerWidth - 8;
-    menuMaxHeight = Math.max(window.innerHeight - wrap.bottom - 16, 96);
   }
 
   function closeMenu(returnFocus: boolean) {
@@ -498,11 +493,10 @@
         {#if menuOpen}
           <div
             class="folder-more-menu"
-            class:align-right={menuAlignRight}
-            style:max-height={menuMaxHeight !== null ? `${menuMaxHeight}px` : undefined}
             role="menu"
             tabindex="-1"
             bind:this={menuEl}
+            use:fitMenuToWindow={menuPoint}
             onkeydown={onMenuKeydown}
           >
             {#each hiddenItems as item (item.key)}
@@ -703,10 +697,11 @@
     flex: none;
   }
 
+  /* Fixed, not absolute: the board's `.main-content` clips overflow, so an
+     absolute list would be cut off where it runs past the Desk into the chat
+     panel. `fitMenuToWindow` places it under More and keeps it in the window. */
   .folder-more-menu {
-    position: absolute;
-    top: calc(100% + 6px);
-    left: 0;
+    position: fixed;
     /* Above the chat panel (1001), which is a stacking sibling of the board. */
     z-index: 1002;
     background: #1a1a1f;
@@ -717,11 +712,6 @@
     max-width: min(320px, calc(100vw - 16px));
     overflow-y: auto;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.6);
-  }
-
-  .folder-more-menu.align-right {
-    left: auto;
-    right: 0;
   }
 
   .folder-more-item {

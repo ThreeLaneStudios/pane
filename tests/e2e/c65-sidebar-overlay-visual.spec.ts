@@ -20,10 +20,12 @@ import { HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD } from '../../src/lib/ut
  * everything) — not a green assertion.
  *
  * ⚠️ No width assertion. No position assertion. No
- * `document.elementFromPoint`. Anywhere in this file. If a future edit
- * adds one, it is reintroducing the exact failure mode this spec
- * replaced — see docs/spec/ui-layout.md's "Hover-expand is the wide
- * state, overlaid, not pushed" subsection.
+ * `document.elementFromPoint`, in any SIDEBAR test in this file. If a future
+ * edit adds one to a sidebar test, it is reintroducing the exact failure mode
+ * this spec replaced — see docs/spec/ui-layout.md's "Hover-expand is the wide
+ * state, overlaid, not pushed" subsection. (The #914 and #912 tests lower in
+ * this file are not sidebar tests: they use `document.elementFromPoint` on
+ * purpose, to prove a menu or dialog is painted above the chat panel.)
  *
  * Note, Dec 16, 2026 (#905, Kitteh's finding on PR #1073): the sidebar rule
  * above stands for every SIDEBAR test. The "#905b composer row" tests lower
@@ -700,30 +702,42 @@ async function openFolderBoard(page: import('@playwright/test').Page, width: num
   await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
 }
 
-/** Real boxes of the row, its tabs, More, and the measuring row's widths. */
+/**
+ * Real boxes of the row, its tabs, More, the "+" (#912), and the measuring row's
+ * widths. `row` is the outer measured row (`[data-fit-row]`, which holds the
+ * tablist and the "+"). `padRight` includes the gap and the measured width the
+ * fit reserves for the "+", so the #910 tests that compute the room from the
+ * row's padding keep their meaning.
+ */
 async function folderTabBoxes(page: import('@playwright/test').Page) {
   return page.locator('[data-testid="folder-tabs"]').evaluate((wrap) => {
-    const row = wrap.querySelector('[role="tablist"]') as HTMLElement;
+    const row = wrap.querySelector('[data-fit-row]') as HTMLElement;
+    const list = wrap.querySelector('[role="tablist"]') as HTMLElement;
     const rowBox = row.getBoundingClientRect();
     const cs = getComputedStyle(row);
-    const rect = (el: Element) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }; };
-    const tabs = Array.from(row.querySelectorAll('[role="tab"]')).map((t) => ({
+    const rect = (el: Element) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const tabs = Array.from(list.querySelectorAll('[role="tab"]')).map((t) => ({
       name: t.querySelector('.folder-tab-name')?.textContent ?? '',
       selected: t.getAttribute('aria-selected') === 'true',
       ...rect(t),
     }));
-    const moreEl = row.querySelector('[aria-label="More folders"]');
+    const moreEl = list.querySelector('[aria-label="More folders"]');
     const more = moreEl ? { ...rect(moreEl), count: Number(moreEl.querySelector('.folder-tab-count')?.textContent) } : null;
+    const plusEl = wrap.querySelector('[data-fit-trailing] button');
+    const plus = plusEl ? rect(plusEl) : null;
     const measure = Array.from(wrap.querySelectorAll('[data-measure="tab"]')).map((t) => t.getBoundingClientRect().width);
     const moreMeasure = (wrap.querySelector('[data-measure="more"]') as HTMLElement).getBoundingClientRect().width;
+    const trailingMeasure = (wrap.querySelector('[data-measure="trailing"]') as HTMLElement).getBoundingClientRect().width;
+    const gap = parseFloat(cs.columnGap) || 0;
     return {
       row: { left: rowBox.left, right: rowBox.right, width: rowBox.width },
       padLeft: parseFloat(cs.paddingLeft) || 0,
-      padRight: parseFloat(cs.paddingRight) || 0,
-      gap: parseFloat(cs.columnGap) || 0,
+      padRight: (parseFloat(cs.paddingRight) || 0) + gap + trailingMeasure,
+      realPadRight: parseFloat(cs.paddingRight) || 0,
+      gap,
       scrollWidth: row.scrollWidth,
       clientWidth: row.clientWidth,
-      tabs, more, measure, moreMeasure,
+      tabs, more, plus, measure, moreMeasure, trailingMeasure,
     };
   });
 }
@@ -733,8 +747,17 @@ type FolderTabBoxes = Awaited<ReturnType<typeof folderTabBoxes>>;
 function folderTabProblems(b: FolderTabBoxes, folderCount: number): string[] {
   const EPS = 0.5;
   const problems: string[] = [];
-  const items = [...b.tabs.map((t) => ({ id: t.name, ...t })), ...(b.more ? [{ id: 'More', name: 'More', selected: false, ...b.more }] : [])]
-    .sort((p, q) => p.left - q.left);
+  const items = [
+    ...b.tabs.map((t) => ({ id: t.name, ...t })),
+    ...(b.more ? [{ id: 'More', name: 'More', selected: false, ...b.more }] : []),
+    ...(b.plus ? [{ id: '+', name: '+', selected: false, ...b.plus }] : []),
+  ].sort((p, q) => p.left - q.left);
+  if (!b.plus) problems.push('the "+" is missing');
+  else {
+    if (items[items.length - 1].id !== '+') problems.push('the "+" is not the last item in the row');
+    if (Math.abs(b.plus.width - 32) > EPS || Math.abs(b.plus.height - 32) > EPS) problems.push(`the "+" is ${b.plus.width} by ${b.plus.height}, not 32 by 32`);
+    if (b.trailingMeasure <= 0) problems.push('no width is reserved for the "+"');
+  }
   for (const [i, it] of items.entries()) {
     if (it.width <= 0) problems.push(`${it.id} has no width`);
     if (it.left < b.row.left - EPS) problems.push(`${it.id} starts left of the row`);
@@ -1159,3 +1182,190 @@ test('#914 in a window shorter than the open list the list is capped to the room
   expect(await list.evaluate((el) => el.scrollHeight > el.clientHeight + 1), 'and it scrolls').toBe(true);
   console.log(`#914 in a ${W}x${H} window: list ${listBox.height.toFixed(0)} high`);
 });
+
+/**
+ * #912 Part 1 (part of #799): the board's tab row manages folders, in the real
+ * engine. Bounding boxes and hit tests only, no screenshots. jsdom has no
+ * layout, so what must hold on screen is proven here: the "+" sits inside the
+ * row after the last tab or More, and its measured width is reserved; the tab
+ * menu and the name dialog stay inside the window; and the tab menu, the name
+ * dialog, the delete confirm, and the More list are painted above the open chat
+ * panel (`document.elementFromPoint` at each one's centre).
+ */
+const FEW_FOLDERS = ['Ads', 'Content', 'Design'];
+const MANY_FOLDERS = [...BOARD_MANY, BOARD_LONG];
+
+test.describe('#912 the "+" in the row', () => {
+  for (const width of [600, 800, 1100, 1400]) {
+    for (const [label, names] of [['few folders', FEW_FOLDERS], ['many folders', MANY_FOLDERS]] as const) {
+      test(`#912 the "+" sits inside the row after the last tab or More, with no overlap (${width}px, ${label})`, async ({ page }) => {
+        await openFolderBoard(page, width, names);
+        let b = await folderTabBoxes(page);
+        await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, names.length); }, { message: `settled at ${width}` }).toEqual([]);
+        const lastBeforePlus = b.more ?? b.tabs[b.tabs.length - 1];
+        expect(b.plus!.left, 'the "+" starts after the last tab or More').toBeGreaterThanOrEqual(lastBeforePlus.right - 0.5);
+        expect(b.plus!.right, 'the "+" ends inside the row').toBeLessThanOrEqual(b.row.right - b.realPadRight + 0.5);
+        console.log(`#912 ${width} ${label}: row ${b.row.width.toFixed(1)} wide, ${b.tabs.length} tabs, More ${b.more ? b.more.count : 'none'}, "+" ${b.plus!.left.toFixed(1)} to ${b.plus!.right.toFixed(1)}`);
+      });
+    }
+  }
+
+  test('#912 the "+" reserves its measured width: the room left for tabs and More shrinks by it, and the fit stays valid as the row narrows', async ({ page }) => {
+    await openFolderBoard(page, 1400, MANY_FOLDERS);
+    const start = Math.floor((await folderTabBoxes(page)).row.width);
+    for (const width of [start, 900, 700, 500, 400, 320]) {
+      await setTabRowWidth(page, width);
+      let b = await folderTabBoxes(page);
+      await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, MANY_FOLDERS.length); }, { message: `settled at ${width}` }).toEqual([]);
+      // The reserved width is the real "+" box, never a number in the code.
+      expect(Math.abs(b.trailingMeasure - b.plus!.width), `the measured "+" is the real one at ${width}`).toBeLessThanOrEqual(0.5);
+      expect(b.trailingMeasure).toBeGreaterThan(0);
+      const lastBeforePlus = b.more ?? b.tabs[b.tabs.length - 1];
+      expect(b.plus!.left - lastBeforePlus.right, `the gap before the "+" at ${width}`).toBeGreaterThanOrEqual(b.gap - 0.5);
+    }
+  });
+});
+
+async function openChatPanel(page: import('@playwright/test').Page) {
+  await page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    app.chatSidebarOpen.set(true);
+  });
+  // The page's own panel (z-index 1001); the chat sidebar inside it has a class of the same name.
+  const chat = page.locator('.app > .chat-panel');
+  await expect(chat).toBeVisible();
+  const box = await chat.boundingBox();
+  expect(box, 'the open chat panel has a box').not.toBeNull();
+  expect(box!.width, 'the chat panel is open, not collapsed').toBeGreaterThan(100);
+  return box!;
+}
+
+async function openTabMenuAt(page: import('@playwright/test').Page, tabName: string, x: number, y: number) {
+  await page.locator('[data-testid="folder-tabs"] [role="tab"]', { hasText: tabName }).first().evaluate((el, pt) => {
+    el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: pt.x, clientY: pt.y, button: 2 }));
+  }, { x, y });
+  const menu = page.locator('[role="menu"][aria-label="Folder actions"]');
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+const insideWindow = (box: { x: number; y: number; width: number; height: number }, W: number, H: number, eps = 0.5) =>
+  box.x >= -eps && box.y >= -eps && box.x + box.width <= W + eps && box.y + box.height <= H + eps;
+
+test('#912 the tab menu stays inside the window opened at each corner of an 800 by 600 window, and in a short window it is capped and scrolls', async ({ page }) => {
+  await openFolderBoard(page, 800, FEW_FOLDERS);
+  await page.setViewportSize({ width: 800, height: 600 });
+  const W = 800;
+  const H = 600;
+  for (const [name, x, y] of [['top left', 0, 0], ['top right', W, 0], ['bottom left', 0, H], ['bottom right', W, H], ['middle', W / 2, H / 2]] as const) {
+    const menu = await openTabMenuAt(page, 'Content', x, y);
+    await expect.poll(async () => insideWindow(await boxOf(menu), W, H), { message: `${name}: the menu is inside the window` }).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+  }
+  // A window shorter than the menu: the box is capped to the room and scrolls.
+  await page.setViewportSize({ width: 800, height: 100 });
+  const menu = await openTabMenuAt(page, 'Content', 400, 50);
+  await expect.poll(async () => insideWindow(await boxOf(menu), 800, 100), { message: 'a short window: the menu is inside it' }).toBe(true);
+  expect(await menu.evaluate((el) => getComputedStyle(el).overflowY)).toBe('auto');
+});
+
+test('#912 the name dialog stays inside the window, in a narrow and in a short window, with its error line showing', async ({ page }) => {
+  await openFolderBoard(page, 800, FEW_FOLDERS);
+  await page.locator('[data-testid="folder-tabs"] [data-fit-trailing] button').click();
+  const dialog = page.getByRole('dialog', { name: 'New folder' });
+  await expect(dialog).toBeVisible();
+  await page.getByRole('textbox').fill('ads');
+  await expect(page.getByRole('alert')).toContainText("A folder named 'ads' already exists in this project.");
+  for (const [W, H] of [[800, 600], [340, 260], [800, 240]] as const) {
+    await page.setViewportSize({ width: W, height: H });
+    await expect.poll(async () => insideWindow(await boxOf(dialog), W, H), { message: `${W} by ${H}: the dialog is inside the window` }).toBe(true);
+  }
+});
+
+test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with the first item focused', async ({ page }) => {
+  await openFolderBoard(page, 1000, FEW_FOLDERS);
+  await page.locator('[data-testid="folder-tabs"] [role="tab"]', { hasText: 'Content' }).focus();
+  await page.keyboard.press('Shift+F10');
+  const menu = page.locator('[role="menu"][aria-label="Folder actions"]');
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Edit Name' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+  await expect(page.locator('[data-testid="folder-tabs"] [role="tab"]', { hasText: 'Content' })).toBeFocused();
+});
+
+// 900 is the window's minimum width (tauri.conf.json) and the first width at which the chat is a
+// z-index 1001 panel. Below 900 the page closes the chat and its rule is a z-index 100 slide-over
+// that the app cannot open (`deriveResponsiveState`), so 800 is not a state a user can reach.
+for (const width of [900, 1000, 1400]) {
+  test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px)`, async ({ page }) => {
+    await openFolderBoard(page, width, MANY_FOLDERS);
+    await page.evaluate(() => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) =>
+        cmd === 'get_folder_delete_preview' ? { note_count: 1, sheet_count: 0, default_folder_name: 'Ads' } : inner(cmd, args);
+    });
+    const chat = await openChatPanel(page);
+    const chatCentre = { x: chat.x + chat.width / 2, y: chat.y + chat.height / 2 };
+    const topmost = (locator: import('@playwright/test').Locator) => locator.evaluate((el) => {
+      const b = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(b.left + b.width / 2, b.top + Math.min(b.height / 2, 40));
+      return !!hit && el.contains(hit);
+    });
+    const overChat = (box: { x: number; y: number; width: number; height: number }) => {
+      const cx = box.x + box.width / 2;
+      const cy = box.y + Math.min(box.height / 2, 40);
+      return cx >= chat.x && cx <= chat.x + chat.width && cy >= chat.y && cy <= chat.y + chat.height;
+    };
+
+    // The tab menu, opened with its pointer over the chat panel.
+    const menu = await openTabMenuAt(page, 'Content', chatCentre.x, chatCentre.y);
+    const menuBox = await boxOf(menu);
+    expect(overChat(menuBox), `the tab menu's centre is inside the chat's box (${JSON.stringify(menuBox)} vs ${JSON.stringify(chat)})`).toBe(true);
+    expect(await topmost(menu), 'the tab menu is the topmost thing at its own centre').toBe(true);
+
+    // The name dialog (and its overlay) over the chat.
+    await menu.getByRole('menuitem', { name: 'Edit Name' }).click();
+    const rename = page.getByRole('dialog', { name: 'Rename folder' });
+    await expect(rename).toBeVisible();
+    expect(await topmost(rename), 'the name dialog is the topmost thing at its own centre').toBe(true);
+    expect(await page.evaluate((pt) => !!document.elementFromPoint(pt.x, pt.y)?.closest('.prompt-overlay'), chatCentre), 'the dialog\'s overlay covers the chat').toBe(true);
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await expect(rename).toHaveCount(0);
+
+    // The delete confirm over the chat.
+    const menu2 = await openTabMenuAt(page, 'Content', chatCentre.x, chatCentre.y);
+    await menu2.getByRole('menuitem', { name: 'Delete Folder' }).click();
+    const confirm = page.getByText('Delete "Content"?');
+    await expect(confirm).toBeVisible();
+    const confirmBox = page.locator('.confirm-dialog, [role="alertdialog"], [role="dialog"]').filter({ hasText: 'Delete "Content"?' }).first();
+    expect(await topmost(confirmBox), 'the delete confirm is the topmost thing at its own centre').toBe(true);
+    expect(await page.evaluate((pt) => !!document.elementFromPoint(pt.x, pt.y)?.closest('.confirm-overlay'), chatCentre), 'the confirm\'s overlay covers the chat').toBe(true);
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await expect(confirm).toHaveCount(0);
+
+    // The More list: it opens at the end of a full row, over the chat's edge.
+    const more = page.locator('[aria-label="More folders"]');
+    await expect(more).toBeVisible();
+    await more.click();
+    const list = page.locator('[data-testid="folder-tabs"] [role="menu"]');
+    await expect(list).toBeVisible();
+    const listBox = await boxOf(list);
+    expect(listBox.x + listBox.width, 'the More list reaches into the chat\'s box').toBeGreaterThan(chat.x);
+    const moreHit = await list.evaluate((el) => {
+      // Test the point of the list that lies over the chat, not only its centre.
+      const b = el.getBoundingClientRect();
+      const chatEl = document.querySelector('.app > .chat-panel') as HTMLElement;
+      const c = chatEl.getBoundingClientRect();
+      const x = Math.min(b.right - 2, Math.max(b.left + 2, c.left + 4));
+      const y = b.top + Math.min(b.height / 2, 40);
+      const hit = document.elementFromPoint(x, y);
+      return { ok: !!hit && el.contains(hit), x, y, list: [b.left, b.right, b.top, b.bottom], chat: [c.left, c.right], hit: hit?.className, z: getComputedStyle(el).zIndex };
+    });
+    expect(moreHit.ok, `the More list is on top where it overlaps the chat: ${JSON.stringify(moreHit)}`).toBe(true);
+    console.log(`#912 ${width}: chat ${chat.x.toFixed(0)}..${(chat.x + chat.width).toFixed(0)}, tab menu centre ${(menuBox.x + menuBox.width / 2).toFixed(0)}, More list ${listBox.x.toFixed(0)}..${(listBox.x + listBox.width).toFixed(0)}`);
+  });
+}

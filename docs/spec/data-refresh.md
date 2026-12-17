@@ -195,6 +195,8 @@ This is a strict superset of what `handleTaskMetaChanged` does today (patch-only
 
 **The board's folder tabs (#910):** the tab list is derived from `$projects` (which `Sidebar.svelte` keeps current) and the tab counts from the patched `tasks`, so a folder created, renamed, moved, or deleted, and a card moved between folders, update the tabs with no new listener on the board.
 
+**The board's folder rename (#912):** `update_folder` emits no data-changed event (it has no `AppHandle`), so the tab row patches `$projects` itself from `getProjectOrFolder` after the command resolves; a folder created on the row is merged into `$projects` before it is selected, and the backend's `created` event patches the same row later. The card labels' folder names are derived from `$projects`, so they follow a rename at once.
+
 **The board's "Move to..." (#914):** the card menu moves a card with the one `move_note` command and patches the card in place from the command's result (a folder in this project sets `folder_id`; a folder in another project removes the card), with no `loadTasks()`. The `moved` event the command emits arrives afterwards and repeats the same patch, so the echo is idempotent: it neither duplicates a card that was patched nor brings back one that was removed.
 
 **Every other screen, same discipline — one handler, branch on `reason`, never a full reload:**
