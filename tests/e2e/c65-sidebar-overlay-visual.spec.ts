@@ -245,7 +245,7 @@ test('#905b in a 284px box (800px before #905c) "+ New session" is compact and S
  */
 async function setLongLabel(page: import('@playwright/test').Page) {
   await page.locator('[data-testid="ss-trigger"] .ss-name').evaluate((el) => {
-    el.textContent = 'Home \u00b7 Week 50 planning with the whole crew and every follow-up from the review';
+    el.textContent = 'Week 50 planning with the whole crew and every follow-up from the review';
   });
 }
 async function rowFits(page: import('@playwright/test').Page) {
@@ -294,7 +294,7 @@ test('#905b a long label in a narrower box compacts "+ New session" first, then 
   expect(nums[2], 'the narrowest box needed at least the first step').toBeGreaterThanOrEqual(1);
   const sendWord = await page.locator('.composer-row .send-btn .composer-btn-label').boundingBox();
   const newText = await page.locator('[data-testid="ss-new-line"] .ss-new-text').boundingBox();
-  if (nums[2] < 3) expect(sendWord!.width, 'Send keeps its word until the row needs the last step').toBeGreaterThan(1.5);
+  if (nums[2] < 4) expect(sendWord!.width, 'Send keeps its word until the row needs the last step').toBeGreaterThan(1.5);
   expect(newText!.width, '"New session" is the "+" by then').toBeLessThanOrEqual(1.5);
 });
 
@@ -418,4 +418,202 @@ test('#906 Escape closes the list first and the window second, in the real engin
   await expect(page.locator('[data-testid="ns-sheet"]')).toBeVisible();
   await combo.press('Escape');
   await expect(page.locator('[data-testid="ns-sheet"]')).toHaveCount(0);
+});
+
+/**
+ * #1078 (part of #799): a job session open in the composer, in the real
+ * engine. The old row measurement looked only at the row's children, so the
+ * job tag and chevron could paint past the trigger's box onto the crew chip
+ * while the row still "fit". These tests read real boxes: no two children of
+ * the row overlap, and every inner part of the trigger lies inside the
+ * trigger, at wide and narrow widths.
+ *
+ * Seeding: the page's own store modules are imported by URL from the dev
+ * server (the same module instances the app uses) and the open-session record
+ * is set to a job session (`origin: 'schedule'`). The app keeps it as long as
+ * the open thread id matches.
+ */
+const JOB_TITLE = 'Daily digest';
+const LONG_TITLE = 'Week 50 planning with the whole crew and every follow-up from the review';
+
+async function seedOpenSession(
+  page: import('@playwright/test').Page,
+  opts: { title: string; origin: string; projectId?: string },
+) {
+  await page.evaluate(async (o) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    const rec = await load('/src/lib/stores/openSessionRecord.ts');
+    app.activeChatThreadId.set('seeded-session');
+    rec.openSessionRecord.set({
+      id: 'seeded-session', project_id: o.projectId ?? 'workspace', title: o.title, origin: o.origin,
+      agent_id: 'agent-0', crew_agent_ids: null, created_at: '2026-12-01T10:00:00Z', last_active_at: '2026-12-01T10:00:00Z',
+      hidden_at: null, is_active: true,
+    });
+  }, opts);
+  await expect(page.locator('[data-testid="ss-trigger"]')).toContainText(opts.title);
+}
+
+async function openJobSession(page: import('@playwright/test').Page, width: number, title = JOB_TITLE) {
+  await openComposer(page, width);
+  await seedOpenSession(page, { title, origin: 'schedule' });
+  await expect(page.locator('[data-testid="ss-job-cue"]')).toHaveCount(1);
+}
+
+async function setBoxWidth(page: import('@playwright/test').Page, w: number | null) {
+  await page.locator('[data-testid="composer-box"]').evaluate((el, v) => {
+    (el as HTMLElement).style.width = v === null ? '' : `${v}px`;
+  }, w);
+}
+
+/** Overlaps among the row's children and the trigger's inner parts, from real boxes. */
+async function collectOverlaps(page: import('@playwright/test').Page) {
+  return page.locator('[data-testid="composer-row"]').evaluate((row) => {
+    const EPS = 0.5;
+    const items: { id: string; el: Element }[] = [];
+    const walk = (parent: Element) => {
+      for (const child of Array.from(parent.children)) {
+        const st = getComputedStyle(child);
+        if (st.display === 'none' || st.position === 'absolute' || st.position === 'fixed') continue;
+        if (st.display === 'contents') { walk(child); continue; }
+        const r = child.getBoundingClientRect();
+        if (r.width <= 0 && r.height <= 0) continue;
+        items.push({ id: (child as HTMLElement).dataset.testid ?? child.className.toString(), el: child });
+      }
+    };
+    walk(row);
+    const problems: string[] = [];
+    const sorted = items
+      .map((i) => ({ id: i.id, r: i.el.getBoundingClientRect() }))
+      .sort((a, b) => a.r.left - b.r.left);
+    const rowBox = row.getBoundingClientRect();
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].r.right > rowBox.right + EPS) problems.push(`${sorted[i].id} past the row's right edge by ${(sorted[i].r.right - rowBox.right).toFixed(1)}`);
+      if (i > 0 && sorted[i - 1].r.right > sorted[i].r.left + EPS) {
+        problems.push(`${sorted[i - 1].id} overlaps ${sorted[i].id} by ${(sorted[i - 1].r.right - sorted[i].r.left).toFixed(1)}`);
+      }
+    }
+    const trigger = row.querySelector('[data-testid="ss-trigger"]')!;
+    const tb = trigger.getBoundingClientRect();
+    const parts: Record<string, number> = {};
+    for (const part of Array.from(trigger.querySelectorAll('.ss-ring, .ss-name, .ss-group, .ss-job-cue, .ss-chev'))) {
+      const st = getComputedStyle(part);
+      const pr = part.getBoundingClientRect();
+      if (st.display === 'none' || (pr.width <= 0 && pr.height <= 0)) continue;
+      const name = part.getAttribute('class')!.split(' ').find((c) => c.startsWith('ss-'))!;
+      parts[name] = Math.round(pr.right * 10) / 10;
+      if (pr.left < tb.left - EPS || pr.right > tb.right + EPS) {
+        problems.push(`${name} (${pr.left.toFixed(1)} to ${pr.right.toFixed(1)}) outside the trigger (${tb.left.toFixed(1)} to ${tb.right.toFixed(1)})`);
+      }
+    }
+    return { problems, count: sorted.length, level: (row as HTMLElement).dataset.compact ?? '', parts };
+  });
+}
+
+/** What the user can see in the row right now. */
+async function visibleState(page: import('@playwright/test').Page) {
+  return page.locator('[data-testid="composer-row"]').evaluate((row) => {
+    const shown = (sel: string) => {
+      const el = row.querySelector(sel) as HTMLElement | null;
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return getComputedStyle(el).display !== 'none' && r.width > 1.5 && r.height > 1.5;
+    };
+    const name = row.querySelector('[data-testid="ss-trigger"] .ss-name') as HTMLElement;
+    return {
+      level: Number((row as HTMLElement).dataset.compact),
+      group: shown('.ss-group'),
+      tag: shown('.ss-job-cue'),
+      ring: shown('.ss-ring'),
+      newWords: shown('[data-testid="ss-new-line"] .ss-new-text'),
+      crewWords: shown('.ss-crew-label'),
+      sendWord: shown('.send-btn .composer-btn-label'),
+      nameTruncated: name.scrollWidth > name.clientWidth + 1,
+      nameWidth: Math.round(name.getBoundingClientRect().width * 10) / 10,
+    };
+  });
+}
+
+/** The visible state once two reads in a row agree (the row has re-measured). */
+async function settledState(page: import('@playwright/test').Page, message: string) {
+  let prev = '';
+  let cur = '';
+  await expect.poll(async () => { prev = cur; cur = JSON.stringify(await visibleState(page)); return cur === prev; }, { message }).toBe(true);
+  return JSON.parse(cur) as Awaited<ReturnType<typeof visibleState>>;
+}
+
+test('#1078 a job session open: no two controls overlap and the tag stays inside the trigger (800 to 1400 wide, box narrowed to 284)', async ({ page }) => {
+  await openJobSession(page, 1400);
+  await expect(page.locator('[data-testid="ss-job-cue"]'), 'the job tag is visible at the wide width').toBeVisible();
+  const report: string[] = [];
+  const check = async (label: string) => {
+    let last = await collectOverlaps(page);
+    await expect.poll(async () => { last = await collectOverlaps(page); return last.problems; }, { message: label }).toEqual([]);
+    report.push(`${label}: level ${last.level}, ${last.count} items, parts ${JSON.stringify(last.parts)}`);
+    expect(last.count, 'the row has its controls').toBeGreaterThanOrEqual(4);
+  };
+  for (const width of [1400, 1000, 800]) {
+    await page.setViewportSize({ width, height: 900 });
+    await check(`window ${width}`);
+  }
+  await page.setViewportSize({ width: 1400, height: 900 });
+  for (const box of [400, 340, 300, 284]) {
+    await setBoxWidth(page, box);
+    await check(`box ${box}`);
+  }
+  console.log(report.join('\n'));
+});
+
+test('#1078 at 1400 with a job session open nothing is dropped: level 0, the group shows, the words stay', async ({ page }) => {
+  await openJobSession(page, 1400);
+  await expect(page.locator('[data-testid="composer-row"]')).toHaveAttribute('data-compact', '0');
+  const v = await visibleState(page);
+  expect(v.group, 'the group shows').toBe(true);
+  expect(v.tag, 'the job tag shows').toBe(true);
+  expect(v.newWords, '"New session" keeps its words').toBe(true);
+  expect(v.sendWord, 'Send keeps its word').toBe(true);
+  const trigger = page.locator('[data-testid="ss-trigger"]');
+  await expect(trigger).toHaveAttribute('title', `${JOB_TITLE} \u00b7 Home`);
+  await expect(trigger).toHaveAttribute('aria-label', `Switch session. Open: ${JOB_TITLE} \u00b7 Home. Job session`);
+});
+
+test('#1078 stepping the box down: the group goes first, the name truncates only at the last level, the name leads', async ({ page }) => {
+  await openJobSession(page, 1400);
+  const seen: Awaited<ReturnType<typeof visibleState>>[] = [];
+  for (let box = 760; box >= 284; box -= 8) {
+    await setBoxWidth(page, box);
+    const v = await settledState(page, `settled at ${box}`);
+    seen.push(v);
+    if (!v.newWords) expect(v.group, `the group is gone before "New session" loses its words (box ${box})`).toBe(false);
+    if (!v.sendWord) expect(v.newWords, `"New session" is the plus before Send is icon-only (box ${box})`).toBe(false);
+    if (!v.tag) expect(v.sendWord, `Send is icon-only before the tag hides (box ${box})`).toBe(false);
+    if (v.nameTruncated) expect(v.level, `a short name truncates only at level 7 (box ${box})`).toBe(7);
+  }
+  const firstGroupGone = seen.findIndex((v) => !v.group);
+  expect(firstGroupGone, 'the group drops at some width').toBeGreaterThan(0);
+  expect(seen[firstGroupGone].newWords, 'at the first step without the group, "New session" still has its words').toBe(true);
+  expect(seen[firstGroupGone].level).toBe(1);
+  const levels = seen.map((v) => v.level);
+  for (let i = 1; i < levels.length; i++) expect(levels[i], 'never shallower as the box narrows').toBeGreaterThanOrEqual(levels[i - 1]);
+  console.log('levels by box step: ' + levels.join(''));
+});
+
+test('#1078 a title past the 32ch cap truncates at the cap while the other controls keep their words', async ({ page }) => {
+  await openJobSession(page, 1400, LONG_TITLE);
+  const v = await visibleState(page);
+  expect(v.level, 'nothing else was squeezed').toBe(0);
+  expect(v.nameTruncated, 'the long title is cut by an ellipsis').toBe(true);
+  expect(v.newWords).toBe(true);
+  expect(v.sendWord).toBe(true);
+  expect(v.group).toBe(true);
+  const capPx = await page.locator('[data-testid="ss-trigger"] .ss-name').evaluate((el) => {
+    const probe = el.cloneNode(false) as HTMLElement;
+    probe.textContent = '';
+    probe.style.cssText = 'width: 32ch; max-width: none; min-width: 0; flex: none; display: block; position: absolute; visibility: hidden;';
+    el.parentElement!.appendChild(probe);
+    const w = probe.getBoundingClientRect().width;
+    probe.remove();
+    return w;
+  });
+  expect(Math.abs(v.nameWidth - capPx), `name width ${v.nameWidth} is the 32ch cap ${capPx}`).toBeLessThanOrEqual(1);
 });

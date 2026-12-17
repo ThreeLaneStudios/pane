@@ -599,13 +599,14 @@ describe('new session', () => {
     expect(src).toMatch(/\.ss-name \{[^}]*text-overflow: ellipsis/);
   });
 
-  it('the panel also has a + New session button', async () => {
+  it('the list has no second + New session button (#1079); the composer line has the one', async () => {
     const o = item({ id: 'o', title: 'Open' });
     items = [o];
     openIt(o);
     await mount();
     await openPanel();
-    await fireEvent.click(screen.getByTestId('ss-new-panel'));
+    expect(screen.queryByTestId('ss-new-panel')).toBeNull();
+    await fireEvent.click(screen.getByTestId('ss-new-line'));
     await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
   });
 });
@@ -891,7 +892,7 @@ describe('the New session picker lists only agents that can start a session (por
     await mount();
     await openPanel();
     expect(screen.getByTestId('ss-panel')).toBeTruthy();
-    await fireEvent.click(screen.getByTestId('ss-new-panel'));
+    await fireEvent.click(screen.getByTestId('ss-new-line'));
     await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
     expect(screen.queryByTestId('ss-panel')).toBeNull();
   });
@@ -922,5 +923,109 @@ describe('crew chip states beyond one member (ported from the header\'s crew-sta
     const add = await screen.findByTestId('ss-crew-add-btn');
     expect(add.textContent).toContain('Crew');
     expect(screen.queryByTestId('ss-crew-btn')).toBeNull();
+  });
+});
+
+describe('the label leads with the session name (#1078)', () => {
+  it('.ss-name holds the title only and .ss-group follows it, in that order', async () => {
+    const a = item({ id: 'A', title: 'Week 50 planning' });
+    items = [a];
+    openIt(a);
+    await mount();
+    const t = screen.getByTestId('ss-trigger');
+    const name = t.querySelector('.ss-name') as HTMLElement;
+    const group = t.querySelector('.ss-group') as HTMLElement;
+    expect(name.textContent?.trim()).toBe('Week 50 planning');
+    expect(group.textContent).toContain('Home');
+    expect(name.textContent).not.toContain('Home');
+    expect(name.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('a project session shows the project name as the group', async () => {
+    const a = item({ id: 'A', title: 'Launch notes', project_id: 'p1' });
+    items = [a];
+    openIt(a);
+    await mount();
+    const t = screen.getByTestId('ss-trigger');
+    expect(t.querySelector('.ss-name')?.textContent?.trim()).toBe('Launch notes');
+    expect(t.querySelector('.ss-group')?.textContent).toContain('Pane Marketing');
+  });
+
+  it('with no session open the label is still "Choose a session" and has no group', async () => {
+    await mount();
+    const t = screen.getByTestId('ss-trigger');
+    expect(t.querySelector('.ss-name')?.textContent?.trim()).toBe('Choose a session');
+    expect(t.querySelector('.ss-group')).toBeNull();
+  });
+
+  it('the accessible name and the tooltip carry the name and the group', async () => {
+    const a = item({ id: 'A', title: 'Week 50 planning' });
+    items = [a];
+    openIt(a);
+    await mount();
+    const t = screen.getByTestId('ss-trigger');
+    expect(t.getAttribute('aria-label')).toBe('Switch session. Open: Week 50 planning \u00b7 Home');
+    expect(t.getAttribute('title')).toBe('Week 50 planning \u00b7 Home');
+  });
+
+  it('a job session adds "Job session" to the accessible name', async () => {
+    const job = item({ id: 'J', title: 'Daily digest', origin: 'schedule', project_id: 'p1' });
+    items = [];
+    openIt(job);
+    await mount();
+    const t = screen.getByTestId('ss-trigger');
+    expect(t.getAttribute('aria-label')).toBe('Switch session. Open: Daily digest \u00b7 Pane Marketing. Job session');
+    expect(t.getAttribute('title')).toBe('Daily digest \u00b7 Pane Marketing');
+  });
+
+  it('an ordinary session does not say "Job session" in its accessible name', async () => {
+    const a = item({ id: 'A', title: 'Plain' });
+    items = [a];
+    openIt(a);
+    await mount();
+    expect(screen.getByTestId('ss-trigger').getAttribute('aria-label')).not.toMatch(/Job session/);
+  });
+
+  it('the name is capped at 32ch in one place', () => {
+    const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
+    expect(src.match(/32ch/g)?.length).toBe(1);
+    expect(src).toMatch(/\.ss-name \{[^}]*max-width: 32ch/);
+  });
+});
+
+describe('the list has one New session button (#1079)', () => {
+  it('with the list open, ss-new-panel is absent and exactly one New session button exists', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await openPanel();
+    expect(screen.queryByTestId('ss-new-panel')).toBeNull();
+    expect(screen.getAllByRole('button', { name: /New session/ }).length).toBe(1);
+    expect(screen.getByText('SESSIONS')).toBeTruthy();
+  });
+
+  it('the button left in the composer line closes the list and opens the New session window', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await openPanel();
+    await fireEvent.click(screen.getByTestId('ss-new-line'));
+    await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+    expect(screen.queryByTestId('ss-panel')).toBeNull();
+  });
+});
+
+describe('every shrink level is a live rule in the compiled stylesheet (#1078)', () => {
+  it('SessionSwitcher.svelte keeps a live data-compact rule for levels 1 to 7 where it owns them', async () => {
+    const { compile } = await import('svelte/compiler');
+    const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
+    const css = compile(src, { filename: 'SessionSwitcher.svelte', css: 'external' }).css?.code ?? '';
+    const live = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const level of [1, 2, 3, 5, 6, 7]) {
+      expect(live, `level ${level} has a live rule`).toMatch(new RegExp(`data-compact=["']${level}["']`));
+    }
+    expect(css).not.toMatch(/\(unused\)[^\n]*data-compact/);
   });
 });
