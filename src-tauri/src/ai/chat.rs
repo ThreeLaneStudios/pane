@@ -17144,13 +17144,13 @@ pub fn list_sessions(
     // 9-column SELECTs) — see that constant's doc comment for why.
     let query = if include_hidden {
         format!(
-            "SELECT {} FROM chat_sessions WHERE project_id = ?1 AND origin NOT IN ('spawn', 'schedule') ORDER BY last_active_at DESC",
-            SESSION_SELECT_COLUMNS
+            "SELECT {} FROM chat_sessions WHERE project_id = ?1 AND {} ORDER BY last_active_at DESC",
+            SESSION_SELECT_COLUMNS, SURFACE_ORIGIN_FILTER
         )
     } else {
         format!(
-            "SELECT {} FROM chat_sessions WHERE project_id = ?1 AND hidden_at IS NULL AND origin NOT IN ('spawn', 'schedule') ORDER BY last_active_at DESC",
-            SESSION_SELECT_COLUMNS
+            "SELECT {} FROM chat_sessions WHERE project_id = ?1 AND hidden_at IS NULL AND {} ORDER BY last_active_at DESC",
+            SESSION_SELECT_COLUMNS, SURFACE_ORIGIN_FILTER
         )
     };
 
@@ -17314,6 +17314,30 @@ pub fn switch_session(session_id: String, db: State<'_, DbState>) -> Result<Sess
 }
 
 
+/// The one origin rule for "can this session be a surface's active or next
+/// session" (#1080): job sessions (spawn, schedule) never are (§36.11).
+pub(crate) const SURFACE_ORIGIN_FILTER: &str = "origin NOT IN ('spawn', 'schedule')";
+
+/// The most-recent visible, non-job session of a surface: the one place that
+/// decides which session becomes active next (#1080). Sessions with no
+/// messages are not skipped.
+pub(crate) fn next_surface_session_id(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        &format!(
+            "SELECT id FROM chat_sessions WHERE project_id = ?1 AND hidden_at IS NULL AND {} \
+             ORDER BY last_active_at DESC LIMIT 1",
+            SURFACE_ORIGIN_FILTER
+        ),
+        rusqlite::params![project_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("next_surface_session_id query: {}", e))
+}
+
 /// Hide a session (§30.2.5). Sets hidden_at=datetime('now').
 /// If hiding the active session, promotes the most-recent visible session for that surface.
 /// If no visible session exists, creates a new one so the surface is never left without an active session.
@@ -17356,15 +17380,13 @@ pub(crate) fn hide_session_in_conn(conn: &rusqlite::Connection, session_id: &str
 
     if was_active {
         // Find the most-recent visible session for this surface (excluding the one we just hid)
-        let next_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM chat_sessions WHERE project_id = ?1 AND hidden_at IS NULL \
-                 ORDER BY last_active_at DESC LIMIT 1",
-                rusqlite::params![&project_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("hide_session next-visible query: {}", e))?;
+        let next_id: Option<String> = match next_surface_session_id(conn, &project_id) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", []);
+                return Err(format!("hide_session next-visible: {}", e));
+            }
+        };
 
         match next_id {
             Some(next) => {
@@ -17496,7 +17518,10 @@ pub(crate) fn get_or_create_active_session_id(
     // Try to find the existing active session
     let existing: Option<String> = conn
         .query_row(
-            "SELECT id FROM chat_sessions WHERE project_id = ?1 AND is_active = 1",
+            &format!(
+                "SELECT id FROM chat_sessions WHERE project_id = ?1 AND is_active = 1 AND {}",
+                SURFACE_ORIGIN_FILTER
+            ),
             rusqlite::params![project_id],
             |row| row.get(0),
         )
@@ -17505,6 +17530,24 @@ pub(crate) fn get_or_create_active_session_id(
 
     if let Some(id) = existing {
         return Ok(id);
+    }
+
+    // #1080: a stale active job row (spawn or schedule) is ignored here. Prefer
+    // an existing normal session; `demote_and_promote` clears the stale flag.
+    if let Some(next) = next_surface_session_id(conn, project_id)? {
+        conn.execute("BEGIN", [])
+            .map_err(|e| format!("get_or_create_active_session_id BEGIN: {}", e))?;
+        if let Err(e) = demote_and_promote(conn, project_id, &next) {
+            let _ = conn.execute("ROLLBACK", []);
+            return Err(e);
+        }
+        conn.execute("COMMIT", [])
+            .map_err(|e| format!("get_or_create_active_session_id COMMIT: {}", e))?;
+        eprintln!(
+            "[get_or_create_active_session_id] Promoted existing session id={} for surface={} (no active non-job session)",
+            next, project_id
+        );
+        return Ok(next);
     }
 
     // No active session — create one (lazy safety net).
