@@ -25310,3 +25310,75 @@ mod tests_907_remove_old_nav_tools {
         }
     }
 }
+
+/// #909 (Fixes #1088, #1093; Part of #799): agent navigation lands on the
+/// board and the note view. Red-first tests for the tool text and the
+/// action shapes.
+#[cfg(test)]
+mod tests_909_navigation_text {
+    use super::*;
+
+    fn tool(name: &str) -> ToolDef {
+        get_pane_tools_for_runtime("anthropic", false, true, false)
+            .into_iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("{} must be registered", name))
+    }
+
+    #[test]
+    fn show_view_schema_has_no_tab_and_enum_is_kanban_settings_project_config() {
+        let def = tool("show_view");
+        let props = def.parameters["properties"].as_object().expect("properties");
+        assert!(!props.contains_key("tab"), "show_view must not declare 'tab': {:?}", props.keys().collect::<Vec<_>>());
+        let names: std::collections::BTreeSet<&str> = props.keys().map(|k| k.as_str()).collect();
+        assert_eq!(names, std::collections::BTreeSet::from(["view", "project_id"]), "no new parameter of any kind");
+        let enum_vals: Vec<&str> = def.parameters["properties"]["view"]["enum"]
+            .as_array()
+            .expect("enum")
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(enum_vals, vec!["kanban", "settings", "project_config"]);
+    }
+
+    #[test]
+    fn no_navigation_tool_description_says_dashboard_or_notes_browser() {
+        for name in ["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash"] {
+            let def = tool(name);
+            let text = serde_json::to_string(&serde_json::json!({"d": def.description, "p": def.parameters})).unwrap().to_lowercase();
+            assert!(!text.contains("dashboard"), "{} mentions the dashboard: {}", name, text);
+            assert!(!text.contains("notes browser") && !text.contains("notes_browser"), "{} mentions the notes browser: {}", name, text);
+            assert!(!text.contains("the desk's project") && !text.contains("home's project"), "{}: {}", name, text);
+        }
+        for name in ["navigate", "show_view"] {
+            assert!(tool(name).description.contains("board"), "{} description must say board", name);
+        }
+        let home = tool("navigate_home").description;
+        assert!(home.contains("nothing on the Desk"), "navigate_home must say what Home is: {}", home);
+    }
+
+    #[test]
+    fn bare_project_navigate_action_is_the_board() {
+        let action = build_bare_project_navigate_action("proj-1", "Alpha");
+        assert_eq!(action["view"], "kanban", "{:?}", action);
+        assert_eq!(action["project_id"], "proj-1");
+        assert_eq!(action["project_name"], "Alpha");
+    }
+
+    #[test]
+    fn show_view_kanban_builds_board_action_and_notes_browser_is_rejected() {
+        let board = build_show_view_navigate_action("kanban", "all", "proj-1", None);
+        assert_eq!(board["view"], "kanban", "{:?}", board);
+        assert_eq!(board["project_id"], "proj-1");
+        assert!(board.get("error").is_none(), "{:?}", board);
+        assert!(board.get("tab").is_none(), "no tab key: {:?}", board);
+        let old = build_show_view_navigate_action("notes_browser", "all", "proj-1", None);
+        assert!(old.get("error").is_some(), "notes_browser must be rejected visibly: {:?}", old);
+        assert!(old.get("view").is_none(), "{:?}", old);
+    }
+
+    #[test]
+    fn show_view_screens_constant_is_board_settings_project_config() {
+        assert_eq!(SHOW_VIEW_SCREENS, ["kanban", "settings", "project_config"]);
+    }
+}

@@ -167,4 +167,35 @@ describe('decideNavigationAction — #3036 PR2', () => {
       }
     });
   });
+
+  describe('#909 — agent navigation lands on the board', () => {
+    it('a bare project id opens that project on the board (kanban)', () => {
+      expect(decideNavigationAction({ project_id: 'proj-123' })).toEqual({
+        kind: 'open_project',
+        projectId: 'proj-123',
+        view: 'kanban',
+      });
+    });
+
+    it('show_view\'s board payload (view kanban plus a project) opens the board', () => {
+      expect(decideNavigationAction({ view: 'kanban', project_id: 'proj-123' })).toEqual({
+        kind: 'open_project',
+        projectId: 'proj-123',
+        view: 'kanban',
+      });
+    });
+
+    it('kanban with no project is a visible error, never a blank board', () => {
+      const decision = decideNavigationAction({ view: 'kanban' });
+      expect(decision.kind).toBe('error');
+      expect((decision as any).message).toMatch(/project/i);
+    });
+
+    it('set_filter is no longer a decision: it is an unrecognized view', () => {
+      expect(decideNavigationAction({ view: 'set_filter', tab: 'tasks' })).toEqual({
+        kind: 'error',
+        message: 'Navigation failed: "set_filter" is not a recognized view.',
+      });
+    });
+  });
 });

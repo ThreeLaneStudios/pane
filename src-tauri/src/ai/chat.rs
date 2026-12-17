@@ -25932,21 +25932,163 @@ mod tests_898_desk_context {
         out
     }
 
-    /// (j, chat.rs half) `deskProjectId` is read only inside the one helper,
-    /// and the helper is called.
+    /// The shipped-source rules for the Desk key (#909 amends #898's guard `j`).
+    /// It may be read in exactly two named functions: `desk_project_context`
+    /// (context) and `desk_project_for_navigation` (which board `show_view`
+    /// opens in a Home session). Returns one line per broken rule; empty is clean.
+    fn desk_key_reader_violations(shipped: &str) -> Vec<String> {
+        let key = "deskProjectId";
+        let mut out = Vec::new();
+        let span = |sig: &str| -> Option<(usize, usize)> {
+            let start = shipped.find(sig)?;
+            let end = start + shipped[start..].find("\n}\n")?;
+            Some((start, end))
+        };
+        let context_span = span("fn desk_project_context(");
+        let nav_span = span("fn desk_project_for_navigation(");
+        let mut inside = 0;
+        match context_span {
+            None => out.push("fn desk_project_context( is missing".to_string()),
+            Some((s, e)) => {
+                let n = shipped[s..e].matches(key).count();
+                if n < 1 {
+                    out.push("desk_project_context must read the key".to_string());
+                }
+                inside += n;
+            }
+        }
+        match nav_span {
+            None => out.push("fn desk_project_for_navigation( is missing".to_string()),
+            Some((s, e)) => {
+                let n = shipped[s..e].matches(key).count();
+                if n != 1 {
+                    out.push(format!("desk_project_for_navigation must read the key exactly once, found {}", n));
+                }
+                inside += n;
+            }
+        }
+        let total = shipped.matches(key).count();
+        if total != inside {
+            out.push(format!("the key appears {} times, {} of them inside the two helpers", total, inside));
+        }
+        let ctx_calls = shipped.matches("desk_project_context(").count();
+        if ctx_calls != 2 {
+            out.push(format!("desk_project_context( appears {} times, expected 2", ctx_calls));
+        }
+        let nav_calls = shipped.matches("desk_project_for_navigation(").count();
+        if nav_calls != 2 {
+            out.push(format!("desk_project_for_navigation( appears {} times, expected 2", nav_calls));
+        }
+        let branch = shipped.find("if tool_call.name == \"show_view\"");
+        let branch_end = branch.and_then(|b| shipped[b..].find("[AI-TOOL] Processing tool:").map(|e| b + e));
+        match (branch, branch_end) {
+            (Some(b), Some(e)) => {
+                let def = nav_span.map(|(s, _)| s + "fn ".len());
+                let mut from = 0;
+                while let Some(at) = shipped[from..].find("desk_project_for_navigation(") {
+                    let pos = from + at;
+                    from = pos + 1;
+                    if Some(pos) == def {
+                        continue;
+                    }
+                    if pos < b || pos > e {
+                        out.push("the one call of desk_project_for_navigation( must be inside the show_view branch".to_string());
+                    }
+                }
+            }
+            _ => out.push("the show_view branch markers were not found".to_string()),
+        }
+        out
+    }
+
+    /// (j, chat.rs half) the Desk key is read only inside the two named helpers,
+    /// each with its exact count, and the navigation helper has one call site.
     #[test]
-    fn j_desk_key_is_read_only_inside_the_helper() {
+    fn j_desk_key_is_read_only_inside_the_two_named_helpers() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai/chat.rs");
         let shipped = non_test_source(&std::fs::read_to_string(path).expect("read chat.rs"));
-        let sig = "fn desk_project_context(";
-        let start = shipped.find(sig).expect("the helper desk_project_context must exist");
-        let end = start + shipped[start..].find("\n}\n").expect("helper end");
-        let key = "deskProjectId";
-        let total = shipped.matches(key).count();
-        let inside = shipped[start..end].matches(key).count();
-        assert!(inside >= 1, "the helper must read the key");
-        assert_eq!(total, inside, "deskProjectId may appear only inside the helper");
-        assert_eq!(shipped.matches("desk_project_context(").count(), 2, "one definition, one call");
+        let violations = desk_key_reader_violations(&shipped);
+        assert!(violations.is_empty(), "{:?}", violations);
+    }
+
+    const CLEAN_SOURCE: &str = "fn desk_project_context(c: &V) {\n    c.get(\"deskProjectId\");\n}\n\nfn desk_project_for_navigation(c: &V) {\n    c.get(\"deskProjectId\");\n}\n\nfn run() {\n    desk_project_context(c);\n    if tool_call.name == \"show_view\" {\n        desk_project_for_navigation(c);\n    }\n    eprintln!(\"[AI-TOOL] Processing tool:\");\n}\n";
+
+    #[test]
+    fn the_scan_accepts_the_two_helpers_and_one_call_in_the_show_view_branch() {
+        assert_eq!(desk_key_reader_violations(CLEAN_SOURCE), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_scan_reports_a_third_reader_of_the_key() {
+        let src = format!("{}\nfn sneaky(c: &V) {{\n    c.get(\"deskProjectId\");\n}}\n", CLEAN_SOURCE);
+        let v = desk_key_reader_violations(&src);
+        assert!(v.iter().any(|l| l.contains("3 times")), "{:?}", v);
+        let in_comment = format!("// deskProjectId\n{}", CLEAN_SOURCE);
+        assert!(!desk_key_reader_violations(&in_comment).is_empty(), "a comment naming the key is a reader too");
+    }
+
+    #[test]
+    fn the_scan_reports_a_second_call_site_outside_the_show_view_branch() {
+        let src = CLEAN_SOURCE.replace("    desk_project_context(c);\n", "    desk_project_context(c);\n    desk_project_for_navigation(c);\n");
+        let v = desk_key_reader_violations(&src);
+        assert!(v.iter().any(|l| l.contains("expected 2")), "{:?}", v);
+        assert!(v.iter().any(|l| l.contains("inside the show_view branch")), "{:?}", v);
+    }
+
+    /// (k) A Home session gets the id of a real top-level project, trimmed; every
+    /// other value gets nothing.
+    #[test]
+    #[serial(pane_test_root)]
+    fn desk_project_for_navigation_returns_the_looked_up_id_and_trims() {
+        let f = fixture();
+        let ctx = |v: serde_json::Value| serde_json::json!({ "deskProjectId": v });
+        assert_eq!(desk_project_for_navigation(&f.conn, &ctx(serde_json::json!("proj-a"))), Some("proj-a".to_string()));
+        assert_eq!(desk_project_for_navigation(&f.conn, &ctx(serde_json::json!("  proj-a\n"))), Some("proj-a".to_string()));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn desk_project_for_navigation_rejects_forged_unknown_nested_and_system_ids() {
+        let f = fixture();
+        insert_project(&f.conn, "proj-nested", "Nested", "", Some("proj-a"), 0);
+        insert_project(&f.conn, "proj-sys", "Sys", "", None, 1);
+        // The valid case first, so a helper that always answers None cannot pass.
+        assert_eq!(
+            desk_project_for_navigation(&f.conn, &serde_json::json!({ "deskProjectId": "proj-b" })),
+            Some("proj-b".to_string())
+        );
+        for bad in [
+            serde_json::json!("proj-nested"),
+            serde_json::json!("proj-sys"),
+            serde_json::json!("no-such-project"),
+            serde_json::json!("proj-a' OR '1'='1"),
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(42),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(desk_project_for_navigation(&f.conn, &serde_json::json!({ "deskProjectId": bad.clone() })), None, "{:?}", bad);
+        }
+        assert_eq!(desk_project_for_navigation(&f.conn, &serde_json::json!({ "currentView": "home" })), None, "missing key");
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn desk_project_for_navigation_returns_none_for_a_workshop_session() {
+        let f = fixture();
+        f.conn
+            .execute(
+                "INSERT INTO notes (id, project_id, title, file_path, body) VALUES ('w-note', '__workshop__', 'W', 'w', 'x')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            desk_project_for_navigation(&f.conn, &serde_json::json!({ "deskProjectId": "proj-a" })),
+            Some("proj-a".to_string()),
+            "sanity: the same key resolves outside a workshop"
+        );
+        let ctx = serde_json::json!({ "noteId": "w-note", "deskProjectId": "proj-a" });
+        assert_eq!(desk_project_for_navigation(&f.conn, &ctx), None);
     }
 
     const GOLDEN_HOME: &str = "Current view: home\n\nAll projects: Alpha (2 notes), Beta (2 notes), Gamma (0 notes)\n\n### Your Projects\nUse read_project_memory to get full details about any project.\n- Alpha \u{2014} ALPHA_MEMORY_FIRST\n- Beta \u{2014} BETA_MEMORY_FIRST\n- Gamma\n";
@@ -26352,5 +26494,459 @@ mod tests_907_nav_tools {
         for n in NAV_TOOLS {
             assert!(registered.iter().any(|r| r == n), "{} is in NAV_TOOLS but not registered", n);
         }
+    }
+}
+
+/// #909 (Fixes #1088, #1093; Part of #799): agent navigation lands on the
+/// board and the note view. The loop-level tests drive the real
+/// `run_agent_loop` against a mock provider, because the #1088 bug and the
+/// #1093 emit live in the loop, not in a helper.
+#[cfg(test)]
+mod tests_909_agent_navigation {
+    use super::*;
+    use serial_test::serial;
+    use tauri::Listener;
+
+    fn msg(text: &str) -> ChatMessage {
+        ChatMessage {
+            role: "user".to_string(),
+            content: text.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: None,
+        }
+    }
+
+    /// One provider reply carrying every named tool call, in order.
+    fn calls_body(calls: &[(&str, &str)]) -> String {
+        let items: Vec<String> = calls
+            .iter()
+            .map(|(name, args)| format!(r#"{{"function":{{"name":"{}","arguments":{}}}}}"#, name, args))
+            .collect();
+        format!(
+            r#"{{"model":"test-model","message":{{"role":"assistant","content":"","tool_calls":[{}]}},"done":true}}
+"#,
+            items.join(",")
+        )
+    }
+
+    fn plain_body() -> String {
+        "{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}\n".to_string()
+    }
+
+    struct Fixture {
+        db: DbState,
+        _root: tempfile::TempDir,
+    }
+
+    fn fixture() -> Fixture {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", root.path());
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("migrations");
+        Fixture { db: DbState::new(conn), _root: root }
+    }
+
+    fn seed_project(db: &DbState, id: &str, name: &str) {
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (id, name, description, parent_id, is_system) VALUES (?1, ?2, '', NULL, 0)",
+                rusqlite::params![id, name],
+            )
+            .expect("seed project");
+    }
+
+    struct Out {
+        /// Every `ai-stream-chunk` payload that carried a non-null `navigate`.
+        navigates: Vec<serde_json::Value>,
+        pane_navigate_emits: u64,
+        /// The last request body the provider saw: it carries every tool result.
+        last_request: String,
+    }
+
+    async fn run(replies: Vec<String>, context: Option<serde_json::Value>, db: &DbState) -> Out {
+        let call_count = Arc::new(AtomicU64::new(0));
+        let for_mock = call_count.clone();
+        let total = replies.len();
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies_for_mock = bodies.clone();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .match_request(move |request| {
+                bodies_for_mock.lock().unwrap().push(request.utf8_lossy_body().unwrap_or_default().into_owned());
+                true
+            })
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| {
+                let n = for_mock.fetch_add(1, Ordering::SeqCst) as usize;
+                if n < replies.len() {
+                    w.write_all(replies[n].as_bytes())
+                } else {
+                    w.write_all(plain_body().as_bytes())
+                }
+            })
+            .expect(total + 1)
+            .create_async()
+            .await;
+
+        let app = tauri::test::mock_app();
+        let endpoint = server.url();
+        let navigates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let for_stream = navigates.clone();
+        app.listen("ai-stream-chunk", move |event| {
+            let payload: serde_json::Value = serde_json::from_str(event.payload()).expect("valid JSON");
+            if let Some(n) = payload.get("navigate").filter(|v| !v.is_null()) {
+                for_stream.lock().unwrap().push(n.clone());
+            }
+        });
+        let emits = Arc::new(AtomicU64::new(0));
+        let for_emit = emits.clone();
+        app.listen("pane-navigate", move |_| {
+            for_emit.fetch_add(1, Ordering::SeqCst);
+        });
+        let offered: std::collections::HashSet<String> =
+            crate::ai::tools::get_pane_tools_for_runtime("ollama", false, true, false)
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+        let inputs = AgentLoopInputs {
+            app_handle: app.handle().clone(),
+            sid: "test-909".to_string(),
+            db_clone: DbState(db.0.clone()),
+            context_clone: context,
+            provider_for_streaming: AiProvider::Ollama { endpoint: endpoint.clone() },
+            has_override: false,
+            primary_provider: AiProvider::Ollama { endpoint },
+            model: "test-model".to_string(),
+            api_key: String::new(),
+            openclaw_base_url: None,
+            thread_id: "test-909-thread".to_string(),
+            is_compaction: false,
+            dispatch_runtime_ref: None,
+            dispatch_runtime_type: "ollama".to_string(),
+            dispatch_agent_id_for_writeback: "test-agent".to_string(),
+            dispatch_agent_id_for_done: "test-agent".to_string(),
+            dispatch_agent_name_for_done: Some("Test Agent".to_string()),
+            offered_tool_names: offered,
+            max_tool_iterations: 20,
+            idle_timeout_seconds: 300,
+            full_messages: vec![msg("go")],
+            tools: vec![],
+            own_turn_session_id: "test-session-909".to_string(),
+            own_turn_is_openclaw: false,
+            turn_origin: TurnOrigin::User,
+            continue_policy: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        run_agent_loop(inputs).await;
+        mock.assert_async().await;
+        let last_request = bodies.lock().unwrap().last().cloned().unwrap_or_default();
+        let navigates = navigates.lock().unwrap().clone();
+        Out { navigates, pane_navigate_emits: emits.load(Ordering::SeqCst), last_request }
+    }
+
+    // ---- #1088: navigate after create_note ----
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_after_create_note_for_same_note_says_already_opening() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(
+            vec![calls_body(&[
+                ("create_note", r#"{"title":"Plan One","project_id":"p-1"}"#),
+                ("navigate", r#"{"note_id":"Plan One"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert!(out.last_request.contains("Already opening 'Plan One'."), "navigate result missing: {}", out.last_request);
+        assert!(!out.last_request.contains("Could not resolve"), "the false fallback must be gone: {}", out.last_request);
+        assert_eq!(out.navigates.len(), 1, "one view opens: {:?}", out.navigates);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_to_a_different_target_while_one_is_pending_is_truthful() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        let out = run(
+            vec![calls_body(&[
+                ("create_note", r#"{"title":"Plan Two","project_id":"p-1"}"#),
+                ("navigate", r#"{"project_id":"p-2"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert!(out.last_request.contains("Only one view opens per reply"), "truthful answer missing: {}", out.last_request);
+        assert!(!out.last_request.contains("Could not resolve"), "{}", out.last_request);
+        assert!(!out.last_request.contains("Already opening 'Beta'"), "must not claim Beta is opening: {}", out.last_request);
+        assert_eq!(out.navigates.len(), 1);
+        assert!(out.navigates[0].get("note_id").is_some(), "the first view wins: {:?}", out.navigates);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_that_resolves_nothing_keeps_the_fallback() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("navigate", "{}")])], None, &f.db).await;
+        assert!(out.last_request.contains("Could not resolve a navigation target"), "{}", out.last_request);
+        assert_eq!(out.navigates.len(), 0, "{:?}", out.navigates);
+    }
+
+    // ---- #1093: one path for the page tools ----
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn page_tool_user_turn_emits_no_pane_navigate_and_one_done_navigate() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("navigate_home", "{}")])], None, &f.db).await;
+        assert_eq!(out.pane_navigate_emits, 0, "the done event is the only path");
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        assert_eq!(out.navigates[0]["view"], "home");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn page_tool_action_has_no_tab_key() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("navigate_all_tasks", "{}")])], None, &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        assert_eq!(out.navigates[0]["view"], "all_tasks");
+        assert!(out.navigates[0].get("tab").is_none(), "no dead tab key: {:?}", out.navigates[0]);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_trash_result_says_trash() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("navigate_trash", "{}")])], None, &f.db).await;
+        assert!(out.last_request.contains("Navigated to Trash"), "{}", out.last_request);
+        assert!(!out.last_request.contains("Navigated to view"), "{}", out.last_request);
+    }
+
+    // ---- the board and the note ----
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn bare_project_navigate_opens_the_board() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        // A note must exist: an empty note_id used to match any note by title.
+        f.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, project_id, file_path, status, updated_at) VALUES ('n-any', 'Any Note', '', 'p-1', '', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        let out = run(vec![calls_body(&[("navigate", r#"{"project_id":"Alpha"}"#)])], None, &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        assert_eq!(out.navigates[0]["view"], "kanban", "{:?}", out.navigates[0]);
+        assert_eq!(out.navigates[0]["project_id"], "p-1");
+        assert!(out.navigates[0].get("note_id").is_none(), "a bare project is not a note: {:?}", out.navigates[0]);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn create_sheet_opens_like_create_note() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(vec![calls_body(&[("create_sheet", r#"{"project_id":"p-1","title":"Budget Sheet"}"#)])], None, &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "a created sheet opens: {:?} / {}", out.navigates, out.last_request);
+        assert!(out.navigates[0]["note_id"].as_str().map_or(false, |s| !s.is_empty()), "{:?}", out.navigates[0]);
+        assert_eq!(out.navigates[0]["project_id"], "p-1");
+    }
+
+    // ---- show_view ----
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_with_no_view_opens_the_board_of_the_named_project() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(vec![calls_body(&[("show_view", r#"{"project_id":"Alpha"}"#)])], None, &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        assert_eq!(out.navigates[0]["view"], "kanban");
+        assert_eq!(out.navigates[0]["project_id"], "p-1");
+        assert!(out.navigates[0].get("tab").is_none());
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_in_a_home_session_with_no_project_open_on_the_desk_needs_a_project_named() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(vec![calls_body(&[("show_view", "{}")])], Some(serde_json::json!({ "currentView": "all_tasks" })), &f.db).await;
+        assert_eq!(out.navigates.len(), 0, "no navigation, no blank board: {:?}", out.navigates);
+        assert!(out.last_request.contains("needs a project named"), "{}", out.last_request);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_in_a_home_session_opens_the_project_open_on_the_desk() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(vec![calls_body(&[("show_view", "{}")])], Some(serde_json::json!({ "deskProjectId": "p-1" })), &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?} / {}", out.navigates, out.last_request);
+        assert_eq!(out.navigates[0]["view"], "kanban");
+        assert_eq!(out.navigates[0]["project_id"], "p-1");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_with_an_invalid_desk_value_needs_a_project_named_and_navigates_nowhere() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(vec![calls_body(&[("show_view", "{}")])], Some(serde_json::json!({ "deskProjectId": "forged-id" })), &f.db).await;
+        assert_eq!(out.navigates.len(), 0, "{:?}", out.navigates);
+        assert!(out.last_request.contains("needs a project named"), "{}", out.last_request);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_in_a_project_session_ignores_the_desk_value_end_to_end() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        let ctx = serde_json::json!({ "projectId": "p-1", "deskProjectId": "p-2" });
+        let out = run(vec![calls_body(&[("show_view", "{}")])], Some(ctx), &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        assert_eq!(out.navigates[0]["project_id"], "p-1");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_notes_browser_is_rejected_visibly() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("show_view", r#"{"view":"notes_browser"}"#)])], None, &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        assert!(out.navigates[0].get("error").is_some(), "{:?}", out.navigates[0]);
+        assert!(out.last_request.contains("show_view failed"), "{}", out.last_request);
+    }
+
+    // ---- pure helpers ----
+
+    #[test]
+    fn show_view_project_resolution_order() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let desk = || {
+            calls.set(calls.get() + 1);
+            Some("desk".to_string())
+        };
+        assert_eq!(resolve_show_view_project(Some("param"), Some("session"), desk), Ok("param".to_string()));
+        assert_eq!(calls.get(), 0, "a named project never reads the Desk");
+        let desk = || {
+            calls.set(calls.get() + 1);
+            Some("desk".to_string())
+        };
+        assert_eq!(resolve_show_view_project(None, Some("session"), desk), Ok("session".to_string()));
+        assert_eq!(calls.get(), 0, "a project session never reads the Desk");
+        let desk = || {
+            calls.set(calls.get() + 1);
+            Some("desk".to_string())
+        };
+        assert_eq!(resolve_show_view_project(Some(""), None, desk), Ok("desk".to_string()));
+        assert_eq!(calls.get(), 1, "an empty parameter counts as absent");
+        assert_eq!(resolve_show_view_project(None, Some("  "), || Some("desk".to_string())), Ok("desk".to_string()));
+        assert_eq!(resolve_show_view_project(None, None, || None), Err(ShowViewNeedsProject));
+    }
+
+    #[test]
+    fn show_view_in_a_project_session_ignores_the_desk_value() {
+        use std::cell::Cell;
+        let reads = Cell::new(0);
+        let got = resolve_show_view_project(None, Some("proj-a"), || {
+            reads.set(reads.get() + 1);
+            Some("proj-b".to_string())
+        });
+        assert_eq!(got, Ok("proj-a".to_string()));
+        assert_eq!(reads.get(), 0, "the Desk key was read for a project session");
+    }
+
+    #[test]
+    fn show_view_in_a_home_session_uses_the_project_open_on_the_desk() {
+        assert_eq!(resolve_show_view_project(None, None, || Some("proj-b".to_string())), Ok("proj-b".to_string()));
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn created_item_navigate_action_covers_note_and_sheet() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        f.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, project_id, file_path, status, updated_at) VALUES ('n-1', 'N One', '', 'p-1', '', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        let conn = f.db.0.lock().unwrap();
+        let note = created_item_navigate_action(&conn, "create_note", "Created note 'N One' (id: n-1)").unwrap_or(serde_json::Value::Null);
+        assert_eq!(note["note_id"], "n-1");
+        assert_eq!(note["project_id"], "p-1");
+        assert_eq!(note["project_name"], "Alpha");
+        let sheet = created_item_navigate_action(&conn, "create_sheet", r#"{"note_id":"n-1","title":"N One"}"#).unwrap_or(serde_json::Value::Null);
+        assert_eq!(sheet["note_id"], "n-1");
+        assert_eq!(sheet["project_id"], "p-1");
+        assert!(created_item_navigate_action(&conn, "create_sheet", "not json").is_none());
+        assert!(created_item_navigate_action(&conn, "create_note", "Created nothing").is_none());
+        assert!(created_item_navigate_action(&conn, "edit_note", "Created note 'N One' (id: n-1)").is_none());
+        let unknown = created_item_navigate_action(&conn, "create_note", "Created note 'X' (id: gone)").unwrap_or(serde_json::Value::Null);
+        assert_eq!(unknown, serde_json::json!({ "note_id": "gone" }));
+    }
+
+    #[test]
+    fn navigate_pending_reply_distinguishes_same_and_different_targets() {
+        let note = serde_json::json!({ "note_id": "n-1", "project_id": "p-1" });
+        let same = navigate_pending_reply(&note, Some("n-1"), None, "Plan");
+        assert_eq!(same, "Already opening 'Plan'.");
+        let other_note = navigate_pending_reply(&note, Some("n-2"), None, "Other");
+        assert!(other_note.contains("Only one view opens per reply"), "{}", other_note);
+        let project_pending = serde_json::json!({ "view": "kanban", "project_id": "p-1", "project_name": "Alpha" });
+        assert_eq!(navigate_pending_reply(&project_pending, None, Some("p-1"), "Alpha"), "Already opening 'Alpha'.");
+        let other_project = navigate_pending_reply(&project_pending, None, Some("p-2"), "Beta");
+        assert!(other_project.contains("Only one view opens per reply"), "{}", other_project);
+        let wrong_kind = navigate_pending_reply(&note, None, Some("p-1"), "Alpha");
+        assert!(wrong_kind.contains("Only one view opens per reply"), "a note is pending, not the board: {}", wrong_kind);
+    }
+
+    // ---- the rules text ----
+
+    fn rules_head() -> String {
+        let tools = crate::ai::tools::get_pane_tools_for_runtime("anthropic", false, true, false);
+        let system = build_messages_with_context_for_runtime(
+            "You are an AI partner embedded in a notes and project management app called Pane.",
+            &[],
+            "",
+            false,
+            &tools,
+            "anthropic",
+        )
+        .into_iter()
+        .find(|m| m.role == "system")
+        .expect("system message")
+        .content;
+        let start = system.find("ABSOLUTE RULES").expect("rules start");
+        let end = system.find("## Available Tools").expect("tools header");
+        system[start..end].to_string()
+    }
+
+    #[test]
+    fn rules_do_not_name_a_show_view_tab_and_say_creation_opens_the_note() {
+        let rules = rules_head();
+        assert!(rules.contains("8. LIST vs SHOW (CRITICAL):"), "the heading stays");
+        assert!(!rules.contains("tab="), "no rule may name a tab: {}", rules);
+        assert!(!rules.contains("show_view tabs"), "{}", rules);
+        assert!(!rules.contains("then use navigate to open it"), "{}", rules);
+        assert!(!rules.contains("usually open it with navigate"), "{}", rules);
+        assert!(rules.contains("navigate_all_tasks"), "rule 8 says show tasks means All Tasks");
+        let r13 = rules.split("13. ").nth(1).expect("rule 13").split("15. ").next().unwrap();
+        assert!(r13.contains("create_note") && r13.contains("create_sheet"), "{}", r13);
+        assert!(r13.contains("by themselves") || r13.contains("on their own"), "creation opens the result by itself: {}", r13);
+        assert!(!rules.contains("the Desk's project") && !rules.contains("Home's project"));
     }
 }
