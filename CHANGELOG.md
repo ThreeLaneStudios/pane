@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Fixed the chat box's bottom row when a job's session is open: the "Job session" tag and the arrow no longer spill onto the crew button. The session name now comes first in the switcher ("Week 50 planning · Home"), is cut at about 32 characters if it is very long, and hovering it shows the whole name. As the box narrows, the group goes first, then "+ New session" becomes a "+", then the crew button and Send shrink, then the ring and the "Job session" tag hide, and only then does the name shorten. The open list no longer has a second "+ New session" button, because the one in the chat box is always there. A message you send with only a file, and an image the agent sends with no text, no longer show an empty bubble above the file. (#1078, #1079, #1083)
 - The agent no longer offers three view tools: a Kanban switch that reported success and did nothing, a card filter that nothing listened for, and a Calendar opener. Asking the agent to open a project still opens it. Asking it to filter cards or open the calendar now gets an honest answer. (#907)
 - The Calendar page and its left-menu item are gone. Due dates and date pickers work as before; All Tasks and the board still show what is due. (#908)
 

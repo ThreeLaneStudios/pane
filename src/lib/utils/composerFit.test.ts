@@ -98,14 +98,14 @@ function fakeRow(required: number[], available: number): HTMLElement {
 
 describe('measureCompactionLevel', () => {
   it('sets the attribute to the first level that fits, measured from level 0', () => {
-    const row = fakeRow([500, 440, 380, 330, 300], 400);
+    const row = fakeRow([500, 440, 380, 330, 300, 290, 280, 270], 400);
     row.dataset.compact = '4'; // a stale deeper level must not matter
     expect(measureCompactionLevel(row)).toBe(2);
     expect(row.dataset.compact).toBe('2');
   });
 
   it('gives the same level when run again (no oscillation)', () => {
-    const row = fakeRow([500, 440, 380, 330, 300], 400);
+    const row = fakeRow([500, 440, 380, 330, 300, 290, 280, 270], 400);
     const a = measureCompactionLevel(row);
     const b = measureCompactionLevel(row);
     expect(a).toBe(b);
@@ -113,19 +113,19 @@ describe('measureCompactionLevel', () => {
   });
 
   it('uses the deepest level when nothing fits', () => {
-    const row = fakeRow([900, 800, 700, 600, 500], 300);
+    const row = fakeRow([900, 800, 700, 600, 500, 450, 400, 350], 300);
     expect(measureCompactionLevel(row)).toBe(MAX_COMPACT_LEVEL);
   });
 
   it('stays at 0 when it fits', () => {
-    const row = fakeRow([300, 290, 280, 270, 260], 400);
+    const row = fakeRow([300, 290, 280, 270, 260, 250, 240, 230], 400);
     expect(measureCompactionLevel(row)).toBe(0);
   });
 });
 
 describe('measureCompactionLevel reads real boxes', () => {
   it('compacts when an item sticks out of the row even though scrollWidth says it fits', () => {
-    const row = fakeRow([420, 380, 340, 300, 260], 320);
+    const row = fakeRow([420, 380, 340, 300, 260, 250, 240, 230], 320);
     expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
     expect(measureCompactionLevel(row)).toBe(3);
   });
@@ -176,7 +176,7 @@ describe('fitComposerRow action', () => {
   it('measures on mount, again when the row resizes, and again when its content changes', () => {
     const { cbs } = stubObservers();
     let available = 500;
-    const required = [500, 440, 380, 330, 300];
+    const required = [500, 440, 380, 330, 300, 290, 280, 270];
     const row = fakeRow(required, 0);
     row.getBoundingClientRect = () => rect(10, 10 + available);
     fitComposerRow(row);
@@ -201,5 +201,98 @@ describe('fitComposerRow action', () => {
     const handle = fitComposerRow(row);
     handle.destroy();
     expect(disconnect).toHaveBeenCalledTimes(2);
+  });
+});
+
+/**
+ * #1078: a box inside a row item can paint past the item's own box (the
+ * switcher's tag and chevron past the trigger). The row's children alone say
+ * it fits, so the descendants' right edges count too.
+ */
+describe('measureCompactionLevel counts what is inside each item (#1078)', () => {
+  function nested(innerRight: (level: number) => number, tweak?: (inner: HTMLElement) => void) {
+    const row = document.createElement('div');
+    const item = document.createElement('button');
+    const inner = document.createElement('span');
+    item.append(inner);
+    row.append(item);
+    tweak?.(inner);
+    const level = () => Number(row.dataset.compact ?? '0');
+    row.getBoundingClientRect = () => rect(0, 300);
+    item.getBoundingClientRect = () => rect(0, 200);
+    inner.getBoundingClientRect = () => rect(150, innerRight(level()));
+    return row;
+  }
+
+  it('a child that sticks out of its item raises the level above 0, though the item itself fits', () => {
+    const row = nested((lvl) => (lvl >= 3 ? 250 : 380));
+    expect(measureCompactionLevel(row)).toBe(3);
+  });
+
+  it('the same row with the child inside its item stays at level 0', () => {
+    const row = nested(() => 190);
+    expect(measureCompactionLevel(row)).toBe(0);
+  });
+
+  it('does not count a hidden, out-of-flow, or empty descendant', () => {
+    for (const tweak of [
+      (e: HTMLElement) => { e.style.display = 'none'; },
+      (e: HTMLElement) => { e.style.position = 'absolute'; },
+      (e: HTMLElement) => { e.style.position = 'fixed'; },
+    ]) {
+      expect(measureCompactionLevel(nested(() => 900, tweak))).toBe(0);
+    }
+    const row = nested(() => 900);
+    (row.querySelector('span') as HTMLElement).getBoundingClientRect = () => ({ ...rect(900, 900), height: 0 }) as DOMRect;
+    expect(measureCompactionLevel(row)).toBe(0);
+  });
+
+  it('counts a deeply nested descendant', () => {
+    const row = nested(() => 190);
+    const deep = document.createElement('i');
+    row.querySelector('span')!.append(deep);
+    deep.getBoundingClientRect = () => rect(180, 420);
+    expect(measureCompactionLevel(row)).toBe(MAX_COMPACT_LEVEL);
+  });
+});
+
+it('does not count what a clipping box hides', () => {
+  const row = document.createElement('div');
+  const item = document.createElement('button');
+  const clip = document.createElement('span');
+  const inner = document.createElement('i');
+  clip.style.overflow = 'hidden';
+  clip.append(inner);
+  item.append(clip);
+  row.append(item);
+  row.getBoundingClientRect = () => rect(0, 300);
+  item.getBoundingClientRect = () => rect(0, 200);
+  clip.getBoundingClientRect = () => rect(100, 200);
+  inner.getBoundingClientRect = () => rect(150, 900);
+  expect(measureCompactionLevel(row)).toBe(0);
+});
+
+describe('the levels run 0 to 7, in order (#1078)', () => {
+  it('MAX_COMPACT_LEVEL is 7', () => {
+    expect(MAX_COMPACT_LEVEL).toBe(7);
+  });
+
+  it('measures each level from 0 up to 7 when only the last one fits', () => {
+    const seen: number[] = [];
+    const row = document.createElement('div');
+    const item = document.createElement('button');
+    row.append(item);
+    row.getBoundingClientRect = () => rect(0, 300);
+    item.getBoundingClientRect = () => {
+      const l = Number(row.dataset.compact);
+      seen.push(l);
+      return rect(0, l === 7 ? 280 : 400);
+    };
+    expect(measureCompactionLevel(row)).toBe(7);
+    expect(seen).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  it('picks level 7 from an eight-entry measurement when nothing fits', () => {
+    expect(pickCompactionLevel([9, 9, 9, 9, 9, 9, 9, 9], 1)).toBe(7);
   });
 });

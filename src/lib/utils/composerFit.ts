@@ -1,5 +1,5 @@
 /**
- * composerFit: #905 piece 905b (part of #799), spec
+ * composerFit: #905 piece 905b and #1078 (part of #799), spec
  * `docs/spec/home-views.md` §42.8.
  *
  * The composer's bottom row shrinks only when its content does not fit. The
@@ -9,15 +9,17 @@
  *
  * Levels, each applied only when the ones before it were not enough (the CSS
  * keys off `data-compact` on the row):
- *   0  nothing compacted. The session label already shortens with an ellipsis
- *      down to its own minimum (plain flex shrink), so this level covers step 1.
- *   1  "+ New session" becomes "+".
- *   2  the crew chip compacts, the job cue and the captain ring hide.
- *   3  Send and Stop show the icon only.
- *   4  the switcher trigger's minimum width and padding tighten.
+ *   0  nothing compacted. The name takes its natural width, up to its cap.
+ *   1  the session's group is dropped.
+ *   2  "+ New session" becomes "+".
+ *   3  the crew chip compacts.
+ *   4  Send and Stop show the icon only.
+ *   5  the switcher trigger's minimum width and padding tighten.
+ *   6  the captain ring and the job tag hide.
+ *   7  the name may truncate with an ellipsis, down to its own floor.
  */
 
-export const MAX_COMPACT_LEVEL = 4;
+export const MAX_COMPACT_LEVEL = 7;
 
 /** Rounding slack for sub-pixel layout. */
 const EPSILON = 0.5;
@@ -52,12 +54,41 @@ function flowItems(parent: Element, out: Element[] = []): Element[] {
   return out;
 }
 
+/** True when the box clips what is inside it (`overflow` other than visible). */
+function clipsContent(style: CSSStyleDeclaration): boolean {
+  const x = style.overflowX || style.overflow || 'visible';
+  return !x.split(' ')[0].includes('visible');
+}
+
 /**
- * How far the row's items reach past the row's left edge, from the real
- * rendered boxes (`getBoundingClientRect`). This is what the user sees: an
- * item that sticks out of the row counts however its own overflow is
- * handled, so it cannot disagree with the screen the way `scrollWidth` can
- * (a flex item allowed to paint outside its box).
+ * The furthest right edge among an item's rendered descendants. A part inside
+ * an item can paint past the item's own box (the switcher's job tag and
+ * chevron past the trigger), so the items alone can say "fits" while the
+ * screen does not. Skips what is not painted in the flow: `display: none`,
+ * absolute or fixed positioning, and zero-size boxes. It does not look inside
+ * a box that clips its own content (`overflow` other than visible), because
+ * what it hides is not on the screen.
+ */
+function descendantRight(parent: Element, right: number): number {
+  for (const child of Array.from(parent.children)) {
+    const style = getComputedStyle(child);
+    if (style.display === 'none') continue;
+    if (style.position === 'absolute' || style.position === 'fixed') continue;
+    if (style.display === 'contents') { right = descendantRight(child, right); continue; }
+    const r = child.getBoundingClientRect();
+    if (r.width <= 0 && r.height <= 0) continue;
+    right = Math.max(right, r.right);
+    if (!clipsContent(style)) right = descendantRight(child, right);
+  }
+  return right;
+}
+
+/**
+ * How far the row's items, and what is inside them, reach past the row's left
+ * edge, from the real rendered boxes (`getBoundingClientRect`). This is what
+ * the user sees: an item or a part of one that sticks out of the row counts
+ * however its own overflow is handled, so it cannot disagree with the screen
+ * the way `scrollWidth` can (a flex item allowed to paint outside its box).
  */
 function contentExtent(row: HTMLElement): number {
   const left = row.getBoundingClientRect().left;
@@ -66,6 +97,7 @@ function contentExtent(row: HTMLElement): number {
     const r = item.getBoundingClientRect();
     if (r.width <= 0 && r.height <= 0) continue;
     right = Math.max(right, r.right);
+    right = descendantRight(item, right);
   }
   return right - left;
 }

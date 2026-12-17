@@ -176,16 +176,23 @@ describe('narrow composer rules (real layout is checked in the Playwright spec)'
     expect(src).not.toMatch(/@container composer/);
   });
 
-  it('the compiled stylesheet keeps the level 3 and 4 rules (Svelte drops a scoped selector on an attribute the template never writes)', async () => {
+  it('the compiled stylesheets keep a live rule for every level 1 to 7, across the row and the switcher (Svelte drops a scoped selector on an attribute the template never writes)', async () => {
     const { compile } = await import('svelte/compiler');
-    const src = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
-    const css = compile(src, { filename: 'ChatPanel.svelte', css: 'external' }).css?.code ?? '';
-    // Svelte keeps a dropped rule as a comment, so look only at live rules.
-    const live = css.replace(/\/\*[\s\S]*?\*\//g, '');
-    expect(live).toMatch(/data-compact=["']3["']/);
-    expect(live).toMatch(/data-compact=["']4["']/);
-    expect(live).toMatch(/composer-btn-label/);
-    expect(css).not.toMatch(/\(unused\)[^\n]*data-compact/);
+    const live = (file: string) => {
+      const src = readFileSync(resolve(__dirname, file), 'utf8');
+      const css = compile(src, { filename: file, css: 'external' }).css?.code ?? '';
+      // Svelte keeps a dropped rule as a comment, so look only at live rules.
+      expect(css, `${file} has no dropped data-compact rule`).not.toMatch(/\(unused\)[^\n]*data-compact/);
+      return css.replace(/\/\*[\s\S]*?\*\//g, '');
+    };
+    const chat = live('ChatPanel.svelte');
+    const switcher = live('SessionSwitcher.svelte');
+    // Send and Stop (level 4) are in ChatPanel; the rest are the switcher's.
+    expect(chat).toMatch(/data-compact=["']4["']/);
+    expect(chat).toMatch(/composer-btn-label/);
+    for (const level of [1, 2, 3, 5, 6, 7]) {
+      expect(switcher, `level ${level} is live in SessionSwitcher`).toMatch(new RegExp(`data-compact=["']${level}["']`));
+    }
   });
 
   it('Send keeps its accessible name and its click when the label is clipped', async () => {

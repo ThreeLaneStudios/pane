@@ -4,7 +4,7 @@
    * `docs/spec/home-views.md` §42.8 (ADR-0072).
    *
    * The one session switcher, in the composer. Closed, it is one line: the
-   * open session's captain (initials in the agent's ring), its group and name,
+   * open session's captain (initials in the agent's ring), its name and group,
    * a crew chip, and "+ New session". Open, it is a list grouped by Home and
    * then each project, with search, a Hidden list per group, and each row's
    * "..." menu (Rename and Hide, or Unhide in a Hidden list). No move between
@@ -107,9 +107,11 @@
     !record || record.project_id === RECOVERED_PROJECT_ID ? HOME_PROJECT_ID : record.project_id,
   );
   const openGroupName = $derived(groupName(openGroupId));
-  const triggerText = $derived(
-    record ? (openGroupName ? `${openGroupName} · ${openTitle}` : openTitle) : 'Choose a session',
-  );
+  /** The label's two parts: the name leads, the group follows and drops first. */
+  const nameText = $derived(record ? openTitle : 'Choose a session');
+  const groupText = $derived(record ? openGroupName : '');
+  /** The same words for the tooltip and the accessible name. */
+  const labelText = $derived(groupText ? `${nameText} \u00b7 ${groupText}` : nameText);
 
   // ─── Agents ──────────────────────────────────────────────────────────────
 
@@ -359,7 +361,8 @@
       type="button"
       class="ss-trigger"
       data-testid="ss-trigger"
-      aria-label={record ? `Switch session. Open: ${triggerText}` : 'Switch session'}
+      aria-label={record ? `Switch session. Open: ${labelText}${isJobSession ? '. Job session' : ''}` : 'Switch session'}
+      title={record ? labelText : undefined}
       aria-haspopup="dialog"
       aria-expanded={open}
       onclick={togglePanel}
@@ -367,7 +370,8 @@
       {#if captain}
         <span class="ss-ring" aria-hidden="true">{agentInitials(captain.name)}</span>
       {/if}
-      <span class="ss-name">{triggerText}</span>
+      <span class="ss-name">{nameText}</span>
+      {#if groupText}<span class="ss-group">&middot; {groupText}</span>{/if}
       {#if isJobSession}
         <span class="ss-job-cue" data-testid="ss-job-cue" title="This is a job's own session, not one of your regular sessions">Job session</span>
       {/if}
@@ -403,7 +407,6 @@
     <div class="ss-panel" bind:this={panelEl} role="dialog" aria-label="Sessions" data-testid="ss-panel">
       <div class="ss-head">
         <span class="ss-title">SESSIONS</span>
-        <button type="button" class="ss-new ss-new--panel" data-testid="ss-new-panel" onclick={startNew}>+ New session</button>
       </div>
       <input
         bind:this={searchEl}
@@ -529,10 +532,12 @@
     display: contents;
   }
   .ss-trigger {
-    /* The label may shorten with an ellipsis but the trigger never shrinks
-       below ~96px, so it cannot collapse to a bare caret. */
+    /* The trigger does not shrink until the last level (see the shrink order
+       below), so none of its parts can paint outside it. At that level it may
+       shrink, but never below ~96px (80px once tightened), so it cannot
+       collapse to a bare caret. */
     min-width: var(--ss-trigger-min, 96px);
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     height: 44px;
     display: flex;
     align-items: center;
@@ -575,10 +580,19 @@
   }
   .ss-name {
     min-width: 3ch;
-    flex: 0 1 auto;
+    /* The one cap on the name's width: past it the name truncates by itself,
+       so a very long title cannot squeeze the other controls. */
+    max-width: 32ch;
+    flex: 0 0 auto;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .ss-group {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--fg-3, #8b8b90);
   }
   .ss-job-cue {
     flex-shrink: 0;
@@ -656,29 +670,30 @@
     cursor: pointer;
   }
   .ss-new:hover { color: var(--fg-1, #f0ede8); }
-  .ss-new--panel {
-    height: 36px;
-    padding: 0 12px;
-    border-radius: 8px;
-    border: 1px solid rgba(0, 228, 228, 0.5);
-    color: var(--accent, #00e4e4);
-    font-size: 12px;
-  }
 
   /* Narrow composer. The row measures its own content (`fitComposerRow` in
-     ChatPanel) and sets `data-compact` on it: a step applies only when the
-     steps before it were not enough, never from a window or box width.
-     Order: the label truncates first (above, plain flex shrink); level 1
-     "+ New session" gives way to a "+" (its text stays for screen readers);
-     level 2 the crew chip compacts and the job cue hides; level 3 Send and
-     Stop (in ChatPanel) drop to icon only; level 4 the trigger tightens. */
-  :global(.composer-row:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-new--line {
+     ChatPanel), parts inside each item included, and sets `data-compact` on
+     it: a step applies only when the steps before it were not enough, never
+     from a window or box width. The name leads the label and is the last
+     thing to give way:
+       1  the group is dropped
+       2  "+ New session" gives way to a "+" (its text stays for screen readers)
+       3  the crew chip compacts
+       4  Send and Stop (in ChatPanel) drop to the icon alone
+       5  the trigger tightens
+       6  the captain ring and the job tag hide
+       7  the name may truncate, down to its floor (the trigger's floor
+          drops with it)
+     Every rule keyed on `data-compact` is `:global`: Svelte drops a scoped
+     rule for an attribute the template never writes. */
+  :global(.composer-row:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-group { display: none; }
+  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-new--line {
     width: 36px;
     padding: 0;
     font-size: 18px;
     line-height: 1;
   }
-  :global(.composer-row:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-new--line .ss-new-text {
+  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-new--line .ss-new-text {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -686,12 +701,14 @@
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-crew { max-width: 44px; overflow: hidden; }
-  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-crew .ss-crew-label { display: none; }
-  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-own-crew { max-width: 3.5rem; }
-  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-job-cue { display: none; }
-  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-ring { display: none; }
-  :global(.composer-row[data-compact='4']) .ss-trigger { --ss-trigger-min: 80px; padding: 0 8px; gap: 6px; }
+  :global(.composer-row:is([data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-crew { max-width: 44px; overflow: hidden; }
+  :global(.composer-row:is([data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-crew .ss-crew-label { display: none; }
+  :global(.composer-row:is([data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-own-crew { max-width: 3.5rem; }
+  :global(.composer-row:is([data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-trigger { --ss-trigger-min: 80px; padding: 0 8px; gap: 6px; }
+  :global(.composer-row:is([data-compact='6'], [data-compact='7'])) .ss-job-cue { display: none; }
+  :global(.composer-row:is([data-compact='6'], [data-compact='7'])) .ss-ring { display: none; }
+  :global(.composer-row[data-compact='7']) .ss-trigger { flex-shrink: 1; --ss-trigger-min: 64px; }
+  :global(.composer-row[data-compact='7']) .ss-name { flex-shrink: 1; }
 
   .ss-error {
     position: absolute;
