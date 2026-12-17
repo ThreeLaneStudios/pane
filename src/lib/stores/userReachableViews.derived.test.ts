@@ -139,6 +139,12 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
     expect(scanResult.citations.get('search_results')).toBeUndefined();
   });
 
+  it("#908: 'calendar' is NOT in the derived set: the scan finds no call site that opens the removed Calendar page, and the scan is not empty", () => {
+    expect(scanResult.views.size).toBeGreaterThan(0);
+    expect(scanResult.views).not.toContain('calendar');
+    expect(scanResult.citations.get('calendar')).toBeUndefined();
+  });
+
   it("'task_list' and 'dashboard' are NOT in the derived set — re-adding either to SHOW_VIEW_SCREENS (canvas.ts) or tools.rs fails the SHOW_VIEW_SCREENS-subset test above, because the derived scan (unlike a second hand list) has no entry to agree with", () => {
     expect(scanResult.views).not.toContain('task_list');
     expect(scanResult.views).not.toContain('dashboard');

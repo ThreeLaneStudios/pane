@@ -122,6 +122,13 @@ describe('decideNavigationAction — #3036 PR2', () => {
       });
     });
 
+    it("#908: a stray view='calendar' (old history, a text fallback) is refused with a visible error, never opened", () => {
+      expect(decideNavigationAction({ view: 'calendar' })).toEqual({
+        kind: 'error',
+        message: 'Navigation failed: "calendar" is not a recognized view.',
+      });
+    });
+
     it("'kanban' is special-cased to a toggle event, not a view switch", () => {
       const decision = decideNavigationAction({ view: 'kanban' });
       expect(decision).toEqual({ kind: 'toggle_kanban' });

@@ -189,6 +189,15 @@ describe('show_view (tools.rs) <-> canvas.ts SHOW_VIEW_SCREENS parity (#3036 PR2
     }
   });
 
+  it("#908: 'calendar' is GONE entirely: not in RENDERED_CANVAS_VIEWS, not in USER_REACHABLE_VIEWS, not in either show_view screen list. The Calendar page was removed; re-adding the name anywhere fails this test.", () => {
+    expect(tsRenderedViews.length).toBeGreaterThan(0);
+    expect(tsUserReachableViews.length).toBeGreaterThan(0);
+    expect(tsRenderedViews, "'calendar' must stay OUT of RENDERED_CANVAS_VIEWS").not.toContain('calendar');
+    expect(tsUserReachableViews, "'calendar' must stay OUT of USER_REACHABLE_VIEWS").not.toContain('calendar');
+    expect(tsScreens).not.toContain('calendar');
+    expect(rsScreens).not.toContain('calendar');
+  });
+
   it('known dead/unrendered CanvasViewType values are NOT in SHOW_VIEW_SCREENS on either side (welcome/today/tag/tags-manage/task_detail have no CanvasRenderer.svelte render branch)', () => {
     const deadViews = ['welcome', 'today', 'tag', 'tags-manage', 'task_detail'];
     for (const dead of deadViews) {
