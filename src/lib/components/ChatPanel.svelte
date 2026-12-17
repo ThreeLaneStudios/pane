@@ -629,6 +629,20 @@
     }
   }
 
+  /**
+   * #1083: a message with no text and an attachment shows only its attachments,
+   * not an empty bubble (a file-only send saves `content: ''`; a generated
+   * image can come back with no text). The bubble stays for a streaming
+   * message (its cursor or "thinking"), for the '...' placeholder, and for a
+   * message with no attachment at all (a tool-only turn is left as it was).
+   */
+  function showBubble(message: { id: string; content: string; attachment_ids?: string | null }): boolean {
+    if (message.content === '...') return true;
+    if (streamingMessageId === message.id) return true;
+    if ((message.content ?? '').trim() !== '') return true;
+    return !(message.attachment_ids ?? '').split(',').some((id) => id.trim() !== '');
+  }
+
   async function loadAttachmentMeta(attachmentId: string): Promise<any> {
     if (attachmentCache.has(attachmentId)) return attachmentCache.get(attachmentId);
     try {
@@ -1249,6 +1263,7 @@
               <div class="chat-sender">{senderName}</div>
             {/if}
           {/if}
+          {#if showBubble(message)}
           <div class="message-content" onclick={handleLinkClick} use:measureUserMsg={{ id: message.id, role: message.role }} class:collapsed={message.role === 'user' && tallUserMsgs.has(message.id) && !expandedUserMsgs.has(message.id)} class:thinking={message.role === 'assistant' && (message.content === '...' || (streamingMessageId === message.id && !message.content.trim()))} class:streaming={streamingMessageId === message.id}>
             {#if message.role === 'assistant' && message.content !== '...'}
               {#if (message as any)._hideContent && streamingMessageId === message.id}
@@ -1262,6 +1277,7 @@
               {message.content}{#if streamingMessageId === message.id}<span class="cursor">&#9610;</span>{/if}
             {/if}
           </div>
+          {/if}
           {#if message.role === 'user' && tallUserMsgs.has(message.id)}
             <button class="show-more-btn" onclick={() => { const s = new Set(expandedUserMsgs); if (s.has(message.id)) { s.delete(message.id); } else { s.add(message.id); } expandedUserMsgs = s; }}>
               {expandedUserMsgs.has(message.id) ? 'Show less ↑' : 'Show more ↓'}
@@ -2076,20 +2092,20 @@
   }
   .composer-row-spacer { flex: 1; min-width: 0; }
 
-  /* Step 4 of the shrink order (see SessionSwitcher's rules): Send and Stop
-     drop to the icon alone, only when `fitComposerRow` found the row did not
-     fit without it. The text stays in the page, and the buttons keep their
+  /* Level 4 of the shrink order (see SessionSwitcher's rules, and levels 5 to
+     7 keep it): Send and Stop drop to the icon alone, only when
+     `fitComposerRow` found the row did not fit without it. The text stays in the page, and the buttons keep their
      aria-label, so the accessible name is unchanged. */
   /* `:global` on the row: Svelte drops a scoped attribute selector for an
      attribute the template does not write (the action sets it at run time),
      so without it these rules were compiled away. */
-  :global(.composer-row:is([data-compact='3'], [data-compact='4'])) { gap: 6px; }
-  :global(.composer-row:is([data-compact='3'], [data-compact='4'])) .composer-action-btn:not(.attach-file-btn) {
+  :global(.composer-row:is([data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) { gap: 6px; }
+  :global(.composer-row:is([data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .composer-action-btn:not(.attach-file-btn) {
       width: 44px;
       padding: 0;
       justify-content: center;
   }
-  :global(.composer-row:is([data-compact='3'], [data-compact='4'])) .composer-action-btn .composer-btn-label {
+  :global(.composer-row:is([data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .composer-action-btn .composer-btn-label {
       position: absolute;
       width: 1px;
       height: 1px;
