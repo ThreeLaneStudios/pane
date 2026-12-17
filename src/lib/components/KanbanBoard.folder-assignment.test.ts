@@ -166,16 +166,52 @@ describe('KanbanBoard.svelte handleCreateNewTask folder assignment — #2377', (
       expect(stored!.note_type).toBe('sheet');
     });
 
-    it('RED-ON-REVERT (frontend regression guard): KanbanBoard.svelte handleCreateNewSheet must not construct a CreateSheetRequest with an explicit folder_id — that would bypass backend auto-assign entirely', async () => {
-      const { readFileSync } = await import('fs');
-      const { resolve } = await import('path');
-      const source = readFileSync(resolve(__dirname, 'KanbanBoard.svelte'), 'utf-8');
-      const fnMatch = source.match(/async function handleCreateNewSheet\(\)[\s\S]*?\n  \}/);
-      expect(fnMatch).toBeTruthy();
-      const body = fnMatch![0];
-      const createSheetCallMatch = body.match(/await api\.createSheet\(\{[\s\S]*?\}\)/);
-      expect(createSheetCallMatch).toBeTruthy();
-      expect(createSheetCallMatch![0]).not.toMatch(/folder_id/);
+    it('handleCreateNewSheet sends no folder_id key on All cards (backend auto-assign) and exactly the selected folder on a folder tab (#911)', async () => {
+      // #911 replaces the old source-scan pin ("no folder_id anywhere in the
+      // request"), which cannot tell All cards from a folder tab. This drives
+      // the real board. On All cards the request still has no folder_id key,
+      // so the backend default applies exactly as under #2377.
+      const win = globalThis.window as any;
+      win.addEventListener = globalThis.addEventListener.bind(globalThis);
+      win.removeEventListener = globalThis.removeEventListener.bind(globalThis);
+      win.dispatchEvent = globalThis.dispatchEvent.bind(globalThis);
+      if (typeof (globalThis as any).ResizeObserver !== 'function') {
+        (globalThis as any).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+      }
+      const { render, cleanup, fireEvent } = await import('@testing-library/svelte/svelte5');
+      const { default: KanbanBoard } = await import('./KanbanBoard.svelte');
+      const { canvasState } = await import('$lib/stores/canvas');
+      const { projects } = await import('$lib/stores/app');
+      const api = await import('$lib/api');
+      const { vi } = await import('vitest');
+
+      const rows: any[] = mockData.projects;
+      projects.set(rows as any);
+      canvasState.set({
+        view: 'kanban', data: {},
+        context: { projectId: PROJECT_ID, projectName: 'Kanban Project' },
+      } as any);
+      const spy = vi.spyOn(api, 'createSheet');
+      const { container } = render(KanbanBoard, { props: {} });
+      try {
+        await vi.waitFor(() => expect(container.querySelector('.kanban-columns')).toBeTruthy());
+
+        await fireEvent.click(container.querySelector('[title="New Sheet"]') as HTMLElement);
+        await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+        expect('folder_id' in (spy.mock.calls[0][0] as object)).toBe(false);
+
+        const alphaTab = container.querySelector(`[role="tab"][data-folder-id="${ALPHA_FOLDER.id}"]`) as HTMLElement;
+        expect(alphaTab).toBeTruthy();
+        await fireEvent.click(alphaTab);
+        await vi.waitFor(() => expect((container.querySelector('[title="New Sheet"]') as HTMLButtonElement).disabled).toBe(false));
+        await fireEvent.click(container.querySelector('[title="New Sheet"]') as HTMLElement);
+        await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+        expect((spy.mock.calls[1][0] as any).folder_id).toBe(ALPHA_FOLDER.id);
+      } finally {
+        cleanup();
+        vi.restoreAllMocks();
+        projects.set([]);
+      }
     });
 
     it('simulateBackendAutoAssign (item 15 fix #4\'s notes.rs mirror of create_note_internal) resolves an omitted folder_id to General for sheet creation, deterministically regardless of folder order', () => {
