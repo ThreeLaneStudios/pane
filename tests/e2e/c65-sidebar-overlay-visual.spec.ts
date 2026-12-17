@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { setupHomeView } from './home-fixtures';
+import { HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD } from '../../src/lib/utils/newSheetButtonLayout';
 
 /**
  * #3190 C65 final — hover-expand is the wide state, overlaid.
@@ -884,3 +885,277 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
     console.log(`#910 More menu at ${viewport.width}: x ${box!.x.toFixed(1)} to ${(box!.x + box!.width).toFixed(1)}, y ${box!.y.toFixed(1)} to ${(box!.y + box!.height).toFixed(1)}`);
   });
 }
+
+/**
+ * #913 and #914 (part of #799): the board header's gear and the card menu's
+ * "Move to...", in the real engine. Bounding boxes only, no screenshots. jsdom
+ * has no layout, so what must hold on screen is proven here: the gear, New
+ * Note, and the project name stay inside the header and never overlap; the
+ * gear is there on both sides of each header tier edge; a long name is cut
+ * with an ellipsis; the card menu and the move list stay inside the window at
+ * every corner. The Desk is narrowed by CSS on the board's own box, as
+ * `setBoxWidth` does for the chat box.
+ */
+const GEAR_LONG_NAME = 'Quarterly planning and launch review for the whole team'.padEnd(60, 'x');
+const MENU_OTHER_FOLDERS = Array.from({ length: 40 }, (_, i) => `Other folder ${String(i).padStart(2, '0')}`);
+
+function menuRows(folderNames: string[], otherFolderNames: string[], projectName: string) {
+  const stamp = new Date().toISOString();
+  const base = boardRows(folderNames);
+  const project = { ...base.project, name: projectName };
+  const other = { id: 'proj_other', name: 'Other Project', category: 'Work', is_favorite: false, parent_id: null, sort_order: 1, created_at: stamp, updated_at: stamp };
+  const otherFolders = otherFolderNames.map((name, i) => ({
+    id: `ofld_${i}`, name, parent_id: 'proj_other', sort_order: i, is_system: false, created_at: stamp, updated_at: stamp,
+  }));
+  return { project, folders: base.folders, all: [project, ...base.folders, ...otherFolders, other, base.all[base.all.length - 1]] };
+}
+
+async function openMenuBoard(
+  page: import('@playwright/test').Page,
+  size: { width: number; height: number },
+  opts: { projectName?: string; folderNames?: string[]; otherFolderNames?: string[] } = {},
+) {
+  const rows = menuRows(opts.folderNames ?? ['Ads', 'Content', 'Design'], opts.otherFolderNames ?? ['Inbox', 'Archive'], opts.projectName ?? 'Website Redesign');
+  await page.setViewportSize(size);
+  await setupHomeView(page, { projects: rows.all });
+  await page.evaluate(async (data) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = new Date().toISOString();
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_project_notes_for_kanban') {
+        return data.folders.map((f: any, i: number) => ({
+          id: `card_${i}`, title: `Card ${i}`, content_preview: '', status: 'cabinet', priority: 'medium',
+          project_id: data.projectId, folder_id: f.id, sort_order: i, tags: [], created_at: stamp, updated_at: stamp,
+        }));
+      }
+      if (cmd === 'get_folders') return data.folders;
+      return inner(cmd, args);
+    };
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    canvas.canvasState.set({
+      view: 'kanban', data: {},
+      context: { projectId: data.projectId, projectName: data.projectName },
+    });
+  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders });
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  await expect(page.locator('.pane-card').first()).toBeVisible();
+}
+
+/** Narrows the board so its header's content box is `contentWidth` wide (the width the header tiers key on). */
+async function setBoardContentWidth(page: import('@playwright/test').Page, contentWidth: number | null) {
+  await page.evaluate((w) => {
+    const board = document.querySelector('[data-testid="kanban-board"]') as HTMLElement;
+    const header = board.querySelector('.kanban-header') as HTMLElement;
+    if (w === null) { board.style.width = ''; board.style.flex = ''; return; }
+    const cs = getComputedStyle(header);
+    const pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    board.style.width = `${w + pad}px`;
+    board.style.flex = 'none';
+  }, contentWidth);
+}
+
+async function headerBoxes(page: import('@playwright/test').Page) {
+  return page.locator('.kanban-header').evaluate((header) => {
+    const r = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+    };
+    const actions = header.querySelector('.kanban-actions')!;
+    const cs = getComputedStyle(header);
+    const h2 = header.querySelector('h2') as HTMLElement;
+    return {
+      header: r(header)!,
+      padLeft: parseFloat(cs.paddingLeft) || 0,
+      padRight: parseFloat(cs.paddingRight) || 0,
+      name: r(h2)!,
+      nameCut: h2.scrollWidth > h2.clientWidth + 1,
+      nameOverflow: getComputedStyle(h2).textOverflow,
+      gear: r(header.querySelector('button[title="Project settings"]'))!,
+      newNote: r(header.querySelector('.add-task-btn'))!,
+      newSheet: r(header.querySelector('.add-sheet-btn')),
+      caret: r(header.querySelector('.sheet-caret-btn')),
+      lastIsGear: actions.lastElementChild === header.querySelector('button[title="Project settings"]'),
+      mode: header.querySelector('.sheet-caret-btn') ? 'menu' : (header.querySelector('.add-sheet-btn--icon-only') ? 'icon' : 'full'),
+    };
+  });
+}
+type HeaderBoxes = Awaited<ReturnType<typeof headerBoxes>>;
+
+const overlaps = (a: { left: number; right: number; top: number; bottom: number }, b: { left: number; right: number; top: number; bottom: number }, eps = 0.5) =>
+  a.left < b.right - eps && b.left < a.right - eps && a.top < b.bottom - eps && b.top < a.bottom - eps;
+
+/** What must hold at any width: inside the header, nothing overlaps, the gear is 32 by 32 and last. */
+function gearHeaderProblems(b: HeaderBoxes): string[] {
+  const EPS = 0.5;
+  const problems: string[] = [];
+  const parts: Array<[string, { left: number; right: number; top: number; bottom: number; width: number; height: number } | null]> = [
+    ['name', b.name], ['gear', b.gear], ['New Note', b.newNote], ['New Sheet', b.newSheet], ['caret', b.caret],
+  ];
+  for (const [label, box] of parts) {
+    if (!box) continue;
+    if (box.width <= 0) problems.push(`${label} has no width`);
+    if (box.left < b.header.left + b.padLeft - EPS) problems.push(`${label} starts left of the header's padding`);
+    if (box.right > b.header.right - b.padRight + EPS) problems.push(`${label} ends right of the header's padding (${box.right.toFixed(1)} > ${(b.header.right - b.padRight).toFixed(1)})`);
+  }
+  const present = parts.filter(([, box]) => box) as Array<[string, NonNullable<(typeof parts)[number][1]>]>;
+  for (let i = 0; i < present.length; i++) {
+    for (let j = i + 1; j < present.length; j++) {
+      if (overlaps(present[i][1], present[j][1])) problems.push(`${present[i][0]} overlaps ${present[j][0]}`);
+    }
+  }
+  if (Math.abs(b.gear.width - 32) > EPS || Math.abs(b.gear.height - 32) > EPS) problems.push(`gear is ${b.gear.width} by ${b.gear.height}, not 32 by 32`);
+  if (!b.lastIsGear) problems.push('the gear is not the last child of the actions');
+  return problems;
+}
+
+for (const width of [700, 800, 1000, 1400]) {
+  test(`#913 the gear, New Note, and the project name stay inside the header and never overlap (${width}px, a 60-character name)`, async ({ page }) => {
+    expect(GEAR_LONG_NAME).toHaveLength(60);
+    await openMenuBoard(page, { width, height: 900 }, { projectName: GEAR_LONG_NAME });
+    let b = await headerBoxes(page);
+    await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: `settled at ${width}` }).toEqual([]);
+    console.log(`#913 header at ${width}: mode ${b.mode}, header ${b.header.width.toFixed(1)} wide, name ${b.name.width.toFixed(1)}${b.nameCut ? ' (cut)' : ''}, New Note ${b.newNote.left.toFixed(1)} to ${b.newNote.right.toFixed(1)}, gear ${b.gear.left.toFixed(1)} to ${b.gear.right.toFixed(1)} x ${b.gear.width} by ${b.gear.height}`);
+  });
+}
+
+test('#913 the gear is visible and clickable on both sides of each tier edge (899 and 900, 719 and 720)', async ({ page }) => {
+  // Wide enough that narrowing the board by CSS is what decides the header's width.
+  await openMenuBoard(page, { width: 1600, height: 900 });
+  const expectedMode = (w: number) => (w >= HEADER_WIDE_THRESHOLD ? 'full' : w >= HEADER_NARROW_THRESHOLD ? 'icon' : 'menu');
+  const edges = [HEADER_WIDE_THRESHOLD - 1, HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD - 1, HEADER_NARROW_THRESHOLD];
+  const report: string[] = [];
+  for (const w of edges) {
+    await setBoardContentWidth(page, w);
+    let b = await headerBoxes(page);
+    await expect.poll(async () => { b = await headerBoxes(page); return b.mode; }, { message: `mode at ${w}` }).toBe(expectedMode(w));
+    await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: `settled at ${w}` }).toEqual([]);
+    const gear = page.locator('.kanban-header button[title="Project settings"]');
+    await expect(gear).toBeVisible();
+    await gear.click({ trial: true });
+    report.push(`content ${w}: mode ${b.mode}, gear ${b.gear.left.toFixed(1)} to ${b.gear.right.toFixed(1)}`);
+  }
+  console.log('#913 tier edges:\n' + report.join('\n'));
+});
+
+test('#913 a long project name is cut with an ellipsis inside its row', async ({ page }) => {
+  await openMenuBoard(page, { width: 1600, height: 900 }, { projectName: GEAR_LONG_NAME });
+  await setBoardContentWidth(page, 560);
+  let b = await headerBoxes(page);
+  await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: 'settled at 560' }).toEqual([]);
+  expect(b.nameCut, 'the 60-character name is cut at 560').toBe(true);
+  expect(b.nameOverflow).toBe('ellipsis');
+  expect(b.name.right, 'the name ends before the first action').toBeLessThanOrEqual(Math.min(b.newNote.left, b.newSheet?.left ?? Infinity, b.caret?.left ?? Infinity) + 0.5);
+  console.log(`#913 name at 560: ${b.name.width.toFixed(1)} wide, cut ${b.nameCut}, ${b.nameOverflow}`);
+});
+
+/** Opens the card menu with a contextmenu event at the exact window point, then the move list. */
+async function openCardMenuAt(page: import('@playwright/test').Page, x: number, y: number) {
+  await page.locator('.pane-card').first().evaluate((el, pt) => {
+    el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: pt.x, clientY: pt.y, button: 2 }));
+  }, { x, y });
+  const menu = page.locator('[data-testid="card-menu"]');
+  await expect(menu).toBeVisible();
+  return menu;
+}
+async function boxOf(locator: import('@playwright/test').Locator) {
+  const box = await locator.boundingBox();
+  expect(box).not.toBeNull();
+  return box!;
+}
+
+async function cornersCheck(page: import('@playwright/test').Page, W: number, H: number) {
+  await openMenuBoard(page, { width: W, height: H }, { otherFolderNames: MENU_OTHER_FOLDERS });
+  const corners: Array<[string, number, number]> = [['top left', 0, 0], ['top right', W, 0], ['bottom left', 0, H], ['bottom right', W, H], ['middle', W / 2, H / 2]];
+  const EPS = 0.5;
+  const report: string[] = [];
+  for (const [name, x, y] of corners) {
+    const menu = await openCardMenuAt(page, x, y);
+    let box = await boxOf(menu);
+    expect(box.x, `${name}: menu left`).toBeGreaterThanOrEqual(-EPS);
+    expect(box.y, `${name}: menu top`).toBeGreaterThanOrEqual(-EPS);
+    expect(box.x + box.width, `${name}: menu right`).toBeLessThanOrEqual(W + EPS);
+    expect(box.y + box.height, `${name}: menu bottom`).toBeLessThanOrEqual(H + EPS);
+    const small = `${box.width.toFixed(0)}x${box.height.toFixed(0)} at ${box.x.toFixed(0)},${box.y.toFixed(0)}`;
+    // Inside the window is not enough: the menu must be on top, not behind the chat panel.
+    expect(await menu.evaluate((el) => {
+      const b = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      return !!hit && el.contains(hit);
+    }), `${name}: the menu is the topmost thing at its own centre`).toBe(true);
+
+    await menu.getByRole('menuitem', { name: 'Move to...' }).click();
+    const list = page.locator('[data-testid="card-menu-move-list"]');
+    await expect(list).toBeVisible();
+    // The list opens, the box grows, and the clamp follows the measured size.
+    await expect.poll(async () => {
+      const b = await boxOf(page.locator('[data-testid="card-menu"]'));
+      return b.x >= -EPS && b.y >= -EPS && b.x + b.width <= W + EPS && b.y + b.height <= H + EPS;
+    }, { message: `${name}: the open move list is inside the window` }).toBe(true);
+    box = await boxOf(page.locator('[data-testid="card-menu"]'));
+    const listBox = await boxOf(list);
+    expect(listBox.y, `${name}: list top inside the menu`).toBeGreaterThanOrEqual(box.y - EPS);
+    expect(listBox.y + listBox.height, `${name}: list bottom inside the menu`).toBeLessThanOrEqual(box.y + box.height + EPS);
+    expect(await list.evaluate((el) => {
+      const b = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(b.left + b.width / 2, b.top + Math.min(b.height / 2, 40));
+      return !!hit && el.contains(hit);
+    }), `${name}: the open list is the topmost thing at its own centre`).toBe(true);
+    const scroll = await list.evaluate((el) => ({ scrolls: el.scrollHeight > el.clientHeight + 1, overflowY: getComputedStyle(el).overflowY }));
+    expect(scroll.scrolls, `${name}: 40 folders scroll inside the list`).toBe(true);
+    expect(scroll.overflowY).toBe('auto');
+    report.push(`${name}: menu ${small}; open list ${box.width.toFixed(0)}x${box.height.toFixed(0)} at ${box.x.toFixed(0)},${box.y.toFixed(0)}, list ${listBox.height.toFixed(0)} high`);
+
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-testid="card-menu"]')).toHaveCount(0);
+  }
+  console.log(`#914 menu at the corners of ${W}x${H}:\n` + report.join('\n'));
+}
+
+test('#914 the card menu and the move list stay inside the window when opened at each corner of an 800 by 600 window, and the list scrolls with 40 folders', async ({ page }) => {
+  await cornersCheck(page, 800, 600);
+});
+
+// At 1000 the chat panel is open beside the Desk, so a menu opened at the right
+// edge sits over it and must be painted on top of it.
+test('#914 the same at 1000 by 700 with the chat panel open: the menu and the list are on top of the chat panel', async ({ page }) => {
+  await cornersCheck(page, 1000, 700);
+});
+
+test('#914 the move list uses the same roles as the New session list: one combobox, one listbox, options, and group headings', async ({ page }) => {
+  await openMenuBoard(page, { width: 1000, height: 800 });
+  const menu = await openCardMenuAt(page, 300, 300);
+  await menu.getByRole('menuitem', { name: 'Move to...' }).click();
+  const scope = page.locator('[data-testid="card-menu"]');
+  await expect(scope.getByRole('combobox')).toHaveCount(1);
+  await expect(scope.getByRole('listbox')).toHaveCount(1);
+  expect(await scope.getByRole('option').count()).toBeGreaterThan(0);
+  const groups = await scope.locator('[role="group"]').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')));
+  expect(groups).toEqual(['Website Redesign', 'Other Project']);
+  // The same class names the New session list uses, so the same look and the same lookups apply.
+  expect(await scope.locator('.ns-opt-label').count()).toBeGreaterThan(0);
+  expect(await scope.locator('.ns-opt--active').count()).toBe(1);
+  // The field has focus and the current folder is shown but not selectable.
+  await expect(scope.getByRole('combobox')).toBeFocused();
+  expect(await scope.locator('[role="option"][aria-disabled="true"]').count()).toBe(1);
+});
+
+test('#914 in a window shorter than the open list the list is capped to the room, measured, and still scrolls', async ({ page }) => {
+  const W = 800, H = 300;
+  await openMenuBoard(page, { width: W, height: H }, { otherFolderNames: MENU_OTHER_FOLDERS });
+  const menu = await openCardMenuAt(page, W / 2, H / 2);
+  await menu.getByRole('menuitem', { name: 'Move to...' }).click();
+  const list = page.locator('[data-testid="card-menu-move-list"]');
+  await expect(list).toBeVisible();
+  const EPS = 0.5;
+  await expect.poll(async () => {
+    const b = await boxOf(page.locator('[data-testid="card-menu"]'));
+    return b.x >= -EPS && b.y >= -EPS && b.x + b.width <= W + EPS && b.y + b.height <= H + EPS;
+  }, { message: 'the open move list is inside a 300 high window' }).toBe(true);
+  const listBox = await boxOf(list);
+  expect(listBox.height, 'the list is shorter than its usual 240').toBeLessThan(240);
+  expect(await list.evaluate((el) => el.scrollHeight > el.clientHeight + 1), 'and it scrolls').toBe(true);
+  console.log(`#914 in a ${W}x${H} window: list ${listBox.height.toFixed(0)} high`);
+});

@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A project's board now has a gear in its header that opens the project's settings. Back from those settings returns you to the board, on the folder you were looking at. Right-click a card and choose Move to... to move it to another folder in this project or in another project, using the same searchable list as the New session window. (#913, #914)
 - A project's board now has folder tabs across the top: All cards, then one tab per folder, each with its card count. Choose a tab to see only that folder's cards, with nothing reloading. When the window is too narrow for every tab, the rest go under More, and the folder you are looking at always stays in view. A new note or sheet, or Cmd+N, made while a folder tab is selected goes into that folder. (#910, #911)
 - A Home chat now uses the project open on the Desk when you say "this project", even if you had another project open earlier in the same conversation. (#1081)
 - A project the agent creates now starts with the same agent as the chat or job that created it, not always the default agent. (#1097)

@@ -4,6 +4,7 @@
   import { activeProject, projects } from '$lib/stores/app';
   import * as api from '$lib/api';
   import { navigateTo } from '$lib/services/navigation';
+  import { boardReturn, returnToBoard, clearBoardReturn } from '$lib/stores/boardReturn';
   import { updateProject, getFolders, type Project as FolderRow } from '$lib/services/projectService';
   import type { Project, Agent } from '$lib/types';
   import { renderMarkdown } from '$lib/utils/markdown';
@@ -102,6 +103,9 @@
 
   onDestroy(() => {
     unlistenDataChanged.then((fn) => fn());
+    // #913: leaving this page any way but the back link drops the return record,
+    // so a later visit by the right-click route reads "All Projects".
+    clearBoardReturn();
   });
 
   async function loadCategories() {
@@ -348,7 +352,12 @@
     projectBrief = originalValues.brief;
   }
 
+  // #913: opened from the board's gear, the back link reads "Board" and returns
+  // to the same folder tab. Any other way in, and create mode, stays "All Projects".
+  const backToBoard = $derived(mode === 'edit' && !!projectId && $boardReturn?.projectId === projectId);
+
   function goBack() {
+    if (mode === 'edit' && projectId && returnToBoard(projectId)) return;
     navigateTo({ view: 'project_list' });
   }
 
@@ -405,7 +414,7 @@
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="m15 18-6-6 6-6"/>
         </svg>
-        All Projects
+        {backToBoard ? 'Board' : 'All Projects'}
       </button>
       <div class="title-row">
         <h1 class="page-title">{mode === 'create' ? 'New Project' : projectName}</h1>

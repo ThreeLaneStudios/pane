@@ -195,6 +195,8 @@ This is a strict superset of what `handleTaskMetaChanged` does today (patch-only
 
 **The board's folder tabs (#910):** the tab list is derived from `$projects` (which `Sidebar.svelte` keeps current) and the tab counts from the patched `tasks`, so a folder created, renamed, moved, or deleted, and a card moved between folders, update the tabs with no new listener on the board.
 
+**The board's "Move to..." (#914):** the card menu moves a card with the one `move_note` command and patches the card in place from the command's result (a folder in this project sets `folder_id`; a folder in another project removes the card), with no `loadTasks()`. The `moved` event the command emits arrives afterwards and repeats the same patch, so the echo is idempotent: it neither duplicates a card that was patched nor brings back one that was removed.
+
 **Every other screen, same discipline — one handler, branch on `reason`, never a full reload:**
 - **Editor (note)** — `Editor.svelte:1895`'s `handleDataChanged`: on a matching `entity_id` with a foreign `origin_tag` (§34.4), refetch and patch metadata only (title/status fields) — content reload stays `pane-reload-editor`'s job (ruling 8), unchanged division of responsibility.
 - **Editor (sheet)** — same `Editor.svelte` instance when the open note is a sheet; metadata patch identical to the note case. Cell/grid content is `SheetGrid.svelte`'s concern, next bullet.
