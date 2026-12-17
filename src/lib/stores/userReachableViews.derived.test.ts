@@ -169,13 +169,21 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
   // `goToJobSessionBackTarget`) no longer move the Desk: opening a job's
   // session switches only the chat (`openSessionInChat`). The board stays
   // reachable through the two user controls above.
-  it("'kanban' is reached through exactly two real call sites: Sidebar.svelte's selectProject() and CanvasRenderer.svelte's handleTaskClick (#2874 item F); the job-open paths no longer open a board (#904); confirmed by citation count and path, not asserted", () => {
+  // #913 (part of #799): a third call site, on purpose. Back from a project's
+  // settings returns to the board the user left, on the same folder tab. That
+  // return is the one `navigateTo({ view: 'kanban', ... })` in
+  // `src/lib/stores/boardReturn.ts` (`returnToBoard`), the single return record
+  // that #916's Board control reuses. It lives under `stores/`, not
+  // `services/` (a core behavioral path). The scan reads `src/lib/stores/*.ts`
+  // (collectSourceFiles walks all of `src/lib`), so it finds this site.
+  it("'kanban' is reached through exactly three real call sites: Sidebar.svelte's selectProject(), CanvasRenderer.svelte's handleTaskClick (#2874 item F), and boardReturn.ts's returnToBoard (#913, back from project settings); the job-open paths no longer open a board (#904); confirmed by citation count and path, not asserted", () => {
     const kanbanCitations = scanResult.citations.get('kanban') ?? [];
-    expect(kanbanCitations.length).toBe(2);
+    expect(kanbanCitations.length).toBe(3);
     expect(kanbanCitations.map((c) => c.path)).toEqual(
       expect.arrayContaining([
         expect.stringMatching(/Sidebar\.svelte$/),
         expect.stringMatching(/CanvasRenderer\.svelte$/),
+        expect.stringMatching(/stores[\\/]boardReturn\.ts$/),
       ]),
     );
   });
