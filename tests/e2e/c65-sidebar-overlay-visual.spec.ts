@@ -255,8 +255,8 @@ async function rowFits(page: import('@playwright/test').Page) {
   });
 }
 
-test('#905b a long label at 1000px truncates first and the words stay', async ({ page }) => {
-  await openComposer(page, 1000);
+test('#905b a long label at 1400px is cut at its 32ch cap and the words stay', async ({ page }) => {
+  await openComposer(page, 1400);
   await setLongLabel(page);
   const row = page.locator('[data-testid="composer-row"]');
   await expect(row).toHaveAttribute('data-compact', '0');
@@ -265,6 +265,15 @@ test('#905b a long label at 1000px truncates first and the words stay', async ({
   const name = await textFits(page, '[data-testid="ss-trigger"] .ss-name');
   expect(name.natural, 'label is truncated (ellipsis)').toBeGreaterThan(name.rendered + 1);
   expect(name.rendered, 'label keeps its minimum').toBeGreaterThanOrEqual(3 * 7);
+  const capPx = await page.locator('[data-testid="ss-trigger"] .ss-name').evaluate((el) => {
+    const probe = el.cloneNode(false) as HTMLElement;
+    probe.style.cssText = 'width: 32ch; max-width: none; min-width: 0; flex: none; display: block; position: absolute; visibility: hidden;';
+    el.parentElement!.appendChild(probe);
+    const w = probe.getBoundingClientRect().width;
+    probe.remove();
+    return w;
+  });
+  expect(Math.abs(name.rendered - capPx), 'label is cut at the 32ch cap').toBeLessThanOrEqual(1);
   const newText = await textFits(page, '[data-testid="ss-new-line"] .ss-new-text');
   expect(newText.rendered, '"New session" still fully visible').toBeGreaterThanOrEqual(newText.natural - 0.5);
 });
@@ -428,10 +437,12 @@ test('#906 Escape closes the list first and the window second, in the real engin
  * the row overlap, and every inner part of the trigger lies inside the
  * trigger, at wide and narrow widths.
  *
- * Seeding: the page's own store modules are imported by URL from the dev
- * server (the same module instances the app uses) and the open-session record
- * is set to a job session (`origin: 'schedule'`). The app keeps it as long as
- * the open thread id matches.
+ * Seeding: the roster is answered with active agents (the fixture's carry no
+ * `is_active`, which would lock the composer). The page's own store modules
+ * are imported by URL from the dev server (the same module instances the app
+ * uses) and the open-session record is set to a job session
+ * (`origin: 'schedule'`). The app keeps it as long as the open thread id
+ * matches.
  */
 const JOB_TITLE = 'Daily digest';
 const LONG_TITLE = 'Week 50 planning with the whole crew and every follow-up from the review';
@@ -441,6 +452,15 @@ async function seedOpenSession(
   opts: { title: string; origin: string; projectId?: string },
 ) {
   await page.evaluate(async (o) => {
+    // The fixture's agents carry no `is_active`, so the app would lock the
+    // composer (no attach, no Send) for a session bound to one. Answer the
+    // roster with active agents so the row is the live one.
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: unknown) => {
+      const out = await inner(cmd, args);
+      return cmd === 'get_agents' && Array.isArray(out) ? out.map((a: any) => ({ ...a, is_active: true })) : out;
+    };
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
     const app = await load('/src/lib/stores/app.ts');
     const rec = await load('/src/lib/stores/openSessionRecord.ts');
@@ -458,6 +478,12 @@ async function openJobSession(page: import('@playwright/test').Page, width: numb
   await openComposer(page, width);
   await seedOpenSession(page, { title, origin: 'schedule' });
   await expect(page.locator('[data-testid="ss-job-cue"]')).toHaveCount(1);
+}
+
+async function openOrdinarySession(page: import('@playwright/test').Page, width: number, title: string) {
+  await openComposer(page, width);
+  await seedOpenSession(page, { title, origin: 'user' });
+  await expect(page.locator('[data-testid="ss-job-cue"]')).toHaveCount(0);
 }
 
 async function setBoxWidth(page: import('@playwright/test').Page, w: number | null) {
@@ -598,14 +624,15 @@ test('#1078 stepping the box down: the group goes first, the name truncates only
   console.log('levels by box step: ' + levels.join(''));
 });
 
-test('#1078 a title past the 32ch cap truncates at the cap while the other controls keep their words', async ({ page }) => {
-  await openJobSession(page, 1400, LONG_TITLE);
-  const v = await visibleState(page);
-  expect(v.level, 'nothing else was squeezed').toBe(0);
+test('#1078 a title past the 32ch cap truncates at the cap and costs only the group; the other controls keep their words', async ({ page }) => {
+  await openOrdinarySession(page, 1400, LONG_TITLE);
+  const v = await settledState(page, 'settled at 1400');
   expect(v.nameTruncated, 'the long title is cut by an ellipsis').toBe(true);
-  expect(v.newWords).toBe(true);
-  expect(v.sendWord).toBe(true);
-  expect(v.group).toBe(true);
+  expect(v.level, 'only the group gave way').toBe(1);
+  expect(v.group).toBe(false);
+  expect(v.newWords, '"New session" keeps its words').toBe(true);
+  expect(v.sendWord, 'Send keeps its word').toBe(true);
+  expect(v.crewWords, '"+ Crew" keeps its word').toBe(true);
   const capPx = await page.locator('[data-testid="ss-trigger"] .ss-name').evaluate((el) => {
     const probe = el.cloneNode(false) as HTMLElement;
     probe.textContent = '';

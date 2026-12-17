@@ -188,7 +188,7 @@ describe('fitComposerRow action', () => {
 
     required.forEach((_, i) => { required[i] += 80; }); // a longer label or a crew chip arrived
     cbs.mo!();
-    expect(row.dataset.compact).toBe('7');
+    expect(row.dataset.compact).toBe('4');
 
     available = 700;
     cbs.ro!();
@@ -243,7 +243,7 @@ describe('measureCompactionLevel counts what is inside each item (#1078)', () =>
       expect(measureCompactionLevel(nested(() => 900, tweak))).toBe(0);
     }
     const row = nested(() => 900);
-    (row.querySelector('span') as HTMLElement).getBoundingClientRect = () => rect(900, 900);
+    (row.querySelector('span') as HTMLElement).getBoundingClientRect = () => ({ ...rect(900, 900), height: 0 }) as DOMRect;
     expect(measureCompactionLevel(row)).toBe(0);
   });
 
@@ -254,6 +254,22 @@ describe('measureCompactionLevel counts what is inside each item (#1078)', () =>
     deep.getBoundingClientRect = () => rect(180, 420);
     expect(measureCompactionLevel(row)).toBe(MAX_COMPACT_LEVEL);
   });
+});
+
+it('does not count what a clipping box hides', () => {
+  const row = document.createElement('div');
+  const item = document.createElement('button');
+  const clip = document.createElement('span');
+  const inner = document.createElement('i');
+  clip.style.overflow = 'hidden';
+  clip.append(inner);
+  item.append(clip);
+  row.append(item);
+  row.getBoundingClientRect = () => rect(0, 300);
+  item.getBoundingClientRect = () => rect(0, 200);
+  clip.getBoundingClientRect = () => rect(100, 200);
+  inner.getBoundingClientRect = () => rect(150, 900);
+  expect(measureCompactionLevel(row)).toBe(0);
 });
 
 describe('the levels run 0 to 7, in order (#1078)', () => {
