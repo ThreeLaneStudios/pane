@@ -880,7 +880,9 @@ test('#910 a folder name wider than the row is cut with an ellipsis inside the r
   await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, 3); }).toEqual([]);
   expect(await cut()).toEqual({ cut: true, overflow: 'ellipsis' });
   // And in a row narrower than the cap the tab gives way inside the row.
-  for (const width of [300, 240]) {
+  // 290 not 240: the row cannot hold less than about 283px (padding 24, All cards 99,
+  // the shrunk tab 28, More 94, the 32px "+", three 2px gaps), so a narrower row is not a valid state to test.
+  for (const width of [300, 290]) {
     await setTabRowWidth(page, width);
     await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, 3); }, { message: `settled at ${width}` }).toEqual([]);
     const selected = b.tabs.filter((t) => t.selected);
