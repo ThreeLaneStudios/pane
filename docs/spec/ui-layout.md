@@ -80,7 +80,7 @@ Stored in `ai_context_markers` table. Clickable to navigate. Preserves the conve
 
 ---
 
-**To be retired (#799, §42.4 and §42.5, DRAFT, not built):** §3.2 below describes the folder view as built today. §42 retires it: folders become tabs on the project's board, a note or sheet fills the Desk by itself, and the board's side editor in §3.3 goes. §42.13 also removes the Calendar page that §3.3 navigates from. Until those pieces are built, §3.2 and §3.3 stand.
+**To be retired (#799, §42.4 and §42.5, DRAFT, not built; the Calendar page is already removed, #908):** §3.2 below describes the folder view as built today. §42 retires it: folders become tabs on the project's board, a note or sheet fills the Desk by itself, and the board's side editor in §3.3 goes. The Calendar page is removed (#908, §42.13). Until the other pieces are built, §3.2 and §3.3 stand.
 
 ## 3.2 Folder View Layout
 > **Status:** BUILT — PR A (scaffold), PR B (note overlay), and PR C (collapse rails) all merged (#2180, #2252)
@@ -179,59 +179,7 @@ This section did not exist before this PR — neither the Calendar→board navig
 
 ### Calendar → Board Navigation (retired, #908)
 
-The Calendar page is removed (#908), so this navigation no longer starts from a Calendar task. The same `handleTaskClick` in `CanvasRenderer.svelte` still runs when a task is clicked in the search results view: it navigates to that task's project **board** (`view: 'kanban'`) with the task's **card open**, using `navigateTo({ view: 'kanban', projectId: task.project_id, noteId: task.id })` and then the existing `window` `pane-select-note` event once the board has mounted. This is the same `view: 'kanban'` target `Sidebar.svelte`'s `selectProject` uses.
-
-### Column Collapse (Rails)
-> **Status:** BUILT (#2252, `feat/2252-collapse-rails`)
-
-- Each column collapses independently to a `46px` rail (`.fv-railcol`) showing: expand chevron, icon, vertical label (`writing-mode: vertical-rl; text-orientation: mixed`, uppercase, 12px/600), and a count badge pill.
-- Collapse toggled by the **collapse button** (`.fv-collapse`) in the column header (`.column-header-left`/`.column-header-right`). The header itself also narrows to `var(--fv-rail)` when its column is collapsed — required explicitly via a `.collapsed` class override, since the header row's `flex: 1` 50/50 split does not auto-narrow on its own.
-- Rail click (anywhere on `.fv-railcol`) or the expand chevron inside it expands the column back.
-- Four valid combinations, all independently reachable and covered by tests: both open, Cabinet only collapsed, Tasks only collapsed, both collapsed.
-- When both columns are collapsed and a note panel is open: `noteLeft` is recomputed to `92px` (2 × 46px) — not a reactive side-effect of note-open, but an explicit assignment fired only when a column's collapse state actually toggles while `fvNoteOpen` is true, so the user's manually-resized panel width (`pane-fv-note-width`) is never clobbered by an ordinary note-open with no collapse change. When both columns are collapsed with no note open, the note-open case simply doesn't apply until a note is selected.
-- Width transition: `transition: width 0.15s ease` on `.folder-column` (and mirrored on the header cell) via class toggle.
-- Implementation: `NotesBrowser.svelte` — no separate `FolderView.svelte` component exists; the rail markup, collapse state (`cabinetCollapsed`/`tasksCollapsed` `$state` booleans), and persistence effects live inline alongside the rest of the folder-view markup (~line 858 onward).
-- **Not the same pattern as** the kanban board's `doneCollapsed` (`NotesBrowser.svelte`, unrelated "Done" column collapse): that pattern is ephemeral (`$state` only, resets every mount, never persisted) and renders a 32px icon-only stub, not the icon+label+count rail. The two are visually and behaviorally distinct; do not conflate them.
-
-### Persistence (SQLite, per-folder)
-
-Supersedes the prior stub in this section, which specified `localStorage` keys (`pane-fv-cabinet-collapsed`, `pane-fv-tasks-collapsed`) and explicitly global (not per-folder) scope. Per Matt's ruling: collapse state must be (1) stored in SQLite, not `localStorage`, and (2) scoped per-folder, not global. The stub predated implementation and was never built as specified — this section documents the actual built behavior.
-
-- **Table:** the existing generic `ai_settings` KV table (`key TEXT PRIMARY KEY, value TEXT`) — no new table, no new migration. `ai_settings` is **not** in `CRR_TABLES` (`src-tauri/src/migrations.rs`), so it is per-device by construction and never syncs across devices.
-- **Commands:** the existing generic `get_ai_setting`/`set_ai_setting` Tauri commands (`src-tauri/src/notes.rs`, backed by `src-tauri/src/database.rs`) — zero new Rust commands, zero new registrations.
-- **Key format:** `folder:{scope_id}:cabinet:collapsed` / `folder:{scope_id}:tasks:collapsed`, where `scope_id` is `$activeFolder.id` when a folder is selected, or `$activeProject.id` when viewing a project's root-level notes with no folder selected (so root-level collapse state still persists rather than being silently dropped).
-- **Values:** literal strings `'true'` / `'false'` (same convention as `onboarding_completed` and other existing `ai_settings` boolean flags — not JSON-wrapped).
-- **Default:** a missing key (folder/scope never visited before) reads back as `null`/`None` from `get_ai_setting`, which the frontend treats as expanded (`false`). No insert-on-folder-create is needed.
-- **Load:** both keys are read via `invoke('get_ai_setting', ...)` in a `$effect` keyed off `$activeFolder`/`$activeProject` changes, alongside the existing `loadTaskNotes()` reload effect.
-- **Save:** written immediately on toggle click via `invoke('set_ai_setting', ...)` — a discrete click, not a drag, so no debounce is needed (contrast with `pane-fv-note-width`'s drag-resize, which persists on `mouseup`).
-- **Cleanup on folder deletion:** `delete_folder`'s Rust handler (`src-tauri/src/projects.rs`) runs `DELETE FROM ai_settings WHERE key LIKE 'folder:' || ?1 || ':%:collapsed'` scoped to the deleted folder's exact id before removing the `projects` row, so collapse-state rows don't orphan permanently. Covered by `test_delete_folder_cleans_up_ai_settings_collapse_rows` (verifies a sibling folder's rows are untouched).
-
-`pane-fv-note-width` (the note overlay panel width, §“Note Panel (Overlay)” above) is unaffected by this change — it remains a global `localStorage` key, since panel width is a layout preference independent of which folder is open, unlike column collapse which the user may reasonably want to differ per-folder.
-
-### Sidebar Interaction
-
-The app sidebar expands 40px → 220px on hover (CSS `transition: width`) which squeezes `main-content` (flex: 1, min-width: 0). The `fv-stage` lives inside `main-content` and shrinks accordingly:
-
-- Fixed columns stay at their exact pixel width — they do not reflow.
-- The note overlay's `right: 0` inset tracks the stage's right edge automatically — the overlay narrows as the stage narrows.
-- `noteLeft` (the overlay's left anchor) is an absolute pixel value from the stage left edge — it does not change when the sidebar expands.
-
-### Context Menu Safety
-
-`overflow: hidden` on `fv-stage` does **not** clip `position: fixed` context menus (`.context-overlay`, `.context-menu`). `position: fixed` is viewport-relative and bypasses overflow clipping entirely. No containing-block transforms are applied to `fv-stage` or any ancestor, so the behavior is reliable.
-
----
-
-## 3.3 Kanban Board Layout
-> **Status:** BUILT (#2874 item F/Kanban collapse, PR "Calendar opens the board with the card, shared ConfirmDialog, every Kanban column collapsible")
-
-This section did not exist before this PR — neither the Calendar→board navigation target nor the Kanban column-collapse behavior/persistence had any spec coverage (confirmed: no hit for `handleTaskClick`/`KanbanBoard` column-collapse in any `docs/spec/*.md` prior to this change). Written here per Matt's rulings below, not inferred.
-
-### Calendar → Board Navigation
-
-- Clicking a task on `CalendarView` navigates to that task's project **board** (`view: 'kanban'`) with the clicked task's **card open** — not `view: 'notes_browser'` (the full per-project note/file browser). Matt's ruling: "opening a task from the Calendar opens that project's board with the task's card open" — both halves required, not just landing on the right view.
-- Implementation: `CanvasRenderer.svelte`'s `handleTaskClick` calls `navigateTo({ view: 'kanban', projectId: task.project_id, noteId: task.id })`, then (after `tick()` lets the `{#if currentCanvasState.view === 'kanban'}` branch mount) dispatches the existing `window` `pane-select-note` CustomEvent `{ detail: { noteId } }` — the same event `NotesBrowser.svelte` and `ChatSidebar.svelte` already dispatch/listen for elsewhere; no new dispatch path was added. `KanbanBoard.svelte` listens for it and opens the matching task's card inline (`handleNoteSelect`, no separate navigation), queuing the id if `tasks` hasn't finished loading yet (same completion-signal pattern as `NotesBrowser.svelte`'s `pendingSelectNoteId`).
-- This is the same `view: 'kanban'` target `Sidebar.svelte`'s `selectProject` already uses for a project-root click — Calendar now lands on the identical "project view," not a separate one.
+The Calendar page is removed (#908), so this navigation no longer starts from a Calendar task. `handleTaskClick` in `CanvasRenderer.svelte` still runs when a task is clicked in the search results view: it navigates to that task's project **board** (`view: 'kanban'`) with the task's **card open**, using `navigateTo({ view: 'kanban', projectId: task.project_id, noteId: task.id })` and then the existing `window` `pane-select-note` event once the board has mounted. This is the same `view: 'kanban'` target `Sidebar.svelte`'s `selectProject` uses.
 
 ### Column Collapse
 
