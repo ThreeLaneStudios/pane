@@ -207,6 +207,7 @@ This is a strict superset of what `handleTaskMetaChanged` does today (patch-only
 - **Calendar view** — removed with the Calendar page (#908); no listener to add.
 - **All-tasks view** — `AllTasksView.svelte:175`'s `dataHandler` (`loadData(true)`) and `:157`'s Tauri `pane-note-changed` listener both collapse into the one new-event handler, reusing the existing `handleTaskMetaChanged` (`:149`-equivalent in this file) patch shape already proven for field-level updates, extended to insert/remove exactly as the board is.
 - **Notes browser** — `NotesBrowser.svelte:668`'s `dataHandler` (`loadProjectData()`) and `:1206`'s Tauri listener both collapse into one handler; patches the affected row in the cabinet/folder list in place.
+- **The note on the Desk (#916)**: `DeskNote.svelte` hears the one event for the open note's id, matched on the id only (a note or a sheet). On `reason: "deleted"` it closes the note to its project's board once and shows "Moved to Trash"; the note's own trash menu, which also sends that event, does not navigate a second time. Every other reason is left to the `Editor` it hosts, as above.
 - **Chat/AI sidebar (`ChatSidebar.svelte`)** — confirmed (re-verified at `main`) to have **no dependency today** on `pane-data-changed`/`pane-note-changed` of any kind; its only involvement with this event family is as a `pane-reload-editor` **sender** (`ChatSidebar.svelte:1782`, memory-synthesis-review accept), which is retained unchanged (§34.2). No new listener is added here — there is nothing for it to patch; it is included in the nine-screen verification list (§34.6) because it is a sender touched by this migration, not because it gains new listening behavior. Its own, unrelated `ChatSidebar.echoSuppression.test.ts` (transcript-ingest gating, #2410) is a naming collision with this section's "echo suppression" and must not be conflated with §34.4's origin-tag mechanism in any test file this issue adds.
 
 ---
@@ -376,6 +377,7 @@ Both accounted for; no unexplained gap between 7 and 9.
 11. **Trash** — `Trash.svelte` (new at stage 4: `note`/`deleted` reloads the trash list)
 12. **Settings (Categories tab)** — `Settings.svelte` (new at stage 4: `category` reloads the category list)
 13. **Project settings (Category picker)** — `ProjectSettings.svelte` (new at stage 4: `category` reloads the category dropdown; deliberately scoped to the dropdown only, not the form's own dirty-editable fields — see the fix-site comment)
+14. **The note on the Desk**: `DeskNote.svelte` (added in #916, after the Stage 4 count above: `deleted` for the open id closes it to its board)
 
 ---
 
