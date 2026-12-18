@@ -82,6 +82,12 @@
   // One close per trashed note: the note's own menu both emits the deleted
   // event and calls onDelete, and the two must navigate once.
   let closedForTrash: string | null = null;
+  // A trash whose navigation failed leaves this DeskNote mounted. When a
+  // different note opens in it, the latch is for the old note and goes.
+  $effect(() => {
+    const id = $activeNote?.meta?.id;
+    if (id && id !== closedForTrash) closedForTrash = null;
+  });
   function closeTrashed(noteId: string) {
     if (closedForTrash === noteId) return;
     closedForTrash = noteId;

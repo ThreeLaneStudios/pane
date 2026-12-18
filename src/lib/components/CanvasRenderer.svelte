@@ -116,8 +116,12 @@
 
   // #916: the Desk's message ("Moved to Trash") belongs to one view and goes
   // when the Desk shows another. No timer.
+  // Tracks the view alone: a context write on the same view makes a new state
+  // object but not a new view, so it cannot clear a message set just before
+  // the view moves.
+  let currentView = $derived($canvasState.view);
   $effect(() => {
-    const view = currentCanvasState.view;
+    const view = currentView;
     untrack(() => keepDeskNoticeOnlyOn(view));
   });
 
