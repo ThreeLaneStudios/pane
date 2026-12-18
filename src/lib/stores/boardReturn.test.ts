@@ -5,7 +5,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
 import * as navigation from '$lib/services/navigation';
-import { boardReturn, rememberBoardReturn, peekBoardReturn, returnToBoard, clearBoardReturn } from './boardReturn';
+import { boardReturn, rememberBoardReturn, peekBoardReturn, returnToBoard, clearBoardReturn, goToBoard } from './boardReturn';
 
 beforeEach(() => {
   clearBoardReturn();
@@ -55,5 +55,33 @@ describe('boardReturn (#913)', () => {
     clearBoardReturn();
     expect(get(boardReturn)).toBeNull();
     expect(peekBoardReturn('p1')).toBeNull();
+  });
+
+  it('returnToBoard still returns false with no record (#916 shares its opener)', () => {
+    expect(returnToBoard('p1')).toBe(false);
+    expect(navigation.navigateTo).not.toHaveBeenCalled();
+    expect(get(boardReturn)).toBeNull();
+  });
+});
+
+describe('goToBoard (#916)', () => {
+  it('goToBoard with and without a record', () => {
+    // Without a record: the project's board on All cards.
+    goToBoard('p1');
+    expect(navigation.navigateTo).toHaveBeenCalledTimes(1);
+    expect(navigation.navigateTo).toHaveBeenLastCalledWith({ view: 'kanban', projectId: 'p1', folderId: undefined });
+
+    // With a record for this project: its tab, and the record is cleared.
+    rememberBoardReturn('p1', 'f1');
+    goToBoard('p1');
+    expect(navigation.navigateTo).toHaveBeenCalledTimes(2);
+    expect(navigation.navigateTo).toHaveBeenLastCalledWith({ view: 'kanban', projectId: 'p1', folderId: 'f1' });
+    expect(get(boardReturn)).toBeNull();
+
+    // With a record for another project: ignored, All cards.
+    rememberBoardReturn('p2', 'f2');
+    goToBoard('p1');
+    expect(navigation.navigateTo).toHaveBeenCalledTimes(3);
+    expect(navigation.navigateTo).toHaveBeenLastCalledWith({ view: 'kanban', projectId: 'p1', folderId: undefined });
   });
 });
