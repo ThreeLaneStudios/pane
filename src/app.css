@@ -17,6 +17,7 @@
   --dur-fast: 120ms;
   --dur-norm: 250ms;    /* dismiss slide-out and medium transitions — #1811 PR5 */
   --ease: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  --z-above-chat: 1002; /* #916: a popover over the chat; must stay above .chat-panel's z-index (src/routes/+page.svelte:797) */
 }
 
 /* === Dark Theme (SHIPPING DEFAULT) === */

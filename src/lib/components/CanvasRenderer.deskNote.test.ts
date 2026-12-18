@@ -65,8 +65,8 @@ async function flush() {
   }
 }
 
-async function openNote(noteId: string, projectId: string | undefined = 'p-desk') {
-  await navigation.navigateTo({ view: 'note_editor', projectId, noteId });
+async function openNote(noteId: string, projectId: string | null = 'p-desk') {
+  await navigation.navigateTo({ view: 'note_editor', projectId: projectId ?? undefined, noteId });
   await flush();
 }
 
@@ -92,6 +92,7 @@ beforeEach(() => {
   vi.spyOn(api, 'getSheetCardSummaries').mockResolvedValue([]);
   vi.spyOn(api, 'getActiveSession').mockResolvedValue({ id: 'sess-launch' } as any);
   vi.spyOn(api, 'getChatMessages').mockResolvedValue([]);
+  vi.spyOn(api, 'searchNotes').mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -173,7 +174,7 @@ describe('#916 a note that cannot be loaded', () => {
     expect(boardButton(), 'unknown id: Board').toBeTruthy();
 
     // A note with no resolvable project: navigateTo finds no project for it.
-    await openNote('n-agent', undefined);
+    await openNote('n-agent', null);
     expect(get(canvasState).context.projectId).toBeUndefined();
     expect(failureShown(), 'no project: the message').toBe(true);
     expect(boardButton(), 'no project: Board').toBeTruthy();

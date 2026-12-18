@@ -11,8 +11,9 @@
  * written on leaving, cleared when any board mounts and when it is used.
  *
  * This file is under `stores/`, not `services/` (a core behavioral path).
- * `returnToBoard` holds the only `navigateTo({ view: 'kanban' ... })` that is a
- * return; `userReachableViews.derived.test.ts` counts it as the third call site.
+ * `openBoard`, shared by `returnToBoard` and `goToBoard` (#916), holds the only
+ * `navigateTo({ view: 'kanban' ... })` here; `userReachableViews.derived.test.ts`
+ * counts it as the third call site.
  */
 import { get, writable } from 'svelte/store';
 import { navigateTo } from '$lib/services/navigation';
@@ -44,17 +45,27 @@ export function returnToBoard(projectId: string): boolean {
   if (!record) return false;
   boardReturn.set(null);
   console.log('[BOARD-RETURN] Back to board:', record.projectId, 'folder:', record.folderId ?? 'all');
-  navigateTo({ view: 'kanban', projectId: record.projectId, folderId: record.folderId ?? undefined }).catch((e) => {
-    console.error('[BOARD-RETURN] Failed to return to the board:', e);
-  });
+  openBoard(record.projectId, record.folderId);
   return true;
 }
 
 /**
  * #916: the note view's Board control. Opens `projectId`'s board on the
- * recorded folder tab when the record is for that project, else on All cards.
+ * recorded folder tab when the record is for that project (and clears it),
+ * else on All cards. A record for another project is left alone.
  */
-export function goToBoard(_projectId: string): void {}
+export function goToBoard(projectId: string): void {
+  if (returnToBoard(projectId)) return;
+  console.log('[BOARD-RETURN] To board:', projectId, 'folder: all');
+  openBoard(projectId, null);
+}
+
+/** The one opener both returns share: the only `kanban` navigation in this file. */
+function openBoard(projectId: string, folderId: string | null): void {
+  navigateTo({ view: 'kanban', projectId, folderId: folderId ?? undefined }).catch((e) => {
+    console.error('[BOARD-RETURN] Failed to open the board:', e);
+  });
+}
 
 export function clearBoardReturn(): void {
   boardReturn.set(null);

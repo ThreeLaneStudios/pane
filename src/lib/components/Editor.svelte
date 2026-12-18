@@ -3043,7 +3043,7 @@
     border: 0.5px solid #33333c;
     border-radius: 8px;
     padding: 5px;
-    z-index: 100;
+    z-index: var(--z-above-chat); /* #916: above the chat panel */
   }
   .folder-picker-header {
     font-size: 10px;
@@ -3105,7 +3105,7 @@
     border: 1px solid rgba(255,255,255,0.15);
     border-radius: 8px;
     padding: 6px;
-    z-index: 1000;
+    z-index: var(--z-above-chat); /* #916: above the chat panel */
     box-shadow: 0 8px 24px rgba(0,0,0,0.6);
   }
 
@@ -3135,7 +3135,7 @@
 
   .pill-date-picker {
     /* position:fixed via inline style — escapes overflow:hidden ancestors (#2205) */
-    z-index: 1000;
+    z-index: var(--z-above-chat); /* #916: above the chat panel */
     background: #1a1a2e;
     color: #e0e0e0;
     border: 1px solid rgba(255,255,255,0.15);
@@ -3656,7 +3656,6 @@
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
     max-height: 200px;
     overflow-y: auto;
-    z-index: 1000;
     min-width: 200px;
   }
 
@@ -3916,7 +3915,7 @@
   /* dropdown menu */
   .tpl-menu {
     position: absolute;
-    z-index: 200;
+    z-index: var(--z-above-chat); /* #916: above the chat panel */
     top: 38px;
     right: 0;
     min-width: 232px;
@@ -3960,7 +3959,7 @@
   .tpl-scrim {
     position: fixed;
     inset: 0;
-    z-index: 299;
+    z-index: var(--z-above-chat); /* #916: covers the chat panel too */
     background: rgba(5,5,7,0.6);
     backdrop-filter: blur(3px);
   }
@@ -3968,7 +3967,7 @@
   /* dialog shell */
   .tpl-dialog {
     position: fixed;
-    z-index: 300;
+    z-index: var(--z-above-chat); /* #916: above the chat panel, after its scrim */
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);

@@ -13,6 +13,8 @@
   import KanbanBoard from './KanbanBoard.svelte';
   import ProjectsView from './ProjectsView.svelte';
   import NotesBrowser from './NotesBrowser.svelte';
+  import DeskNote from './DeskNote.svelte';
+  import { deskNotice, clearDeskNotice, keepDeskNoticeOnlyOn } from '$lib/stores/deskNotice';
   import ProjectSettings from './ProjectSettings.svelte';
   
   import Trash from './Trash.svelte';
@@ -108,6 +110,17 @@
   let lastLoadedProjectId: string | null = $state(null);
   let lastLoadedNoteId: string | null = $state(null);
 
+  // #916: the note view could not open the note it names (unknown id, no
+  // project, or a null load). DeskNote shows a message and its Board control.
+  let noteLoadFailed = $state(false);
+
+  // #916: the Desk's message ("Moved to Trash") belongs to one view and goes
+  // when the Desk shows another. No timer.
+  $effect(() => {
+    const view = currentCanvasState.view;
+    untrack(() => keepDeskNoticeOnlyOn(view));
+  });
+
   // Load data when view changes
   $effect(() => {
     const state = currentCanvasState;
@@ -121,7 +134,9 @@
       ) {
         // $activeNote already reflects this exact note (selectNote() set it before firing
         // this echo) — this re-fire is redundant by construction. Skip entirely: don't set
-        // isLoading, don't re-fetch, don't unmount/remount NotesBrowser.
+        // isLoading, don't re-fetch, don't unmount/remount the note view.
+        // #916: the note is open, so the note view is not in a failed state.
+        noteLoadFailed = false;
         return;
       }
       if (state.view !== 'note_editor') {
@@ -223,6 +238,7 @@
           }
           break;
         case 'note_editor':
+          noteLoadFailed = false;
           if (context.noteId && context.projectId) {
             const noteSlug = context.noteId;
             const projectName = context.projectName || 'Notes';
@@ -275,13 +291,20 @@
                 // future retry (e.g. re-clicking the same card) isn't skipped by the guard.
                 lastLoadedProjectId = null;
                 lastLoadedNoteId = null;
+                markNoteLoadFailed(noteSlug);
               }
             } catch (error) {
               console.error('Failed to load note:', error);
               // Don't mark a failed load as "loaded" — allow retry on the next reference churn.
               lastLoadedProjectId = null;
               lastLoadedNoteId = null;
+              markNoteLoadFailed(noteSlug);
             }
+          } else if (!(context.noteId && get(activeNote)?.meta?.id === context.noteId)) {
+            // #916: no note id, or no project the note can be loaded for (navigation.ts
+            // found none). A note already open under this id (selectNote set it) is not
+            // a failure: it is shown as it is.
+            markNoteLoadFailed(context.noteId);
           }
           break;
         // 'note_list' case REMOVED #3044 item 5 — zero real call sites set
@@ -326,6 +349,20 @@
       console.error('Failed to load data for view:', view, error);
     } finally {
       isLoading = false;
+    }
+  }
+
+  // #916: the note view names a note it could not open. Clear any note left
+  // open from before, so it is not shown under this id, unless the view has
+  // already moved on to another note.
+  function markNoteLoadFailed(noteId: string | undefined) {
+    const now = get(canvasState);
+    if (now.view !== 'note_editor' || now.context.noteId !== noteId) return;
+    console.warn('[CANVAS] Note could not be opened:', noteId ?? '(no id)');
+    noteLoadFailed = true;
+    if (get(activeNote)) {
+      logAnSet('CanvasRenderer.markNoteLoadFailed', null);
+      $activeNote = null;
     }
   }
 
@@ -452,6 +489,17 @@
 <div class="canvas-container">
   <!-- Header bar removed per design -->
   
+  {#if $deskNotice}
+    <div class="desk-notice" role="status">
+      <span class="desk-notice__text">{$deskNotice.message}</span>
+      <button class="desk-notice__close" type="button" aria-label="Close message" onclick={clearDeskNotice}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6L6 18M6 6l12 12"/>
+        </svg>
+      </button>
+    </div>
+  {/if}
+
   <div class="canvas-content">
     {#if isLoading && currentCanvasState.view !== 'all_tasks' && currentCanvasState.view !== 'trash' && currentCanvasState.view !== 'notes_browser' && currentCanvasState.view !== 'note_editor'}
       <div class="loading-state">
@@ -480,8 +528,11 @@
     {:else if currentCanvasState.view === 'project_list'}
       <ProjectsView />
     
-    {:else if currentCanvasState.view === 'notes_browser' || currentCanvasState.view === 'note_editor'}
+    {:else if currentCanvasState.view === 'notes_browser'}
       <NotesBrowser />
+
+    {:else if currentCanvasState.view === 'note_editor'}
+      <DeskNote loadFailed={noteLoadFailed} />
     
     {:else if currentCanvasState.view === 'all_tasks'}
       <AllTasksView />
@@ -653,6 +704,42 @@
     font-weight: 500;
     background: transparent;
     flex: 1;
+  }
+
+  /* #916: the Desk's message, at the top of the Desk. */
+  .desk-notice {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 16px;
+    background: rgba(0, 228, 228, 0.08);
+    border-bottom: 1px solid rgba(0, 228, 228, 0.25);
+    color: #e0e0e0;
+    font-size: 13px;
+  }
+
+  .desk-notice__text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .desk-notice__close {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #888888;
+    cursor: pointer;
+  }
+
+  .desk-notice__close:hover {
+    background: rgba(255, 255, 255, 0.06);
+    color: #e0e0e0;
   }
 
   .canvas-content {

@@ -80,7 +80,9 @@ export function renderWidget(view: any, state: SuggestionState) {
   widget.style.position = 'absolute'
   widget.style.top = `${coords.bottom + 8}px`
   widget.style.left = `${coords.left}px`
-  widget.style.zIndex = '1000'
+  // #916: appended to <body>, so its stacking is decided here: above the chat
+  // panel (`--z-above-chat` in app.css), not under it.
+  widget.style.zIndex = 'var(--z-above-chat)'
   
   return widget
 }
