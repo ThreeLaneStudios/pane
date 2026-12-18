@@ -1643,6 +1643,8 @@ for (const cfg of [{ width: 900, chatWidth: 600 }, { width: 1400, chatWidth: 420
     await expect(notice).toHaveAttribute('role', 'status');
     await expect(notice).toContainText('Moved to Trash');
     await expect(page.locator('[data-testid="desk-note"]')).toHaveCount(0);
+    // Measure at rest: wait for the short fade-in to finish (its own `finished` promise, not a sleep).
+    await notice.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)).then(() => undefined));
     const hit = await topmostAtCentre(notice);
     expect(hit.ok, `the message is the topmost thing at its centre: ${JSON.stringify(hit)}`).toBe(true);
 
@@ -1658,11 +1660,17 @@ for (const cfg of [{ width: 900, chatWidth: 600 }, { width: 1400, chatWidth: 420
       const pcs = getComputedStyle(probe);
       const vars = { background: pcs.backgroundColor, border: pcs.borderTopColor };
       probe.remove();
+      // The computed max-width can be a min() expression: resolve it in the Desk's own box.
+      const mw = document.createElement('div');
+      mw.style.cssText = `position:absolute;visibility:hidden;width:10000px;box-sizing:border-box;max-width:${cs.maxWidth}`;
+      desk.appendChild(mw);
+      const maxWidthPx = mw.getBoundingClientRect().width;
+      mw.remove();
       const rgb = (c: string) => (c.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
       return {
         n: box(n), desk: box(desk), chat: box(chat),
         right: parseFloat(cs.right), bottom: parseFloat(cs.bottom), position: cs.position,
-        maxWidth: parseFloat(cs.maxWidth), background: cs.backgroundColor, border: cs.borderTopColor,
+        maxWidth: maxWidthPx, background: cs.backgroundColor, border: cs.borderTopColor,
         vars, bgRgb: rgb(cs.backgroundColor), borderRgb: rgb(cs.borderTopColor),
       };
     });

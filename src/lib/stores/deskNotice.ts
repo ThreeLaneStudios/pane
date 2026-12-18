@@ -1,7 +1,7 @@
 /**
  * deskNotice.ts: #916 (part of #799), spec `docs/spec/home-views.md` §42.5.
  *
- * One short message shown at the top of the Desk, such as "Moved to Trash"
+ * One short message shown in a small box in the bottom right corner of the Desk, with a close button, such as "Moved to Trash"
  * after the open note is trashed. It stays until the user closes it or the
  * Desk's view changes. There is no timer.
  */

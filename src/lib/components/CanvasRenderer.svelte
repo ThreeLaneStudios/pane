@@ -615,6 +615,9 @@
     display: flex;
     flex-direction: column;
     height: 100%;
+    /* #916: anchors the Desk's message. Position only, so the Desk starts no
+       stacking context (see DeskNote.svelte). */
+    position: relative;
   }
 
   .canvas-header {
@@ -706,22 +709,34 @@
     flex: 1;
   }
 
-  /* #916: the Desk's message, at the top of the Desk. */
+  /* #916: the Desk's message, a small neutral box in the bottom right corner of
+     the Desk. Same shape, inset, and fade-in as the app's error toast, in the
+     app's neutral surface variables. Placed from the Desk's own box, never from
+     the chat. */
   .desk-notice {
-    flex: none;
+    --desk-notice-inset: 24px;
+    position: absolute;
+    bottom: var(--desk-notice-inset);
+    right: var(--desk-notice-inset);
+    z-index: 10;
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 8px 16px;
-    background: rgba(0, 228, 228, 0.08);
-    border-bottom: 1px solid rgba(0, 228, 228, 0.25);
-    color: #e0e0e0;
+    gap: 10px;
+    padding: 10px 14px;
+    max-width: min(380px, calc(100% - 2 * var(--desk-notice-inset)));
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    box-shadow: var(--shadow-pop);
+    color: var(--fg-1);
     font-size: 13px;
+    animation: deskNoticeIn 0.2s ease;
   }
 
   .desk-notice__text {
     flex: 1;
     min-width: 0;
+    line-height: 1.4;
   }
 
   .desk-notice__close {
@@ -733,13 +748,18 @@
     border: none;
     border-radius: 4px;
     background: transparent;
-    color: #888888;
+    color: var(--fg-3);
     cursor: pointer;
   }
 
   .desk-notice__close:hover {
-    background: rgba(255, 255, 255, 0.06);
-    color: #e0e0e0;
+    background: var(--overlay-hover);
+    color: var(--fg-1);
+  }
+
+  @keyframes deskNoticeIn {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
   }
 
   .canvas-content {
