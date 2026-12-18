@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.104] - 2026-12-18
+
 - The board's header no longer has a back arrow beside the project name. It did nothing. A small dot in the project's category colour now sits where the arrow was, grey if the project has no category. (#1121)
 - Nothing in the app says "Notebook" any more. (#1121)
 - Cmd+Shift+B no longer does anything. It only collapsed the card list of the old folder screen, which is gone. (#920)
