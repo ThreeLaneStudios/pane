@@ -2857,6 +2857,16 @@ fn resolve_folder_branch_a(
 }
 
 
+/// RED STUB (#1104): replaced by the real resolver in the next commit.
+pub(crate) fn resolve_board_folder_tab(
+    _conn: &rusqlite::Connection,
+    _project_id: &str,
+    _raw: &str,
+) -> Result<(String, String), String> {
+    Err(String::new())
+}
+
+
 /// Branch B — `folder_id` omitted, the viewing context supplies a folder name
 /// (`execute_create_note`'s `ctx.folderName` fallback; `execute_create_sheet`
 /// never receives a context, so this branch is unreachable for sheets). A miss
@@ -25344,7 +25354,11 @@ mod tests_909_navigation_text {
         let props = def.parameters["properties"].as_object().expect("properties");
         assert!(!props.contains_key("tab"), "show_view must not declare 'tab': {:?}", props.keys().collect::<Vec<_>>());
         let names: std::collections::BTreeSet<&str> = props.keys().map(|k| k.as_str()).collect();
-        assert_eq!(names, std::collections::BTreeSet::from(["view", "project_id"]), "no new parameter of any kind");
+        assert_eq!(
+            names,
+            std::collections::BTreeSet::from(["view", "project_id", "folder_id"]),
+            "#1104: folder_id is the one new parameter, and nothing else"
+        );
         let enum_vals: Vec<&str> = def.parameters["properties"]["view"]["enum"]
             .as_array()
             .expect("enum")
@@ -25594,5 +25608,227 @@ mod tests_1097_acting_agent {
         let db = app.state::<DbState>();
         seed_agent(&db, "default-agent", 1);
         assert_eq!(resolve(&db, serde_json::json!({})).unwrap(), "default-agent");
+    }
+}
+
+/// #1104 (Part of #799): the resolver behind `show_view`'s `folder_id`, and the
+/// tool text that carries it. Real migrated schema, folders seeded as rows.
+#[cfg(test)]
+mod tests_1104_board_folder_tab {
+    use super::*;
+
+    fn db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("migrations");
+        conn
+    }
+
+    fn project(conn: &rusqlite::Connection, id: &str, name: &str) {
+        conn.execute(
+            "INSERT INTO projects (id, name, description, parent_id, is_system) VALUES (?1, ?2, '', NULL, 0)",
+            rusqlite::params![id, name],
+        )
+        .expect("seed project");
+    }
+
+    fn folder(conn: &rusqlite::Connection, id: &str, name: &str, parent: &str, is_system: i64) {
+        conn.execute(
+            "INSERT INTO projects (id, name, description, parent_id, is_system) VALUES (?1, ?2, '', ?3, ?4)",
+            rusqlite::params![id, name, parent, is_system],
+        )
+        .expect("seed folder");
+    }
+
+    fn ok(id: &str, name: &str) -> Result<(String, String), String> {
+        Ok((id.to_string(), name.to_string()))
+    }
+
+    /// The source text of the resolver, from its signature to its closing brace.
+    fn resolver_body() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai/tools.rs");
+        let src = std::fs::read_to_string(path).expect("read tools.rs");
+        let start = src.find("fn resolve_board_folder_tab(").expect("the resolver must exist");
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").expect("the resolver must end");
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn board_folder_tab_resolves_by_id_and_by_name_case_insensitively() {
+        let conn = db();
+        project(&conn, "p-1", "Alpha");
+        folder(&conn, "f-1", "Design", "p-1", 0);
+        assert_eq!(resolve_board_folder_tab(&conn, "p-1", "f-1"), ok("f-1", "Design"));
+        assert_eq!(resolve_board_folder_tab(&conn, "p-1", "Design"), ok("f-1", "Design"));
+        assert_eq!(resolve_board_folder_tab(&conn, "p-1", "dEsIgN"), ok("f-1", "Design"));
+    }
+
+    #[test]
+    fn board_folder_tab_an_id_wins_over_a_name() {
+        let conn = db();
+        project(&conn, "p-1", "Alpha");
+        folder(&conn, "f-1", "Plans", "p-1", 0);
+        folder(&conn, "f-2", "f-1", "p-1", 0);
+        assert_eq!(resolve_board_folder_tab(&conn, "p-1", "f-1"), ok("f-1", "Plans"));
+    }
+
+    #[test]
+    fn board_folder_tab_trims_the_given_value() {
+        let conn = db();
+        project(&conn, "p-1", "Alpha");
+        folder(&conn, "f-1", "Design", "p-1", 0);
+        assert_eq!(resolve_board_folder_tab(&conn, "p-1", "  Design \n"), ok("f-1", "Design"));
+        assert_eq!(resolve_board_folder_tab(&conn, "p-1", " f-1 "), ok("f-1", "Design"));
+        assert!(resolve_board_folder_tab(&conn, "p-1", "   ").is_err(), "a blank value is never a tab");
+    }
+
+    #[test]
+    fn board_folder_tab_refuses_a_system_folder_with_the_same_text_as_a_missing_one() {
+        let conn = db();
+        project(&conn, "p-1", "Alpha");
+        folder(&conn, "f-1", "Design", "p-1", 0);
+        folder(&conn, "f-sys", "Secret Attachments", "p-1", 1);
+        let system_by_id = resolve_board_folder_tab(&conn, "p-1", "f-sys").unwrap_err();
+        let system_by_name = resolve_board_folder_tab(&conn, "p-1", "Secret Attachments").unwrap_err();
+        let missing = resolve_board_folder_tab(&conn, "p-1", "Nothing Here").unwrap_err();
+        assert!(system_by_id.contains("is not a folder tab in this project"), "{}", system_by_id);
+        assert!(system_by_id.contains("f-1 (Design)"), "the real tab is listed: {}", system_by_id);
+        assert!(!system_by_id.contains("Secret Attachments"), "a system folder's name is not revealed: {}", system_by_id);
+        for text in [&system_by_id, &system_by_name, &missing] {
+            assert!(!text.contains("f-sys ("), "the system folder is not listed: {}", text);
+        }
+        // Same shape for the three: only the quoted given text differs.
+        assert_eq!(
+            system_by_id.replace("f-sys", "X"),
+            missing.replace("Nothing Here", "X"),
+            "a system folder and a missing one answer alike"
+        );
+    }
+
+    #[test]
+    fn board_folder_tab_refuses_another_projects_folder() {
+        let conn = db();
+        project(&conn, "p-1", "Alpha");
+        project(&conn, "p-2", "Beta");
+        folder(&conn, "f-a", "Design", "p-1", 0);
+        folder(&conn, "f-b", "Ops", "p-2", 0);
+        let err = resolve_board_folder_tab(&conn, "p-1", "f-b").unwrap_err();
+        assert!(err.contains("is not a folder tab in this project"), "{}", err);
+        assert!(!err.contains("Ops"), "another project's folder is not listed: {}", err);
+        assert!(resolve_board_folder_tab(&conn, "p-1", "Ops").is_err());
+    }
+
+    #[test]
+    fn board_folder_tab_refuses_a_nested_folder() {
+        let conn = db();
+        project(&conn, "p-1", "Alpha");
+        folder(&conn, "f-1", "Design", "p-1", 0);
+        folder(&conn, "f-deep", "Deep", "f-1", 0);
+        let err = resolve_board_folder_tab(&conn, "p-1", "f-deep").unwrap_err();
+        assert!(err.contains("is not a folder tab in this project"), "{}", err);
+        assert!(resolve_board_folder_tab(&conn, "p-1", "Deep").is_err());
+        // The resolved project is itself a folder: nothing is a tab under it.
+        let err = resolve_board_folder_tab(&conn, "f-1", "f-deep").unwrap_err();
+        assert!(err.contains("Folders with a tab: none"), "{}", err);
+    }
+
+    #[test]
+    fn board_folder_tab_accepts_a_leftover_hidden_row_because_the_board_shows_it() {
+        let conn = db();
+        project(&conn, "p-1", "Alpha");
+        folder(&conn, "f-old", "Old Hidden", "p-1", 0);
+        conn.execute("UPDATE projects SET is_hidden = 1 WHERE id = 'f-old'", []).expect("raw hidden row");
+        assert_eq!(resolve_board_folder_tab(&conn, "p-1", "f-old"), ok("f-old", "Old Hidden"));
+        assert_eq!(resolve_board_folder_tab(&conn, "p-1", "old hidden"), ok("f-old", "Old Hidden"));
+        let err = resolve_board_folder_tab(&conn, "p-1", "Nope").unwrap_err();
+        assert!(err.contains("f-old (Old Hidden)"), "the refusal list names the row the board shows: {}", err);
+    }
+
+    #[test]
+    fn board_folder_tab_refusal_lists_the_real_tabs_or_none() {
+        let conn = db();
+        project(&conn, "p-1", "Alpha");
+        project(&conn, "p-2", "Empty");
+        folder(&conn, "f-b", "Beta", "p-1", 0);
+        folder(&conn, "f-a", "Alpha Plans", "p-1", 0);
+        let err = resolve_board_folder_tab(&conn, "p-1", "Nope").unwrap_err();
+        assert_eq!(
+            err,
+            "Folder 'Nope' is not a folder tab in this project. Folders with a tab: f-a (Alpha Plans), f-b (Beta)"
+        );
+        let none = resolve_board_folder_tab(&conn, "p-2", "Nope").unwrap_err();
+        assert!(none.ends_with("Folders with a tab: none"), "{}", none);
+    }
+
+    #[test]
+    fn board_folder_tab_two_name_matches_ask_for_the_id() {
+        let conn = db();
+        project(&conn, "p-1", "Alpha");
+        folder(&conn, "f-1", "Design", "p-1", 0);
+        folder(&conn, "f-2", "design", "p-1", 0);
+        folder(&conn, "f-3", "Other", "p-1", 0);
+        let err = resolve_board_folder_tab(&conn, "p-1", "DESIGN").unwrap_err();
+        assert!(err.contains("more than one folder tab") && err.contains("by ID"), "{}", err);
+        assert!(err.contains("f-1 (Design)") && err.contains("f-2 (design)"), "{}", err);
+        assert!(!err.contains("f-3"), "only the two that match: {}", err);
+    }
+
+    #[test]
+    fn board_folder_tab_rule_matches_the_frontend_rule() {
+        let body = resolver_body();
+        let squashed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(squashed.contains("parent_id = ?1"), "direct child of the project: {}", body);
+        assert!(squashed.contains("is_system IS NULL OR is_system = 0"), "not a system folder: {}", body);
+        assert!(!body.contains("is_hidden"), "the resolver never reads the hidden flag: {}", body);
+        let ts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/utils/boardFolderFilter.ts");
+        let ts = std::fs::read_to_string(ts_path).expect("read boardFolderFilter.ts");
+        let start = ts.find("export function boardTabFolders(").expect("boardTabFolders");
+        let end = ts[start..].find("\n}\n").expect("end of boardTabFolders");
+        let tab_rule = &ts[start..start + end];
+        assert!(tab_rule.contains("p.parent_id === projectId"), "direct child: {}", tab_rule);
+        assert!(tab_rule.contains("!p.is_system"), "not a system folder: {}", tab_rule);
+        assert!(!tab_rule.contains("hidden"), "the board rule has no hidden clause: {}", tab_rule);
+    }
+
+    #[test]
+    fn board_folder_tab_resolver_does_not_use_list_visible_folders() {
+        let body = resolver_body();
+        assert!(body.contains("FROM projects"), "the resolver runs its own query: {}", body);
+        assert!(!body.contains("list_visible_folders"), "{}", body);
+    }
+
+    #[test]
+    fn show_view_schema_declares_folder_id_as_an_optional_string() {
+        let def = get_pane_tools_for_runtime("anthropic", false, true, false)
+            .into_iter()
+            .find(|t| t.name == "show_view")
+            .expect("show_view");
+        let prop = &def.parameters["properties"]["folder_id"];
+        assert_eq!(prop["type"], "string", "{:?}", def.parameters);
+        let required = def.parameters["required"].as_array().expect("required");
+        assert!(required.iter().all(|r| r != "folder_id"), "folder_id is optional");
+        assert!(prop["description"].as_str().map_or(false, |d| d.contains("ID or name")), "{:?}", prop);
+    }
+
+    #[test]
+    fn navigate_schema_still_has_only_note_id_and_project_id() {
+        let def = get_pane_tools_for_runtime("anthropic", false, true, false)
+            .into_iter()
+            .find(|t| t.name == "navigate")
+            .expect("navigate");
+        let names: std::collections::BTreeSet<&str> =
+            def.parameters["properties"].as_object().expect("properties").keys().map(|k| k.as_str()).collect();
+        assert_eq!(names, std::collections::BTreeSet::from(["note_id", "project_id"]));
+    }
+
+    #[test]
+    fn show_view_and_navigate_text_carry_the_folder_tab_route() {
+        let tools = get_pane_tools_for_runtime("anthropic", false, true, false);
+        let text = |n: &str| tools.iter().find(|t| t.name == n).expect(n).description.clone();
+        let show = text("show_view");
+        assert!(show.contains("folder_id") && show.contains("tab"), "{}", show);
+        let nav = text("navigate");
+        assert!(nav.contains("show_view") && nav.contains("folder_id"), "{}", nav);
+        assert!(!nav.to_lowercase().contains("kanban"), "navigate says board, never kanban: {}", nav);
     }
 }
