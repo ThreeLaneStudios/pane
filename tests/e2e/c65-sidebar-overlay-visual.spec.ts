@@ -1700,3 +1700,242 @@ for (const cfg of [{ width: 900, chatWidth: 600 }, { width: 1400, chatWidth: 420
     for (const c of [m.bgRgb, m.borderRgb]) expect(Math.max(...c) - Math.min(...c), `neutral, not teal or red: ${c}`).toBeLessThanOrEqual(16);
   });
 }
+
+/**
+ * #915 (part of #799): the board returns to its scroll position when the user
+ * comes back with "Board", from a card or from the gear. Real-engine proofs:
+ * jsdom has no layout, so the positions are measured here, before leaving and
+ * after coming back, with a measured precondition that the columns row and two
+ * columns overflow. The sizes come from the layout, not from a number written
+ * here: the scroll targets are fractions of each element's measured maximum.
+ */
+type Pg = import('@playwright/test').Page;
+const SCROLL_STATUSES = ['cabinet', 'todo', 'in_progress'] as const;
+
+async function openScrollBoard(page: Pg, width: number, height = 700) {
+  const rows = boardRows(['Ads', 'Launch']);
+  await page.setViewportSize({ width, height });
+  await setupHomeView(page, { projects: rows.all });
+  await page.evaluate(async (data) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = new Date().toISOString();
+    const status = (i: number) => (i < 40 ? 'cabinet' : i < 80 ? 'todo' : 'in_progress');
+    const cards = Array.from({ length: 90 }, (_, i) => ({
+      id: `card_${i}`, title: `Card ${i}`, content_preview: '', status: status(i), priority: 'medium',
+      project_id: data.projectId, folder_id: data.folders[i % 2].id, sort_order: i, tags: [], created_at: stamp, updated_at: stamp,
+    }));
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_project_notes_for_kanban') return cards;
+      if (cmd === 'get_folders') return data.folders;
+      // The project's settings page (the gear trip) asks for these; the base mock answers null.
+      if (cmd === 'list_categories' || cmd === 'list_context_pins') return [];
+      if (cmd === 'get_project_memory') return { exists: false, content: '', word_count: 0, token_estimate: 0, id: '' };
+      if (cmd === 'get_note' && typeof args?.noteId === 'string' && args.noteId.startsWith('card_')) {
+        const c = cards.find((x) => x.id === args.noteId)!;
+        return { meta: { ...c, slug: c.id, note_type: null, task_status: c.status, task_priority: 'medium' }, content: 'Body text' };
+      }
+      return inner(cmd, args);
+    };
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    canvas.canvasState.set({ view: 'kanban', data: {}, context: { projectId: data.projectId, projectName: data.projectName } });
+  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders });
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  await expect(page.locator('.kanban-column:nth-child(1) .column-content .pane-card').first()).toBeVisible();
+  // The collapse state has arrived: Done is collapsed by default.
+  await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
+}
+
+/** Every position the board has, read from the live DOM, with the measured room each one has. */
+async function boardScroll(page: Pg) {
+  return page.evaluate(() => {
+    const row = document.querySelector('.kanban-columns') as HTMLElement;
+    // The columns are named by their place (the board's fixed order), not by an attribute the app may lack.
+    const order = ['cabinet', 'todo', 'in_progress', 'review', 'done'];
+    const cols: Record<string, { top: number; max: number }> = {};
+    Array.from(row.querySelectorAll<HTMLElement>('.kanban-column')).forEach((c, i) => {
+      const content = c.querySelector<HTMLElement>('.column-content');
+      if (content) cols[order[i]] = { top: content.scrollTop, max: content.scrollHeight - content.clientHeight };
+    });
+    const canvas = document.querySelector('.canvas-content') as HTMLElement | null;
+    return {
+      left: row.scrollLeft, top: row.scrollTop, maxLeft: row.scrollWidth - row.clientWidth,
+      cols, canvasRoom: canvas ? canvas.scrollHeight - canvas.clientHeight : null,
+    };
+  });
+}
+
+/**
+ * Scrolls the row sideways and two columns by different amounts, each to a
+ * fraction of its own measured maximum, then reads them back. The precondition
+ * is asserted here: the row and both columns really overflow.
+ */
+async function scrollTheBoard(page: Pg) {
+  const before = await boardScroll(page);
+  expect(before.maxLeft, 'the columns row overflows sideways').toBeGreaterThan(0);
+  expect(before.cols.cabinet.max, 'the cabinet column overflows').toBeGreaterThan(0);
+  expect(before.cols.todo.max, 'the todo column overflows').toBeGreaterThan(0);
+  await page.evaluate(() => {
+    const row = document.querySelector('.kanban-columns') as HTMLElement;
+    row.scrollLeft = (row.scrollWidth - row.clientWidth) / 2;
+    const set = (nth: number, fraction: number) => {
+      const el = document.querySelector(`.kanban-column:nth-child(${nth}) .column-content`) as HTMLElement;
+      el.scrollTop = (el.scrollHeight - el.clientHeight) * fraction;
+    };
+    set(1, 1 / 3); // cabinet
+    set(2, 2 / 3); // todo
+  });
+  const after = await boardScroll(page);
+  expect(after.left, 'the row moved sideways').toBeGreaterThan(0);
+  expect(after.cols.cabinet.top, 'cabinet moved').toBeGreaterThan(0);
+  expect(after.cols.todo.top, 'todo moved').toBeGreaterThan(0);
+  expect(Math.abs(after.cols.cabinet.top - after.cols.todo.top), 'the two columns are at different places').toBeGreaterThan(1);
+  return after;
+}
+
+/** The board is back at the stored place, to within a pixel, measured once the app has put it there. */
+async function expectBoardAt(page: Pg, stored: Awaited<ReturnType<typeof boardScroll>>, label: string) {
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
+  await expect.poll(async () => {
+    const now = await boardScroll(page);
+    return [now.left, now.cols.cabinet?.top, now.cols.todo?.top].map((v, i) => {
+      const want = [stored.left, stored.cols.cabinet.top, stored.cols.todo.top][i];
+      return Math.abs((v ?? Number.NaN) - want) <= 1;
+    });
+  }, { message: `${label}: the row, cabinet, and todo are where they were`, timeout: 5000 }).toEqual([true, true, true]);
+  const now = await boardScroll(page);
+  console.log(`#915 ${label}: before left ${stored.left} cabinet ${stored.cols.cabinet.top} todo ${stored.cols.todo.top}; after left ${now.left} cabinet ${now.cols.cabinet.top} todo ${now.cols.todo.top}`);
+}
+
+/** Clicks a card whose centre is on screen (inside its column and the columns row), by that centre, so nothing scrolls first. */
+async function clickAVisibleCard(page: Pg) {
+  const point = await page.evaluate(() => {
+    const rowBox = (document.querySelector('.kanban-columns') as HTMLElement).getBoundingClientRect();
+    for (const content of Array.from(document.querySelectorAll<HTMLElement>('.kanban-column .column-content'))) {
+      const box = content.getBoundingClientRect();
+      for (const card of Array.from(content.querySelectorAll<HTMLElement>('.pane-card'))) {
+        const r = card.getBoundingClientRect();
+        const x = r.left + r.width / 2;
+        const y = r.top + r.height / 2;
+        // The card's centre is inside its column's box and inside the columns row's box.
+        const inColumn = r.top >= box.top && r.bottom <= box.bottom && x >= box.left && x <= box.right;
+        const inRow = x >= rowBox.left && x <= rowBox.right;
+        if (inColumn && inRow) return { x, y };
+      }
+    }
+    return null;
+  });
+  expect(point, 'a card is fully visible').not.toBeNull();
+  await page.mouse.click(point!.x, point!.y);
+}
+
+test('#915 card round trip: leaving by a card click and coming back with Board returns the same place', async ({ page }) => {
+  await openScrollBoard(page, 900);
+  const before = await scrollTheBoard(page);
+  await clickAVisibleCard(page);
+  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await expect(page.locator('[data-testid="kanban-board"]')).toHaveCount(0);
+  await page.locator('[data-testid="desk-note"] .desk-note__board').click();
+  await expectBoardAt(page, before, 'card trip');
+});
+
+test('#915 the window is made wider between leaving and coming back: the restored scrollLeft is the stored value clamped to the new maximum', async ({ page }) => {
+  await openScrollBoard(page, 900);
+  const stored = await scrollTheBoard(page);
+  await clickAVisibleCard(page);
+  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await page.setViewportSize({ width: 1400, height: 700 });
+  await page.locator('[data-testid="desk-note"] .desk-note__board').click();
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
+  await expect.poll(async () => {
+    const now = await boardScroll(page);
+    return Math.abs(now.left - Math.min(stored.left, now.maxLeft)) <= 1;
+  }, { timeout: 5000 }).toBe(true);
+  const now = await boardScroll(page);
+  console.log(`#915 wider window: stored left ${stored.left}, new max ${now.maxLeft}, restored ${now.left}`);
+  expect(stored.left, 'the stored value is past the new maximum, so the clamp is what is measured').toBeGreaterThan(now.maxLeft);
+});
+
+test('#915 PIN: leaving by a card and then clicking the project in the left menu (not Board): the board opens at the top, nothing is remembered', async ({ page }) => {
+  await openScrollBoard(page, 900);
+  await scrollTheBoard(page);
+  await clickAVisibleCard(page);
+  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await page.hover('.sidebar');
+  await page.locator('.sidebar .project-name-link', { hasText: 'Website Redesign' }).first().click();
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
+  const now = await boardScroll(page);
+  expect(now.left).toBe(0);
+  expect(now.top).toBe(0);
+  for (const s of SCROLL_STATUSES) expect(now.cols[s].top, `${s} at the top`).toBe(0);
+});
+
+test('#915 the page does not scroll: .canvas-content has no room to scroll before leaving and after coming back', async ({ page }) => {
+  await openScrollBoard(page, 900);
+  const before = await scrollTheBoard(page);
+  expect(before.canvasRoom, 'the canvas has nothing to scroll before').toBeLessThanOrEqual(0);
+  await clickAVisibleCard(page);
+  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await page.locator('[data-testid="desk-note"] .desk-note__board').click();
+  await expectBoardAt(page, before, 'page check');
+  expect((await boardScroll(page)).canvasRoom, 'the canvas has nothing to scroll after').toBeLessThanOrEqual(0);
+});
+
+/**
+ * #919 (part of #799): a task-list item opened from a subtask notification is
+ * highlighted once its list has loaded, scrolled into view, and the highlight
+ * ends by `animationend`. The note is not open when the notification is
+ * clicked, so the list has to load after the request is made.
+ */
+test('#919 a note with a checklist opened from a subtask notification: the row carries the flash class once its list has loaded, is in view, and loses the class by animationend', async ({ page }) => {
+  const rows = boardRows(['Ads', 'Launch']);
+  await page.setViewportSize({ width: 1400, height: 700 });
+  await setupHomeView(page, { projects: rows.all });
+  await page.evaluate(async (data) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = new Date().toISOString();
+    const meta = {
+      id: data.noteId, slug: data.noteId, title: 'Launch checklist', project_id: data.projectId, folder_id: 'fld_0',
+      note_type: null, status: 'todo', task_status: 'todo', priority: 'medium', task_priority: 'medium',
+      tags: [], created_at: stamp, updated_at: stamp,
+    };
+    const items = Array.from({ length: 60 }, (_, i) => ({
+      id: `sub_${i}`, note_id: data.noteId, text: `Item ${i}`, done: false, sort_order: i, due_date: null, created_at: stamp, updated_at: stamp,
+    }));
+    const notif = {
+      id: 'notif_1', type: 'reminder', title: 'Item 55 is due', body: 'Due today', source: 'system', read: 0,
+      created_at: '2026-12-18 12:00:00', target_kind: 'subtask', target_id: data.target,
+    };
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_note' && args?.noteId === data.noteId) return { meta, content: '<div data-component="checklist"></div>' };
+      if (cmd === 'get_note_raw' && args?.noteId === data.noteId) return { meta, content: '' };
+      if (cmd === 'get_folders') return data.folders;
+      if (cmd === 'get_notifications') return [notif];
+      if (cmd === 'get_unread_notification_count') return 1;
+      if (cmd === 'get_subtask_parent_note_id') return data.noteId;
+      if (cmd === 'get_subtasks_for_note' && args?.noteId === data.noteId) return items;
+      return inner(cmd, args);
+    };
+  }, { projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID, folders: rows.folders, target: 'sub_55' });
+  await page.hover('.sidebar');
+  await page.locator('button[title="Notifications"]').click();
+  await page.locator('.nt-row').first().click();
+  const row = page.locator('.nb-row', { hasText: 'Item 55' });
+  await expect(row).toHaveClass(/is-routed/);
+  // In view: inside the window, and inside the editor's scroll box that holds the list.
+  const view = await row.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom, vh: window.innerHeight };
+  });
+  console.log(`#919 row at ${view.top.toFixed(0)}..${view.bottom.toFixed(0)} in a ${view.vh}px window`);
+  expect(view.top, 'the row top is on screen').toBeGreaterThanOrEqual(0);
+  expect(view.bottom, 'the row bottom is on screen').toBeLessThanOrEqual(view.vh);
+  // The real engine fires animationend for the row; the class goes away by itself.
+  await expect(row).not.toHaveClass(/is-routed/);
+  await expect(page.locator('.nb-row.is-routed')).toHaveCount(0);
+});
