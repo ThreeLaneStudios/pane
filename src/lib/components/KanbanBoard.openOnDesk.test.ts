@@ -361,3 +361,21 @@ describe('#917 the side panel and its plumbing are gone', () => {
     await vi.waitFor(() => expect(container.querySelector('[data-testid="card-menu"]')).toBeNull());
   });
 });
+
+describe('#1123 the record does not outlive an open that was overtaken', () => {
+  it('20: a card open overtaken by Home before the note view mounts leaves no record', async () => {
+    // navigateTo answers "stale": another navigation (Home) took the Desk first, so it returns normally.
+    const navSpy = spyNavigate(async () => {
+      canvasState.set({ view: 'home', data: {}, context: {} } as any);
+      return { threadId: 't', messages: [], shouldClearMessages: false, shouldLoadMessages: false };
+    });
+    await mountBoard();
+    await fireEvent.click(cardEl('Alpha one'));
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    // The record was written before the call (the trip began) ...
+    expect(navCalls[0].record).toEqual({ projectId: PROJECT_ID, folderId: null, scroll: BOARD_SCROLL });
+    await flush();
+    // ... and is gone once the Desk showed Home, with no note view ever mounted.
+    expect(get(boardReturn)).toBeNull();
+  });
+});

@@ -81,6 +81,80 @@ describe('editorSave store — #1735', () => {
   });
 });
 
+describe('trackEditorSave and whenEditorSaved (#1123)', () => {
+  beforeEach(() => { setEditorSavePromise(Promise.resolve()); });
+
+  /** True when the promise has not settled after the microtask queue drains. */
+  async function isPending(p: Promise<unknown>): Promise<boolean> {
+    let settled = false;
+    p.then(() => { settled = true; }, () => { settled = true; });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    return !settled;
+  }
+  function deferred() {
+    let resolve!: () => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  it('trackEditorSave keeps an earlier unfinished save: whenEditorSaved stays pending until both resolve', async () => {
+    const { trackEditorSave, whenEditorSaved } = await import('./editorSave');
+    const first = deferred();
+    const second = deferred();
+    trackEditorSave(first.promise);
+    trackEditorSave(second.promise);
+
+    const waiting = whenEditorSaved();
+    second.resolve();
+    expect(await isPending(waiting), 'the second save is done but the first is not').toBe(true);
+
+    first.resolve();
+    await waiting;
+    expect(await isPending(whenEditorSaved())).toBe(false);
+  });
+
+  it('trackEditorSave hands the same promise back, and a rejected save still ends the wait', async () => {
+    const { trackEditorSave, whenEditorSaved } = await import('./editorSave');
+    const failing = deferred();
+    const handedBack = trackEditorSave(failing.promise);
+    expect(handedBack).toBe(failing.promise);
+
+    const waiting = whenEditorSaved();
+    expect(await isPending(waiting)).toBe(true);
+    failing.reject(new Error('disk full'));
+    await expect(handedBack).rejects.toThrow('disk full');
+    await expect(waiting, 'the wait resolves, it does not throw').resolves.toBeUndefined();
+  });
+
+  it('whenEditorSaved reads the promise when called, not when imported', async () => {
+    const { trackEditorSave, whenEditorSaved } = await import('./editorSave');
+    const early = whenEditorSaved();
+    await early;
+    const late = deferred();
+    trackEditorSave(late.promise);
+    const waiting = whenEditorSaved();
+    expect(await isPending(waiting), 'a save tracked after import is waited for').toBe(true);
+    late.resolve();
+    await waiting;
+  });
+
+  it('PIN: with nothing tracked, whenEditorSaved is already resolved', async () => {
+    const { whenEditorSaved } = await import('./editorSave');
+    expect(await isPending(whenEditorSaved())).toBe(false);
+  });
+
+  it('PIN: setEditorSavePromise still replaces the promise', async () => {
+    const mod = await import('./editorSave');
+    const replaced = deferred();
+    mod.setEditorSavePromise(replaced.promise);
+    expect(await isPending(mod.editorSavePromise)).toBe(true);
+    mod.setEditorSavePromise(Promise.resolve());
+    expect(await isPending(mod.editorSavePromise)).toBe(false);
+    replaced.resolve();
+  });
+});
+
 /**
  * Integration test notes (requires Svelte component mounting + TipTap):
  *
