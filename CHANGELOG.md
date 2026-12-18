@@ -14,6 +14,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - Going to a project's settings from the board and pressing Board now returns to the same folder tab and scroll position, and the page's back link reads "Board". (#1123)
 - internal: Every Editor save is tracked, so a closing note's blur and debounced saves are awaited; the board return record is dropped when the Desk leaves the board, the note, and the project settings. (#1123)
 - internal: The render gate no longer replaces the project settings page while its project loads. (#1123)
+- Creating a project from All Projects now lands on the top of its settings page, even if the form was scrolled down. (#1123)
 - Picking a note in the quick switcher now opens it on the Desk at once, with no flash of the old folder screen and no wait. (#918)
 - The go-to-note arrow on an audio player opens the note on the Desk. (#918)
 - Open in a project's right-click menu opens the project's board, the same as clicking the project. (#918)
