@@ -17,6 +17,7 @@
  */
 import { get, writable } from 'svelte/store';
 import { navigateTo } from '$lib/services/navigation';
+import { canvasState } from '$lib/stores/canvas';
 
 /**
  * #915: where the board was scrolled when the user left it, read from the live
@@ -48,14 +49,41 @@ export interface PendingBoardScroll {
 
 export const boardReturn = writable<BoardReturn | null>(null);
 
-export function rememberBoardReturn(projectId: string, folderId: string | null, _scroll?: BoardScroll): void {
-  boardReturn.set({ projectId, folderId });
+/**
+ * The scroll is optional and the key is absent when none is given, so a record
+ * written with no scroll is exactly `{ projectId, folderId }`.
+ */
+export function rememberBoardReturn(projectId: string, folderId: string | null, scroll?: BoardScroll): void {
+  // A new record starts a new trip: whatever an earlier trip left is dropped.
+  pendingBoardScroll = null;
+  boardReturn.set(scroll ? { projectId, folderId, scroll } : { projectId, folderId });
 }
 
-/** STUB (#915): neutral body, replaced in the build commit. */
-export function takeBoardScroll(_projectId: string | undefined): PendingBoardScroll | null {
-  return null;
+// #915: the one-trip holder between the record being used and the board
+// mounting. It is not a second memory: it lives only from "Board" until the
+// board takes it, and is dropped on every other path (see the subscription).
+let pendingBoardScroll: PendingBoardScroll | null = null;
+
+/**
+ * The board calls this once, in `onMount`, before it clears the record. It
+ * returns the scroll only when it was handed over for this project, and always
+ * empties the holder.
+ */
+export function takeBoardScroll(projectId: string | undefined): PendingBoardScroll | null {
+  const pending = pendingBoardScroll;
+  pendingBoardScroll = null;
+  return pending && projectId && pending.projectId === projectId ? pending : null;
 }
+
+// The holder is dropped when the Desk moves to any view but this project's
+// board before the board takes it. It fires on a change, so the move to the
+// board itself keeps it.
+canvasState.subscribe((state) => {
+  if (!pendingBoardScroll) return;
+  if (state.view !== 'kanban' || state.context.projectId !== pendingBoardScroll.projectId) {
+    pendingBoardScroll = null;
+  }
+});
 
 /** The record, only if it was written for this project. */
 export function peekBoardReturn(projectId: string | undefined): BoardReturn | null {
@@ -72,7 +100,7 @@ export function returnToBoard(projectId: string): boolean {
   if (!record) return false;
   boardReturn.set(null);
   console.log('[BOARD-RETURN] Back to board:', record.projectId, 'folder:', record.folderId ?? 'all');
-  openBoard(record.projectId, record.folderId);
+  openBoard(record.projectId, record.folderId, record.scroll);
   return true;
 }
 
@@ -88,8 +116,12 @@ export function goToBoard(projectId: string): void {
 }
 
 /** The one opener both returns share: the only `kanban` navigation in this file. */
-function openBoard(projectId: string, folderId: string | null): void {
+function openBoard(projectId: string, folderId: string | null, scroll?: BoardScroll): void {
+  // #915: the scroll is handed over here, never through the destination or the
+  // canvas context (the context is copied forward on every update).
+  pendingBoardScroll = scroll ? { projectId, folderId, scroll } : null;
   navigateTo({ view: 'kanban', projectId, folderId: folderId ?? undefined }).catch((e) => {
+    pendingBoardScroll = null;
     console.error('[BOARD-RETURN] Failed to open the board:', e);
   });
 }

@@ -370,7 +370,10 @@ describe('#915 the restore', () => {
     const write = between(SOURCE, '// #915 write: begin', '// #915 write: end');
     const restore = between(SOURCE, '// #915 restore: begin', '// #915 restore: end');
     expect(restore).toContain('scrollLeft');
-    expect(restore).toContain('takeBoardScroll');
+    // The take is in onMount, before the record is cleared.
+    const onMount = between(SOURCE, 'onMount(() => {', 'window.addEventListener(\'pane-new-task\'');
+    expect(onMount.indexOf('takeBoardScroll(')).toBeGreaterThan(-1);
+    expect(onMount.indexOf('takeBoardScroll(')).toBeLessThan(onMount.indexOf('clearBoardReturn()'));
     for (const part of [write, restore]) {
       const code = codeOnly(part);
       expect(code).not.toMatch(/setTimeout|setInterval|requestAnimationFrame|queueMicrotask/);
