@@ -3,7 +3,7 @@
  * many." `Trash.svelte`'s hand-rolled Delete Permanently (and Empty Trash,
  * which shared the exact same modal/state machine) confirm modal is
  * replaced with the shared `ConfirmDialog.svelte` component — the same one
- * Sidebar/NotesBrowser/AllTasksView/KanbanBoard/NewProviderModal/Onboarding/
+ * Sidebar/the old folder view/AllTasksView/KanbanBoard/NewProviderModal/Onboarding/
  * ProviderConnectionCard already use.
  *
  * Scope-doc-confirmed root cause (2026-10-16 audit, item 7): the hand-rolled

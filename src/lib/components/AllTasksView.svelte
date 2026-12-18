@@ -40,7 +40,7 @@
   let subtaskCounts: Record<string, number> = $state({});
   // #2339 PR 15a: card-face summaries (col/row/formula counts + col types)
   // for whichever loaded allTaskNotes are sheet notes, keyed by note id.
-  // Same pattern as KanbanBoard.svelte/NotesBrowser.svelte's sheetSummaries/
+  // Same pattern as KanbanBoard.svelte's sheetSummaries/
   // cardSummaryFor — one batched fetch per loadData() pass. AllTasksView
   // routes every task through this same Card.svelte/normalizeNoteMeta path
   // (confirmed at build time: no separate bespoke list-density row renderer

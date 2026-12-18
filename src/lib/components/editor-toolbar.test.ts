@@ -638,7 +638,7 @@ describe('handleFolderMove — ordering + error visibility (#3053 item 2)', () =
   /** The ordering regression test (#3053 item 2): `onMoved()` can
    *  synchronously destroy the Editor instance whose closure is still
    *  running past it (both real callers — AllTasksView's
-   *  `handleCloseEditor`, NotesBrowser's `goBackToCards` — null
+   *  `handleCloseEditor`, the old folder view's `goBackToCards` — null
    *  `$activeNote` synchronously, and both render sites gate `<Editor>`
    *  on `$activeNote`). This `noteMeta` throws on any field access made
    *  AFTER `onMoved()` runs, simulating a destroyed component's prop

@@ -36,7 +36,7 @@ export async function createNote(notebook?: string): Promise<NoteContent> {
 
 /**
  * #3044 (revisited): the ONE shared "create a new note" function.
- * `NotesBrowser.svelte`'s New Note button and `+page.svelte`'s Cmd+N
+ * the board's New Note button and `+page.svelte`'s Cmd+N
  * handler both call this directly — neither has any creation code of its
  * own anymore. Deliberately reads/writes stores only, never a component's
  * local state, so it works whether or not any particular component is
@@ -55,7 +55,7 @@ export async function createNote(notebook?: string): Promise<NoteContent> {
  * activeNote-then-canvasState sequencing `selectNote()` below already
  * uses (set `$activeNote` first, THEN write `canvasState`), so it opens
  * correctly regardless of which screen Cmd+N or the button was pressed
- * from: already-rendering `NotesBrowser` (`notes_browser`/`note_editor`)
+ * from: an already-rendering note view (`note_editor`)
  * picks it up with no remount since the view value may not even change,
  * and any other project-scoped screen (e.g. `project_config`) navigates
  * straight into the note editor.
@@ -107,12 +107,12 @@ export async function createNewNote(): Promise<void> {
 }
 
 /**
- * #3044 delta-2 (Reed) — the shared check. Both `NotesBrowser.svelte`'s
+ * #3044 delta-2 (Reed) — the shared check. Both the old folder view's
  * and `KanbanBoard.svelte`'s `onMount` used to run an unconditional
  * `$activeNote = null` as their first statement. Each one's own comment
  * explains why: drop a STALE note carried over from whatever view was
  * active before THIS one mounted (e.g. a note left open in Kanban must
- * not reopen itself the instant NotesBrowser mounts for an unrelated
+ * not reopen itself the instant a board mounts for an unrelated
  * reason). That protection is real and must survive.
  *
  * The bug: it fired unconditionally, so it ALSO wiped a note a
@@ -122,7 +122,7 @@ export async function createNewNote(): Promise<void> {
  * the two — when that view write is this component's FIRST mount (Cmd+N
  * from a non-Notes screen; a wiki-link click from AllTasksView or
  * Kanban's own editor panel, both of which call `selectNote()` while
- * NotesBrowser isn't mounted), the mount's onMount runs in response and,
+ * the board isn't mounted), the mount's onMount runs in response and,
  * pre-fix, nulled the very note that write had just set — before the
  * caller, or the user, could ever observe it.
  *
@@ -135,9 +135,8 @@ export async function createNewNote(): Promise<void> {
  * match what's currently active) — the stale-carry-over protection is
  * unchanged for every case it originally existed to cover.
  *
- * One function, not a copy per component — `NotesBrowser.svelte` and
- * `KanbanBoard.svelte`'s `onMount`s both call this and nothing else for
- * their activeNote handling.
+ * One function, not a copy per component — `KanbanBoard.svelte`'s `onMount`
+ * calls this and nothing else for its activeNote handling.
  */
 export function clearStaleActiveNoteOnMount(): void {
   const current = get(activeNote);
@@ -400,9 +399,6 @@ export async function updateTaskFields(
   } catch (e) {
     console.error('Failed to persist task fields to DB:', e);
   }
-  
-  // Emit event so views can react to task field changes
-  window.dispatchEvent(new CustomEvent('task-fields-updated', { detail: { noteId, fields } }));
 }
 
 export async function listTasks(filters?: { 

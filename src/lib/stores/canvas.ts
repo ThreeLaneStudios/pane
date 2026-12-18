@@ -3,10 +3,10 @@ import { writable } from 'svelte/store';
 export type CanvasViewType = 
   | 'welcome'        // Default blank/welcome screen
   | 'project_list'   // All projects grouped by category
-  // | 'project_detail' // REMOVED v10.13.0 - replaced by notes_browser
+  // | 'project_detail' // REMOVED v10.13.0 - replaced by the project's board
   | 'note_editor'    // Single note in editor
   // | 'note_list' // REMOVED #3044 item 5 — pure rendering alias of
-  // notes_browser (CanvasRenderer.svelte rendered both identically) with
+  // the old folder view (CanvasRenderer.svelte rendered both identically) with
   // ZERO real call sites left anywhere (user OR agent) once #3044 item 3
   // deleted +page.svelte's own handleNewNote, its only citation
   // (userReachableScan.ts's derived scan, run after that deletion,
@@ -25,8 +25,7 @@ export type CanvasViewType =
   // | 'dashboard' // REMOVED #3044 item 5 — zero real call sites anywhere
   // (user or agent), same basis as 'task_list' above. Its inline render
   // branch in CanvasRenderer.svelte is deleted in the same commit.
-  | 'notes_browser'  // OLD folder view: nothing opens it since #918 (not in RENDERED_CANVAS_VIEWS or USER_REACHABLE_VIEWS); #920 removes this member
-  // | 'folder_detail'  // REMOVED v10.13.0 - replaced by notes_browser
+  // | 'folder_detail'  // REMOVED v10.13.0 - replaced by the project's board
   | 'trash'          // Trash view
   | 'tag'            // Tag filter view
   | 'tags-manage'    // Tag management view
@@ -44,10 +43,9 @@ export type CanvasViewType =
  * treats any `view` string NOT in this list as unrecognized and surfaces a
  * visible error instead of silently doing nothing (#3036 PR2 item 4).
  *
- * #918: `notes_browser` (the old folder view) is no longer here: nothing a
- * user or the agent can do opens it, so a stray payload naming it is a visible
- * error, not a drawn folder view. `CanvasRenderer.svelte` still has its render
- * branch until #920 deletes the view.
+ * #918 and #920: the old folder view is no longer here, and no longer exists:
+ * nothing a user or the agent can do opens it, so a stray payload naming it is a
+ * visible error (the "Unknown view" fallback), not a drawn folder view.
  *
  * #3044 item 5: `task_list` and `dashboard` used to also be here —
  * CanvasRenderer.svelte COULD draw both, but #3043 had already found
@@ -111,7 +109,7 @@ export const USER_REACHABLE_VIEWS = [
  * by `canvas.showViewParity.test.ts` — #3036 PR2's original screen
  * enumeration, narrowed by #3043 (Matt's ruling removed `task_list` and
  * `dashboard`: both render fine but no user control opens either one).
- * #909 replaced `notes_browser` with `kanban` (a project's board, the default)
+ * #909 replaced the old folder view with `kanban` (a project's board, the default)
  * and removed `show_view`'s `tab`.
  *
  * Deliberately excluded, with reasons (see the #3036 PR2 PR body and the

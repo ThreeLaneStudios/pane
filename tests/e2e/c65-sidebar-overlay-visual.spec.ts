@@ -924,10 +924,10 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
 const GEAR_LONG_NAME = 'Quarterly planning and launch review for the whole team'.padEnd(60, 'x');
 const MENU_OTHER_FOLDERS = Array.from({ length: 40 }, (_, i) => `Other folder ${String(i).padStart(2, '0')}`);
 
-function menuRows(folderNames: string[], otherFolderNames: string[], projectName: string) {
+function menuRows(folderNames: string[], otherFolderNames: string[], projectName: string, category?: string | null) {
   const stamp = new Date().toISOString();
   const base = boardRows(folderNames);
-  const project = { ...base.project, name: projectName };
+  const project = { ...base.project, name: projectName, ...(category === undefined ? {} : { category }) };
   const other = { id: 'proj_other', name: 'Other Project', category: 'Work', is_favorite: false, parent_id: null, sort_order: 1, created_at: stamp, updated_at: stamp };
   const otherFolders = otherFolderNames.map((name, i) => ({
     id: `ofld_${i}`, name, parent_id: 'proj_other', sort_order: i, is_system: false, created_at: stamp, updated_at: stamp,
@@ -938,9 +938,9 @@ function menuRows(folderNames: string[], otherFolderNames: string[], projectName
 async function openMenuBoard(
   page: import('@playwright/test').Page,
   size: { width: number; height: number },
-  opts: { projectName?: string; folderNames?: string[]; otherFolderNames?: string[] } = {},
+  opts: { projectName?: string; folderNames?: string[]; otherFolderNames?: string[]; category?: string | null; categories?: Array<{ category: string; color: string }> } = {},
 ) {
-  const rows = menuRows(opts.folderNames ?? ['Ads', 'Content', 'Design'], opts.otherFolderNames ?? ['Inbox', 'Archive'], opts.projectName ?? 'Website Redesign');
+  const rows = menuRows(opts.folderNames ?? ['Ads', 'Content', 'Design'], opts.otherFolderNames ?? ['Inbox', 'Archive'], opts.projectName ?? 'Website Redesign', opts.category);
   await page.setViewportSize(size);
   await setupHomeView(page, { projects: rows.all });
   await page.evaluate(async (data) => {
@@ -955,6 +955,7 @@ async function openMenuBoard(
         }));
       }
       if (cmd === 'get_folders') return data.folders;
+      if (cmd === 'list_categories' && data.categories) return data.categories;
       return inner(cmd, args);
     };
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
@@ -963,7 +964,7 @@ async function openMenuBoard(
       view: 'kanban', data: {},
       context: { projectId: data.projectId, projectName: data.projectName },
     });
-  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders });
+  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders, categories: opts.categories ?? null });
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   await expect(page.locator('.pane-card').first()).toBeVisible();
 }
@@ -1074,6 +1075,138 @@ test('#913 a long project name is cut with an ellipsis inside its row', async ({
   expect(b.nameOverflow).toBe('ellipsis');
   expect(b.name.right, 'the name ends before the first action').toBeLessThanOrEqual(Math.min(b.newNote.left, b.newSheet?.left ?? Infinity, b.caret?.left ?? Infinity) + 0.5);
   console.log(`#913 name at 560: ${b.name.width.toFixed(1)} wide, cut ${b.nameCut}, ${b.nameOverflow}`);
+});
+
+/**
+ * #1121 (part of #799): the board header has no back arrow. Its first item is a
+ * small dot in the project's category colour (read from `list_categories`, the
+ * left menu's source), then the project name. Measured in the real engine, never
+ * against a typed pixel number: the dot's size is read from the left menu's own
+ * `.ps-cat__dot` rule in `Sidebar.svelte`, and the gap from the header's computed
+ * style. Run in real Chrome here; WebKit is CI's job.
+ */
+const DOT_CATEGORY = 'Work';
+const DOT_COLOR = '#3366cc';
+const DOT_RGB = 'rgb(51, 102, 204)';
+/** The left menu's own dot size, read from the `.ps-cat__dot` rule in Sidebar.svelte's source (a pin, so the two cannot drift). */
+async function sidebarDotSize(page: import('@playwright/test').Page) {
+  return page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const css: string = (await load('/src/lib/components/Sidebar.svelte?raw')).default;
+    const rule = /\.ps-cat__dot\s*\{([^}]*)\}/.exec(css);
+    const w = /width:\s*([\d.]+)px/.exec(rule?.[1] ?? '');
+    const h = /height:\s*([\d.]+)px/.exec(rule?.[1] ?? '');
+    return { width: w ? parseFloat(w[1]) : NaN, height: h ? parseFloat(h[1]) : NaN };
+  });
+}
+
+async function dotBoxes(page: import('@playwright/test').Page) {
+  return page.locator('.kanban-header').evaluate((header) => {
+    const rect = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height, cy: (b.top + b.bottom) / 2 };
+    };
+    const left = header.querySelector('.header-left')!;
+    const dot = header.querySelector('.board-category-dot') as HTMLElement | null;
+    const h2 = header.querySelector('h2') as HTMLElement;
+    const probe = document.createElement('span');
+    probe.style.background = 'var(--fg-4)';
+    document.body.appendChild(probe);
+    const grey = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return {
+      header: rect(header)!,
+      padLeft: parseFloat(getComputedStyle(header).paddingLeft) || 0,
+      gap: parseFloat(getComputedStyle(left).columnGap) || 0,
+      backBtns: header.querySelectorAll('.back-btn').length,
+      buttonsInLeft: left.querySelectorAll('button').length,
+      dot: rect(dot),
+      dotBg: dot ? getComputedStyle(dot).backgroundColor : null,
+      dotVisibility: dot ? getComputedStyle(dot).visibility : null,
+      dotRole: dot?.getAttribute('role') ?? null,
+      dotLabel: dot?.getAttribute('aria-label') ?? null,
+      dotTitle: dot?.getAttribute('title') ?? null,
+      grey,
+      name: rect(h2)!,
+      nameCut: h2.scrollWidth > h2.clientWidth + 1,
+      nameOverflow: getComputedStyle(h2).textOverflow,
+      actions: rect(header.querySelector('.kanban-actions'))!,
+    };
+  });
+}
+type DotBoxes = Awaited<ReturnType<typeof dotBoxes>>;
+
+/** Everything #1121 requires of the header at any width. Empty means it holds. */
+function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: number; height: number }): string[] {
+  const EPS = 0.5;
+  const problems: string[] = [];
+  if (b.backBtns !== 0) problems.push(`${b.backBtns} .back-btn left in the header`);
+  if (b.buttonsInLeft !== 0) problems.push(`${b.buttonsInLeft} button(s) inside .header-left`);
+  const d = b.dot;
+  if (!d) return [...problems, 'there is no .board-category-dot'];
+  if (b.dotRole !== 'img' || b.dotVisibility !== 'visible') problems.push(`the dot is not drawn (role ${b.dotRole}, visibility ${b.dotVisibility})`);
+  if (Math.abs(d.left - (b.header.left + b.padLeft)) > EPS) problems.push(`the dot starts at ${d.left.toFixed(1)}, not the header's padding edge ${(b.header.left + b.padLeft).toFixed(1)}`);
+  if (Math.abs(b.name.left - (d.right + b.gap)) > EPS) problems.push(`the name starts at ${b.name.left.toFixed(1)}, not the dot's right edge plus the gap ${(d.right + b.gap).toFixed(1)}`);
+  if (b.dotBg !== expectedBg) problems.push(`the dot is ${b.dotBg}, expected ${expectedBg}`);
+  if (Math.abs(d.width - d.height) > EPS) problems.push(`the dot is ${d.width} by ${d.height}, not round`);
+  if (Math.abs(d.width - menuDot.width) > EPS || Math.abs(d.height - menuDot.height) > EPS) problems.push(`the dot is ${d.width} by ${d.height}, the left menu's dot is ${menuDot.width} by ${menuDot.height}`);
+  if (d.left < b.header.left - EPS || d.right > b.header.right + EPS) problems.push('the dot is cut by the header');
+  if (Math.abs(d.cy - b.name.cy) > 1) problems.push(`the dot centre ${d.cy.toFixed(1)} and the name centre ${b.name.cy.toFixed(1)} differ`);
+  // The board's own (max-width: 768px) rule stacks the header: the actions sit on a second row.
+  // Measured, not assumed: the actions share the name's row only when they start above its bottom.
+  const sameRow = b.actions.top < b.name.bottom - EPS;
+  if (sameRow && Math.abs(d.cy - b.actions.cy) > 1) problems.push(`the dot centre ${d.cy.toFixed(1)} and the actions centre ${b.actions.cy.toFixed(1)} differ`);
+  if (sameRow && Math.abs(b.name.cy - b.actions.cy) > 1) problems.push('the name and the actions do not share a centre');
+  if (!sameRow && b.actions.top < b.name.bottom - EPS) problems.push('the stacked actions overlap the name row');
+  return problems;
+}
+
+for (const width of [700, 800, 1000, 1400]) {
+  test(`#1121 a dot in the category colour leads the board header, then the name, and no back arrow is left (${width}px)`, async ({ page }) => {
+    await openMenuBoard(page, { width, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+    const menuDot = await sidebarDotSize(page);
+    expect(menuDot.width, 'the left menu dot size was read from Sidebar.svelte').toBeGreaterThan(0);
+    let b = await dotBoxes(page);
+    await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB, menuDot); }, { message: `settled at ${width}` }).toEqual([]);
+    expect(b.nameCut, 'a short name is not cut').toBe(false);
+    expect(b.dotLabel).toBe(DOT_CATEGORY);
+    expect(b.dotTitle).toBe(DOT_CATEGORY);
+    const hb = await headerBoxes(page);
+    expect(gearHeaderProblems(hb)).toEqual([]);
+    console.log(`#1121 header at ${width}: dot ${b.dot!.left.toFixed(1)} to ${b.dot!.right.toFixed(1)} (${b.dot!.width} by ${b.dot!.height}), name from ${b.name.left.toFixed(1)}, gap ${b.gap}`);
+  });
+}
+
+test('#1121 the dot keeps its place and size at each header tier edge (899 and 900, 719 and 720)', async ({ page }) => {
+  await openMenuBoard(page, { width: 1600, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+  const menuDot = await sidebarDotSize(page);
+  for (const w of [HEADER_WIDE_THRESHOLD - 1, HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD - 1, HEADER_NARROW_THRESHOLD]) {
+    await setBoardContentWidth(page, w);
+    let b = await dotBoxes(page);
+    await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB, menuDot); }, { message: `settled at ${w}` }).toEqual([]);
+    expect(gearHeaderProblems(await headerBoxes(page))).toEqual([]);
+  }
+});
+
+test('#1121 a long name is cut with an ellipsis, and the dot stays at full size and inside the header', async ({ page }) => {
+  await openMenuBoard(page, { width: 1600, height: 900 }, { projectName: GEAR_LONG_NAME, category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+  const menuDot = await sidebarDotSize(page);
+  await setBoardContentWidth(page, 560);
+  let b = await dotBoxes(page);
+  await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB, menuDot); }, { message: 'settled at 560' }).toEqual([]);
+  expect(b.nameCut, 'the long name is cut').toBe(true);
+  expect(b.nameOverflow).toBe('ellipsis');
+  expect(gearHeaderProblems(await headerBoxes(page))).toEqual([]);
+});
+
+test('#1121 a project with no category shows the grey dot named Uncategorized, in the same place', async ({ page }) => {
+  await openMenuBoard(page, { width: 1000, height: 900 }, { category: null, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+  const menuDot = await sidebarDotSize(page);
+  let b = await dotBoxes(page);
+  await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, b.grey, menuDot); }, { message: 'settled' }).toEqual([]);
+  expect(b.dotLabel).toBe('Uncategorized');
+  expect(b.dotTitle).toBe('Uncategorized');
 });
 
 /** Opens the card menu with a contextmenu event at the exact window point, then the move list. */

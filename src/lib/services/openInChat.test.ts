@@ -375,11 +375,11 @@ describe('#904: openSessionInChat', () => {
     expect(invokeMock.mock.calls.filter((c) => c[0] === 'switch_session')).toEqual([]);
   });
 
-  it.each(['kanban', 'home', 'notes_browser', 'trash', 'all_tasks'])(
+  it.each(['kanban', 'home', 'trash', 'all_tasks'])(
     'never writes canvasState when the Desk is %s',
     async (view) => {
       const openSessionInChat = await load();
-      setDesk(view, view === 'kanban' || view === 'notes_browser' ? PROJ_Q.id : undefined);
+      setDesk(view, view === 'kanban' ? PROJ_Q.id : undefined);
       const before = snapshotDesk();
       const writes: unknown[] = [];
       const unsub = canvasState.subscribe((v) => writes.push(v));

@@ -12,7 +12,7 @@ import type { CanvasState } from '$lib/stores/canvas';
  * any view added later) stamps no project, so its facts go to the agent's
  * memory.
  */
-const PROJECT_CARRYING_VIEWS: readonly string[] = ['kanban', 'note_editor', 'notes_browser', 'project_config'];
+const PROJECT_CARRYING_VIEWS: readonly string[] = ['kanban', 'note_editor', 'project_config'];
 
 /** The project to stamp on a message sent now, or null. Read at SEND time only. */
 export function deskProjectForStamp(state: CanvasState | null | undefined): string | null {

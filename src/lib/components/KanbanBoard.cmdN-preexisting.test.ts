@@ -37,7 +37,7 @@
  * Harness: mirrors KanbanBoard.editor-survives-reload.test.ts's house
  * pattern — real KanbanBoard.svelte + real Editor.svelte, backed by
  * vitest-setup.ts's mockData (which implements a real create_note ->
- * update_note -> get_note round trip), rather than NotesBrowser's test's
+ * update_note -> get_note round trip), rather than the old folder view's test's
  * manual per-method api spies.
  */
 

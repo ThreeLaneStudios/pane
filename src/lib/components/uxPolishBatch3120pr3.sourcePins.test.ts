@@ -28,7 +28,7 @@ describe('C10 — New Session sheet header no longer clipped under a project too
   /// Root cause (confirmed by reading, not a guess): `.main-content`
   /// (`.chat-panel`'s own sibling in `+page.svelte`) has no `position`/
   /// `z-index` of its own, so it never forms a stacking context — every
-  /// z-index inside it (e.g. `NotesBrowser.svelte`'s sticky
+  /// z-index inside it (e.g. the old folder view's sticky
   /// `.grid-folder-toolbar`, z-index: 5) compared DIRECTLY against
   /// `.chat-panel`'s old z-index: 1 and won, painting over the entire
   /// `.chat-panel` stacking context including `NewSessionSheet.svelte`'s

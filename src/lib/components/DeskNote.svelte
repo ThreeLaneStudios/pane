@@ -7,7 +7,7 @@
    * CanvasRenderer's `note_editor` branch.
    *
    * - The shell stays mounted while `$activeNote` is null (a note switch has a
-   *   short null gap), so the Desk never flashes (NotesBrowser's #2192 lesson).
+   *   short null gap), so the Desk never flashes (the #2192 lesson).
    * - Board goes to the note's own project board: the recorded folder tab when
    *   the record is for that project, else All cards (`goToBoard`). On a load
    *   failure it uses the context's project. With no project at all it goes to

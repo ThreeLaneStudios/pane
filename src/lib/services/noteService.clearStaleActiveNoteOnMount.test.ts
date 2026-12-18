@@ -1,7 +1,7 @@
 /**
  * noteService.clearStaleActiveNoteOnMount.test.ts — #3044 delta-2 (Reed).
  *
- * The shared check. `NotesBrowser.svelte`'s and `KanbanBoard.svelte`'s
+ * The shared check. the old folder view's and `KanbanBoard.svelte`'s
  * `onMount` both used to run an unconditional `$activeNote = null` as
  * their first statement — a real protection against a STALE note carried
  * over from whatever view was active before THIS one mounted, but one
@@ -17,7 +17,7 @@
  * Svelte components mounted anywhere in this file, same "works with
  * nothing on screen" posture as `noteService.createNewNote.test.ts`. The
  * two `onMount` call sites get their own screen-level coverage elsewhere
- * (`NotesBrowser.mount-clears-activeNote.test.ts`,
+ * (the deleted folder-view test,
  * `KanbanBoard.mount-clears-activeNote.test.ts`, and the set-then-navigate
  * screen tests in `*.unmounted-note-race.test.ts`).
  */

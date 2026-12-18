@@ -145,7 +145,7 @@ describe('KanbanBoard.svelte handleCreateNewTask folder assignment — #2377', (
   // so sheets created from Kanban's + New Sheet button landed with
   // folder_id = NULL (project root) instead of General — invisible in Kanban
   // itself (which doesn't filter by folder) but missing when the user then
-  // switched to folder view (NotesBrowser), since NotesBrowser lists notes by
+  // switched to folder view (the old folder view), since the old folder view lists notes by
   // folder. This is the "sheets created from project view not appearing in
   // folder view" bug from the CHANGELOG entry.
   describe('#2874 item 15 fix #4: handleCreateNewSheet omits folderId, relies on backend auto-assign to General', () => {

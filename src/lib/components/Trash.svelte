@@ -79,7 +79,7 @@
 
   // #2874 item G: Trash's Delete Permanently (and Empty Trash, which shared
   // this same hand-rolled modal/state machine) now go through the shared
-  // ConfirmDialog.svelte component — same one Sidebar/NotesBrowser/
+  // ConfirmDialog.svelte component — same one Sidebar/
   // AllTasksView/KanbanBoard/NewProviderModal/Onboarding/ProviderConnectionCard
   // already use — instead of a forked, visually-broken (`rgba(255,255,255,0.05)`
   // background, effectively invisible) local copy. confirmTitle/confirmError

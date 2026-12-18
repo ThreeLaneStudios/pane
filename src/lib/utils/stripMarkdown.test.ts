@@ -2,7 +2,7 @@
  * stripMarkdown.test.ts — #3166 C53.
  *
  * `stripMarkdown` is the shared card-preview-snippet generator
- * (`AllTasksView.svelte`, `NotesBrowser.svelte`). It had explicit rules
+ * (`AllTasksView.svelte`, the old folder view). It had explicit rules
  * for `![alt](src)` (plain-markdown image embeds) and every other
  * standard markdown shape, but zero rule for a raw HTML block. A
  * RESIZED image's embed is not plain markdown at all — per ADR-0069 and

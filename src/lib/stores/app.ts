@@ -27,19 +27,10 @@ export const sidebarCollapsed = writable<boolean>(false);
 // $sidebarCollapsed's width-band bookkeeping above (see
 // Sidebar.svelte's own $effect write-back and docs/spec/ui-layout.md's
 // "Correction (#502)" note) - same localStorage-boolean convention as
-// cardListCollapsed below. Defaults closed (false) on first launch,
-// same as every other boolean in this convention.
+// the other saved booleans. Defaults closed (false) on first launch.
 export const sidebarMenuOpen = writable<boolean>(
   typeof window !== 'undefined' ? localStorage.getItem('pane-sidebar-menu-open') === 'true' : false
 );
-
-// View types: 'today' | 'inbox' | 'project' | 'project-aggregate' | 'folder' | 'tag' | 'search'
-export const activeView = writable<string>('today');
-
-// For project/folder view: which tab is active
-export const activeProjectTab = writable<'notes' | 'tasks'>('notes');
-export const activeViewTab = writable<'all' | 'cabinet' | 'tasks'>('all');
-export const editorListWidth = writable<number>(384);
 
 // For task view within project: list or kanban
 export const taskViewMode = writable<'list' | 'kanban'>('list');
@@ -59,10 +50,6 @@ export const navigationHistory = writable<Array<{
   tag?: string;
 }>>([]);
 export const activeTaskId = writable<string | null>(null);
-// Card list panel collapsed state (split pane view)
-export const cardListCollapsed = writable<boolean>(
-  typeof window !== 'undefined' ? localStorage.getItem('pane-card-list-collapsed') === 'true' : false
-);
 
 
 // Chat stores

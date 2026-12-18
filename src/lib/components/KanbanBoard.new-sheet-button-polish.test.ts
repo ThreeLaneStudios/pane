@@ -13,7 +13,7 @@
  * These tests exercise the REAL component source (source-text extraction /
  * regex assertions), matching the established house pattern for this file —
  * see KanbanBoard.folder-assignment.test.ts and
- * NotesBrowser.collapse-rails.test.ts's own docstrings on why full component
+ * the deleted folder-view test's own docstrings on why full component
  * mounts aren't used here (heavy Tauri/store/context dependencies).
  *
  * Harness: Vitest (jsdom) — matches existing pattern in src/lib/components/*.test.ts.

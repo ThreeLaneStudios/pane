@@ -143,12 +143,12 @@ describe('#1123 the project settings page stays mounted while its project loads'
 });
 
 describe('#1123 the other views behind the gate stay as they are', () => {
-  it('30: only project_config was added to the exclusion list: all_tasks, trash, notes_browser, note_editor, project_config, and not project_list', () => {
+  it('30: the exclusion list is all_tasks, trash, note_editor, project_config (the old folder view left it in #920), and not project_list', () => {
     const src = readFileSync(resolve(__dirname, 'CanvasRenderer.svelte'), 'utf-8');
     const line = src.split('\n').find((l) => l.includes('{#if isLoading &&'));
     expect(line, 'the render gate').toBeTruthy();
     const excluded = Array.from(line!.matchAll(/currentCanvasState\.view !== '([a-z_]+)'/g)).map((m) => m[1]).sort();
-    expect(excluded).toEqual(['all_tasks', 'note_editor', 'notes_browser', 'project_config', 'trash']);
+    expect(excluded).toEqual(['all_tasks', 'note_editor', 'project_config', 'trash']);
   });
 
   it('30b: PIN: project_list still shows its placeholder while its load is held', async () => {

@@ -12,7 +12,7 @@
  * probe) is gated behind the SAME `pane-debug` localStorage flag already used
  * elsewhere in the codebase (`ChatSidebar.svelte`, `Editor.svelte`,
  * `KanbanBoard.svelte`, `NoteList.svelte`, `Sidebar.svelte`,
- * `CanvasRenderer.svelte`, `NotesBrowser.svelte`, `noteService.ts`) — no new
+ * `CanvasRenderer.svelte`, the old folder view, `noteService.ts`) — no new
  * flag mechanism invented.
  *
  * #905c: the two other ChatPanel-side sites lived in the deleted

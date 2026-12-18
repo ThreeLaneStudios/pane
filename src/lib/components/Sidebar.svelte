@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack, tick } from 'svelte';
-  import { projects, activeProject, activeFolder, activeView, activeTag, sidebarCollapsed, sidebarMenuOpen, activeNotebook, activeProjectTab, activeNote, activeTaskId } from '$lib/stores/app';
+  import { projects, activeProject, activeFolder, activeTag, sidebarCollapsed, sidebarMenuOpen, activeNotebook, activeNote, activeTaskId } from '$lib/stores/app';
   import { get } from 'svelte/store';
   import { canvasState } from '$lib/stores/canvas';
   // probe: instrument all $activeNote write sites — investigating #2214 delete-close latch
@@ -132,9 +132,8 @@
     }
   }
 
-  // #502: write-back for $sidebarMenuOpen, same pattern as
-  // cardListCollapsed's write-back living in its own consumer
-  // (NotesBrowser.svelte) rather than in app.ts.
+  // #502: write-back for $sidebarMenuOpen, living in its own consumer
+  // rather than in app.ts.
   $effect(() => {
     if (typeof window !== 'undefined') {
       localStorage.setItem('pane-sidebar-menu-open', String($sidebarMenuOpen));

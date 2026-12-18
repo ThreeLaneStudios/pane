@@ -8,6 +8,10 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The board's header no longer has a back arrow beside the project name. It did nothing. A small dot in the project's category colour now sits where the arrow was, grey if the project has no category. (#1121)
+- Nothing in the app says "Notebook" any more. (#1121)
+- Cmd+Shift+B no longer does anything. It only collapsed the card list of the old folder screen, which is gone. (#920)
+- internal: The old two-column folder view and its tests are deleted, with its stores, listeners, and the events only it listened to. Old saved collapse and width settings for it are left in place and are never read. (#920)
 - Pressing Board right after editing a note now shows the saved title, status, and folder on its card. (#1123)
 - After Cmd+N on an open note, Board opens on All cards, where the new note is. (#1114)
 - Clicking a search-result task that cannot be opened now says so. (#1123)

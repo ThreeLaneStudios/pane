@@ -10,14 +10,14 @@
  * (enriched)` immediately followed by `canvasState.update(... view:
  * 'note_editor' ...)`, no `await` between the two — exactly
  * `createNewNote()`'s shape. Clicking a wiki link from `AllTasksView` or
- * from `KanbanBoard`'s note-editor panel calls this while `NotesBrowser`
+ * from `KanbanBoard`'s note-editor panel calls this while the old folder view
  * is NOT mounted (both are separate, mutually-exclusive branches of
  * `CanvasRenderer.svelte`'s `{:else if}` chain) — so the exact same
  * mount-wipes-the-note race applies.
  *
  * These tests call `navigateWikiLink` for real (not a mocked
  * `selectNoteFn`) with `CanvasRenderer` genuinely mounted on `all_tasks`/
- * `kanban` — not `notes_browser` — so `NotesBrowser` mounts for the first
+ * `kanban` — not the old folder view — so the note view mounts for the first
  * time in response, exactly reproducing what a real DOM click on a
  * `[[Title]]` wiki link inside either screen's embedded `Editor.svelte`
  * would trigger.
@@ -107,7 +107,7 @@ function makeTargetMeta(): NoteMeta {
 
 // CanvasRenderer.svelte's OWN #2335 reload-guard $effect notices
 // `canvasState.context.noteId` no longer matches `$activeNote` (true the
-// instant NotesBrowser's pre-fix onMount wipes it) and re-fetches the note
+// instant the old folder view's pre-fix onMount wipes it) and re-fetches the note
 // via `api.readNote` as an UNRELATED recovery path — eventually masking
 // this exact race in a real render, at the cost of a redundant reload (and,
 // in the real app, discarding anything typed in the gap). That recovery is
@@ -160,7 +160,7 @@ afterEach(() => {
   activeNote.set(null);
 });
 
-describe('#3044 delta-2 — wiki-link click from All Tasks (NotesBrowser genuinely unmounted)', () => {
+describe('#3044 delta-2 — wiki-link click from All Tasks (the note view genuinely unmounted)', () => {
   beforeEach(() => {
     canvasState.set({ view: 'all_tasks', data: {}, context: {} } as any);
     activeProject.set(null);
@@ -174,7 +174,7 @@ describe('#3044 delta-2 — wiki-link click from All Tasks (NotesBrowser genuine
     vi.spyOn(api, 'listProjects').mockResolvedValue([PROJECT]);
   });
 
-  it('opens the existing note and $activeNote survives NotesBrowser mounting for the first time', async () => {
+  it('opens the existing note and $activeNote survives the note view mounting for the first time', async () => {
     render(CanvasRenderer, { props: {} });
     await flushAsync();
 
@@ -183,7 +183,7 @@ describe('#3044 delta-2 — wiki-link click from All Tasks (NotesBrowser genuine
     await clickWikiLinkFor('Existing Target Note');
     await flushAsync();
 
-    // Red at base: NotesBrowser's onMount, firing for the first time in
+    // Red at base: the old folder view's onMount, firing for the first time in
     // response to selectNote()'s canvasState write above, used to wipe
     // this synchronously-just-set note before anyone could observe it.
     expect(get(activeNote)?.meta?.id).toBe(TARGET_NOTE_ID);

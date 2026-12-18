@@ -6,7 +6,7 @@
  * to its `onNavigate` prop. That prop is wired everywhere it's used
  * (Editor.svelte:2632 -> handleNoteNavigation, which just forwards to the
  * Editor's own `onNavigate` prop, itself wired to
- * KanbanBoard/AllTasksView/NotesBrowser's wiki-link handlers) straight into
+ * KanbanBoard/AllTasksView/the old folder view's wiki-link handlers) straight into
  * `navigateWikiLink()` (src/lib/utils/wikiLinkNavigation.ts), which is
  * already covered end-to-end for sheet-identity preservation by
  * wikiLinkNavigation.test.ts ("preserves note_type through selectNoteFn").

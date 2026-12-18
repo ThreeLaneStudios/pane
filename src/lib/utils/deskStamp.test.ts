@@ -10,7 +10,7 @@ import { deskProjectForStamp, resolveSaveMemoryProject } from './deskStamp';
 const state = (view: string, projectId?: string) => ({ view, data: {}, context: { projectId } }) as any;
 
 describe('deskProjectForStamp', () => {
-  it.each(['kanban', 'note_editor', 'notes_browser', 'project_config'])('%s carries its project', (view) => {
+  it.each(['kanban', 'note_editor', 'project_config'])('%s carries its project', (view) => {
     expect(deskProjectForStamp(state(view, 'P'))).toBe('P');
   });
 
