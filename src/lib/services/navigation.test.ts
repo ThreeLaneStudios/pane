@@ -206,7 +206,7 @@ describe('navigateTo — sessionId override (§36.7, #3050 PR 6)', () => {
 //
 // Reed's audit: "set_viewing_session has ZERO frontend call sites… zero
 // hits in src/, across all five commits." `navigateTo` is the one funnel
-// EVERY project switch / Home / trash / notes_browser / etc. navigation
+// EVERY project switch / Home / trash / board / etc. navigation
 // goes through (grep confirms every one of Sidebar.svelte's/ChatSidebar.
 // svelte's/+page.svelte's navigateTo({...}) calls resolves STEP 3's
 // thread id unconditionally, regardless of view) — wiring the ONE call
@@ -375,7 +375,7 @@ describe('navigateTo: keeps the open session (#899)', () => {
   /// T1: a project and a folder destination keep the thread.
   it.each([
     { label: 'kanban with a project', dest: { view: 'kanban' as const, projectId: TEST_PROJECT_ID } },
-    { label: 'notes_browser with a folder', dest: { view: 'notes_browser' as const, projectId: TEST_PROJECT_ID, folderId: 'folder-1' } },
+    { label: 'kanban with a folder', dest: { view: 'kanban' as const, projectId: TEST_PROJECT_ID, folderId: 'folder-1' } },
   ])('T1: $label keeps the open thread and resolves nothing', async ({ dest }) => {
     const result = await navigateTo(dest);
 

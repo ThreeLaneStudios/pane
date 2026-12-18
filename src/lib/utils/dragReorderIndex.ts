@@ -1,8 +1,8 @@
 /**
  * #2334 — Container-level Cabinet reorder drop-index resolution.
  *
- * Pure coordinate math shared by NotesBrowser.svelte's Cabinet column
- * (.folder-card-list) and KanbanBoard.svelte's Cabinet column (.column-content).
+ * Pure coordinate math used by KanbanBoard.svelte's Cabinet column (.column-content;
+ * the old folder view's Cabinet column shared it until #920).
  * One source of truth for "where will this land" — both the drop-index
  * resolution AND the drop indicator's render position derive from this same
  * function, per #2334's "single source of truth" requirement.

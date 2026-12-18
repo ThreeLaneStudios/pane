@@ -259,7 +259,7 @@ html {
    label" — .btn--ghost was explicitly rejected as too recessive to read as a
    sibling, per the addendum's own annotation).
    This app has no shared global .btn/.btn--primary box model — every host view
-   (KanbanBoard, AllTasksView, NotesBrowser) still hardcodes its own local New
+   (KanbanBoard, AllTasksView) still hardcodes its own local New
    Note button geometry (scoped Svelte styles, not this file). Rather than force
    a brand-new shared .btn box onto three already-established, independently-
    sized buttons (a much larger unrelated refactor), .btn--outline here is

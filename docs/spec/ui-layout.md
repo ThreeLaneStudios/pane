@@ -80,95 +80,13 @@ Stored in `ai_context_markers` table. Clickable to navigate. Preserves the conve
 
 ---
 
-**To be retired (#799, §42.4 and §42.5, DRAFT, not built; the Calendar page is already removed, #908):** §3.2 below describes the folder view as built today. §42 retires it: folders become tabs on the project's board, a note or sheet fills the Desk by itself, and the board's side editor in §3.3 goes. The Calendar page is removed (#908, §42.13). The board's side editor is already gone (BUILT, #917: the board has no side editor, and a card opens filling the Desk); until the other pieces are built, the rest of §3.2 and §3.3 stands.
+## 3.2 Folder View Layout (retired, #920)
 
-## 3.2 Folder View Layout
-> **Status:** BUILT — PR A (scaffold), PR B (note overlay), and PR C (collapse rails) all merged (#2180, #2252)
+> **Status:** RETIRED. The two-column Cabinet and Tasks folder view, its note overlay, and its collapse rails were deleted in #920 (part of #799, ADR-0072).
 
-Supersedes the 2026-04-16 CSS grid decision. The folder view uses a **fixed-column flex layout** where Cabinet and Tasks never resize or reflow, and notes open as a resizable `position: absolute` overlay panel instead of squeezing the columns.
-
-### CSS Custom Properties
-
-| Variable | Value | Description |
-|----------|-------|-------------|
-| `--fv-col` | `300px` | Fixed width of each expanded column (Cabinet, Tasks) |
-| `--fv-rail` | `46px` | Width of a collapsed column's slim rail |
-
-### Layout Structure
-
-```
-fv-work (flex column)
-  ├─ grid-folder-header         │ project title + New Note btn │ flex-shrink: 0, h=48px
-  └─ fv-stage (flex row)         │ position: relative, flex: 1, overflow: hidden
-       ├─ grid-folder-content     │ flex-shrink: 0; display: flex flex-col; width from children
-       │    ├─ grid-folder-toolbar │ Cabinet | Tasks header row  │ sticky, h=48px
-       │    └─ folder-columns      │ display: flex row
-       │         ├─ Cabinet column  │ width: var(--fv-col) = 300px, flex-shrink: 0
-       │         └─ Tasks column    │ width: var(--fv-col) = 300px, flex-shrink: 0
-       ├─ fv-void                  │ flex: 1 — empty state or note overlay anchor
-       └─ fv-note (overlay, PR B)  │ position: absolute; top:0; bottom:0; left:{n}px; right:0
-```
-
-**Note on `grid-folder-content` wrapper:** The two columns are wrapped in `.grid-folder-content` which holds the shared toolbar row and the scrollable column pair. The wrapper has **no explicit width** — it sizes from its children. When PR C collapses a column from `var(--fv-col)` to `var(--fv-rail)`, the wrapper shrinks automatically. No wrapper rework is required for PR C.
-
-### Column Widths
-
-- **Cabinet column**: `width: var(--fv-col); flex-shrink: 0` — never resizes, never reflows.
-- **Tasks column**: `width: var(--fv-col); flex-shrink: 0` — same discipline.
-- `--fv-col` and `--fv-rail` are declared on `.fv-stage` — single source of truth for all column-width references.
-- Combined fixed footprint: 600px (2 × `--fv-col`). The right remainder is the note overlay or empty void.
-- Narrowing the window does not auto-collapse columns; it triggers horizontal scroll. Auto-collapse is never triggered — collapse is an explicit, per-column user action.
-
-### Note Panel (Overlay)
-> **Status:** BUILT (#2182 + #2180 PR B, `feat/2180-folder-view-note-overlay-pr-b`)
-
-- `position: absolute; top: 0; bottom: 0; left: {noteLeft}px; right: 0` inside `fv-stage`.
-- Columns underneath stay **fully lit** — no scrim, no dimming.
-- Resize: left-edge drag handle (`fv-note__resize`). Same mouse logic as the kanban editor panel (`startKanbanEditorResize` at `NotesBrowser.svelte` ~line 296–306; the board's own panel is removed, #917), with delta sign matching left-edge drag.
-- **Width constraint (clamp pattern adopted from kanban editor panel):** `noteLeft` must satisfy `stageWidth - noteLeft ≥ 350px` and `stageWidth - noteLeft ≤ 800px`. Equivalent to `Math.max(350, Math.min(800, panelWidth))`. No hardcoded panel width anywhere — all sizing is clamped at runtime.
-- Panel width persists to `localStorage` key `pane-fv-note-width` (global, not per-folder).
-- Dismiss: **✕** button in note header, **Esc** key, or click on any empty space outside the panel (column background or stage void). Clicking a different card closes the current note and opens the new one.
-- **Delete-close invariant:** When a note is deleted while the panel is open, `goBackToCards()` must cancel any in-flight `selectNote()` call (via `cancelPendingSelection()`) before clearing panel state. Without this, an async selection can resolve after close and reopen the panel. (Bug fix: #2228, regression from #2224 `selectSeq` counter.)
-- No backdrop/scrim — columns remain interactive and visible behind the panel.
-
-### Column Collapse (Rails)
-> **Status:** BUILT (#2252, `feat/2252-collapse-rails`)
-
-- Each column collapses independently to a `46px` rail (`.fv-railcol`) showing: expand chevron, icon, vertical label (`writing-mode: vertical-rl; text-orientation: mixed`, uppercase, 12px/600), and a count badge pill.
-- Collapse toggled by the **collapse button** (`.fv-collapse`) in the column header (`.column-header-left`/`.column-header-right`). The header itself also narrows to `var(--fv-rail)` when its column is collapsed — required explicitly via a `.collapsed` class override, since the header row's `flex: 1` 50/50 split does not auto-narrow on its own.
-- Rail click (anywhere on `.fv-railcol`) or the expand chevron inside it expands the column back.
-- Four valid combinations, all independently reachable and covered by tests: both open, Cabinet only collapsed, Tasks only collapsed, both collapsed.
-- When both columns are collapsed and a note panel is open: `noteLeft` is recomputed to `92px` (2 × 46px) — not a reactive side-effect of note-open, but an explicit assignment fired only when a column's collapse state actually toggles while `fvNoteOpen` is true, so the user's manually-resized panel width (`pane-fv-note-width`) is never clobbered by an ordinary note-open with no collapse change. When both columns are collapsed with no note open, the note-open case simply doesn't apply until a note is selected.
-- Width transition: `transition: width 0.15s ease` on `.folder-column` (and mirrored on the header cell) via class toggle.
-- Implementation: `NotesBrowser.svelte` — no separate `FolderView.svelte` component exists; the rail markup, collapse state (`cabinetCollapsed`/`tasksCollapsed` `$state` booleans), and persistence effects live inline alongside the rest of the folder-view markup (~line 858 onward).
-- **Not the same pattern as** the kanban board's `doneCollapsed` (`NotesBrowser.svelte`, unrelated "Done" column collapse): that pattern is ephemeral (`$state` only, resets every mount, never persisted) and renders a 32px icon-only stub, not the icon+label+count rail. The two are visually and behaviorally distinct; do not conflate them.
-
-### Persistence (SQLite, per-folder)
-
-Supersedes the prior stub in this section, which specified `localStorage` keys (`pane-fv-cabinet-collapsed`, `pane-fv-tasks-collapsed`) and explicitly global (not per-folder) scope. Per Matt's ruling: collapse state must be (1) stored in SQLite, not `localStorage`, and (2) scoped per-folder, not global. The stub predated implementation and was never built as specified — this section documents the actual built behavior.
-
-- **Table:** the existing generic `ai_settings` KV table (`key TEXT PRIMARY KEY, value TEXT`) — no new table, no new migration. `ai_settings` is **not** in `CRR_TABLES` (`src-tauri/src/migrations.rs`), so it is per-device by construction and never syncs across devices.
-- **Commands:** the existing generic `get_ai_setting`/`set_ai_setting` Tauri commands (`src-tauri/src/notes.rs`, backed by `src-tauri/src/database.rs`) — zero new Rust commands, zero new registrations.
-- **Key format:** `folder:{scope_id}:cabinet:collapsed` / `folder:{scope_id}:tasks:collapsed`, where `scope_id` is `$activeFolder.id` when a folder is selected, or `$activeProject.id` when viewing a project's root-level notes with no folder selected (so root-level collapse state still persists rather than being silently dropped).
-- **Values:** literal strings `'true'` / `'false'` (same convention as `onboarding_completed` and other existing `ai_settings` boolean flags — not JSON-wrapped).
-- **Default:** a missing key (folder/scope never visited before) reads back as `null`/`None` from `get_ai_setting`, which the frontend treats as expanded (`false`). No insert-on-folder-create is needed.
-- **Load:** both keys are read via `invoke('get_ai_setting', ...)` in a `$effect` keyed off `$activeFolder`/`$activeProject` changes, alongside the existing `loadTaskNotes()` reload effect.
-- **Save:** written immediately on toggle click via `invoke('set_ai_setting', ...)` — a discrete click, not a drag, so no debounce is needed (contrast with `pane-fv-note-width`'s drag-resize, which persists on `mouseup`).
-- **Cleanup on folder deletion:** `delete_folder`'s Rust handler (`src-tauri/src/projects.rs`) runs `DELETE FROM ai_settings WHERE key LIKE 'folder:' || ?1 || ':%:collapsed'` scoped to the deleted folder's exact id before removing the `projects` row, so collapse-state rows don't orphan permanently. Covered by `test_delete_folder_cleans_up_ai_settings_collapse_rows` (verifies a sibling folder's rows are untouched).
-
-`pane-fv-note-width` (the note overlay panel width, §“Note Panel (Overlay)” above) is unaffected by this change — it remains a global `localStorage` key, since panel width is a layout preference independent of which folder is open, unlike column collapse which the user may reasonably want to differ per-folder.
-
-### Sidebar Interaction
-
-The app sidebar expands 40px → 220px on hover (CSS `transition: width`) which squeezes `main-content` (flex: 1, min-width: 0). The `fv-stage` lives inside `main-content` and shrinks accordingly:
-
-- Fixed columns stay at their exact pixel width — they do not reflow.
-- The note overlay's `right: 0` inset tracks the stage's right edge automatically — the overlay narrows as the stage narrows.
-- `noteLeft` (the overlay's left anchor) is an absolute pixel value from the stage left edge — it does not change when the sidebar expands.
-
-### Context Menu Safety
-
-`overflow: hidden` on `fv-stage` does **not** clip `position: fixed` context menus (`.context-overlay`, `.context-menu`). `position: fixed` is viewport-relative and bypasses overflow clipping entirely. No containing-block transforms are applied to `fv-stage` or any ancestor, so the behavior is reliable.
+- Folders are tabs on the project's board, and a note or sheet fills the Desk by itself: see `home-views.md` §42.4 and §42.5.
+- The board's side editor is gone too (#917), and the Calendar page is removed (#908).
+- Old saved collapse and width settings of the retired view are left in place and never read.
 
 ---
 
@@ -185,12 +103,12 @@ The Calendar page is removed (#908), so this navigation no longer starts from a 
 
 - **Every column is independently collapsible** — not gated to the Done column or to columns with more than 5 cards (the pre-#2874 behavior). Click anywhere on a column's header to toggle; the collapse indicator (`▶`/`▼`) always renders.
 - **Done defaults collapsed** for a project with no persisted collapse state yet (first-ever visit); every other column defaults expanded.
-- **Persistence (SQLite, per-project, per-column)** — reuses the exact mechanism §"Column Collapse (Rails)" → "Persistence (SQLite, per-folder)" above already documents and `NotesBrowser.svelte` already implements for its cabinet/tasks rails: the generic `ai_settings` KV table via the existing `get_ai_setting`/`set_ai_setting` Tauri commands (`src-tauri/src/notes.rs`) — zero new Rust commands, zero new migrations. `ai_settings` is not in `CRR_TABLES`, so this is deliberately per-device, never synced — correct for a local UI preference, consistent with the folder-view precedent. A prior, unrelated `localStorage`-based draft of this persistence was rejected in favor of this SQLite mechanism before landing, for the same reasons Matt's folder-view ruling above gives.
+- **Persistence (SQLite, per-project, per-column)** — reuses the mechanism the retired folder view's cabinet/tasks rails used (#2252, deleted in #920): the generic `ai_settings` KV table via the existing `get_ai_setting`/`set_ai_setting` Tauri commands (`src-tauri/src/notes.rs`) — zero new Rust commands, zero new migrations. `ai_settings` is not in `CRR_TABLES`, so this is deliberately per-device, never synced — correct for a local UI preference, consistent with the folder-view precedent. A prior, unrelated `localStorage`-based draft of this persistence was rejected in favor of this SQLite mechanism before landing, for the same reasons Matt's folder-view ruling above gives.
   - **Key format:** `kanban:{projectId}:{status}:collapsed`, one key per `TaskStatus` (`cabinet`, `todo`, `in_progress`, `review`, `done`). Values are the literal strings `'true'`/`'false'`.
-  - **Default:** a missing key reads back `null` from `get_ai_setting`; the frontend maps that to `done` → collapsed, everything else → expanded (not a blanket "expanded" default like the folder-view rails, since Matt's ruling 3 specifically keeps Done collapsed by default).
-  - **Load:** all five keys read via `invoke('get_ai_setting', ...)` in a `$effect` keyed off `$canvasState.context.projectId`, guarded by a monotonic sequence counter against a stale resolve from a fast double project-switch (same `collapseLoadSeq` pattern as `NotesBrowser.svelte`).
+  - **Default:** a missing key reads back `null` from `get_ai_setting`; the frontend maps that to `done` → collapsed, everything else → expanded (not a blanket "expanded" default like the retired folder-view rails had, since Matt's ruling 3 specifically keeps Done collapsed by default).
+  - **Load:** all five keys read via `invoke('get_ai_setting', ...)` in a `$effect` keyed off `$canvasState.context.projectId`, guarded by a monotonic sequence counter against a stale resolve from a fast double project-switch (the `collapseLoadSeq` pattern the retired folder view used).
   - **Save:** written immediately on toggle click via `invoke('set_ai_setting', ...)` — a discrete click, no debounce needed.
-  - **Cleanup on project deletion:** deliberately **not** added. Project deletion already hard-deletes the whole project tree; the handful of leftover `kanban:{projectId}:*:collapsed` rows are the same class of harmless, bounded, per-device orphan the folder-view spec section above already calls "pre-existing/acceptable" for its own project-root-scoped rows. Adding cleanup here would be new, untracked scope beyond Matt's ruling.
+  - **Cleanup on project deletion:** deliberately **not** added. Project deletion already hard-deletes the whole project tree; the handful of leftover `kanban:{projectId}:*:collapsed` rows are the same class of harmless, bounded, per-device orphan the retired folder view's own `folder:{id}:*:collapsed` rows now are (left in place and never read, #920). Adding cleanup here would be new, untracked scope beyond Matt's ruling.
 
 ---
 
@@ -206,18 +124,18 @@ This section did not exist before this PR — the wiki-link create-on-miss behav
 
 ### A link opens the note in its OWN project, not whichever project was previously active
 
-- **The bug:** `CanvasRenderer.svelte`'s `loadDataForView` has a dedicated case for every view that scopes the screen to a project (`notes_browser`/`project_detail`, `folder_detail`, `task_list` (pre-#3044 item 5 deletion), `project_config`) — each resolves `context.projectId` into the `$activeProject` store. The `note_editor` case — the view wiki-link navigation (and any other cross-project note_editor navigation) actually lands on — never did. `NotesBrowser.svelte` (the SAME component rendered for `notes_browser`/`note_editor`) reads `$activeProject` directly for its folder header, folder list, and task-note filtering, so a note's CONTENT loaded correctly (`get_note` is id-keyed, not project-scoped) while every surrounding chrome kept showing whichever project was active before the click.
+- **The bug:** `CanvasRenderer.svelte`'s `loadDataForView` has a dedicated case for every view that scopes the screen to a project (the retired folder view's `notes_browser`/`project_detail`, `folder_detail`, `task_list` (pre-#3044 item 5 deletion), `project_config`) — each resolves `context.projectId` into the `$activeProject` store. The `note_editor` case — the view wiki-link navigation (and any other cross-project note_editor navigation) actually lands on — never did. `NotesBrowser.svelte` (the SAME component rendered for `notes_browser`/`note_editor`) reads `$activeProject` directly for its folder header, folder list, and task-note filtering, so a note's CONTENT loaded correctly (`get_note` is id-keyed, not project-scoped) while every surrounding chrome kept showing whichever project was active before the click.
 - **The fix:** the `note_editor` case now also resolves `context.projectId`/`context.folderId` into `$activeProject`/`$activeFolder`/`$activeNotebook`, mirroring every other case in the same switch, before loading the note's content.
 
 ### Cmd+N creates a note; Cmd+T does not exist
 > **Status update (2026-10-18, #3044 revisited):** the `window.__paneNewNote` mechanism this section used to describe is GONE — Reed's 2026-10-17 delta1 audit found it relocated the original race into a silent, untested no-op gap covering most of the app's screens (see below). Superseded by a plain shared function with no global and no "is a component mounted" precondition at all.
 
 - **Only Cmd+N creates a note.** Cmd+T is removed entirely — no fallback, no secondary path.
-- **One shared function, no window global:** `noteService.createNewNote()` (`src/lib/services/noteService.ts`) is the ONE place note-creation code lives. Both the New Note button (`NotesBrowser.svelte`'s `handleNewNote`, a thin reentrancy-guarded wrapper) and `+page.svelte`'s global Cmd+N keydown handler call it directly — no `window.__paneNewNote` or any other global exists anymore. The function reads/writes stores only (`$activeProject`, `$activeNote`, `canvasState`), never a component's local state, so it works identically whether or not any particular component happens to be mounted — this is what makes the race structurally impossible rather than relocated a third time.
+- **One shared function, no window global:** `noteService.createNewNote()` (`src/lib/services/noteService.ts`) is the ONE place note-creation code lives. Both the board's New Note button and `+page.svelte`'s global Cmd+N keydown handler call it directly — no `window.__paneNewNote` or any other global exists anymore. The function reads/writes stores only (`$activeProject`, `$activeNote`, `canvasState`), never a component's local state, so it works identically whether or not any particular component happens to be mounted — this is what makes the race structurally impossible rather than relocated a third time.
 - **Inside a project** (`$activeProject` set): creates the note in that project's own `default_folder_id` — never a "first non-system folder" scan, never a hardcoded `'AI'`/`'Pane System'` name check (both were the leftover island #3044 already removed once from this exact code path; superseded again here) — then opens it by setting `$activeNote` and navigating `canvasState` to `note_editor`, the same activeNote-then-canvasState sequencing `noteService.selectNote()` already uses. Works from every project-scoped screen, not only `notes_browser`/`note_editor`.
 - **Outside a project** (`$activeProject` is null — Home, All Tasks, Trash, the project list): creates nothing and dispatches a `pane-new-note-blocked` window event instead; `+page.svelte` shows **"Open a project to make a note."** — a visible result instead of the prior mechanism's silent no-op.
 - **Kanban is a separate, pre-existing, unrelated flow, unaffected by any of this:** `KanbanBoard.svelte` has registered its own `window` keydown listener for Cmd+N since #424 (`handleCreateNewTask`, always status `cabinet`; since #917 the new card opens on the Desk through the board's `openCardOnDesk`) — `+page.svelte`'s handler explicitly returns before reaching the shared function when `$canvasState.view === 'kanban'`, both before and after this revision.
-- **Root cause of "Cmd+N/Cmd+T don't save title or content" (#3044, original):** `NotesBrowser.svelte`'s `onMount` runs `$activeNote = null;` as its first statement (#2874 item 15 fix #3, guarding against stale carry-over from other views). `+page.svelte`'s own duplicate creation code, when `NotesBrowser` wasn't already mounted, created the note and set `$activeNote` to it, THEN navigated to bring `NotesBrowser` on screen for the first time — which ran the very `onMount` that nulls `$activeNote` right back out, before the user could type anything. **The intermediate fix's own gap (#3044 revisited, Reed's WARN):** routing creation through `window.__paneNewNote` (set by `NotesBrowser`'s `onMount`, cleared by its `onDestroy`) meant Cmd+N became a silent no-op — zero note, zero error — from every screen where `NotesBrowser` isn't currently mounted, which `CanvasRenderer.svelte`'s plain `{:else if}` render chain makes true for every non-Notes top-level view. The current fix removes the global outright rather than relocating the race a third time.
+- **Root cause of "Cmd+N/Cmd+T don't save title or content" (#3044, original):** The retired folder view's `onMount` ran `$activeNote = null;` as its first statement (#2874 item 15 fix #3, guarding against stale carry-over from other views). `+page.svelte`'s own duplicate creation code, when that view wasn't already mounted, created the note and set `$activeNote` to it, THEN navigated to bring `NotesBrowser` on screen for the first time — which ran the very `onMount` that nulls `$activeNote` right back out, before the user could type anything. **The intermediate fix's own gap (#3044 revisited, Reed's WARN):** routing creation through `window.__paneNewNote` (set by `NotesBrowser`'s `onMount`, cleared by its `onDestroy`) meant Cmd+N became a silent no-op — zero note, zero error — from every screen where `NotesBrowser` isn't currently mounted, which `CanvasRenderer.svelte`'s plain `{:else if}` render chain makes true for every non-Notes top-level view. The current fix removes the global outright rather than relocating the race a third time.
 
 ## 3.5 Job-session back navigation (bell/card → one-deep back)
 > **Status:** BUILT (#3151 PR1 Commit F). "Nav is the complaint that started this" (#3151's own framing) — a job session (hidden from the sessions drawer by design, §36.11) has exactly two entry points: the Jobs card's "Open session" link and the notification bell. Before this PR, following either stranded the user with no way back to wherever they were.

@@ -136,7 +136,7 @@ export function _clearOwnOriginTagsForTest(): void {
 /** Dispatches the data-change event on the APP channel (DOM
  *  `CustomEvent`, §34.1's sender #2) — the one place every app-initiated
  *  mutation in `src/lib/api.ts` and every component sender
- *  (`Editor.svelte`, `NotesBrowser.svelte`, `+page.svelte`) builds the
+ *  (`Editor.svelte`, `+page.svelte`) builds the
  *  payload from, so no call site hand-rolls its own
  *  `window.dispatchEvent(new CustomEvent(...))` with a shape that can
  *  drift from the backend's `emit_data_changed` (`refresh_event.rs`). */

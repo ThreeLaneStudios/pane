@@ -3,7 +3,7 @@
  *
  * `KanbanBoard.svelte`'s `onMount` used to run an unconditional
  * `$activeNote = null; // Clear active note on kanban mount` as its first
- * statement — the same protection `NotesBrowser.svelte`'s onMount has
+ * statement — the same protection the old folder view's onMount has
  * (dropping a note carried over from whatever view was active before
  * Kanban mounted), and the same bug: it ALSO wiped a note THIS SAME mount
  * was deliberately opening (a task click opening a board card; a wiki-link
@@ -12,8 +12,8 @@
  *
  * Both onMounts now call the one shared `noteService.
  * clearStaleActiveNoteOnMount()` — see its own doc comment in
- * `noteService.ts` and `NotesBrowser.mount-clears-activeNote.test.ts`
- * (NotesBrowser's equivalent, pre-existing, coverage for the stale-clear
+ * `noteService.ts` and the deleted folder-view test
+ * (the old folder view's equivalent, pre-existing, coverage for the stale-clear
  * side of this).
  *
  * This file is KanbanBoard's own version of that same matrix: a genuinely

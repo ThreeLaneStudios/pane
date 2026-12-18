@@ -1,12 +1,11 @@
 /**
  * #2334 — Cabinet Drag-to-Reorder (container-level relocation)
  *
- * Tests the CONTAINER-LEVEL drop handling added to NotesBrowser.svelte's Cabinet
- * list container (.folder-card-list — cabinetListDragOver/cabinetListDragLeave/
- * cabinetListDrop) and KanbanBoard.svelte's Cabinet column content container
- * (.column-content — cabinetColumnDragOver/cabinetColumnDragLeave/
- * cabinetColumnDrop), plus the shared coordinate-index resolution utility
- * (dragReorderIndex.ts).
+ * Tests the CONTAINER-LEVEL drop handling added to KanbanBoard.svelte's Cabinet
+ * column content container (.column-content — cabinetColumnDragOver/
+ * cabinetColumnDragLeave/cabinetColumnDrop), plus the shared coordinate-index
+ * resolution utility (dragReorderIndex.ts). The old folder view's own Cabinet
+ * list container, and the blocks that mirrored it, were deleted in #920.
  *
  * Original per-card drop handlers (cabinetDrop/cabinetCardDrop) were deleted —
  * the entire column surface, including the seams/gaps between cards, is now a
@@ -15,9 +14,8 @@
  *
  * These tests exercise the logic directly (not via full component render, which
  * requires the Tauri window context) — a faithful extraction of the exact
- * state/handler logic in NotesBrowser.svelte / KanbanBoard.svelte, matching the
- * house pattern established by NotesBrowser.collapse-rails.test.ts and
- * Settings.ctx-window-override.test.ts.
+ * state/handler logic in KanbanBoard.svelte, matching the
+ * house pattern established by Settings.ctx-window-override.test.ts.
  *
  * ── DMG-GATED NOTE ──────────────────────────────────────────────────────────
  * jsdom does NOT perform real layout — `Element.getBoundingClientRect()` on
@@ -126,7 +124,7 @@ describe('normalizeInsertIndex — splice-index adjustment after source removal 
 // (#2334 visual fix). Per docs/audits/2026-08-02-noop-guard-verification.md,
 // normalizeInsertIndex's arithmetic is CORRECT: rawDropIndex === sourceIdx and
 // rawDropIndex === sourceIdx + 1 are both true identity moves (the no-op guard
-// in cabinetListDrop/cabinetColumnDrop is untouched by this fix). The bug was
+// in cabinetColumnDrop is untouched by this fix). The bug was
 // that the drop indicator still rendered at those two slots, implying a move
 // would happen when it wouldn't. These tests pin the suppression behavior
 // specifically at those two slots — NOT indicator behavior in general — so
@@ -197,482 +195,6 @@ describe('cardRectsFromElements — DOM extraction (jsdom-safe wiring check; rea
     expect(rects.every((r) => r.top === 0 && r.height === 0)).toBe(true);
 
     document.body.removeChild(container);
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────
-// Section 1: NotesBrowser.svelte Cabinet container-level drop logic (extracted)
-// ─────────────────────────────────────────────────────────────────────────
-
-interface FakeNote {
-  id: string;
-  task_status?: string;
-  task_sort_order?: number;
-  created_at?: string;
-}
-
-function makeNotesBrowserCabinetHandlers(
-  reorderNotesImpl: (orders: [string, number][]) => Promise<void>,
-  initialTaskNotes: FakeNote[],
-) {
-  let taskNotes: FakeNote[] = [...initialTaskNotes];
-  let draggedNote: FakeNote | null = null;
-  let cabinetDragSourceId: string | null = null;
-  let cabinetDropIndicatorIndex: number | null = null;
-  let resyncCount = 0;
-
-  const state = () => ({ taskNotes, draggedNote, cabinetDragSourceId, cabinetDropIndicatorIndex, resyncCount });
-
-  // Mirrors the RENDER PATH fix in NotesBrowser.svelte's `cabinetNotesLive`
-  // derivation (#2334 render-race fix): filters to the Cabinet subset AND
-  // sorts it by task_sort_order ASC (created_at DESC tiebreak), exactly like
-  // the production `{@const cabinetNotesLive = ...}` block. This is what
-  // actually renders on screen — it must be asserted directly, NOT derived by
-  // manually re-sorting `taskNotes` in the test (that masking pattern is what
-  // let the original render-race bug ship undetected).
-  function cabinetNotesLive(): FakeNote[] {
-    return taskNotes
-      .filter((n) => !n.task_status || n.task_status === 'cabinet')
-      .sort((a, b) => (a.task_sort_order ?? 0) - (b.task_sort_order ?? 0) || (new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime()));
-  }
-
-  function cabinetDragStart(note: FakeNote) {
-    cabinetDragSourceId = note.id;
-    draggedNote = note;
-  }
-
-  // Mirrors a Task-column card's onDragStart in the real component: a plain
-  // `draggedNote = note` assignment (NOT cabinetDragStart) — cabinetDragSourceId
-  // is never touched.
-  function taskCardDragStart(note: FakeNote) {
-    draggedNote = note;
-  }
-
-  // Mirrors cabinetListDragOver: sets the indicator index from a (test-supplied)
-  // resolved coordinate index. Real component computes this via
-  // resolveDropIndex(e.clientY, cardRectsFromElements(...)) — DMG-gated for real
-  // pixel values, but the indicator-set logic itself is exercised here.
-  function cabinetListDragOver(rawIndex: number): boolean {
-    if (!cabinetDragSourceId) return false; // container handler is a no-op for status-change drags
-    cabinetDropIndicatorIndex = rawIndex;
-    return true;
-  }
-
-  function cabinetListDragLeave() {
-    cabinetDropIndicatorIndex = null;
-  }
-
-  // Mirrors cabinetListDrop, with rawDropIndex supplied directly (standing in
-  // for the DMG-gated getBoundingClientRect()-derived value) rather than
-  // recomputed from a DragEvent.
-  async function cabinetListDrop(rawDropIndex: number): Promise<'reorder' | 'passthrough'> {
-    if (!cabinetDragSourceId) {
-      // Case: not a Cabinet-originated drag — falls through to the column-level
-      // status-change handler (handleColumnDrop) unmodified. The container
-      // handler itself does nothing.
-      return 'passthrough';
-    }
-
-    cabinetDropIndicatorIndex = null;
-    const sourceId = cabinetDragSourceId;
-    cabinetDragSourceId = null;
-    draggedNote = null;
-
-    const cabinetNotes = taskNotes.filter((n) => !n.task_status || n.task_status === 'cabinet');
-    const sourceIdx = cabinetNotes.findIndex((n) => n.id === sourceId);
-    if (sourceIdx === -1) return 'reorder';
-
-    const insertIdx = normalizeInsertIndex(sourceIdx, rawDropIndex);
-    if (insertIdx === sourceIdx) return 'reorder'; // no-op: dropped back in same slot
-
-    const reordered = [...cabinetNotes];
-    const [moved] = reordered.splice(sourceIdx, 1);
-    reordered.splice(insertIdx, 0, moved);
-
-    const withOrders = reordered.map((n, idx) => ({ ...n, task_sort_order: idx * 1000 }));
-    const orderById = new Map(withOrders.map((n) => [n.id, n.task_sort_order]));
-    taskNotes = taskNotes.map((n) => (orderById.has(n.id) ? { ...n, task_sort_order: orderById.get(n.id) } : n));
-
-    try {
-      await reorderNotesImpl(withOrders.map((n) => [n.id, n.task_sort_order!] as [string, number]));
-    } catch {
-      resyncCount++;
-    }
-    return 'reorder';
-  }
-
-  function cabinetDragEnd() {
-    cabinetDragSourceId = null;
-    cabinetDropIndicatorIndex = null;
-    draggedNote = null;
-  }
-
-  return {
-    state,
-    cabinetNotesLive,
-    cabinetDragStart,
-    taskCardDragStart,
-    cabinetListDragOver,
-    cabinetListDragLeave,
-    cabinetListDrop,
-    cabinetDragEnd,
-  };
-}
-
-describe('NotesBrowser.svelte Cabinet container-level drop logic — #2334', () => {
-  let reorderMock: ReturnType<typeof vi.fn>;
-
-  beforeEach(() => {
-    reorderMock = vi.fn(async () => {});
-  });
-
-  it('reorders on a GAP drop: dragging the last card and resolving to index 0 (the gap/top of the list, not a card) moves it to first', async () => {
-    const notes: FakeNote[] = [
-      { id: 'a', task_status: undefined },
-      { id: 'b', task_status: 'cabinet' },
-      { id: 'c', task_status: 'cabinet' },
-    ];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.cabinetDragStart(notes[2]); // drag 'c'
-    // Coordinate-resolved index 0 = "insert at the very top" — this is the
-    // container-level equivalent of dropping in the seam/gap above card 'a',
-    // which the OLD per-card handler could never receive (no element covered
-    // that territory).
-    const result = await h.cabinetListDrop(0);
-
-    expect(result).toBe('reorder');
-    // Assert the RENDERED array order (cabinetNotesLive, mirroring the
-    // production `{@each cabinetNotesLive as note}` render path) directly —
-    // NOT a manually-sorted view of raw state. This is the render-race
-    // regression check: it fails if the optimistic update only rewrites the
-    // task_sort_order field without the render path also sorting by it.
-    expect(h.cabinetNotesLive().map((n) => n.id)).toEqual(['c', 'a', 'b']);
-  });
-
-  it('resolves a GAP drop between card 1 and card 2 (index 2) correctly, moving the first card into the middle', async () => {
-    const notes: FakeNote[] = [
-      { id: 'a', task_status: 'cabinet' },
-      { id: 'b', task_status: 'cabinet' },
-      { id: 'c', task_status: 'cabinet' },
-    ];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.cabinetDragStart(notes[0]); // drag 'a'
-    // rawDropIndex=2 means "insert at the seam between b and c" — a gap the
-    // dragged item (originally at index 0) was never over.
-    await h.cabinetListDrop(2);
-
-    // Rendered order, not manually-sorted state (see note above).
-    expect(h.cabinetNotesLive().map((n) => n.id)).toEqual(['b', 'a', 'c']);
-  });
-
-  it('persists the reorder via reorderNotes with gap-based (step 1000) sort_order values', async () => {
-    const notes: FakeNote[] = [
-      { id: 'a', task_status: undefined },
-      { id: 'b', task_status: 'cabinet' },
-      { id: 'c', task_status: 'cabinet' },
-    ];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.cabinetDragStart(notes[2]);
-    await h.cabinetListDrop(0);
-
-    expect(reorderMock).toHaveBeenCalledTimes(1);
-    const orders: [string, number][] = reorderMock.mock.calls[0][0];
-    const bySortOrder = [...orders].sort((x, y) => x[1] - y[1]);
-    expect(bySortOrder.map(([id]) => id)).toEqual(['c', 'a', 'b']);
-    expect(bySortOrder.map(([, order]) => order)).toEqual([0, 1000, 2000]);
-  });
-
-  it('dropping a card back into its own slot is a no-op (no reorder, no persist call)', async () => {
-    const notes: FakeNote[] = [{ id: 'a', task_status: 'cabinet' }, { id: 'b', task_status: 'cabinet' }];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.cabinetDragStart(notes[0]); // sourceIdx = 0
-    await h.cabinetListDrop(0); // resolves to the same slot
-
-    expect(reorderMock).not.toHaveBeenCalled();
-    expect(h.state().taskNotes.map((n) => n.id)).toEqual(['a', 'b']);
-  });
-
-  it('RENDER-RACE REGRESSION (#2334): after cabinetListDrop, cabinetNotesLive() IS in task_sort_order order WITHOUT any manual sort in the assertion — while the raw taskNotes array position is untouched (proving .map() alone never moves array elements, only the render-derivation sort fixes it)', async () => {
-    const notes: FakeNote[] = [
-      { id: 'a', task_status: 'cabinet' },
-      { id: 'b', task_status: 'cabinet' },
-      { id: 'c', task_status: 'cabinet' },
-    ];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.cabinetDragStart(notes[2]); // drag 'c' to the top
-    await h.cabinetListDrop(0);
-
-    // The raw array's ELEMENT POSITION never changes — only the task_sort_order
-    // FIELD is rewritten by the optimistic .map() update. This is the exact
-    // shape of the bug: if a test asserted against `taskNotes` sorted manually
-    // by task_sort_order, it would pass even if the render path had no sort at
-    // all. Asserting raw array order stays ['a','b','c'] here documents that
-    // fact explicitly.
-    expect(h.state().taskNotes.map((n) => n.id)).toEqual(['a', 'b', 'c']);
-
-    // The RENDER PATH (cabinetNotesLive, mirroring NotesBrowser.svelte's
-    // `{@const cabinetNotesLive = ...}` derivation) must reflect the new order
-    // directly — this is what the user actually sees, and it only passes if
-    // the render derivation itself sorts by task_sort_order.
-    expect(h.cabinetNotesLive().map((n) => n.id)).toEqual(['c', 'a', 'b']);
-  });
-
-  it('MODE DISAMBIGUATION: cabinetDragSourceId set → the container handler resolves reorder mode', async () => {
-    const notes: FakeNote[] = [{ id: 'a', task_status: 'cabinet' }, { id: 'b', task_status: 'cabinet' }];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.cabinetDragStart(notes[0]);
-    const result = await h.cabinetListDrop(1);
-
-    expect(result).toBe('reorder');
-  });
-
-  it('MODE DISAMBIGUATION: cabinetDragSourceId NOT set → the container handler passes through (no-op), letting the column-level status-change handler run', async () => {
-    const notes: FakeNote[] = [{ id: 'task-1', task_status: 'todo' }, { id: 'cab-1', task_status: 'cabinet' }];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.taskCardDragStart(notes[0]); // Task-column origin: only draggedNote is set
-    const result = await h.cabinetListDrop(0);
-
-    expect(result).toBe('passthrough');
-    expect(reorderMock).not.toHaveBeenCalled();
-    // draggedNote must survive the passthrough so handleColumnDrop can still act on it.
-    expect(h.state().draggedNote).toBe(notes[0]);
-  });
-
-  it('cabinetListDragOver is a no-op (returns false, does not set the indicator) for a non-Cabinet-origin drag', () => {
-    const notes: FakeNote[] = [{ id: 'task-1', task_status: 'todo' }];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.taskCardDragStart(notes[0]);
-    const handled = h.cabinetListDragOver(1);
-
-    expect(handled).toBe(false);
-    expect(h.state().cabinetDropIndicatorIndex).toBeNull();
-  });
-
-  it('cabinetListDragOver sets the indicator index for a Cabinet-origin drag', () => {
-    const notes: FakeNote[] = [{ id: 'a', task_status: 'cabinet' }];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.cabinetDragStart(notes[0]);
-    const handled = h.cabinetListDragOver(2);
-
-    expect(handled).toBe(true);
-    expect(h.state().cabinetDropIndicatorIndex).toBe(2);
-  });
-
-  it('resyncs from the server (loadTaskNotes-equivalent) when the reorder persist call fails', async () => {
-    const notes: FakeNote[] = [{ id: 'a', task_status: 'cabinet' }, { id: 'b', task_status: 'cabinet' }];
-    const failingReorder = vi.fn(async () => {
-      throw new Error('network error');
-    });
-    const h = makeNotesBrowserCabinetHandlers(failingReorder, notes);
-
-    h.cabinetDragStart(notes[1]);
-    await h.cabinetListDrop(0);
-
-    expect(failingReorder).toHaveBeenCalledTimes(1);
-    expect(h.state().resyncCount).toBe(1);
-  });
-
-  it('cabinetDragEnd clears cabinetDragSourceId, cabinetDropIndicatorIndex, AND draggedNote', () => {
-    const notes: FakeNote[] = [{ id: 'a', task_status: 'cabinet' }];
-    const h = makeNotesBrowserCabinetHandlers(reorderMock, notes);
-
-    h.cabinetDragStart(notes[0]);
-    h.cabinetListDragOver(1);
-    expect(h.state().cabinetDragSourceId).toBe('a');
-    expect(h.state().cabinetDropIndicatorIndex).toBe(1);
-
-    h.cabinetDragEnd();
-
-    expect(h.state().cabinetDragSourceId).toBeNull();
-    expect(h.state().cabinetDropIndicatorIndex).toBeNull();
-    expect(h.state().draggedNote).toBeNull();
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────
-// #2334 canonical-array fix — post-reorder session consistency
-//
-// Root cause (docs/audits/2026-08-02-indicator-contract-mismatch.md,
-// docs/audits/2026-08-02-noop-guard-verification.md): NotesBrowser.svelte used
-// to have TWO divergent cabinet arrays — an UNSORTED `taskNotes.filter(...)`
-// for sourceIdx computation in the dragover/drop handlers, and a SORTED
-// `.filter().sort()` (`cabinetNotesLive`) for DOM rendering. The optimistic
-// post-reorder update only rewrites `task_sort_order` FIELDS via `.map()` — it
-// never reorders the raw `taskNotes` ARRAY. So after a successful reorder,
-// WITHOUT a reload:
-//   - the render path (sorted) shows the new order correctly
-//   - the unsorted array used for sourceIdx still reflects the OLD array
-//     position of every note, because `.map()` never moved array elements
-// A second drag on the SAME session (no reload) then computes sourceIdx
-// against the stale unsorted position, so `shouldShowIndicator` suppresses
-// the wrong slots and the drop indicator misfires.
-//
-// The fix: ONE canonical derived array (filtered AND sorted by
-// task_sort_order) feeds every consumer — DOM rendering, sourceIdx in
-// dragover, sourceIdx in drop, shouldShowIndicator, and the reorder dispatch.
-// Because it's a fresh filter+sort over `taskNotes` every time (mirroring
-// Svelte's `$derived` reactivity — and matching KanbanBoard's
-// `getTasksForColumn('cabinet')` reference pattern, which never had this bug
-// for exactly this reason), an optimistic `task_sort_order` field update
-// automatically flows through to a re-derived, correctly-ordered array with
-// no explicit re-sort call required at the call site.
-//
-// These tests reproduce the EXACT divergence: `computeSourceIdxUnsorted`
-// below is the pre-fix computation (taskNotes.filter only, no sort) that
-// NotesBrowser.svelte's dragover/drop handlers used to perform locally;
-// `computeSourceIdxCanonical` is the post-fix computation (filter + sort,
-// matching the single `cabinetNotes` $derived array now used everywhere in
-// NotesBrowser.svelte). Asserting against `computeSourceIdxUnsorted` is what
-// makes this test suite RED against the old code path — it returns the STALE
-// index after a same-session reorder, which is exactly the bug #2334 fixes.
-// ─────────────────────────────────────────────────────────────────────────
-
-describe('post-reorder session consistency (#2334 canonical cabinet array)', () => {
-  // Pre-fix computation: unsorted filter only — mirrors the DELETED
-  // `cabinetNotes` local variable that used to feed sourceIdx lookups in
-  // NotesBrowser.svelte's cabinetListDragOver/cabinetListDrop. Array element
-  // ORDER never changes across an optimistic reorder (only task_sort_order
-  // FIELDS are rewritten by `.map()`), so this returns a STALE index for any
-  // note whose visual/sorted position moved without its array position moving.
-  function computeSourceIdxUnsorted(taskNotes: FakeNote[], noteId: string): number {
-    const cabinet = taskNotes.filter((n) => !n.task_status || n.task_status === 'cabinet');
-    return cabinet.findIndex((n) => n.id === noteId);
-  }
-
-  // Post-fix computation: filter + sort by task_sort_order — mirrors the ONE
-  // canonical `cabinetNotes` $derived array NotesBrowser.svelte now uses for
-  // every consumer (DOM rendering, both sourceIdx lookups, shouldShowIndicator,
-  // reorder dispatch). Re-filters AND re-sorts from `taskNotes` every call, so
-  // it always reflects the current task_sort_order values — the same pattern
-  // as KanbanBoard's `getTasksForColumn('cabinet')` reference implementation.
-  function computeSourceIdxCanonical(taskNotes: FakeNote[], noteId: string): number {
-    const cabinet = taskNotes
-      .filter((n) => !n.task_status || n.task_status === 'cabinet')
-      .sort((a, b) => (a.task_sort_order ?? 0) - (b.task_sort_order ?? 0) || (new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime()));
-    return cabinet.findIndex((n) => n.id === noteId);
-  }
-
-  // Applies the exact optimistic-update shape from cabinetListDrop: reorder a
-  // canonical-array snapshot, assign gap-based (step 1000) sort_orders, then
-  // `.map()` those sort_order values back onto `taskNotes` WITHOUT touching
-  // array element order — faithfully reproducing what production code does
-  // (and does NOT do — it never splices/reorders the raw array).
-  function applyOptimisticReorder(taskNotes: FakeNote[], sourceId: string, rawDropIndex: number): FakeNote[] {
-    const canonical = taskNotes
-      .filter((n) => !n.task_status || n.task_status === 'cabinet')
-      .sort((a, b) => (a.task_sort_order ?? 0) - (b.task_sort_order ?? 0) || (new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime()));
-    const sourceIdx = canonical.findIndex((n) => n.id === sourceId);
-    const insertIdx = normalizeInsertIndex(sourceIdx, rawDropIndex);
-
-    const reordered = [...canonical];
-    const [moved] = reordered.splice(sourceIdx, 1);
-    reordered.splice(insertIdx, 0, moved);
-
-    const orderById = new Map(reordered.map((n, idx) => [n.id, idx * 1000]));
-    // `.map()` only — array ELEMENT ORDER of `taskNotes` is untouched, matching
-    // production's optimistic update exactly.
-    return taskNotes.map((n) => (orderById.has(n.id) ? { ...n, task_sort_order: orderById.get(n.id) } : n));
-  }
-
-  it('sourceIdx and indicator suppression remain correct after a successful reorder without reload', () => {
-    // Setup: 3 cabinet cards [A, B, C], raw array order A,B,C, sort_order
-    // [1000, 2000, 3000] → canonical (sorted) order is also [A, B, C] initially.
-    let taskNotes: FakeNote[] = [
-      { id: 'A', task_status: 'cabinet', task_sort_order: 1000 },
-      { id: 'B', task_status: 'cabinet', task_sort_order: 2000 },
-      { id: 'C', task_status: 'cabinet', task_sort_order: 3000 },
-    ];
-
-    // Reorder #1: move C (canonical index 2) to the top (rawDropIndex 0).
-    taskNotes = applyOptimisticReorder(taskNotes, 'C', 0);
-
-    // Canonical (sorted) order is now [C, A, B] — the render path is correct.
-    expect(computeSourceIdxCanonical(taskNotes, 'C')).toBe(0);
-    // Raw array element order was NEVER touched by the optimistic `.map()` —
-    // still [A, B, C] — so the pre-fix unsorted lookup for C returns its OLD
-    // array position (2), not its new visual position (0). This is the exact
-    // #2334 bug: sourceIdx computed against the wrong order.
-    expect(computeSourceIdxUnsorted(taskNotes, 'C')).toBe(2);
-
-    // WITHOUT reloading/re-fetching, the user grabs card C again — now
-    // rendered at position 0. sourceIdx MUST be computed from the same
-    // canonical array the DOM was rendered from (0), not the stale unsorted
-    // position (2) — this is the assertion that fails on the old code.
-    const sourceIdx = computeSourceIdxCanonical(taskNotes, 'C');
-    expect(sourceIdx).toBe(0);
-
-    // shouldShowIndicator(0, 2): real move (drop at the bottom seam) — must
-    // NOT be suppressed.
-    expect(shouldShowIndicator(sourceIdx, 2)).toBe(true);
-    // shouldShowIndicator(0, 0): identity slot (dropping back into C's own
-    // slot) — must be suppressed.
-    expect(shouldShowIndicator(sourceIdx, 0)).toBe(false);
-    // shouldShowIndicator(0, 1): identity slot (the seam immediately below C's
-    // own slot) — must be suppressed.
-    expect(shouldShowIndicator(sourceIdx, 1)).toBe(false);
-
-    // Red-on-revert proof: if sourceIdx were computed via the OLD unsorted
-    // lookup instead (2), the exact same shouldShowIndicator calls would
-    // resolve backwards — the indicator would be suppressed at real-move slots
-    // and shown at identity slots.
-    const staleSourceIdx = computeSourceIdxUnsorted(taskNotes, 'C');
-    expect(shouldShowIndicator(staleSourceIdx, 2)).toBe(false); // wrongly suppressed under the old bug
-    expect(shouldShowIndicator(staleSourceIdx, 0)).toBe(true);  // wrongly shown under the old bug
-  });
-
-  it('sourceIdx and indicator suppression remain correct across TWO consecutive reorders without reload', () => {
-    let taskNotes: FakeNote[] = [
-      { id: 'A', task_status: 'cabinet', task_sort_order: 1000 },
-      { id: 'B', task_status: 'cabinet', task_sort_order: 2000 },
-      { id: 'C', task_status: 'cabinet', task_sort_order: 3000 },
-    ];
-
-    // Reorder #1: move C to the top → canonical order [C, A, B].
-    taskNotes = applyOptimisticReorder(taskNotes, 'C', 0);
-    expect(computeSourceIdxCanonical(taskNotes, 'C')).toBe(0);
-    expect(computeSourceIdxCanonical(taskNotes, 'A')).toBe(1);
-    expect(computeSourceIdxCanonical(taskNotes, 'B')).toBe(2);
-
-    // Reorder #2, SAME SESSION, no reload: move B (canonical index 2) to the
-    // top → canonical order [B, C, A]. If sourceIdx for B were computed from
-    // the stale unsorted array (still physically ordered [A, B, C] since
-    // reorder #1's `.map()` never touched array order), it would incorrectly
-    // resolve to 1 instead of 2.
-    expect(computeSourceIdxUnsorted(taskNotes, 'B')).toBe(1); // stale/buggy value
-    const sourceIdx2 = computeSourceIdxCanonical(taskNotes, 'B');
-    expect(sourceIdx2).toBe(2); // correct value, matches rendered position
-
-    taskNotes = applyOptimisticReorder(taskNotes, 'B', 0);
-
-    // Canonical order is now [B, C, A].
-    expect(computeSourceIdxCanonical(taskNotes, 'B')).toBe(0);
-    expect(computeSourceIdxCanonical(taskNotes, 'C')).toBe(1);
-    expect(computeSourceIdxCanonical(taskNotes, 'A')).toBe(2);
-
-    // A third (still-no-reload) grab of B, now at canonical position 0.
-    const sourceIdx3 = computeSourceIdxCanonical(taskNotes, 'B');
-    expect(sourceIdx3).toBe(0);
-    expect(shouldShowIndicator(sourceIdx3, 2)).toBe(true);  // real move
-    expect(shouldShowIndicator(sourceIdx3, 0)).toBe(false); // identity slot
-    expect(shouldShowIndicator(sourceIdx3, 1)).toBe(false); // identity slot
-
-    // And a grab of A (now at canonical position 2, the last card) confirms
-    // the end-of-list identity slots are also still correct after two
-    // consecutive same-session reorders.
-    const sourceIdxA = computeSourceIdxCanonical(taskNotes, 'A');
-    expect(sourceIdxA).toBe(2);
-    expect(shouldShowIndicator(sourceIdxA, 2)).toBe(false); // identity slot
-    expect(shouldShowIndicator(sourceIdxA, 3)).toBe(false); // identity slot (drop-at-end sentinel)
-    expect(shouldShowIndicator(sourceIdxA, 0)).toBe(true);  // real move
   });
 });
 
@@ -753,7 +275,7 @@ function makeKanbanCabinetHandlers(
     try {
       await reorderNotesImpl(withOrders.map((t) => [t.id, t.sort_order] as [string, number]));
     } catch {
-      // resync path — not exercised here, covered by the NotesBrowser resync test (identical shape).
+      // resync path — not exercised here, covered by the board's own tests.
     }
     return 'reorder';
   }
@@ -846,7 +368,7 @@ describe('KanbanBoard.svelte Cabinet container-level drop logic — #2334', () =
     expect(h.state().cabinetDropIndicatorIndex).toBeNull();
   });
 
-  it('cabinetColumnDragOver sets the indicator index for a Cabinet-origin drag (mirrors the NotesBrowser cabinetListDragOver positive case)', () => {
+  it('cabinetColumnDragOver sets the indicator index for a Cabinet-origin drag (the positive case)', () => {
     const tasks: FakeTask[] = [
       { id: 'c1', status: 'cabinet' },
       { id: 'c2', status: 'cabinet' },
@@ -927,8 +449,7 @@ describe('KanbanBoard.svelte Cabinet container-level drop logic — #2334', () =
 //
 // jsdom supports genuine DOM event bubbling/dispatch (though not layout — see
 // the DMG-gated note at the top of this file). This reproduces the exact
-// containment structure now used in both NotesBrowser.svelte (.folder-column >
-// .folder-card-list[ondrop] > .cabinet-drag-wrap (no ondrop)) and
+// containment structure used in
 // KanbanBoard.svelte (.kanban-column[ondrop] > .column-content[ondrop] >
 // .cabinet-drag-wrap (no ondrop)): the CONTAINER now owns the drop handler, and
 // a drop dispatched directly on the container element itself (not on any card)
@@ -1031,201 +552,15 @@ describe('Cabinet container-level drop wiring — real DOM dispatch, gap-target 
 });
 
 // ─────────────────────────────────────────────────────────────────────────
-// Section 4: Defect 2 — debug logging on the status-unchanged silent no-op
-// ─────────────────────────────────────────────────────────────────────────
-
-describe('Defect 2 fix — debug log on status-unchanged silent no-op guard (#2334)', () => {
-  it('console.debug is called with the expected shape when the column-level guard fires (NotesBrowser handleColumnDrop pattern)', () => {
-    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
-
-    // Mirrors the exact guard + log call added to handleColumnDrop.
-    function handleColumnDropGuard(draggedNote: { id: string; task_status?: string } | null, targetStatus: string) {
-      if (!draggedNote) return;
-      if (draggedNote.task_status === targetStatus) {
-        console.debug('[Cabinet] drop: status unchanged, no-op', { noteId: draggedNote.id, from: draggedNote.task_status, to: targetStatus });
-        return;
-      }
-    }
-
-    handleColumnDropGuard({ id: 'n1', task_status: 'cabinet' }, 'cabinet');
-
-    expect(debugSpy).toHaveBeenCalledWith('[Cabinet] drop: status unchanged, no-op', { noteId: 'n1', from: 'cabinet', to: 'cabinet' });
-
-    debugSpy.mockRestore();
-  });
-
-  it('console.debug is called with the expected shape when the column-level guard fires (KanbanBoard handleDrop pattern)', () => {
-    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
-
-    function handleDropGuard(draggedTask: { id: string; status: string } | null, targetStatus: string) {
-      if (!draggedTask || draggedTask.status === targetStatus) {
-        if (draggedTask) {
-          console.debug('[Cabinet] drop: status unchanged, no-op', { noteId: draggedTask.id, from: draggedTask.status, to: targetStatus });
-        }
-        return;
-      }
-    }
-
-    handleDropGuard({ id: 't1', status: 'cabinet' }, 'cabinet');
-
-    expect(debugSpy).toHaveBeenCalledWith('[Cabinet] drop: status unchanged, no-op', { noteId: 't1', from: 'cabinet', to: 'cabinet' });
-
-    debugSpy.mockRestore();
-  });
-
-  it('console.debug is NOT called when the guard does not fire (status actually changes)', () => {
-    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
-
-    function handleColumnDropGuard(draggedNote: { id: string; task_status?: string } | null, targetStatus: string) {
-      if (!draggedNote) return;
-      if (draggedNote.task_status === targetStatus) {
-        console.debug('[Cabinet] drop: status unchanged, no-op', { noteId: draggedNote.id, from: draggedNote.task_status, to: targetStatus });
-        return;
-      }
-    }
-
-    handleColumnDropGuard({ id: 'n1', task_status: 'todo' }, 'cabinet');
-
-    expect(debugSpy).not.toHaveBeenCalled();
-
-    debugSpy.mockRestore();
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────
-// Section 5: Bug 2 — status-change drag dragend race (#2334 regression, fixed
-// here). ondragend={cabinetDragEnd} fires per the DnD spec right after the
-// drop handler's synchronous portion suspends at `await`, nulling
-// `draggedNote` mid-flight. The fix captures the needed field(s) into a local
-// BEFORE the await so the post-await continuation never reads the
-// (now-possibly-null) `draggedNote` again — matching the pattern KanbanBoard's
-// handleDrop already used correctly (captures into `taskToMove` before await).
-// ─────────────────────────────────────────────────────────────────────────
-
-describe('Bug 2 fix — handleColumnDrop capture-before-await race (#2334)', () => {
-  // Faithful extraction of the FIXED NotesBrowser.svelte handleColumnDrop:
-  // captures draggedNote.id into a local BEFORE the await, then nulls
-  // draggedNote immediately (synchronously, before the await) so a
-  // concurrently-firing ondragend={cabinetDragEnd} racing the in-flight await
-  // can no longer cause a post-await null-read.
-  function makeFixedHandleColumnDrop(invokeImpl: (noteId: string, status: string) => Promise<void>) {
-    let draggedNote: { id: string; task_status?: string } | null = null;
-    let taskNotes: { id: string; task_status?: string }[] = [];
-    const errors: unknown[] = [];
-
-    function setDraggedNote(note: { id: string; task_status?: string } | null) {
-      draggedNote = note;
-    }
-    function setTaskNotes(notes: { id: string; task_status?: string }[]) {
-      taskNotes = notes;
-    }
-
-    // Simulates ondragend={cabinetDragEnd} firing asynchronously mid-await,
-    // exactly as the browser's real DnD lifecycle does per the regression trace.
-    function simulateConcurrentDragEnd() {
-      draggedNote = null;
-    }
-
-    async function handleColumnDrop(targetStatus: string) {
-      if (!draggedNote) return;
-      if (draggedNote.task_status === targetStatus) {
-        draggedNote = null;
-        return;
-      }
-
-      // FIX: capture before await, then null draggedNote synchronously —
-      // nothing below this line ever reads `draggedNote` again.
-      const noteId = draggedNote.id;
-      draggedNote = null;
-
-      try {
-        await invokeImpl(noteId, targetStatus);
-        taskNotes = taskNotes.map((n) => (n.id === noteId ? { ...n, task_status: targetStatus } : n));
-      } catch (e) {
-        errors.push(e);
-      }
-    }
-
-    return { handleColumnDrop, setDraggedNote, setTaskNotes, simulateConcurrentDragEnd, state: () => ({ draggedNote, taskNotes, errors }) };
-  }
-
-  it('local state updates correctly even when ondragend nulls draggedNote DURING the in-flight await (the exact #2334 regression scenario)', async () => {
-    let resolveInvoke!: () => void;
-    const invokeImpl = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveInvoke = resolve;
-        }),
-    );
-    const h = makeFixedHandleColumnDrop(invokeImpl);
-
-    h.setTaskNotes([{ id: 'n1', task_status: 'cabinet' }]);
-    h.setDraggedNote({ id: 'n1', task_status: 'cabinet' });
-
-    const dropPromise = h.handleColumnDrop('todo');
-
-    // Race window: ondragend fires here, nulling draggedNote, WHILE the
-    // invoke() promise is still pending — reproduces the exact regression.
-    h.simulateConcurrentDragEnd();
-    expect(h.state().draggedNote).toBeNull();
-
-    resolveInvoke();
-    await dropPromise;
-
-    // Before the fix: this throws inside the .map() callback (draggedNote!.id
-    // against null), is swallowed by the catch, and taskNotes never updates.
-    // After the fix: noteId was captured before the await, so the update
-    // succeeds regardless of the race.
-    expect(h.state().errors).toEqual([]);
-    expect(h.state().taskNotes).toEqual([{ id: 'n1', task_status: 'todo' }]);
-  });
-
-  it('invoke is still called with the correct captured noteId even after the race nulls draggedNote', async () => {
-    const invokeImpl = vi.fn(async () => {});
-    const h = makeFixedHandleColumnDrop(invokeImpl);
-
-    h.setTaskNotes([{ id: 'n2', task_status: 'cabinet' }]);
-    h.setDraggedNote({ id: 'n2', task_status: 'cabinet' });
-
-    await h.handleColumnDrop('todo');
-
-    expect(invokeImpl).toHaveBeenCalledWith('n2', 'todo');
-  });
-});
-
-describe('Bug 2b fix — [Cabinet]-tagged error log on handleColumnDrop failure (#2334)', () => {
-  it('catch block logs with the [Cabinet] prefix, not the old untagged "Failed to update note status" message', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-
-    // Mirrors the fixed catch block exactly.
-    async function handleColumnDropCatch(invokeImpl: () => Promise<void>) {
-      try {
-        await invokeImpl();
-      } catch (e) {
-        console.error('[Cabinet] status update failed:', e);
-      }
-    }
-
-    const err = new Error('boom');
-    await handleColumnDropCatch(async () => {
-      throw err;
-    });
-
-    expect(errorSpy).toHaveBeenCalledWith('[Cabinet] status update failed:', err);
-    errorSpy.mockRestore();
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────
 // Section 6 — permanent debug log on the identity-move no-op guard
-// (NotesBrowser.svelte cabinetListDrop / KanbanBoard.svelte cabinetColumnDrop,
+// (KanbanBoard.svelte cabinetColumnDrop,
 // `if (insertIdx === sourceIdx) return;`). Closes the observability gap noted
 // in docs/audits/2026-08-02-noop-index-arithmetic.md — there was previously no
 // log on this exact return path.
 // ─────────────────────────────────────────────────────────────────────────
 
 describe('identity-move no-op guard debug log (#2334)', () => {
-  // Mirrors the exact guard + log added to cabinetListDrop / cabinetColumnDrop.
+  // Mirrors the exact guard + log added to cabinetColumnDrop.
   function reorderGuard(sourceIdx: number, rawDropIndex: number): 'noop' | 'move' {
     const insertIdx = normalizeInsertIndex(sourceIdx, rawDropIndex);
     if (insertIdx === sourceIdx) {

@@ -2735,10 +2735,10 @@ export async function navigateToSafe(
 **UI components call `navigateTo()` directly:**
 
 ```typescript
-// Sidebar project click
+// Sidebar project click (opens the project's board)
 function handleProjectClick(project: Project) {
   navigateTo({
-    view: 'notes_browser',
+    view: 'kanban',
     projectId: project.id
   });
 }
@@ -2756,7 +2756,7 @@ function openSettings() {
 // Navigate during active stream - suppress message reload
 function navigateWhileStreaming(projectId: string) {
   navigateTo(
-    { view: 'notes_browser', projectId },
+    { view: 'kanban', projectId },
     { skipMessageLoad: true }  // Stream is active, don't reload messages
   );
 }
@@ -2764,7 +2764,7 @@ function navigateWhileStreaming(projectId: string) {
 // Force reload even if threadId unchanged (fixes #406)
 function navigateBackToSameProject(projectId: string) {
   navigateTo(
-    { view: 'notes_browser', projectId },
+    { view: 'kanban', projectId },
     { forceReload: true }  // Explicitly reload messages
   );
 }
@@ -3352,11 +3352,11 @@ processingProjectId = undefined;
 **Console logs:**
 
 ```
-[NAV] navigateTo: notes_browser projectId: abc123
+[NAV] navigateTo: kanban projectId: abc123
 [NAV] Thread resolved: abc123 for projectId: abc123
 [NAV-DIAG] loadMessages START: threadId=abc123 at 1234567890
 [NAV-DIAG] loadMessages END: threadId=abc123 returned 15 messages, took 42ms
-[NAV] Navigation complete: notes_browser
+[NAV] Navigation complete: kanban
 ```
 
 **Expected message counts:**
@@ -3795,7 +3795,7 @@ The sidebar displays pinned projects with expandable folder hierarchies. Each pr
 
 1. **Chevron click** → toggles `expandedProjectIds` Set, rotates chevron 90deg when expanded
 2. **Project name click** → navigates to project (existing `selectProject()` behavior)
-3. **Folder click** → navigates to `{ view: 'notes_browser', projectId, folderId }`
+3. **Folder click** (removed, #912 and #920: folders are tabs on the board now, `home-views.md` §42.4)
 4. **Sidebar hover** → folders/labels fade in (opacity 0→1)
 5. **Category dot** → visible only on project hover or sidebar expanded
 
@@ -3812,7 +3812,7 @@ The sidebar displays pinned projects with expandable folder hierarchies. Each pr
 
 **Key functions:**
 - `toggleProjectExpanded(projectId, e)` - updates expansion state
-- `selectFolder(projectId, folderId, e)` - navigates to folder view
+- `selectFolder(projectId, folderId, e)` (removed, #912 and #920)
 
 #### Design System Colors
 

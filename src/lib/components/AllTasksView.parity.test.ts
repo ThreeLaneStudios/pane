@@ -6,15 +6,15 @@
  * (no Cabinet column). This file pins the behavioral contracts called out in that audit
  * that are independently testable outside a full component render (AllTasksView.svelte
  * requires the full Tauri window context, per the house pattern established by
- * NotesBrowser.collapse-rails.test.ts / PanelWidthResizeGuard.test.ts).
+ * the deleted folder-view test / the deleted panel-width guard test).
  *
  * Covers:
  *   1. Close-scope (#2329 class fix, audit §3): a click inside the .editor-panel subtree
  *      must never reach handleCloseEditor, mirroring
- *      NotesBrowser.checklist-close-scope.test.ts's real-DOM-bubbling harness.
+ *      the deleted folder-view test's real-DOM-bubbling harness.
  *   2. Resize-guard timing (#2331, audit §4.1): isEditorResizing must block the
  *      relocated close-handler for the deferred-clear window, same contract as
- *      PanelWidthResizeGuard.test.ts's kanban-view suite.
+ *      the deleted panel-width guard test's kanban-view suite.
  *   3. All-columns-collapsible (Matt's ruling supersedes donor's Done-only/>5-task gate,
  *      audit §1.4/§1.6): every column toggles independently via a Set, unconditionally.
  *   4. Wiki-link wiring: navigateWikiLink is invoked with the title and the shared
@@ -31,8 +31,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // Builds the FIXED AllTasksView topology exactly as restructured for #2379: the
 // close-handler now lives on `.kanban-container` (sibling of `.editor-panel`, both
 // children of `.tasks-body`) instead of on `.all-tasks-view` (the shared-ancestor
-// view root). Mirrors NotesBrowser.checklist-close-scope.test.ts's buildFixedTopology
-// exactly, with AllTasksView's class names substituted for NotesBrowser's.
+// view root). Mirrors the deleted folder-view test's buildFixedTopology
+// exactly, with AllTasksView's class names substituted for the old folder view's.
 function buildFixedTopology(onClose: () => void, showEditor: () => boolean, isResizing: () => boolean) {
   const body = document.createElement('div');
   body.className = 'tasks-body';
@@ -67,7 +67,7 @@ function buildFixedTopology(onClose: () => void, showEditor: () => boolean, isRe
 // `.editor-panel` entry — since the structural fix makes that entry unnecessary when the
 // handler lives on `.kanban-container`) and re-binds it onto `.all-tasks-view`, which
 // (unlike `.kanban-container`) IS an ancestor of `.editor-panel`. This reproduces the
-// actual regression risk per the NotesBrowser.checklist-close-scope.test.ts house pattern:
+// actual regression risk per the the deleted folder-view test house pattern:
 // a future edit moves the onclick={...} back onto the view root (e.g. during a merge
 // conflict) without also restoring the now-redundant `.editor-panel` denylist entry.
 function buildRevertedRootTopology(onClose: () => void, showEditor: () => boolean, isResizing: () => boolean) {
@@ -193,7 +193,7 @@ describe('AllTasksView close-handler scope — #2329 class fix (#2379)', () => {
 
 // ── 2. Resize-guard timing (#2331) ──────────────────────────────────────────────────
 //
-// Mirrors PanelWidthResizeGuard.test.ts's makeKanbanPanelHandlers, adapted to
+// Mirrors the deleted panel-width guard test's makeKanbanPanelHandlers, adapted to
 // AllTasksView's naming (allTasksEditorWidth/isEditorResizing/handleCloseEditor).
 function makeAllTasksPanelHandlers(initialWidth = 560) {
   let allTasksEditorWidth = initialWidth;

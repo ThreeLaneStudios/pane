@@ -3,7 +3,7 @@
   import { canvasState } from '$lib/stores/canvas';
   import { navigationHistory } from '$lib/stores/history';
   import { chatSidebarOpen } from '$lib/stores/app';
-  import { activeProject, activeFolder, activeNotebook, activeView, activeNote, activeProjectTab, projects, notes } from '$lib/stores/app';
+  import { activeProject, activeFolder, activeNotebook, activeNote, projects, notes } from '$lib/stores/app';
   import * as api from '$lib/api';
   import * as noteService from '$lib/services/noteService';
   import { navigateTo } from '$lib/services/navigation';
@@ -12,7 +12,6 @@
   import Settings from './Settings.svelte';
   import KanbanBoard from './KanbanBoard.svelte';
   import ProjectsView from './ProjectsView.svelte';
-  import NotesBrowser from './NotesBrowser.svelte';
   import DeskNote from './DeskNote.svelte';
   import { deskNotice, clearDeskNotice, keepDeskNoticeOnlyOn, showDeskNotice } from '$lib/stores/deskNotice';
   import ProjectSettings from './ProjectSettings.svelte';
@@ -149,12 +148,12 @@
         // #2443 re-land (nav-lockup diagnosis §7 fix 3): a naive unconditional reset here
         // (`lastLoadedProjectId = null` on ANY non-note_editor view) went stale the instant
         // any transient view change en route to note_editor for the SAME note/project
-        // occurred — e.g. the old wiki-link double-write (navigateFn → 'notes_browser',
+        // occurred — e.g. the old wiki-link double-write (a navigation to the old folder view,
         // then selectNote() → 'note_editor' a beat later) always hit this branch first,
         // clearing the guard right before the very note_editor transition that would
         // otherwise have matched it, forcing a redundant loadDataForView call on top of
         // the load selectNote() itself already did. This is a real, separately-triggerable
-        // defect — ANY notes_browser→note_editor transition to the same note re-triggers a
+        // defect — ANY pass through another view to note_editor for the same note re-triggers a
         // redundant load, not just via wiki-links.
         //
         // Fix: only invalidate the guard when this transition genuinely leaves the
@@ -173,7 +172,7 @@
     });
   });
 
-  // Watch for activeProject changes — only navigate to project_detail if user explicitly selected a project
+  // Watch for activeProject changes — only navigate if user explicitly selected a project
   // (not when sidebar navigates to today/trash/etc.)
   // Track lastProjectId to avoid redundant navigations
   let lastProjectId: string | null = $state(null);
@@ -194,73 +193,21 @@
         case 'project_list':
           $activeProject = null;
           $activeFolder = null;
-          $activeView = 'projects';
           $projects = await api.syncProjectsWithNotebooks();
-          break;
-        case 'notes_browser':
-        case 'project_detail':
-          if (context.projectId) {
-            const allProjects = await api.listProjects();
-            const project = allProjects.find(p => p.id === context.projectId);
-            if (project) {
-              $activeProject = project;
-              
-              // Check if we're navigating to a folder within the project
-              if (context.folderId) {
-                const folder = allProjects.find(p => p.id === context.folderId && p.parent_id === context.projectId);
-                if (folder) {
-                  $activeFolder = folder;
-                  $activeNotebook = `${project.name}/${folder.name}`;
-                  $activeView = 'folder';
-                  $activeProjectTab = 'notes';
-                } else {
-                  // Folder not found, fall back to project view
-                  $activeNotebook = project.name;
-                  $activeView = 'project';
-                }
-              } else {
-                // No folder, just project view
-                $activeNotebook = project.name;
-                $activeView = 'project';
-              }
-            }
-            const projectTasks = await api.listTasks();
-            tasks = projectTasks.filter(t => t.project_id === context.projectId);
-          }
-          break;
-        // REMOVED: folder_detail - now handled by notes_browser
-        case 'folder_detail':
-          if (context.folderId && context.projectId) {
-            const allProjects2 = await api.listProjects();
-            const parentProject = allProjects2.find(p => p.id === context.projectId);
-            const folder = allProjects2.find(p => p.id === context.folderId);
-            if (parentProject && folder) {
-              $activeProject = parentProject;
-              $activeFolder = folder;
-              $activeNotebook = `${parentProject.name}/${folder.name}`;
-              $activeView = 'folder';
-              $activeProjectTab = 'notes';
-            }
-          }
           break;
         case 'note_editor':
           noteLoadFailed = false;
           if (context.noteId && context.projectId) {
             const noteSlug = context.noteId;
             const projectName = context.projectName || 'Notes';
-            // #3044 item 2: every other case in this switch (notes_browser/project_detail,
-            // folder_detail, task_list, project_config) resolves context.projectId
-            // into $activeProject (the store NotesBrowser.svelte — the SAME component this
-            // view renders, CanvasRenderer.svelte:484 — actually reads for its folder header,
-            // folder list, and card filtering). This case never did. A note_editor navigation
-            // whose target note lives in a DIFFERENT project from whatever $activeProject
-            // already held (e.g. a wiki-link click, or any other cross-project note-editor
-            // navigation) therefore loaded the right note's CONTENT via the id-keyed get_note
-            // call below, while every surrounding NotesBrowser chrome kept rendering the OLD
-            // project — confirmed cause of Matt's report that two wiki-link clicks (one to an
-            // existing note, one to a newly created one) both "opened under Pane Development"
-            // instead of the Symbiotic project both notes actually belonged to. Resolved and
-            // set here, exactly like the notes_browser case does, before the content load.
+            // #3044 item 2: this case resolves context.projectId into $activeProject, like
+            // project_config does. A note_editor navigation whose target note lives in a
+            // DIFFERENT project from whatever $activeProject already held (e.g. a wiki-link
+            // click, or any other cross-project note-editor navigation) would otherwise load
+            // the right note's CONTENT via the id-keyed get_note call below while the
+            // surrounding chrome kept naming the OLD project (Matt's report that two
+            // wiki-link clicks "opened under Pane Development" instead of the Symbiotic
+            // project both notes belonged to). Resolved and set here before the content load.
             const allProjectsForNote = await api.listProjects();
             const noteProject = allProjectsForNote.find(p => p.id === context.projectId);
             if (noteProject) {
@@ -346,7 +293,6 @@
             if (project) {
               $activeProject = project;
               $activeNotebook = project.name;
-              $activeView = 'project';
             }
           }
           break;
@@ -428,35 +374,6 @@
     }
   }
 
-  function getBreadcrumb(): string {
-    const { view, context } = currentCanvasState;
-    const parts = [];
-    
-    if (context.projectName && view !== 'project_list') {
-      parts.push(context.projectName);
-    }
-    
-    if (context.folderName) {
-      parts.push(context.folderName);
-    }
-    
-    switch (view) {
-      case 'project_list': return 'Projects';
-      case 'notes_browser': return parts.length ? parts.join(' > ') : 'Project';
-      // case 'project_detail' - REMOVED v10.13.0: return parts.length ? parts.join(' > ') : 'Project';
-      // case 'folder_detail' - now notes_browser: return [...parts, context.folderName || 'Folder'].join(' > ');
-      case 'note_editor': return [...parts, 'Note'].join(' > ');
-      case 'kanban': return [...parts, 'Kanban'].join(' > ');
-      case 'all_tasks': return 'All Tasks';
-      case 'trash': return 'Trash';
-      case 'search_results': return `Search: "${context.searchQuery}"`;
-      case 'settings': return 'Settings';
-      case 'project_config': return [...parts, 'Settings'].join(' > ');
-      case 'welcome':
-      default: return '';
-    }
-  }
-
   // Group projects by category for project_list view
   function getGroupedProjects(): Record<string, Project[]> {
     const grouped: Record<string, Project[]> = {};
@@ -497,7 +414,7 @@
   {/if}
 
   <div class="canvas-content" bind:this={deskEl}>
-    {#if isLoading && currentCanvasState.view !== 'all_tasks' && currentCanvasState.view !== 'trash' && currentCanvasState.view !== 'notes_browser' && currentCanvasState.view !== 'note_editor' && currentCanvasState.view !== 'project_config'}
+    {#if isLoading && currentCanvasState.view !== 'all_tasks' && currentCanvasState.view !== 'trash' && currentCanvasState.view !== 'note_editor' && currentCanvasState.view !== 'project_config'}
       <div class="loading-state">
         <div class="loading-spinner"></div>
         <span>Loading...</span>
@@ -505,9 +422,6 @@
     {:else if currentCanvasState.view === 'project_list'}
       <ProjectsView />
     
-    {:else if currentCanvasState.view === 'notes_browser'}
-      <NotesBrowser />
-
     {:else if currentCanvasState.view === 'note_editor'}
       <DeskNote loadFailed={noteLoadFailed} />
     
@@ -796,17 +710,6 @@
   }
 
   /* Project list view */
-  .filter-label {
-    font-size: 12px;
-    color: #888888;
-    margin-bottom: 16px;
-    font-weight: 500;
-  }
-
-  .project-list-view {
-    padding: 24px;
-  }
-
   .project-category {
     margin-bottom: 32px;
   }
@@ -820,45 +723,11 @@
     margin: 0 0 16px 0;
   }
 
-  .projects-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-    gap: 16px;
-  }
 
-  .project-card {
-    padding: 20px;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-color);
-    border-radius: 8px;
-    cursor: pointer;
-    transition: all 0.15s ease;
-    text-align: left;
-  }
 
-  .project-card:hover {
-    background: var(--bg-hover);
-    border-color: var(--accent);
-    box-shadow: 0 4px 12px rgba(0, 228, 228, 0.1);
-  }
 
-  .project-card.subfolder {
-    margin-left: 20px;
-    opacity: 0.8;
-  }
 
-  .project-name {
-    font-size: 16px;
-    font-weight: 500;
-    color: var(--text-primary);
-    margin-bottom: 8px;
-  }
 
-  .project-description {
-    font-size: 14px;
-    color: var(--text-secondary);
-    line-height: 1.4;
-  }
 
   /* Project detail view */
   .project-detail-view {

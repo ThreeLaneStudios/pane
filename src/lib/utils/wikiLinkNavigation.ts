@@ -1,7 +1,7 @@
 /**
  * Shared wiki-link click navigation logic — #2419, #3044.
  *
- * Both NotesBrowser (folder-view), KanbanBoard (kanban-view), and
+ * Both KanbanBoard (kanban-view) and
  * AllTasksView (cross-project view) need the same open-note flow.
  *
  * Extracted here so all callers stay thin and the logic is unit-testable

@@ -3,7 +3,7 @@
    * ConfirmDialog.svelte — Shared confirmation modal
    *
    * Extracted from Sidebar.svelte's inline project-delete dialog (#542).
-   * Used for folder-delete, note-delete (NotesBrowser, AllTasksView), and project-delete.
+   * Used for folder-delete, note-delete (AllTasksView), and project-delete.
    *
    * Props:
    *   title        — Dialog heading (e.g. "Delete Project")

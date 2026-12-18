@@ -5,7 +5,7 @@
  * §2 WARN) found the previous fix "relocated, not removed" the Cmd+N race:
  * routing creation through `window.__paneNewNote` meant Cmd+N silently did
  * NOTHING (no note, no error, no UI feedback) from every screen where
- * `NotesBrowser.svelte` isn't mounted — which is most of the app.
+ * the old folder view isn't mounted — which is most of the app.
  *
  * Matt's ruling this time: move the New Note button's creation code into
  * ONE shared function that BOTH the button and Cmd+N call directly, with
@@ -19,7 +19,7 @@
  *      the PROJECT'S OWN default_folder_id — never a "first non-system
  *      folder" scan, never a hardcoded 'AI'/'Pane System' name check (the
  *      leftover island #3044 already removed once from the old
- *      NotesBrowser-local handleNewNote).
+ *      the old folder view's own handleNewNote).
  *   2. Inside a project: opens the result — sets $activeNote AND navigates
  *      canvasState to 'note_editor' with the right context — regardless of
  *      which view was active beforehand (proving "whichever screen you're
@@ -132,7 +132,7 @@ describe('noteService.createNewNote() — #3044 shared function, zero components
 
   it('inside a project: navigates canvasState to note_editor with projectId/folderId/noteId set — "opens it"', async () => {
     activeProject.set(PROJECT);
-    // Start somewhere that does NOT render NotesBrowser at all — proves
+    // Start somewhere that does NOT render the old folder view at all — proves
     // "opens it, whichever screen you're on" rather than relying on a
     // component that happened to already be showing.
     canvasState.set({ view: 'project_config', data: {}, context: { projectId: PROJECT.id } });

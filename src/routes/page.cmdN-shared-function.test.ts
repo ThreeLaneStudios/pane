@@ -24,7 +24,7 @@
  * `(window as any).__paneNewNote?.()` makes `callsCreateNewNote` below
  * false (the mirror no longer matches source) AND the toast test fails
  * (nothing dispatches 'pane-new-note-blocked' anymore, since
- * `window.__paneNewNote` doesn't exist outside a mounted NotesBrowser and
+ * `window.__paneNewNote` doesn't exist outside a mounted the old folder view and
  * even when it does, it has no concept of this event).
  */
 

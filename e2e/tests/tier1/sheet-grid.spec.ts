@@ -43,10 +43,10 @@ test.describe('T1.9: Sheet Grid (PR 9, read-only)', () => {
     console.log('[SHEET-GRID] This test requires authenticated state');
 
     // IMPLEMENTATION (once auth bypass exists):
-    // 1. Navigate to a project's Notes Browser (folder view).
-    // 2. Click "+ New Sheet" beside "+ New Note" in the folder header.
+    // 1. Open a project's board (the old folder view was deleted in #920).
+    // 2. Click "+ New Sheet" beside "+ New Note" in the board header.
     // await tauriPage.click('button.new-sheet-btn[title="New Sheet"]');
-    // 3. Verify the grid renders inside the .fv-note overlay panel.
+    // 3. Open the sheet's card and verify the grid renders in the note view on the Desk.
   });
 
   test('should keep sticky headers pinned while scrolling the grid', async ({ tauriPage }) => {

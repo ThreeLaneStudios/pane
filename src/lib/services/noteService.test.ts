@@ -143,7 +143,7 @@ describe('noteService', () => {
     // wikiLinkNavigation.ts's exact-match branch (and any future caller with the same need)
     // threads the target note's own project_id/folder_id in via contextOverride instead of
     // firing a separate navigateFn/canvasState write beforehand — that separate-write pattern
-    // is what caused the nav lockup (v0.68.93): a navigateFn write to 'notes_browser'
+    // is what caused the nav lockup (v0.68.93): a navigateFn write to another view
     // immediately followed by this function's OWN unconditional write-back to 'note_editor'
     // ~20-25ms later, on every single wiki-link click. See
     // docs/audits/2026-08-05-nav-lockup-diagnosis.md §2.
@@ -163,7 +163,7 @@ describe('noteService', () => {
 
     it('#2443 re-land: without a contextOverride, projectId/folderId in canvasState.context are left as whatever was already there (no regression for existing callers)', async () => {
       canvasState.set({
-        view: 'notes_browser',
+        view: 'kanban',
         data: {},
         context: { projectId: 'preexisting-proj', folderId: 'preexisting-folder' },
       });
@@ -178,7 +178,7 @@ describe('noteService', () => {
       // Red-on-revert (existing-caller safety): a contextOverride-shaped change that
       // clobbers projectId/folderId to undefined when no override is passed would flip
       // this red — every pre-existing selectNote() caller (NoteList, NavPlayer,
-      // ChatSidebar, TasksModule, NotesBrowser's own card click) relies on this field
+      // ChatSidebar, TasksModule, the old folder view's own card click) relies on this field
       // staying untouched when it doesn't pass an override.
       expect(state.context.projectId).toBe('preexisting-proj');
       expect(state.context.folderId).toBe('preexisting-folder');

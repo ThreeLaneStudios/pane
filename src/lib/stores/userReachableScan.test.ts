@@ -190,7 +190,7 @@ describe('scanUserReachableViews — unresolvable targets fail loudly (#3043 ite
         path: 'Weird2.svelte',
         source: [
           'function f(isKanban) {',
-          "  navigateTo({ view: isKanban ? 'kanban' : 'notes_browser' });",
+          "  navigateTo({ view: isKanban ? 'kanban' : 'trash' });",
           '}',
         ].join('\n'),
       },

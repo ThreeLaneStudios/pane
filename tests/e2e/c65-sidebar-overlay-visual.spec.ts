@@ -1,6 +1,4 @@
 import { test, expect } from '@playwright/test';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { setupHomeView } from './home-fixtures';
 import { HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD } from '../../src/lib/utils/newSheetButtonLayout';
 
@@ -691,7 +689,6 @@ async function openFolderBoard(page: import('@playwright/test').Page, width: num
         }));
       }
       if (cmd === 'get_folders') return data.folders;
-      if (cmd === 'list_categories' && data.categories) return data.categories;
       return inner(cmd, args);
     };
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
@@ -700,7 +697,7 @@ async function openFolderBoard(page: import('@playwright/test').Page, width: num
       view: 'kanban', data: {},
       context: { projectId: data.projectId, projectName: data.projectName },
     });
-  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders, categories: opts.categories ?? null });
+  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders });
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
 }
@@ -958,6 +955,7 @@ async function openMenuBoard(
         }));
       }
       if (cmd === 'get_folders') return data.folders;
+      if (cmd === 'list_categories' && data.categories) return data.categories;
       return inner(cmd, args);
     };
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
@@ -966,7 +964,7 @@ async function openMenuBoard(
       view: 'kanban', data: {},
       context: { projectId: data.projectId, projectName: data.projectName },
     });
-  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders });
+  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders, categories: opts.categories ?? null });
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   await expect(page.locator('.pane-card').first()).toBeVisible();
 }
@@ -1090,13 +1088,17 @@ test('#913 a long project name is cut with an ellipsis inside its row', async ({
 const DOT_CATEGORY = 'Work';
 const DOT_COLOR = '#3366cc';
 const DOT_RGB = 'rgb(51, 102, 204)';
-const SIDEBAR_DOT_SIZE = (() => {
-  const css = readFileSync(resolve(process.cwd(), 'src/lib/components/Sidebar.svelte'), 'utf-8');
-  const rule = /\.ps-cat__dot\s*\{([^}]*)\}/.exec(css);
-  const w = /width:\s*([\d.]+)px/.exec(rule?.[1] ?? '');
-  const h = /height:\s*([\d.]+)px/.exec(rule?.[1] ?? '');
-  return { width: w ? parseFloat(w[1]) : NaN, height: h ? parseFloat(h[1]) : NaN };
-})();
+/** The left menu's own dot size, read from the `.ps-cat__dot` rule in Sidebar.svelte's source (a pin, so the two cannot drift). */
+async function sidebarDotSize(page: import('@playwright/test').Page) {
+  return page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const css: string = (await load('/src/lib/components/Sidebar.svelte?raw')).default;
+    const rule = /\.ps-cat__dot\s*\{([^}]*)\}/.exec(css);
+    const w = /width:\s*([\d.]+)px/.exec(rule?.[1] ?? '');
+    const h = /height:\s*([\d.]+)px/.exec(rule?.[1] ?? '');
+    return { width: w ? parseFloat(w[1]) : NaN, height: h ? parseFloat(h[1]) : NaN };
+  });
+}
 
 async function dotBoxes(page: import('@playwright/test').Page) {
   return page.locator('.kanban-header').evaluate((header) => {
@@ -1136,7 +1138,7 @@ async function dotBoxes(page: import('@playwright/test').Page) {
 type DotBoxes = Awaited<ReturnType<typeof dotBoxes>>;
 
 /** Everything #1121 requires of the header at any width. Empty means it holds. */
-function dotHeaderProblems(b: DotBoxes, expectedBg: string): string[] {
+function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: number; height: number }): string[] {
   const EPS = 0.5;
   const problems: string[] = [];
   if (b.backBtns !== 0) problems.push(`${b.backBtns} .back-btn left in the header`);
@@ -1148,7 +1150,7 @@ function dotHeaderProblems(b: DotBoxes, expectedBg: string): string[] {
   if (Math.abs(b.name.left - (d.right + b.gap)) > EPS) problems.push(`the name starts at ${b.name.left.toFixed(1)}, not the dot's right edge plus the gap ${(d.right + b.gap).toFixed(1)}`);
   if (b.dotBg !== expectedBg) problems.push(`the dot is ${b.dotBg}, expected ${expectedBg}`);
   if (Math.abs(d.width - d.height) > EPS) problems.push(`the dot is ${d.width} by ${d.height}, not round`);
-  if (Math.abs(d.width - SIDEBAR_DOT_SIZE.width) > EPS || Math.abs(d.height - SIDEBAR_DOT_SIZE.height) > EPS) problems.push(`the dot is ${d.width} by ${d.height}, the left menu's dot is ${SIDEBAR_DOT_SIZE.width} by ${SIDEBAR_DOT_SIZE.height}`);
+  if (Math.abs(d.width - menuDot.width) > EPS || Math.abs(d.height - menuDot.height) > EPS) problems.push(`the dot is ${d.width} by ${d.height}, the left menu's dot is ${menuDot.width} by ${menuDot.height}`);
   if (d.left < b.header.left - EPS || d.right > b.header.right + EPS) problems.push('the dot is cut by the header');
   if (Math.abs(d.cy - b.name.cy) > 1) problems.push(`the dot centre ${d.cy.toFixed(1)} and the name centre ${b.name.cy.toFixed(1)} differ`);
   if (Math.abs(d.cy - b.actions.cy) > 1) problems.push(`the dot centre ${d.cy.toFixed(1)} and the actions centre ${b.actions.cy.toFixed(1)} differ`);
@@ -1158,10 +1160,11 @@ function dotHeaderProblems(b: DotBoxes, expectedBg: string): string[] {
 
 for (const width of [700, 800, 1000, 1400]) {
   test(`#1121 a dot in the category colour leads the board header, then the name, and no back arrow is left (${width}px)`, async ({ page }) => {
-    expect(SIDEBAR_DOT_SIZE.width, 'the left menu dot size was read from Sidebar.svelte').toBeGreaterThan(0);
     await openMenuBoard(page, { width, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+    const menuDot = await sidebarDotSize(page);
+    expect(menuDot.width, 'the left menu dot size was read from Sidebar.svelte').toBeGreaterThan(0);
     let b = await dotBoxes(page);
-    await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB); }, { message: `settled at ${width}` }).toEqual([]);
+    await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB, menuDot); }, { message: `settled at ${width}` }).toEqual([]);
     expect(b.nameCut, 'a short name is not cut').toBe(false);
     expect(b.dotLabel).toBe(DOT_CATEGORY);
     expect(b.dotTitle).toBe(DOT_CATEGORY);
@@ -1173,19 +1176,21 @@ for (const width of [700, 800, 1000, 1400]) {
 
 test('#1121 the dot keeps its place and size at each header tier edge (899 and 900, 719 and 720)', async ({ page }) => {
   await openMenuBoard(page, { width: 1600, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+  const menuDot = await sidebarDotSize(page);
   for (const w of [HEADER_WIDE_THRESHOLD - 1, HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD - 1, HEADER_NARROW_THRESHOLD]) {
     await setBoardContentWidth(page, w);
     let b = await dotBoxes(page);
-    await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB); }, { message: `settled at ${w}` }).toEqual([]);
+    await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB, menuDot); }, { message: `settled at ${w}` }).toEqual([]);
     expect(gearHeaderProblems(await headerBoxes(page))).toEqual([]);
   }
 });
 
 test('#1121 a long name is cut with an ellipsis, and the dot stays at full size and inside the header', async ({ page }) => {
   await openMenuBoard(page, { width: 1600, height: 900 }, { projectName: GEAR_LONG_NAME, category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+  const menuDot = await sidebarDotSize(page);
   await setBoardContentWidth(page, 560);
   let b = await dotBoxes(page);
-  await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB); }, { message: 'settled at 560' }).toEqual([]);
+  await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB, menuDot); }, { message: 'settled at 560' }).toEqual([]);
   expect(b.nameCut, 'the long name is cut').toBe(true);
   expect(b.nameOverflow).toBe('ellipsis');
   expect(gearHeaderProblems(await headerBoxes(page))).toEqual([]);
@@ -1193,8 +1198,9 @@ test('#1121 a long name is cut with an ellipsis, and the dot stays at full size 
 
 test('#1121 a project with no category shows the grey dot named Uncategorized, in the same place', async ({ page }) => {
   await openMenuBoard(page, { width: 1000, height: 900 }, { category: null, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+  const menuDot = await sidebarDotSize(page);
   let b = await dotBoxes(page);
-  await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, b.grey); }, { message: 'settled' }).toEqual([]);
+  await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, b.grey, menuDot); }, { message: 'settled' }).toEqual([]);
   expect(b.dotLabel).toBe('Uncategorized');
   expect(b.dotTitle).toBe('Uncategorized');
 });

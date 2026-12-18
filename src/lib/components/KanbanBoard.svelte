@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { activeView, activeTaskId, projects } from '$lib/stores/app';
-  import type { Task, TaskStatus } from '$lib/types';
+  import { activeTaskId, projects } from '$lib/stores/app';
+  import type { Task, TaskStatus, CategoryWithColor } from '$lib/types';
   import * as api from '$lib/api';
   import { resolveDropIndex, normalizeInsertIndex, cardRectsFromElements, shouldShowIndicator } from '$lib/utils/dragReorderIndex';
   import Card from './Card.svelte';
@@ -31,6 +31,7 @@
   import { resolveHeaderButtonMode, type HeaderButtonMode } from '$lib/utils/newSheetButtonLayout';
   import { noteMetaToTask } from '$lib/utils/cardNormalizers';
   import {
+    ENTITY_CATEGORY,
     ENTITY_NOTE,
     ENTITY_SHEET,
     REASON_DELETED,
@@ -60,6 +61,29 @@
     tabRowShown ? effectiveBoardFolder($canvasState.context.folderId, tabFolders) : null,
   );
   const tabCounts = $derived(folderTabCounts(tasks, tabFolders));
+
+  // #1121: the dot in the header. The category is the project's own (`$projects`
+  // is patched by the `project/edited` events, so this follows a change with no
+  // reload). The colour comes from `api.listCategories()`, the left menu's own
+  // source, kept here as one list. The dot is drawn only once both have loaded.
+  let categories: CategoryWithColor[] = $state([]);
+  let categoriesLoaded = $state(false);
+  const boardProject = $derived($projects.find(p => p.id === boardProjectId));
+  const categoryName = $derived(boardProject?.category?.trim() || null);
+  const categoryDotShown = $derived(projectsLoaded && categoriesLoaded);
+  const categoryColor = $derived(
+    categoryName ? categories.find(c => c.category === categoryName)?.color : undefined,
+  );
+  const categoryLabel = $derived(categoryName ?? 'Uncategorized');
+
+  async function loadCategories() {
+    try {
+      categories = await api.listCategories();
+      categoriesLoaded = true;
+    } catch (e) {
+      console.error('[KANBAN] Failed to load categories for the header dot:', e);
+    }
+  }
 
   // The one writer for a tab click: `folderId` and `folderName` in the context
   // and nothing else (no `view` key, no navigateTo), so nothing reloads.
@@ -131,9 +155,8 @@
   // #2874 Kanban collapse persistence (Matt's ruling 2: survives a restart,
   // per project). Reuses the SAME mechanism `docs/spec/ui-layout.md`'s
   // "Column Collapse (Rails)" § "Persistence (SQLite, per-folder)" already
-  // documents and `NotesBrowser.svelte`'s cabinet/tasks collapse rails
-  // already implement for a near-identical per-scope column-collapse
-  // feature: the generic `ai_settings` KV table via the existing
+  // documents (the old folder view's cabinet/tasks rails used it too, until #920)
+  // for a near-identical per-scope column-collapse feature: the generic `ai_settings` KV table via the existing
   // `get_ai_setting`/`set_ai_setting` Tauri commands (src-tauri/src/notes.rs,
   // already registered in lib.rs) — zero new Rust commands, zero new
   // migrations. That spec section explicitly documents Matt's ruling that a
@@ -149,8 +172,8 @@
     return `kanban:${projectId}:${status}:collapsed`;
   }
 
-  // Monotonic counter guarding the async get_ai_setting reads below — mirrors
-  // NotesBrowser.svelte's collapseLoadSeq (#2335): if two project switches
+  // Monotonic counter guarding the async get_ai_setting reads below — guards
+  // like the old folder view's collapseLoadSeq did (#2335): if two project switches
   // fire in quick succession, an older/slower resolve must not overwrite
   // newer project's collapse state.
   let collapseLoadSeq = 0;
@@ -228,6 +251,11 @@
   // channel — Tauri IPC is invisible to DOM listeners (#2215).
   async function handleDataChangedEvent(payload: DataChangedPayload) {
     const { entity_id, entity_type, reason } = payload;
+    // #1121: a category was added, renamed, recoloured, or deleted: read the list again.
+    if (entity_type === ENTITY_CATEGORY) {
+      await loadCategories();
+      return;
+    }
     // The board only ever shows note/sheet entities as cards.
     if (entity_type !== ENTITY_NOTE && entity_type !== ENTITY_SHEET) return;
 
@@ -289,7 +317,7 @@
 
   /**
    * #914: moves a card with the one `move_note` command, called as
-   * NotesBrowser and AllTasksView call it. The card is patched in place only
+   * AllTasksView calls it. The card is patched in place only
    * after the command resolves (no reload, no "Loading tasks...", same DOM
    * nodes); the backend's echo repeats the same patch harmlessly. Status,
    * priority, and sort order are never touched here. Resolves false on failure
@@ -390,14 +418,14 @@
   // backend `listen()` AND the app `CustomEvent` — instead of Stage 2's
   // backend-only `listen()` registration. Resolves to the real unlisten
   // fn once registered; chained (not awaited) in onDestroy, same pattern
-  // as Sidebar.svelte/AllTasksView.svelte/NotesBrowser.svelte's
+  // as Sidebar.svelte/AllTasksView.svelte's
   // registrations.
   let unlistenDataChanged: Promise<() => void> | null = null;
 
   onMount(() => {
     // Clears a note left open from whatever view came before, so the chat is
-    // never told a note is open on the board. Shared with NotesBrowser's
-    // onMount; see noteService.clearStaleActiveNoteOnMount's own doc comment.
+    // never told a note is open on the board. Shared with the other
+    // views that call it; see noteService.clearStaleActiveNoteOnMount's own doc comment.
     noteService.clearStaleActiveNoteOnMount();
     // #915: a board opened by "Board" takes the scroll it was left at, once,
     // BEFORE the record is cleared. Any other way of opening a board gets none.
@@ -406,6 +434,7 @@
     clearBoardReturn();
     window.addEventListener('pane-new-task', handleNewTaskEvent);
     window.addEventListener('keydown', handleKeydown);
+    loadCategories();
     unlistenDataChanged = subscribeDataChanged((payload) => {
       handleDataChangedEvent(payload);
     });
@@ -593,7 +622,7 @@
     }
     collapsedColumns = new Set(collapsedColumns);
     // Write-immediately on toggle (single discrete click, no debounce needed
-    // — same rationale as NotesBrowser.svelte's setColumnCollapsed).
+    // — the same rationale the old folder view's rails used).
     const projectId = $canvasState.context.projectId;
     if (projectId) void saveCollapsedColumn(projectId, status, collapsed);
   }
@@ -883,15 +912,19 @@
 <div class="kanban-board" data-testid="kanban-board">
   <div class="kanban-header" bind:this={kanbanHeaderEl}>
     <div class="header-left">
-      <button
-        class="back-btn"
-        onclick={() => $activeView = 'notes'}
-        title="Back to Notebooks"
-      >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="m15 18-6-6 6-6"/>
-        </svg>
-      </button>
+      <!-- #1121: where the back arrow was. A dot in the project's category colour,
+           never a button. It keeps its place (hidden) until the project and the
+           category list have loaded, so the name never moves when it arrives. -->
+      <span
+        class="board-category-dot"
+        class:board-category-dot--none={categoryDotShown && !categoryColor}
+        class:board-category-dot--pending={!categoryDotShown}
+        style:background-color={categoryDotShown ? categoryColor : undefined}
+        role={categoryDotShown ? 'img' : undefined}
+        aria-hidden={categoryDotShown ? undefined : 'true'}
+        aria-label={categoryDotShown ? categoryLabel : undefined}
+        title={categoryDotShown ? categoryLabel : undefined}
+      ></span>
       <h2>{$canvasState.context.projectName || 'Tasks'}</h2>
     </div>
     <div class="kanban-actions">
@@ -1164,23 +1197,24 @@
     min-width: 0;
   }
 
-  .back-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 32px;
-    height: 32px;
-    border: none;
-    border-radius: 4px;
-    background: transparent;
-    color: #888888;
-    cursor: pointer;
-    transition: all 0.15s ease;
+  /* #1121: the left menu's own category dot (.ps-cat__dot in Sidebar.svelte), without
+     its margin that lines it up with the nav icons. */
+  .board-category-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    display: block;
   }
 
-  .back-btn:hover {
-    background: rgba(255,255,255,0.06);
-    color: #e0e0e0;
+  /* No category: the grey of the left menu's "Uncategorized" group. */
+  .board-category-dot--none {
+    background: var(--fg-4);
+  }
+
+  /* Keeps the dot's place while the project or the category list loads. */
+  .board-category-dot--pending {
+    visibility: hidden;
   }
 
   .kanban-header h2 {

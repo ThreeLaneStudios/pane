@@ -17,13 +17,11 @@
     sidebarCollapsed,
     activeProject,
     activeFolder,
-    activeProjectTab,
     activeTag,
     navigationHistory,
     activeTaskId,
     projects,
     chatSidebarOpen,
-    cardListCollapsed,
     sidebarMenuOpen,
   } from '$lib/stores/app';
   import { canvasState } from '$lib/stores/canvas';
@@ -239,7 +237,7 @@
 
     // #3044 (revisited): Cmd+N calls noteService.createNewNote() directly
     // (see handleKeydown below) — the exact same shared function the New
-    // Note button in NotesBrowser.svelte calls, with no window global in
+    // Note button in the board calls, with no window global in
     // between. That function shows this toast itself (via the
     // 'pane-new-note-blocked' event) when pressed outside a project.
     const newNoteBlockedHandler = () => {
@@ -391,8 +389,7 @@
     }
   }
 
-  // handleNoteNavigation removed — logic lives in NotesBrowser.svelte (handleWikiLinkNavigation)
-  // and KanbanBoard.svelte (handleKanbanWikiLinkNavigation). Fix: #2419.
+  // handleNoteNavigation removed — logic lives in KanbanBoard.svelte (handleKanbanWikiLinkNavigation). Fix: #2419.
 
   // handleEditorUpdate deleted per A4 spec - Editor self-saves
 
@@ -481,9 +478,9 @@
       e.preventDefault();
       // #3044 (revisited): Cmd+N calls noteService.createNewNote() directly
       // — the exact same shared function the New Note button
-      // (NotesBrowser.svelte) calls. No window global, no "is the right
+      // on the board calls. No window global, no "is the right
       // component mounted" precondition: this works from every screen,
-      // including ones NotesBrowser never renders for (e.g. project_config).
+      // including ones the board never renders for (e.g. project_config).
       noteService.createNewNote();
     }
 
@@ -523,11 +520,6 @@
     if (meta && e.key === '[') {
       e.preventDefault();
       void goToJobSessionBackTarget();
-    }
-
-    if (meta && e.shiftKey && e.key === 'B') {
-      e.preventDefault();
-      $cardListCollapsed = !$cardListCollapsed;
     }
 
     if (e.key === 'Escape') {
@@ -762,7 +754,7 @@
     position: relative;
     /* C10 (#3120 PR 3): was z-index: 1. `.main-content` (this div's own
        sibling) has no `position`/`z-index` of its own, so it never forms
-       a stacking context — every z-index inside it (e.g. NotesBrowser's
+       a stacking context — every z-index inside it (e.g. the old folder view's
        `.grid-folder-toolbar`, position: sticky, z-index: 5) is compared
        DIRECTLY against this element's z-index, not contained by it. 5 > 1,
        so that sticky project toolbar painted on top of this entire
@@ -771,7 +763,7 @@
        z-index:200 only matters WITHIN this stacking context, so it could
        never out-rank an external z-index:5 sibling once this element lost
        that comparison. Raised well above every in-project toolbar/dropdown
-       z-index found in `NotesBrowser.svelte`/`KanbanBoard.svelte` (max
+       z-index found in `KanbanBoard.svelte` (max
        1000), while staying well below the app's own top-level overlays
        (QuickSwitcher/Templates/auth-loading, all siblings of `.app`
        itself at z-index 9999, unaffected by this value either way). */

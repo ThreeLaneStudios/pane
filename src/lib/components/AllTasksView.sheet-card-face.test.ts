@@ -3,7 +3,7 @@
  *
  * AllTasksView.svelte has no bespoke list-density card renderer of its own
  * (confirmed at build time via grep) — it routes every task through the same
- * <Card data={normalizeNoteMeta(...)}> path as KanbanBoard/NotesBrowser, so
+ * <Card data={normalizeNoteMeta(...)}> path as KanbanBoard/the old folder view, so
  * the sheet card face (grid glyph + micro-grid + cols × rows footer) is
  * inherited automatically once Card.svelte's sheet branch exists. This test
  * asserts that wiring stays intact: AllTasksView batch-fetches sheet card
@@ -33,7 +33,7 @@ describe('#2339 PR 15a — AllTasksView reuses Card.svelte sheet branch (no besp
     expect(SOURCE).toMatch(/api\.getSheetCardSummaries\(/);
   });
 
-  it('threads the fetched summary into normalizeNoteMeta via a `sheetSummary` opt, mirroring KanbanBoard/NotesBrowser', () => {
+  it('threads the fetched summary into normalizeNoteMeta via a `sheetSummary` opt, mirroring KanbanBoard/the old folder view', () => {
     expect(SOURCE).toMatch(/normalizeNoteMeta\(note,\s*\{[^}]*sheetSummary:\s*cardSummaryFor\(note\)/);
   });
 

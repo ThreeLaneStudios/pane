@@ -5,27 +5,27 @@
  * hard FAIL) proved by execution that `noteService.createNewNote()` being
  * store-only does NOT make Cmd+N screen-independent end-to-end: its "open"
  * step writes `canvasState.view = 'note_editor'`, which — when fired from
- * a screen where `NotesBrowser.svelte` wasn't already mounted (All Tasks,
+ * a screen where the old folder view wasn't already mounted (All Tasks,
  * Trash, Home, the project list, project_config) — makes
- * `CanvasRenderer.svelte` mount `NotesBrowser` for the FIRST time.
- * `NotesBrowser`'s own `onMount` ran `$activeNote = null;` unconditionally,
+ * `CanvasRenderer.svelte` mount the old folder view for the FIRST time.
+ * the old folder view's own `onMount` ran `$activeNote = null;` unconditionally,
  * with no read of `canvasState.context.noteId` to recover — wiping the
  * note `createNewNote()` had just set, a beat earlier, in the same call.
  *
  * Matt's ruling: keep `$activeNote` on mount when it already is the note
  * THIS navigation targeted (`canvasState.context.noteId`); clear only when
  * stale. One shared check — `noteService.clearStaleActiveNoteOnMount()` —
- * used by both `NotesBrowser.svelte`'s and `KanbanBoard.svelte`'s onMount.
+ * used by both the old folder view's and `KanbanBoard.svelte`'s onMount.
  *
  * This file proves it end-to-end, with the target screen GENUINELY
- * unmounted — not the shortcut ("mount NotesBrowser first, then call the
+ * unmounted — not the shortcut ("mount the old folder view first, then call the
  * function") that let three fixes in a row ship broken. `CanvasRenderer`
- * is rendered for real, starting on `all_tasks` (where `NotesBrowser` has
+ * is rendered for real, starting on `all_tasks` (where the old folder view has
  * never been mounted); `noteService.createNewNote()` is called exactly as
  * `+page.svelte`'s Cmd+N keydown handler calls it; `CanvasRenderer`'s own
- * `{:else if}` branch chain is what actually swaps `NotesBrowser` into
+ * `{:else if}` branch chain is what actually swaps the old folder view into
  * existence in response — nothing in this test manually renders
- * `NotesBrowser` itself, or sequences anything by hand.
+ * the old folder view itself, or sequences anything by hand.
  */
 
 import './_window-event-shim';
@@ -116,7 +116,7 @@ let savedContent = '';
 
 // CanvasRenderer.svelte's OWN #2335 reload-guard $effect notices
 // `canvasState.context.noteId` no longer matches `$activeNote` (true the
-// instant NotesBrowser's pre-fix onMount wipes it) and re-fetches the note
+// instant the old folder view's pre-fix onMount wipes it) and re-fetches the note
 // via `api.readNote` as an UNRELATED recovery path — eventually masking
 // this exact race in a real render, at the cost of a redundant reload (and,
 // in the real app, discarding anything typed in the gap). That recovery is
@@ -133,7 +133,7 @@ beforeEach(() => {
   savedContent = '';
   readNoteHang = true;
 
-  // Start on All Tasks — NotesBrowser has never been mounted this session.
+  // Start on All Tasks — the old folder view has never been mounted this session.
   canvasState.set({ view: 'all_tasks', data: {}, context: {} } as any);
   activeProject.set(PROJECT); // Cmd+N requires an active project to create in
   projects.set([PROJECT]);
@@ -177,12 +177,12 @@ afterEach(() => {
   activeNote.set(null);
 });
 
-describe('#3044 delta-2 — Cmd+N from All Tasks (NotesBrowser genuinely unmounted at the time of the keypress)', () => {
-  it('creates and opens the note; $activeNote survives NotesBrowser mounting for the first time', async () => {
+describe('#3044 delta-2 — Cmd+N from All Tasks (the note view genuinely unmounted at the time of the keypress)', () => {
+  it('creates and opens the note; $activeNote survives the note view mounting for the first time', async () => {
     render(CanvasRenderer, { props: {} });
     await flushAsync();
 
-    // Sanity: we really are on All Tasks, NotesBrowser's editor is not on screen.
+    // Sanity: we really are on All Tasks, the old folder view's editor is not on screen.
     expect(screen.queryByTestId('note-title-input')).toBeNull();
 
     // Exactly what +page.svelte's keydown handler calls.
@@ -190,7 +190,7 @@ describe('#3044 delta-2 — Cmd+N from All Tasks (NotesBrowser genuinely unmount
     await flushAsync();
 
     // This is the exact assertion Reed's repro #2 failed at base: before the
-    // fix, $activeNote was null here (NotesBrowser's onMount had already
+    // fix, $activeNote was null here (the old folder view's onMount had already
     // wiped it in response to the canvasState.view write above).
     expect(get(activeNote)?.meta?.id).toBe(NEW_NOTE_ID);
 

@@ -118,7 +118,7 @@ describe('#1121 the dot colour comes from list_categories', () => {
     await vi.waitFor(() => expect(dotOf(b.container)?.style.backgroundColor).toBe(rgb(COLOR_HOME)));
   });
 
-  it('12 static pair: KanbanBoard.svelte calls listCategories and has no hex colour literal, #00E4E4, or #666666 outside comments', () => {
+  it('12 static pair: KanbanBoard.svelte calls listCategories; its script and markup have no hex colour literal, #00E4E4, or #666666 outside comments, and the dot rules use the --fg-4 token', () => {
     const src = stripComments(readFileSync(resolve(__dirname, 'KanbanBoard.svelte'), 'utf-8'));
     const body = src.slice(0, src.indexOf('<style'));
     expect(body).toContain('listCategories');
@@ -127,8 +127,12 @@ describe('#1121 the dot colour comes from list_categories', () => {
     expect(HEX.test(`const c = '#00E4E4';`)).toBe(true);
     expect(HEX.test(`style:background={color}`)).toBe(false);
     expect(body).not.toMatch(HEX);
-    expect(src).not.toMatch(/#00E4E4/i);
-    expect(src).not.toMatch(/#666666/i);
+    expect(body).not.toMatch(/#00E4E4/i);
+    expect(body).not.toMatch(/#666666/i);
+    // The dot's own CSS rules name no colour literal either (grey is the --fg-4 token).
+    const dotRules = Array.from(src.matchAll(/\.board-category-dot[^{]*\{[^}]*\}/g)).map((m) => m[0]).join('\n');
+    expect(dotRules).toContain('var(--fg-4)');
+    expect(dotRules).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 });
 

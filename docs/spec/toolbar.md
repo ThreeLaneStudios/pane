@@ -139,7 +139,7 @@ Both paths share `handlePinToggle()` and respect:
 `handleMoveToTrash()` in `Editor.svelte`:
 1. Guards on `!noteId || moveToTrashLoading`
 2. Calls `api.moveToTrash(noteId)`
-3. Sets `activeNote.set(null)` — closes the editor (follows NotesBrowser pattern)
+3. Sets `activeNote.set(null)` — closes the editor (the same close the board and All Tasks use)
 4. Dispatches `pane-data-changed` — refreshes note lists
 
 Danger styling: `.tpl-mi--danger` (red text + red icon + red hover background).

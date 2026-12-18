@@ -669,7 +669,7 @@
     // 2): capture the id/entity-type this call will dispatch BEFORE
     // calling `onMoved()` below. `onMoved()` can synchronously null the
     // parent's `$activeNote` (both existing callers do this —
-    // `AllTasksView.handleCloseEditor` and `NotesBrowser.goBackToCards`),
+    // `AllTasksView.handleCloseEditor` and, before #920, the old folder view's close),
     // and both render sites gate `<Editor>` itself on `$activeNote`
     // (`{#if showEditor && $activeNote}`) — so `onMoved()` can trigger a
     // synchronous destroy of this very component while this async
@@ -953,9 +953,6 @@
     try {
       await api.saveNote(saveProject, saveSlug, fullContent, finalTitle, originTag);
       console.log('[EDITOR-SAVE] Save SUCCESS');
-      // Notify NotesBrowser to refresh card titles (separate event to avoid Editor reload loop)
-      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('pane-note-saved'));
-
     } catch (e) {
       console.error('[EDITOR-SAVE] Save FAILED:', e);
     }
@@ -984,7 +981,6 @@
     try {
       const result = await api.saveSheetTitle(saveProject, saveSlug, finalTitle, originTag);
       console.log('[EDITOR-SAVE] saveSheetTitle SUCCESS');
-      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('pane-note-saved'));
       return result;
     } catch (e) {
       console.error('[EDITOR-SAVE] Sheet title save FAILED:', e);
@@ -2060,8 +2056,8 @@
           const updated = await api.readNote(currentProject, noteId);
           if (updated && updated.meta) {
             // GUARD (#2237): Do not resurrect $activeNote if it was intentionally cleared.
-            // Race window: the destroy-save dispatches pane-note-saved (and callers may
-            // dispatch pane-data-changed), our async handler is already in flight, and
+            // Race window: the destroy-save's pane-data-changed (callers may also
+            // dispatch it), our async handler is already in flight, and
             // api.readNote() resolves AFTER goBackToCards() has set activeNote to null.
             // Writing back here would reopen the panel the user just closed.
             // Rule: a refresh handler may only update $activeNote when it is already

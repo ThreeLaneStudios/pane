@@ -35,7 +35,7 @@
  *
  * Harness note: faithful line-for-line mirror of the `$effect` guard and the `note_editor`
  * branch of `loadDataForView`, exactly as fixed in CanvasRenderer.svelte (same house pattern
- * as NotesBrowser.collapse-rails.test.ts — CanvasRenderer.svelte requires full Tauri window
+ * as the other CanvasRenderer harness tests — CanvasRenderer.svelte requires full Tauri window
  * context and heavy child components, so this extracts the guard/branch logic verbatim into
  * a standalone, directly-testable form).
  */
@@ -59,15 +59,14 @@ function makeCanvasRendererGuard(fetchNote: (projectName: string, noteSlug: stri
   let activeNote: any = null;
   let loadDataForViewCallCount = 0;
   // Every loadDataForView call sets isLoading = true as its first statement, which (per the
-  // real component's un-excluded loading gate) unmounts/remounts <NotesBrowser/>. Counting
+  // real component's un-excluded loading gate) unmounts/remounts the view. Counting
   // calls IS counting unmount/remount cycles for the note_editor path.
   let unmountRemountCount = 0;
   // #2443 re-land §7 fix 3: separate counter for note_editor-branch invocations specifically.
-  // A 'notes_browser' transient pass-through genuinely DOES call loadDataForView('notes_browser',
-  // ...) in the real component (it loads project/folder browser data — a necessary call, not a
-  // redundant one). The bug this fix closes is specifically a REDUNDANT note_editor-branch
-  // fetch on return; total loadDataForViewCallCount conflates the two, so tests exercising the
-  // fix use this counter instead.
+  // A pass-through view genuinely DOES call loadDataForView in the real component (a necessary
+  // call, not a redundant one). The bug this fix closes is specifically a REDUNDANT
+  // note_editor-branch fetch on return; total loadDataForViewCallCount conflates the two, so
+  // tests exercising the fix use this counter instead.
   let noteEditorLoadCount = 0;
 
   async function loadDataForView(view: string, context: any) {
@@ -98,7 +97,7 @@ function makeCanvasRendererGuard(fetchNote: (projectName: string, noteSlug: stri
           }
           break;
         default:
-          // Other views (project_list, notes_browser, etc.) are irrelevant to this guard —
+          // Other views (project_list, kanban, etc.) are irrelevant to this guard —
           // exercised elsewhere. Simulate a generic non-note_editor load.
           break;
       }
@@ -111,7 +110,7 @@ function makeCanvasRendererGuard(fetchNote: (projectName: string, noteSlug: stri
   // primitive with no bearing on the guard logic itself). #2443 re-land (nav-lockup diagnosis
   // §7 fix 3): the reset-on-leaving-note_editor branch no longer unconditionally nulls the
   // guard — it only does so when the departing transition's context doesn't still point at
-  // the already-loaded note or project, so a transient notes_browser pass-through immediately
+  // the already-loaded note or project, so a transient pass-through through another view immediately
   // followed by a note_editor return to the SAME note/project doesn't force a redundant load.
   async function runEffect(state: { view: string; context: any }) {
     if (
@@ -169,7 +168,7 @@ describe('CanvasRenderer note_editor reload guard — #2335 / #2370 (corrected, 
 
   // ── RED-ON-REVERT (mandatory): the actual #2335 repro — card-to-card, DIFFERENT notes ──
   //
-  // The very FIRST transition into 'note_editor' (from 'notes_browser'/'folder' view) is a
+  // The very FIRST transition into 'note_editor' (from another view) is a
   // genuine, unavoidable load — the guard's project-tuple half correctly requires it (reset
   // condition #4/#5). That first open is NOT part of the reported bounce; the bug is about
   // every SUBSEQUENT card-to-card click while the editor pane is already showing. So these
@@ -283,80 +282,6 @@ describe('CanvasRenderer note_editor reload guard — #2335 / #2370 (corrected, 
     });
   });
 
-  // ── #2443 re-land — fix 3: transient notes_browser pass-through no longer forces a
-  // redundant reload (nav-lockup diagnosis §2.3 / §7 fix 3) ──────────────────────────
-  //
-  // Root cause this closes: the old unconditional `if (state.view !== 'note_editor')
-  // lastLoadedProjectId = null;` reset fired on EVERY transient pass through 'notes_browser'
-  // — including the wiki-link double-write's own `navigateFn({ view: 'notes_browser', ... })`
-  // call, which always preceded selectNote()'s 'note_editor' write-back to the SAME note/
-  // project. That reset always won the race, so by the time the note_editor echo arrived,
-  // the guard had already been cleared — forcing a second, redundant loadDataForView call on
-  // top of the load selectNote() itself already did. Confirmed in the diagnosis (§2.3): every
-  // wiki-link click produced two independent note loads, not one.
-  //
-  // This is a real, separately-triggerable defect (not just wiki-link-specific) — ANY
-  // notes_browser→note_editor transition to the same note re-triggers a redundant load. These
-  // tests pin the fix directly, independent of whether the wiki-link single-writer change
-  // (wikiLinkNavigation.ts) also lands — reverting *this* guard fix alone must flip them red.
-  describe('#2443 re-land — fix 3: transient notes_browser pass-through does not force a redundant reload', () => {
-    it('notes_browser pass-through to the SAME note/project, immediately followed by note_editor → zero additional loads', async () => {
-      const guard = makeCanvasRendererGuard(fetchNote);
-
-      // Genuine first load of note-A in proj-1.
-      await guard.runEffect({ view: 'note_editor', context: { noteId: 'note-A', projectId: 'proj-1' } });
-      expect(guard.getNoteEditorLoadCount()).toBe(1);
-      expect(fetchNote).toHaveBeenCalledTimes(1);
-
-      // Transient pass-through: view flips to 'notes_browser' carrying the SAME noteId/
-      // projectId (this is exactly what the old navigateFn call did), then immediately back
-      // to 'note_editor' for the same note — mirroring selectNote()'s canvasState.update()
-      // echo a beat later. $activeNote already reflects note-A (selectNote() sets it first).
-      // The 'notes_browser' leg itself DOES call loadDataForView (it's a genuine view with its
-      // own data to load in the real component) — what must NOT happen is a second, redundant
-      // note_editor-branch fetch when we land back on the SAME note/project a beat later.
-      await guard.runEffect({ view: 'notes_browser', context: { noteId: 'note-A', projectId: 'proj-1' } });
-      await guard.runEffect({ view: 'note_editor', context: { noteId: 'note-A', projectId: 'proj-1' } });
-
-      // Red-on-revert: reverting fix 3 (restoring the unconditional reset) makes the
-      // 'notes_browser' pass-through null the guard, so the final note_editor re-entry's
-      // project-tuple half fails and a redundant note fetch fires — this count would be 2, not 1.
-      expect(guard.getNoteEditorLoadCount()).toBe(1);
-      expect(fetchNote).toHaveBeenCalledTimes(1);
-    });
-
-    it('notes_browser pass-through carrying a DIFFERENT project still correctly invalidates the guard', async () => {
-      const guard = makeCanvasRendererGuard(fetchNote);
-
-      await guard.runEffect({ view: 'note_editor', context: { noteId: 'note-A', projectId: 'proj-1' } });
-      expect(guard.getLoadDataForViewCallCount()).toBe(1);
-
-      // Genuine departure: notes_browser targets a DIFFERENT project than what's loaded.
-      await guard.runEffect({ view: 'notes_browser', context: { noteId: undefined, projectId: 'proj-2' } });
-      expect(guard.getState().lastLoadedProjectId).toBeNull();
-      expect(guard.getState().lastLoadedNoteId).toBeNull();
-
-      // Returning to note-A in proj-1 must reload for real — the guard was correctly cleared.
-      await guard.runEffect({ view: 'note_editor', context: { noteId: 'note-A', projectId: 'proj-1' } });
-      expect(guard.getLoadDataForViewCallCount()).toBe(3); // note-A, notes_browser(other proj), note-A again
-      expect(fetchNote).toHaveBeenCalledTimes(2);
-    });
-
-    it('notes_browser pass-through with no note/project context at all still invalidates the guard (safe default)', async () => {
-      const guard = makeCanvasRendererGuard(fetchNote);
-
-      await guard.runEffect({ view: 'note_editor', context: { noteId: 'note-A', projectId: 'proj-1' } });
-      expect(guard.getLoadDataForViewCallCount()).toBe(1);
-
-      await guard.runEffect({ view: 'notes_browser', context: {} });
-      expect(guard.getState().lastLoadedProjectId).toBeNull();
-      expect(guard.getState().lastLoadedNoteId).toBeNull();
-
-      await guard.runEffect({ view: 'note_editor', context: { noteId: 'note-A', projectId: 'proj-1' } });
-      expect(guard.getLoadDataForViewCallCount()).toBe(3);
-    });
-  });
-
   // ── #2379 audit §5.3 — new coverage: all_tasks → wiki-link → note_editor ───────────────
   //
   // Adding wiki-link navigation to AllTasksView (audit §4.4) is the one change in the
@@ -381,7 +306,7 @@ describe('CanvasRenderer note_editor reload guard — #2335 / #2370 (corrected, 
       // simulateCardClick does for the direct-card-click case. Because the preceding all_tasks
       // leg carried no noteId/projectId, the leaving-view reset nulls lastLoadedProjectId, so
       // the project-tuple half of the skip-check correctly fails and a genuine load occurs —
-      // this is NOT the #2443 notes_browser-passthrough redundant-load case (that fix is
+      // this is NOT the #2443 pass-through redundant-load case (that fix is
       // specifically for a passthrough carrying the SAME note/project); this is a normal,
       // required first load of a note that was never in the guard before.
       await guard.simulateCardClick('wiki-target-note', 'proj-wiki');

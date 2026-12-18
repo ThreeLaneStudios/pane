@@ -6,14 +6,14 @@
  * under "Pane Development" instead.
  *
  * Proven cause: `CanvasRenderer.svelte`'s `loadDataForView` has a dedicated
- * branch for EVERY view that scopes the screen to a project — 'notes_browser'/
- * 'project_detail', 'folder_detail', 'note_list', 'task_list', and
- * 'project_config' all resolve `context.projectId` into the `$activeProject`
+ * branch for EVERY view that scopes the screen to a project — the old folder
+ * view's, 'note_list', 'task_list', and
+ * 'project_config' all resolved `context.projectId` into the `$activeProject`
  * store. The `'note_editor'` branch — the one view wiki-link navigation
  * actually lands on (`noteService.selectNote()` sets
- * `canvasState.view = 'note_editor'`) — never did. `NotesBrowser.svelte`
- * (the SAME component CanvasRenderer.svelte:484 renders for 'notes_browser',
- * 'note_editor', AND 'note_list') reads `$activeProject` directly for its
+ * `canvasState.view = 'note_editor'`) — never did. The old folder view
+ * (the SAME component CanvasRenderer.svelte rendered for the folder view,
+ * 'note_editor', AND 'note_list'; deleted in #920) read `$activeProject` directly for its
  * folder header, folder list, and task-note filtering. So the note's
  * CONTENT loaded correctly (`get_note` is id-keyed, not project-scoped,
  * confirmed in `api.readNote`), but every surrounding chrome kept showing
@@ -103,7 +103,7 @@ function makeTargetNoteMeta(): NoteMeta {
 
 beforeEach(() => {
   canvasState.set({
-    view: 'notes_browser',
+    view: 'kanban',
     data: {},
     context: { projectId: PROJECT_A.id, projectName: PROJECT_A.name },
   } as any);
