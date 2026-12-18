@@ -2146,3 +2146,119 @@ test('#1123 create a project from the new-project form scrolled down: the new se
   expect(box!.y, 'the heading starts inside the Desk').toBeGreaterThanOrEqual(desk!.y);
   expect(box!.y + box!.height, 'the heading ends inside the Desk').toBeLessThanOrEqual(desk!.y + desk!.height);
 });
+
+/**
+ * #1139 PR 1 (create from a note), real engine with the mocked Tauri layer.
+ * No new buttons exist yet, so New Note is Cmd+N and New Sheet is the one
+ * shared function the buttons will call. Every `create_note` and `create_sheet`
+ * request is recorded on `window.__created`.
+ */
+const OTHER_PROJECT_ID = 'proj_other';
+
+async function recordCreates(page: Pg, noteMetaFor: (id: string, projectId: string, folderId: string | null) => any) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__created = [] as any[];
+    let n = 0;
+    const stamp = new Date().toISOString();
+    const metas: Record<string, any> = {};
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'create_note') {
+        const r = args.request;
+        const id = `made_note_${++n}`;
+        w.__created.push({ kind: 'note', project_id: r.project_id, folder_id: r.folder_id ?? null });
+        metas[id] = { id, slug: id, title: 'Untitled', project_id: r.project_id, folder_id: r.folder_id ?? 'fld_0', status: 'cabinet', task_status: 'cabinet', priority: 'medium', task_priority: 'medium', tags: [], created_at: stamp, updated_at: stamp, note_type: null };
+        return metas[id];
+      }
+      if (cmd === 'create_sheet') {
+        const r = args.request;
+        const id = `made_sheet_${++n}`;
+        w.__created.push({ kind: 'sheet', project_id: r.project_id, folder_id: r.folder_id ?? null });
+        metas[id] = { id, slug: id, title: 'Untitled Sheet', project_id: r.project_id, folder_id: r.folder_id ?? 'fld_0', status: 'cabinet', task_status: 'cabinet', priority: 'medium', task_priority: 'medium', tags: [], created_at: stamp, updated_at: stamp, note_type: 'sheet' };
+        const cols = ['A', 'B'].map((name, i) => ({ id: `col_${i}`, note_id: id, name, col_type: 'text', sort_order: i, width: 120 }));
+        const rows = [0, 1].map((i) => ({ id: `row_${i}`, note_id: id, sort_order: i }));
+        w.__sheets = { ...(w.__sheets ?? {}), [id]: { note_meta: metas[id], columns: cols, rows, cells: [], formula_count: 0, formulas_paused: false } };
+        return w.__sheets[id];
+      }
+      if (cmd === 'get_sheet_data' && w.__sheets?.[args?.noteId]) return w.__sheets[args.noteId];
+      if (cmd === 'get_note' && metas[args?.noteId]) return { meta: metas[args.noteId], content: '' };
+      return inner(cmd, args);
+    };
+  });
+}
+
+/** A note of project B is open while `activeProject` is project A: opened the way a link or the quick switcher does, which does not set it. */
+async function openNoteOfOtherProject(page: Pg) {
+  const rows = boardRows(['Ads', 'Launch']);
+  const stamp = new Date().toISOString();
+  const other = { id: OTHER_PROJECT_ID, name: 'Other Project', category: 'Work', is_favorite: false, parent_id: null, sort_order: 1, default_folder_id: 'fld_other', created_at: stamp, updated_at: stamp };
+  const otherFolder = { id: 'fld_other', name: 'Inbox', parent_id: OTHER_PROJECT_ID, sort_order: 0, is_system: false, created_at: stamp, updated_at: stamp };
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await setupHomeView(page, { projects: [...rows.all, other, otherFolder] });
+  await recordCreates(page, () => null);
+  await page.evaluate(async (data) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = new Date().toISOString();
+    const meta = { id: 'other_note', slug: 'other_note', title: 'Other note', project_id: data.otherId, folder_id: 'fld_other', note_type: null, status: 'todo', task_status: 'todo', priority: 'medium', task_priority: 'medium', tags: [], created_at: stamp, updated_at: stamp };
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_note' && args?.noteId === 'other_note') return { meta, content: 'Body text' };
+      if (cmd === 'get_folders') return [];
+      if (cmd === 'get_project_notes_for_kanban') return [];
+      return inner(cmd, args);
+    };
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    const nav = await load('/src/lib/services/navigation.ts');
+    // Project A is the active project; then a note of project B opens without setting it.
+    await nav.navigateTo({ view: 'kanban', projectId: data.projectId });
+    const svc = await load('/src/lib/services/noteService.ts');
+    await svc.selectNote(meta);
+    w.__activeProjectId = () => { let v: any; app.activeProject.subscribe((p: any) => (v = p?.id))(); return v; };
+  }, { projectId: BOARD_PROJECT_ID, otherId: OTHER_PROJECT_ID });
+  await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__activeProjectId()), 'the active project is still A').toBe(BOARD_PROJECT_ID);
+}
+
+test('#1139 Cmd+N on a note of another project creates the new note in that note\'s project, in its default folder', async ({ page }) => {
+  await openNoteOfOtherProject(page);
+  await page.keyboard.press('Meta+n');
+  await expect.poll(() => page.evaluate(() => (window as any).__created.length)).toBe(1);
+  expect(await page.evaluate(() => (window as any).__created[0])).toEqual({ kind: 'note', project_id: OTHER_PROJECT_ID, folder_id: 'fld_other' });
+  await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+});
+
+test('#1139 New Sheet from a note (the shared function) creates a sheet in the note\'s project, default folder, and the sheet grid opens on the Desk', async ({ page }) => {
+  await openNoteOfOtherProject(page);
+  await page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const svc = await load('/src/lib/services/noteService.ts');
+    const nav = await load('/src/lib/stores/deskProject.ts');
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    const app = await load('/src/lib/stores/app.ts');
+    let state: any; canvas.canvasState.subscribe((s: any) => (state = s))();
+    let note: any; app.activeNote.subscribe((n: any) => (note = n))();
+    await svc.createNewItem('sheet', nav.deskProjectId(state, note));
+  });
+  expect(await page.evaluate(() => (window as any).__created)).toEqual([{ kind: 'sheet', project_id: OTHER_PROJECT_ID, folder_id: 'fld_other' }]);
+  await expect(page.locator('[data-testid="sheet-grid"]')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+});
+
+test('#1139 after a create from a note opened from a folder tab, Board opens All cards, where the new note is', async ({ page }) => {
+  await openScrollBoard(page, 900);
+  await recordCreates(page, () => null);
+  const selectedTab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
+  await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
+  expect(await selectedTab(), 'a folder tab is selected').not.toMatch(/^All/i);
+  await clickAVisibleCard(page);
+  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await page.keyboard.press('Meta+n');
+  await expect.poll(() => page.evaluate(() => (window as any).__created.length)).toBe(1);
+  // The new note is in the project's default folder (not the tab the card came from).
+  expect((await page.evaluate(() => (window as any).__created[0])).folder_id).toBe('fld_0');
+  await page.locator('[data-testid="desk-note"] .desk-note__board').click();
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  expect(await selectedTab(), 'Board opens All cards').toMatch(/^All/i);
+});

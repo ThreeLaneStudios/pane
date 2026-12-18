@@ -1,8 +1,9 @@
 import * as api from '$lib/api';
-import { notes, activeNote, activeNotebook, activeProject } from '$lib/stores/app';
+import { notes, activeNote, activeNotebook, activeProject, projects } from '$lib/stores/app';
 import { editorSavePromise } from '$lib/stores/editorSave';
 import { canvasState } from '$lib/stores/canvas';
 import { clearBoardReturn } from '$lib/stores/boardReturn';
+import { navigateTo } from '$lib/services/navigation';
 import { get } from 'svelte/store';
 import type { NoteMeta, NoteContent, TaskStatus, TaskPriority } from '$lib/types';
 
@@ -35,7 +36,8 @@ export async function createNote(notebook?: string): Promise<NoteContent> {
 }
 
 /**
- * #3044 (revisited): the ONE shared "create a new note" function.
+ * #3044 (revisited), #1139: the ONE shared "create a new note or sheet" function.
+ * `createNewItem(kind, projectId)`; `createNewNote()` below is a wrapper.
  * the board's New Note button and `+page.svelte`'s Cmd+N
  * handler both call this directly — neither has any creation code of its
  * own anymore. Deliberately reads/writes stores only, never a component's
@@ -46,7 +48,7 @@ export async function createNote(notebook?: string): Promise<NoteContent> {
  * "right component must already be mounted" precondition at all — this
  * function does not care.
  *
- * Inside a project (`$activeProject` set): creates the note in that
+ * Inside a project (the id passed, or `$activeProject` for `createNewNote()`): creates the note in that
  * project's own `default_folder_id` — never a "first non-system folder"
  * scan, never a hardcoded `'AI'`/`'Pane System'` name check (both were the
  * leftover island #3044 already removed once from the old per-component
@@ -60,33 +62,56 @@ export async function createNote(notebook?: string): Promise<NoteContent> {
  * and any other project-scoped screen (e.g. `project_config`) navigates
  * straight into the note editor.
  *
- * Outside a project (`$activeProject` is null — Home, All Tasks,
+ * Outside a project (no id and `$activeProject` is null — Home, All Tasks,
  * Trash, the project list): creates nothing and dispatches
  * `pane-new-note-blocked` on `window` instead; `+page.svelte` (always
  * mounted, the app root) listens for that and shows the message
  * "Open a project to make a note." exactly as Matt specified.
  */
-export async function createNewNote(): Promise<void> {
-  const project = get(activeProject);
+export async function createNewItem(kind: 'note' | 'sheet', projectId: string | undefined): Promise<void> {
+  // #1139: the project is named by the caller (the project the Desk shows),
+  // never read from $activeProject, which a note opened by the quick switcher
+  // or a link does not set. $activeProject only backs a project not in the list.
+  const active = get(activeProject);
+  const project = projectId
+    ? (get(projects).find((p) => p.id === projectId) ?? (active?.id === projectId ? active : undefined))
+    : undefined;
   if (!project) {
+    console.warn('[NOTE] createNewItem: no project to create in:', kind, projectId ?? 'none');
     window.dispatchEvent(new CustomEvent('pane-new-note-blocked'));
     return;
   }
+  console.log('[NOTE] createNewItem:', kind, 'project:', project.id);
 
   // Same pre-null + flush-pending-save pattern createNote()/selectNote()
   // in this file both already use — flushes any in-flight editor save for
   // whatever note was open before this one takes its place, so a Cmd+N
   // pressed while a DIFFERENT note has unsaved edits can't let that note's
   // onDestroy save land against the new note's slug.
-  logActiveNoteSet('createNewNote[pre-null]', get(activeNote), null);
+  logActiveNoteSet('createNewItem[pre-null]', get(activeNote), null);
   activeNote.set(null);
   await editorSavePromise;
   await new Promise(r => setTimeout(r, 20)); // DB flush buffer
 
   const folderId = project.default_folder_id ?? undefined;
+
+  if (kind === 'sheet') {
+    const sheet = await api.createSheet({
+      project_id: project.id,
+      title: 'Untitled Sheet',
+      status: 'cabinet',
+      ...(folderId ? { folder_id: folderId } : {}),
+    });
+    // #1114: a new item ends the board trip, so Board opens on All cards.
+    clearBoardReturn();
+    // The loader reads the sheet; it is opened by navigation, as the board does.
+    await navigateTo({ view: 'note_editor', projectId: project.id, noteId: sheet.note_meta.id });
+    return;
+  }
+
   const newMeta = await api.createNoteInProject(project.id, folderId);
   const newNote: NoteContent = { meta: newMeta, content: '' };
-  logActiveNoteSet('createNewNote[set-new]', get(activeNote), newNote);
+  logActiveNoteSet('createNewItem[set-new]', get(activeNote), newNote);
   activeNote.set(newNote);
   // #1114: a new note ends the board trip, so Board opens on All cards.
   clearBoardReturn();
@@ -104,6 +129,11 @@ export async function createNewNote(): Promise<void> {
       taskId: undefined, // Clear stale task context, same as selectNote()
     }
   }));
+}
+
+/** Cmd+N and the New Note button: `createNewItem('note', ...)`, falling back to `$activeProject`. */
+export async function createNewNote(projectId?: string): Promise<void> {
+  return createNewItem('note', projectId ?? get(activeProject)?.id);
 }
 
 /**

@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Cmd+N on a note you opened from another project now makes the new note in that note's own project, not in the project last opened from the left menu. (#1139)
+- internal: `createNewItem(kind, projectId)` creates a note or a sheet from a note with the project passed in; `createNewNote` wraps it, and the Desk's project is one shared `deskProjectId`. No buttons or looks change yet. (#1139, #1130)
+
 ## [1.0.104] - 2026-12-18
 
 - The board's header no longer has a back arrow beside the project name. It did nothing. A small dot in the project's category colour now sits where the arrow was, grey if the project has no category. (#1121)
