@@ -80,7 +80,7 @@ Stored in `ai_context_markers` table. Clickable to navigate. Preserves the conve
 
 ---
 
-**To be retired (#799, §42.4 and §42.5, DRAFT, not built; the Calendar page is already removed, #908):** §3.2 below describes the folder view as built today. §42 retires it: folders become tabs on the project's board, a note or sheet fills the Desk by itself, and the board's side editor in §3.3 goes. The Calendar page is removed (#908, §42.13). Until the other pieces are built, §3.2 and §3.3 stand.
+**To be retired (#799, §42.4 and §42.5, DRAFT, not built; the Calendar page is already removed, #908):** §3.2 below describes the folder view as built today. §42 retires it: folders become tabs on the project's board, a note or sheet fills the Desk by itself, and the board's side editor in §3.3 goes. The Calendar page is removed (#908, §42.13). The board's side editor is already gone (BUILT, #917: the board has no side editor, and a card opens filling the Desk); until the other pieces are built, the rest of §3.2 and §3.3 stands.
 
 ## 3.2 Folder View Layout
 > **Status:** BUILT — PR A (scaffold), PR B (note overlay), and PR C (collapse rails) all merged (#2180, #2252)
