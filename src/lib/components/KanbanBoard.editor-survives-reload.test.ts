@@ -1,4 +1,11 @@
 /**
+ * #917: the board has no side panel and no Editor any more, so the Editor-node
+ * half of this file is gone (the Desk-side proof that an open note survives a
+ * data change is DeskNote's, #916). What stays, and is a PIN (green before and
+ * after): a data-changed event patches the card in place and the board never
+ * reloads. The file name is kept because other tests and docs/spec/data-refresh.md
+ * cite it.
+ *
  * KanbanBoard.editor-survives-reload.test.ts — #2951 (kanban editor flicker:
  * pane-data-changed -> loadTasks -> loading=true destroys/remounts Editor).
  *
@@ -36,7 +43,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, fireEvent, screen } from '@testing-library/svelte/svelte5';
+import { render, screen } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import KanbanBoard from './KanbanBoard.svelte';
 import { activeNote } from '$lib/stores/app';
@@ -125,37 +132,20 @@ afterEach(() => {
   activeNote.set(null);
 });
 
-describe('KanbanBoard — editor survives a pane-data-changed card patch (#2951, #2972 stage 2)', () => {
-  it('patches the card title AND keeps the same Editor DOM node, with no listNotesForKanban() reload', async () => {
+describe('KanbanBoard: a data change patches the card and never reloads the board (#2972, #917)', () => {
+  it('PIN: patches the card title in place with no listNotesForKanban() reload, and mounts no Editor', async () => {
     seedPlainNote();
     const listSpy = vi.spyOn(api, 'listNotesForKanban');
 
-    render(KanbanBoard, { props: {} });
-
-    // Open the note from its Kanban card — mirrors handleNoteSelect's real
-    // path (entityService.getNote -> $activeNote = transformedNote).
-    const card = await screen.findByText('Survives Reload');
-    await fireEvent.click(card);
-
-    await vi.waitFor(() => {
-      const note = get(activeNote);
-      expect(note).toBeTruthy();
-      expect(note!.meta.id).toBe(NOTE_ID);
-    });
-
-    // Editor mounted for this (non-sheet) note.
-    const editorNodeBefore = await screen.findByTestId('note-editor');
-    expect(editorNodeBefore.isConnected).toBe(true);
-
+    const { container } = render(KanbanBoard, { props: {} });
+    await screen.findByText('Survives Reload');
+    const columnsBefore = container.querySelector('.kanban-columns');
     const callsBefore = listSpy.mock.calls.length;
 
-    // Simulate the backend emitting the new, entity-identified event for
-    // this exact note (e.g. an agent edit while the note happens to be
-    // open in this board's editor panel) — the Tauri channel, since
-    // backend emits are invisible to window.addEventListener (#2215).
-    // Mutate the mock backend's record first, same as a real agent edit
-    // would, so the single-entity re-read KanbanBoard's handler does picks
-    // up a REAL change (not a no-op fetch of unchanged data).
+    // The backend emits an entity-identified event for the card (an agent
+    // edit); backend emits are invisible to window listeners (#2215), so the
+    // Tauri channel is simulated. The mock record changes first, as a real
+    // edit would, so the single-entity re-read finds a real change.
     const task = mockData.tasks.find((t: any) => t.id === NOTE_ID);
     if (task) task.title = 'Survives Reload — Patched';
 
@@ -166,25 +156,14 @@ describe('KanbanBoard — editor survives a pane-data-changed card patch (#2951,
       origin_tag: 'test-origin-tag',
     });
 
-    // Prove the patch actually ran — the card's title updates in the DOM.
     await vi.waitFor(() => {
       expect(screen.getByText('Survives Reload — Patched')).toBeTruthy();
     });
 
-    // §34.5: patch only, never a second listNotesForKanban() reload.
     expect(listSpy.mock.calls.length).toBe(callsBefore);
-
-    // Give any (bugged) destroy/remount cycle a tick to complete.
-    await new Promise(r => setTimeout(r, 30));
-
-    // The note is still the active one...
-    const noteAfter = get(activeNote);
-    expect(noteAfter?.meta.id).toBe(NOTE_ID);
-
-    // ...and critically, the SAME Editor DOM node instance is still mounted
-    // — not a new one created by a destroy/remount of the editor panel.
-    const editorNodeAfter = screen.getByTestId('note-editor');
-    expect(editorNodeAfter).toBe(editorNodeBefore);
-    expect(editorNodeAfter.isConnected).toBe(true);
+    expect(container.querySelector('.kanban-columns')).toBe(columnsBefore);
+    expect(screen.queryByText('Loading tasks...')).toBeNull();
+    expect(screen.queryByTestId('note-editor')).toBeNull();
+    expect(get(activeNote)).toBeNull();
   });
 });

@@ -341,25 +341,6 @@ describe('#914 Move to... in the card menu', () => {
     expect(document.activeElement).toBe(tabByName(container, 'Beta'));
   });
 
-  it('moving the card that is open in the side panel clears the panel', async () => {
-    const { container } = await mountBoard();
-    await fireEvent.click(cardEl(container, 'General card')!);
-    await vi.waitFor(() => expect(get(activeNote)?.meta.id).toBe('c-g'));
-    await openMoveList(container, 'General card');
-    await fireEvent.click(optionByLabel(container, 'Alpha')!);
-    await vi.waitFor(() => expect(get(activeNote)).toBeNull());
-  });
-
-  it('a card open in the panel stays open when a different card moves', async () => {
-    const { container } = await mountBoard();
-    await fireEvent.click(cardEl(container, 'General card')!);
-    await vi.waitFor(() => expect(get(activeNote)?.meta.id).toBe('c-g'));
-    await openMoveList(container, 'Beta card');
-    await fireEvent.click(optionByLabel(container, 'Alpha')!);
-    await vi.waitFor(() => expect(menuOf(container)).toBeNull());
-    expect(get(activeNote)?.meta.id).toBe('c-g');
-  });
-
   it('the success message is announced in a polite live region', async () => {
     const { container } = await mountBoard();
     await openMoveList(container, 'General card');

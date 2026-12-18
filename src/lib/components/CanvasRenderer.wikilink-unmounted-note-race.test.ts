@@ -193,38 +193,3 @@ describe('#3044 delta-2 — wiki-link click from All Tasks (NotesBrowser genuine
     expect(document.querySelector('.ProseMirror')?.textContent).toContain('Existing saved body text');
   });
 });
-
-describe('#3044 delta-2 — wiki-link click from Kanban\'s own note editor panel (NotesBrowser genuinely unmounted) — additional instance found during the audit', () => {
-  beforeEach(() => {
-    canvasState.set({
-      view: 'kanban',
-      data: {},
-      context: { projectId: PROJECT.id, projectName: PROJECT.name },
-    } as any);
-    activeProject.set(PROJECT);
-    projects.set([PROJECT]);
-    activeNote.set(null);
-
-    wireWikiLinkMocks();
-    vi.spyOn(api, 'listNotesForKanban').mockResolvedValue([]);
-    vi.spyOn(api, 'listFolders').mockResolvedValue([]);
-    vi.spyOn(api, 'listProjects').mockResolvedValue([PROJECT]);
-    vi.spyOn(api, 'getActiveSession').mockResolvedValue({ id: 'sess-wikilink-kanban' } as any);
-    vi.spyOn(api, 'getChatMessages').mockResolvedValue([]);
-  });
-
-  it('opens the existing note and $activeNote survives NotesBrowser mounting for the first time', async () => {
-    render(CanvasRenderer, { props: {} });
-    await flushAsync();
-
-    expect(screen.queryByTestId('note-title-input')).toBeNull();
-
-    await clickWikiLinkFor('Existing Target Note');
-    await flushAsync();
-
-    expect(get(activeNote)?.meta?.id).toBe(TARGET_NOTE_ID);
-
-    const titleInput = await screen.findByTestId('note-title-input') as HTMLInputElement;
-    expect(titleInput.value).toBe('Existing Target Note');
-  });
-});

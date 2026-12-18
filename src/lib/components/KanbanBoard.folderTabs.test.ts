@@ -17,6 +17,7 @@ import * as entityService from '$lib/services/entityService';
 import * as navigation from '$lib/services/navigation';
 import * as noteService from '$lib/services/noteService';
 import { canvasState } from '$lib/stores/canvas';
+import { boardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
 import { activeNote, activeProject, projects } from '$lib/stores/app';
 import { mockData, simulateTauriEvent } from '../../../vitest-setup';
 import { EVENT_DATA_CHANGED, ENTITY_NOTE, REASON_EDITED } from '$lib/refreshEvent';
@@ -278,20 +279,20 @@ describe('#910 a tab switch does not reload', () => {
     expect(column(container, 'Cabinet')).toBe(cabinetBefore);
   });
 
-  it('the open editor\'s DOM node survives a tab switch', async () => {
+  it('PIN: a tab switch with no note open keeps the columns\' DOM node (the board has no Editor to keep since #917)', async () => {
     const { container } = await mountBoard();
-    await fireEvent.click(await screen.findByText('Alpha one'));
-    await vi.waitFor(() => expect(get(activeNote)?.meta.id).toBe('c-a1'));
-    const editorBefore = await screen.findByTestId('note-editor');
-    const panelBefore = container.querySelector('.kanban-editor-panel');
-    expect(panelBefore).toBeTruthy();
+    const columnsBefore = container.querySelector('.kanban-columns');
+    const cabinetBefore = column(container, 'Cabinet');
+    expect(columnsBefore).toBeTruthy();
+    expect(container.querySelector('.kanban-editor-panel')).toBeNull();
 
     await fireEvent.click(tabByName(container, 'Beta'));
     await tick();
 
-    expect(screen.getByTestId('note-editor')).toBe(editorBefore);
-    expect(container.querySelector('.kanban-editor-panel')).toBe(panelBefore);
-    expect(get(activeNote)?.meta.id).toBe('c-a1');
+    expect(container.querySelector('.kanban-columns')).toBe(columnsBefore);
+    expect(column(container, 'Cabinet')).toBe(cabinetBefore);
+    expect(screen.queryByTestId('note-editor')).toBeNull();
+    expect(get(activeNote)).toBeNull();
   });
 
   it('a canvasState write that only changes folderId does not re-run the load, and the same for an unrelated context write', async () => {
@@ -707,17 +708,19 @@ describe('#911 new cards go into the selected folder', () => {
     expect(noteSpy.mock.calls[0][1]).toBeUndefined();
   });
 
-  it('the new card shows under the selected tab after creating', async () => {
+  it('creating on a tab records that tab, so Board returns where the card shows', async () => {
+    const navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({} as any);
+    clearBoardReturn();
     const { container } = await mountBoard();
     await fireEvent.click(tabByName(container, 'Beta'));
     expect(tabCount(tabByName(container, 'Beta'))).toBe('1');
     await clickNewNote();
-    await vi.waitFor(() => expect(tabCount(tabByName(container, 'Beta'))).toBe('2'));
-    expect(columnCount(container, 'Cabinet')).toBe(2);
-    expect(shownTitles(container)).toContain('Beta one');
-    expect(cardTitles(container).some(t => t.includes('Untitled'))).toBe(true);
-    await fireEvent.click(tabByName(container, 'Alpha'));
-    expect(cardTitles(container).some(t => t.includes('Untitled'))).toBe(false);
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    // The new card is in Beta, and the record names Beta, so Board lands on it.
+    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: F.beta });
+    const made = mockData.tasks.find((t: any) => t.title === 'Untitled');
+    expect(made?.folder_id).toBe(F.beta);
+    expect((navSpy.mock.calls[0][0] as any).noteId).toBe(made?.id);
   });
 });
 
