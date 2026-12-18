@@ -23,7 +23,7 @@ If we did not decide: Home would stay a chat that sends the user away, each proj
 1. **One chat, in one place, on every page except Settings.** It keeps its session while what is beside it changes.
 2. **The Desk is the app's existing main region.** The Cabinet is where things are kept; the Desk is where the thing being worked on sits. No second panel is built, so the board, notes, sheets, and project settings are not re-hosted.
 3. **Clicking and asking do the same thing.** Clicking a project in the left menu opens it on the Desk, exactly as asking an agent does. Neither changes the session.
-4. **A project on the Desk is its board, and folders are tabs that narrow it.** The old two-column folder view is retired in the same sprint.
+4. **A project on the Desk is its board, and folders are tabs that narrow it.** The old two-column folder view is retired in the same sprint. Folders also leave the left menu, which lists categories and projects only; folders are added, renamed, and deleted on the tab row (#912).
 5. **A note or sheet fills the Desk by itself**, however it was opened. Its Board control always returns to the note's own project board.
 6. **Sessions are one list grouped by project, plus Home.** The group and the captain are chosen at creation and fixed. Hide is the only tidy-up action. Job sessions stay out of the list and are opened from Jobs.
 7. **Write limits stay, and follow the session.** Any session reads and shows anything. An agent changes things only in its session's project. A Home session changes things anywhere and can create projects. The user can always edit by hand.
