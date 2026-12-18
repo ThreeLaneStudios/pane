@@ -26,10 +26,13 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, screen } from '@testing-library/svelte/svelte5';
+import { get } from 'svelte/store';
 import Sidebar from './Sidebar.svelte';
 import * as api from '$lib/api';
+import { projects } from '$lib/stores/app';
 import { simulateTauriEvent } from '../../../vitest-setup';
 import { EVENT_DATA_CHANGED, ENTITY_PROJECT, ENTITY_FOLDER, REASON_CREATED } from '$lib/refreshEvent';
+import type { Project } from '$lib/types';
 
 const win = globalThis.window as any;
 if (typeof win.addEventListener !== 'function') {
@@ -39,6 +42,15 @@ if (typeof win.removeEventListener !== 'function') {
   win.removeEventListener = globalThis.removeEventListener?.bind(globalThis) ?? (() => {});
 }
 win.dispatchEvent = globalThis.dispatchEvent.bind(globalThis);
+
+/** Resolves when `$projects` satisfies the predicate. No timer: the store subscription is the wait. */
+function storeSatisfies(pred: (rows: Project[]) => boolean): Promise<void> {
+  return new Promise(resolveWhen => {
+    const off = projects.subscribe(rows => {
+      if (pred(rows)) { queueMicrotask(() => off()); resolveWhen(); }
+    });
+  });
+}
 
 beforeEach(() => {
   vi.spyOn(api, 'listTags').mockResolvedValue([]);
@@ -90,7 +102,7 @@ describe('Sidebar — a newly created project announces its default folder too (
     // Nothing exists yet.
     await vi.waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
     expect(screen.queryByText('Brand New Project')).toBeNull();
-    expect(screen.queryByText('General')).toBeNull();
+    expect(get(projects).some(p => p.id === 'folder-default-1')).toBe(false);
 
     // The real `create_project_internal` creates the project AND its
     // default folder in one DB transaction (already true at base) —
@@ -114,7 +126,8 @@ describe('Sidebar — a newly created project announces its default folder too (
 
     // The default folder is visible from THIS ONE project creation — no
     // second folder was ever created, and no full-list reload happened.
-    await screen.findByText('General');
+    await storeSatisfies(rows => rows.some(p => p.id === 'folder-default-1'));
+    expect(get(projects).find(p => p.id === 'folder-default-1')?.name).toBe('General');
     expect(getOneSpy).toHaveBeenCalledTimes(2);
     expect(getOneSpy).toHaveBeenCalledWith('proj-new-1');
     expect(getOneSpy).toHaveBeenCalledWith('folder-default-1');

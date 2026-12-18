@@ -26,6 +26,9 @@
  * exactly that two-step sequence as one agent turn would produce it, and
  * asserts the folder is visible in the sidebar tree before any reload.
  *
+ * #912: the Sidebar no longer draws folders, so "visible in the sidebar" is
+ * asserted on the `projects` store the board's tab row reads from.
+ *
  * Honest result (per the Stage 4 task's own instruction: "the
  * verification repros... may pass at base — say so honestly rather than
  * manufacturing a failure"): this test PASSES against `main` as-is.
@@ -35,8 +38,10 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, cleanup, screen } from '@testing-library/svelte/svelte5';
+import { get } from 'svelte/store';
 import Sidebar from './Sidebar.svelte';
 import * as api from '$lib/api';
+import { projects } from '$lib/stores/app';
 import { simulateTauriEvent } from '../../../vitest-setup';
 import { EVENT_DATA_CHANGED, ENTITY_FOLDER, ENTITY_SHEET, REASON_CREATED } from '$lib/refreshEvent';
 import type { Project } from '$lib/types';
@@ -49,6 +54,15 @@ if (typeof win.removeEventListener !== 'function') {
   win.removeEventListener = globalThis.removeEventListener?.bind(globalThis) ?? (() => {});
 }
 win.dispatchEvent = globalThis.dispatchEvent.bind(globalThis);
+
+/** Resolves when `$projects` satisfies the predicate. No timer: the store subscription is the wait. */
+function storeSatisfies(pred: (rows: Project[]) => boolean): Promise<void> {
+  return new Promise(resolveWhen => {
+    const off = projects.subscribe(rows => {
+      if (pred(rows)) { queueMicrotask(() => off()); resolveWhen(); }
+    });
+  });
+}
 
 const PROJECT: Project = {
   id: 'proj-item50b-sidebar',
@@ -88,7 +102,7 @@ describe('item 50b repro — agent-created sheet\'s folder appears in the sideba
 
     await screen.findByText('Item 50b Repro Project');
     expect(syncSpy).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText('Sheet Folder')).toBeNull();
+    expect(get(projects).some(p => p.id === 'folder-for-new-sheet')).toBe(false);
 
     // Step 1: agent's explicit create_folder tool call (backend emit,
     // Stage 1) — the folder this turn's sheet will live in.
@@ -101,7 +115,7 @@ describe('item 50b repro — agent-created sheet\'s folder appears in the sideba
 
     // No navigation, no restart, no reload — the folder appears in the
     // tree from the live app state alone.
-    await screen.findByText('Sheet Folder');
+    await storeSatisfies(rows => rows.some(p => p.id === 'folder-for-new-sheet'));
     expect(getOneSpy).toHaveBeenCalledWith('folder-for-new-sheet');
     // Patched in place — not a second full project/folder tree refetch.
     expect(syncSpy).toHaveBeenCalledTimes(1);
@@ -118,7 +132,7 @@ describe('item 50b repro — agent-created sheet\'s folder appears in the sideba
     });
 
     await new Promise((r) => setTimeout(r, 50));
-    expect(screen.getByText('Sheet Folder')).toBeTruthy();
+    expect(get(projects).some(p => p.id === 'folder-for-new-sheet')).toBe(true);
     expect(syncSpy).toHaveBeenCalledTimes(1);
   });
 });

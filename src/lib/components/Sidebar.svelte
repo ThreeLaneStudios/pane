@@ -13,10 +13,8 @@
     console.log('[PANE-DEBUG] stack:', new Error().stack?.split('\n').slice(1, 5).join('\n'));
   }
   import * as api from '$lib/api';
-  import { formatFolderDeleteMessage } from '$lib/folderDeletePreviewMessage';
   import type { Project, Folder, TagInfo, CategoryWithColor } from '$lib/types';
   import ProjectContextMenu from './ProjectContextMenu.svelte';
-  import FolderContextMenu from './FolderContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import NavPlayer from './NavPlayer.svelte';
   import { playerTrack } from '$lib/stores/player';
@@ -44,9 +42,6 @@
   let showContextMenu = $state(false);
   let contextMenuProject: Project | null = $state(null);
   let contextMenuPosition = $state({ x: 0, y: 0 });
-  
-  // Expansion state for collapsible folders
-  let expandedProjectIds = $state(new Set<string>());
   
   // Expansion state (context menu only - hover handled by CSS)
   let contextMenuOpen = $state(false);
@@ -177,34 +172,6 @@
   
   let deleteConfirmProject: Project | null = $state(null);
 
-  // Folder context menu state
-  let showFolderContextMenu = $state(false);
-  let folderContextMenuFolder: Project | null = $state(null);
-  let folderContextMenuProject: Project | null = $state(null);
-  let folderContextMenuPosition = $state({ x: 0, y: 0 });
-
-  // Folder actions state
-  let deleteConfirmFolder: Project | null = $state(null);
-  // #2874 item 65 ruling 4: the confirmation message (counts + the default
-  // folder's real, current name), fetched fresh each time the dialog opens
-  // — never cached, never hardcoded. Null while loading/on error, in which
-  // case a safe generic fallback message is shown instead.
-  let deleteConfirmFolderMessage: string | null = $state(null);
-  // #2874 item 65 ruling 2: a failed folder delete must surface its error
-  // to the user, not just `console.error`. Kept separate from the preview
-  // message above — set only on a failed confirm, cleared on open/cancel/
-  // success, and the dialog stays OPEN (not silently closed) while it's set.
-  let deleteConfirmFolderError: string | null = $state(null);
-  let renamingFolder: Project | null = $state(null);
-  let renameInputValue = $state('');
-  let renameError = $state('');
-  let renameInputRef: HTMLInputElement | null = $state(null);
-
-  // New Folder (from project context menu) state
-  let newFolderProjectId: string | null = $state(null);
-  let newFolderInputValue = $state('');
-  let newFolderError = $state('');
-  let newFolderInputRef: HTMLInputElement | null = $state(null);
   let showCategoryModal = $state(false);
   let categoryModalInput = $state('');
   let categoryModalProjectId = $state('');
@@ -348,20 +315,12 @@
     $activeTaskId = null;
     logAnSet('Sidebar.selectProject', null);
     $activeNote = null;
-    if (!project.parent_id) {
-      // Root project → kanban view
-      navigateTo({
-        view: 'kanban',
-        projectId: project.id
-      });
-    } else {
-      // Folder → folder view
-      navigateTo({
-        view: 'notes_browser',
-        projectId: project.parent_id,
-        folderId: project.id
-      });
-    }
+    // Only root projects are listed (folders are tabs on the board, #912), so
+    // a project is always opened as its board.
+    navigateTo({
+      view: 'kanban',
+      projectId: project.id
+    });
   }
 
   function clearProjectContext() {
@@ -432,12 +391,10 @@
     }
     
     return rootProjects.map(p => {
-      const folders = $projects.filter(f => f.parent_id === p.id && !f.is_system).sort((a, b) => a.name.localeCompare(b.name));
       return {
         project: p,
         // C3: dot takes category color; null when uncategorized (no dot in flat mode)
-        color: p.category ? (categoryColors.get(p.category) || '#00E4E4') : null,
-        folders
+        color: p.category ? (categoryColors.get(p.category) || '#00E4E4') : null
       };
     }).sort((a, b) => a.project.name.localeCompare(b.project.name));
   });
@@ -446,7 +403,7 @@
   // Activation: at least one favorited project has a category assigned.
   // When inactive: fall back to the existing flat pinnedProjects list.
 
-  type GroupedProject = { project: typeof pinnedProjects[0]['project']; color: string | null; folders: typeof pinnedProjects[0]['folders'] };
+  type GroupedProject = { project: typeof pinnedProjects[0]['project']; color: string | null };
   type CategoryGroup = {
     name: string;           // '' = uncategorized
     color: string | null;   // null = uncategorized (grey dot)
@@ -465,9 +422,8 @@
     // Build per-project entries
     const rootProjects = $projects.filter(p => !p.parent_id && p.is_favorite && p.name !== 'Pane System');
     const entries = rootProjects.map(p => {
-      const folders = $projects.filter(f => f.parent_id === p.id && !f.is_system).sort((a, b) => a.name.localeCompare(b.name));
       const catColor = p.category ? (categoryColors.get(p.category) || '#00E4E4') : null;
-      return { project: p, color: catColor, folders, catName: p.category ?? '' };
+      return { project: p, color: catColor, catName: p.category ?? '' };
     });
 
     // Group by category name
@@ -475,7 +431,7 @@
     for (const e of entries) {
       const key = e.catName;
       if (!groupMap.has(key)) groupMap.set(key, []);
-      groupMap.get(key)!.push({ project: e.project, color: e.color, folders: e.folders });
+      groupMap.get(key)!.push({ project: e.project, color: e.color });
     }
 
     // Sort projects within each group alphabetically
@@ -514,28 +470,6 @@
   );
 
   
-  function toggleProjectExpanded(projectId: string, e: MouseEvent) {
-    e.stopPropagation();
-    if (expandedProjectIds.has(projectId)) {
-      expandedProjectIds.delete(projectId);
-    } else {
-      expandedProjectIds.add(projectId);
-    }
-    expandedProjectIds = new Set(expandedProjectIds);
-  }
-  
-  function selectFolder(projectId: string, folderId: string, e: MouseEvent) {
-    e.stopPropagation();
-    $activeTaskId = null;
-    logAnSet('Sidebar.selectFolder', null);
-    $activeNote = null;
-    navigateTo({
-      view: 'notes_browser',
-      projectId,
-      folderId
-    });
-  }
-
   function handleProjectRightClick(e: MouseEvent, project: Project) {
     e.preventDefault();
     e.stopPropagation();
@@ -562,128 +496,6 @@
     contextMenuOpen = false;
   }
 
-  // ─── Folder Context Menu ──────────────────────────────────────────────
-
-  function handleFolderRightClick(e: MouseEvent, folder: Project, project: Project) {
-    e.preventDefault();
-    e.stopPropagation();
-    folderContextMenuFolder = folder;
-    folderContextMenuProject = project;
-    folderContextMenuPosition = { x: e.clientX, y: e.clientY };
-    showFolderContextMenu = true;
-    contextMenuOpen = true;
-  }
-
-  function handleCloseFolderContextMenu() {
-    showFolderContextMenu = false;
-    folderContextMenuFolder = null;
-    folderContextMenuProject = null;
-    contextMenuOpen = false;
-  }
-
-  function handleFolderRenameRequest(folder: Project) {
-    // Expand the parent project so the inline rename input is visible
-    if (folder.parent_id) {
-      expandedProjectIds.add(folder.parent_id);
-      expandedProjectIds = new Set(expandedProjectIds);
-    }
-    renamingFolder = folder;
-    renameInputValue = folder.name;
-    renameError = '';
-    setTimeout(() => renameInputRef?.focus(), 50);
-  }
-
-  async function handleFolderDeleteRequest(folder: Project) {
-    deleteConfirmFolder = folder;
-    // #2874 item 65 ruling 4: fetched fresh at display time — read by ID
-    // (default_folder_id) on the backend, so a rename of the default folder
-    // is always reflected, never a stale/hardcoded "General".
-    deleteConfirmFolderMessage = null;
-    deleteConfirmFolderError = null;
-    try {
-      const preview = await api.getFolderDeletePreview(folder.id);
-      deleteConfirmFolderMessage = formatFolderDeleteMessage(preview);
-    } catch (e) {
-      console.error('Failed to load folder delete preview:', e);
-      deleteConfirmFolderMessage = 'This will delete the folder. Its contents will move to the default folder. This cannot be undone.';
-    }
-  }
-
-  async function confirmDeleteFolder() {
-    if (!deleteConfirmFolder) return;
-    deleteConfirmFolderError = null;
-    try {
-      await api.deleteFolder(deleteConfirmFolder.id);
-      await loadData();
-      // Only close/reset on SUCCESS — a failure leaves the dialog open with
-      // the error visible (ruling 2), instead of silently closing as if
-      // nothing happened.
-      deleteConfirmFolder = null;
-      deleteConfirmFolderMessage = null;
-    } catch (e) {
-      console.error('Failed to delete folder:', e);
-      deleteConfirmFolderError = typeof e === 'string' ? e : 'Failed to delete folder.';
-    }
-  }
-
-  async function submitFolderRename() {
-    if (!renamingFolder) return;
-    const newName = renameInputValue.trim();
-    if (!newName) { renameError = 'Name cannot be empty.'; return; }
-    try {
-      await api.updateFolder(renamingFolder.id, newName);
-      $projects = await api.listProjects();
-      renamingFolder = null;
-      renameError = '';
-    } catch (e) {
-      console.error('Failed to rename folder:', e);
-      renameError = 'Failed to rename folder.';
-    }
-  }
-
-  function handleRenameKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter') submitFolderRename();
-    if (e.key === 'Escape') { renamingFolder = null; renameError = ''; }
-  }
-
-  // ─── New Folder (from Project Context Menu) ───────────────────────────
-
-  function handleNewFolderRequest(projectId: string) {
-    newFolderProjectId = projectId;
-    newFolderInputValue = '';
-    newFolderError = '';
-    setTimeout(() => newFolderInputRef?.focus(), 50);
-  }
-
-  async function submitNewFolder() {
-    if (!newFolderProjectId) return;
-    const name = newFolderInputValue.trim();
-    if (!name) { newFolderError = 'Name cannot be empty.'; return; }
-    // Duplicate name guard — frontend pre-check
-    const existing = $projects.filter(p => p.parent_id === newFolderProjectId);
-    if (existing.some(f => f.name.toLowerCase() === name.toLowerCase())) {
-      newFolderError = `A folder named '${name}' already exists in this project.`;
-      return;
-    }
-    try {
-      await api.createFolder(newFolderProjectId, name);
-      $projects = await api.listProjects();
-      // Auto-expand the project folders
-      expandedProjectIds.add(newFolderProjectId);
-      expandedProjectIds = new Set(expandedProjectIds);
-      newFolderProjectId = null;
-      newFolderError = '';
-    } catch (e) {
-      console.error('Failed to create folder:', e);
-      newFolderError = 'Failed to create folder.';
-    }
-  }
-
-  function handleNewFolderKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter') submitNewFolder();
-    if (e.key === 'Escape') { newFolderProjectId = null; newFolderError = ''; }
-  }
-  
   async function confirmDeleteProject() {
     if (!deleteConfirmProject) return;
     try {
@@ -939,81 +751,17 @@
         {#if !collapsed}
           <!-- Projects within this group, indented -->
           <div class="ps-cat__projects">
-            {#each group.projects as { project, color, folders } (project.id)}
+            {#each group.projects as { project, color } (project.id)}
               <div class="project-container">
                 <div
                   class="project-item"
-                  class:active={$canvasState.context.projectId === project.id && !$canvasState.context.folderId}
+                  class:active={$canvasState.context.projectId === project.id}
                   oncontextmenu={(e) => handleProjectRightClick(e, project)}
                 >
-                  {#if folders.length > 0}
-                    <button
-                      class="project-chevron-button"
-                      onclick={(e) => toggleProjectExpanded(project.id, e)}
-                      aria-label="Toggle folders"
-                      style:color={color ?? 'var(--fg-4, #555)'}
-                    >
-                      <svg
-                        class="chevron-icon"
-                        class:expanded={expandedProjectIds.has(project.id)}
-                        width="14" height="14" viewBox="0 0 24 24"
-                        fill="none" stroke="currentColor" stroke-width="2"
-                        stroke-linecap="round" stroke-linejoin="round"
-                      >
-                        <polyline points="9 18 15 12 9 6"/>
-                      </svg>
-                    </button>
-                  {:else}
-                    <span class="project-chevron-spacer"></span>
-                  {/if}
                   <button class="project-name-link" onclick={() => selectProject(project)}>
                     <span class="project-label">{project.name}</span>
                   </button>
                 </div>
-                {#if folders.length > 0 || newFolderProjectId === project.id}
-                  <div
-                    class="folders-container"
-                    class:expanded={expandedProjectIds.has(project.id) || newFolderProjectId === project.id}
-                  >
-                    {#each folders as folder (folder.id)}
-                      {#if renamingFolder?.id === folder.id}
-                        <div class="folder-item folder-rename-row">
-                          <svg class="folder-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/>
-                          </svg>
-                          <input bind:this={renameInputRef} bind:value={renameInputValue}
-                            class="folder-rename-input" onkeydown={handleRenameKeydown}
-                            onblur={submitFolderRename} placeholder="Folder name" />
-                        </div>
-                        {#if renameError}<div class="folder-error">{renameError}</div>{/if}
-                      {:else}
-                        <button
-                          class="folder-item"
-                          class:active={$canvasState.context.folderId === folder.id}
-                          onclick={(e) => selectFolder(project.id, folder.id, e)}
-                          oncontextmenu={(e) => handleFolderRightClick(e, folder, project)}
-                        >
-                          <svg class="folder-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/>
-                          </svg>
-                          <span class="folder-label">{folder.name}</span>
-                        </button>
-                      {/if}
-                    {/each}
-                    {#if newFolderProjectId === project.id}
-                      <div class="folder-item folder-rename-row">
-                        <svg class="folder-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                          <path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/>
-                        </svg>
-                        <input bind:this={newFolderInputRef} bind:value={newFolderInputValue}
-                          class="folder-rename-input" onkeydown={handleNewFolderKeydown}
-                          onblur={() => { if (!newFolderInputValue.trim()) { newFolderProjectId = null; newFolderError = ''; } }}
-                          placeholder="New folder name" />
-                      </div>
-                      {#if newFolderError}<div class="folder-error">{newFolderError}</div>{/if}
-                    {/if}
-                  </div>
-                {/if}
               </div>
             {/each}
           </div>
@@ -1023,32 +771,13 @@
     {:else}
 
       <!-- Flat list (no categories assigned to any favorite) -->
-      {#each pinnedProjects as { project, color, folders } (project.id)}
+      {#each pinnedProjects as { project, color } (project.id)}
         <div class="project-container">
           <div
             class="project-item"
-            class:active={$canvasState.context.projectId === project.id && !$canvasState.context.folderId}
+            class:active={$canvasState.context.projectId === project.id}
             oncontextmenu={(e) => handleProjectRightClick(e, project)}
           >
-            {#if folders.length > 0}
-              <button
-                class="project-chevron-button"
-                onclick={(e) => toggleProjectExpanded(project.id, e)}
-                aria-label="Toggle folders"
-              >
-                <svg
-                  class="chevron-icon"
-                  class:expanded={expandedProjectIds.has(project.id)}
-                  width="14" height="14" viewBox="0 0 24 24"
-                  fill="none" stroke="currentColor" stroke-width="2"
-                  stroke-linecap="round" stroke-linejoin="round"
-                >
-                  <polyline points="9 18 15 12 9 6"/>
-                </svg>
-              </button>
-            {:else}
-              <span class="project-chevron-spacer"></span>
-            {/if}
             <button class="project-name-link" onclick={() => selectProject(project)}>
               {#if color}
                 <span class="category-dot" style:background={color}></span>
@@ -1056,50 +785,6 @@
               <span class="project-label">{project.name}</span>
             </button>
           </div>
-          {#if folders.length > 0 || newFolderProjectId === project.id}
-            <div
-              class="folders-container"
-              class:expanded={expandedProjectIds.has(project.id) || newFolderProjectId === project.id}
-            >
-              {#each folders as folder (folder.id)}
-                {#if renamingFolder?.id === folder.id}
-                  <div class="folder-item folder-rename-row">
-                    <svg class="folder-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/>
-                    </svg>
-                    <input bind:this={renameInputRef} bind:value={renameInputValue}
-                      class="folder-rename-input" onkeydown={handleRenameKeydown}
-                      onblur={submitFolderRename} placeholder="Folder name" />
-                  </div>
-                  {#if renameError}<div class="folder-error">{renameError}</div>{/if}
-                {:else}
-                  <button
-                    class="folder-item"
-                    class:active={$canvasState.context.folderId === folder.id}
-                    onclick={(e) => selectFolder(project.id, folder.id, e)}
-                    oncontextmenu={(e) => handleFolderRightClick(e, folder, project)}
-                  >
-                    <svg class="folder-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/>
-                    </svg>
-                    <span class="folder-label">{folder.name}</span>
-                  </button>
-                {/if}
-              {/each}
-              {#if newFolderProjectId === project.id}
-                <div class="folder-item folder-rename-row">
-                  <svg class="folder-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/>
-                  </svg>
-                  <input bind:this={newFolderInputRef} bind:value={newFolderInputValue}
-                    class="folder-rename-input" onkeydown={handleNewFolderKeydown}
-                    onblur={() => { if (!newFolderInputValue.trim()) { newFolderProjectId = null; newFolderError = ''; } }}
-                    placeholder="New folder name" />
-                </div>
-                {#if newFolderError}<div class="folder-error">{newFolderError}</div>{/if}
-              {/if}
-            </div>
-          {/if}
         </div>
       {/each}
 
@@ -1218,16 +903,6 @@
   />
 {/if}
 
-{#if deleteConfirmFolder}
-  <ConfirmDialog
-    title={`Delete "${deleteConfirmFolder.name}"?`}
-    message={deleteConfirmFolderMessage ?? 'Loading…'}
-    error={deleteConfirmFolderError}
-    onConfirm={confirmDeleteFolder}
-    onCancel={() => { deleteConfirmFolder = null; deleteConfirmFolderMessage = null; deleteConfirmFolderError = null; }}
-  />
-{/if}
-
 {#if showContextMenu && contextMenuProject}
   <div class="context-overlay" role="button" tabindex="-1" onclick={handleCloseContextMenu} onkeydown={(e) => { if (e.key === 'Escape') handleCloseContextMenu(); }}></div>
   <ProjectContextMenu
@@ -1235,20 +910,7 @@
     position={contextMenuPosition}
     onClose={handleCloseContextMenu}
     onNewCategory={openCategoryModal}
-    onNewFolder={handleNewFolderRequest}
     onDelete={handleDeleteProject}
-  />
-{/if}
-
-{#if showFolderContextMenu && folderContextMenuFolder}
-  <div class="context-overlay" role="button" tabindex="-1" onclick={handleCloseFolderContextMenu} onkeydown={(e) => { if (e.key === 'Escape') handleCloseFolderContextMenu(); }}></div>
-  <FolderContextMenu
-    folder={folderContextMenuFolder}
-    position={folderContextMenuPosition}
-    onClose={handleCloseFolderContextMenu}
-    onRename={handleFolderRenameRequest}
-    onDelete={handleFolderDeleteRequest}
-    isDefaultFolder={folderContextMenuProject?.default_folder_id === folderContextMenuFolder.id}
   />
 {/if}
 
@@ -1626,13 +1288,21 @@
     display: flex;
     align-items: center;
     height: 36px;
+    /* #912: the expand arrow's slot (20px wide plus an 8px margin) is gone; its
+       inset stays as padding so names keep their column. */
     padding: 0;
+    padding-left: 28px;
     white-space: nowrap;
     background: transparent;
     border: none;
     width: 100%;
     text-align: left;
     position: relative;
+  }
+
+  /* Grouped lists used an 11px margin (chevron center on the 21px nav-icon axis). */
+  .ps-cat__projects .project-item {
+    padding-left: 31px;
   }
 
   .project-item:hover {
@@ -1650,41 +1320,6 @@
     width: 3px;
     background: #00E4E4;
     border-radius: 0 2px 2px 0;
-  }
-  
-  .project-chevron-button {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 20px;
-    height: 20px;
-    margin-left: 8px;
-    background: transparent;
-    border: none;
-    cursor: pointer;
-    flex-shrink: 0;
-    padding: 0;
-    color: #A0A0A0;
-    transition: color 0.15s ease;
-  }
-  
-  .project-chevron-button:hover {
-    color: #F0EDE8;
-  }
-  
-  .project-chevron-spacer {
-    width: 20px;
-    height: 20px;
-    margin-left: 8px;
-    flex-shrink: 0;
-  }
-  
-  .chevron-icon {
-    transition: transform 0.3s ease;
-  }
-  
-  .chevron-icon.expanded {
-    transform: rotate(90deg);
   }
   
   .project-name-link {
@@ -1720,13 +1355,6 @@
     opacity: 1;
   }
 
-  /* C3 (#2141): In grouped rows, the folder chevron IS the caret — tinted with category color.
-     margin-left positions chevron center on 21px nav-icon axis (11 + 10 = 21). */
-  .ps-cat__projects .project-chevron-button,
-  .ps-cat__projects .project-chevron-spacer {
-    margin-left: 11px;
-  }
-
   .project-label {
     font-size: 13px;
     color: #A0A0A0;
@@ -1751,138 +1379,6 @@
     color: #F0EDE8;
   }
   
-  .folders-container {
-    max-height: 0;
-    overflow: hidden;
-    transition: max-height 0.3s ease;
-    position: relative;
-  }
-  
-  .folders-container::before {
-    content: '';
-    position: absolute;
-    left: 17px;
-    top: 0;
-    bottom: 0;
-    width: 1px;
-    background: rgba(0,228,228,0.2);
-    opacity: 0;
-    transition: opacity 0.3s ease;
-  }
-  
-  /* #502: dropped the `:hover` half — see sidebarExpanded above. */
-  .sidebar.expanded .folders-container::before {
-    opacity: 1;
-  }
-  
-  .folders-container.expanded {
-    max-height: 300px;
-  }
-  
-  .folder-item {
-    display: flex;
-    align-items: center;
-    height: 32px;
-    padding-left: 48px;
-    padding-right: 12px;
-    background: transparent;
-    border: none;
-    cursor: pointer;
-    width: 100%;
-    text-align: left;
-    transition: background 0.15s ease;
-    position: relative;
-  }
-  
-  .folder-item:hover {
-    background: rgba(255,255,255,0.06);
-  }
-  
-  /* #809: current page is the bar plus teal, no band behind the row. */
-  
-  .folder-item.active::before {
-    content: '';
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 3px;
-    background: #00E4E4;
-    border-radius: 0 2px 2px 0;
-  }
-  
-  .folder-icon {
-    width: 16px;
-    height: 16px;
-    stroke: #A0A0A0;
-    margin-right: 8px;
-    flex-shrink: 0;
-    transition: stroke 0.15s ease;
-  }
-  
-  .folder-item:hover .folder-icon {
-    stroke: #F0EDE8;
-  }
-  
-  .folder-item.active .folder-icon {
-    stroke: #00E4E4;
-  }
-  
-  .folder-label {
-    font-size: 12px;
-    color: #A0A0A0;
-    opacity: 0;
-    transition: opacity 0.15s ease, color 0.15s ease;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  
-  /* #502: dropped the `:hover` half — see sidebarExpanded above. */
-  .sidebar.expanded .folder-label {
-    opacity: 1;
-  }
-  
-  .folder-item:hover .folder-label {
-    color: #F0EDE8;
-  }
-  
-  .folder-item.active .folder-label {
-    color: #F0EDE8;
-  }
-
-  /* Folder rename / new-folder inline input */
-  .folder-rename-row {
-    cursor: default;
-  }
-
-  .folder-rename-row:hover {
-    background: transparent;
-  }
-
-  .folder-rename-input {
-    flex: 1;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(0, 228, 228, 0.3);
-    border-radius: 4px;
-    color: #e0e0e0;
-    font-size: 12px;
-    font-family: inherit;
-    padding: 2px 6px;
-    outline: none;
-    min-width: 0;
-  }
-
-  .folder-rename-input:focus {
-    border-color: rgba(0, 228, 228, 0.6);
-  }
-
-  .folder-error {
-    padding: 2px 12px 4px 48px;
-    font-size: 11px;
-    color: #EF4444;
-  }
-
   .np-divider {
     height: 1px;
     background: rgba(255,255,255,0.06);
@@ -1931,9 +1427,8 @@
      underneath it, triggering a nav click instead of a close. Bumped
      to 1550: above the sidebar's 1500, below the bumped menu's own
      1600 (preserving backdrop-under-menu), well under the app's
-     9999/10000 top-level modal tier. Used by both the project and
-     folder context-menu backdrops (both {#if} blocks above reuse this
-     one rule). */
+     9999/10000 top-level modal tier. Used by the project context-menu
+     backdrop. */
   .context-overlay {
     position: fixed;
     top: 0;

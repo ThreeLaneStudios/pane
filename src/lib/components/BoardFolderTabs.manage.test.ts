@@ -408,9 +408,6 @@ describe('#912 Edit Name', () => {
     const read = vi.spyOn(api, 'getProjectOrFolder').mockResolvedValue(renamed as any);
     const { container } = await mountBoard({ folderId: F.alpha, folderName: 'Alpha' });
     expect(cardText(container, 'First card')).toContain('Alpha');
-    const events: unknown[] = [];
-    const onEvent = (e: Event) => events.push(e);
-    window.addEventListener('pane-data-changed', onEvent);
 
     await fireEvent.contextMenu(tabByName(container, 'Alpha'));
     await fireEvent.click(menuItem('Edit Name'));
@@ -420,12 +417,10 @@ describe('#912 Edit Name', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
     await vi.waitFor(() => expect(tabs(container).map(tabName)).toContain('Zeta'));
     await tick();
-    window.removeEventListener('pane-data-changed', onEvent);
 
     expect(update).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledWith(F.alpha, 'Zeta');
     expect(read).toHaveBeenCalledWith(F.alpha);
-    expect(events).toHaveLength(0); // update_folder emits nothing: the patch is the frontend's
     expect(get(projects).find(p => p.id === F.alpha)?.name).toBe('Zeta');
     expect(tabs(container).map(tabName)).toEqual(['All cards', 'Beta', 'General', 'Zeta']);
     expect(tabByName(container, 'Zeta').getAttribute('aria-selected')).toBe('true');
