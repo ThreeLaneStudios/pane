@@ -1,4 +1,9 @@
 /**
+ * #917: the kanban blocks and their mirrored helper are removed: the board has no
+ * side panel, no resize handle, and no handleColumnsClick any more. They were
+ * copies of that logic, not the component. The folder-view blocks stay
+ * (NotesBrowser keeps its panel until #920).
+ *
  * #2336 + #2331 — Note panel width to sidebar edge + isResizing guard
  *
  * Tests two changes shared by NotesBrowser.svelte (folder view) and KanbanBoard.svelte
@@ -103,44 +108,6 @@ function makeFolderViewPanelHandlers(initialNoteLeft = 300) {
   return { state, mountClamp, startResize, stageOnClick, goBackToCards, getGoBackCallCount: () => goBackToCardsCallCount };
 }
 
-// ── Kanban view (KanbanBoard.svelte) extraction ────────────────────────────────────────
-
-/**
- * Mirrors KanbanBoard.svelte's kanbanEditorWidth/isEditorResizing state,
- * startEditorResize(), and handleColumnsClick().
- */
-function makeKanbanPanelHandlers(initialWidth = 600) {
-  let kanbanEditorWidth = initialWidth;
-  let isEditorResizing = false;
-  let activeNote: { id: string } | null = { id: 'note-1' };
-
-  const state = () => ({ kanbanEditorWidth, isEditorResizing, activeNote });
-
-  // Mirrors startEditorResize (KanbanBoard.svelte, #2336 + #2331 updated)
-  function startResize(splitViewClientWidth: number, startX: number) {
-    isEditorResizing = true;
-    const startWidth = kanbanEditorWidth;
-    function onMouseMove(clientX: number) {
-      const delta = startX - clientX;
-      const maxWidth = splitViewClientWidth; // #2336: was splitViewClientWidth - 200
-      kanbanEditorWidth = Math.max(350, Math.min(maxWidth, startWidth + delta));
-    }
-    function onMouseUp(deferredClear: (fn: () => void) => void) {
-      deferredClear(() => { isEditorResizing = false; });
-    }
-    return { onMouseMove, onMouseUp };
-  }
-
-  // Mirrors handleColumnsClick (#2331 guard added)
-  function handleColumnsClick(target: { matchesPaneCardOrEditorPanel?: boolean } = {}) {
-    if (isEditorResizing) return;
-    if (target.matchesPaneCardOrEditorPanel) return;
-    activeNote = null;
-  }
-
-  return { state, startResize, handleColumnsClick };
-}
-
 describe('Panel width clamp + resize guard — #2336 + #2331', () => {
   // ── #2336: width clamp now reaches the sidebar edge / split-view edge ────────────────
   describe('#2336 — folder view (noteLeft floors at 0, was clamped to stageWidth - 800)', () => {
@@ -203,38 +170,6 @@ describe('Panel width clamp + resize guard — #2336 + #2331', () => {
     });
   });
 
-  describe('#2336 — kanban view (kanbanEditorWidth ceilings at splitViewRef.clientWidth, was clientWidth - 200)', () => {
-    let h: ReturnType<typeof makeKanbanPanelHandlers>;
-    beforeEach(() => { h = makeKanbanPanelHandlers(600); });
-
-    it('allows kanbanEditorWidth to grow all the way to splitViewRef.clientWidth', () => {
-      const splitViewWidth = 1600;
-      const { onMouseMove } = h.startResize(splitViewWidth, 1000);
-      onMouseMove(-4000); // large leftward drag (delta = 1000 - (-4000) = 5000)
-      expect(h.state().kanbanEditorWidth).toBe(splitViewWidth);
-    });
-
-    it('a value that would have been clamped to clientWidth-200 under the old formula now grows past it', () => {
-      const splitViewWidth = 1600;
-      const { onMouseMove } = h.startResize(splitViewWidth, 1000);
-      // Target panelWidth 1500 — old max was 1600-200=1400, would have clamped to 1400.
-      onMouseMove(100); // delta = 900, startWidth(600)+900=1500
-      expect(h.state().kanbanEditorWidth).toBe(1500);
-      expect(h.state().kanbanEditorWidth).toBeGreaterThan(1400);
-    });
-
-    it('still respects the 350 min width floor', () => {
-      const splitViewWidth = 1600;
-      const { onMouseMove } = h.startResize(splitViewWidth, 1000);
-      onMouseMove(5000); // drag far right, shrinking
-      expect(h.state().kanbanEditorWidth).toBe(350);
-    });
-
-    it('default open width (localStorage default 600) is unchanged by this PR', () => {
-      const defaultWidth = parseInt('600');
-      expect(defaultWidth).toBe(600);
-    });
-  });
 
   // ── #2331: isResizing guard prevents the click-outside handler from closing the note ──
   describe('#2331 — folder view isFvNoteResizing guard on .fv-stage click-outside', () => {
@@ -297,42 +232,6 @@ describe('Panel width clamp + resize guard — #2336 + #2331', () => {
     });
   });
 
-  describe('#2331 — kanban view isEditorResizing guard on handleColumnsClick (prophylactic)', () => {
-    it('RED-ON-REVERT: with the guard true, a columns-background click does NOT null $activeNote', () => {
-      const h = makeKanbanPanelHandlers(600);
-      h.startResize(1600, 1000);
-      expect(h.state().isEditorResizing).toBe(true);
-
-      h.handleColumnsClick({});
-      expect(h.state().activeNote).not.toBeNull();
-    });
-
-    it('RED-ON-REVERT: with the guard false, the SAME click DOES null $activeNote (pre-existing behavior)', () => {
-      const h = makeKanbanPanelHandlers(600);
-      expect(h.state().isEditorResizing).toBe(false);
-
-      h.handleColumnsClick({});
-      expect(h.state().activeNote).toBeNull();
-    });
-
-    it('existing pane-card/editor-panel exclusion still works when NOT resizing', () => {
-      const h = makeKanbanPanelHandlers(600);
-      h.handleColumnsClick({ matchesPaneCardOrEditorPanel: true });
-      expect(h.state().activeNote).not.toBeNull();
-    });
-
-    it('once cleared, columns-click nulls activeNote normally again', () => {
-      const h = makeKanbanPanelHandlers(600);
-      const { onMouseUp } = h.startResize(1600, 1000);
-      let deferredFn: (() => void) | null = null;
-      onMouseUp((fn) => { deferredFn = fn; });
-      deferredFn!();
-      expect(h.state().isEditorResizing).toBe(false);
-
-      h.handleColumnsClick({});
-      expect(h.state().activeNote).toBeNull();
-    });
-  });
 
   // ── Documented jsdom limitation (see file header) ──────────────────────────────────
   describe('synthetic-click-at-boundary case (documented limitation)', () => {

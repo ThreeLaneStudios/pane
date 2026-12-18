@@ -1,28 +1,13 @@
 /**
- * CanvasRenderer.taskclick-completion.test.ts — #2874 item 18 fix 1
- * regression coverage, UPDATED for #2874 item F (this PR).
+ * CanvasRenderer.taskclick-completion.test.ts: #2874 item 18 fix 1, rewritten
+ * for #917 (part of #799).
  *
- * Before item F: `handleTaskClick` navigated to `view: 'notes_browser'`
- * (the full per-project note/file browser — Matt's "every note" complaint)
- * and this file tested the completion-signal fix against that destination
- * (NotesBrowser's `pendingSelectNoteId` queue).
- *
- * Item F changes the destination: clicking a task now opens that
- * project's **board** (`view: 'kanban'`, same view `Sidebar.svelte`'s
- * `selectProject` uses) with the task's **card open** — not the notes
- * browser. The underlying completion-signal mechanism this file was
- * written to guard (await navigateTo() -> tick() -> dispatch
- * `pane-select-note`, no fixed-delay setTimeout) is unchanged in shape; it
- * now resolves against `KanbanBoard.svelte`'s own `pendingSelectTaskId`
- * queue instead of `NotesBrowser.svelte`'s `pendingSelectNoteId` — same
- * pattern, new listener, no new dispatch path (KanbanBoard reuses the
- * existing `pane-select-note` CustomEvent `NotesBrowser`/`ChatSidebar`
- * already use).
- *
- * `api.listNotesForKanban` (the call KanbanBoard's `loadTasks()` makes) is
- * deliberately delayed 250ms so this test FAILS if the completion-signal
- * queue regresses to a fixed-delay guess: the click must not open the card
- * before the slow load resolves, and must open it once it does.
+ * A task clicked in the search results used to open its project's board with
+ * the card beside it, which needed a board-side queue (`pane-select-note`, a
+ * `tick()`, and a slow-load wait). The board no longer has a side panel, so a
+ * task click goes straight to the note on the Desk: one `navigateTo` to
+ * `note_editor`, with the task's project and id. There is nothing to wait for,
+ * so the slow-load and timer tests are gone with the queue.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -45,8 +30,9 @@ import { render, cleanup, screen, fireEvent } from '@testing-library/svelte/svel
 import { get } from 'svelte/store';
 import CanvasRenderer from './CanvasRenderer.svelte';
 import * as api from '$lib/api';
-import * as entityService from '$lib/services/entityService';
+import * as navigation from '$lib/services/navigation';
 import { canvasState } from '$lib/stores/canvas';
+import { boardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
 import { activeProject, projects, activeNote } from '$lib/stores/app';
 import type { NoteMeta, Task, Project } from '$lib/types';
 
@@ -82,29 +68,12 @@ vi.mock('@tauri-apps/api/event', () => ({
 
 const PROJECT_ID = 'project-taskclick-1';
 const TASK_NOTE_ID = 'task-note-slow-1';
-const SLOW_LOAD_MS = 250; // deliberately > the old 200ms setTimeout
 
 function makeProject(): Project {
   return {
     id: PROJECT_ID,
     name: 'Project One',
     parent_id: null,
-    created_at: '',
-    updated_at: '',
-  } as any;
-}
-
-function makeKanbanTask(): Task {
-  return {
-    id: TASK_NOTE_ID,
-    title: 'Slow-Load Task Note',
-    status: 'todo',
-    priority: 'medium',
-    due_date: null,
-    project_id: PROJECT_ID,
-    folder_id: null,
-    tags: [],
-    sort_order: 0,
     created_at: '',
     updated_at: '',
   } as any;
@@ -162,26 +131,12 @@ beforeEach(() => {
   vi.spyOn(api, 'getActiveSession').mockResolvedValue({ id: 'sess-taskclick' } as any);
   vi.spyOn(api, 'getChatMessages').mockResolvedValue([]);
 
-  // The deliberately-slow boundary call: KanbanBoard's loadTasks() awaits
-  // this. 250ms > the old 200ms setTimeout window that used to gate the
-  // pane-select-note dispatch.
-  vi.spyOn(api, 'listNotesForKanban').mockImplementation(
-    () => new Promise((resolve) => setTimeout(() => resolve([makeKanbanTask()]), SLOW_LOAD_MS))
-  );
-
   vi.spyOn(api, 'readNote').mockResolvedValue({
     meta: { ...makeTaskNoteMeta() },
     content: '',
   } as any);
   vi.spyOn(api, 'getNoteTaskFields').mockResolvedValue({
     title: null, task_status: null, task_priority: null, task_due_date: null, task_assignee: null,
-  } as any);
-  // KanbanBoard's handleNoteSelect (the real card-open code path this test
-  // now exercises post-item-F) reads through entityService.getNote, not
-  // api.readNote (that was NotesBrowser's boundary, pre-item-F).
-  vi.spyOn(entityService, 'getNote').mockResolvedValue({
-    meta: { ...makeTaskNoteMeta() },
-    content: '',
   } as any);
 });
 
@@ -194,70 +149,53 @@ afterEach(() => {
   activeNote.set(null);
 });
 
-describe('CanvasRenderer.handleTaskClick (#2874 item F): opens the board with the card', () => {
-  it('navigates to the project board (view: kanban), not notes_browser', async () => {
+describe('CanvasRenderer.handleTaskClick (#917): opens the note on the Desk', () => {
+  it('navigates once to note_editor with the task\'s project and id, dispatches no pane-select-note, and writes no board record', async () => {
+    const navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({
+      threadId: 't', messages: [], shouldClearMessages: false, shouldLoadMessages: false,
+    } as any);
+    const events: string[] = [];
+    const onSelect = () => events.push('pane-select-note');
+    window.addEventListener('pane-select-note', onSelect);
+    clearBoardReturn();
     render(CanvasRenderer, { props: {} });
 
     const taskItem = await screen.findByText('Slow-Load Task Note');
     await fireEvent.click(taskItem);
 
-    await vi.waitFor(() => {
-      const state = get(canvasState);
-      expect(state.view).toBe('kanban');
-      expect(state.context.projectId).toBe(PROJECT_ID);
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    expect(navSpy.mock.calls[0][0]).toEqual({
+      view: 'note_editor',
+      projectId: PROJECT_ID,
+      noteId: TASK_NOTE_ID,
     });
+    window.removeEventListener('pane-select-note', onSelect);
+    expect(events).toEqual([]);
+    expect(get(boardReturn)).toBeNull();
   });
 
-  it('does not open the card prematurely, then opens it once the slow load resolves (completion-signal, not a fixed delay)', async () => {
+  it('PIN: a task with no project does nothing', async () => {
+    vi.spyOn(api, 'listTasks').mockResolvedValue([{ ...makeSearchResultTask(), project_id: undefined } as any]);
+    const navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({} as any);
     render(CanvasRenderer, { props: {} });
-
-    const taskItem = await screen.findByText('Slow-Load Task Note');
-    await fireEvent.click(taskItem);
-
-    // Immediately after the click (well before the 250ms mock resolves),
-    // no note should be selected yet — there is no fixed-delay timer to have
-    // fired early, and the async chain (navigateTo -> mount -> loadTasks)
-    // has not completed.
-    expect(get(activeNote)).toBeNull();
-
-    // Sanity: the slow mock really was invoked (proves the click drove
-    // navigation into kanban, which mounted KanbanBoard and triggered
-    // loadTasks -> api.listNotesForKanban).
-    await vi.waitFor(() => {
-      expect(api.listNotesForKanban).toHaveBeenCalled();
-    });
-
-    // Still nothing selected while the 250ms mock is in flight.
-    expect(get(activeNote)).toBeNull();
-
-    // Once the slow mock resolves and KanbanBoard's pending-selection queue
-    // (or, if the event arrived post-mount-but-pre-load, the tasks watcher)
-    // resolves the request, the correct task's card opens.
-    await vi.waitFor(
-      () => {
-        const note = get(activeNote);
-        expect(note).toBeTruthy();
-        expect(note!.meta.id).toBe(TASK_NOTE_ID);
-      },
-      { timeout: SLOW_LOAD_MS + 2000 }
-    );
+    await fireEvent.click(await screen.findByText('Slow-Load Task Note'));
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(navSpy).not.toHaveBeenCalled();
   });
 
-  it('no longer relies on a setTimeout to gate the pane-select-note dispatch', () => {
-    // Static guard alongside the behavioral assertion above: the fix's
-    // entire premise is that handleTaskClick's dispatch is not gated behind
-    // a fixed-delay timer.
+  it('handleTaskClick no longer targets the board, dispatches no event, and uses no timer or tick (source scan)', () => {
     const COMPONENT_PATH = resolve(__dirname, 'CanvasRenderer.svelte');
     const src = readFileSync(COMPONENT_PATH, 'utf-8');
-    const fnStart = src.indexOf('async function handleTaskClick');
+    const fnStart = src.indexOf('function handleTaskClick');
     expect(fnStart).toBeGreaterThan(-1);
     const fnEnd = src.indexOf('\n  }\n', fnStart);
-    const fnBody = src.slice(fnStart, fnEnd === -1 ? undefined : fnEnd);
+    const fnBody = src.slice(fnStart, fnEnd === -1 ? undefined : fnEnd)
+      .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
     expect(fnBody).not.toMatch(/setTimeout/);
-    // #2874 item F: the destination view must be 'kanban', not
-    // 'notes_browser' — a direct guard against reverting the one-line
-    // navigation target change.
-    expect(fnBody).toMatch(/view:\s*'kanban'/);
+    expect(fnBody).not.toMatch(/tick\(/);
+    expect(fnBody).not.toMatch(/pane-select-note/);
+    expect(fnBody).not.toMatch(/view:\s*'kanban'/);
     expect(fnBody).not.toMatch(/view:\s*'notes_browser'/);
+    expect(fnBody).toMatch(/view:\s*'note_editor'/);
   });
 });

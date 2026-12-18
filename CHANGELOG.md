@@ -8,6 +8,10 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Clicking a card on a project's board now opens the note or sheet full size on the Desk, with a Board button that returns to the folder tab you came from. The board's side panel and its drag-to-resize handle are gone. (#917)
+- New Note, New Sheet, and Cmd+N on a board open the new item on the Desk, in the folder tab you were on. (#917)
+- Clicking a task in the search results now opens its note on the Desk. (#917)
+- internal: Removed the board's `pane-select-note` listener and queue, its panel code, and its two saved width settings (old stored values are ignored). (#917)
 - A note or sheet opened from a link, a notification, or Due Today now fills the Desk, with a Board button back to the project's board. (#916)
 - A note moved to Trash while it is open closes to its board and says so. (#916)
 - The Folder, status, priority, and due-date menus on a note now open above the chat. (#916)

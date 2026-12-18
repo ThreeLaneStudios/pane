@@ -176,13 +176,15 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
   // that #916's Board control reuses. It lives under `stores/`, not
   // `services/` (a core behavioral path). The scan reads `src/lib/stores/*.ts`
   // (collectSourceFiles walks all of `src/lib`), so it finds this site.
-  it("'kanban' is reached through exactly three real call sites: Sidebar.svelte's selectProject(), CanvasRenderer.svelte's handleTaskClick (#2874 item F), and boardReturn.ts's returnToBoard (#913, back from project settings); the job-open paths no longer open a board (#904); confirmed by citation count and path, not asserted", () => {
+  // #917 (part of #799): back to TWO. A search-result task click no longer opens
+  // the board with the card beside it; `CanvasRenderer.handleTaskClick` goes to
+  // the note on the Desk (`note_editor`), so its `kanban` site is gone.
+  it("'kanban' is reached through exactly two real call sites: Sidebar.svelte's selectProject() and boardReturn.ts's returnToBoard (#913, back from project settings); the job-open paths no longer open a board (#904) and a search-result task click opens its note on the Desk (#917); confirmed by citation count and path, not asserted", () => {
     const kanbanCitations = scanResult.citations.get('kanban') ?? [];
-    expect(kanbanCitations.length).toBe(3);
+    expect(kanbanCitations.length).toBe(2);
     expect(kanbanCitations.map((c) => c.path)).toEqual(
       expect.arrayContaining([
         expect.stringMatching(/Sidebar\.svelte$/),
-        expect.stringMatching(/CanvasRenderer\.svelte$/),
         expect.stringMatching(/stores[\\/]boardReturn\.ts$/),
       ]),
     );

@@ -1,27 +1,15 @@
 /**
- * KanbanBoard.sheet-identity.test.ts — #2874 item 15, fix #1 (confirmed
- * broken site).
+ * KanbanBoard.sheet-identity.test.ts: #2874 item 15 fix 1, rewritten for #917.
  *
- * `handleNoteSelect` (KanbanBoard.svelte, ~line 253) hand-builds the
- * `$activeNote.meta` object field-by-field instead of spreading the backend
- * meta. It was missing `note_type`, so opening an EXISTING sheet card from
- * a Kanban board silently dropped its sheet identity: `$activeNote.meta.note_type`
- * came back `undefined`, `Editor.svelte`'s `isSheet` derived state
- * (`noteMeta?.note_type === 'sheet'`) resolved false, and the sheet rendered
- * as a blank/garbled TipTap doc instead of mounting `<SheetGrid>`.
+ * `handleNoteSelect` used to hand-build the open note's `meta` field by field
+ * and dropped `note_type`, so an existing sheet card opened as a blank
+ * document. #917 removes that code: a card click goes to `note_editor` by id
+ * and the loader reads the whole note. The sheet-identity proof for the Desk
+ * side is `CanvasRenderer.search-sheet-identity.test.ts` (the loader keeps the
+ * full `loadNoteWithJson` result) and the DeskNote tests.
  *
- * These tests mount the REAL KanbanBoard.svelte (which mounts the REAL
- * Editor.svelte -> SheetGrid.svelte on sheet-note select), following the
- * wholesale-mock-`$lib/api`-only pattern established by
- * Editor.sheet-cell-editing-integration.test.ts and SheetGrid.test.ts —
- * `entityService` (the module `handleNoteSelect` actually calls through) is
- * mocked directly since that's the real module boundary this bug lived at.
- *
- * vitest-setup.ts's `get_project_notes_for_kanban` mock case was ALSO fixed
- * as part of this PR (it excluded any `note_type`-tagged row, diverging from
- * the real backend's `note_type IS NULL OR note_type = 'sheet'` predicate —
- * KANBAN_NOTES_QUERY, notes.rs) so sheet cards actually appear on the mocked
- * board in the first place.
+ * What stays here: the board must not build note meta by hand again, and a
+ * sheet card, like any card, is opened by its id alone.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -31,9 +19,9 @@ import KanbanBoard from './KanbanBoard.svelte';
 import { activeNote } from '$lib/stores/app';
 import { canvasState } from '$lib/stores/canvas';
 import { mockData } from '../../../vitest-setup';
-import * as entityService from '$lib/services/entityService';
-import * as api from '$lib/api';
-import type { SheetData } from '$lib/types';
+import * as navigation from '$lib/services/navigation';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 
 // vitest-setup.ts replaces `globalThis.window` with a plain mock object
 // lacking addEventListener/removeEventListener/ResizeObserver — KanbanBoard
@@ -118,115 +106,53 @@ beforeEach(() => {
   activeNote.set(null);
 });
 
-// vitest-setup.ts's Tauri IPC mock has no `get_sheet_data` /
-// `get_sheet_card_summaries` cases (sheets.rs commands are out of scope for
-// that generic mock) — SheetGrid.svelte and KanbanBoard's loadSheetSummaries
-// both call through api.ts wrappers around those two commands, so they're
-// spied/stubbed directly at the api module boundary, same approach
-// Editor.sheet-cell-editing-integration.test.ts uses for `getSheetData`.
-function makeSheetData(noteId: string, title: string): SheetData {
-  return {
-    note_meta: { id: noteId, title, notebook: '', slug: noteId, created_at: '', updated_at: '', preview: '', note_type: 'sheet' } as any,
-    columns: [{ id: 'col-a', note_id: noteId, name: 'Column 1', col_type: 'text', options_json: '{}', width: 148, sort_order: 0, created_at: '', updated_at: '' }],
-    rows: [{ id: 'row-1', note_id: noteId, sort_order: 0, height: 34, created_at: '', updated_at: '' }],
-    cells: [],
-    formula_count: 0,
-    formulas_paused: false,
-  };
-}
-
 afterEach(() => {
   vi.restoreAllMocks();
   activeNote.set(null);
 });
 
-describe('KanbanBoard — sheet identity on open (item 15, fix #1)', () => {
-  it('handleNoteSelect preserves note_type when opening an existing sheet card', async () => {
+describe('KanbanBoard: sheet identity on open (item 15, #917)', () => {
+  it('an existing sheet card navigates by id and the board sets no $activeNote', async () => {
     seedSheetNote();
+    const navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({} as any);
     render(KanbanBoard, { props: {} });
 
     const card = await screen.findByText('My Sheet');
     await fireEvent.click(card);
 
-    await vi.waitFor(() => {
-      const note = get(activeNote);
-      expect(note).toBeTruthy();
-      expect(note!.meta.id).toBe(SHEET_NOTE_ID);
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    expect(navSpy.mock.calls[0][0]).toEqual({
+      view: 'note_editor',
+      projectId: PROJECT_ID,
+      noteId: SHEET_NOTE_ID,
     });
-
-    const note = get(activeNote);
-    // The regression: this field was silently dropped by the hand-built
-    // meta object in handleNoteSelect. RED-ON-REVERT — deleting the
-    // `note_type: noteData.meta.note_type,` line makes this assertion fail.
-    expect(note!.meta.note_type).toBe('sheet');
+    expect(get(activeNote)).toBeNull();
+    expect(screen.queryByTestId('sheet-grid')).toBeNull();
   });
 
-  it('mounts SheetGrid, not a TipTap ProseMirror editor, when an existing sheet card is opened', async () => {
-    seedSheetNote();
-    vi.spyOn(api, 'getSheetCardSummaries').mockResolvedValue([]);
-    vi.spyOn(api, 'getSheetData').mockResolvedValue(makeSheetData(SHEET_NOTE_ID, 'My Sheet'));
-    render(KanbanBoard, { props: {} });
-
-    const card = await screen.findByText('My Sheet');
-    await fireEvent.click(card);
-
-    await vi.waitFor(() => {
-      expect(screen.queryByTestId('sheet-grid')).toBeTruthy();
-    });
-    expect(document.querySelector('.ProseMirror')).toBeNull();
-  });
-
-  it('entityService.getNote is the real data source handleNoteSelect reads note_type from', async () => {
-    seedSheetNote();
-    const getNoteSpy = vi.spyOn(entityService, 'getNote');
-    render(KanbanBoard, { props: {} });
-
-    const card = await screen.findByText('My Sheet');
-    await fireEvent.click(card);
-
-    await vi.waitFor(() => {
-      expect(getNoteSpy).toHaveBeenCalledWith(SHEET_NOTE_ID);
-    });
-    const result = await getNoteSpy.mock.results[0].value;
-    expect(result.meta.note_type).toBe('sheet');
-  });
-
-  it('opening a PLAIN (non-sheet) note leaves note_type undefined and mounts no SheetGrid', async () => {
+  it('a plain card is opened the same way, with no note_type of its own', async () => {
     const now = new Date().toISOString();
     mockData.tasks.push({
-      id: 'note-plain-1',
-      title: 'My Plain Note',
-      content: 'hello world',
-      content_preview: 'hello world',
-      status: 'cabinet',
-      priority: 'medium',
-      due_date: null,
-      assignee: null,
-      project_id: PROJECT_ID,
-      folder_id: null,
-      parent_id: null,
-      note_type: null,
-      tags: [],
-      pinned: false,
-      word_count: 2,
-      created_at: now,
-      updated_at: now,
+      id: 'note-plain-1', title: 'My Plain Note', content: 'hello world', content_preview: 'hello world',
+      status: 'cabinet', priority: 'medium', due_date: null, assignee: null, project_id: PROJECT_ID,
+      folder_id: null, parent_id: null, note_type: null, tags: [], pinned: false, word_count: 2,
+      created_at: now, updated_at: now,
     } as any);
-    mockData.noteContents['note-plain-1'] = 'hello world';
-
+    const navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({} as any);
     render(KanbanBoard, { props: {} });
 
-    const card = await screen.findByText('My Plain Note');
-    await fireEvent.click(card);
+    await fireEvent.click(await screen.findByText('My Plain Note'));
 
-    await vi.waitFor(() => {
-      const note = get(activeNote);
-      expect(note).toBeTruthy();
-      expect(note!.meta.id).toBe('note-plain-1');
-    });
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    expect(navSpy.mock.calls[0][0]).toEqual({ view: 'note_editor', projectId: PROJECT_ID, noteId: 'note-plain-1' });
+    expect(get(activeNote)).toBeNull();
+  });
 
-    const note = get(activeNote);
-    expect(note!.meta.note_type == null).toBe(true);
-    expect(screen.queryByTestId('sheet-grid')).toBeNull();
+  it('the board source builds no note meta by hand: no note_type object key, no $activeNote write, no entityService.getNote', () => {
+    const src = readFileSync(resolve(__dirname, 'KanbanBoard.svelte'), 'utf-8')
+      .replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    expect(src).not.toMatch(/note_type\s*:/);
+    expect(src).not.toMatch(/\$activeNote\s*=/);
+    expect(src).not.toMatch(/entityService\.getNote/);
   });
 });

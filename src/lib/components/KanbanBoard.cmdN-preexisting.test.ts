@@ -2,6 +2,13 @@
  * KanbanBoard.cmdN-preexisting.test.ts — #3044, revisited (screen test
  * matrix: "Cmd+N from the board").
  *
+ * #917: the new card now opens on the Desk (one `navigateTo` to `note_editor`)
+ * instead of in the board's own panel, so the test below asserts the
+ * navigation and is red on the old code. The "title and body survive a reopen"
+ * test was deleted: it drove the panel's Editor, and the save path it covered
+ * is Editor's own (proven by Editor.test.ts and the DeskNote tests, #916).
+ * The rest of this comment is the history of the file.
+ *
  * Scope note, read this first: Cmd+N while viewing the Kanban board
  * ("the board" — CHANGELOG.md's own term for `KanbanBoard.svelte`, e.g.
  * item F: "clicking a task from a list view opens that project's
@@ -9,8 +16,8 @@
  * `KanbanBoard.svelte` has registered its OWN `window` keydown listener
  * for Cmd+N since #424 (`fix(kanban): Cmd+N shortcut`, long before
  * #3044), calling its own `handleCreateNewTask` — a materially different
- * flow (always status `cabinet`, backend auto-assigns the folder, opens
- * inline in the board's own editor panel rather than navigating anywhere)
+ * flow (always status `cabinet`, backend auto-assigns the folder; since #917
+ * it opens the new card on the Desk like a card click)
  * that creates a task card, not a plain note via the New Note button's
  * path. `+page.svelte`'s own Cmd+N handler explicitly returns early when
  * `$canvasState.view === 'kanban'`, both before and after #3044's rework —
@@ -35,13 +42,14 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, cleanup, fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { render, cleanup, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import KanbanBoard from './KanbanBoard.svelte';
 import { activeNote } from '$lib/stores/app';
 import { canvasState } from '$lib/stores/canvas';
 import { mockData } from '../../../vitest-setup';
-import * as entityService from '$lib/services/entityService';
+import * as navigation from '$lib/services/navigation';
 
 // See KanbanBoard.sheet-identity.test.ts / KanbanBoard.editor-survives-reload.test.ts
 // for the full rationale on each of these shims.
@@ -79,15 +87,6 @@ if (typeof Element !== 'undefined' && !Element.prototype.getClientRects) {
   Element.prototype.getClientRects = function () { return [] as any; };
 }
 
-async function advanceAndFlush(totalMs: number, stepMs = 50) {
-  let waited = 0;
-  while (waited < totalMs) {
-    await new Promise((resolve) => setTimeout(resolve, stepMs));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    waited += stepMs;
-  }
-}
-
 const PROJECT_ID = 'project-kanban-cmdn';
 
 beforeEach(() => {
@@ -112,15 +111,15 @@ afterEach(() => {
   activeNote.set(null);
 });
 
-describe('Kanban board\'s own, pre-existing Cmd+N (#424) — unaffected by #3044, passes at base', () => {
-  it('a real Cmd+N keydown on the board creates a task card and opens it (no $activeProject dependency — Kanban reads canvasState.context, not $activeProject, by design)', async () => {
+describe('Kanban board\'s own Cmd+N (#424), opens the new card on the Desk (#917)', () => {
+  it('a real Cmd+N keydown on the board creates a task card and navigates to it on the Desk (no $activeProject dependency: the board reads canvasState.context)', async () => {
+    const navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({} as any);
     render(KanbanBoard, { props: {} });
-    await new Promise((r) => setTimeout(r, 0));
+    await tick();
 
     expect(mockData.tasks.length).toBe(0);
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', metaKey: true, bubbles: true }));
-    await new Promise((r) => setTimeout(r, 0));
 
     await waitFor(() => {
       expect(mockData.tasks.length).toBe(1);
@@ -128,51 +127,13 @@ describe('Kanban board\'s own, pre-existing Cmd+N (#424) — unaffected by #3044
     expect(mockData.tasks[0].project_id).toBe(PROJECT_ID);
     expect(mockData.tasks[0].status).toBe('cabinet');
 
-    await waitFor(() => {
-      const note = get(activeNote);
-      expect(note?.meta?.id).toBe(mockData.tasks[0].id);
+    // #917: the card opens on the Desk, not in a panel beside the board.
+    await waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    expect(navSpy.mock.calls[0][0]).toEqual({
+      view: 'note_editor',
+      projectId: PROJECT_ID,
+      noteId: mockData.tasks[0].id,
     });
-  });
-
-  it('typing a title and body into the Cmd+N-created card actually saves — title and body survive a reopen', async () => {
-    render(KanbanBoard, { props: {} });
-    await new Promise((r) => setTimeout(r, 0));
-
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', metaKey: true, bubbles: true }));
-    await waitFor(() => {
-      expect(mockData.tasks.length).toBe(1);
-    });
-    const noteId = mockData.tasks[0].id;
-
-    const titleInput = await screen.findByTestId('note-title-input') as HTMLInputElement;
-    await fireEvent.input(titleInput, { target: { value: 'Board Cmd+N Note' } });
-    await fireEvent.blur(titleInput);
-    await new Promise((r) => setTimeout(r, 0));
-
-    await waitFor(() => {
-      expect(mockData.tasks.find((t: any) => t.id === noteId)?.title).toBe('Board Cmd+N Note');
-    });
-
-    const pmEl = document.querySelector('.ProseMirror') as HTMLElement;
-    expect(pmEl).not.toBeNull();
-    pmEl.focus();
-    const clipboardData = {
-      getData: (fmt: string) => (fmt === 'text/plain' ? 'Hello from the board Cmd+N body' : ''),
-      types: ['text/plain'],
-      files: [],
-    };
-    await fireEvent.paste(pmEl, { clipboardData });
-    await advanceAndFlush(700);
-
-    await waitFor(() => {
-      expect(mockData.noteContents[noteId]).toContain('Hello from the board Cmd+N body');
-    });
-
-    // ── Reopen ──────────────────────────────────────────────────────────
-    activeNote.set(null);
-    await new Promise((r) => setTimeout(r, 0));
-    const reopened = await entityService.getNote(noteId);
-    expect(reopened.meta.title).toBe('Board Cmd+N Note');
-    expect(reopened.content).toContain('Hello from the board Cmd+N body');
+    expect(get(activeNote)).toBeNull();
   });
 });

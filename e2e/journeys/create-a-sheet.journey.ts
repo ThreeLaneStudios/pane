@@ -83,15 +83,12 @@
 //
 // #486 dialog-marking: none needed, and there is no dialog on this path
 // at all to check against the survey. Confirmed by direct read of
-// `KanbanBoard.svelte`'s template: clicking "New Sheet" sets `$activeNote`,
-// which renders `.kanban-editor-panel` — a plain side panel inside
-// `.kanban-board` itself (`style:width`, a resizable column beside the
-// board, not a floating dialog, no `role="dialog"`, no backdrop/scrim
-// anywhere near it). Reed's own scope doc flagged this as "unknown, not
-// traced" — now traced, and there is nothing to mark. `_frame.ts`'s climb
-// for this journey's steps lands on `.canvas-container` (the one direct
-// child of `.main-content` that contains the kanban board), never needing
-// the dialog candidate at all.
+// `KanbanBoard.svelte`'s template: clicking "New Sheet" creates the sheet and
+// navigates to `note_editor` (#917), so the sheet fills the Desk in `DeskNote`
+// (a plain header and body, not a floating dialog, no `role="dialog"`, no
+// backdrop/scrim, nothing to mark). Before #917 it opened a side panel beside
+// the board. Whether `_frame.ts` derives a frame for the Desk screen the way it
+// did for `.canvas-container` on the board is confirmed by the CI journeys run.
 //
 // No spec touch: every file this journey touches (`Sidebar.svelte`,
 // `ProjectsView.svelte`, `ProjectSettings.svelte`, `KanbanBoard.svelte`)
@@ -282,7 +279,7 @@ const steps: JourneyStep[] = [
   {
     name: 'add-a-sheet',
     title: `Add a sheet.`,
-    caption: `Click “New Sheet” in the menu. Pane creates a blank sheet and opens it right there, ready to fill in.`,
+    caption: `Click “New Sheet” in the menu. Pane creates a blank sheet and opens it full size on the Desk, ready to fill in.`,
     action: async (tauriPage) => {
       // Picks up with the menu still open from 'open-the-sheet-menu'
       // above — same session, same page, nothing closed it in between.
@@ -318,6 +315,10 @@ const steps: JourneyStep[] = [
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('[data-testid="sheet-grid"]')).toBe(true);
+      // #917: the sheet fills the Desk. The board is gone and the note's Board
+      // button is there.
+      expect(await tauriPage.isVisible('[data-testid="kanban-board"]')).toBe(false);
+      expect(await tauriPage.isVisible('.desk-note__board')).toBe(true);
       // The sheet's title field — a real `<input>`, checked by value, the
       // same `inputValue` pattern `create-an-agent.journey.ts` uses for
       // its own name field, not `getByText` (an input's value is not text

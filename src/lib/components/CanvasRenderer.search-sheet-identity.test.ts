@@ -13,18 +13,16 @@
  *     `$activeNote = noteWithJson` — no hand-picked meta object.
  *     `loadNoteWithJson` (noteService.ts:197) is itself a thin wrapper
  *     around `api.readNote()`.
- *   - `handleTaskClick(task)` (line 370) — navigates to `kanban` (updated by
- *     #2874 item F: previously `notes_browser`, now the task's project
- *     board with its card open) and dispatches a `pane-select-note`
- *     CustomEvent, the exact same mechanism covered end-to-end (through
- *     KanbanBoard + handleNoteSelect) by
- *     CanvasRenderer.taskclick-completion.test.ts.
+ *   - `handleTaskClick(task)` — navigates to `note_editor` with the task's
+ *     project and id (#917: it used to open the project board and dispatch a
+ *     `pane-select-note` event). The same loader above then reads the note, so
+ *     the task path has no hand-built meta either.
  *
  * Per the item-15 scope audit, both were traced and found ALREADY SAFE — no
  * hand-built meta object exists on this path. This file pins that finding as
- * a regression guard. Updated for #2874 item F's navigation-target change
- * (notes_browser -> kanban) without touching the underlying item-15 finding
- * this file was written to pin.
+ * a regression guard. Updated for #917's navigation-target change (the task
+ * click now goes to the note on the Desk) without touching the underlying
+ * item-15 finding this file was written to pin.
  *
  * Source-text-extraction / regex assertions, matching the house pattern for
  * this very large (1000+ line), heavily Tauri/store-dependent component
@@ -71,14 +69,14 @@ describe('CanvasRenderer search results — note click preserves sheet identity 
     expect(body).not.toMatch(/meta:\s*\{/);
   });
 
-  it('handleTaskClick dispatches the same pane-select-note CustomEvent mechanism covered end-to-end by CanvasRenderer.taskclick-completion.test.ts', () => {
-    const fnMatch = CANVAS_RENDERER_SOURCE.match(/async function handleTaskClick\(task: Task\) \{[\s\S]*?\n  \}/);
+  it('handleTaskClick goes to note_editor with the task\'s project and id, so the loader above is the one place a clicked task\'s identity is read (#917)', () => {
+    const fnMatch = CANVAS_RENDERER_SOURCE.match(/(?:async )?function handleTaskClick\(task: Task\) \{[\s\S]*?\n  \}/);
     expect(fnMatch).toBeTruthy();
     const body = fnMatch![0];
-    // #2874 item F: the destination is now the project board (view: 'kanban'
-    // with the task's card open), not the notes browser.
-    expect(body).toMatch(/view:\s*'kanban'/);
-    expect(body).not.toMatch(/view:\s*'notes_browser'/);
-    expect(body).toMatch(/dispatchEvent\(new CustomEvent\('pane-select-note',\s*\{\s*detail:\s*\{\s*noteId:\s*task\.id\s*\}\s*\}\)\)/);
+    expect(body).toMatch(/view:\s*'note_editor'/);
+    expect(body).toMatch(/projectId:\s*task\.project_id/);
+    expect(body).toMatch(/noteId:\s*task\.id/);
+    expect(body).not.toMatch(/view:\s*'kanban'/);
+    expect(body).not.toMatch(/pane-select-note/);
   });
 });
