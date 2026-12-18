@@ -15,7 +15,6 @@
     activeNote,
     darkMode,
     sidebarCollapsed,
-    activeView,
     activeProject,
     activeFolder,
     activeProjectTab,
@@ -29,6 +28,7 @@
   } from '$lib/stores/app';
   import { canvasState } from '$lib/stores/canvas';
   import { navigateTo } from '$lib/services/navigation';
+  import { openNoteFromSwitcher } from '$lib/utils/quickSwitcherOpen';
   import { goToJobSessionBackTarget } from '$lib/services/jobSessionBack';
   import { deriveResponsiveState } from '$lib/utils/responsiveLayout';
   import * as api from '$lib/api';
@@ -358,29 +358,10 @@
   // built navigation ever called it, so showTaskEditModal could never
   // become true and TaskEditModal could never render.
 
+  // #918: one direct navigation to the note on the Desk. No project lookup, no
+  // timer, no event: see openNoteFromSwitcher.
   async function handleQuickSwitcherSelect(note: NoteMeta) {
-    try {
-      // Navigate to the project (try id first, then name from search results)
-      const projectId = note.project_id || (note as any).projectId || '';
-      const projectName = note.notebook || (note as any).project_name || '';
-      const project = (projectId && $projects.find(p => p.id === projectId)) || $projects.find(p => p.name === projectName);
-      if (project) {
-        $activeProject = project;
-        $activeView = 'notes';
-        navigateTo({
-          view: 'notes_browser',
-          projectId: project.id,
-          noteId: note.id || note.slug
-        });
-        
-        // After NotesBrowser loads, select the specific note
-        setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('pane-select-note', { detail: { noteId: note.id || note.slug } }));
-        }, 500);
-      }
-    } catch (e) {
-      console.error('Failed to navigate to note:', e);
-    }
+    await openNoteFromSwitcher(note);
   }
 
   async function handleTemplateSelect(templateId: string) {

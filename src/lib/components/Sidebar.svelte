@@ -909,6 +909,7 @@
     project={contextMenuProject}
     position={contextMenuPosition}
     onClose={handleCloseContextMenu}
+    onOpen={selectProject}
     onNewCategory={openCategoryModal}
     onDelete={handleDeleteProject}
   />

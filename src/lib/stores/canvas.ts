@@ -25,7 +25,7 @@ export type CanvasViewType =
   // | 'dashboard' // REMOVED #3044 item 5 — zero real call sites anywhere
   // (user or agent), same basis as 'task_list' above. Its inline render
   // branch in CanvasRenderer.svelte is deleted in the same commit.
-  | 'notes_browser'  // Unified note browsing (project or folder scope)
+  | 'notes_browser'  // OLD folder view: nothing opens it since #918 (not in RENDERED_CANVAS_VIEWS or USER_REACHABLE_VIEWS); #920 removes this member
   // | 'folder_detail'  // REMOVED v10.13.0 - replaced by notes_browser
   | 'trash'          // Trash view
   | 'tag'            // Tag filter view
@@ -44,6 +44,11 @@ export type CanvasViewType =
  * treats any `view` string NOT in this list as unrecognized and surfaces a
  * visible error instead of silently doing nothing (#3036 PR2 item 4).
  *
+ * #918: `notes_browser` (the old folder view) is no longer here: nothing a
+ * user or the agent can do opens it, so a stray payload naming it is a visible
+ * error, not a drawn folder view. `CanvasRenderer.svelte` still has its render
+ * branch until #920 deletes the view.
+ *
  * #3044 item 5: `task_list` and `dashboard` used to also be here —
  * CanvasRenderer.svelte COULD draw both, but #3043 had already found
  * neither had a real user control, and this PR's own re-run of the
@@ -55,7 +60,6 @@ export type CanvasViewType =
 export const RENDERED_CANVAS_VIEWS = [
   'home',
   'project_list',
-  'notes_browser',
   'note_editor',
   'all_tasks',
   'trash',
@@ -91,7 +95,6 @@ export const RENDERED_CANVAS_VIEWS = [
 export const USER_REACHABLE_VIEWS = [
   'home',
   'project_list',
-  'notes_browser',
   'note_editor',
   'all_tasks',
   'trash',
@@ -157,7 +160,6 @@ export interface CanvasState {
     noteTitle?: string;
     taskId?: string;
     searchQuery?: string;
-    projectFilter?: string[];  // Filter project list to these names
     tagName?: string;          // Tag name for tag view
   };
 }
