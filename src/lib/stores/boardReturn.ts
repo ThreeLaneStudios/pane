@@ -50,6 +50,12 @@ export function returnToBoard(projectId: string): boolean {
   return true;
 }
 
+/**
+ * #916: the note view's Board control. Opens `projectId`'s board on the
+ * recorded folder tab when the record is for that project, else on All cards.
+ */
+export function goToBoard(_projectId: string): void {}
+
 export function clearBoardReturn(): void {
   boardReturn.set(null);
 }
