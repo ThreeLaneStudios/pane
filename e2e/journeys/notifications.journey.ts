@@ -139,17 +139,23 @@ const steps: JourneyStep[] = [
   {
     name: 'open-the-task',
     title: `Open the task.`,
-    caption: `Click the task's card. Its details open beside the board — including a “Due date” field, currently empty.`,
+    caption: `Click the task's card. It opens full size on the Desk, with a Board button to go back — including a “Due date” field, currently empty.`,
     action: async (tauriPage) => {
       // `Card.svelte`'s own root is `role="button"`, a real click target,
-      // no hover involved — clicking it calls `handleNoteSelectById`,
-      // which sets `$activeNote`, mounting `.kanban-editor-panel`.
+      // no hover involved — clicking it calls `handleNoteSelectById`, which
+      // writes the board return record and navigates to `note_editor`
+      // (#917): the note fills the Desk, no side panel beside the board.
       await tauriPage.getByText(SEEDED_TASK_TITLE, { exact: false }).click();
       await tauriPage.waitForSelector('.pill.due', 10000);
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('[data-testid="note-title-input"]')).toBe(true);
       expect(await tauriPage.inputValue('[data-testid="note-title-input"]')).toBe(SEEDED_TASK_TITLE);
+      // #917: the note fills the Desk. The board is gone and the note's Board
+      // button is there (a class selector: it is the one Board button on the
+      // note view, and a text match would hit the first "Board" in DOM order).
+      expect(await tauriPage.isVisible('[data-testid="kanban-board"]')).toBe(false);
+      expect(await tauriPage.isVisible('.desk-note__board')).toBe(true);
       // The seed's own real starting state — no due date set yet (Matt's
       // ruling 2: due_date is UNSET at seed time, never raw SQL).
       expect(await tauriPage.getByText('No due date', { exact: true }).isVisible()).toBe(true);
