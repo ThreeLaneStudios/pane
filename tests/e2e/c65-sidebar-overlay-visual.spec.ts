@@ -1371,3 +1371,332 @@ for (const width of [900, 1000, 1400]) {
     console.log(`#912 ${width}: chat ${chat.x.toFixed(0)}..${(chat.x + chat.width).toFixed(0)}, tab menu centre ${(menuBox.x + menuBox.width / 2).toFixed(0)}, More list ${listBox.x.toFixed(0)}..${(listBox.x + listBox.width).toFixed(0)}`);
   });
 }
+
+/**
+ * #916 (part of #799): a note or sheet fills the Desk, with the Board button.
+ * Real engine, measured boxes, no screenshots. These are not sidebar tests:
+ * the topmost proofs use `document.elementFromPoint` on purpose, as the #912
+ * and #914 tests above do, to prove a popover is painted above the chat panel.
+ *
+ * - The header: Board is inside the header and never overlaps the names; a
+ *   60-character project name is cut with an ellipsis. At the window minimum
+ *   (900) with a wide saved chat, and with the note's box narrowed by CSS.
+ * - Topmost over the open chat: each popover is opened from its own trigger,
+ *   then the open chat is moved over it by CSS (`transform` on the chat, which
+ *   changes no layout), and the popover's centre must be inside the chat's
+ *   box and return the popover. Plus the "Moved to Trash" message.
+ */
+const DESK_NOTE_ID = 'note_desk';
+const DESK_LONG_NAME = 'Quarterly planning and launch review for the whole team'.padEnd(60, 'x');
+
+function deskRows(projectName: string) {
+  const stamp = new Date().toISOString();
+  const project = {
+    id: BOARD_PROJECT_ID, name: projectName, category: 'Work', is_favorite: true, parent_id: null,
+    sort_order: 0, default_folder_id: 'fld_0', created_at: stamp, updated_at: stamp,
+  };
+  const folders = ['Design', 'Launch'].map((name, i) => ({
+    id: `fld_${i}`, name, parent_id: BOARD_PROJECT_ID, sort_order: i, is_system: false, created_at: stamp, updated_at: stamp,
+  }));
+  return { project, folders, all: [project, ...folders] };
+}
+
+/** Opens a note on the Desk through the real `navigateTo`, with the chat open and its width saved first. */
+async function openDeskNote(
+  page: import('@playwright/test').Page,
+  size: { width: number; height: number },
+  opts: { projectName?: string; chatWidth?: number; noteType?: string } = {},
+) {
+  const rows = deskRows(opts.projectName ?? 'Website Redesign');
+  if (opts.chatWidth) {
+    await page.addInitScript((w) => localStorage.setItem('pane-chat-width', String(w)), opts.chatWidth);
+  }
+  await page.setViewportSize(size);
+  await setupHomeView(page, { projects: rows.all });
+  await page.evaluate(async (data) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = new Date().toISOString();
+    const meta = {
+      id: data.noteId, slug: data.noteId, title: 'Launch checklist', project_id: data.projectId, folder_id: 'fld_0',
+      note_type: data.noteType, status: 'todo', task_status: 'todo', priority: 'medium', task_priority: 'medium',
+      tags: [], created_at: stamp, updated_at: stamp,
+    };
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_note' && args?.noteId === data.noteId) return { meta, content: 'Body text' };
+      if (cmd === 'get_folders') return data.folders;
+      if (cmd === 'get_project_notes_for_kanban') return [];
+      return inner(cmd, args);
+    };
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    app.chatSidebarOpen.set(true);
+    const nav = await load('/src/lib/services/navigation.ts');
+    await nav.navigateTo({ view: 'note_editor', projectId: data.projectId, noteId: data.noteId });
+  }, { projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID, folders: rows.folders, noteType: opts.noteType ?? null });
+  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  const chat = page.locator('.app > .chat-panel');
+  await expect(chat).toBeVisible();
+  return (await chat.boundingBox())!;
+}
+
+/** Narrows the note's box so its header's content box is `contentWidth` wide. */
+async function setDeskNoteContentWidth(page: import('@playwright/test').Page, contentWidth: number | null) {
+  await page.evaluate((w) => {
+    const note = document.querySelector('[data-testid="desk-note"]') as HTMLElement;
+    const header = note.querySelector('.desk-note__header') as HTMLElement;
+    if (w === null) { note.style.width = ''; return; }
+    const cs = getComputedStyle(header);
+    const pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    note.style.width = `${w + pad}px`;
+  }, contentWidth);
+}
+
+async function deskHeaderBoxes(page: import('@playwright/test').Page) {
+  return page.locator('.desk-note__header').evaluate((header) => {
+    const r = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+    };
+    const cs = getComputedStyle(header);
+    const project = header.querySelector('.desk-note__project') as HTMLElement;
+    return {
+      header: r(header)!,
+      padLeft: parseFloat(cs.paddingLeft) || 0,
+      padRight: parseFloat(cs.paddingRight) || 0,
+      names: r(header.querySelector('.desk-note__names'))!,
+      project: r(project)!,
+      folder: r(header.querySelector('.desk-note__folder')),
+      board: r(header.querySelector('.desk-note__board'))!,
+      boardText: (header.querySelector('.desk-note__board') as HTMLElement).innerText.trim(),
+      boardCut: (() => { const b = header.querySelector('.desk-note__board') as HTMLElement; return b.scrollWidth > b.clientWidth + 1; })(),
+      projectCut: project.scrollWidth > project.clientWidth + 1,
+      projectOverflow: getComputedStyle(project).textOverflow,
+    };
+  });
+}
+type DeskHeaderBoxes = Awaited<ReturnType<typeof deskHeaderBoxes>>;
+
+function deskHeaderProblems(b: DeskHeaderBoxes): string[] {
+  const p: string[] = [];
+  const eps = 0.5;
+  if (b.board.left < b.header.left + b.padLeft - eps || b.board.right > b.header.right - b.padRight + eps) p.push('Board is outside the header');
+  if (b.board.top < b.header.top - eps || b.board.bottom > b.header.bottom + eps) p.push('Board is taller than the header');
+  if (overlaps(b.names, b.board)) p.push('the names overlap Board');
+  if (b.names.left < b.header.left + b.padLeft - eps) p.push('the names start outside the header');
+  if (b.boardText !== 'Board' || b.boardCut) p.push(`Board is not whole ("${b.boardText}")`);
+  return p;
+}
+
+test('#916 the header at the window minimum (900) with a wide saved chat: Board inside, no overlap, a 60-character name cut', async ({ page }) => {
+  const chat = await openDeskNote(page, { width: 900, height: 900 }, { projectName: DESK_LONG_NAME, chatWidth: 600 });
+  const b = await deskHeaderBoxes(page);
+  console.log(`#916 900 + chat ${chat.width.toFixed(0)}: header ${b.header.left.toFixed(0)}..${b.header.right.toFixed(0)}, names ${b.names.left.toFixed(0)}..${b.names.right.toFixed(0)}, Board ${b.board.left.toFixed(0)}..${b.board.right.toFixed(0)}, project cut ${b.projectCut}`);
+  expect(chat.width, 'the saved chat width is used').toBeGreaterThanOrEqual(600);
+  expect(deskHeaderProblems(b), JSON.stringify(b)).toEqual([]);
+  expect(b.header.right, 'the header ends before the chat').toBeLessThanOrEqual(chat.x + 0.5);
+  expect(b.projectCut, 'the 60-character name is cut').toBe(true);
+  expect(b.projectOverflow).toBe('ellipsis');
+});
+
+test('#916 the header as the note box narrows: Board stays whole and inside, the names give way, never a breakpoint', async ({ page }) => {
+  await openDeskNote(page, { width: 1400, height: 900 }, { projectName: DESK_LONG_NAME });
+  const full = await deskHeaderBoxes(page);
+  const boardWidth = full.board.width;
+  // From wide to the narrowest box that still holds Board and a sliver of name, in measured steps.
+  const steps = [900, 600, 400, 300, 220, Math.ceil(boardWidth + 40)];
+  for (const contentWidth of steps) {
+    await setDeskNoteContentWidth(page, contentWidth);
+    const b = await deskHeaderBoxes(page);
+    console.log(`#916 note box ${contentWidth}: names ${b.names.left.toFixed(0)}..${b.names.right.toFixed(0)}, Board ${b.board.left.toFixed(0)}..${b.board.right.toFixed(0)}, project cut ${b.projectCut}`);
+    expect(deskHeaderProblems(b), `${contentWidth}px: ${JSON.stringify(b)}`).toEqual([]);
+    expect(Math.abs(b.board.width - boardWidth), `${contentWidth}px: Board keeps its width`).toBeLessThanOrEqual(0.5);
+    if (b.projectCut) expect(b.projectOverflow, `${contentWidth}px: a cut name ends in an ellipsis`).toBe('ellipsis');
+    // Measured, not assumed: the name is cut exactly when its own text is wider than the room left.
+    if (contentWidth <= 400) expect(b.projectCut, `${contentWidth}px: the long name is cut`).toBe(true);
+  }
+});
+
+/**
+ * Moves the open chat panel left by CSS (`transform`, which changes no layout)
+ * until its left edge is `into` px left of the popover's centre, so the chat
+ * covers that part of the note. Nothing in the note moves or scrolls.
+ */
+async function coverWithChat(page: import('@playwright/test').Page, popover: import('@playwright/test').Locator, into = 40) {
+  await popover.evaluate((el, into) => {
+    const chat = document.querySelector('.app > .chat-panel') as HTMLElement;
+    chat.style.transform = '';
+    const c = chat.getBoundingClientRect();
+    const b = el.getBoundingClientRect();
+    chat.style.transform = `translateX(${b.left + b.width / 2 - into - c.left}px)`;
+  }, into);
+}
+
+async function uncoverChat(page: import('@playwright/test').Page) {
+  await page.evaluate(() => { (document.querySelector('.app > .chat-panel') as HTMLElement).style.transform = ''; });
+}
+
+async function topmostAtCentre(locator: import('@playwright/test').Locator) {
+  return locator.evaluate((el) => {
+    const b = el.getBoundingClientRect();
+    const x = b.left + b.width / 2;
+    const y = b.top + Math.min(b.height / 2, 40);
+    const hit = document.elementFromPoint(x, y);
+    const chat = (document.querySelector('.app > .chat-panel') as HTMLElement).getBoundingClientRect();
+    return {
+      ok: !!hit && el.contains(hit),
+      overChat: x >= chat.left && x <= chat.right && y >= chat.top && y <= chat.bottom,
+      x: Math.round(x), y: Math.round(y), hit: hit ? `${hit.tagName}.${hit.className}` : null,
+      z: getComputedStyle(el).zIndex,
+    };
+  });
+}
+
+for (const width of [900, 1400]) {
+  test(`#916 the note's Folder, status, priority, and date menus, the save-as-template dialog, and the wiki-link list are topmost over the open chat (${width}px)`, async ({ page }) => {
+    await openDeskNote(page, { width, height: 900 }, { chatWidth: width === 900 ? 600 : 420 });
+    const pills = '[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill';
+    const cases: Array<{ name: string; trigger: string; popover: string }> = [
+      { name: 'Folder picker', trigger: `${pills}.folder-pill`, popover: '.folder-picker-dropdown' },
+      { name: 'status dropdown', trigger: `[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper:nth-child(2) > button.pill`, popover: '.pill-dropdown' },
+      { name: 'priority dropdown', trigger: `[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper:nth-child(3) > button.pill`, popover: '.pill-dropdown' },
+      { name: 'date picker', trigger: `${pills}.due`, popover: '.pill-date-picker' },
+    ];
+    for (const c of cases) {
+      // At 900 some triggers already sit under the chat, so each is clicked in place.
+      await page.locator(c.trigger).evaluate((el) => (el as HTMLElement).click());
+      const pop = page.locator(c.popover).first();
+      await expect(pop, c.name).toBeVisible();
+      await coverWithChat(page, pop);
+      const hit = await topmostAtCentre(pop);
+      console.log(`#916 ${width} ${c.name}: ${JSON.stringify(hit)}`);
+      expect(hit.overChat, `${c.name}: its centre is inside the chat's box`).toBe(true);
+      expect(hit.ok, `${c.name} is the topmost thing at its centre over the chat: ${JSON.stringify(hit)}`).toBe(true);
+      await uncoverChat(page);
+      await page.evaluate(() => document.body.click());
+      await expect(page.locator(c.popover)).toHaveCount(0);
+    }
+
+    // The wiki-link list: typed in the note, then covered by the chat.
+    await page.locator('[data-testid="desk-note"] .ProseMirror').evaluate((el) => {
+      (el as HTMLElement).focus();
+      const sel = window.getSelection()!;
+      sel.selectAllChildren(el);
+      sel.collapseToEnd();
+    });
+    await page.keyboard.type(' [[Zq');
+    const wiki = page.locator('body > .wiki-link-autocomplete');
+    await expect(wiki).toBeVisible();
+    await coverWithChat(page, wiki);
+    const wikiHit = await topmostAtCentre(wiki);
+    console.log(`#916 ${width} wiki-link list: ${JSON.stringify(wikiHit)}`);
+    expect(wikiHit.overChat, 'the wiki-link list centre is inside the chat\'s box').toBe(true);
+    expect(wikiHit.ok, `the wiki-link list is the topmost thing at its centre: ${JSON.stringify(wikiHit)}`).toBe(true);
+    await uncoverChat(page);
+    await page.keyboard.press('Escape');
+    await expect(wiki).toHaveCount(0);
+
+    // The template menu ("more"), covered by the chat the same way.
+    await page.locator('[data-testid="desk-note"] .tpl-more-btn').evaluate((el) => (el as HTMLElement).click());
+    const menu = page.locator('[data-testid="desk-note"] .tpl-menu');
+    await expect(menu).toBeVisible();
+    await coverWithChat(page, menu);
+    const menuHit = await topmostAtCentre(menu);
+    console.log(`#916 ${width} template menu: ${JSON.stringify(menuHit)}`);
+    expect(menuHit.overChat, 'the template menu centre is inside the chat\'s box').toBe(true);
+    expect(menuHit.ok, `the template menu is the topmost thing at its centre: ${JSON.stringify(menuHit)}`).toBe(true);
+    await uncoverChat(page);
+
+    // The save-as-template dialog and its scrim: fixed, centred in the window, over the chat.
+    await menu.getByRole('menuitem', { name: /Save as template/ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Save as template' });
+    await expect(dialog).toBeVisible();
+    const chat = (await page.locator('.app > .chat-panel').boundingBox())!;
+    const scrimOverChat = await page.evaluate((pt) => !!document.elementFromPoint(pt.x, pt.y)?.closest('.tpl-scrim'), { x: chat.x + chat.width - 20, y: chat.y + chat.height - 20 });
+    expect(scrimOverChat, 'the dialog\'s scrim covers the chat').toBe(true);
+    await coverWithChat(page, dialog);
+    const dialogHit = await topmostAtCentre(dialog);
+    console.log(`#916 ${width} save-as-template dialog: ${JSON.stringify(dialogHit)}`);
+    expect(dialogHit.overChat, 'the dialog centre is inside the chat\'s box').toBe(true);
+    expect(dialogHit.ok, `the dialog is the topmost thing at its centre: ${JSON.stringify(dialogHit)}`).toBe(true);
+  });
+}
+
+/**
+ * #916 amendment 2: "Moved to Trash" is a small message in the bottom right
+ * corner of the Desk. Every number is measured: the Desk's box, the chat's
+ * box (found by measurement, never assumed to be on one side), the message's
+ * computed inset and max-width, and the computed values of the app variables.
+ */
+for (const cfg of [{ width: 900, chatWidth: 600 }, { width: 1400, chatWidth: 420 }]) {
+  test(`#916 "Moved to Trash" is a small neutral box in the Desk's bottom right corner, off the chat, topmost, and the note is closed (${cfg.width}px, chat ${cfg.chatWidth})`, async ({ page }) => {
+    await openDeskNote(page, { width: cfg.width, height: 900 }, { chatWidth: cfg.chatWidth });
+    await page.evaluate(async (id) => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      const ev = await load('/src/lib/refreshEvent.ts');
+      ev.dispatchDataChanged(id, ev.ENTITY_NOTE, ev.REASON_DELETED);
+    }, DESK_NOTE_ID);
+    await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+    const notice = page.locator('.desk-notice');
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveAttribute('role', 'status');
+    await expect(notice).toContainText('Moved to Trash');
+    await expect(page.locator('[data-testid="desk-note"]')).toHaveCount(0);
+    // Measure at rest: wait for the short fade-in to finish (its own `finished` promise, not a sleep).
+    await notice.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)).then(() => undefined));
+    const hit = await topmostAtCentre(notice);
+    expect(hit.ok, `the message is the topmost thing at its centre: ${JSON.stringify(hit)}`).toBe(true);
+
+    const m = await page.evaluate(() => {
+      const box = (el: Element) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+      const n = document.querySelector('.desk-notice') as HTMLElement;
+      const desk = document.querySelector('.canvas-container') as HTMLElement;
+      const chat = document.querySelector('.app > .chat-panel') as HTMLElement;
+      const cs = getComputedStyle(n);
+      const probe = document.createElement('div');
+      probe.style.cssText = 'position:absolute;visibility:hidden;background:var(--surface-2);border:1px solid var(--border-strong)';
+      document.documentElement.appendChild(probe);
+      const pcs = getComputedStyle(probe);
+      const vars = { background: pcs.backgroundColor, border: pcs.borderTopColor };
+      probe.remove();
+      // The computed max-width can be a min() expression: resolve it in the Desk's own box.
+      const mw = document.createElement('div');
+      mw.style.cssText = `position:absolute;visibility:hidden;width:10000px;box-sizing:border-box;max-width:${cs.maxWidth}`;
+      desk.appendChild(mw);
+      const maxWidthPx = mw.getBoundingClientRect().width;
+      mw.remove();
+      const rgb = (c: string) => (c.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
+      return {
+        n: box(n), desk: box(desk), chat: box(chat),
+        right: parseFloat(cs.right), bottom: parseFloat(cs.bottom), position: cs.position,
+        maxWidth: maxWidthPx, background: cs.backgroundColor, border: cs.borderTopColor,
+        vars, bgRgb: rgb(cs.backgroundColor), borderRgb: rgb(cs.borderTopColor),
+      };
+    });
+    const eps = 0.5;
+    const chatOnRight = m.chat.left > (m.desk.left + m.desk.right) / 2;
+    console.log(`#916 Moved to Trash ${cfg.width}: desk ${m.desk.left.toFixed(0)}..${m.desk.right.toFixed(0)} x ${m.desk.top.toFixed(0)}..${m.desk.bottom.toFixed(0)}; chat ${m.chat.left.toFixed(0)}..${m.chat.right.toFixed(0)} (${chatOnRight ? 'right' : 'left'}); notice ${m.n.left.toFixed(0)}..${m.n.right.toFixed(0)} x ${m.n.top.toFixed(0)}..${m.n.bottom.toFixed(0)} (${m.n.width.toFixed(0)}x${m.n.height.toFixed(0)}), inset right ${m.right} bottom ${m.bottom}, max-width ${m.maxWidth}, bg ${m.background}, border ${m.border}`);
+    // 1. inside the Desk's box, all four edges
+    expect(m.n.left, 'left edge inside the Desk').toBeGreaterThanOrEqual(m.desk.left - eps);
+    expect(m.n.right, 'right edge inside the Desk').toBeLessThanOrEqual(m.desk.right + eps);
+    expect(m.n.top, 'top edge inside the Desk').toBeGreaterThanOrEqual(m.desk.top - eps);
+    expect(m.n.bottom, 'bottom edge inside the Desk').toBeLessThanOrEqual(m.desk.bottom + eps);
+    // 2. off the chat's box, whichever side the chat is on
+    const overlap = m.n.left < m.chat.right && m.n.right > m.chat.left && m.n.top < m.chat.bottom && m.n.bottom > m.chat.top;
+    expect(overlap, 'the message does not overlap the chat').toBe(false);
+    // 4. not full width, and its right edge sits the CSS inset from the Desk's right edge
+    expect(m.position, 'absolute inside the Desk, never fixed').toBe('absolute');
+    expect(m.n.width, 'narrower than the Desk').toBeLessThan(m.desk.width - eps);
+    expect(m.n.width, 'no wider than its max-width').toBeLessThanOrEqual(m.maxWidth + eps);
+    expect(m.right, 'a real inset from the right').toBeGreaterThan(0);
+    expect(Math.abs((m.desk.right - m.n.right) - m.right), 'right edge is the computed inset from the Desk right edge').toBeLessThanOrEqual(eps);
+    expect(Math.abs((m.desk.bottom - m.n.bottom) - m.bottom), 'bottom edge is the computed inset from the Desk bottom').toBeLessThanOrEqual(eps);
+    // 5. the lower half of the Desk
+    expect(m.desk.bottom - m.n.bottom, 'nearer the Desk bottom than its top').toBeLessThan(m.n.top - m.desk.top);
+    // 6. neutral: the app variables' computed values, not teal or red
+    expect(m.background).toBe(m.vars.background);
+    expect(m.border).toBe(m.vars.border);
+    for (const c of [m.bgRgb, m.borderRgb]) expect(Math.max(...c) - Math.min(...c), `neutral, not teal or red: ${c}`).toBeLessThanOrEqual(16);
+  });
+}

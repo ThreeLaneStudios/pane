@@ -8,6 +8,10 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A note or sheet opened from a link, a notification, or Due Today now fills the Desk, with a Board button back to the project's board. (#916)
+- A note moved to Trash while it is open closes to its board and says so. (#916)
+- The Folder, status, priority, and due-date menus on a note now open above the chat. (#916)
+- internal: `goToBoard` opens a project's board on the folder tab the user left, else All cards, through the one board opener `returnToBoard` shares. (#916)
 - Ask the agent to open a project's folder and the board opens on that folder's tab. If the folder is not one of the project's tabs, the agent says so and lists the ones that are. (#1104)
 - Folders no longer appear in the left menu, which now lists categories and projects only. Add, rename, and delete folders from the tabs on a project's board. (#912)
 - Every project's board now always shows its folder tabs, with a + at the end to add a folder. Right-click a folder tab, or press the Menu key or Shift+F10 on it, to rename or delete it; deleting a folder moves its cards to the project's default folder. (#912)
