@@ -40,6 +40,7 @@ import * as api from '$lib/api';
 import * as noteService from './noteService';
 import { activeProject, activeNote } from '$lib/stores/app';
 import { canvasState } from '$lib/stores/canvas';
+import { boardReturn, rememberBoardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
 import type { Project, NoteMeta } from '$lib/types';
 
 // vitest-setup.ts replaces `globalThis.window` with a plain mock object
@@ -212,5 +213,52 @@ describe('RED-ON-REVERT guard — #3044 ruling: default_folder_id, never a folde
     // The one correct source of the folder id — proves it's actually used,
     // not just absent-by-coincidence.
     expect(body).toMatch(/default_folder_id/);
+  });
+});
+
+// #1114: Cmd+N on an open note ends the board trip, so "Board" opens on All
+// cards, where the new note is. One line in createNewNote's success sequence.
+describe('noteService.createNewNote() clears the board record (#1114)', () => {
+  beforeEach(() => { clearBoardReturn(); });
+  afterEach(() => { clearBoardReturn(); });
+
+  it('22: createNewNote clears the board record', async () => {
+    activeProject.set(PROJECT);
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: PROJECT.id, noteId: 'open-note' } } as any);
+    rememberBoardReturn(PROJECT.id, 'folder-alpha');
+    expect(get(boardReturn)).not.toBeNull();
+
+    await noteService.createNewNote();
+
+    expect(get(boardReturn)).toBeNull();
+    expect(get(canvasState).view, 'the new note is open').toBe('note_editor');
+    expect(get(canvasState).context.noteId).toBe(NEW_NOTE_ID);
+  });
+
+  it('23: PIN: a failed create leaves the record (the trip is still the user\'s)', async () => {
+    activeProject.set(PROJECT);
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: PROJECT.id, noteId: 'open-note' } } as any);
+    vi.spyOn(api, 'createNoteInProject').mockRejectedValue(new Error('disk full'));
+    rememberBoardReturn(PROJECT.id, 'folder-alpha');
+
+    await expect(noteService.createNewNote()).rejects.toThrow('disk full');
+
+    expect(get(boardReturn)).toEqual({ projectId: PROJECT.id, folderId: 'folder-alpha' });
+  });
+
+  it('24: a record for another project is cleared too', async () => {
+    activeProject.set(PROJECT);
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'other-project', noteId: 'open-note' } } as any);
+    rememberBoardReturn('other-project', 'folder-x');
+
+    await noteService.createNewNote();
+
+    expect(get(boardReturn)).toBeNull();
+  });
+
+  it('PIN: with no project open nothing is created and the record is left alone', async () => {
+    rememberBoardReturn('other-project', 'folder-x');
+    await noteService.createNewNote();
+    expect(get(boardReturn)).toEqual({ projectId: 'other-project', folderId: 'folder-x' });
   });
 });

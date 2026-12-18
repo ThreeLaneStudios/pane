@@ -33,6 +33,7 @@ import * as api from '$lib/api';
 import * as navigation from '$lib/services/navigation';
 import { canvasState } from '$lib/stores/canvas';
 import { boardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
+import { deskNotice, clearDeskNotice } from '$lib/stores/deskNotice';
 import { activeProject, projects, activeNote } from '$lib/stores/app';
 import type { NoteMeta, Task, Project } from '$lib/types';
 
@@ -122,6 +123,7 @@ beforeEach(() => {
   activeProject.set(null);
   projects.set([makeProject()]);
   activeNote.set(null);
+  clearDeskNotice();
 
   vi.spyOn(api, 'listProjects').mockResolvedValue([makeProject()]);
   vi.spyOn(api, 'searchNotes').mockResolvedValue([]);
@@ -174,15 +176,6 @@ describe('CanvasRenderer.handleTaskClick (#917): opens the note on the Desk', ()
     expect(get(boardReturn)).toBeNull();
   });
 
-  it('PIN: a task with no project does nothing', async () => {
-    vi.spyOn(api, 'listTasks').mockResolvedValue([{ ...makeSearchResultTask(), project_id: undefined } as any]);
-    const navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({} as any);
-    render(CanvasRenderer, { props: {} });
-    await fireEvent.click(await screen.findByText('Slow-Load Task Note'));
-    for (let i = 0; i < 20; i++) await Promise.resolve();
-    expect(navSpy).not.toHaveBeenCalled();
-  });
-
   it('handleTaskClick no longer targets the board, dispatches no event, and uses no timer or tick (source scan)', () => {
     const COMPONENT_PATH = resolve(__dirname, 'CanvasRenderer.svelte');
     const src = readFileSync(COMPONENT_PATH, 'utf-8');
@@ -197,5 +190,99 @@ describe('CanvasRenderer.handleTaskClick (#917): opens the note on the Desk', ()
     expect(fnBody).not.toMatch(/view:\s*'kanban'/);
     expect(fnBody).not.toMatch(/view:\s*'notes_browser'/);
     expect(fnBody).toMatch(/view:\s*'note_editor'/);
+  });
+});
+
+// #1123 (from the audit of PR #1122): a failed open of a search-result task is
+// caught, logged, and said on the Desk. It is not the note view's "could not be
+// opened" state: the navigation can reject after the view has moved.
+describe('CanvasRenderer.handleTaskClick (#1123): a failed open is caught and shown', () => {
+  const MESSAGE = 'This task could not be opened.';
+  const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+
+  it('26: a task click whose open rejects is caught and logged, with no unhandled rejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const failure = new Error('navigation failed');
+    vi.spyOn(navigation, 'navigateTo').mockRejectedValue(failure);
+    render(CanvasRenderer, { props: {} });
+    await fireEvent.click(await screen.findByText('Slow-Load Task Note'));
+    await settle();
+    process.off('unhandledRejection', onUnhandled);
+    expect(errorSpy.mock.calls.some((call) => call.includes(failure)), 'the failure is logged').toBe(true);
+    expect(unhandled).toEqual([]);
+  });
+
+  it('27: the Desk shows "This task could not be opened." on the search results, and it goes when the view changes', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(navigation, 'navigateTo').mockRejectedValue(new Error('navigation failed'));
+    render(CanvasRenderer, { props: {} });
+    await fireEvent.click(await screen.findByText('Slow-Load Task Note'));
+    await vi.waitFor(() => expect(document.querySelector('.desk-notice'), 'the notice is shown').not.toBeNull());
+    expect(document.querySelector('.desk-notice')!.textContent).toContain(MESSAGE);
+    expect(get(deskNotice)).toEqual({ message: MESSAGE, view: 'search_results' });
+    expect(MESSAGE).not.toMatch(/claude|gpt|openai|anthropic|agent|assistant/i);
+
+    canvasState.set({ view: 'welcome', data: {}, context: {} } as any);
+    await vi.waitFor(() => expect(document.querySelector('.desk-notice')).toBeNull());
+    expect(get(deskNotice)).toBeNull();
+  });
+
+  it('28: a task with no project shows the same notice, logs, and calls no navigation', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(api, 'listTasks').mockResolvedValue([{ ...makeSearchResultTask(), project_id: undefined } as any]);
+    const navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({} as any);
+    render(CanvasRenderer, { props: {} });
+    await fireEvent.click(await screen.findByText('Slow-Load Task Note'));
+    await vi.waitFor(() => expect(document.querySelector('.desk-notice'), 'the notice is shown').not.toBeNull());
+    expect(document.querySelector('.desk-notice')!.textContent).toContain(MESSAGE);
+    expect(navSpy).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalled();
+  });
+
+  it('29: PIN: a rejection after the Desk is already on that task\'s note shows no notice', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(navigation, 'navigateTo').mockImplementation((async () => {
+      canvasState.set({ view: 'note_editor', data: {}, context: { projectId: PROJECT_ID, noteId: TASK_NOTE_ID } } as any);
+      throw new Error('a step after the view moved failed');
+    }) as any);
+    render(CanvasRenderer, { props: {} });
+    await fireEvent.click(await screen.findByText('Slow-Load Task Note'));
+    await settle();
+    expect(get(canvasState).view).toBe('note_editor');
+    expect(get(deskNotice), 'the note view shows the note or its own failed state, so nothing is silent').toBeNull();
+    // Paired positive: a rejection that leaves the Desk elsewhere does show it (test 27).
+  });
+
+  it('29b: a rejection after the Desk moved to a DIFFERENT note still shows the notice', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(navigation, 'navigateTo').mockImplementation((async () => {
+      canvasState.set({ view: 'note_editor', data: {}, context: { projectId: PROJECT_ID, noteId: 'another-note' } } as any);
+      throw new Error('failed');
+    }) as any);
+    render(CanvasRenderer, { props: {} });
+    await fireEvent.click(await screen.findByText('Slow-Load Task Note'));
+    await vi.waitFor(() => expect(get(deskNotice)).toEqual({ message: MESSAGE, view: 'note_editor' }));
+  });
+
+  it('30: PIN: the success path still calls navigateTo with the same object and shows no notice', async () => {
+    const navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({} as any);
+    render(CanvasRenderer, { props: {} });
+    await fireEvent.click(await screen.findByText('Slow-Load Task Note'));
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    expect(navSpy.mock.calls[0][0]).toEqual({ view: 'note_editor', projectId: PROJECT_ID, noteId: TASK_NOTE_ID });
+    await settle();
+    expect(get(deskNotice)).toBeNull();
+  });
+
+  it('the failure path adds no timer (source scan)', () => {
+    const src = readFileSync(resolve(__dirname, 'CanvasRenderer.svelte'), 'utf-8');
+    const fnStart = src.indexOf('function handleTaskClick');
+    const fnEnd = src.indexOf('\n  }\n', fnStart);
+    const body = src.slice(fnStart, fnEnd).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    expect(body).toContain('catch');
+    expect(body).not.toMatch(/setTimeout|setInterval|requestAnimationFrame|retry|tick\(/);
   });
 });

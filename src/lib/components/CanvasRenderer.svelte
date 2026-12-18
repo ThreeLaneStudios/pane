@@ -14,7 +14,7 @@
   import ProjectsView from './ProjectsView.svelte';
   import NotesBrowser from './NotesBrowser.svelte';
   import DeskNote from './DeskNote.svelte';
-  import { deskNotice, clearDeskNotice, keepDeskNoticeOnlyOn } from '$lib/stores/deskNotice';
+  import { deskNotice, clearDeskNotice, keepDeskNoticeOnlyOn, showDeskNotice } from '$lib/stores/deskNotice';
   import ProjectSettings from './ProjectSettings.svelte';
   
   import Trash from './Trash.svelte';
@@ -42,6 +42,19 @@
   let currentCanvasState = $derived($canvasState);
   let previousState: any = null;
   
+  // #1123: the Desk is one scroll box that outlives every page in it. Arriving on a settings
+  // page for a different project (or the new-project form, or leaving and coming back) shows it
+  // from the top. The same project's page keeps its place. Runs after the page is drawn.
+  let deskEl: HTMLElement | undefined = $state();
+  let settingsPageKey: string | null = null;
+  $effect(() => {
+    const key = currentCanvasState.view === 'project_config' ? (currentCanvasState.context.projectId ?? '') : null;
+    untrack(() => {
+      if (key !== null && key !== settingsPageKey && deskEl) deskEl.scrollTop = 0;
+      settingsPageKey = key;
+    });
+  });
+
   // Track navigation history
   $effect(() => {
     const current = currentCanvasState;
@@ -390,16 +403,28 @@
     sendChatMessage(`Open note "${note.title}"`);
   }
 
-  function handleTaskClick(task: Task) {
+  async function handleTaskClick(task: Task) {
     // #917: a task clicked in the search results opens its note on the Desk,
     // like a note result. There is no board panel to wait for, so no event, no
     // return record, and no timer.
-    if (task.project_id) {
-      navigateTo({
+    // #1123: a failed open is caught, logged, and said on the Desk. It is a
+    // notice, not the note view's failed state: the navigation can reject after
+    // the view has moved, and the note may load fine.
+    try {
+      if (!task.project_id) throw new Error('the task has no project');
+      await navigateTo({
         view: 'note_editor',
         projectId: task.project_id,
         noteId: task.id
       });
+    } catch (e) {
+      console.error('[CANVAS] Failed to open the task:', task.id, e);
+      const now = get(canvasState);
+      // If the Desk is already on this task's note, the note view shows the note
+      // or its own failed state, so nothing is silent.
+      if (now.view !== 'note_editor' || now.context.noteId !== task.id) {
+        showDeskNotice('This task could not be opened.', now.view);
+      }
     }
   }
 
@@ -471,8 +496,8 @@
     </div>
   {/if}
 
-  <div class="canvas-content">
-    {#if isLoading && currentCanvasState.view !== 'all_tasks' && currentCanvasState.view !== 'trash' && currentCanvasState.view !== 'notes_browser' && currentCanvasState.view !== 'note_editor'}
+  <div class="canvas-content" bind:this={deskEl}>
+    {#if isLoading && currentCanvasState.view !== 'all_tasks' && currentCanvasState.view !== 'trash' && currentCanvasState.view !== 'notes_browser' && currentCanvasState.view !== 'note_editor' && currentCanvasState.view !== 'project_config'}
       <div class="loading-state">
         <div class="loading-spinner"></div>
         <span>Loading...</span>
@@ -545,7 +570,12 @@
       <Settings />
     
     {:else if currentCanvasState.view === 'project_config'}
-      <ProjectSettings projectId={currentCanvasState.context.projectId} />
+      <!-- #1123: keyed by the project it is for. The same project is never remounted while
+           its project loads (the gear trip); a different one, or the created project after the
+           new-project form, is a new page with nothing of the old one kept. -->
+      {#key currentCanvasState.context.projectId ?? ''}
+        <ProjectSettings projectId={currentCanvasState.context.projectId} />
+      {/key}
     
     {:else if currentCanvasState.view === 'home'}
       <HomeDashboard />

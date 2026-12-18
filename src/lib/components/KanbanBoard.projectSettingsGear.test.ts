@@ -175,3 +175,16 @@ describe('#913 the gear in the board header', () => {
     expect(get(boardReturn)).toBeNull();
   });
 });
+
+describe('#1123 the gear record does not outlive a trip that was overtaken', () => {
+  it('21: the gear overtaken by Home leaves no record', async () => {
+    navSpy.mockImplementation((async () => {
+      canvasState.set({ view: 'home', data: {}, context: {} } as any);
+      return {};
+    }) as any);
+    const { container } = await mountBoard({ folderId: F.beta, folderName: 'Beta' });
+    await fireEvent.click(gearOf(container)[0]);
+    expect(navSpy).toHaveBeenCalledTimes(1);
+    expect(get(boardReturn)).toBeNull();
+  });
+});

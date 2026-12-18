@@ -199,3 +199,57 @@ describe('the board scroll (#915)', () => {
     expect(Object.keys((navigation.navigateTo as any).mock.calls[0][0]).sort()).toEqual(['folderId', 'projectId', 'view']);
   });
 });
+
+// #1123: the record never outlives its trip. One rule in the one canvasState
+// subscription (the holder's): the record is dropped as soon as the Desk shows
+// any view but the board, a note, or the project settings.
+describe('the record never outlives its trip (#1123)', () => {
+  const view = (v: string, context: Record<string, unknown> = { projectId: 'p1' }) =>
+    canvasState.set({ view: v, data: {}, context } as any);
+
+  it('17: the record is dropped when the view becomes home, all_tasks, search_results, trash, settings, or project_list, with no note view ever mounted', () => {
+    for (const away of ['home', 'all_tasks', 'search_results', 'trash', 'settings', 'project_list']) {
+      view('kanban');
+      rememberBoardReturn('p1', 'f1', SCROLL);
+      expect(get(boardReturn), `${away}: written`).not.toBeNull();
+      view(away);
+      expect(get(boardReturn), `${away}: dropped`).toBeNull();
+    }
+  });
+
+  it('18: the record is kept while the view is kanban, note_editor, or project_config', () => {
+    view('kanban');
+    rememberBoardReturn('p1', 'f1', SCROLL);
+    for (const stay of ['kanban', 'note_editor', 'project_config']) {
+      view(stay);
+      expect(get(boardReturn), `${stay}: kept`).toEqual({ projectId: 'p1', folderId: 'f1', scroll: SCROLL });
+    }
+    // A context-only change on a kept view keeps it too, and a move from one kept view to another.
+    canvasState.update((s) => ({ ...s, context: { ...s.context, noteId: 'n2' } }));
+    expect(get(boardReturn)).not.toBeNull();
+    view('note_editor', { projectId: 'p1', noteId: 'n3' });
+    view('project_config');
+    expect(get(boardReturn)).not.toBeNull();
+    // Paired positive: the same record goes the moment a view outside the three is shown.
+    view('home', {});
+    expect(get(boardReturn)).toBeNull();
+  });
+
+  it('19: a record written for an open that Home overtook leaves no record, and goToBoard then opens All cards', () => {
+    view('kanban');
+    rememberBoardReturn('p1', 'f1', SCROLL);
+    // The open's navigation was overtaken before any note view mounted.
+    view('home', {});
+    expect(get(boardReturn)).toBeNull();
+    view('note_editor', { projectId: 'p1', noteId: 'n9' });
+    goToBoard('p1');
+    expect(navigation.navigateTo).toHaveBeenLastCalledWith({ view: 'kanban', projectId: 'p1', folderId: undefined });
+    expect(takeBoardScroll('p1')).toBeNull();
+  });
+
+  it('PIN: a record written and used on the board itself is not dropped by the rule (the write happens on kanban)', () => {
+    view('kanban');
+    rememberBoardReturn('p1', 'f1');
+    expect(peekBoardReturn('p1')).toEqual({ projectId: 'p1', folderId: 'f1' });
+  });
+});

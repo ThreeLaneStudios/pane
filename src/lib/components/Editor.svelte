@@ -35,7 +35,7 @@
   import { DiffHighlight, applyDiffHighlight } from '$lib/extensions/DiffHighlight';
   import { FontSize } from '$lib/extensions/FontSize';
   import { editorPreEditText } from '$lib/stores/editor';
-  import { setEditorSavePromise } from '$lib/stores/editorSave';
+  import { trackEditorSave } from '$lib/stores/editorSave';
   import Backlinks from '$lib/components/Backlinks.svelte';
   import LinkInsertModal from '$lib/components/LinkInsertModal.svelte';
   import PromptDialog from '$lib/components/PromptDialog.svelte';
@@ -611,7 +611,8 @@
       else if (field === 'task_priority') request.priority = value;
       else if (field === 'task_due_date') request.due_date = value;
 
-      await invoke('update_note', { request });
+      // #1123: tracked, so a board opened right after waits for it.
+      await trackEditorSave(invoke('update_note', { request }));
 
       if (noteMeta) {
         (noteMeta as any)[field] = value;
@@ -679,13 +680,14 @@
     const movedNoteId = noteMeta.id;
     const movedEntityType = isSheet ? ENTITY_SHEET : ENTITY_NOTE;
     try {
-      await invoke('update_note', {
+      // #1123: tracked, so a board opened right after waits for it.
+      await trackEditorSave(invoke('update_note', {
         request: {
           note_id: noteMeta.id,
           project_id: noteMeta.project_id,
           folder_id: folder.id
         }
-      });
+      }));
       // Update local state
       noteMeta.folder_id = folder.id;
       noteMeta.notebook = noteMeta.notebook?.split('/')[0] + '/' + folder.name;
@@ -1889,7 +1891,8 @@
               lastMd = md;
 
               // Editor saves directly - guaranteed persistence
-              await saveContent(md);
+              // #1123: tracked, so a board opened right after waits for it.
+              await trackEditorSave(saveContent(md));
 
               // OPTIONAL: notify parent of content changes (for store updates, etc.)
               if (onUpdate) {
@@ -2163,7 +2166,7 @@
         if (hasValidTitle) {
           console.log('[EDITOR-DESTROY] Saving sheet title before destroy. Title:', noteTitle);
           const saveP = saveSheetTitle();
-          setEditorSavePromise((saveP ?? Promise.resolve()).then(() => undefined));
+          trackEditorSave((saveP ?? Promise.resolve()).then(() => undefined));
         } else {
           console.log('[EDITOR-DESTROY] No valid sheet title to save');
         }
@@ -2199,7 +2202,7 @@
           // Direct save, not through parent - guaranteed persistence
           // Expose the save promise so noteService can await it instead of using a heuristic delay
           const saveP = saveContent(md);
-          setEditorSavePromise(saveP ?? Promise.resolve());
+          trackEditorSave(saveP ?? Promise.resolve());
         } else {
           console.log('[EDITOR-DESTROY] No meaningful content to save');
         }
@@ -2246,12 +2249,12 @@
           // Sheets have no TipTap instance — title-only save, no `content`
           // field, so the #2901 sheet-body guard is never triggered.
           // See #2874 item 17.
-          saveSheetTitle();
+          trackEditorSave(saveSheetTitle()); // #1123
           dirty = false;
         } else if (dirty && editor) {
           const html = editor.getHTML();
           const md = htmlToMarkdown(html);
-          saveContent(md);
+          trackEditorSave(saveContent(md)); // #1123
           dirty = false;
         }
       }}
