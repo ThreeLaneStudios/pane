@@ -601,7 +601,7 @@ describe('#912 the folder mutations have one home', () => {
     return out;
   }
 
-  it('only BoardFolderTabs and Sidebar call createFolder, updateFolder, and deleteFolder', () => {
+  it('only BoardFolderTabs calls createFolder, updateFolder, and deleteFolder', () => {
     const root = join(process.cwd(), 'src');
     const callers: Record<string, string[]> = { createFolder: [], updateFolder: [], deleteFolder: [] };
     for (const file of sourceFiles(root)) {
@@ -612,7 +612,7 @@ describe('#912 the folder mutations have one home', () => {
       }
     }
     for (const fn of Object.keys(callers)) {
-      expect(callers[fn].sort(), fn).toEqual(['BoardFolderTabs.svelte', 'Sidebar.svelte']);
+      expect(callers[fn].sort(), fn).toEqual(['BoardFolderTabs.svelte']);
     }
   });
 });
