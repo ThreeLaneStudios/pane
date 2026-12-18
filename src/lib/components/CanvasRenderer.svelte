@@ -42,7 +42,6 @@
   let currentCanvasState = $derived($canvasState);
   let previousState: any = null;
   
-  // Track navigation history
   // #1123: the Desk is one scroll box that outlives every page in it. Arriving on a settings
   // page for a different project (or the new-project form, or leaving and coming back) shows it
   // from the top. The same project's page keeps its place. Runs after the page is drawn.
@@ -56,6 +55,7 @@
     });
   });
 
+  // Track navigation history
   $effect(() => {
     const current = currentCanvasState;
     if (previousState && JSON.stringify(previousState) !== JSON.stringify(current)) {

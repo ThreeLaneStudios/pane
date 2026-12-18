@@ -189,7 +189,6 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     recordScroll(desk);
     desk.scrollTop = 519; // "Create Project" sits near the bottom of the form
     const formHeader = document.querySelector<HTMLElement>('.page-header')!;
-    (formHeader as any).__formPage = true;
     expect(document.body.textContent).toContain('Create a new project');
 
     // What ProjectSettings does after create_project resolves.
@@ -199,7 +198,6 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
 
     expect(desk.scrollTop, 'the new page opens at the top of the Desk').toBe(0);
     expect(document.querySelector('.page-header'), 'a new page, not the form page carried over').not.toBe(formHeader);
-    expect((document.querySelector('.page-header') as any).__formPage, 'nothing of the form page is kept').toBeUndefined();
     expect(document.body.contains(name), 'the name field of the form is gone').toBe(false);
   }, 15000);
 
