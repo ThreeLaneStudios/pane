@@ -1841,6 +1841,33 @@ test('#915 card round trip: leaving by a card click and coming back with Board r
   await expectBoardAt(page, before, 'card trip');
 });
 
+/**
+ * #1123 (part of #799), amendment 1 item 6: the gear trip. Real engine, with the
+ * mocked Tauri layer. The project settings page used to be replaced by the
+ * loading placeholder while its project loaded, which destroyed it and cleared
+ * the return record: the link read "All Projects" and the board lost its tab
+ * and scroll. Measured before leaving and after the board has rendered.
+ */
+test('#1123 gear round trip: the back link reads "Board", and the folder tab, the row\'s scrollLeft, and two columns\' different scrollTop come back, measured before leaving and after the board has rendered', async ({ page }) => {
+  await openScrollBoard(page, 900);
+  const selectedTab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
+  // A folder tab other than All cards, picked by position (the tab names are the app's, not ours).
+  await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
+  await expect(page.locator('[role="tablist"] [role="tab"][aria-selected="true"]')).toHaveCount(1);
+  const tabBefore = await selectedTab();
+  expect(tabBefore, 'a folder tab is selected, not All cards').not.toMatch(/^All/i);
+  await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
+  const before = await scrollTheBoard(page);
+  await page.locator('.kanban-header button[title="Project settings"]').click();
+  await expect(page.locator('[data-testid="kanban-board"]')).toHaveCount(0);
+  await expect(page.locator('.back-link')).toContainText('Board');
+  await expect(page.locator('.back-link')).not.toContainText('All Projects');
+  await page.locator('.back-link').click();
+  await expectBoardAt(page, before, 'gear trip');
+  expect(await selectedTab(), 'the folder tab is the one the user left').toBe(tabBefore);
+  console.log(`#1123 gear trip tab: before "${tabBefore}", after "${await selectedTab()}"`);
+});
+
 test('#915 the window is made wider between leaving and coming back: the restored scrollLeft is the stored value clamped to the new maximum', async ({ page }) => {
   await openScrollBoard(page, 900);
   const stored = await scrollTheBoard(page);

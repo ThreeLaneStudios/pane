@@ -8,6 +8,12 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Pressing Board right after editing a note now shows the saved title, status, and folder on its card. (#1123)
+- After Cmd+N on an open note, Board opens on All cards, where the new note is. (#1114)
+- Clicking a search-result task that cannot be opened now says so. (#1123)
+- Going to a project's settings from the board and pressing Board now returns to the same folder tab and scroll position, and the page's back link reads "Board". (#1123)
+- internal: Every Editor save is tracked, so a closing note's blur and debounced saves are awaited; the board return record is dropped when the Desk leaves the board, the note, and the project settings. (#1123)
+- internal: The render gate no longer replaces the project settings page while its project loads. (#1123)
 - Picking a note in the quick switcher now opens it on the Desk at once, with no flash of the old folder screen and no wait. (#918)
 - The go-to-note arrow on an audio player opens the note on the Desk. (#918)
 - Open in a project's right-click menu opens the project's board, the same as clicking the project. (#918)
