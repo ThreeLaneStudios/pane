@@ -26,7 +26,7 @@
   import { editorSavePromise } from '$lib/stores/editorSave';
   import { canvasState } from '$lib/stores/canvas';
   import { navigateTo } from '$lib/services/navigation';
-  import { rememberBoardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
+  import { rememberBoardReturn, clearBoardReturn, takeBoardScroll, type BoardScroll, type PendingBoardScroll } from '$lib/stores/boardReturn';
   import { applyMoveToTasks } from '$lib/utils/moveTargets';
   import { resolveHeaderButtonMode, type HeaderButtonMode } from '$lib/utils/newSheetButtonLayout';
   import { noteMetaToTask } from '$lib/utils/cardNormalizers';
@@ -155,8 +155,14 @@
   // newer project's collapse state.
   let collapseLoadSeq = 0;
 
+  // #915: true once the collapse state for the current load has arrived (or
+  // failed open to the default), so the restore never runs against columns that
+  // are about to change between collapsed and expanded.
+  let collapseLoaded = $state(false);
+
   async function loadCollapsedColumns(projectId: string): Promise<void> {
     const mySeq = ++collapseLoadSeq;
+    collapseLoaded = false;
     try {
       const results = await Promise.all(
         KANBAN_COLUMN_STATUSES.map(status =>
@@ -173,12 +179,14 @@
         if (collapsed) next.add(status);
       });
       collapsedColumns = next;
+      collapseLoaded = true;
     } catch (e) {
       if (mySeq !== collapseLoadSeq) return; // superseded — discard stale resolve
       console.error('[KANBAN-COLLAPSE] Failed to load collapse state for project', projectId, ':', e);
       // Fail open to the documented default rather than leaving stale state
       // from a previous project.
       collapsedColumns = new Set<TaskStatus>(['done']);
+      collapseLoaded = true;
     }
   }
 
@@ -314,6 +322,31 @@
     return true;
   }
 
+  // #915 write: begin
+  /**
+   * Where the board is scrolled right now, read from the live DOM: the columns
+   * row sideways and up and down, and each expanded column by its status. The
+   * board is still mounted when this runs (the caller has not navigated yet).
+   * Nothing is read on destroy, so a sidebar click leaves no record. Absent
+   * while the board is loading (no columns row), so the record is as before.
+   */
+  function readScroll(): BoardScroll | undefined {
+    const row = kanbanColumnsEl;
+    if (!row) return undefined;
+    const columns: Record<string, number> = {};
+    for (const column of row.querySelectorAll<HTMLElement>('.kanban-column[data-status]')) {
+      const content = column.querySelector<HTMLElement>('.column-content');
+      if (content && column.dataset.status) columns[column.dataset.status] = content.scrollTop;
+    }
+    return { left: row.scrollLeft, top: row.scrollTop, columns };
+  }
+
+  /** The one place the board writes its return record: the gear and a card both end here. */
+  function rememberThisBoard(projectId: string, folderId: string | null) {
+    rememberBoardReturn(projectId, folderId, readScroll());
+  }
+  // #915 write: end
+
   /**
    * #913: the gear. Records the board being left (the effective folder tab,
    * never the raw context value) and opens the project's settings. No
@@ -322,7 +355,7 @@
   function handleOpenProjectSettings() {
     const projectId = boardProjectId;
     if (!projectId) return;
-    rememberBoardReturn(projectId, effectiveFolderId);
+    rememberThisBoard(projectId, effectiveFolderId);
     navigateTo({ view: 'project_config', projectId });
   }
 
@@ -366,6 +399,9 @@
     // never told a note is open on the board. Shared with NotesBrowser's
     // onMount; see noteService.clearStaleActiveNoteOnMount's own doc comment.
     noteService.clearStaleActiveNoteOnMount();
+    // #915: a board opened by "Board" takes the scroll it was left at, once,
+    // BEFORE the record is cleared. Any other way of opening a board gets none.
+    scrollToRestore = takeBoardScroll(boardProjectId ?? undefined);
     // #913: any board mounting ends a settings round trip.
     clearBoardReturn();
     window.addEventListener('pane-new-task', handleNewTaskEvent);
@@ -394,6 +430,39 @@
       });
     }
   });
+
+  // #915 restore: begin
+  // The scroll this board was opened to restore, taken in onMount. It is applied
+  // once and then dropped. The signals are events, not delays: the load of the
+  // cards has ended (`firstLoadDone`, not the first paint, which has no cards),
+  // the collapse state has arrived, the project is in `$projects`, and the
+  // columns row is bound. The effect runs after Svelte has updated the DOM, so
+  // the cards are laid out when it writes.
+  let scrollToRestore: PendingBoardScroll | null = $state(null);
+  let firstLoadDone = $state(false);
+
+  $effect(() => {
+    const pending = scrollToRestore;
+    if (!pending) return;
+    // Another project, or another folder tab than the one the scroll belonged to
+    // (deleted, or picked by the user before the load ended): the scroll is for
+    // other cards, so it is dropped, not applied.
+    if (pending.projectId !== boardProjectId) { scrollToRestore = null; return; }
+    if (!projectsLoaded) return;
+    if (pending.folderId !== effectiveFolderId) { scrollToRestore = null; return; }
+    const row = kanbanColumnsEl;
+    if (!row || !firstLoadDone || loading || error || !collapseLoaded) return;
+    row.scrollLeft = pending.scroll.left;
+    row.scrollTop = pending.scroll.top;
+    for (const column of row.querySelectorAll<HTMLElement>('.kanban-column[data-status]')) {
+      const top = pending.scroll.columns[column.dataset.status ?? ''];
+      const content = column.querySelector<HTMLElement>('.column-content');
+      // A status that is collapsed now has no content: nothing to restore there.
+      if (top !== undefined && content) content.scrollTop = top;
+    }
+    scrollToRestore = null;
+  });
+  // #915 restore: end
 
   // #910: a selected folder that is not a tab falls back to All cards, and the
   // context is corrected once, but only after `$projects` holds the project.
@@ -432,7 +501,7 @@
       console.log('[KANBAN] Not opening', noteId, ': the board is no longer the view for', projectId);
       return;
     }
-    rememberBoardReturn(projectId, folderId);
+    rememberThisBoard(projectId, folderId);
     try {
       await navigateTo({ view: 'note_editor', projectId, noteId });
     } catch (e) {
@@ -469,6 +538,7 @@
       tasks = [];
     } finally {
       loading = false;
+      firstLoadDone = true;
     }
   }
 
@@ -925,6 +995,7 @@
       {#each columns as column}
         <div
           class="kanban-column"
+          data-status={column.status}
           class:collapsed={collapsedColumns.has(column.status)}
           class:drag-target={dragOverColumn === column.status && (draggedTask?.status !== column.status || column.status === 'cabinet')}
           role="region"

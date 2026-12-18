@@ -58,7 +58,7 @@ The Due Today node renders an **interactive** list of every item due on the node
 Each row has a **checkbox** and a **body**.
 
 - **Checkbox tap** → check-off (§31.2.4). Does not navigate.
-- **Body tap** → route to source, unchanged: task row → open the note; subtask row → open the parent note and highlight the item.
+- **Body tap** → route to source, unchanged: task row → open the note; subtask row → open the parent note and highlight the item once its list has loaded.
 
 > **Amended 2026-07-18:** Supersedes: "Each row routes to its source on click:" — single affordance; the colon introduced the task/subtask routing sub-bullets. Rows now have two affordances: checkbox (check-off) and body (routing).
 

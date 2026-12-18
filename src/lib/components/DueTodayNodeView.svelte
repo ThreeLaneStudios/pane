@@ -23,6 +23,13 @@
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { navigateTo } from '$lib/services/navigation';
+  import { activeNote } from '$lib/stores/app';
+  import {
+    pendingSubtaskHighlight,
+    requestSubtaskHighlight,
+    clearSubtaskHighlight,
+    claimSubtaskHighlight,
+  } from '$lib/stores/pendingSubtaskHighlight';
 
   // ── Props ─────────────────────────────────────────────────────────────────
 
@@ -99,17 +106,6 @@
 
   onMount(() => {
     loadItems();
-
-    // Item 1 (Reed #2116 audit): wire pane-highlight-subtask → highlightRow
-    // Connects notifications panel's window.dispatchEvent(...) to our highlightRow().
-    const handleHighlight = (e: CustomEvent) => {
-      if (e.detail?.subtaskId) highlightRow(e.detail.subtaskId);
-    };
-    window.addEventListener('pane-highlight-subtask', handleHighlight as EventListener);
-
-    return () => {
-      window.removeEventListener('pane-highlight-subtask', handleHighlight as EventListener);
-    };
   });
 
   // Reload when date changes
@@ -206,18 +202,15 @@
    * Body tap → navigate to the source note.
    * Task: navigate to the task note. Subtask: navigate to parent note + highlight.
    */
-  async function handleRowClick(item: DueTodayItem) {
+  function handleRowClick(item: DueTodayItem) {
+    // #919: a subtask asks for its highlight BEFORE the note opens. The note's
+    // checklist flashes the row once its list has loaded; there is no delay.
+    if (item.kind === 'subtask') requestSubtaskHighlight(item.note_id, item.id);
     // Navigate to the note that contains this item.
-    navigateTo({ view: 'note_editor', noteId: item.note_id });
-
-    // For subtasks: highlight the specific subtask after navigation.
-    if (item.kind === 'subtask') {
-      // Brief delay to allow navigation to complete, then broadcast highlight.
-      await new Promise(resolve => setTimeout(resolve, 150));
-      // Dispatch custom event for the ChecklistNodeView to pick up (if it exposes highlightItem).
-      // Also apply local highlight if the block shows this subtask (same note).
-      window.dispatchEvent(new CustomEvent('pane-highlight-subtask', { detail: { subtaskId: item.id } }));
-    }
+    navigateTo({ view: 'note_editor', noteId: item.note_id }).catch((e) => {
+      console.error('[DueToday] Failed to open the note:', item.note_id, e);
+      if (item.kind === 'subtask') clearSubtaskHighlight();
+    });
   }
 
   // ── Date chip + calendar ──────────────────────────────────────────────────
@@ -294,9 +287,33 @@
 
   // ── Highlight (routing flash) ─────────────────────────────────────────────
 
+  // #919: the request comes from `pendingSubtaskHighlight`, not a window event.
+  // This block lists items from many notes, so it flashes only a row it holds,
+  // for the note that is open, once its own list has loaded. Each request is
+  // handled once per kind of block, even across a remount.
+  $effect(() => {
+    const request = $pendingSubtaskHighlight;
+    if (!request) return;
+    if (loading || error) return;
+    if (($activeNote?.meta?.id ?? null) !== request.noteId) return;
+    if (!items.some(i => i.id === request.subtaskId)) return;
+    if (!claimSubtaskHighlight(request, 'due_today')) return;
+    highlightRow(request.subtaskId);
+  });
+
   export function highlightRow(id: string) {
     highlightId = id;
-    setTimeout(() => { highlightId = null; }, 1800);
+    // The row is already in the DOM (the list has loaded); bring it into view (D2).
+    rowElement(id)?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  function rowElement(id: string): HTMLElement | undefined {
+    return Array.from(blockEl?.querySelectorAll<HTMLElement>('[data-item-id]') ?? []).find(el => el.dataset.itemId === id);
+  }
+
+  /** The flash is a CSS animation; it ends when the animation does. */
+  function onRowAnimationEnd(e: AnimationEvent, id: string) {
+    if (e.target === e.currentTarget && highlightId === id) highlightId = null;
   }
 </script>
 
@@ -394,8 +411,10 @@
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
             class="nb-row"
+            data-item-id={item.id}
             class:is-done={item.done}
             class:is-routed={highlightId === item.id}
+            onanimationend={(e) => onRowAnimationEnd(e, item.id)}
           >
             <!-- Checkbox — own hit area, §31.2.4 check-off logic -->
             <button

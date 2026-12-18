@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Open a card and come back with the Board button: the board is where you left it, scrolled sideways across the columns and up and down within each column. Opening the board any other way, such as from the left menu, shows it from the top left. (#915)
+- Opening a task-list item from a notification or Due Today now always highlights it, without waiting a fixed moment first, and scrolls it into view. (#919)
+- internal: Removed the `pane-highlight-subtask` window event and its 150 ms and 1,800 ms timers; the board's return record carries the scroll. (#915, #919)
 - Clicking a card on a project's board now opens the note or sheet full size on the Desk, with a Board button that returns to the folder tab you came from. The board's side panel and its drag-to-resize handle are gone. (#917)
 - New Note, New Sheet, and Cmd+N on a board open the new item on the Desk, in the folder tab you were on. (#917)
 - Clicking a task in the search results now opens its note on the Desk. (#917)

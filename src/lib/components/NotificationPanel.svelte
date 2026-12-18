@@ -6,6 +6,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { sidebarCollapsed, activeChatThreadId } from '$lib/stores/app';
   import { navigateTo } from '$lib/services/navigation';
+  import { requestSubtaskHighlight, clearSubtaskHighlight } from '$lib/stores/pendingSubtaskHighlight';
   import { recordJobSessionEntry } from '$lib/services/jobSessionBack';
   import { openSessionInChat } from '$lib/services/openInChat';
   import { parseStoredTimestamp } from '$lib/utils/time';
@@ -98,10 +99,13 @@
           const parentNoteId = await invoke<string | null>('get_subtask_parent_note_id', { id: notif.target_id });
           if (parentNoteId) {
             panelOpen = false;
-            navigateTo({ view: 'note_editor', noteId: parentNoteId });
-            // Brief delay for navigation to settle, then emit highlight event.
-            await new Promise<void>(resolve => setTimeout(resolve, 150));
-            window.dispatchEvent(new CustomEvent('pane-highlight-subtask', { detail: { subtaskId: notif.target_id } }));
+            // #919: ask for the highlight first; the note's checklist flashes the
+            // row once its list has loaded. No delay, no window event.
+            requestSubtaskHighlight(parentNoteId, notif.target_id);
+            navigateTo({ view: 'note_editor', noteId: parentNoteId }).catch((e) => {
+              console.error('[NOTIF] Failed to open the parent note:', parentNoteId, e);
+              clearSubtaskHighlight();
+            });
           } else {
             // §19.5.1d: subtask no longer exists — no-op (mark read only).
             console.warn('[NOTIF] Subtask no longer exists, routing no-op:', notif.target_id);

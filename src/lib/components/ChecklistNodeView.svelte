@@ -24,6 +24,7 @@
 
   import { onMount } from 'svelte';
   import { activeNote } from '$lib/stores/app';
+  import { pendingSubtaskHighlight, claimSubtaskHighlight } from '$lib/stores/pendingSubtaskHighlight';
   import {
     listChecklistItems,
     createChecklistItem,
@@ -102,17 +103,6 @@
 
   onMount(() => {
     loadItems();
-
-    // Item 2 (Reed #2116 audit): wire pane-highlight-subtask → highlightItem
-    // Connects notifications panel's window.dispatchEvent(...) to our highlightItem().
-    const handleHighlight = (e: CustomEvent) => {
-      if (e.detail?.subtaskId) highlightItem(e.detail.subtaskId);
-    };
-    window.addEventListener('pane-highlight-subtask', handleHighlight as EventListener);
-
-    return () => {
-      window.removeEventListener('pane-highlight-subtask', handleHighlight as EventListener);
-    };
   });
 
   // Reload when noteId changes (e.g. user navigates to a different note without
@@ -314,11 +304,32 @@
 
   // ── Highlight (notification routing) ─────────────────────────────────────
 
+  // #919: the request comes from `pendingSubtaskHighlight`, not a window event.
+  // The signal is "this note's list has loaded and holds the item": the effect
+  // runs the moment the request is set (note already open) and again when the
+  // items arrive (note still loading). Each request is handled once per kind of block, even across a remount.
+  $effect(() => {
+    const request = $pendingSubtaskHighlight;
+    if (!request) return;
+    if (loading || error || !noteId || request.noteId !== noteId) return;
+    if (!items.some(i => i.id === request.subtaskId)) return;
+    if (!claimSubtaskHighlight(request, 'checklist')) return;
+    highlightItem(request.subtaskId);
+  });
+
   export function highlightItem(id: string) {
     highlightId = id;
-    setTimeout(() => {
-      highlightId = null;
-    }, 1800);
+    // The row is already in the DOM (the list has loaded); bring it into view (D2).
+    rowElement(blockEl, id)?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  function rowElement(root: HTMLElement | null, id: string): HTMLElement | undefined {
+    return Array.from(root?.querySelectorAll<HTMLElement>('[data-item-id]') ?? []).find(el => el.dataset.itemId === id);
+  }
+
+  /** The flash is a CSS animation; it ends when the animation does. */
+  function onRowAnimationEnd(e: AnimationEvent, id: string) {
+    if (e.target === e.currentTarget && highlightId === id) highlightId = null;
   }
 
   // ── Calendar helpers ──────────────────────────────────────────────────────
@@ -438,10 +449,12 @@
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
             class="nb-row"
+            data-item-id={item.id}
             class:is-today={kind === 'today'}
             class:is-overdue={kind === 'overdue'}
             class:is-done={item.done}
             class:is-routed={highlightId === item.id}
+            onanimationend={(e) => onRowAnimationEnd(e, item.id)}
             class:is-editing={editingId === item.id}
             class:is-drag-over={dragOverId === item.id}
             draggable="true"

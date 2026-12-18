@@ -22,6 +22,9 @@ import { activeNote, activeProject, projects } from '$lib/stores/app';
 import { mockData, simulateTauriEvent } from '../../../vitest-setup';
 import { EVENT_DATA_CHANGED, ENTITY_NOTE, REASON_EDITED } from '$lib/refreshEvent';
 
+/** #915: the record now also carries where the board was scrolled (jsdom has no layout, so all zero). */
+const BOARD_SCROLL = { left: 0, top: 0, columns: expect.any(Object) };
+
 // Shims the mocked window lacks (see KanbanBoard.editor-survives-reload.test.ts).
 const win = globalThis.window as any;
 if (!win.DOMParser && typeof DOMParser !== 'undefined') win.DOMParser = DOMParser;
@@ -717,7 +720,7 @@ describe('#911 new cards go into the selected folder', () => {
     await clickNewNote();
     await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
     // The new card is in Beta, and the record names Beta, so Board lands on it.
-    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: F.beta });
+    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: F.beta, scroll: BOARD_SCROLL });
     const made = mockData.tasks.find((t: any) => t.title === 'Untitled');
     expect(made?.folder_id).toBe(F.beta);
     expect((navSpy.mock.calls[0][0] as any).noteId).toBe(made?.id);
