@@ -11,14 +11,13 @@
     project: Project;
     onClose: () => void;
     onNewCategory?: (projectId: string) => void;
-    onNewFolder?: (projectId: string) => void;
     onUnfavorite?: () => void;
     onArchive?: () => void;
     onDelete?: () => void;
     position: { x: number; y: number };
   }
 
-  let { project, onClose, onNewCategory, onNewFolder, onUnfavorite, onArchive, onDelete, position }: Props = $props();
+  let { project, onClose, onNewCategory, onUnfavorite, onArchive, onDelete, position }: Props = $props();
 
   // Check if project is favorited (DB-backed via is_favorite column)
   let isFavorited = $derived(project.is_favorite ?? false);
@@ -99,13 +98,6 @@
     navigateTo({ view: 'project_config', projectId: project.id });
     onClose();
   }
-
-  function newFolder() {
-    if (onNewFolder) {
-      onNewFolder(project.id);
-    }
-    onClose();
-  }
 </script>
 
 <div
@@ -175,18 +167,6 @@
         </button>
       </li>
       
-      <li class="menu-divider"></li>
-
-      <li>
-        <button class="menu-item" onclick={newFolder}>
-          <svg class="menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-            <path d="M2 4a1 1 0 011-1h4l1.5 2H13a1 1 0 011 1v7a1 1 0 01-1 1H3a1 1 0 01-1-1V4z"/>
-            <path d="M8 7v4M6 9h4" stroke-linecap="round"/>
-          </svg>
-          <span class="item-name">New Folder</span>
-        </button>
-      </li>
-
       <li class="menu-divider"></li>
       <li>
         {#if project.name !== 'Pane System'}

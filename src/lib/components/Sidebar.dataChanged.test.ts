@@ -23,17 +23,18 @@
  * (`api.getProjectOrFolder()`), so `syncSpy`'s count stays at 1 (the
  * mount-time load only) instead of climbing to 2 on the event.
  *
- * Path 2 (human Sidebar "New Folder"): unchanged by #2972 — `submitNewFolder()`
- * (Sidebar.svelte) already worked today by manually re-fetching `$projects`
- * right after `api.createFolder()`, with no event dependency at all
- * (§34.1.4). Included here as an explicit regression guard, driven through
- * the real context-menu -> input -> Enter UI flow, not re-implemented.
+ * #912: the Sidebar no longer draws folders, so these tests assert on the
+ * `projects` store the tab row reads from, not on folder text in the menu.
+ * Path 2 (the sidebar's own "New Folder" UI) is gone with that UI; the
+ * create-a-folder contract now lives in `BoardFolderTabs.manage.test.ts`.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, cleanup, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { render, cleanup, screen } from '@testing-library/svelte/svelte5';
+import { get } from 'svelte/store';
 import Sidebar from './Sidebar.svelte';
 import * as api from '$lib/api';
+import { projects } from '$lib/stores/app';
 import { simulateTauriEvent } from '../../../vitest-setup';
 import { EVENT_DATA_CHANGED, ENTITY_FOLDER, REASON_CREATED, dispatchDataChanged } from '$lib/refreshEvent';
 import type { Project } from '$lib/types';
@@ -50,6 +51,15 @@ if (typeof win.removeEventListener !== 'function') {
 // conditional guard would see that as "already present" and never wire it
 // to the real jsdom EventTarget.
 win.dispatchEvent = globalThis.dispatchEvent.bind(globalThis);
+
+/** Resolves when `$projects` satisfies the predicate. No timer: the store subscription is the wait. */
+function storeSatisfies(pred: (rows: Project[]) => boolean): Promise<void> {
+  return new Promise(resolveWhen => {
+    const off = projects.subscribe(rows => {
+      if (pred(rows)) { queueMicrotask(() => off()); resolveWhen(); }
+    });
+  });
+}
 
 const PROJECT: Project = {
   id: 'proj-sidebar-datachanged-1',
@@ -93,7 +103,7 @@ describe('Sidebar pane-data-changed handler — folder creation visibility (#297
 
     await screen.findByText('Test Project');
     expect(syncSpy).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText('Agent Created Folder')).toBeNull();
+    expect(get(projects).some(p => p.id === 'folder-agent-created-1')).toBe(false);
 
     // Simulate the backend emitting the new event for the agent's
     // create_folder tool call — the Tauri channel (backend emits are
@@ -105,51 +115,14 @@ describe('Sidebar pane-data-changed handler — folder creation visibility (#297
       origin_tag: 'test-origin-tag',
     });
 
-    await screen.findByText('Agent Created Folder');
+    await storeSatisfies(rows => rows.some(p => p.id === 'folder-agent-created-1'));
+    expect(get(projects).find(p => p.id === 'folder-agent-created-1')?.name).toBe('Agent Created Folder');
     // The single-entity read fires exactly once for this event...
     expect(getOneSpy).toHaveBeenCalledTimes(1);
     expect(getOneSpy).toHaveBeenCalledWith('folder-agent-created-1');
     // ...and the full-list refetch (`syncSpy`) does NOT fire again — this is
     // Reed's WARN closing: the count stays at 1, not 2.
     expect(syncSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it('Path 2 — a folder created via the sidebar\'s own "New Folder" UI appears without a reload (regression guard, unchanged by #2972)', async () => {
-    vi.spyOn(api, 'syncProjectsWithNotebooks').mockResolvedValue([PROJECT]);
-    const createFolderSpy = vi.spyOn(api, 'createFolder').mockResolvedValue({
-      id: 'folder-human-created-1',
-      name: 'Human Created Folder',
-      parent_id: PROJECT.id,
-    } as any);
-    vi.spyOn(api, 'listProjects').mockResolvedValue([
-      PROJECT,
-      {
-        id: 'folder-human-created-1',
-        name: 'Human Created Folder',
-        parent_id: PROJECT.id,
-        category: null,
-        sort_order: 0,
-        created_at: '2026-01-01T00:00:00Z',
-        updated_at: '2026-01-01T00:00:00Z',
-        is_system: false,
-      } as any,
-    ]);
-
-    render(Sidebar, { props: {} });
-
-    const projectRow = (await screen.findByText('Test Project')).closest('.project-item') as HTMLElement;
-    expect(projectRow).toBeTruthy();
-    await fireEvent.contextMenu(projectRow);
-
-    const newFolderBtn = await screen.findByText('New Folder');
-    await fireEvent.click(newFolderBtn);
-
-    const input = await screen.findByPlaceholderText('New folder name');
-    await fireEvent.input(input, { target: { value: 'Human Created Folder' } });
-    await fireEvent.keyDown(input, { key: 'Enter' });
-
-    await screen.findByText('Human Created Folder');
-    expect(createFolderSpy).toHaveBeenCalledWith(PROJECT.id, 'Human Created Folder');
   });
 
   it('Path 1, via the APP channel instead of the backend Tauri channel (#2972 stage 3, item 4) — same patch-in-place behavior', async () => {
@@ -171,11 +144,12 @@ describe('Sidebar pane-data-changed handler — folder creation visibility (#297
 
     await screen.findByText('Test Project');
     expect(syncSpy).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText('App Channel Folder')).toBeNull();
+    expect(get(projects).some(p => p.id === 'folder-app-channel-1')).toBe(false);
 
     dispatchDataChanged('folder-app-channel-1', ENTITY_FOLDER, REASON_CREATED, 'test-origin-tag-app');
 
-    await screen.findByText('App Channel Folder');
+    await storeSatisfies(rows => rows.some(p => p.id === 'folder-app-channel-1'));
+    expect(get(projects).find(p => p.id === 'folder-app-channel-1')?.name).toBe('App Channel Folder');
     expect(getOneSpy).toHaveBeenCalledWith('folder-app-channel-1');
     expect(syncSpy).toHaveBeenCalledTimes(1);
   });

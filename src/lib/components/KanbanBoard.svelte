@@ -2,7 +2,7 @@
   import { onMount, onDestroy, untrack, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { activeView, activeTaskId, projects } from '$lib/stores/app';
-  import type { Task, TaskStatus, Project } from '$lib/types';
+  import type { Task, TaskStatus } from '$lib/types';
   import * as api from '$lib/api';
   import { resolveDropIndex, normalizeInsertIndex, cardRectsFromElements, shouldShowIndicator } from '$lib/utils/dragReorderIndex';
   import Card from './Card.svelte';

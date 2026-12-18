@@ -103,7 +103,7 @@ describe('#809 - Menu icon shows pinned state', () => {
 });
 
 describe('#809 - the current-page band is gone, the bar and teal stay', () => {
-  it.each(['.nav-item.active', '.project-item.active', '.folder-item.active'])(
+  it.each(['.nav-item.active', '.project-item.active'])(
     '%s has no background declaration',
     (selector) => {
       const body = ruleBody(selector);
@@ -115,7 +115,7 @@ describe('#809 - the current-page band is gone, the bar and teal stay', () => {
     }
   );
 
-  it.each(['.nav-item.active::before', '.project-item.active::before', '.folder-item.active::before'])(
+  it.each(['.nav-item.active::before', '.project-item.active::before'])(
     '%s keeps the teal bar',
     (selector) => {
       const body = ruleBody(selector);

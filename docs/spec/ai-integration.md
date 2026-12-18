@@ -3759,7 +3759,8 @@ never a raw `INSERT`).
 **End of §4.8**
 
 ### 4.9 Sidebar Collapsible Folders
-> **Status:** BUILT (v0.24.0) - Issue #424
+> **Status:** SUPERSEDED by home-views.md §42.4 (#912): folders no longer appear in the left menu, which lists categories and projects only. The text below describes the removed design.
+> Was: BUILT (v0.24.0) - Issue #424
 
 #### Overview
 
