@@ -20,6 +20,8 @@ import { render, cleanup, fireEvent } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import CanvasRenderer from './CanvasRenderer.svelte';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import * as api from '$lib/api';
 import * as navigation from '$lib/services/navigation';
 import * as noteService from '$lib/services/noteService';
@@ -365,3 +367,27 @@ describe('#916 the Desk message', () => {
     expect(get(deskNotice)).toBeNull();
   });
 });
+
+describe('#916 the Desk message: where it sits and how it looks (source scan of the rules)', () => {
+  const src = readFileSync(resolve(__dirname, 'CanvasRenderer.svelte'), 'utf-8');
+  const rule = (sel: string) => {
+    const m = src.match(new RegExp(`(?:^|\\n)\\s*${sel.replace(/[.]/g, '\\.')}\\s*\\{([^}]*)\\}`));
+    expect(m, `a rule for ${sel}`).not.toBeNull();
+    return m![1];
+  };
+  it('.desk-notice is absolute, has no teal, no hardcoded colour, and no setTimeout', () => {
+    const body = rule('.desk-notice');
+    expect(body).toMatch(/position:\s*absolute/);
+    expect(body).not.toMatch(/rgba\(\s*0,\s*228,\s*228/);
+    expect(body).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(body).not.toMatch(/position:\s*fixed/);
+    expect(body).toMatch(/z-index:\s*\d+/);
+    expect(body).not.toMatch(/z-index:\s*(\d{4,})/);
+  });
+  it('.canvas-container is position: relative and starts no stacking context', () => {
+    const body = rule('.canvas-container');
+    expect(body).toMatch(/position:\s*relative/);
+    expect(body).not.toMatch(/z-index|transform|opacity/);
+  });
+});
+

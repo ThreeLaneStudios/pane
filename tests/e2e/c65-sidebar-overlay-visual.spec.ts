@@ -1623,20 +1623,72 @@ for (const width of [900, 1400]) {
   });
 }
 
-test('#916 "Moved to Trash" shows on the board, topmost at its centre, and the note is closed', async ({ page }) => {
-  await openDeskNote(page, { width: 1000, height: 900 });
-  await page.evaluate(async (id) => {
-    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
-    const ev = await load('/src/lib/refreshEvent.ts');
-    ev.dispatchDataChanged(id, ev.ENTITY_NOTE, ev.REASON_DELETED);
-  }, DESK_NOTE_ID);
-  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
-  const notice = page.locator('.desk-notice');
-  await expect(notice).toBeVisible();
-  await expect(notice).toHaveAttribute('role', 'status');
-  await expect(notice).toContainText('Moved to Trash');
-  await expect(page.locator('[data-testid="desk-note"]')).toHaveCount(0);
-  const hit = await topmostAtCentre(notice);
-  console.log(`#916 Moved to Trash: ${JSON.stringify(hit)}`);
-  expect(hit.ok, `the message is the topmost thing at its centre: ${JSON.stringify(hit)}`).toBe(true);
-});
+/**
+ * #916 amendment 2: "Moved to Trash" is a small message in the bottom right
+ * corner of the Desk. Every number is measured: the Desk's box, the chat's
+ * box (found by measurement, never assumed to be on one side), the message's
+ * computed inset and max-width, and the computed values of the app variables.
+ */
+for (const cfg of [{ width: 900, chatWidth: 600 }, { width: 1400, chatWidth: 420 }]) {
+  test(`#916 "Moved to Trash" is a small neutral box in the Desk's bottom right corner, off the chat, topmost, and the note is closed (${cfg.width}px, chat ${cfg.chatWidth})`, async ({ page }) => {
+    await openDeskNote(page, { width: cfg.width, height: 900 }, { chatWidth: cfg.chatWidth });
+    await page.evaluate(async (id) => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      const ev = await load('/src/lib/refreshEvent.ts');
+      ev.dispatchDataChanged(id, ev.ENTITY_NOTE, ev.REASON_DELETED);
+    }, DESK_NOTE_ID);
+    await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+    const notice = page.locator('.desk-notice');
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveAttribute('role', 'status');
+    await expect(notice).toContainText('Moved to Trash');
+    await expect(page.locator('[data-testid="desk-note"]')).toHaveCount(0);
+    const hit = await topmostAtCentre(notice);
+    expect(hit.ok, `the message is the topmost thing at its centre: ${JSON.stringify(hit)}`).toBe(true);
+
+    const m = await page.evaluate(() => {
+      const box = (el: Element) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+      const n = document.querySelector('.desk-notice') as HTMLElement;
+      const desk = document.querySelector('.canvas-container') as HTMLElement;
+      const chat = document.querySelector('.app > .chat-panel') as HTMLElement;
+      const cs = getComputedStyle(n);
+      const probe = document.createElement('div');
+      probe.style.cssText = 'position:absolute;visibility:hidden;background:var(--surface-2);border:1px solid var(--border-strong)';
+      document.documentElement.appendChild(probe);
+      const pcs = getComputedStyle(probe);
+      const vars = { background: pcs.backgroundColor, border: pcs.borderTopColor };
+      probe.remove();
+      const rgb = (c: string) => (c.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
+      return {
+        n: box(n), desk: box(desk), chat: box(chat),
+        right: parseFloat(cs.right), bottom: parseFloat(cs.bottom), position: cs.position,
+        maxWidth: parseFloat(cs.maxWidth), background: cs.backgroundColor, border: cs.borderTopColor,
+        vars, bgRgb: rgb(cs.backgroundColor), borderRgb: rgb(cs.borderTopColor),
+      };
+    });
+    const eps = 0.5;
+    const chatOnRight = m.chat.left > (m.desk.left + m.desk.right) / 2;
+    console.log(`#916 Moved to Trash ${cfg.width}: desk ${m.desk.left.toFixed(0)}..${m.desk.right.toFixed(0)} x ${m.desk.top.toFixed(0)}..${m.desk.bottom.toFixed(0)}; chat ${m.chat.left.toFixed(0)}..${m.chat.right.toFixed(0)} (${chatOnRight ? 'right' : 'left'}); notice ${m.n.left.toFixed(0)}..${m.n.right.toFixed(0)} x ${m.n.top.toFixed(0)}..${m.n.bottom.toFixed(0)} (${m.n.width.toFixed(0)}x${m.n.height.toFixed(0)}), inset right ${m.right} bottom ${m.bottom}, max-width ${m.maxWidth}, bg ${m.background}, border ${m.border}`);
+    // 1. inside the Desk's box, all four edges
+    expect(m.n.left, 'left edge inside the Desk').toBeGreaterThanOrEqual(m.desk.left - eps);
+    expect(m.n.right, 'right edge inside the Desk').toBeLessThanOrEqual(m.desk.right + eps);
+    expect(m.n.top, 'top edge inside the Desk').toBeGreaterThanOrEqual(m.desk.top - eps);
+    expect(m.n.bottom, 'bottom edge inside the Desk').toBeLessThanOrEqual(m.desk.bottom + eps);
+    // 2. off the chat's box, whichever side the chat is on
+    const overlap = m.n.left < m.chat.right && m.n.right > m.chat.left && m.n.top < m.chat.bottom && m.n.bottom > m.chat.top;
+    expect(overlap, 'the message does not overlap the chat').toBe(false);
+    // 4. not full width, and its right edge sits the CSS inset from the Desk's right edge
+    expect(m.position, 'absolute inside the Desk, never fixed').toBe('absolute');
+    expect(m.n.width, 'narrower than the Desk').toBeLessThan(m.desk.width - eps);
+    expect(m.n.width, 'no wider than its max-width').toBeLessThanOrEqual(m.maxWidth + eps);
+    expect(m.right, 'a real inset from the right').toBeGreaterThan(0);
+    expect(Math.abs((m.desk.right - m.n.right) - m.right), 'right edge is the computed inset from the Desk right edge').toBeLessThanOrEqual(eps);
+    expect(Math.abs((m.desk.bottom - m.n.bottom) - m.bottom), 'bottom edge is the computed inset from the Desk bottom').toBeLessThanOrEqual(eps);
+    // 5. the lower half of the Desk
+    expect(m.desk.bottom - m.n.bottom, 'nearer the Desk bottom than its top').toBeLessThan(m.n.top - m.desk.top);
+    // 6. neutral: the app variables' computed values, not teal or red
+    expect(m.background).toBe(m.vars.background);
+    expect(m.border).toBe(m.vars.border);
+    for (const c of [m.bgRgb, m.borderRgb]) expect(Math.max(...c) - Math.min(...c), `neutral, not teal or red: ${c}`).toBeLessThanOrEqual(16);
+  });
+}
