@@ -155,13 +155,13 @@ describe('#917 a card click opens the card on the Desk', () => {
     const { container } = await mountBoard();
     await fireEvent.click(cardEl('Alpha one'));
     await vi.waitFor(() => expect(navCalls.length).toBe(1));
-    expect(navCalls[0].record).toEqual({ projectId: PROJECT_ID, folderId: null });
+    expect(navCalls[0].record).toEqual({ projectId: PROJECT_ID, folderId: null, scroll: BOARD_SCROLL });
 
     clearBoardReturn();
     await fireEvent.click(tabByName(container, 'Beta'));
     await fireEvent.click(cardEl('Beta one'));
     await vi.waitFor(() => expect(navCalls.length).toBe(2));
-    expect(navCalls[1].record).toEqual({ projectId: PROJECT_ID, folderId: F.beta });
+    expect(navCalls[1].record).toEqual({ projectId: PROJECT_ID, folderId: F.beta, scroll: BOARD_SCROLL });
   });
 
   it('3: a sheet card opens the same way, and the board builds no note meta by hand', async () => {
@@ -207,7 +207,7 @@ describe('#917 New Note, New Sheet, and Cmd+N open the new item on the Desk', ()
     expect(createSpy.mock.calls[0][1]).toBeUndefined();
     const created = await createSpy.mock.results[0].value;
     expect(navCalls[0].dest).toEqual({ view: 'note_editor', projectId: PROJECT_ID, noteId: created.id });
-    expect(navCalls[0].record).toEqual({ projectId: PROJECT_ID, folderId: null });
+    expect(navCalls[0].record).toEqual({ projectId: PROJECT_ID, folderId: null, scroll: BOARD_SCROLL });
     expect(listSpy.mock.calls.length).toBe(listBefore);
     expect(get(activeNote)).toBeNull();
   });
@@ -235,7 +235,7 @@ describe('#917 New Note, New Sheet, and Cmd+N open the new item on the Desk', ()
       }
       // Red half: it navigates to the new item with the tab recorded.
       await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
-      expect(navCalls[0].record).toEqual({ projectId: PROJECT_ID, folderId: F.beta });
+      expect(navCalls[0].record).toEqual({ projectId: PROJECT_ID, folderId: F.beta, scroll: BOARD_SCROLL });
       expect(navCalls[0].dest.view).toBe('note_editor');
       expect(navCalls[0].dest.projectId).toBe(PROJECT_ID);
       const made = kind === 'note' ? await noteSpy.mock.results[0].value : (await sheetSpy.mock.results[0].value).note_meta;
