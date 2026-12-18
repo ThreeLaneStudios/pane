@@ -129,4 +129,24 @@ describe('#919 ChecklistNodeView highlight', () => {
     }
     expect(readFileSync(resolve(__dirname, 'ChecklistNodeView.svelte'), 'utf-8')).toContain('pendingSubtaskHighlight');
   });
+
+  it('25b: no timer in the highlight path of the three files (the stretch each one names)', () => {
+    const stretch = (f: string, from: string, to: string) => {
+      const src = readFileSync(resolve(__dirname, f), 'utf-8');
+      const a = src.indexOf(from);
+      const b = src.indexOf(to, a);
+      expect(a, `${f} has "${from}"`).toBeGreaterThan(-1);
+      expect(b, `${f} has "${to}" after it`).toBeGreaterThan(a);
+      return src.slice(a, b);
+    };
+    const parts = [
+      stretch('ChecklistNodeView.svelte', '// #919: the request comes from', 'function onRowAnimationEnd'),
+      stretch('DueTodayNodeView.svelte', '// #919: the request comes from', 'function onRowAnimationEnd'),
+      stretch('DueTodayNodeView.svelte', 'function handleRowClick', '// ── Date chip'),
+      stretch('NotificationPanel.svelte', "notif.target_kind === 'subtask'", "notif.target_kind === 'session'"),
+    ];
+    for (const part of parts) {
+      expect(part).not.toMatch(/setTimeout|setInterval|requestAnimationFrame/);
+    }
+  });
 });
