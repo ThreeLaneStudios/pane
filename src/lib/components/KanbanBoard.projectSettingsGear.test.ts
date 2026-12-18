@@ -20,6 +20,9 @@ import { activeNote, activeProject, projects } from '$lib/stores/app';
 import { mockData } from '../../../vitest-setup';
 import { HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD } from '$lib/utils/newSheetButtonLayout';
 
+/** #915: the record now also carries where the board was scrolled (jsdom has no layout, so all zero). */
+const BOARD_SCROLL = { left: 0, top: 0, columns: expect.any(Object) };
+
 const win = globalThis.window as any;
 if (!win.DOMParser && typeof DOMParser !== 'undefined') win.DOMParser = DOMParser;
 if (typeof win.setTimeout !== 'function') win.setTimeout = globalThis.setTimeout.bind(globalThis);
@@ -134,7 +137,7 @@ describe('#913 the gear in the board header', () => {
     expect(navSpy.mock.calls[0][0]).toEqual({ view: 'project_config', projectId: PROJECT_ID });
     expect(Object.keys(navSpy.mock.calls[0][0] as object).sort()).toEqual(['projectId', 'view']);
     expect(switchSpy).not.toHaveBeenCalled();
-    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: F.beta });
+    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: F.beta, scroll: BOARD_SCROLL });
   });
 
   it('a folder id that is not a tab is not recorded', async () => {
@@ -143,7 +146,7 @@ describe('#913 the gear in the board header', () => {
     expect(gear).toBeTruthy();
     await fireEvent.click(gear);
     expect(navSpy).toHaveBeenCalledTimes(1);
-    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: null });
+    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: null, scroll: BOARD_SCROLL });
   });
 
   it('with a one-folder project the row is shown, so the gear records that folder', async () => {
@@ -151,7 +154,7 @@ describe('#913 the gear in the board header', () => {
     const gear = gearOf(container)[0];
     expect(gear).toBeTruthy();
     await fireEvent.click(gear);
-    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: F.alpha });
+    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: F.alpha, scroll: BOARD_SCROLL });
   });
 
   it('the gear is disabled when the board has no project', async () => {

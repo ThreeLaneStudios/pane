@@ -25,6 +25,9 @@ import { boardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
 import { setEditorSavePromise } from '$lib/stores/editorSave';
 import { mockData } from '../../../vitest-setup';
 
+/** #915: the record now also carries where the board was scrolled (jsdom has no layout, so all zero). */
+const BOARD_SCROLL = { left: 0, top: 0, columns: expect.any(Object) };
+
 // Shims the mocked window lacks (see KanbanBoard.folderTabs.test.ts).
 const win = globalThis.window as any;
 if (!win.DOMParser && typeof DOMParser !== 'undefined') win.DOMParser = DOMParser;
@@ -295,7 +298,7 @@ describe('#917 New Note, New Sheet, and Cmd+N open the new item on the Desk', ()
     await fireEvent.click(cardEl('Alpha one'));
     await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
     await tick();
-    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: null });
+    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: null, scroll: BOARD_SCROLL });
 
     clearBoardReturn();
     navSpy.mockImplementation((() => Promise.reject(new Error('nav failed'))) as any);
