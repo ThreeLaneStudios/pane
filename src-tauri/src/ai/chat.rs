@@ -2821,6 +2821,76 @@ pub(crate) fn build_show_view_navigate_action(
 }
 
 
+/// What `show_view` does with one call (#1104): the action to send to the
+/// screen (none when the call is refused), the text the agent is told, and an
+/// optional line for the tool-results log.
+pub(crate) struct ShowViewDecision {
+    pub action: Option<serde_json::Value>,
+    pub reply: String,
+    pub log: Option<String>,
+}
+
+/// Decides one `show_view` call once its project is known. `folder_param` is
+/// the raw `folder_id` value, if the call carried one. A blank text value counts
+/// as absent. A folder goes only with the board, and only a real folder tab of
+/// `resolved_project_id` is accepted (`resolve_board_folder_tab`). Every refusal
+/// returns no action, so nothing navigates and a corrected call in the same reply
+/// still can. An unrecognized view is rejected visibly, as before.
+pub(crate) fn decide_show_view(
+    conn: &rusqlite::Connection,
+    view_param: &str,
+    folder_param: Option<&serde_json::Value>,
+    resolved_project_id: &str,
+) -> ShowViewDecision {
+    let refuse = |reply: String| ShowViewDecision { action: None, log: Some(format!("⚠️ {}", reply)), reply };
+    let folder_text: Option<String> = match folder_param {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return refuse("show_view: folder_id must be text, a folder's ID or name. Nothing was opened.".to_string());
+        }
+    };
+    let Some(folder_text) = folder_text else {
+        let action = build_show_view_navigate_action(view_param, resolved_project_id, None);
+        let reply = if action.get("error").is_some() {
+            format!("show_view failed: \"{}\" is not a view I can show.", view_param)
+        } else {
+            format!("Showing {} view", view_param)
+        };
+        return ShowViewDecision { action: Some(action), reply, log: None };
+    };
+    match view_param {
+        "kanban" => match crate::ai::tools::resolve_board_folder_tab(conn, resolved_project_id, &folder_text) {
+            Ok((folder_id, folder_name)) => ShowViewDecision {
+                action: Some(build_show_view_navigate_action(view_param, resolved_project_id, Some(&folder_id))),
+                reply: format!("Showing board, folder '{}'", folder_name),
+                log: None,
+            },
+            Err(reason) => refuse(reason),
+        },
+        "settings" | "project_config" => refuse("folder_id only goes with the board.".to_string()),
+        other => {
+            let action = build_show_view_navigate_action(other, resolved_project_id, None);
+            ShowViewDecision {
+                action: Some(action),
+                reply: format!("show_view failed: \"{}\" is not a view I can show.", other),
+                log: None,
+            }
+        }
+    }
+}
+
+/// True when a `navigate` call carries a `folder_id` it must refuse: the field
+/// is present and is not null or blank text. `navigate` opens a note or a
+/// project's board; a folder's tab is `show_view`'s.
+pub(crate) fn navigate_has_folder_id(params: &serde_json::Value) -> bool {
+    match params.get("folder_id") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
 /// §4.6.3 — taint check. Pure/testable: given the iteration-start taint
 /// snapshot and a requested tool name, returns `Ok(())` when it may run, or the
 /// exact user-facing refusal text when it may not.
@@ -12802,22 +12872,29 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                             "[AI-STREAM] show_view: view={}, project_id={}",
                                             view_param, resolved_pid
                                         );
-                                        // Folder tabs arrive with #910; no folder is named here.
-                                        let action = build_show_view_navigate_action(view_param, &resolved_pid, None);
-                                        // #3043 round 2 — tell the model (and the
-                                        // transcript) the truth about what
-                                        // happened: a rejected view never "shows",
-                                        // so never claim it did.
-                                        if action.get("error").is_some() {
-                                            tool_results_for_provider.push(format!(
-                                                "show_view failed: \"{}\" is not a view I can show.",
-                                                view_param
-                                            ));
-                                        } else {
-                                            tool_results_for_provider
-                                                .push(format!("Showing {} view", view_param));
+                                        // #1104: the board may open on one of the
+                                        // project's folder tabs. #3043 round 2: tell
+                                        // the model (and the transcript) the truth
+                                        // about what happened: a rejected view or a
+                                        // refused folder never "shows", so never
+                                        // claim it did, and set no navigation.
+                                        let decision = {
+                                            let conn_guard = db_clone.0.lock().unwrap();
+                                            decide_show_view(
+                                                &conn_guard,
+                                                view_param,
+                                                tool_call.params.get("folder_id"),
+                                                &resolved_pid,
+                                            )
+                                        };
+                                        if let Some(line) = decision.log {
+                                            eprintln!("[AI-STREAM] show_view: refused: {}", decision.reply);
+                                            tool_results_log.push(line);
                                         }
-                                        navigate_action = Some(action);
+                                        tool_results_for_provider.push(decision.reply);
+                                        if decision.action.is_some() {
+                                            navigate_action = decision.action;
+                                        }
                                     }
                                 }
                             } else {
@@ -12874,6 +12951,18 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             // was pushed" and push one, regardless of which of the three
                             // branches ran or what they matched.
                             let results_count_before_navigate = tool_results_for_provider.len();
+                            // #1104: a folder's tab is `show_view`'s. Refuse the
+                            // whole call, never ignore the field, and navigate
+                            // nowhere, so a corrected call still works.
+                            if navigate_has_folder_id(&tool_call.params) {
+                                let refusal =
+                                    "navigate does not take folder_id. Use show_view with folder_id to open a folder's tab."
+                                        .to_string();
+                                eprintln!("[AI-STREAM] navigate: refused a folder_id");
+                                tool_results_log.push(format!("⚠️ {}", refusal));
+                                tool_results_for_provider.push(refusal);
+                                continue;
+                            }
                             // #1088: a view is already pending in this reply
                             // (for instance create_note opened its note). Answer
                             // truthfully instead of the false "could not
@@ -25162,7 +25251,8 @@ mod tests_1030_prompt_parts {
 
     /// Native tool definitions (OpenAI shape) for the richest runtime with crew,
     /// measured with Pane's Claude ratio. Measured figure and ceiling are named
-    /// in the PR body: measured 7,785 tokens, ceiling 7,813 (same small-headroom
+    /// in the PR body: measured 7,567 tokens (#1104; 7,479 before it added
+    /// `show_view`'s `folder_id`), ceiling 7,813 (same small-headroom
     /// convention as the prompt guard).
     const WIRE_TOOLS_TOKEN_BUDGET: usize = 7_813;
 
@@ -25686,7 +25776,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "29c1b59e8d91b3570c713be1e5b4d62793b666b2652b6844f136e0c12f397eac",
+            "fbc019e91aca71329164bf7bd62bf3caaa812d6406b5fd4aa46ddb8bb90902c6",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -26981,6 +27071,181 @@ mod tests_909_agent_navigation {
             out.navigates
         );
         assert!(out.navigates.iter().all(|n| n.get("error").is_some()), "{:?}", out.navigates);
+    }
+
+    // ---- #1104: show_view opens the board on a folder tab ----
+
+    fn seed_folder(db: &DbState, id: &str, name: &str, parent: &str, is_system: i64) {
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (id, name, description, parent_id, is_system) VALUES (?1, ?2, '', ?3, ?4)",
+                rusqlite::params![id, name, parent, is_system],
+            )
+            .expect("seed folder");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_with_folder_id_builds_a_board_action_carrying_folder_id() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        for given in ["Design", "f-1", "dEsIgN"] {
+            let args = format!(r#"{{"project_id":"Alpha","folder_id":"{}"}}"#, given);
+            let out = run(vec![calls_body(&[("show_view", &args)])], None, &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{}: {:?} / {}", given, out.navigates, out.last_request);
+            assert_eq!(out.navigates[0]["view"], "kanban", "{}", given);
+            assert_eq!(out.navigates[0]["project_id"], "p-1", "{}", given);
+            assert_eq!(out.navigates[0]["folder_id"], "f-1", "{}: {:?}", given, out.navigates[0]);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_folder_id_refuses_a_non_tab_and_navigates_nowhere() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        seed_folder(&f.db, "f-sys", "Secret Attachments", "p-1", 1);
+        seed_folder(&f.db, "f-other", "Elsewhere", "p-2", 0);
+        for given in ["f-sys", "Secret Attachments", "f-other", "Missing"] {
+            let args = format!(r#"{{"project_id":"Alpha","folder_id":"{}"}}"#, given);
+            let out = run(vec![calls_body(&[("show_view", &args)])], None, &f.db).await;
+            assert_eq!(out.navigates.len(), 0, "{}: no navigation, no fallback to the board: {:?}", given, out.navigates);
+            assert!(out.last_request.contains("is not a folder tab in this project"), "{}: {}", given, out.last_request);
+            assert!(out.last_request.contains("f-1 (Design)"), "{}: the real tabs are listed: {}", given, out.last_request);
+            assert!(!out.last_request.contains("Elsewhere"), "{}: {}", given, out.last_request);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_folder_id_with_settings_or_project_config_is_refused_not_ignored() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        for view in ["settings", "project_config"] {
+            let args = format!(r#"{{"view":"{}","project_id":"Alpha","folder_id":"Design"}}"#, view);
+            let out = run(vec![calls_body(&[("show_view", &args)])], None, &f.db).await;
+            assert_eq!(out.navigates.len(), 0, "{}: refused, not opened: {:?}", view, out.navigates);
+            assert!(out.last_request.contains("folder_id only goes with the board."), "{}: {}", view, out.last_request);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_a_refused_folder_sets_no_navigation_and_a_corrected_call_still_navigates() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        let out = run(
+            vec![calls_body(&[
+                ("show_view", r#"{"project_id":"Alpha","folder_id":"Desgin"}"#),
+                ("show_view", r#"{"project_id":"Alpha","folder_id":"Design"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_eq!(out.navigates.len(), 1, "{:?} / {}", out.navigates, out.last_request);
+        assert_eq!(out.navigates[0]["folder_id"], "f-1");
+        // The turn ends once a view opens, so the refusal's text reaches the
+        // provider only through the paired result; the decision's own text is
+        // pinned by `decide_show_view_names_the_folder_it_showed`.
+        assert_eq!(out.navigates[0]["view"], "kanban");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_folder_id_resolves_against_the_project_open_on_the_desk_in_a_home_session() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        seed_folder(&f.db, "f-2", "Design", "p-2", 0);
+        let ctx = serde_json::json!({ "deskProjectId": "p-2" });
+        let out = run(vec![calls_body(&[("show_view", r#"{"folder_id":"Design"}"#)])], Some(ctx), &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?} / {}", out.navigates, out.last_request);
+        assert_eq!(out.navigates[0]["project_id"], "p-2");
+        assert_eq!(out.navigates[0]["folder_id"], "f-2");
+        // With nothing open on the Desk and no project named, the agent is told to ask.
+        let none = run(vec![calls_body(&[("show_view", r#"{"folder_id":"Design"}"#)])], None, &f.db).await;
+        assert_eq!(none.navigates.len(), 0, "{:?}", none.navigates);
+        assert!(none.last_request.contains("needs a project named"), "{}", none.last_request);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_folder_id_in_a_project_session_uses_the_session_project() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        let ctx = serde_json::json!({ "projectId": "p-1" });
+        let out = run(vec![calls_body(&[("show_view", r#"{"folder_id":"Design"}"#)])], Some(ctx), &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?} / {}", out.navigates, out.last_request);
+        assert_eq!(out.navigates[0]["folder_id"], "f-1");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_a_blank_folder_id_is_absent_and_a_non_text_one_is_refused() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        let blank = run(vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","folder_id":"   "}"#)])], None, &f.db).await;
+        assert_eq!(blank.navigates.len(), 1, "{:?}", blank.navigates);
+        assert!(blank.navigates[0].get("folder_id").is_none(), "{:?}", blank.navigates[0]);
+        let number = run(vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","folder_id":7}"#)])], None, &f.db).await;
+        assert_eq!(number.navigates.len(), 0, "{:?}", number.navigates);
+        assert!(number.last_request.contains("folder_id must be text"), "{}", number.last_request);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_with_folder_id_is_refused_and_names_show_view() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        let out = run(vec![calls_body(&[("navigate", r#"{"project_id":"Alpha","folder_id":"Design"}"#)])], None, &f.db).await;
+        assert_eq!(out.navigates.len(), 0, "refused, not opened: {:?}", out.navigates);
+        assert!(
+            out.last_request.contains("navigate does not take folder_id. Use show_view with folder_id to open a folder's tab."),
+            "{}",
+            out.last_request
+        );
+        // The same call without the stray field still opens the board.
+        let plain = run(vec![calls_body(&[("navigate", r#"{"project_id":"Alpha"}"#)])], None, &f.db).await;
+        assert_eq!(plain.navigates.len(), 1, "{:?}", plain.navigates);
+    }
+
+    #[test]
+    fn decide_show_view_names_the_folder_it_showed() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("migrations");
+        conn.execute("INSERT INTO projects (id, name, description, parent_id, is_system) VALUES ('p-1', 'Alpha', '', NULL, 0)", []).unwrap();
+        conn.execute("INSERT INTO projects (id, name, description, parent_id, is_system) VALUES ('f-1', 'Design', '', 'p-1', 0)", []).unwrap();
+        let shown = decide_show_view(&conn, "kanban", Some(&serde_json::json!("design")), "p-1");
+        assert_eq!(shown.reply, "Showing board, folder 'Design'");
+        assert_eq!(shown.action.as_ref().unwrap()["folder_id"], "f-1");
+        assert!(shown.log.is_none());
+        let refused = decide_show_view(&conn, "kanban", Some(&serde_json::json!("Nope")), "p-1");
+        assert!(refused.action.is_none(), "a refusal sets no navigation");
+        assert!(refused.reply.contains("is not a folder tab in this project"), "{}", refused.reply);
+        assert!(refused.log.is_some(), "a refusal is logged");
+        let plain = decide_show_view(&conn, "kanban", None, "p-1");
+        assert_eq!(plain.reply, "Showing kanban view");
+        assert!(plain.action.as_ref().unwrap().get("folder_id").is_none());
+    }
+
+    #[test]
+    fn navigate_has_folder_id_reads_only_a_real_value() {
+        assert!(navigate_has_folder_id(&serde_json::json!({ "folder_id": "Design" })));
+        assert!(navigate_has_folder_id(&serde_json::json!({ "folder_id": 5 })));
+        assert!(!navigate_has_folder_id(&serde_json::json!({ "folder_id": "  " })));
+        assert!(!navigate_has_folder_id(&serde_json::json!({ "folder_id": null })));
+        assert!(!navigate_has_folder_id(&serde_json::json!({ "project_id": "Alpha" })));
     }
 
     // ---- pure helpers ----

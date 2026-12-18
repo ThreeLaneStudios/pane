@@ -187,3 +187,32 @@ describe('decideNavigationAction — #3036 PR2', () => {
     });
   });
 });
+
+describe('decideNavigationAction — #1104 the board opens on a folder tab', () => {
+  it('a kanban payload with folder_id yields open_project carrying folderId', () => {
+    expect(decideNavigationAction({ view: 'kanban', project_id: 'proj-123', folder_id: 'folder-9' })).toEqual({
+      kind: 'open_project',
+      projectId: 'proj-123',
+      view: 'kanban',
+      folderId: 'folder-9',
+    });
+  });
+
+  it('a project_config payload with folder_id carries no folderId', () => {
+    const decision = decideNavigationAction({ view: 'project_config', project_id: 'proj-123', folder_id: 'folder-9' });
+    expect(decision).toEqual({ kind: 'open_project', projectId: 'proj-123', view: 'project_config' });
+    expect(decision).not.toHaveProperty('folderId');
+  });
+
+  it('no folder_id gives no folderId, on a kanban payload and on a bare project payload', () => {
+    for (const payload of [{ view: 'kanban', project_id: 'proj-123' }, { project_id: 'proj-123' }]) {
+      const decision = decideNavigationAction(payload);
+      expect(decision).toEqual({ kind: 'open_project', projectId: 'proj-123', view: 'kanban' });
+      expect(decision).not.toHaveProperty('folderId');
+    }
+  });
+
+  it('an empty folder_id gives no folderId', () => {
+    expect(decideNavigationAction({ view: 'kanban', project_id: 'proj-123', folder_id: '' })).not.toHaveProperty('folderId');
+  });
+});

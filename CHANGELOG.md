@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Ask the agent to open a project's folder and the board opens on that folder's tab. If the folder is not one of the project's tabs, the agent says so and lists the ones that are. (#1104)
 - Folders no longer appear in the left menu, which now lists categories and projects only. Add, rename, and delete folders from the tabs on a project's board. (#912)
 - Every project's board now always shows its folder tabs, with a + at the end to add a folder. Right-click a folder tab, or press the Menu key or Shift+F10 on it, to rename or delete it; deleting a folder moves its cards to the project's default folder. (#912)
 - A project's board now has a gear in its header that opens the project's settings. Back from those settings returns you to the board, on the folder you were looking at. Right-click a card and choose Move to... to move it to another folder in this project or in another project, using the same searchable list as the New session window. (#913, #914)

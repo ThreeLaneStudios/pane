@@ -62,7 +62,7 @@ export interface NavigateStreamPayload {
 
 export type NavigationDecision =
   | { kind: 'open_note'; projectId: string; noteId: string; folderId?: string }
-  | { kind: 'open_project'; projectId: string; view: CanvasViewType }
+  | { kind: 'open_project'; projectId: string; view: CanvasViewType; folderId?: string }
   | { kind: 'open_view'; view: CanvasViewType }
   | { kind: 'error'; message: string };
 
@@ -118,7 +118,15 @@ export function decideNavigationAction(nav: NavigateStreamPayload): NavigationDe
         message: `Navigation failed: "${view}" is not a recognized view.`,
       };
     }
-    return { kind: 'open_project', projectId: nav.project_id, view };
+    // #1104: only the board can open on a folder tab; any other screen
+    // ignores a folder (the backend refuses to send one with them).
+    const folderId = view === 'kanban' && nav.folder_id ? nav.folder_id : undefined;
+    return {
+      kind: 'open_project',
+      projectId: nav.project_id,
+      view,
+      ...(folderId ? { folderId } : {}),
+    };
   }
 
   // 3. A bare, project-free screen switch — navigate_home/_all_tasks/etc.,
