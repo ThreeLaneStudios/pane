@@ -23,7 +23,7 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import Sidebar from './Sidebar.svelte';
 import * as api from '$lib/api';
-import { projects } from '$lib/stores/app';
+import { projects, activeNote } from '$lib/stores/app';
 import { canvasState } from '$lib/stores/canvas';
 import { simulateTauriEvent } from '../../../vitest-setup';
 import { EVENT_DATA_CHANGED, ENTITY_FOLDER, REASON_CREATED, REASON_DELETED } from '$lib/refreshEvent';
@@ -61,6 +61,15 @@ function mount(rows: Project[]) {
   vi.spyOn(api, 'listCategories').mockResolvedValue([{ category: 'Work', color: '#336699' }] as any);
   vi.spyOn(api, 'syncProjectsWithNotebooks').mockResolvedValue(rows);
   return render(Sidebar, { props: {} });
+}
+
+/** Resolves once the canvas leaves home, whatever view it lands on. No timer: the subscription is the wait. */
+function waitForLeaveHome(): Promise<void> {
+  return new Promise(resolveWhen => {
+    const off = canvasState.subscribe(s => {
+      if (s.view !== 'home') { queueMicrotask(() => off()); resolveWhen(); }
+    });
+  });
 }
 
 /** Resolves when the store satisfies the predicate. No timer: the subscription is the wait. */
@@ -166,6 +175,36 @@ describe('#912 the project right-click menu has no New Folder', () => {
       expect(screen.queryByText(label), label).not.toBeNull();
     }
     expect(container.querySelector('.context-menu')).not.toBeNull();
+  });
+
+  it('11: Open lands on the project\'s board with no note open, and no notes_browser state is ever set (#918)', async () => {
+    const seen: string[] = [];
+    const off = canvasState.subscribe((s) => seen.push(s.view));
+    activeNote.set({ meta: { id: 'stale', title: 'Stale' } } as any);
+    mount([FLAT, ...FOLDERS]);
+    const projectRow = (await screen.findByText('Flat Project')).closest('.project-item') as HTMLElement;
+    await fireEvent.contextMenu(projectRow);
+    const open = await screen.findByText('Open');
+    await fireEvent.click(open);
+    await waitForLeaveHome();
+    off();
+    const state = get(canvasState);
+    expect(state.view).toBe('kanban');
+    expect(state.context.projectId).toBe('p-flat');
+    expect(get(activeNote)).toBeNull();
+    expect(seen).not.toContain('notes_browser');
+    expect(screen.queryByText('Open'), 'the menu closes').toBeNull();
+  });
+
+  it('12: ProjectContextMenu takes onOpen and its Open item has no navigateTo of its own (#918)', () => {
+    const menu = readFileSync(resolve(__dirname, 'ProjectContextMenu.svelte'), 'utf-8');
+    expect(menu).toMatch(/onOpen\??:\s*\(project: Project\) => void/);
+    const open = menu.slice(menu.indexOf('function openProject'), menu.indexOf('async function toggleFavorite'));
+    expect(open).toContain('onOpen');
+    expect(open).not.toContain('navigateTo');
+    expect(open).not.toContain('notes_browser');
+    const sidebar = readFileSync(resolve(__dirname, 'Sidebar.svelte'), 'utf-8');
+    expect(sidebar).toMatch(/onOpen=\{selectProject\}/);
   });
 });
 

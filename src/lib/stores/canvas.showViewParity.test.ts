@@ -198,6 +198,16 @@ describe('show_view (tools.rs) <-> canvas.ts SHOW_VIEW_SCREENS parity (#3036 PR2
     expect(rsScreens).not.toContain('calendar');
   });
 
+  it("13: #918: 'notes_browser' is in neither RENDERED_CANVAS_VIEWS nor USER_REACHABLE_VIEWS (no user control or agent request opens the old folder view; #920 deletes it), and the SHOW_VIEW_SCREENS subset check still holds", () => {
+    expect(tsRenderedViews.length).toBeGreaterThan(0);
+    expect(tsUserReachableViews.length).toBeGreaterThan(0);
+    expect(tsRenderedViews, "'notes_browser' must stay OUT of RENDERED_CANVAS_VIEWS").not.toContain('notes_browser');
+    expect(tsUserReachableViews, "'notes_browser' must stay OUT of USER_REACHABLE_VIEWS").not.toContain('notes_browser');
+    expect(tsScreens).not.toContain('notes_browser');
+    expect(rsScreens).not.toContain('notes_browser');
+    for (const screen of tsScreens) expect(tsUserReachableViews).toContain(screen);
+  });
+
   it('known dead/unrendered CanvasViewType values are NOT in SHOW_VIEW_SCREENS on either side (welcome/today/tag/tags-manage/task_detail have no CanvasRenderer.svelte render branch)', () => {
     const deadViews = ['welcome', 'today', 'tag', 'tags-manage', 'task_detail'];
     for (const dead of deadViews) {

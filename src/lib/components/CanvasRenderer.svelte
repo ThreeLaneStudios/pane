@@ -59,17 +59,6 @@
     }
   }
   
-  // Filtered projects when a filter is active
-  let filteredProjects = $derived(
-    currentCanvasState.context.projectFilter 
-      ? $projects.filter(p => 
-          currentCanvasState.context.projectFilter!.some(f => 
-            p.name.toLowerCase().includes(f.toLowerCase())
-          )
-        )
-      : $projects
-  );
-
   // #2335/#2370: noteService.selectNote() calls canvasState.update() on every card click
   // (noteService.ts:~95), but by the time that update() fires, selectNote() has ALREADY set
   // $activeNote to the just-clicked note one line earlier (noteService.ts:91, before the
@@ -392,15 +381,6 @@
     }
   }
 
-  function handleProjectClick(project: Project) {
-    navigateTo({
-      view: 'notes_browser',
-      projectId: project.id,
-      folderId: project.parent_id || undefined
-    });
-    sendChatMessage(`Show me details for project "${project.name}"`);
-  }
-
   function handleNoteClick(note: NoteMeta) {
     navigateTo({
       view: 'note_editor',
@@ -497,25 +477,6 @@
         <div class="loading-spinner"></div>
         <span>Loading...</span>
       </div>
-    {:else if currentCanvasState.view === 'project_list' && currentCanvasState.context.projectFilter}
-      <!-- Filtered project list -->
-      <div class="project-list-view">
-        <div class="filter-label">Showing {currentCanvasState.context.projectFilter.length} projects</div>
-        <div class="projects-grid">
-          {#each filteredProjects as project}
-            <button 
-              class="project-card"
-              onclick={() => handleProjectClick(project)}
-            >
-              <div class="project-name">{project.name}</div>
-              {#if project.description}
-                <div class="project-description">{project.description}</div>
-              {/if}
-            </button>
-          {/each}
-        </div>
-      </div>
-    
     {:else if currentCanvasState.view === 'project_list'}
       <ProjectsView />
     

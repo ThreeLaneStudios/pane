@@ -12,9 +12,9 @@
  *  NP-8  Scrubber width reflects position / duration
  *  NP-9  handleGoToNote — null noteId no-op (PR5b)
  *  NP-10 handleGoToNote — same-note guard (PR5b)
- *  NP-11 handleGoToNote — IPC error → toast shown, selectNote not called (PR5b)
- *  NP-12 handleGoToNote — resolves via readNote IPC and calls selectNote (PR5b)
- *  NP-16 Cross-project ↗ opens source note in its project view (#1876-fix)
+ *  NP-11 handleGoToNote — IPC error → toast shown, navigateTo not called (PR5b, #918)
+ *  NP-12 handleGoToNote — resolves via readNote IPC and opens the note on the Desk (PR5b, #918)
+ *  NP-16 Cross-project ↗ opens the source note on the Desk, in its own project (#1876-fix, #918)
  *  NP-17 Rapid-click guard — button disabled during IPC (#1876-fix)
  *  NP-18 Toast on IPC error (#1876-fix)
  *  NP-19 Same-note guard regression — readNote not called (#1876-fix)
@@ -409,6 +409,7 @@ describe('NP-9 — handleGoToNote: null noteId is a no-op', () => {
 
     expect(noteService.selectNote).not.toHaveBeenCalled();
     expect(api.readNote).not.toHaveBeenCalled();
+    expect(navigation.navigateTo).not.toHaveBeenCalled();
   });
 });
 
@@ -438,12 +439,13 @@ describe('NP-10 — handleGoToNote: same-note guard (no-op when already on that 
     await flush();
 
     expect(noteService.selectNote).not.toHaveBeenCalled();
+    expect(navigation.navigateTo).not.toHaveBeenCalled();
   });
 });
 
 // ─── NP-11: handleGoToNote ─── IPC error → toast + no selectNote ─────
 
-describe('NP-11 — handleGoToNote: IPC error → toast shown, selectNote not called', () => {
+describe('NP-11 — handleGoToNote: IPC error → toast shown, navigateTo and selectNote not called', () => {
   const noteId = 'note-uuid-ipc-error';
 
   beforeEach(() => {
@@ -466,6 +468,7 @@ describe('NP-11 — handleGoToNote: IPC error → toast shown, selectNote not ca
     await flush();
 
     expect(noteService.selectNote).not.toHaveBeenCalled();
+    expect(navigation.navigateTo).not.toHaveBeenCalled();
   });
 
   it('shows error toast when readNote throws', async () => {
@@ -564,7 +567,7 @@ describe('NP-12 — handleGoToNote: resolves NoteMeta via readNote IPC and calls
     expect(api.readNote).toHaveBeenCalledWith('', noteId);
   });
 
-  it('calls selectNote with the NoteMeta from readNote result', async () => {
+  it('#918: opens the note with ONE navigateTo to note_editor (the project from readNote, the note id) and never calls selectNote', async () => {
     const { container } = render(NavPlayer);
     await flush();
 
@@ -574,10 +577,10 @@ describe('NP-12 — handleGoToNote: resolves NoteMeta via readNote IPC and calls
     fireEvent.click(btn);
     await flush();
 
-    expect(noteService.selectNote).toHaveBeenCalledTimes(1);
-    expect(noteService.selectNote).toHaveBeenCalledWith(
-      expect.objectContaining({ id: noteId, title: 'Target Note' })
-    );
+    expect((navigation.navigateTo as ReturnType<typeof vi.fn>).mock.calls).toEqual([
+      [{ view: 'note_editor', projectId: 'project-b', noteId }],
+    ]);
+    expect(noteService.selectNote).not.toHaveBeenCalled();
   });
 });
 
@@ -597,7 +600,7 @@ describe('NP-16 — cross-project ↗ opens source note in its project view', ()
     activeNote.set(mkNoteContent(otherMeta));
   });
 
-  it('calls navigateTo with notes_browser view and projectId from readNote result', async () => {
+  it('#918: calls navigateTo once with note_editor, the project from readNote, and the note id', async () => {
     const { container } = render(NavPlayer);
     await flush();
 
@@ -606,35 +609,22 @@ describe('NP-16 — cross-project ↗ opens source note in its project view', ()
     fireEvent.click(btn);
     await flush();
 
-    expect(navigation.navigateTo).toHaveBeenCalledWith(
-      expect.objectContaining({ view: 'notes_browser', projectId: 'project-b' })
-    );
+    expect((navigation.navigateTo as ReturnType<typeof vi.fn>).mock.calls).toEqual([
+      [{ view: 'note_editor', projectId: 'project-b', noteId }],
+    ]);
   });
 
-  it('calls selectNote after navigateTo (ordering via invocationCallOrder)', async () => {
+  it('#918: never opens the folder view and never calls selectNote', async () => {
     const { container } = render(NavPlayer);
     await flush();
 
-    const btn = container.querySelector('.np-goto-btn') as HTMLButtonElement;
-    fireEvent.click(btn);
+    fireEvent.click(container.querySelector('.np-goto-btn') as HTMLButtonElement);
     await flush();
 
-    const navOrder = (navigation.navigateTo as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
-    const selectOrder = (noteService.selectNote as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
-    expect(navOrder).toBeLessThan(selectOrder);
-  });
-
-  it('calls selectNote with NoteMeta shape (has .id not .meta.id)', async () => {
-    const { container } = render(NavPlayer);
-    await flush();
-
-    const btn = container.querySelector('.np-goto-btn') as HTMLButtonElement;
-    fireEvent.click(btn);
-    await flush();
-
-    const arg = (noteService.selectNote as ReturnType<typeof vi.fn>).mock.calls[0][0];
-    expect(arg.id).toBe(noteId);
-    expect(arg).not.toHaveProperty('meta');
+    const views = (navigation.navigateTo as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0].view);
+    expect(views.length).toBeGreaterThan(0);
+    expect(views).not.toContain('notes_browser');
+    expect(noteService.selectNote).not.toHaveBeenCalled();
   });
 });
 
@@ -666,7 +656,7 @@ describe('NP-17 — rapid-click guard disables button during IPC', () => {
     expect(btn.disabled).toBe(true);
 
     resolve(mkNoteContent(noteMeta));
-    // flush multiple times to drain: readNote resolve → navigateTo → selectNote → finally
+    // flush multiple times to drain: readNote resolve → navigateTo → finally
     await flush();
     await flush();
     await flush();
@@ -748,6 +738,7 @@ describe('NP-19 — same-note guard regression: readNote not called when already
 
     expect(api.readNote).not.toHaveBeenCalled();
     expect(noteService.selectNote).not.toHaveBeenCalled();
+    expect(navigation.navigateTo).not.toHaveBeenCalled();
   });
 });
 
@@ -774,5 +765,16 @@ describe('EQ bar animation is composite-only', () => {
       expect(kf).toMatch(/transform:\s*scaleY/);
       expect(kf).not.toMatch(/height:/);
     }
+  });
+});
+
+describe('#918 NavPlayer.svelte has no way to open the folder view', () => {
+  const src = readFileSync(resolve('src/lib/components/NavPlayer.svelte'), 'utf-8');
+
+  it('names no notes_browser view and does not import noteService (paired: it still navigates to note_editor)', () => {
+    expect(src).toContain("view: 'note_editor'");
+    expect(src).not.toContain('notes_browser');
+    expect(src).not.toMatch(/import[^;]*noteService/);
+    expect(src).not.toContain('selectNote');
   });
 });

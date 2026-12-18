@@ -25,7 +25,6 @@
     playerDuration,
   } from '$lib/stores/player';
   import { activeNote } from '$lib/stores/app';
-  import * as noteService from '$lib/services/noteService';
   import { readNote } from '$lib/api';
   import { navigateTo } from '$lib/services/navigation';
 
@@ -185,8 +184,8 @@
       // Direct DB lookup via IPC — bypasses the notebook-scoped notes store
       // which evicts cross-project notes on navigation (noteService.ts:115).
       const noteContent = await readNote('', id);
-      await navigateTo({ view: 'notes_browser', projectId: noteContent.meta.project_id });
-      await noteService.selectNote(noteContent.meta);
+      // #918: the note fills the Desk in its own project, one navigation.
+      await navigateTo({ view: 'note_editor', projectId: noteContent.meta.project_id, noteId: id });
     } catch (e) {
       console.error('[NavPlayer] Failed to open source note:', e);
       showErrorToast('Could not open source note');

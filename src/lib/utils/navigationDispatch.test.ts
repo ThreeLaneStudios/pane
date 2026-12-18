@@ -55,9 +55,15 @@ describe('decideNavigationAction — #3036 PR2', () => {
 
   describe('bare project navigation (the headline bug fix)', () => {
 
-    it('project_id with the backend\'s now-fixed "notes_browser" view produces the same decision explicitly', () => {
+    it('14: project_id with view notes_browser is a visible error, not open_project (#918: the folder view is no longer a screen anything can open)', () => {
       const decision = decideNavigationAction({ project_id: 'proj-123', view: 'notes_browser' });
-      expect(decision).toEqual({ kind: 'open_project', projectId: 'proj-123', view: 'notes_browser' });
+      expect(decision.kind).toBe('error');
+      expect((decision as any).message).toContain('notes_browser');
+    });
+
+    it('14b: view notes_browser with no project is an error too', () => {
+      const decision = decideNavigationAction({ view: 'notes_browser' });
+      expect(decision.kind).toBe('error');
     });
 
     it('project_id with a show_view project-scoped screen (project_config) honors that view instead of defaulting', () => {

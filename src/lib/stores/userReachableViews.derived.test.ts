@@ -206,12 +206,27 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
     expect(scanResult.citations.get('note_list')).toBeUndefined();
   });
 
-  it('all other screens Matt\'s manual enumeration named (all_tasks, home, note_editor, notes_browser, project_config, project_list, settings, trash, kanban) are present in the derived set — the scan agrees with Matt everywhere except the note_list finding above', () => {
+  it("#918: 'notes_browser' is GONE from the derived set: no user control opens the old folder view, the scan finds no call site for it, and the scan is not empty", () => {
+    expect(scanResult.views.size).toBeGreaterThan(5);
+    expect(scanResult.views).not.toContain('notes_browser');
+    expect(scanResult.citations.get('notes_browser')).toBeUndefined();
+  });
+
+  it("#918: 'note_editor' is reached from the quick switcher's helper and the audio player's go-to-note arrow (pinned by path, not by count, because the count moves with every sibling piece)", () => {
+    const paths = (scanResult.citations.get('note_editor') ?? []).map((c) => c.path.replace(/\\/g, '/'));
+    expect(paths).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/utils\/quickSwitcherOpen\.ts$/),
+        expect.stringMatching(/components\/NavPlayer\.svelte$/),
+      ]),
+    );
+  });
+
+  it('all other screens Matt\'s manual enumeration named (all_tasks, home, note_editor, project_config, project_list, settings, trash, kanban) are present in the derived set — the scan agrees with Matt everywhere except the note_list finding above', () => {
     const mattsLiteralTargets = [
       'all_tasks',
       'home',
       'note_editor',
-      'notes_browser',
       'project_config',
       'project_list',
       'settings',

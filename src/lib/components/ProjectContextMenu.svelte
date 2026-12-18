@@ -10,6 +10,8 @@
   interface Props {
     project: Project;
     onClose: () => void;
+    /** #918: what "Open" does. The Sidebar passes the same function a click on the project uses. */
+    onOpen?: (project: Project) => void;
     onNewCategory?: (projectId: string) => void;
     onUnfavorite?: () => void;
     onArchive?: () => void;
@@ -17,7 +19,7 @@
     position: { x: number; y: number };
   }
 
-  let { project, onClose, onNewCategory, onUnfavorite, onArchive, onDelete, position }: Props = $props();
+  let { project, onClose, onOpen, onNewCategory, onUnfavorite, onArchive, onDelete, position }: Props = $props();
 
   // Check if project is favorited (DB-backed via is_favorite column)
   let isFavorited = $derived(project.is_favorite ?? false);
@@ -35,8 +37,8 @@
   });
 
   function openProject() {
-    // Navigate to project detail view
-    navigateTo({ view: 'notes_browser', projectId: project.id });
+    // #918: the same as clicking the project (its board); the Sidebar owns that.
+    onOpen?.(project);
     onClose();
   }
 
