@@ -1271,7 +1271,8 @@
           activeNote.set(null);
           await navigateTo({
             view: decision.view,
-            projectId: decision.projectId
+            projectId: decision.projectId,
+            ...(decision.folderId ? { folderId: decision.folderId } : {})
           });
           return;
         }

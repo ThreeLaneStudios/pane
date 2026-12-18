@@ -466,7 +466,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "navigate".to_string(),
-            description: "Open a note, or a project's board. Pass note_id to open a note (its project and folder resolve automatically), or project_id to open that project's board. For a named SCREEN (tasks, settings, home, etc.) use show_view or the dedicated navigate_* tools instead.".to_string(),
+            description: "Open a note, or a project's board. Pass note_id to open a note (its project and folder resolve automatically), or project_id to open that project's board. For a named SCREEN (tasks, settings, home, etc.) or a folder's tab, use show_view (with folder_id) or the dedicated navigate_* tools instead.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -572,7 +572,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "show_view".to_string(),
-            description: "Open a project's board, or a settings screen. This navigates the app, it does NOT list items in chat. Defaults to the board when 'view' is omitted. The project is the one named in 'project_id', else this session's project, else the project open on the Desk; if none can be found, the tool says a project must be named. Pass view='project_config' for a project's settings, or view='settings' for app settings. For tasks across projects use navigate_all_tasks.".to_string(),
+            description: "Open a project's board, or a settings screen. This navigates the app, it does NOT list items in chat. Defaults to the board when 'view' is omitted. The project is the one named in 'project_id', else this session's project, else the project open on the Desk; if none can be found, the tool says a project must be named. Pass view='project_config' for a project's settings, or view='settings' for app settings. Pass folder_id (a folder's ID or name) to open the board on that folder's tab. For tasks across projects use navigate_all_tasks.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -584,6 +584,10 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                     "project_id": {
                         "type": "string",
                         "description": "Project UUID or name. Optional: defaults to this session's project, else the project open on the Desk. Ignored by 'settings'."
+                    },
+                    "folder_id": {
+                        "type": "string",
+                        "description": "Folder ID or name. Optional, board only: opens that tab. Must be one of the project's folder tabs; refused with 'settings' and 'project_config'."
                     }
                 },
                 "required": []
@@ -2857,13 +2861,63 @@ fn resolve_folder_branch_a(
 }
 
 
-/// RED STUB (#1104): replaced by the real resolver in the next commit.
+/// The folder tab `show_view` opens the board on (#1104). A tab is a direct
+/// child of `project_id` that is not a system folder: the same rule as the
+/// board's `boardTabFolders` (`src/lib/utils/boardFolderFilter.ts`), written in
+/// SQL. `raw` is a folder ID or a name (name case-insensitive; an ID wins over a
+/// name; surrounding spaces ignored). Returns the folder's id and name.
+///
+/// Every refusal is the same shape and lists only the project's real tabs, so a
+/// system folder, another project's folder, a nested folder, and a missing one
+/// are indistinguishable and none of their names is revealed. This takes the
+/// project the caller already resolved; it reads nothing else about the session.
 pub(crate) fn resolve_board_folder_tab(
-    _conn: &rusqlite::Connection,
-    _project_id: &str,
-    _raw: &str,
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    raw: &str,
 ) -> Result<(String, String), String> {
-    Err(String::new())
+    let given = raw.trim();
+    // Tabs belong to a top-level project; a folder has none.
+    let is_project = conn
+        .query_row("SELECT 1 FROM projects WHERE id = ?1 AND parent_id IS NULL", rusqlite::params![project_id], |_| Ok(()))
+        .is_ok();
+    let tabs: Vec<(String, String)> = if !is_project {
+        Vec::new()
+    } else {
+        conn.prepare(
+            "SELECT id, name FROM projects \
+             WHERE parent_id = ?1 AND (is_system IS NULL OR is_system = 0) \
+             ORDER BY name",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(rusqlite::params![project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|e| format!("Could not read the project's folder tabs: {}", e))?
+    };
+
+    if let Some(tab) = tabs.iter().find(|(id, _)| id == given) {
+        return Ok(tab.clone());
+    }
+    let wanted = given.to_lowercase();
+    let by_name: Vec<&(String, String)> =
+        tabs.iter().filter(|(_, name)| !wanted.is_empty() && name.to_lowercase() == wanted).collect();
+    match by_name.len() {
+        1 => Ok(by_name[0].clone()),
+        0 => Err(format!(
+            "Folder '{}' is not a folder tab in this project. Folders with a tab: {}",
+            given,
+            format_folder_list(&tabs)
+        )),
+        _ => {
+            let colliding: Vec<(String, String)> = by_name.into_iter().cloned().collect();
+            Err(format!(
+                "Folder name '{}' matches more than one folder tab: {}. Retry by folder ID, not by name.",
+                given,
+                format_folder_list(&colliding)
+            ))
+        }
+    }
 }
 
 
@@ -25043,10 +25097,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 44, "bcf1ceb9bb684c40fd50ac0a89876b4d761c9c9aa6b497e7b4249eb2e735441d"),
-            ("anthropic", true, 45, "0d00c5c7aeb274049cf0f6ca70d54b39f88119ff7371ecd32ba79481d19baa76"),
-            ("openclaw", false, 41, "6afac178a0a636aba5bcfbfeb02a9226d882fb577062346b0d1d37d015a62657"),
-            ("openclaw", true, 42, "29c1b59e8d91b3570c713be1e5b4d62793b666b2652b6844f136e0c12f397eac"),
+            ("anthropic", false, 44, "d40cf064c463c25081be3c9c331a4f0076c674ee1aaae6f3a891ad297c36dc08"),
+            ("anthropic", true, 45, "d477534e241cbdb9b171df4acf2d53e8c49e891a0c66c00ae9aa6f394a108ae9"),
+            ("openclaw", false, 41, "2c532133297ac784032090ffdb4d5db82e860c35613c64b6c1dcf88c7b8b06f6"),
+            ("openclaw", true, 42, "fbc019e91aca71329164bf7bd62bf3caaa812d6406b5fd4aa46ddb8bb90902c6"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
@@ -25768,7 +25822,7 @@ mod tests_1104_board_folder_tab {
         folder(&conn, "f-2", "design", "p-1", 0);
         folder(&conn, "f-3", "Other", "p-1", 0);
         let err = resolve_board_folder_tab(&conn, "p-1", "DESIGN").unwrap_err();
-        assert!(err.contains("more than one folder tab") && err.contains("by ID"), "{}", err);
+        assert!(err.contains("more than one folder tab") && err.contains("Retry by folder ID"), "{}", err);
         assert!(err.contains("f-1 (Design)") && err.contains("f-2 (design)"), "{}", err);
         assert!(!err.contains("f-3"), "only the two that match: {}", err);
     }

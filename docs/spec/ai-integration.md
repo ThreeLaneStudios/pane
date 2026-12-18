@@ -3533,6 +3533,12 @@ this PR:
   project is the one named, else the session's own project, else, in a
   Home session, the project open on the Desk; with none, the tool answers
   that a project must be named and nothing navigates (#909).
+  An optional `folder_id` (a folder's ID or name) opens the board on that
+  folder's tab (#1104): only a direct, non-system child of the resolved
+  project is a tab (the board's own rule); anything else, a `folder_id`
+  with `settings` or `project_config`, or a non-text value is refused and
+  nothing navigates. `navigate` takes no `folder_id` and refuses a stray one,
+  pointing to `show_view`. See `home-views.md` §42.7.
   (#3036 PR2 originally also added `task_list` and
   `dashboard` here; #3043 removed both — see this subsection's ruling box
   above.)
