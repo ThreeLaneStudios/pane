@@ -8,6 +8,10 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Picking a note in the quick switcher (Cmd+K) now opens it on the Desk at once, with no flash of the old folder screen and no wait. (#918)
+- The go-to-note arrow on an audio player opens the note on the Desk. (#918)
+- Open in a project's right-click menu opens the project's board, the same as clicking the project. (#918)
+- internal: Nothing opens the old folder view any more: its last callers are re-routed, the dead filtered project list is removed, and `notes_browser` leaves `USER_REACHABLE_VIEWS` and `RENDERED_CANVAS_VIEWS`. The view's code is deleted in #920. (#918)
 - Open a card and come back with the Board button: the board is where you left it, scrolled sideways across the columns and up and down within each column. Opening the board any other way, such as from the left menu, shows it from the top left. (#915)
 - Opening a task-list item from a notification or Due Today now always highlights it, without waiting a fixed moment first, and scrolls it into view. (#919)
 - internal: Removed the `pane-highlight-subtask` window event and its 150 ms and 1,800 ms timers; the board's return record carries the scroll. (#915, #919)
