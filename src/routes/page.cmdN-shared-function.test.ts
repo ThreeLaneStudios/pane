@@ -101,6 +101,21 @@ describe('#3044 (revisited) — +page.svelte source actually calls the shared fu
     expect(handlerSrc![0]).not.toMatch(/__paneNewNote/);
   });
 
+  // #1139 PR 1: Cmd+N names the project the Desk shows, not $activeProject
+  // alone (a note opened from another project does not set activeProject).
+  it('#1139: the Cmd+N branch passes deskProjectId($canvasState, $activeNote), falling back to $activeProject', () => {
+    const handlerSrc = PAGE_SOURCE.match(/if \(meta && e\.key === 'n' && !e\.shiftKey\) \{[\s\S]*?\n    \}/);
+    expect(handlerSrc![0]).toMatch(/noteService\.createNewNote\(\s*deskProjectId\(\$canvasState, \$activeNote\)/);
+    expect(handlerSrc![0]).toMatch(/\$activeProject/);
+    expect(PAGE_SOURCE).toMatch(/import \{ deskProjectId \} from '\$lib\/stores\/deskProject'/);
+  });
+
+  it('#1139: DeskNote uses the shared helper, not its own copy of the rule', () => {
+    const deskNote = readFileSync(resolve(__dirname, '../lib/components/DeskNote.svelte'), 'utf-8');
+    expect(deskNote).toMatch(/deskProjectId\(/);
+    expect(deskNote).not.toMatch(/\$activeNote \? \(\$activeNote\.meta\?\.project_id/);
+  });
+
   it('the kanban early-return guard is still the only thing that skips calling it', () => {
     const handlerSrc = PAGE_SOURCE.match(/if \(meta && e\.key === 'n' && !e\.shiftKey\) \{[\s\S]*?\n    \}/);
     expect(handlerSrc![0]).toMatch(/canvasState\.view === 'kanban'/);
