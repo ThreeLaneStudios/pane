@@ -21,6 +21,7 @@
   import { get } from 'svelte/store';
   import { activeNote, projects } from '$lib/stores/app';
   import { canvasState } from '$lib/stores/canvas';
+  import { deskProjectId } from '$lib/stores/deskProject';
   import * as api from '$lib/api';
   import * as noteService from '$lib/services/noteService';
   import { navigateTo } from '$lib/services/navigation';
@@ -42,9 +43,7 @@
 
   // The header names the open note's own project and folder. With no note
   // open (a load failure, or the null gap of a switch) it names the context's.
-  let headerProjectId = $derived(
-    $activeNote ? ($activeNote.meta?.project_id || undefined) : $canvasState.context.projectId
-  );
+  let headerProjectId = $derived(deskProjectId($canvasState, $activeNote));
   let headerFolderId = $derived(
     $activeNote ? ($activeNote.meta?.folder_id || undefined) : $canvasState.context.folderId
   );

@@ -199,11 +199,12 @@ describe('noteService.createNewNote() — #3044 shared function, zero components
 });
 
 describe('RED-ON-REVERT guard — #3044 ruling: default_folder_id, never a folder scan or hardcoded name check', () => {
-  it('createNewNote()\'s source does not filter folders by is_system or check for the literal folder names \'AI\'/\'Pane System\'', async () => {
+  it('createNewItem()\'s source does not filter folders by is_system or check for the literal folder names \'AI\'/\'Pane System\'', async () => {
     const { readFileSync } = await import('fs');
     const { resolve } = await import('path');
     const source = readFileSync(resolve(__dirname, 'noteService.ts'), 'utf-8');
-    const fnMatch = source.match(/export async function createNewNote\(\)[\s\S]*?\n\}/);
+    // #1139: the body moved to createNewItem; createNewNote is its wrapper.
+    const fnMatch = source.match(/export async function createNewItem\([\s\S]*?\n\}/);
     expect(fnMatch).toBeTruthy();
     const body = fnMatch![0];
     expect(body).not.toMatch(/is_system/);

@@ -8,6 +8,7 @@
   import CanvasRenderer from '$lib/components/CanvasRenderer.svelte';
   import Onboarding from '$lib/components/Onboarding.svelte';
   import * as noteService from '$lib/services/noteService';
+  import { deskProjectId } from '$lib/stores/deskProject';
   import {
     notebooks,
     activeNotebook,
@@ -481,7 +482,9 @@
       // on the board calls. No window global, no "is the right
       // component mounted" precondition: this works from every screen,
       // including ones the board never renders for (e.g. project_config).
-      noteService.createNewNote();
+      // #1139: the project the Desk shows (a note opened from another project
+      // does not set $activeProject), else $activeProject.
+      noteService.createNewNote(deskProjectId($canvasState, $activeNote) ?? $activeProject?.id);
     }
 
     // #3044 ruling: Cmd+T removed — only Cmd+N creates a note.

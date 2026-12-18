@@ -97,7 +97,7 @@ describe('#3044 (revisited) — +page.svelte source actually calls the shared fu
   it('the Cmd+N branch calls noteService.createNewNote() directly', () => {
     const handlerSrc = PAGE_SOURCE.match(/if \(meta && e\.key === 'n' && !e\.shiftKey\) \{[\s\S]*?\n    \}/);
     expect(handlerSrc).toBeTruthy();
-    expect(handlerSrc![0]).toMatch(/noteService\.createNewNote\(\)/);
+    expect(handlerSrc![0]).toMatch(/noteService\.createNewNote\(/);
     expect(handlerSrc![0]).not.toMatch(/__paneNewNote/);
   });
 
