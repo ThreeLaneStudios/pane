@@ -18,16 +18,43 @@
 import { get, writable } from 'svelte/store';
 import { navigateTo } from '$lib/services/navigation';
 
+/**
+ * #915: where the board was scrolled when the user left it, read from the live
+ * DOM at that moment. Pixels, as measured; nothing here is a size of ours.
+ */
+export interface BoardScroll {
+  /** The columns row, sideways. */
+  left: number;
+  /** The columns row, up and down. */
+  top: number;
+  /** Each expanded column's own scroll, keyed by the column's status. */
+  columns: Record<string, number>;
+}
+
 export interface BoardReturn {
   projectId: string;
   /** The folder tab that was selected, or null for All cards. Always an effective tab. */
   folderId: string | null;
+  /** #915: absent unless the board that wrote the record was mounted and loaded. */
+  scroll?: BoardScroll;
+}
+
+/** #915: what a mounting board takes, once, when it was opened by "Board". */
+export interface PendingBoardScroll {
+  projectId: string;
+  folderId: string | null;
+  scroll: BoardScroll;
 }
 
 export const boardReturn = writable<BoardReturn | null>(null);
 
-export function rememberBoardReturn(projectId: string, folderId: string | null): void {
+export function rememberBoardReturn(projectId: string, folderId: string | null, _scroll?: BoardScroll): void {
   boardReturn.set({ projectId, folderId });
+}
+
+/** STUB (#915): neutral body, replaced in the build commit. */
+export function takeBoardScroll(_projectId: string | undefined): PendingBoardScroll | null {
+  return null;
 }
 
 /** The record, only if it was written for this project. */
