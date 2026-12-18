@@ -25,6 +25,7 @@ import { canvasState } from '$lib/stores/canvas';
 import { activeNote, projects } from '$lib/stores/app';
 import { boardReturn, rememberBoardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
 import { dispatchDataChanged, ENTITY_NOTE, REASON_DELETED } from '$lib/refreshEvent';
+import { openNoteFromSwitcher } from '$lib/utils/quickSwitcherOpen';
 import { mockData } from '../../../vitest-setup';
 import type { NoteContent, Project } from '$lib/types';
 
@@ -192,6 +193,21 @@ describe('DeskNote Board (#916, §42.7)', () => {
     expect(document.body.textContent).toContain('This note could not be opened.');
     await fireEvent.click(boardButton());
     expect(navSpy).toHaveBeenCalledWith({ view: 'home' });
+  });
+});
+
+describe('DeskNote Board after the quick switcher (#920, PIN: Kitteh\'s audit of #1128)', () => {
+  it('a note opened from the quick switcher writes no board record, so Board goes to All cards', async () => {
+    await openNoteFromSwitcher({ id: 'n-open', slug: 'n-open', project_id: 'p-one', folder_id: 'f-one' } as any);
+    expect(navSpy).toHaveBeenCalledTimes(1);
+    expect(navSpy).toHaveBeenCalledWith({ view: 'note_editor', noteId: 'n-open', projectId: 'p-one' });
+    expect(get(boardReturn)).toBeNull();
+    navSpy.mockClear();
+    render(DeskNote, { props: {} });
+    await tick();
+    await fireEvent.click(boardButton());
+    expect(navSpy).toHaveBeenCalledTimes(1);
+    expect(navSpy).toHaveBeenCalledWith({ view: 'kanban', projectId: 'p-one', folderId: undefined });
   });
 });
 

@@ -4,14 +4,14 @@
  *
  * The note view on the Desk, driven through the real `CanvasRenderer`, the
  * real `navigateTo`, and the real `Editor`: `note_editor` is drawn by
- * `DeskNote`, not `NotesBrowser`; Board leaves no note open and keeps the
+ * `DeskNote`; Board leaves no note open and keeps the
  * chat's session; Escape does nothing; a note that cannot be loaded shows a
  * message; the shell and the Editor survive a note switch, a data-change
  * event, and a same-note echo; a trash of the open note, from anywhere,
  * closes to its board once with "Moved to Trash"; the message has no timer.
  *
- * Red at base: `CanvasRenderer` draws `NotesBrowser` for `note_editor`, which
- * closes the note on Escape, shows no message on a failed load, and has no
+ * Red at base: `CanvasRenderer` drew the old folder view for `note_editor`, which
+ * closed the note on Escape, shows no message on a failed load, and has no
  * Board control or trash notice.
  */
 import './_window-event-shim';
@@ -111,16 +111,17 @@ afterEach(() => {
 });
 
 describe('#916 the note view is DeskNote', () => {
-  it('note_editor renders DeskNote, not NotesBrowser; notes_browser still renders NotesBrowser', async () => {
+  it('note_editor renders DeskNote; a stray notes_browser state draws the Unknown view fallback and no folder view (#920)', async () => {
     render(CanvasRenderer, { props: {} });
     await openNote('n-a');
     expect(deskNoteEl(), 'note_editor draws DeskNote').not.toBeNull();
-    expect(document.querySelector('.project-aggregate-view'), 'NotesBrowser is not drawn for note_editor').toBeNull();
+    expect(document.querySelector('.project-aggregate-view'), 'no folder view is drawn for note_editor').toBeNull();
     expect(document.querySelectorAll('.ProseMirror').length, 'one Editor, mounted once').toBe(1);
 
-    await navigation.navigateTo({ view: 'notes_browser', projectId: 'p-desk' });
+    canvasState.set({ view: 'notes_browser', data: {}, context: { projectId: 'p-desk' } } as any);
     await flush();
-    expect(document.querySelector('.project-aggregate-view'), 'notes_browser still draws NotesBrowser').not.toBeNull();
+    expect(document.body.textContent, 'the fallback names the unknown view').toContain('Unknown view: notes_browser');
+    expect(document.querySelector('.project-aggregate-view'), 'a stray notes_browser draws no folder view').toBeNull();
     expect(deskNoteEl()).toBeNull();
   }, 15000);
 
@@ -153,7 +154,7 @@ describe('#916 the note view is DeskNote', () => {
   it('Escape on an open note changes nothing', async () => {
     render(CanvasRenderer, { props: {} });
     await openNote('n-a');
-    // Any open Editor, so that at base (NotesBrowser) this fails on Escape itself.
+    // Any open Editor, so that on the old folder view this fails on Escape itself.
     await vi.waitFor(() => expect(document.querySelector('.ProseMirror')).not.toBeNull());
     const node = document.querySelector('.ProseMirror')!;
     node.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
@@ -260,7 +261,7 @@ describe('#916 a trashed note closes to its board', () => {
   it('a deleted event for the open id (note or sheet) closes to the board and shows "Moved to Trash"; an event for another id does nothing', async () => {
     render(CanvasRenderer, { props: {} });
     await openNote('n-a');
-    // Any open Editor, so that at base (NotesBrowser) this fails on the trash itself.
+    // Any open Editor, so that on the old folder view this fails on the trash itself.
     await vi.waitFor(() => expect(document.querySelector('.ProseMirror')).not.toBeNull());
 
     // Another id: nothing.

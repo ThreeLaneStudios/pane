@@ -36,6 +36,7 @@ import {
   type PlayerTrack,
 } from '$lib/stores/player';
 import { activeNote } from '$lib/stores/app';
+import { boardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
 import type { NoteMeta, NoteContent } from '$lib/types';
 
 // ─── Mock noteService ─────────────────────────────────────────────────────────
@@ -540,9 +541,9 @@ describe('NP-15 — audio.load() is NOT called when track.src is empty string', 
   });
 });
 
-// ─── NP-12: handleGoToNote ─── resolves via IPC and calls selectNote ───
+// ─── NP-12: handleGoToNote ─── resolves via IPC and opens the note with one navigateTo ───
 
-describe('NP-12 — handleGoToNote: resolves NoteMeta via readNote IPC and calls selectNote', () => {
+describe('NP-12 — handleGoToNote: resolves NoteMeta via readNote IPC and opens the note with one navigateTo', () => {
   const noteId = 'note-uuid-target';
   const targetMeta = mkNoteMeta({ id: noteId, title: 'Target Note', notebook: 'Bitcoin', project_id: 'project-b' });
   const otherMeta = mkNoteMeta({ id: 'note-uuid-other', title: 'Other', notebook: 'Inbox', project_id: 'project-a' });
@@ -584,9 +585,9 @@ describe('NP-12 — handleGoToNote: resolves NoteMeta via readNote IPC and calls
   });
 });
 
-// ─── NP-16: Cross-project ↗ opens source note in its project view ───
+// ─── NP-16: Cross-project ↗ opens the source note on the Desk in its own project ───
 
-describe('NP-16 — cross-project ↗ opens source note in its project view', () => {
+describe('NP-16 — cross-project ↗ opens the source note on the Desk in its own project', () => {
   const noteId = 'note-x';
   const noteMeta = mkNoteMeta({ id: noteId, title: 'Source Note', notebook: 'Bitcoin', project_id: 'project-b' });
   const otherMeta = mkNoteMeta({ id: 'other-note', title: 'Other', notebook: 'Inbox', project_id: 'project-a' });
@@ -625,6 +626,18 @@ describe('NP-16 — cross-project ↗ opens source note in its project view', ()
     expect(views.length).toBeGreaterThan(0);
     expect(views).not.toContain('notes_browser');
     expect(noteService.selectNote).not.toHaveBeenCalled();
+  });
+
+  it('#920 PIN: the arrow writes no board return record, so Board on that note goes to All cards', async () => {
+    clearBoardReturn();
+    const { container } = render(NavPlayer);
+    await flush();
+
+    fireEvent.click(container.querySelector('.np-goto-btn') as HTMLButtonElement);
+    await flush();
+
+    expect((navigation.navigateTo as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+    expect(get(boardReturn)).toBeNull();
   });
 });
 
