@@ -17,6 +17,7 @@ import { get } from 'svelte/store';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import KanbanBoard from './KanbanBoard.svelte';
+import { mountBand } from './_mountBand';
 import * as api from '$lib/api';
 import * as navigation from '$lib/services/navigation';
 import { canvasState } from '$lib/stores/canvas';
@@ -82,6 +83,8 @@ async function mountBoard(context: Record<string, unknown> = {}) {
     context: { projectId: PROJECT_ID, projectName: 'Open Project', ...context },
   } as any);
   const result = render(KanbanBoard, { props: {} });
+  // #1139: New Note and New Sheet are the Desk band's buttons; they call the board's registered handlers.
+  mountBand();
   await vi.waitFor(() => expect(result.container.querySelector('.kanban-columns')).toBeTruthy());
   return result;
 }

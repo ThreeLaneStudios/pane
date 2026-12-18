@@ -68,22 +68,23 @@
 //
 // Fake provider endpoint: none. Creating a project is a local DB write
 // (`create_project`, a plain SQLite INSERT) and creating a sheet is too
-// (`handleCreateNewSheet`, `KanbanBoard.svelte:891` → `api.createSheet` →
+// (`handleCreateNewSheet` in `KanbanBoard.svelte` → `api.createSheet` →
 // the real `create_sheet` Tauri command) — no AI call on this entire path,
 // confirmed by direct read of both. The project's "Agent for the first
 // session" picker auto-selects Scout (`is_default`), already seeded by
 // every other journey's shared fixture — this journey never touches that
 // picker.
 //
-// Test labels: the New Sheet button has no `data-testid`, only
-// `title="New Sheet"` (confirmed, `KanbanBoard.svelte:899`) — this journey
-// uses the plain attribute selector `[title="New Sheet"]`, the same
-// pattern `getByTitle('Settings')`/`getByTitle('Home')` already establish
-// for title-only controls elsewhere in this repo's journeys.
+// Test labels: the New Sheet button is in the Desk's header band
+// (`DeskHeader.svelte`), with `title="New Sheet"` and
+// `data-testid="desk-band-new-sheet"` — this journey uses the title
+// selector `[title="New Sheet"]`, the same pattern
+// `getByTitle('Settings')`/`getByTitle('Home')` already establish for
+// title-controls elsewhere in this repo's journeys.
 //
 // #486 dialog-marking: none needed, and there is no dialog on this path
 // at all to check against the survey. Confirmed by direct read of
-// `KanbanBoard.svelte`'s template: clicking "New Sheet" creates the sheet and
+// `DeskHeader.svelte` and `KanbanBoard.svelte`: clicking "New Sheet" creates the sheet and
 // navigates to `note_editor` (#917), so the sheet fills the Desk in `DeskNote`
 // (a plain header and body, not a floating dialog, no `role="dialog"`, no
 // backdrop/scrim, nothing to mark). Before #917 it opened a side panel beside
@@ -91,8 +92,8 @@
 // did for `.canvas-container` on the board is confirmed by the CI journeys run.
 //
 // No spec touch: every file this journey touches (`Sidebar.svelte`,
-// `ProjectsView.svelte`, `ProjectSettings.svelte`, `KanbanBoard.svelte`)
-// is outside `scripts/check-spec-first.sh`'s `CORE_BEHAVIORAL_PATTERN`
+// `ProjectsView.svelte`, `ProjectSettings.svelte`, `KanbanBoard.svelte`,
+// `DeskHeader.svelte`) is outside `scripts/check-spec-first.sh`'s `CORE_BEHAVIORAL_PATTERN`
 // (anchored to `Onboarding.svelte$`/`Settings.svelte$` plus a handful of
 // `src-tauri/src/` modules, none of which this journey's steps reach) —
 // confirmed by direct read of the gate script, not trusted from Reed's
@@ -104,40 +105,10 @@
 // a real click, fill, or focus, consistent with every other journey's own
 // §25.13 known-limit line.
 //
-// PR 521 round 2: the old single 'add-a-sheet' step opened the caret AND
-// clicked through to "New Sheet" in one action — Matt's ruling: split it
-// in two so the docs page actually shows a reader where to click, instead
-// of jumping straight from the caret to the finished grid. 'open-the-
-// sheet-menu' now opens the caret and stops there, its screenshot showing
-// the real open menu with "New Sheet" in it; 'add-a-sheet' picks up from
-// that still-open menu and clicks the item. This is exactly the shape the
-// previous round's own comment already named as the enabling fact:
-// `handleNewSheetFromCaret` (`KanbanBoard.svelte:828`) closes the menu
-// SYNCHRONOUSLY on click, before `handleCreateNewSheet` even runs — so
-// stopping the action one click earlier is the only way to ever get the
-// open menu into a screenshot at all; splitting the step is not a
-// workaround for that fact, it's the direct consequence of it.
-//
-// Frame check, confirmed by direct read, not guessed: `.sheet-caret-menu`
-// (`KanbanBoard.svelte`'s `<style>` block) is `position: absolute` inside
-// `.sheet-caret-wrap` (`position: relative`), which sits inside
-// `.kanban-actions` → `.kanban-header` (`position: sticky; top: 0`) →
-// `.kanban-board`. None of those ancestors, nor `.canvas-container` /
-// `.canvas-content` above them, set `overflow: hidden` anywhere on this
-// path — `.canvas-content`'s own `overflow: auto` (`CanvasRenderer.svelte`)
-// clips only content that exceeds ITS box, and the sticky header (pinned
-// to the top of that same box, unscrolled on this journey) plus the short
-// popover beneath it never approaches that edge at this journey's
-// 1200×800 window. `.sheet-caret-overlay` (`position: fixed; inset: 0;
-// z-index: 999`) sits BEHIND the menu's own `z-index: 1000` and is itself
-// transparent, so it never covers the menu at its own centre point either.
-// `_frame.ts`'s climb still lands on `.canvas-container` (the same direct
-// child of `.main-content` every other step in this file already climbs
-// to) — the menu is a plain in-flow popover, not a portal, so it was
-// never going to force a different boundary. No `role="dialog"`/
-// `aria-modal` is added to the menu for this — it is a `role="menu"`,
-// correctly not a dialog candidate, and `_frame.ts`'s panel-root/`.app`
-// candidates already cover it without one.
+// The buttons are in the Desk's header band: "New Sheet" is a plain labelled
+// button at this window size and a plus sign in a narrow window, so the journey
+// clicks the visible "New Sheet" button by its title (`[title="New Sheet"]`),
+// which the band keeps in every state.
 import { test, expect } from '../fixtures';
 import { runJourney, type JourneyStep, type Journey } from './_runner';
 
@@ -217,108 +188,30 @@ const steps: JourneyStep[] = [
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('[data-testid="kanban-board"]')).toBe(true);
-      // The flat "New Sheet" button only renders when the kanban
-      // header is >= 720px wide (`KanbanBoard.svelte:893`,
-      // `headerButtonMode` from `newSheetButtonLayout.ts`) — below that
-      // it folds into the caret ("More create options"). In this
-      // journey the left menu is pinned open and the chat panel is
-      // docked (see this file's header comment), so the header is
-      // reliably under 720px and `[title="New Sheet"]` is correctly
-      // ABSENT here, not a failure — asserting it was asserting
-      // something true only at a wider header width than this journey
-      // ever runs at. Dropped; "New Sheet" reachability is instead
-      // proven below by step 3 (`open-the-sheet-menu`) and step 4
-      // (`add-a-sheet`) actually driving the caret and its menu item, not
-      // by a standalone visibility check here. "New Note" stays here
-      // because it renders in every header-width mode
-      // (`KanbanBoard.svelte:906-915`, outside the `headerButtonMode`
-      // branch entirely), so it's a valid assertion regardless of width.
-      expect(await tauriPage.isVisible('[title="New Note"]')).toBe(true);
-    },
-  },
-  {
-    // PR 521 round 2: this step used to click the caret AND the menu
-    // item in one action — Matt's ruling: split it so the docs page
-    // shows a reader the menu itself before the sheet exists. This step
-    // now stops right after opening it; `add-a-sheet` below picks up
-    // from here and clicks the item.
-    name: 'open-the-sheet-menu',
-    title: `Open the sheet menu.`,
-    caption: `Click “New Sheet,” or in a narrower window, the arrow beside “New Note.”`,
-    action: async (tauriPage) => {
-      // This journey's header width is reliably under 720px (see
-      // 'open-the-project's check above and this file's header
-      // comment), so New Sheet lives inside the caret menu, not as its
-      // own button (`KanbanBoard.svelte:917-942`) — drive the real
-      // control a person would actually see at this width rather than
-      // resizing the window or closing a panel to force the full
-      // button back. The caret (`title="More create options"`) is a
-      // plain click target, not hover-gated — same non-hover discipline
-      // as every other control in this file (see header comment);
-      // `onclick={() => sheetCaretOpen = !sheetCaretOpen}` flips a
-      // plain `$state` boolean on the real-click branch, confirmed by
-      // direct read. Stopping here — not clicking the item too — is
-      // what gets the real open menu, with "New Sheet" in it, into this
-      // step's own screenshot at all.
-      await tauriPage.click('[title="More create options"]');
-      await tauriPage.waitForSelector('.sheet-caret-menu', 10000);
-    },
-    check: async (tauriPage) => {
-      // Both touched so `_frame.ts`'s Half 2 (a check-touched element
-      // that resolves real but covered is a hard failure, not a silent
-      // drop) actually proves the menu is on screen and unobstructed —
-      // see this file's header comment for why nothing covers it here.
-      expect(await tauriPage.isVisible('.sheet-caret-menu')).toBe(true);
-      // `.sheet-caret-item` is the menu's one and only item, and no
-      // flat `[title="New Sheet"]` button is rendered at the same time
-      // in this header mode (`{#if headerButtonMode !== 'menu'}` is
-      // false here) — "New Sheet" is unambiguous text at this moment.
-      expect(await tauriPage.getByText('New Sheet', { exact: true }).isVisible()).toBe(true);
+      // Both create buttons are in the Desk's header band (`DeskHeader.svelte`),
+      // by title, which the band keeps whether a button shows its label or its icon.
+      expect(await tauriPage.isVisible('[data-testid="desk-band"] [title="New Sheet"]')).toBe(true);
+      expect(await tauriPage.isVisible('[data-testid="desk-band"] [title="New Note"]')).toBe(true);
     },
   },
   {
     name: 'add-a-sheet',
     title: `Add a sheet.`,
-    caption: `Click “New Sheet” in the menu. Pane creates a blank sheet and opens it full size on the Desk, ready to fill in.`,
+    caption: `Click “New Sheet” at the top of the Desk. In a narrow window it shows as a plus sign. Pane creates a blank sheet and opens it full size on the Desk, ready to fill in.`,
     action: async (tauriPage) => {
-      // Picks up with the menu still open from 'open-the-sheet-menu'
-      // above — same session, same page, nothing closed it in between.
-      // `.sheet-caret-item` is the menu's one and only item ("New
-      // Sheet") — unique, no text match needed. `handleNewSheetFromCaret`
-      // (`KanbanBoard.svelte:828`) sets `sheetCaretOpen = false`
-      // SYNCHRONOUSLY, before it even calls `handleCreateNewSheet` —
-      // confirmed by direct read — so the menu is already gone from the
-      // DOM again by the time this click resolves. That's expected, not
-      // a frame problem: `.sheet-caret-menu`/`.sheet-caret-item` are
-      // action-touched elements that correctly drop out of this step's
-      // derived frame once they're gone (`_frame.ts`'s Half 1 — real,
-      // action-kind, now-gone elements are dropped, not failed), while
-      // the caret button itself (`.sheet-caret-btn`, unconditionally
-      // rendered in this header mode regardless of open/closed) stays
-      // live, uncovered, and still unions into the frame alongside this
-      // step's check elements below — same `.canvas-container` climb as
-      // before this fix. There is nothing to clip here: the open menu
-      // is simply gone by the time the screenshot is taken, the same as
-      // any other transient popover a step opens and closes within one
-      // action.
-      await tauriPage.click('.sheet-caret-item');
-      // `handleCreateNewSheet` (KanbanBoard.svelte:891) is a real,
-      // unmocked IPC round trip (`api.createSheet` → `create_sheet`) —
-      // see this file's header comment for why no mock endpoint is
-      // needed anywhere on this path.
-      //
-      // SheetGrid.svelte's own `get_sheet_data` load is real and async
-      // too (`loading` state, "Loading sheet…" placeholder) — waiting for
-      // the real grid, not the loading text, is what keeps this step's
-      // screenshot from landing mid-load.
+      await tauriPage.click('[title="New Sheet"]');
+      // The new sheet's grid is a real, unmocked IPC round trip (`api.createSheet`
+      // → `create_sheet`, then the grid's own `get_sheet_data`): waiting for the
+      // real grid, not the loading text, keeps this step's screenshot from
+      // landing mid-load.
       await tauriPage.waitForSelector('[data-testid="sheet-grid"]', 10000);
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('[data-testid="sheet-grid"]')).toBe(true);
-      // #917: the sheet fills the Desk. The board is gone and the note's Board
+      // #917: the sheet fills the Desk. The board is gone and the band's Board
       // button is there.
       expect(await tauriPage.isVisible('[data-testid="kanban-board"]')).toBe(false);
-      expect(await tauriPage.isVisible('.desk-note__board')).toBe(true);
+      expect(await tauriPage.isVisible('[data-testid="desk-band-board"]')).toBe(true);
       // The sheet's title field — a real `<input>`, checked by value, the
       // same `inputValue` pattern `create-an-agent.journey.ts` uses for
       // its own name field, not `getByText` (an input's value is not text

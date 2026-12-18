@@ -1,11 +1,16 @@
 /**
  * KanbanBoard.projectSettingsGear.test.ts: #913 (part of #799), spec
- * `docs/spec/home-views.md` §42.4. The gear at the right end of the board's
- * header opens the project's settings and records where the user came from.
+ * `docs/spec/home-views.md` §42.4. Project settings, the last button of the
+ * Desk's header band, opens the project's settings (the board's own handler,
+ * registered with the band) and records where the user came from.
  *
- * jsdom has no layout, so the header widths are driven by firing the header's
- * ResizeObserver with a width. Real fit is proven in the c65 real-engine tests
- * and the real-Chrome check.
+ * #1139 PR 2: the 32 by 32 gear icon is now a labelled "Project settings"
+ * button in the band, so the pinned size and icon are replaced. Kept: the
+ * lower-case title, last position at every step, never in the caret menu, the
+ * recorded folder, the disabled/absent case, and the overtaken-trip case.
+ *
+ * jsdom has no layout, so the band's measured widths are stubbed. Real fit is
+ * proven in the c65 real-engine tests and the real-Chrome check.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, fireEvent } from '@testing-library/svelte/svelte5';
@@ -18,7 +23,7 @@ import { canvasState } from '$lib/stores/canvas';
 import { boardReturn, rememberBoardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
 import { activeNote, activeProject, projects } from '$lib/stores/app';
 import { mockData } from '../../../vitest-setup';
-import { HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD } from '$lib/utils/newSheetButtonLayout';
+import { mountBand } from './_mountBand';
 
 /** #915: the record now also carries where the board was scrolled (jsdom has no layout, so all zero). */
 const BOARD_SCROLL = { left: 0, top: 0, columns: expect.any(Object) };
@@ -32,18 +37,30 @@ win.addEventListener = globalThis.addEventListener.bind(globalThis);
 win.removeEventListener = globalThis.removeEventListener.bind(globalThis);
 win.dispatchEvent = globalThis.dispatchEvent.bind(globalThis);
 
-// A ResizeObserver the test can fire with a width.
-const resizeCallbacks: Array<(width: number) => void> = [];
+// The band measures its own room and its buttons' boxes. jsdom has no layout, so
+// the room is a number the test sets and every button measures a fixed width.
+let bandRoom = 5000;
 (globalThis as any).ResizeObserver = class {
-  constructor(cb: (entries: unknown[]) => void) {
-    resizeCallbacks.push((width) => cb([{ contentRect: { width } }]));
-  }
   observe() {}
   unobserve() {}
   disconnect() {}
 };
-async function setHeaderWidth(width: number) {
-  resizeCallbacks.forEach((cb) => cb(width));
+function stubMeasures() {
+  vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function () { return bandRoom; });
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    const key = this.getAttribute?.('data-measure') ?? '';
+    const width = !key ? 0 : key === 'left' ? 100 : key.endsWith('-icon') || key === 'caret' ? 30 : 100;
+    return { width, height: 0, top: 0, left: 0, right: width, bottom: 0, x: 0, y: 0, toJSON() { return this; } } as DOMRect;
+  });
+}
+/** Three rooms: every label fits; New Sheet as its icon; nothing fits (New Sheet is folded into the caret). */
+const ROOM = { full: 5000, icon: 330, menu: 0 } as const;
+async function setBandRoom(room: number) {
+  bandRoom = room;
+  // Any change of what the band names measures again.
+  canvasState.update((s) => ({ ...s, context: { ...s.context, projectName: `Gear Project ${room}` } }));
+  projects.update((rows) => rows.map((r) => (r.id === PROJECT_ID ? { ...r, name: `Gear Project ${room}` } : r)));
+  await tick();
   await tick();
 }
 
@@ -62,14 +79,18 @@ async function mountBoard(context: Record<string, unknown> = {}, rows: any[] = [
     context: { projectId: PROJECT_ID, projectName: 'Gear Project', ...context },
   } as any);
   const result = render(KanbanBoard, { props: {} });
+  // The band is the Desk frame's, not the board's: mounted beside it.
+  mountBand();
   await vi.waitFor(() => expect(result.container.querySelector('.kanban-columns')).toBeTruthy());
   return result;
 }
-const gearOf = (c: HTMLElement) => Array.from(c.querySelectorAll<HTMLButtonElement>('.kanban-header button[title="Project settings"]'));
+// Project settings is a band button now; the container argument is kept so every call reads as before.
+const gearOf = (_c: HTMLElement) => Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="desk-band"] button[title="Project settings"]'));
 
 let navSpy: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
-  resizeCallbacks.length = 0;
+  bandRoom = ROOM.full;
+  stubMeasures();
   clearBoardReturn();
   activeNote.set(null);
   activeProject.set(PROJECT_ROW as any);
@@ -84,33 +105,31 @@ afterEach(() => {
   projects.set([]);
 });
 
-describe('#913 the gear in the board header', () => {
-  it('the header has one "Project settings" button, last in the actions and after New Note, at the full, icon, and menu widths', async () => {
+describe('#913 Project settings in the Desk band', () => {
+  it('the band has one "Project settings" button, last in the actions and after New Note, at every step the narrow rule takes', async () => {
     const { container } = await mountBoard();
-    const widths: Array<[string, number]> = [
-      ['full', HEADER_WIDE_THRESHOLD + 100],
-      ['icon', HEADER_NARROW_THRESHOLD + 20],
-      ['menu', HEADER_NARROW_THRESHOLD - 100],
-    ];
-    for (const [mode, width] of widths) {
-      await setHeaderWidth(width);
+    for (const [step, room] of Object.entries(ROOM)) {
+      await setBandRoom(room);
       const gears = gearOf(container);
-      expect(gears, `one gear in ${mode} mode`).toHaveLength(1);
+      expect(gears, `one Project settings in ${step}`).toHaveLength(1);
       const gear = gears[0];
       expect(gear.tagName).toBe('BUTTON');
       expect(gear.getAttribute('aria-label')).toBe('Project settings');
-      const actions = container.querySelector('.kanban-actions')!;
-      expect(actions.lastElementChild, `last child in ${mode} mode`).toBe(gear);
-      const newNote = container.querySelector('.add-task-btn')!;
+      // The words, never an icon, and never narrower than its label.
+      expect(gear.textContent?.trim()).toBe('Project settings');
+      expect(gear.querySelector('svg')).toBeNull();
+      const actions = document.querySelector('.desk-band__actions')!;
+      expect(actions.lastElementChild, `last child in ${step}`).toBe(gear);
+      const newNote = document.querySelector('[data-testid="desk-band-new-note"]')!;
       expect(newNote.compareDocumentPosition(gear) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(gear.closest('.sheet-caret-menu')).toBeNull();
     }
-    // In menu mode the caret is present and opening it does not move the gear into it.
-    const caret = container.querySelector<HTMLElement>('.sheet-caret-btn')!;
+    // In the fold step the caret is present and opening it does not move Project settings into it.
+    const caret = document.querySelector<HTMLElement>('[data-testid="desk-band-caret"]')!;
     expect(caret).toBeTruthy();
     await fireEvent.click(caret);
-    expect(container.querySelector('.sheet-caret-menu')).toBeTruthy();
-    expect(container.querySelector('.sheet-caret-menu button[title="Project settings"]')).toBeNull();
+    expect(document.querySelector('.sheet-caret-menu')).toBeTruthy();
+    expect(document.querySelector('.sheet-caret-menu button[title="Project settings"]')).toBeNull();
     expect(gearOf(container)).toHaveLength(1);
   });
 
@@ -157,12 +176,9 @@ describe('#913 the gear in the board header', () => {
     expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: F.alpha, scroll: BOARD_SCROLL });
   });
 
-  it('the gear is disabled when the board has no project', async () => {
+  it('a board with no project has no Project settings (the band shows no project buttons) and nothing navigates', async () => {
     const { container } = await mountBoard({ projectId: undefined, projectName: undefined });
-    const gear = gearOf(container)[0];
-    expect(gear).toBeTruthy();
-    expect(gear.disabled).toBe(true);
-    await fireEvent.click(gear);
+    expect(gearOf(container)).toHaveLength(0);
     expect(navSpy).not.toHaveBeenCalled();
     expect(get(boardReturn)).toBeNull();
   });

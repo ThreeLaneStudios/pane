@@ -1,7 +1,10 @@
 /**
- * KanbanBoard.noBackArrow.test.ts: #1121 (part of #799), spec
- * `docs/spec/home-views.md` §42.4. The board header had a "<" arrow ("Back to
- * Notebooks") that did nothing. It is gone. Where it was, the header starts with
+ * DeskHeader.noBackArrow.test.ts: #1121 (part of #799), spec
+ * `docs/spec/home-views.md` §42.4. Moved here from KanbanBoard.noBackArrow.test.ts
+ * by #1139 PR 2: the dot, the name, and the buttons are now the Desk frame's
+ * band (DeskHeader), not the board's own header, and every assertion is kept.
+ * The board header had a "<" arrow ("Back to Notebooks") that did nothing. It
+ * is gone. Where it was, the band starts with
  * a small dot in the project's category colour (the colour comes from
  * `api.listCategories()`, the left menu's own source), grey when the project has
  * no category, then the project name. The dot is not a button.
@@ -16,7 +19,7 @@ import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import KanbanBoard from './KanbanBoard.svelte';
+import DeskHeader from './DeskHeader.svelte';
 import * as api from '$lib/api';
 import { canvasState } from '$lib/stores/canvas';
 import { activeNote, activeProject, projects } from '$lib/stores/app';
@@ -58,13 +61,13 @@ async function mountBoard(project: any, others: any[] = []) {
   projects.set(rows as any);
   mockData.tasks = [];
   canvasState.set({ view: 'kanban', data: {}, context: { projectId: project.id, projectName: project.name } } as any);
-  const result = render(KanbanBoard, { props: {} });
-  await vi.waitFor(() => expect(result.container.querySelector('.kanban-columns')).toBeTruthy());
+  const result = render(DeskHeader, { props: {} });
+  await vi.waitFor(() => expect(result.container.querySelector('.desk-band__left')).toBeTruthy());
   return result;
 }
 
-const headerLeft = (c: HTMLElement) => c.querySelector('.kanban-header .header-left') as HTMLElement;
-const dotOf = (c: HTMLElement) => c.querySelector('.kanban-header .board-category-dot') as HTMLElement | null;
+const headerLeft = (c: HTMLElement) => c.querySelector('[data-testid="desk-band"] .desk-band__left') as HTMLElement;
+const dotOf = (c: HTMLElement) => c.querySelector('[data-testid="desk-band"] .desk-band__dot') as HTMLElement | null;
 async function settle() { for (let i = 0; i < 6; i++) { await Promise.resolve(); await tick(); } }
 
 beforeEach(() => {
@@ -85,10 +88,10 @@ afterEach(() => {
 });
 
 describe('#1121 the header has no back arrow', () => {
-  it('10: no .back-btn, no button before the project name, no title naming Notebook; the only item before the h2 is one non-button .board-category-dot', async () => {
+  it('10: no .back-btn, no button before the project name, no title naming Notebook; the only item before the h2 is one non-button .desk-band__dot', async () => {
     const { container } = await mountBoard(mkProject('p-a', 'Alpha', 'Work'));
     await settle();
-    expect(container.querySelector('.kanban-header .back-btn')).toBeNull();
+    expect(container.querySelector('[data-testid="desk-band"] .back-btn')).toBeNull();
     expect(headerLeft(container).querySelector('button')).toBeNull();
     for (const el of Array.from(container.querySelectorAll('[title], [aria-label]'))) {
       expect(`${el.getAttribute('title') ?? ''} ${el.getAttribute('aria-label') ?? ''}`).not.toMatch(/notebook/i);
@@ -97,14 +100,14 @@ describe('#1121 the header has no back arrow', () => {
     const h2 = headerLeft(container).querySelector('h2')!;
     const before = kids.slice(0, kids.indexOf(h2));
     expect(before).toHaveLength(1);
-    expect(before[0].classList.contains('board-category-dot')).toBe(true);
+    expect(before[0].classList.contains('desk-band__dot')).toBe(true);
     expect(before[0].tagName).not.toBe('BUTTON');
   });
 
-  it('10 paired: the h2 shows the project name and the gear is there', async () => {
+  it('10 paired: the h2 shows the project name and Project settings is there', async () => {
     const { container } = await mountBoard(mkProject('p-a', 'Alpha', 'Work'));
     expect(headerLeft(container).querySelector('h2')!.textContent).toBe('Alpha');
-    expect(container.querySelector('.kanban-header button[title="Project settings"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="desk-band"] button[title="Project settings"]')).not.toBeNull();
   });
 });
 
@@ -118,8 +121,8 @@ describe('#1121 the dot colour comes from list_categories', () => {
     await vi.waitFor(() => expect(dotOf(b.container)?.style.backgroundColor).toBe(rgb(COLOR_HOME)));
   });
 
-  it('12 static pair: KanbanBoard.svelte calls listCategories; its script and markup have no hex colour literal, #00E4E4, or #666666 outside comments, and the dot rules use the --fg-4 token', () => {
-    const src = stripComments(readFileSync(resolve(__dirname, 'KanbanBoard.svelte'), 'utf-8'));
+  it('12 static pair: DeskHeader.svelte calls listCategories; its script and markup have no hex colour literal, #00E4E4, or #666666 outside comments, and the dot rules use the --fg-4 token', () => {
+    const src = stripComments(readFileSync(resolve(__dirname, 'DeskHeader.svelte'), 'utf-8'));
     const body = src.slice(0, src.indexOf('<style'));
     expect(body).toContain('listCategories');
     // The scan can match: sample strings.
@@ -130,7 +133,7 @@ describe('#1121 the dot colour comes from list_categories', () => {
     expect(body).not.toMatch(/#00E4E4/i);
     expect(body).not.toMatch(/#666666/i);
     // The dot's own CSS rules name no colour literal either (grey is the --fg-4 token).
-    const dotRules = Array.from(src.matchAll(/\.board-category-dot[^{]*\{[^}]*\}/g)).map((m) => m[0]).join('\n');
+    const dotRules = Array.from(src.matchAll(/\.desk-band__dot[^{]*\{[^}]*\}/g)).map((m) => m[0]).join('\n');
     expect(dotRules).toContain('var(--fg-4)');
     expect(dotRules).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
@@ -142,7 +145,7 @@ describe('#1121 no category, and loading', () => {
       const { container } = await mountBoard(mkProject('p-n', 'No category', category));
       await vi.waitFor(() => expect(dotOf(container)?.getAttribute('role')).toBe('img'));
       const dot = dotOf(container)!;
-      expect(dot.classList.contains('board-category-dot--none')).toBe(true);
+      expect(dot.classList.contains('desk-band__dot--none')).toBe(true);
       expect(dot.style.backgroundColor).toBe('');
       expect(dot.getAttribute('aria-label')).toBe('Uncategorized');
       expect(dot.getAttribute('title')).toBe('Uncategorized');
@@ -154,7 +157,7 @@ describe('#1121 no category, and loading', () => {
     const { container } = await mountBoard(mkProject('p-m', 'Missing', 'Gone'));
     await vi.waitFor(() => expect(dotOf(container)?.getAttribute('role')).toBe('img'));
     const dot = dotOf(container)!;
-    expect(dot.classList.contains('board-category-dot--none')).toBe(true);
+    expect(dot.classList.contains('desk-band__dot--none')).toBe(true);
     expect(dot.getAttribute('aria-label')).toBe('Gone');
   });
 
@@ -165,7 +168,7 @@ describe('#1121 no category, and loading', () => {
     await settle();
     const early = dotOf(container)!;
     expect(early, 'the place is kept').not.toBeNull();
-    expect(early.classList.contains('board-category-dot--pending')).toBe(true);
+    expect(early.classList.contains('desk-band__dot--pending')).toBe(true);
     expect(early.getAttribute('role')).toBeNull();
     expect(early.getAttribute('aria-hidden')).toBe('true');
     expect(early.style.backgroundColor).toBe('');
@@ -173,18 +176,18 @@ describe('#1121 no category, and loading', () => {
     resolveList([{ category: 'Work', color: COLOR_WORK }]);
     await vi.waitFor(() => expect(dotOf(container)?.getAttribute('role')).toBe('img'));
     expect(headerLeft(container).firstElementChild).toBe(firstBefore);
-    expect(dotOf(container)!.classList.contains('board-category-dot--pending')).toBe(false);
+    expect(dotOf(container)!.classList.contains('desk-band__dot--pending')).toBe(false);
   });
 
   it('13c: before $projects holds the project there is no visible dot', async () => {
     mockData.projects = [];
     projects.set([]);
     canvasState.set({ view: 'kanban', data: {}, context: { projectId: 'p-late', projectName: 'Late' } } as any);
-    const { container } = render(KanbanBoard, { props: {} });
+    const { container } = render(DeskHeader, { props: {} });
     await settle();
     const dot = dotOf(container);
     expect(dot, 'the place is kept').not.toBeNull();
-    expect(dot!.classList.contains('board-category-dot--pending')).toBe(true);
+    expect(dot!.classList.contains('desk-band__dot--pending')).toBe(true);
     expect(dot!.getAttribute('role')).toBeNull();
   });
 
@@ -192,12 +195,12 @@ describe('#1121 no category, and loading', () => {
     categoriesSpy.mockRejectedValue(new Error('boom'));
     const { container } = await mountBoard(mkProject('p-r', 'Rejects', 'Work'));
     await settle();
-    expect(container.querySelector('.kanban-columns')).not.toBeNull();
+    expect(container.querySelector('[data-testid="desk-band"]')).not.toBeNull();
     expect(headerLeft(container).querySelector('h2')!.textContent).toBe('Rejects');
     const dot = dotOf(container);
     expect(dot, 'the place is kept').not.toBeNull();
     expect(dot!.getAttribute('role')).toBeNull();
-    expect(dot!.classList.contains('board-category-dot--pending')).toBe(true);
+    expect(dot!.classList.contains('desk-band__dot--pending')).toBe(true);
   });
 });
 
@@ -247,7 +250,7 @@ describe('#1121 the dot is for sight and for screen readers', () => {
     expect(dot.getAttribute('title')).toBe('Work');
     expect(dot.hasAttribute('tabindex')).toBe(false);
     expect(dot.matches('button, a, [onclick]')).toBe(false);
-    expect(container.querySelectorAll('.kanban-header .header-left button')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-testid="desk-band"] .desk-band__left button')).toHaveLength(0);
     const canvasBefore = JSON.stringify(get(canvasState));
     const activeBefore = get(activeProject);
     await fireEvent.click(dot);

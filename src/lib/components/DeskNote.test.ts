@@ -18,6 +18,9 @@ import { render, cleanup, fireEvent, screen } from '@testing-library/svelte/svel
 import { get } from 'svelte/store';
 import { tick } from 'svelte';
 import DeskNote from './DeskNote.svelte';
+import { mountBand, bandButton } from './_mountBand';
+import { deskActions } from '$lib/stores/deskActions';
+import * as noteService from '$lib/services/noteService';
 import * as navigation from '$lib/services/navigation';
 import * as api from '$lib/api';
 import { navigationHistory } from '$lib/stores/history';
@@ -89,9 +92,16 @@ afterEach(() => {
   canvasState.set({ view: 'home', data: {}, context: {} } as any);
 });
 
+/** #1139: the note view and the Desk frame's band it registers its buttons with. */
+function renderNote(props: { loadFailed?: boolean } = {}) {
+  const result = render(DeskNote, { props });
+  const band = mountBand();
+  return { ...result, unmount: () => { result.unmount(); band.unmount(); } };
+}
+
 function header() {
-  const el = document.querySelector('.desk-note__header');
-  expect(el, 'the note view has a header').not.toBeNull();
+  const el = document.querySelector('[data-testid="desk-band"]');
+  expect(el, 'the Desk has a header band').not.toBeNull();
   return el as HTMLElement;
 }
 
@@ -103,7 +113,7 @@ function boardButton() {
 
 describe('DeskNote header (#916)', () => {
   it("header shows project and folder from the note's own ids, not from canvas context", async () => {
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     const text = header().textContent ?? '';
     expect(text).toContain('Website Redesign');
@@ -113,10 +123,10 @@ describe('DeskNote header (#916)', () => {
   });
 
   it('no title or label in the header carries the capital-S word "Settings"', async () => {
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     boardButton();
-    for (const el of Array.from(document.querySelectorAll('.desk-note__header [title], .desk-note__header [aria-label]'))) {
+    for (const el of Array.from(document.querySelectorAll('[data-testid="desk-band"] [title], [data-testid="desk-band"] [aria-label]'))) {
       expect(el.getAttribute('title') ?? '').not.toContain('Settings');
       expect(el.getAttribute('aria-label') ?? '').not.toContain('Settings');
     }
@@ -125,7 +135,7 @@ describe('DeskNote header (#916)', () => {
 
 describe('DeskNote Board (#916, §42.7)', () => {
   it("Board with no record opens the note's project board with no folderId", async () => {
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     await fireEvent.click(boardButton());
     expect(navSpy).toHaveBeenCalledTimes(1);
@@ -134,7 +144,7 @@ describe('DeskNote Board (#916, §42.7)', () => {
 
   it('Board with a record for this project returns to that tab and clears the record', async () => {
     rememberBoardReturn('p-one', 'f-one');
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     await fireEvent.click(boardButton());
     expect(navSpy).toHaveBeenCalledTimes(1);
@@ -144,7 +154,7 @@ describe('DeskNote Board (#916, §42.7)', () => {
 
   it('a record for another project is ignored', async () => {
     rememberBoardReturn('p-two', 'f-two');
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     await fireEvent.click(boardButton());
     expect(navSpy).toHaveBeenCalledWith({ view: 'kanban', projectId: 'p-one', folderId: undefined });
@@ -152,7 +162,7 @@ describe('DeskNote Board (#916, §42.7)', () => {
 
   it('Board never calls navigationHistory.popState', async () => {
     const pop = vi.spyOn(navigationHistory, 'popState');
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     await fireEvent.click(boardButton());
     expect(navSpy).toHaveBeenCalledTimes(1);
@@ -160,7 +170,7 @@ describe('DeskNote Board (#916, §42.7)', () => {
   });
 
   it('Board closes the open note before it leaves', async () => {
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     await fireEvent.click(boardButton());
     expect(get(activeNote)).toBeNull();
@@ -168,7 +178,7 @@ describe('DeskNote Board (#916, §42.7)', () => {
 
   it('D2: an open note with no project goes to Home', async () => {
     activeNote.set(noteIn(null, null));
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     await fireEvent.click(boardButton());
     expect(navSpy).toHaveBeenCalledTimes(1);
@@ -178,7 +188,7 @@ describe('DeskNote Board (#916, §42.7)', () => {
   it("on a load failure Board goes to the context's project board", async () => {
     activeNote.set(null);
     canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-two', noteId: 'gone' } } as any);
-    render(DeskNote, { props: { loadFailed: true } });
+    renderNote({ loadFailed: true });
     await tick();
     expect(document.body.textContent).toContain('This note could not be opened.');
     await fireEvent.click(boardButton());
@@ -188,7 +198,7 @@ describe('DeskNote Board (#916, §42.7)', () => {
   it('D2: on a load failure with no project Board goes to Home', async () => {
     activeNote.set(null);
     canvasState.set({ view: 'note_editor', data: {}, context: { noteId: 'gone' } } as any);
-    render(DeskNote, { props: { loadFailed: true } });
+    renderNote({ loadFailed: true });
     await tick();
     expect(document.body.textContent).toContain('This note could not be opened.');
     await fireEvent.click(boardButton());
@@ -203,7 +213,7 @@ describe('DeskNote Board after the quick switcher (#920, PIN: Kitteh\'s audit of
     expect(navSpy).toHaveBeenCalledWith({ view: 'note_editor', noteId: 'n-open', projectId: 'p-one' });
     expect(get(boardReturn)).toBeNull();
     navSpy.mockClear();
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     await fireEvent.click(boardButton());
     expect(navSpy).toHaveBeenCalledTimes(1);
@@ -215,7 +225,7 @@ describe('DeskNote and the board record (#916, §42.7)', () => {
   it('leaving to any view but note_editor or kanban clears the record; moving to another note keeps it', async () => {
     // Another note: the note view stays, the record stays.
     rememberBoardReturn('p-one', 'f-one');
-    const first = render(DeskNote, { props: {} });
+    const first = renderNote();
     await tick();
     boardButton();
     canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one', noteId: 'n-other' } } as any);
@@ -228,11 +238,20 @@ describe('DeskNote and the board record (#916, §42.7)', () => {
     first.unmount();
     expect(get(boardReturn)).toEqual({ projectId: 'p-one', folderId: 'f-one' });
 
+    // To the project's settings (#1139): the record is kept, the settings page reads it to say "Board".
+    rememberBoardReturn('p-one', 'f-one');
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one', noteId: 'n-open' } } as any);
+    const toSettings = renderNote();
+    await tick();
+    canvasState.set({ view: 'project_config', data: {}, context: { projectId: 'p-one' } } as any);
+    toSettings.unmount();
+    expect(get(boardReturn), 'leaving to project_config keeps the record').toEqual({ projectId: 'p-one', folderId: 'f-one' });
+
     // To anything else: cleared.
-    for (const view of ['all_tasks', 'home', 'trash', 'project_config', 'search_results']) {
+    for (const view of ['all_tasks', 'home', 'trash', 'search_results']) {
       rememberBoardReturn('p-one', 'f-one');
       canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one', noteId: 'n-open' } } as any);
-      const r = render(DeskNote, { props: {} });
+      const r = renderNote();
       await tick();
       boardButton();
       canvasState.set({ view, data: {}, context: {} } as any);
@@ -244,7 +263,7 @@ describe('DeskNote and the board record (#916, §42.7)', () => {
 
 describe('DeskNote with the real Editor (#916)', () => {
   it('Folder pill move keeps the note open and the header shows the new folder', async () => {
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     await vi.waitFor(() => expect(document.querySelector('.desk-note .ProseMirror')).not.toBeNull());
     const editorNode = document.querySelector('.desk-note .ProseMirror');
@@ -270,7 +289,7 @@ describe('DeskNote with the real Editor (#916)', () => {
 
   it('a daily note opens read-only', async () => {
     activeNote.set(noteIn(null, null, { note_type: 'daily', title: '2026-12-18' }));
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     await vi.waitFor(() => expect(document.querySelector('.desk-note .ProseMirror')).not.toBeNull());
     expect(document.querySelector('.desk-note .ProseMirror')!.getAttribute('contenteditable')).toBe('false');
@@ -278,7 +297,7 @@ describe('DeskNote with the real Editor (#916)', () => {
 
   it('a sheet is drawn by the same host', async () => {
     activeNote.set(noteIn('p-one', 'f-one', { note_type: 'sheet' }));
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     header();
     await vi.waitFor(() => expect(document.querySelector('.desk-note [data-testid="sheet-status-bar"]')).not.toBeNull());
@@ -287,7 +306,7 @@ describe('DeskNote with the real Editor (#916)', () => {
   it('a trash whose navigation failed does not stop the next note opened here from closing on its own menu delete', async () => {
     mockData.tasks = [...(mockData.tasks as any[]), { id: 'n-second', title: 'Second note', status: 'cabinet', project_id: 'p-one', folder_id: 'f-one', tags: [], created_at: stamp, updated_at: stamp }] as any;
     mockData.noteContents = { ...mockData.noteContents, 'n-second': 'second body' };
-    render(DeskNote, { props: {} });
+    renderNote();
     await tick();
     navSpy.mockClear();
 
@@ -308,5 +327,82 @@ describe('DeskNote with the real Editor (#916)', () => {
     await fireEvent.click(document.querySelector('.desk-note .tpl-mi--danger') as HTMLElement);
     await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(2));
     expect(navSpy).toHaveBeenLastCalledWith({ view: 'kanban', projectId: 'p-one', folderId: undefined });
+  });
+});
+
+
+describe('DeskNote registers what the band\'s buttons do (#1139 PR 2)', () => {
+  const bandBtn = (id: 'board' | 'new-sheet' | 'new-note' | 'settings') => bandButton(id)!;
+
+  it('the note view registers Board, New Note, New Sheet, and Project settings: all four band buttons are enabled', async () => {
+    renderNote();
+    await tick();
+    for (const id of ['board', 'new-sheet', 'new-note', 'settings'] as const) expect(bandBtn(id).disabled, id).toBe(false);
+  });
+
+  it('New Note and New Sheet create in the project the band names (the note\'s own), not the context\'s, in one shared function', async () => {
+    const spy = vi.spyOn(noteService, 'createNewItem').mockResolvedValue(undefined);
+    renderNote();
+    await tick();
+    await fireEvent.click(bandBtn('new-note'));
+    await vi.waitFor(() => expect(spy).toHaveBeenCalledWith('note', 'p-one'));
+    await fireEvent.click(bandBtn('new-sheet'));
+    await vi.waitFor(() => expect(spy).toHaveBeenCalledWith('sheet', 'p-one'));
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('a create that throws is logged and the band keeps working', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(noteService, 'createNewItem').mockRejectedValue(new Error('boom'));
+    renderNote();
+    await tick();
+    await fireEvent.click(bandBtn('new-note'));
+    await vi.waitFor(() => expect(err).toHaveBeenCalledWith('[DESK-NOTE] Failed to create a', 'note', ':', expect.any(Error)));
+    expect(bandBtn('new-note').disabled).toBe(false);
+  });
+
+  it('Project settings from a note opened with no record writes one for All cards, then opens the settings page', async () => {
+    renderNote();
+    await tick();
+    expect(get(boardReturn)).toBeNull();
+    await fireEvent.click(bandBtn('settings'));
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    expect(navSpy).toHaveBeenCalledWith({ view: 'project_config', projectId: 'p-one' });
+    expect(get(boardReturn)).toEqual({ projectId: 'p-one', folderId: null });
+  });
+
+  it('Project settings from a note opened from a board tab keeps that record, so Board returns to the tab', async () => {
+    rememberBoardReturn('p-one', 'f-one', { left: 4, top: 2, columns: { cabinet: 9 } });
+    renderNote();
+    await tick();
+    await fireEvent.click(bandBtn('settings'));
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    expect(get(boardReturn)).toEqual({ projectId: 'p-one', folderId: 'f-one', scroll: { left: 4, top: 2, columns: { cabinet: 9 } } });
+  });
+
+  it('Project settings with a record for another project writes one for this project', async () => {
+    rememberBoardReturn('p-two', 'f-two');
+    renderNote();
+    await tick();
+    await fireEvent.click(bandBtn('settings'));
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1));
+    expect(get(boardReturn)).toEqual({ projectId: 'p-one', folderId: null });
+  });
+
+  it('a failed navigation to the settings leaves no record behind', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    navSpy.mockRejectedValue(new Error('nav failed'));
+    renderNote();
+    await tick();
+    await fireEvent.click(bandBtn('settings'));
+    await vi.waitFor(() => expect(get(boardReturn)).toBeNull());
+  });
+
+  it('unmounting the note view clears its registration, so the band\'s buttons are disabled again', async () => {
+    const r = renderNote();
+    await tick();
+    expect(get(deskActions)).not.toBeNull();
+    r.unmount();
+    expect(get(deskActions)).toBeNull();
   });
 });

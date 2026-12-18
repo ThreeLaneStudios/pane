@@ -17,6 +17,7 @@ import { get } from 'svelte/store';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import KanbanBoard from './KanbanBoard.svelte';
+import { mountBand } from './_mountBand';
 import * as api from '$lib/api';
 import * as navigation from '$lib/services/navigation';
 import { canvasState } from '$lib/stores/canvas';
@@ -135,6 +136,8 @@ function renderBoard(opts: MountOpts = {}) {
   let releaseCollapse!: () => void;
   hold.collapse = opts.holdCollapse ? new Promise<void>((r) => { releaseCollapse = r; }) : null;
   const result = render(KanbanBoard, { props: {} });
+  // #1139: Project settings is the Desk band's button now; the band calls the board's own registered handler.
+  mountBand();
   return { ...result, releaseTasks: () => releaseTasks(), releaseCollapse: () => releaseCollapse() };
 }
 /** The board has its columns and the collapse state, with no timer. */
@@ -148,7 +151,8 @@ async function readyBoard(opts: MountOpts = {}) {
   await settled(r.container);
   return r;
 }
-const gear = (c: HTMLElement) => c.querySelector<HTMLButtonElement>('.kanban-header button[title="Project settings"]')!;
+// #1139: the band's button, reached through the real band and the board's registered openSettings.
+const gear = (_c: HTMLElement) => document.querySelector<HTMLButtonElement>('[data-testid="desk-band-settings"]')!;
 const cardEl = (title: string) => screen.getByText(title).closest('.pane-card') as HTMLElement;
 const tabByName = (c: HTMLElement, name: string) =>
   Array.from(c.querySelectorAll<HTMLElement>('[role="tablist"] [role="tab"]')).find((t) => t.querySelector('.folder-tab-name')?.textContent === name)!;
