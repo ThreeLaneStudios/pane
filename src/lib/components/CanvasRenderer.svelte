@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack, tick } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { canvasState } from '$lib/stores/canvas';
   import { navigationHistory } from '$lib/stores/history';
   import { chatSidebarOpen } from '$lib/stores/app';
@@ -410,29 +410,16 @@
     sendChatMessage(`Open note "${note.title}"`);
   }
 
-  async function handleTaskClick(task: Task) {
-    // Navigate to the task's project board with its card open.
-    // #2874 item F (scope doc item 6): previously landed on 'notes_browser'
-    // (the full per-project note browser, "every note") — Matt's ruling is
-    // the project's *board* (view: 'kanban', same view Sidebar.svelte's
-    // selectProject uses for a project root) with that task's card open.
+  function handleTaskClick(task: Task) {
+    // #917: a task clicked in the search results opens its note on the Desk,
+    // like a note result. There is no board panel to wait for, so no event, no
+    // return record, and no timer.
     if (task.project_id) {
-      // Same await-navigateTo()-then-tick()-then-dispatch sequencing #2874
-      // item 18 fix 1 established for notes_browser: let Svelte flush the
-      // {#if currentCanvasState.view === 'kanban'} mount and run
-      // KanbanBoard's $effects before dispatching, no fixed-delay timer
-      // guess. KanbanBoard listens for this same 'pane-select-note' event
-      // (already used by NotesBrowser and ChatSidebar for the identical
-      // purpose) and queues it the same way NotesBrowser does if its own
-      // task list hasn't finished loading yet — no new dispatch path added.
-      await navigateTo({
-        view: 'kanban',
+      navigateTo({
+        view: 'note_editor',
         projectId: task.project_id,
         noteId: task.id
       });
-      await tick();
-
-      window.dispatchEvent(new CustomEvent('pane-select-note', { detail: { noteId: task.id } }));
     }
   }
 

@@ -20,13 +20,10 @@
     folderTabDomId,
   } from '$lib/utils/boardFolderFilter';
 
-  import Editor from './Editor.svelte';
   import * as noteService from '$lib/services/noteService';
   import * as entityService from '$lib/services/entityService';
-  import { navigateWikiLink } from '$lib/utils/wikiLinkNavigation';
-  import { activeNote } from '$lib/stores/app';
   import { get } from 'svelte/store';
-  import StatusBar from './StatusBar.svelte';
+  import { editorSavePromise } from '$lib/stores/editorSave';
   import { canvasState } from '$lib/stores/canvas';
   import { navigateTo } from '$lib/services/navigation';
   import { rememberBoardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
@@ -40,16 +37,6 @@
     subscribeDataChanged,
     type DataChangedPayload,
   } from '$lib/refreshEvent';
-
-  // probe: instrument all $activeNote write sites — investigating #2214 delete-close latch
-  const DEBUG = typeof localStorage !== 'undefined' && localStorage.getItem('pane-debug') === '1';
-  function logAnSet(caller: string, newVal: unknown): void {
-    if (!DEBUG) return;
-    const oldId = get(activeNote)?.meta?.id ?? 'null';
-    const newId = (newVal as any)?.meta?.id ?? 'null';
-    console.log(`[PANE-DEBUG] $activeNote SET in ${caller} | old="${oldId}" new="${newId}"`);
-    console.log('[PANE-DEBUG] stack:', new Error().stack?.split('\n').slice(1, 5).join('\n'));
-  }
 
   let tasks: Task[] = $state([]);
 
@@ -136,13 +123,6 @@
   let cabinetDropIndicatorIndex: number | null = $state(null);
   let cabinetColumnContentEl: HTMLDivElement | undefined = $state(undefined);
 
-  // #2874 item F: holds a noteId from a pane-select-note dispatch (a task
-  // click → CanvasRenderer.handleTaskClick, same event NotesBrowser already
-  // listens for) that arrived before `tasks` had finished loading. Resolved
-  // by the $effect below once `tasks` transitions from empty to populated —
-  // same completion-signal pattern as NotesBrowser's own pendingSelectNoteId.
-  let pendingSelectTaskId: string | null = $state(null);
-
   // #2874 Kanban collapse: every column can be collapsed, not just Done or
   // columns over 5 cards (Matt's ruling 1). Done still defaults collapsed
   // (ruling 3) when no persisted state exists yet for this project.
@@ -211,69 +191,6 @@
     } catch (e) {
       console.error('[KANBAN-COLLAPSE] Failed to save collapse state for project', projectId, 'status', status, ':', e);
     }
-  }
-
-  // Editor resize
-  let kanbanEditorWidth = $state(
-    parseInt(localStorage.getItem('pane-project-kanban-editor-width') || '600')
-  );
-  // #2339 PR9 ruling 2: sheets persist overlay width under their OWN
-  // localStorage key, separate from the note-width key above, defaulting
-  // to 1000px (README ruling 4). Notes' key/semantics are untouched.
-  let kanbanSheetWidth = $state(
-    parseInt(localStorage.getItem('pane-project-kanban-editor-width-sheet') || '1000')
-  );
-  let splitViewRef: HTMLElement | undefined = $state();
-
-  // #2331: guards handleColumnsClick (below) against a synthetic click landing outside
-  // .kanban-editor-panel after a resize-drag ends with the pointer off the panel.
-  // Prophylactic — per the scope audit, Kanban's DOM (flex siblings under
-  // .kanban-split-view, not a shared-ancestor-with-listener like folder view's .fv-stage)
-  // may not reproduce #2331 via the same synthetic-click pathway, but the guard is applied
-  // uniformly to both views per Matt's ruling rather than relying on DOM-structure coincidence.
-  let isEditorResizing = $state(false);
-
-  function startEditorResize(e: MouseEvent) {
-    e.preventDefault();
-    // #2339 PR9 ruling 2: resize a separate width state/localStorage key when
-    // the panel is showing a sheet note vs. a doc note — determined once at
-    // drag-start from the currently active note, same as the panel's own
-    // isActiveSheet check below.
-    const isSheetResize = $activeNote?.meta?.note_type === 'sheet';
-    // #2331: set BEFORE attaching mousemove/mouseup, same as folder view's startFvNoteResize.
-    isEditorResizing = true;
-    const startX = e.clientX;
-    const startWidth = isSheetResize ? kanbanSheetWidth : kanbanEditorWidth;
-    function onMouseMove(ev: MouseEvent) {
-      const delta = startX - ev.clientX;
-      // #2336: max is the full split-view width — the panel can grow to fill everything
-      // right of the sidebar (the sidebar itself is a flex sibling outside
-      // .kanban-split-view, so clientWidth here already excludes it; no -200 gutter reserved
-      // for columns anymore — columns squeeze/scroll instead, which is the preferred behavior).
-      const maxWidth = splitViewRef ? splitViewRef.clientWidth : 1200;
-      const newWidth = Math.max(350, Math.min(maxWidth, startWidth + delta));
-      if (isSheetResize) kanbanSheetWidth = newWidth;
-      else kanbanEditorWidth = newWidth;
-    }
-    function onMouseUp() {
-      if (isSheetResize) {
-        localStorage.setItem('pane-project-kanban-editor-width-sheet', String(kanbanSheetWidth));
-      } else {
-        localStorage.setItem('pane-project-kanban-editor-width', String(kanbanEditorWidth));
-      }
-      document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onMouseUp);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      // #2331: deferred clear — same timing rationale as folder view's startFvNoteResize.
-      // A synthetic click (if one fires) arrives after this handler returns but within the
-      // same dispatch sequence; setTimeout(..., 0) defers the clear past that point.
-      setTimeout(() => { isEditorResizing = false; }, 0);
-    }
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onMouseUp);
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
   }
 
   const columns: { status: TaskStatus; title: string; color: string }[] = [
@@ -345,19 +262,6 @@
     }
   }
 
-  function handleColumnsClick(e: MouseEvent) {
-    // #2331: state-based guard — while an editor-panel resize-drag is in progress (or in
-    // the deferred-clear window immediately after mouseup), swallow the click outright.
-    // Prophylactic, mirrors folder view's .fv-stage guard — see isEditorResizing above.
-    if (isEditorResizing) return;
-    // Don't close if clicking on a card or the editor panel
-    if ((e.target as HTMLElement).closest('.pane-card, .kanban-editor-panel')) return;
-    logAnSet('KanbanBoard.handleColumnsClick', null);
-    $activeNote = null;
-    contextMenuTask = null;
-    contextMenuPos = null;
-  }
-
   function showTaskContextMenuById(e: MouseEvent, id: string) {
     const task = tasks.find(t => t.id === id);
     if (task) showTaskContextMenu(e, task);
@@ -392,12 +296,6 @@
       return false;
     }
     tasks = applyMoveToTasks(tasks, task.id, targetProjectId, targetFolderId, boardProjectId);
-    // The side panel's Folder pill would show the old folder, so a moved card
-    // that is open there closes (as Editor.handleFolderMove's moved path does).
-    if ($activeNote?.meta?.id === task.id) {
-      logAnSet('KanbanBoard.handleMoveCard', null);
-      $activeNote = null;
-    }
     const all = get(projects);
     const projectName = all.find(p => p.id === targetProjectId)?.name ?? '';
     const folderName = all.find(p => p.id === targetFolderId)?.name ?? '';
@@ -463,43 +361,15 @@
   // registrations.
   let unlistenDataChanged: Promise<() => void> | null = null;
 
-  // #2874 item F: resolves a queued pane-select-note request once `tasks`
-  // transitions from empty to populated (loadTasks()'s async load has
-  // completed) — same shape as NotesBrowser's own pendingSelectNoteId effect.
-  $effect(() => {
-    if (pendingSelectTaskId && tasks.length > 0) {
-      const taskId = pendingSelectTaskId;
-      const task = tasks.find(t => t.id === taskId);
-      pendingSelectTaskId = null;
-      if (task) handleNoteSelect(task);
-    }
-  });
-
-  function handlePaneSelectNote(e: Event) {
-    const noteId = (e as CustomEvent).detail?.noteId;
-    if (!noteId) return;
-    const task = tasks.find(t => t.id === noteId);
-    if (task) {
-      handleNoteSelect(task);
-    } else {
-      pendingSelectTaskId = noteId;
-    }
-  }
-
   onMount(() => {
-    // #3044 delta-2 (Reed): used to be an unconditional `$activeNote = null`
-    // (clearing a stale carry-over from whatever view was active before
-    // Kanban mounted) — which ALSO wiped a note THIS SAME mount was
-    // deliberately opening (a task click opening a board card, or a wiki-link
-    // click from Kanban's own editor panel navigating elsewhere and back).
-    // Shared with NotesBrowser.svelte's onMount — see
-    // noteService.clearStaleActiveNoteOnMount's own doc comment.
+    // Clears a note left open from whatever view came before, so the chat is
+    // never told a note is open on the board. Shared with NotesBrowser's
+    // onMount; see noteService.clearStaleActiveNoteOnMount's own doc comment.
     noteService.clearStaleActiveNoteOnMount();
     // #913: any board mounting ends a settings round trip.
     clearBoardReturn();
     window.addEventListener('pane-new-task', handleNewTaskEvent);
     window.addEventListener('keydown', handleKeydown);
-    window.addEventListener('pane-select-note', handlePaneSelectNote);
     unlistenDataChanged = subscribeDataChanged((payload) => {
       handleDataChangedEvent(payload);
     });
@@ -537,43 +407,37 @@
   onDestroy(() => {
     window.removeEventListener('pane-new-task', handleNewTaskEvent);
     window.removeEventListener('keydown', handleKeydown);
-    window.removeEventListener('pane-select-note', handlePaneSelectNote);
     unlistenDataChanged?.then(fn => fn());
     headerResizeObs?.disconnect();
   });
 
-  async function handleNoteSelect(task: Task) {
-    // Load note content and set activeNote directly (no navigation)
+  /**
+   * #917: the one place the board leaves for a card. A card click, New Note,
+   * New Sheet, and Cmd+N all end here. The item opens on the Desk
+   * (`note_editor`), the board writes the return record first so Board comes
+   * back to the folder tab the card was opened from, and nothing here touches
+   * the chat session (no `sessionId`). `folderId` is the effective tab the
+   * caller read when the user acted, never the raw context value.
+   *
+   * It waits for a save still in flight (as `selectNote` does), then checks the
+   * board is still the view for this project: a create that finished after the
+   * user went elsewhere must not pull them back. If the navigation throws, the
+   * record is cleared so a failed open leaves nothing behind.
+   */
+  async function openCardOnDesk(noteId: string, projectId: string, folderId: string | null): Promise<void> {
+    console.log('[KANBAN] Open on the Desk:', noteId, 'folder:', folderId ?? 'all');
+    await editorSavePromise;
+    const now = get(canvasState);
+    if (now.view !== 'kanban' || now.context.projectId !== projectId) {
+      console.log('[KANBAN] Not opening', noteId, ': the board is no longer the view for', projectId);
+      return;
+    }
+    rememberBoardReturn(projectId, folderId);
     try {
-      const noteData = await entityService.getNote(task.id);
-      // Transform entityService.NoteContent to app's NoteContent format
-      const transformedNote: any = {
-        meta: {
-          id: noteData.meta.id,
-          title: noteData.meta.title,
-          slug: task.id,
-          notebook: task.project || 'Inbox',
-          preview: noteData.meta.content_preview || '',
-          updated_at: noteData.meta.updated_at,
-          created_at: noteData.meta.created_at,
-          task_status: noteData.meta.status || task.status,
-          task_priority: noteData.meta.priority || task.priority,
-          task_due_date: noteData.meta.due_date || task.due_date,
-          file_path: noteData.meta.file_path,
-          project_id: noteData.meta.project_id,
-          folder_id: noteData.meta.folder_id,
-          tags: noteData.meta.tags,
-          pinned: noteData.meta.pinned,
-          word_count: noteData.meta.word_count,
-          note_type: noteData.meta.note_type,
-        },
-        content: noteData.content,
-        jsonContent: null,
-      };
-      logAnSet('KanbanBoard.handleNoteSelect', transformedNote);
-      $activeNote = transformedNote;
+      await navigateTo({ view: 'note_editor', projectId, noteId });
     } catch (e) {
-      console.error('Failed to load task note:', e);
+      console.error('[KANBAN] Failed to open the card on the Desk:', noteId, e);
+      clearBoardReturn();
     }
   }
 
@@ -852,46 +716,22 @@
       // #2377: on All cards, omitting folder_id triggers the backend auto-assign
       // (create_note_internal, notes.rs) to the project's default folder. #911: on
       // a folder tab the note goes into that folder. This is the effective
-      // folder, never the raw context value, so a stale id is never sent.
-      const newNoteMeta = await api.createNoteInProject(projectId, effectiveFolderId ?? undefined, 'Untitled', 'cabinet');
+      // folder, never the raw context value, so a stale id is never sent. It is
+      // read once, before the create, so the record names the folder the note
+      // went into even if the user switches tabs while it is created.
+      const folderId = effectiveFolderId;
+      const newNoteMeta = await api.createNoteInProject(projectId, folderId ?? undefined, 'Untitled', 'cabinet');
 
-      // Reload tasks to show the new note
-      await loadTasks();
-
-      // Load and open the new note in the editor
-      const noteData = await entityService.getNote(newNoteMeta.id);
-      const transformedNote: any = {
-        meta: {
-          id: noteData.meta.id,
-          title: noteData.meta.title,
-          slug: newNoteMeta.id,
-          notebook: $canvasState.context.projectName || 'Inbox',
-          preview: noteData.meta.content_preview || '',
-          updated_at: noteData.meta.updated_at,
-          created_at: noteData.meta.created_at,
-          task_status: 'cabinet',
-          task_priority: noteData.meta.priority,
-          task_due_date: noteData.meta.due_date,
-          file_path: noteData.meta.file_path,
-          project_id: noteData.meta.project_id,
-          folder_id: noteData.meta.folder_id,
-          tags: noteData.meta.tags,
-          pinned: noteData.meta.pinned,
-          word_count: noteData.meta.word_count,
-        },
-        content: noteData.content,
-        jsonContent: null,
-      };
-      logAnSet('KanbanBoard.handleCreateNewTask', transformedNote);
-      $activeNote = transformedNote;
+      // #917: open the new note on the Desk. The board unmounts and reloads on
+      // return, so there is no loadTasks() here.
+      await openCardOnDesk(newNoteMeta.id, projectId, folderId);
     } catch (e) {
       console.error('Failed to create new task:', e);
     }
   }
 
   // #2339 PR9 ruling 1: New Sheet button beside New Note. Calls create_sheet
-  // (via api.createSheet) and opens the resulting sheet note directly in the
-  // overlay — no cell editing wired up (PR 9 is read-only).
+  // (via api.createSheet); since #917 the new sheet opens on the Desk.
   let creatingSheet = $state(false);
   async function handleCreateNewSheet() {
     if (creatingSheet) return;
@@ -903,38 +743,14 @@
         return;
       }
       // #911: the folder on a folder tab; on All cards the key is absent (#2377).
+      const folderId = effectiveFolderId;
       const sheetData = await api.createSheet({
         project_id: projectId,
         title: 'Untitled Sheet',
         status: 'cabinet',
-        ...(effectiveFolderId ? { folder_id: effectiveFolderId } : {}),
+        ...(folderId ? { folder_id: folderId } : {}),
       });
-      await loadTasks();
-      const transformedNote: any = {
-        meta: {
-          id: sheetData.note_meta.id,
-          title: sheetData.note_meta.title,
-          slug: sheetData.note_meta.id,
-          notebook: $canvasState.context.projectName || 'Inbox',
-          preview: '',
-          updated_at: sheetData.note_meta.updated_at,
-          created_at: sheetData.note_meta.created_at,
-          task_status: 'cabinet',
-          task_priority: (sheetData.note_meta as any).priority,
-          task_due_date: (sheetData.note_meta as any).due_date,
-          file_path: sheetData.note_meta.file_path,
-          project_id: sheetData.note_meta.project_id,
-          folder_id: sheetData.note_meta.folder_id,
-          tags: sheetData.note_meta.tags,
-          pinned: sheetData.note_meta.pinned,
-          word_count: 0,
-          note_type: 'sheet',
-        },
-        content: '',
-        jsonContent: null,
-      };
-      logAnSet('KanbanBoard.handleCreateNewSheet', transformedNote);
-      $activeNote = transformedNote;
+      await openCardOnDesk(sheetData.note_meta.id, projectId, folderId);
     } catch (e) {
       console.error('Failed to create new sheet:', e);
     } finally {
@@ -971,30 +787,17 @@
   }
 
   function handleNoteSelectById(id: string) {
-    const task = tasks.find(t => t.id === id);
-    if (task) handleNoteSelect(task);
+    const projectId = boardProjectId;
+    if (!projectId) {
+      console.error('No project context available');
+      return;
+    }
+    void openCardOnDesk(id, projectId, effectiveFolderId);
   }
 
   // #3044 item 5: openTaskDetail deleted — proven unreachable (zero
   // callers anywhere in this file or elsewhere in src/, confirmed by
   // grep across the whole tree).
-
-  // #2419/#3044: wiki-link click navigation from Kanban editor panel — open an
-  // existing note. A missing note stays inert (no create, no confirm).
-  async function handleKanbanWikiLinkNavigation(title: string) {
-    try {
-      await navigateWikiLink(title, {
-        searchFn: (q) => api.searchNotes(q),
-        selectNoteFn: (note, contextOverride) => noteService.selectNote(note, contextOverride),
-        getNoteRawFn: async (id) => {
-          const raw: any = await api.getNoteRaw(id);
-          return raw?.meta ?? null;
-        },
-      });
-    } catch (e) {
-      console.error('[handleKanbanWikiLinkNavigation] Failed to navigate from wiki link:', e);
-    }
-  }
 
   // Column icons removed - using colored dots instead
 </script>
@@ -1107,12 +910,11 @@
     />
   {/if}
 
-  <div class="kanban-split-view" bind:this={splitViewRef}>
+  <div class="kanban-split-view">
     <div
       class="kanban-left-panel"
       role={tabRowShown ? 'tabpanel' : undefined}
       aria-labelledby={tabRowShown ? folderTabDomId(effectiveFolderId) : undefined}
-      onclick={handleColumnsClick}
     >
     {#if loading}
       <div class="loading">Loading tasks...</div>
@@ -1224,34 +1026,6 @@
     </div>
     {/if}
     </div>
-    {#if $activeNote}
-      {@const note = $activeNote}
-      {@const isActiveSheet = note.meta?.note_type === 'sheet'}
-      <div class="kanban-editor-panel" style:width="{isActiveSheet ? kanbanSheetWidth : kanbanEditorWidth}px">
-        <div
-          class="kanban-editor-resize"
-          onmousedown={startEditorResize}
-          role="separator"
-          aria-orientation="vertical"
-          tabindex="-1"
-        ></div>
-        {#key note.meta.id}
-          <Editor
-            content={note.content}
-            title={note.meta.title}
-            noteId={note.meta.id}
-            slug={note.meta.slug}
-            noteMeta={note.meta}
-            jsonContent={note.jsonContent}
-            onUpdate={() => {}}
-            onTitleUpdate={(title) => { note.meta.title = title; }}
-            onNavigate={handleKanbanWikiLinkNavigation}
-            currentProject={note.meta.notebook}
-          />
-          <StatusBar note={note.meta} />
-        {/key}
-      </div>
-    {/if}
   </div>
 
   {#if contextMenuTask && contextMenuPos}
@@ -1753,55 +1527,6 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-  }
-
-  .kanban-editor-panel {
-    width: 600px; /* overridden by style:width binding */
-    border-left: 1px solid rgba(255,255,255,0.06);
-    display: flex;
-    flex-direction: column;
-    background: #0a0a0f;
-    overflow: visible; /* Allow pills dropdown to overflow */
-    position: relative; /* Anchor for drag handle */
-    flex-shrink: 0; /* Don't shrink when width is set */
-  }
-
-  .kanban-editor-panel :global(.title-row) {
-    z-index: 20;
-    position: relative;
-    overflow: visible;
-    flex-shrink: 0;
-  }
-
-  .kanban-editor-panel :global(.metadata-pills-inline) {
-    z-index: 20;
-    position: relative;
-    overflow: visible;
-  }
-
-  /* position: fixed is owned by Editor.svelte (#2208 contract) — do not override here */
-  /* .kanban-editor-panel :global(.pill-dropdown) z-index is already 1000 in Editor.svelte */
-
-  /* Only the editor content scrolls */
-  .kanban-editor-panel :global(.editor-container) {
-    overflow-y: auto;
-    flex: 1;
-  }
-
-  .kanban-editor-resize {
-    position: absolute;
-    top: 0;
-    left: -2px;
-    bottom: 0;
-    width: 4px;
-    cursor: col-resize;
-    background: transparent;
-    transition: background 0.15s ease;
-    z-index: 56;
-  }
-
-  .kanban-editor-resize:hover {
-    background: rgba(0, 228, 228, 0.3);
   }
 
   .empty-editor {
