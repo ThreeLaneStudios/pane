@@ -19,10 +19,12 @@ import { get } from 'svelte/store';
 import { tick } from 'svelte';
 import DeskNote from './DeskNote.svelte';
 import * as navigation from '$lib/services/navigation';
+import * as api from '$lib/api';
 import { navigationHistory } from '$lib/stores/history';
 import { canvasState } from '$lib/stores/canvas';
 import { activeNote, projects } from '$lib/stores/app';
 import { boardReturn, rememberBoardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
+import { dispatchDataChanged, ENTITY_NOTE, REASON_DELETED } from '$lib/refreshEvent';
 import { mockData } from '../../../vitest-setup';
 import type { NoteContent, Project } from '$lib/types';
 
@@ -264,5 +266,31 @@ describe('DeskNote with the real Editor (#916)', () => {
     await tick();
     header();
     await vi.waitFor(() => expect(document.querySelector('.desk-note [data-testid="sheet-status-bar"]')).not.toBeNull());
+  });
+
+  it('a trash whose navigation failed does not stop the next note opened here from closing on its own menu delete', async () => {
+    mockData.tasks = [...(mockData.tasks as any[]), { id: 'n-second', title: 'Second note', status: 'cabinet', project_id: 'p-one', folder_id: 'f-one', tags: [], created_at: stamp, updated_at: stamp }] as any;
+    mockData.noteContents = { ...mockData.noteContents, 'n-second': 'second body' };
+    render(DeskNote, { props: {} });
+    await tick();
+    navSpy.mockClear();
+
+    // First trash. The mocked navigation resolves without moving the view,
+    // like a navigation that failed: this DeskNote stays mounted.
+    dispatchDataChanged('n-open', ENTITY_NOTE, REASON_DELETED);
+    await tick();
+    expect(navSpy).toHaveBeenCalledTimes(1);
+
+    // Another note is opened in the same mounted DeskNote, then trashed from
+    // its own menu, with the deleted event missed (only onDelete closes it).
+    vi.spyOn(api, 'moveToTrash').mockResolvedValue(undefined);
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one', folderId: 'f-one', noteId: 'n-second' } } as any);
+    activeNote.set(noteIn('p-one', 'f-one', { id: 'n-second', slug: 'n-second', title: 'Second note' }));
+    await tick();
+    await vi.waitFor(() => expect(document.querySelector('.desk-note .tpl-more-btn')).not.toBeNull());
+    await fireEvent.click(document.querySelector('.desk-note .tpl-more-btn') as HTMLElement);
+    await fireEvent.click(document.querySelector('.desk-note .tpl-mi--danger') as HTMLElement);
+    await vi.waitFor(() => expect(navSpy).toHaveBeenCalledTimes(2));
+    expect(navSpy).toHaveBeenLastCalledWith({ view: 'kanban', projectId: 'p-one', folderId: undefined });
   });
 });

@@ -368,6 +368,30 @@ describe('#916 the Desk message', () => {
   });
 });
 
+describe('#916 the Desk message is kept while the view has not moved', () => {
+  it('a context-only change on the note view does not clear it; a real view change away does', async () => {
+    render(CanvasRenderer, { props: {} });
+    await openNote('n-a');
+    await vi.waitFor(() => expect(editorEl()).not.toBeNull());
+
+    // The notice is set for the board before the view has moved to it.
+    showDeskNotice('Moved to Trash', 'kanban');
+    await flush();
+    expect(get(canvasState).view).toBe('note_editor');
+    canvasState.update((s) => ({ ...s, context: { ...s.context, searchQuery: 'x' } }));
+    await flush();
+    expect(get(deskNotice), 'a context write on the same view keeps it').not.toBeNull();
+
+    // The view moves to the board it names: kept. Then to another view: cleared.
+    canvasState.set({ view: 'kanban', data: {}, context: { projectId: 'p-desk' } } as any);
+    await flush();
+    expect(get(deskNotice)).not.toBeNull();
+    canvasState.set({ view: 'welcome', data: {}, context: {} } as any);
+    await flush();
+    expect(get(deskNotice)).toBeNull();
+  }, 15000);
+});
+
 describe('#916 the Desk message: where it sits and how it looks (source scan of the rules)', () => {
   const src = readFileSync(resolve(__dirname, 'CanvasRenderer.svelte'), 'utf-8');
   const rule = (sel: string) => {
