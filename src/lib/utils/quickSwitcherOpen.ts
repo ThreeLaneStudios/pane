@@ -1,4 +1,4 @@
-// #918: Cmd+K opens a picked note straight on the Desk, with one navigation.
+// #918: the quick switcher opens a picked note straight on the Desk, with one navigation.
 //
 // The old handler mounted the folder view, waited 500 ms, then sent a
 // `pane-select-note` event. Nothing here waits: `navigateTo` finds the note's
