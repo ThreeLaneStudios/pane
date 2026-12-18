@@ -18,7 +18,7 @@ import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import FolderContextMenu from './FolderContextMenu.svelte';
 
 const DEFAULT_FOLDER_DELETE_TOOLTIP =
-  'This is the default folder. Choose a different default in Project Settings to delete it.';
+  'This is the default folder. Choose a different default in project settings to delete it.';
 
 function mkFolder(overrides: Partial<any> = {}) {
   return {

@@ -1,14 +1,26 @@
 <script lang="ts">
   // #910 (part of #799), spec home-views.md §42.4: the board's folder tab row.
   // Which tabs fit is decided from measured boxes (`pickVisibleFolderTabs`);
-  // the rest go under More. Built so a trailing "+" and a per-tab context menu
-  // can be added with no rework: tabs are `<button role="tab" data-folder-id>`
-  // keyed by folder id, More items carry the same id, and `trailing` is
-  // measured and reserved by the fit (nothing passes it today).
-  import { tick, type Snippet } from 'svelte';
+  // the rest go under More.
+  //
+  // #912 Part 1: the row also manages folders. A "+" after the last tab (and
+  // More) creates one; a folder tab, or a folder under More, has a menu with
+  // Edit Name and Delete Folder (right-click, the Menu key, or Shift+F10). The
+  // "+" is the row's trailing item: it is rendered in the measuring row too, so
+  // its width is the real box and the fit reserves it. Dialogs and the menu are
+  // mounted outside the row, so nothing clips them.
+  import { tick } from 'svelte';
+  import * as api from '$lib/api';
   import type { Project } from '$lib/types';
+  import { projects } from '$lib/stores/app';
   import { fitFolderTabs, type FolderTabFit } from '$lib/utils/folderTabFit';
+  import { fitMenuToWindow } from '$lib/utils/menuClamp';
   import { folderTabDomId } from '$lib/utils/boardFolderFilter';
+  import { folderNameError, parseFolderError } from '$lib/utils/folderNameRules';
+  import { formatFolderDeleteMessage } from '$lib/folderDeletePreviewMessage';
+  import FolderContextMenu from './FolderContextMenu.svelte';
+  import PromptDialog from './PromptDialog.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
     /** Tab folders, already ordered by name. */
@@ -19,11 +31,19 @@
     /** The selected folder id, or null for All cards. */
     selectedId: string | null;
     onselect: (folderId: string | null) => void;
-    /** Optional fixed item after the last tab (and More). Not used yet. */
-    trailing?: Snippet;
+    /** The board's project: new folders go under it. */
+    projectId?: string;
   }
 
-  let { folders, allCount, counts, selectedId, onselect, trailing }: Props = $props();
+  let { folders, allCount, counts, selectedId, onselect, projectId }: Props = $props();
+
+  // ── What the folder dialogs need from `$projects` ──────────────────────
+  const projectRow = $derived(projectId ? $projects.find(p => p.id === projectId) : undefined);
+  /** The "+" waits for the project: the duplicate check reads `$projects`. */
+  const projectLoaded = $derived(!!projectRow);
+  const defaultFolderId = $derived(projectRow?.default_folder_id ?? null);
+  /** Every direct child of the project, system folders included (they hold names too). */
+  const siblings = $derived(projectId ? $projects.filter(p => p.parent_id === projectId) : []);
 
   // Item 0 is All cards (key ''), then the folders.
   const ALL_KEY = '';
@@ -56,14 +76,15 @@
   }
 
   // ── Selection and focus ────────────────────────────────────────────────
+  let rootEl: HTMLElement | null = $state(null);
   let tablistEl: HTMLElement | null = $state(null);
   let moreBtnEl: HTMLButtonElement | null = $state(null);
   let menuEl: HTMLElement | null = $state(null);
   let moreFocused = $state(false);
   let menuOpen = $state(false);
   let pendingFocusKey: string | null = $state(null);
-  let menuAlignRight = $state(false);
-  let menuMaxHeight = $state<number | null>(null);
+  // Where the More list opens: under the More button, then pulled into the window by measuring.
+  let menuPoint = $state({ x: 0, y: 0 });
 
   function tabButton(key: string): HTMLButtonElement | null {
     if (!tablistEl) return null;
@@ -102,6 +123,13 @@
   }
 
   function onTabKeydown(e: KeyboardEvent, index: number) {
+    if (isMenuKey(e)) {
+      const folder = folderOf(visibleItems[index].key);
+      if (!folder) return; // All cards has no menu
+      e.preventDefault();
+      openFolderMenuAtItem(folder, e.currentTarget as HTMLElement, e.currentTarget as HTMLElement);
+      return;
+    }
     const last = visibleItems.length - 1;
     const hasMore = hiddenItems.length > 0;
     let target: 'more' | number;
@@ -133,19 +161,13 @@
   }
 
   async function openMenu() {
-    if (!menuOpen) menuOpen = true;
+    if (!menuOpen) {
+      const box = moreBtnEl?.getBoundingClientRect();
+      if (box) menuPoint = { x: box.left, y: box.bottom + 6 };
+      menuOpen = true;
+    }
     await tick();
-    placeMenu();
     menuButtons()[0]?.focus();
-  }
-
-  /** Keeps the menu inside the window: right-align it near the right edge, cap its height. */
-  function placeMenu() {
-    if (!menuEl || !moreBtnEl) return;
-    const wrap = moreBtnEl.getBoundingClientRect();
-    const menuWidth = menuEl.getBoundingClientRect().width;
-    menuAlignRight = wrap.left + menuWidth > window.innerWidth - 8;
-    menuMaxHeight = Math.max(window.innerHeight - wrap.bottom - 16, 96);
   }
 
   function closeMenu(returnFocus: boolean) {
@@ -167,6 +189,13 @@
   function onMenuKeydown(e: KeyboardEvent) {
     const buttons = menuButtons();
     const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (isMenuKey(e) && at >= 0) {
+      const folder = folderOf(buttons[at].dataset.folderId ?? ALL_KEY);
+      if (!folder) return;
+      e.preventDefault();
+      openFolderMenuAtItem(folder, buttons[at], moreBtnEl);
+      return;
+    }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       buttons[(at + 1) % buttons.length]?.focus();
@@ -203,18 +232,222 @@
   $effect(() => {
     if (hiddenItems.length === 0 && menuOpen) menuOpen = false;
   });
+
+  // ── The folder menu (#912) ─────────────────────────────────────────────
+  function folderOf(key: string): Project | undefined {
+    return key === ALL_KEY ? undefined : folders.find(f => f.id === key);
+  }
+
+  function isMenuKey(e: KeyboardEvent): boolean {
+    return e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey);
+  }
+
+  type FolderMenu = { folder: Project; x: number; y: number; opener: HTMLElement | null };
+  let folderMenu: FolderMenu | null = $state(null);
+
+  /** Opens the menu for a folder. The same folder's menu is left as it is (a
+   *  `contextmenu` event may follow the key that already opened it). */
+  function openFolderMenu(folder: Project, x: number, y: number, opener: HTMLElement | null) {
+    if (folderMenu?.folder.id === folder.id) return;
+    menuOpen = false; // a folder chosen from the More list closes it first
+    folderMenu = { folder, x, y, opener };
+  }
+
+  /** From the keyboard: the menu opens at the item's box. This does not wait for a `contextmenu` event. */
+  function openFolderMenuAtItem(folder: Project, item: HTMLElement, opener: HTMLElement | null) {
+    const box = item.getBoundingClientRect();
+    openFolderMenu(folder, box.left, box.bottom, opener);
+  }
+
+  function onFolderContextMenu(e: MouseEvent, key: string, opener: HTMLElement | null) {
+    const folder = folderOf(key);
+    if (!folder) return;
+    e.preventDefault();
+    openFolderMenu(folder, e.clientX, e.clientY, opener);
+  }
+
+  // ── The dialogs (#912) ─────────────────────────────────────────────────
+  type NameDialog = { mode: 'create' } | { mode: 'rename'; folder: Project };
+  let nameDialog: NameDialog | null = $state(null);
+  let nameError: string | null = $state(null);
+  /** Where focus goes when a dialog is cancelled. */
+  let dialogOpener: HTMLElement | null = null;
+
+  let deleteTarget: Project | null = $state(null);
+  let deleteMessage: string | null = $state(null);
+  let deleteError: string | null = $state(null);
+
+  function plusButtonEl(): HTMLButtonElement | null {
+    return rootEl?.querySelector<HTMLButtonElement>('[data-fit-trailing] button') ?? null;
+  }
+
+  function openCreate() {
+    if (!projectLoaded) return;
+    dialogOpener = plusButtonEl();
+    nameError = null;
+    nameDialog = { mode: 'create' };
+  }
+
+  function startRename(folder: Project) {
+    dialogOpener = folderMenu?.opener ?? null;
+    nameError = null;
+    nameDialog = { mode: 'rename', folder };
+  }
+
+  function closeNameDialog(returnFocus: boolean) {
+    const back = dialogOpener;
+    nameDialog = null;
+    nameError = null;
+    dialogOpener = null;
+    if (returnFocus) void tick().then(() => back?.focus());
+  }
+
+  /** The live check: the same rules as the backend, with the folder's own id left out on a rename. */
+  function nameCheck(value: string): string | null {
+    const excludeId = nameDialog?.mode === 'rename' ? nameDialog.folder.id : null;
+    return folderNameError(value, siblings, excludeId);
+  }
+
+  /** A row from `create_folder`, shaped as `getProjectOrFolder` shapes one. */
+  function asProjectRow(p: Project): Project {
+    return {
+      ...p,
+      sort_order: p.sort_order || 0,
+      is_system: p.is_system || false,
+      is_favorite: p.is_favorite ?? false,
+      default_folder_id: p.default_folder_id ?? null,
+    };
+  }
+
+  async function submitName(value: string) {
+    const dialog = nameDialog;
+    if (!dialog || !projectId) return;
+    const invalid = nameCheck(value);
+    if (invalid) {
+      nameError = invalid;
+      return;
+    }
+    nameError = null;
+    if (dialog.mode === 'create') await createFolderNamed(projectId, value);
+    else await renameFolderTo(dialog.folder, value);
+  }
+
+  async function createFolderNamed(project: string, name: string) {
+    console.log('[FOLDER-TABS] Create folder: project=%s', project);
+    try {
+      const created = asProjectRow(await api.createFolder(project, name));
+      // Merge first: the selection only holds for a folder `$projects` knows,
+      // or the board would fall back to All cards. The backend's `created`
+      // event patches the same row later.
+      $projects = [...$projects.filter(p => p.id !== created.id), created];
+      closeNameDialog(false);
+      select(created.id);
+      focusTab(created.id);
+    } catch (e) {
+      console.error('[FOLDER-TABS] Create folder failed:', e);
+      nameError = parseFolderError(e) ?? 'Could not save the folder.';
+    }
+  }
+
+  async function renameFolderTo(folder: Project, name: string) {
+    console.log('[FOLDER-TABS] Rename folder: id=%s', folder.id);
+    try {
+      const updated = await api.updateFolder(folder.id, name);
+      // `update_folder` emits no data-changed event, so the row is patched here.
+      let fresh: Project = updated;
+      try {
+        fresh = await api.getProjectOrFolder(folder.id);
+      } catch (e) {
+        console.error('[FOLDER-TABS] Reading the renamed folder failed:', e);
+      }
+      $projects = $projects.map(p => (p.id === folder.id ? { ...p, ...fresh } : p));
+      closeNameDialog(false);
+      // The board's one writer reads the new name, for the breadcrumb and the chat.
+      if (selectedId === folder.id) select(folder.id);
+      await tick();
+      (tabButton(folder.id) ?? moreBtnEl)?.focus();
+    } catch (e) {
+      console.error('[FOLDER-TABS] Rename folder failed:', e);
+      nameError = parseFolderError(e) ?? 'Could not save the folder.';
+    }
+  }
+
+  async function startDelete(folder: Project) {
+    if (folder.id === defaultFolderId) return; // the menu disables it too
+    dialogOpener = folderMenu?.opener ?? null;
+    deleteTarget = folder;
+    deleteMessage = null;
+    deleteError = null;
+    // Read fresh, so the message names the default folder as it is now.
+    try {
+      deleteMessage = formatFolderDeleteMessage(await api.getFolderDeletePreview(folder.id));
+    } catch (e) {
+      console.error('[FOLDER-TABS] Folder delete preview failed:', e);
+      deleteMessage = 'This will delete the folder. Its contents will move to the default folder. This cannot be undone.';
+    }
+  }
+
+  function closeDelete(returnFocus: boolean) {
+    const back = dialogOpener;
+    deleteTarget = null;
+    deleteMessage = null;
+    deleteError = null;
+    dialogOpener = null;
+    if (returnFocus) void tick().then(() => back?.focus());
+  }
+
+  async function confirmDelete() {
+    const folder = deleteTarget;
+    if (!folder || folder.id === defaultFolderId) return;
+    deleteError = null;
+    console.log('[FOLDER-TABS] Delete folder: id=%s', folder.id);
+    try {
+      await api.deleteFolder(folder.id);
+    } catch (e) {
+      console.error('[FOLDER-TABS] Delete folder failed:', e);
+      deleteError = typeof e === 'string' && e ? e : 'Could not delete the folder.';
+      return;
+    }
+    const wasSelected = selectedId === folder.id;
+    // The backend's `deleted` event removes it too; this is the same removal.
+    $projects = $projects.filter(p => p.id !== folder.id);
+    closeDelete(false);
+    if (wasSelected) {
+      select(ALL_KEY);
+      focusTab(ALL_KEY);
+    } else {
+      focusTab(selectedKey);
+    }
+  }
 </script>
+
+{#snippet plus(measure: boolean)}
+  <!-- The "+" is the row's trailing item. The measuring copy has the same box
+       and is never focusable or named. -->
+  <button
+    type="button"
+    class="folder-add"
+    title={measure ? undefined : 'New folder'}
+    aria-label={measure ? undefined : 'New folder'}
+    tabindex={measure ? -1 : 0}
+    disabled={!measure && !projectLoaded}
+    onclick={openCreate}
+  >
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true" width="16" height="16"><path d="M12 5v14M5 12h14"/></svg>
+  </button>
+{/snippet}
 
 <div
   class="folder-tabs-wrap"
   data-testid="folder-tabs"
+  bind:this={rootEl}
   use:fitFolderTabs={{ key: fitKey, selectedIndex, onfit }}
 >
+  <div class="folder-tabs" data-fit-row>
   <div
-    class="folder-tabs"
+    class="folder-tablist"
     role="tablist"
     aria-label="Folders"
-    data-fit-row
     bind:this={tablistEl}
   >
     {#each visibleItems as item, i (item.key)}
@@ -231,6 +464,7 @@
         title={item.name}
         onclick={() => select(item.key)}
         onkeydown={(e) => onTabKeydown(e, i)}
+        oncontextmenu={(e) => onFolderContextMenu(e, item.key, e.currentTarget as HTMLElement)}
       >
         <span class="folder-tab-name">{item.name}</span>
         <span class="folder-tab-count">{item.count}</span>
@@ -259,11 +493,10 @@
         {#if menuOpen}
           <div
             class="folder-more-menu"
-            class:align-right={menuAlignRight}
-            style:max-height={menuMaxHeight !== null ? `${menuMaxHeight}px` : undefined}
             role="menu"
             tabindex="-1"
             bind:this={menuEl}
+            use:fitMenuToWindow={menuPoint}
             onkeydown={onMenuKeydown}
           >
             {#each hiddenItems as item (item.key)}
@@ -274,6 +507,7 @@
                 data-folder-id={item.key}
                 tabindex="-1"
                 onclick={() => chooseFolder(item.key)}
+                oncontextmenu={(e) => onFolderContextMenu(e, item.key, moreBtnEl)}
               >
                 <span class="folder-more-item-name">{item.name}</span>
                 <span class="folder-tab-count">{item.count}</span>
@@ -284,9 +518,8 @@
       </div>
     {/if}
 
-    {#if trailing}
-      <div class="folder-tabs-trailing" data-fit-trailing>{@render trailing()}</div>
-    {/if}
+  </div>
+    <div class="folder-tabs-trailing" data-fit-trailing>{@render plus(false)}</div>
   </div>
 
   <!-- The measuring row: hidden, never focusable, holds every tab at its widest
@@ -304,11 +537,44 @@
       <span class="folder-tab-count">{folders.length}</span>
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14"><path d="M7 10l5 5 5-5"/></svg>
     </span>
-    {#if trailing}
-      <div class="folder-tabs-trailing" data-measure="trailing">{@render trailing()}</div>
-    {/if}
+    <div class="folder-tabs-trailing" data-measure="trailing">{@render plus(true)}</div>
   </div>
 </div>
+
+{#if folderMenu}
+  <FolderContextMenu
+    folder={folderMenu.folder}
+    position={{ x: folderMenu.x, y: folderMenu.y }}
+    opener={folderMenu.opener}
+    isDefaultFolder={folderMenu.folder.id === defaultFolderId}
+    onClose={() => (folderMenu = null)}
+    onRename={startRename}
+    onDelete={startDelete}
+  />
+{/if}
+
+{#if nameDialog}
+  <PromptDialog
+    title={nameDialog.mode === 'create' ? 'New folder' : 'Rename folder'}
+    placeholder="Folder name"
+    initialValue={nameDialog.mode === 'rename' ? nameDialog.folder.name : ''}
+    confirmLabel={nameDialog.mode === 'create' ? 'Create' : 'Rename'}
+    errorFor={nameCheck}
+    error={nameError}
+    onConfirm={submitName}
+    onCancel={() => closeNameDialog(true)}
+  />
+{/if}
+
+{#if deleteTarget}
+  <ConfirmDialog
+    title={`Delete "${deleteTarget.name}"?`}
+    message={deleteMessage ?? 'Loading…'}
+    error={deleteError}
+    onConfirm={confirmDelete}
+    onCancel={() => closeDelete(true)}
+  />
+{/if}
 
 <style>
   .folder-tabs-wrap {
@@ -325,6 +591,45 @@
     gap: 2px;
     padding: 0 12px;
     min-width: 0;
+  }
+
+  /* The tabs and More. The "+" sits after it, outside the tablist. */
+  .folder-tablist {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+
+  .folder-add {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: #a0a0a0;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .folder-add:hover:not(:disabled) {
+    color: #f0ede8;
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .folder-add:focus-visible {
+    outline: 2px solid rgba(0, 228, 228, 0.6);
+    outline-offset: -2px;
+  }
+
+  .folder-add:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .folder-tab {
@@ -392,11 +697,13 @@
     flex: none;
   }
 
+  /* Fixed, not absolute: the board's `.main-content` clips overflow, so an
+     absolute list would be cut off where it runs past the Desk into the chat
+     panel. `fitMenuToWindow` places it under More and keeps it in the window. */
   .folder-more-menu {
-    position: absolute;
-    top: calc(100% + 6px);
-    left: 0;
-    z-index: 1000;
+    position: fixed;
+    /* Above the chat panel (1001), which is a stacking sibling of the board. */
+    z-index: 1002;
     background: #1a1a1f;
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 6px;
@@ -405,11 +712,6 @@
     max-width: min(320px, calc(100vw - 16px));
     overflow-y: auto;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.6);
-  }
-
-  .folder-more-menu.align-right {
-    left: auto;
-    right: 0;
   }
 
   .folder-more-item {

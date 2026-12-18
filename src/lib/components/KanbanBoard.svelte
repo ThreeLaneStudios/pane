@@ -13,7 +13,6 @@
   import BoardFolderTabs from './BoardFolderTabs.svelte';
   import {
     boardTabFolders,
-    showsTabRow,
     filterCardsByFolder,
     folderTabCounts,
     effectiveBoardFolder,
@@ -63,15 +62,17 @@
   // #910: the folder tabs come from `$projects` (which Sidebar keeps current),
   // so a created, renamed, moved, or deleted folder updates the row with no
   // listener here. The selected tab is `context.folderId`; anything that is not
-  // a tab (or any folder when there is no tab row) is All cards.
+  // a tab is All cards.
   const tabFolders = $derived(boardTabFolders($projects, boardProjectId));
-  const tabRowShown = $derived(showsTabRow(tabFolders));
+  // A cold start with an empty `$projects` must never clear a valid folder.
+  const projectsLoaded = $derived(!!boardProjectId && $projects.some(p => p.id === boardProjectId));
+  // #912: the row is always shown once the project is loaded, even for one
+  // folder or none (All cards, the tabs, and the "+").
+  const tabRowShown = $derived(projectsLoaded);
   const effectiveFolderId = $derived(
     tabRowShown ? effectiveBoardFolder($canvasState.context.folderId, tabFolders) : null,
   );
   const tabCounts = $derived(folderTabCounts(tasks, tabFolders));
-  // A cold start with an empty `$projects` must never clear a valid folder.
-  const projectsLoaded = $derived(!!boardProjectId && $projects.some(p => p.id === boardProjectId));
 
   // The one writer for a tab click: `folderId` and `folderName` in the context
   // and nothing else (no `view` key, no navigateTo), so nothing reloads.
@@ -82,7 +83,16 @@
       context: { ...state.context, folderId: folderId ?? undefined, folderName },
     }));
   }
-  let folderNameMap: Map<string, string> = $state(new Map());
+  // #912: the card labels' folder names come from `$projects` (every direct
+  // child of the board's project, system folders included), so a rename, which
+  // emits no data-changed event, shows on the cards at once.
+  const folderNameMap: Map<string, string> = $derived(
+    new Map(
+      boardProjectId
+        ? $projects.filter(p => p.parent_id === boardProjectId).map((f): [string, string] => [f.id, f.name])
+        : [],
+    ),
+  );
   // #2339 PR 15a: card-face summaries (col/row/formula counts + col types)
   // for whichever visible tasks are sheet notes, keyed by note id. Fetched
   // in one batched call per loadTasks() pass — see cardSummaryFor() below,
@@ -574,30 +584,17 @@
     try {
       const projectId = $canvasState.context.projectId;
       if (projectId) {
-        // Load tasks and folders independently so one failure does not blank
-        // the entire board (fixes Promise.all fail-fast regression, issue #1935).
-        const [tasksResult, foldersResult] = await Promise.allSettled([
-          api.listNotesForKanban(projectId),
-          api.listFolders(projectId),
-        ]);
-
-        if (tasksResult.status === 'fulfilled') {
-          tasks = tasksResult.value;
-        } else {
-          console.error('Failed to load kanban tasks:', tasksResult.reason);
+        // The folder names come from `$projects` (folderNameMap), not a second
+        // call, so a failed tasks load is the only failure to report.
+        try {
+          tasks = await api.listNotesForKanban(projectId);
+        } catch (reason) {
+          console.error('Failed to load kanban tasks:', reason);
           error = 'Failed to load tasks. Please check if the database is properly initialized.';
           tasks = [];
         }
-
-        if (foldersResult.status === 'fulfilled') {
-          folderNameMap = new Map(foldersResult.value.map((f: Project) => [f.id, f.name]));
-        } else {
-          console.warn('Failed to load folders for kanban; folder names will be unavailable:', foldersResult.reason);
-          folderNameMap = new Map();
-        }
       } else {
         tasks = await api.listTasks();
-        folderNameMap = new Map();
       }
       if (!error) error = '';
       await loadSheetSummaries();
@@ -1106,6 +1103,7 @@
       counts={tabCounts.byFolder}
       selectedId={effectiveFolderId}
       onselect={selectFolder}
+      projectId={boardProjectId}
     />
   {/if}
 

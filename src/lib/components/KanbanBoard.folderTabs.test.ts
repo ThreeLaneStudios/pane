@@ -186,19 +186,24 @@ describe('#910 the tab row', () => {
     expect(tabByName(container, 'Beta').id).not.toBe('');
   });
 
-  it('fewer than two folders: no tab row, and the board is as before', async () => {
+  it('one folder: the row shows All cards, that folder, and the "+", and the board is as before', async () => {
     setProjects([PROJECT_ROW, row(F.general, 'General'), row(F.sys, 'Attachments', { is_system: true })]);
     const { container } = await mountBoard();
-    expect(container.querySelector('[role="tablist"]')).toBeNull();
-    expect(container.querySelector('[role="tabpanel"]')).toBeNull();
+    expect(container.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(tabs(container).map(tabName)).toEqual(['All cards', 'General']);
+    expect(container.querySelector('[aria-label="New folder"]')).not.toBeNull();
+    expect(container.querySelector('[role="tabpanel"]')).not.toBeNull();
     expect(columnCount(container, 'Cabinet')).toBe(2);
     expect(shownTitles(container)).toHaveLength(5);
   });
 
-  it('no tab row when the project has no folders at all', async () => {
+  it('a project with no folders at all shows All cards with its count, and the "+"', async () => {
     setProjects([PROJECT_ROW]);
     const { container } = await mountBoard();
-    expect(container.querySelector('[role="tablist"]')).toBeNull();
+    expect(container.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(tabs(container).map(tabName)).toEqual(['All cards']);
+    expect(tabCount(tabByName(container, 'All cards'))).toBe('5');
+    expect(container.querySelector('[aria-label="New folder"]')).not.toBeNull();
   });
 
   it('clicking a folder tab shows only that folder\'s cards, in every column, and the column counts match', async () => {
@@ -362,11 +367,11 @@ describe('#910 the selection', () => {
     expect(shownTitles(container)).toEqual(['Beta one']);
   });
 
-  it('a folder id with a single-folder project falls back to All cards (no row to show it)', async () => {
+  it('a folder id with a single-folder project is that tab, selected, with its cards', async () => {
     setProjects([PROJECT_ROW, row(F.general, 'General')]);
     const { container } = await mountBoard({ folderId: F.general, folderName: 'General' });
-    expect(container.querySelector('[role="tablist"]')).toBeNull();
-    expect(shownTitles(container)).toHaveLength(5);
+    expect(tabByName(container, 'General').getAttribute('aria-selected')).toBe('true');
+    expect(shownTitles(container)).toEqual(['General one']);
   });
 
   it('a folder created, renamed, or deleted in $projects while the board is open updates the tabs; deleting the selected folder falls back to All cards', async () => {
@@ -412,8 +417,8 @@ describe('#910 the selection', () => {
   });
 });
 
-describe('#910 built for a later "+" and context menu, with nothing present that does nothing', () => {
-  it('every folder tab and every More item carries data-folder-id and is a focusable button; the row has no "+" control and no context menu', async () => {
+describe('#910 the row\'s items are real buttons carrying their folder id; #912 added the "+" and the tab menu', () => {
+  it('every folder tab and every More item carries data-folder-id and is a focusable button', async () => {
     setProjects([PROJECT_ROW, ...['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot'].map((n, i) => row(`f-${i}`, n))]);
     const width = { value: 350 }; // All cards, One, then More (5 under it)
     stubLayout(width);
@@ -435,13 +440,6 @@ describe('#910 built for a later "+" and context menu, with nothing present that
       expect(it.tagName).toBe('BUTTON');
       expect(it.getAttribute('data-folder-id')).toMatch(/^f-\d$/);
     }
-    // No "+" control anywhere in the tab row, and no context menu on a tab.
-    const wrap = container.querySelector('[data-testid="folder-tabs"]') as HTMLElement;
-    const buttons = Array.from(wrap.querySelectorAll('button'));
-    expect(buttons.some(b => (b.textContent ?? '').trim() === '+' || /add|new|create/i.test(b.getAttribute('aria-label') ?? ''))).toBe(false);
-    const before = container.querySelectorAll('[role="menu"]').length;
-    await fireEvent.contextMenu(folderTabs[0]);
-    expect(container.querySelectorAll('[role="menu"]').length).toBe(before);
   });
 });
 

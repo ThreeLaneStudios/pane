@@ -20,12 +20,19 @@
    *                  NOT default to ConfirmDialog's red.
    *   validate     — Optional custom validity check; if omitted, the confirm
    *                  button is disabled when the trimmed input is empty.
+   *   error        — #912: optional text under the field (role="alert"), set
+   *                  by the caller after a failed attempt. Shown only while the
+   *                  field still holds the value it failed with; editing the
+   *                  field clears it so the user can try again.
+   *   errorFor     — #912: optional live check, evaluated on every keystroke.
+   *                  Its text shows under the field once the user has edited
+   *                  the field. Confirm is off while it returns text.
    *   onConfirm    — Called with the trimmed input value
    *   onCancel     — Called when user clicks cancel, presses Escape, or
    *                  clicks the overlay
    */
 
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
 
   interface Props {
     title: string;
@@ -36,6 +43,8 @@
     cancelLabel?: string;
     confirmColor?: string;
     validate?: (value: string) => boolean;
+    error?: string | null;
+    errorFor?: (value: string) => string | null;
     onConfirm: (value: string) => void;
     onCancel: () => void;
   }
@@ -49,6 +58,8 @@
     cancelLabel = 'Cancel',
     confirmColor = '#00E4E4',
     validate,
+    error = null,
+    errorFor,
     onConfirm,
     onCancel,
   }: Props = $props();
@@ -57,7 +68,19 @@
   let inputEl: HTMLInputElement | null = $state(null);
 
   const trimmed = $derived(inputValue.trim());
-  const isValid = $derived(validate ? validate(inputValue) : trimmed.length > 0);
+  const liveError = $derived(errorFor ? errorFor(inputValue) : null);
+  // The caller's error belongs to the value the attempt failed with.
+  let errorValue: string | null = $state(null);
+  $effect(() => {
+    errorValue = error ? untrack(() => inputValue) : null;
+  });
+  const callerError = $derived(error && errorValue === inputValue ? error : null);
+  // True once the user has typed in the field (even back to the starting text).
+  let edited = $state(false);
+  const shownError = $derived(callerError ?? (edited ? liveError : null));
+  const isValid = $derived(
+    (validate ? validate(inputValue) : trimmed.length > 0) && liveError === null && callerError === null,
+  );
 
   function handleConfirm() {
     if (!isValid) return;
@@ -101,8 +124,10 @@
     type="text"
     {placeholder}
     class="prompt-input"
+    oninput={() => (edited = true)}
     onkeydown={handleInputKeydown}
   />
+  {#if shownError}<p class="prompt-error" role="alert">{shownError}</p>{/if}
   <div class="prompt-actions">
     <button class="prompt-btn cancel-btn" onclick={onCancel}>{cancelLabel}</button>
     <button
@@ -170,6 +195,13 @@
     margin-bottom: 16px;
     outline: none;
     transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .prompt-error {
+    color: #ef4444;
+    margin: -10px 0 14px;
+    font-size: 12px;
+    line-height: 1.4;
   }
 
   .prompt-input::placeholder {

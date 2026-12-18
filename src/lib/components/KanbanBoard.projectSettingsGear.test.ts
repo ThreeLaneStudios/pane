@@ -146,12 +146,12 @@ describe('#913 the gear in the board header', () => {
     expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: null });
   });
 
-  it('with no tab row (fewer than two folders) the selected folder is not recorded either', async () => {
+  it('with a one-folder project the row is shown, so the gear records that folder', async () => {
     const { container } = await mountBoard({ folderId: F.alpha }, [PROJECT_ROW, row(F.alpha, 'Alpha')]);
     const gear = gearOf(container)[0];
     expect(gear).toBeTruthy();
     await fireEvent.click(gear);
-    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: null });
+    expect(get(boardReturn)).toEqual({ projectId: PROJECT_ID, folderId: F.alpha });
   });
 
   it('the gear is disabled when the board has no project', async () => {

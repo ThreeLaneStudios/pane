@@ -5,7 +5,6 @@ import { describe, it, expect } from 'vitest';
 import type { Project, Task } from '$lib/types';
 import {
   boardTabFolders,
-  showsTabRow,
   filterCardsByFolder,
   folderTabCounts,
   effectiveBoardFolder,
@@ -46,14 +45,6 @@ describe('boardTabFolders', () => {
     const all = [folder('f-b', 'B'), folder('f-a', 'A')];
     boardTabFolders(all, P);
     expect(all.map(f => f.id)).toEqual(['f-b', 'f-a']);
-  });
-});
-
-describe('showsTabRow', () => {
-  it('a project with fewer than two folders shows no tab row', () => {
-    expect(showsTabRow([])).toBe(false);
-    expect(showsTabRow([folder('a', 'A')])).toBe(false);
-    expect(showsTabRow([folder('a', 'A'), folder('b', 'B')])).toBe(true);
   });
 });
 
