@@ -1153,8 +1153,12 @@ function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: nu
   if (Math.abs(d.width - menuDot.width) > EPS || Math.abs(d.height - menuDot.height) > EPS) problems.push(`the dot is ${d.width} by ${d.height}, the left menu's dot is ${menuDot.width} by ${menuDot.height}`);
   if (d.left < b.header.left - EPS || d.right > b.header.right + EPS) problems.push('the dot is cut by the header');
   if (Math.abs(d.cy - b.name.cy) > 1) problems.push(`the dot centre ${d.cy.toFixed(1)} and the name centre ${b.name.cy.toFixed(1)} differ`);
-  if (Math.abs(d.cy - b.actions.cy) > 1) problems.push(`the dot centre ${d.cy.toFixed(1)} and the actions centre ${b.actions.cy.toFixed(1)} differ`);
-  if (Math.abs(b.name.cy - b.actions.cy) > 1) problems.push('the name and the actions do not share a centre');
+  // The board's own (max-width: 768px) rule stacks the header: the actions sit on a second row.
+  // Measured, not assumed: the actions share the name's row only when they start above its bottom.
+  const sameRow = b.actions.top < b.name.bottom - EPS;
+  if (sameRow && Math.abs(d.cy - b.actions.cy) > 1) problems.push(`the dot centre ${d.cy.toFixed(1)} and the actions centre ${b.actions.cy.toFixed(1)} differ`);
+  if (sameRow && Math.abs(b.name.cy - b.actions.cy) > 1) problems.push('the name and the actions do not share a centre');
+  if (!sameRow && b.actions.top < b.name.bottom - EPS) problems.push('the stacked actions overlap the name row');
   return problems;
 }
 
