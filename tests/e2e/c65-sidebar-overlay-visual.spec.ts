@@ -1091,7 +1091,7 @@ const DOT_CATEGORY = 'Work';
 const DOT_COLOR = '#3366cc';
 const DOT_RGB = 'rgb(51, 102, 204)';
 const SIDEBAR_DOT_SIZE = (() => {
-  const css = readFileSync(resolve(__dirname, '../../src/lib/components/Sidebar.svelte'), 'utf-8');
+  const css = readFileSync(resolve(process.cwd(), 'src/lib/components/Sidebar.svelte'), 'utf-8');
   const rule = /\.ps-cat__dot\s*\{([^}]*)\}/.exec(css);
   const w = /width:\s*([\d.]+)px/.exec(rule?.[1] ?? '');
   const h = /height:\s*([\d.]+)px/.exec(rule?.[1] ?? '');
