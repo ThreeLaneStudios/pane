@@ -75,13 +75,25 @@ export function takeBoardScroll(projectId: string | undefined): PendingBoardScro
   return pending && projectId && pending.projectId === projectId ? pending : null;
 }
 
-// The holder is dropped when the Desk moves to any view but this project's
-// board before the board takes it. It fires on a change, so the move to the
-// board itself keeps it.
+// #1123: the record is only for a trip between the board, a note, and the
+// project settings. Any other view on the Desk ends the trip.
+const TRIP_VIEWS: ReadonlySet<string> = new Set(['kanban', 'note_editor', 'project_config']);
+
+// One subscription, one place for both rules.
+// - The holder is dropped when the Desk moves to any view but this project's
+//   board before the board takes it. It fires on a change, so the move to the
+//   board itself keeps it.
+// - #1123: the record is dropped as soon as the Desk shows a view that is none
+//   of the board, a note, or the project settings, so an open that another
+//   navigation overtook before its note view mounted leaves nothing behind. It
+//   is written while the view is the board, so a write is never dropped here.
 canvasState.subscribe((state) => {
-  if (!pendingBoardScroll) return;
-  if (state.view !== 'kanban' || state.context.projectId !== pendingBoardScroll.projectId) {
+  if (pendingBoardScroll && (state.view !== 'kanban' || state.context.projectId !== pendingBoardScroll.projectId)) {
     pendingBoardScroll = null;
+  }
+  if (!TRIP_VIEWS.has(state.view) && get(boardReturn) !== null) {
+    console.log('[BOARD-RETURN] Dropped: the Desk is on', state.view);
+    boardReturn.set(null);
   }
 });
 

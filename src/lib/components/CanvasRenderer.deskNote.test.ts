@@ -506,6 +506,24 @@ describe('#1123 Board right after an edit waits for the save (real Desk, board, 
     expect(document.body.textContent, 'not the old title').not.toContain('Note A');
   }, 15000);
 
+  it('14b: edit the body and press Board before the debounce fires: the save is made as the note closes (destroy), and the board still waits for it with no flush added', async () => {
+    render(CanvasRenderer, { props: {} });
+    await openNote('n-a');
+    await vi.waitFor(() => expect(editorEl()).not.toBeNull());
+    (editorEl() as any).editor.commands.insertContent(' typed');
+    await flush();
+    expect(saveCalls, 'the 500 ms debounce has not saved yet').toBe(0);
+    await fireEvent.click(boardButton()!);
+    await flush();
+    expect(saveCalls, 'the note closing started the destroy save').toBe(1);
+    expect(get(canvasState).view).toBe('kanban');
+    expect(listSpy, 'no read while the destroy save is held').not.toHaveBeenCalled();
+
+    release();
+    await vi.waitFor(() => expect(listSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(document.querySelector('.kanban-columns')).not.toBeNull());
+  }, 15000);
+
   it('15: the same through the left menu: navigateTo kanban from the open note, one rule for every exit', async () => {
     await editTitleThenLeave(async () => {
       activeNote.set(null);

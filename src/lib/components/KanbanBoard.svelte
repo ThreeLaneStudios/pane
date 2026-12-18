@@ -23,7 +23,7 @@
   import * as noteService from '$lib/services/noteService';
   import * as entityService from '$lib/services/entityService';
   import { get } from 'svelte/store';
-  import { editorSavePromise } from '$lib/stores/editorSave';
+  import { editorSavePromise, whenEditorSaved } from '$lib/stores/editorSave';
   import { canvasState } from '$lib/stores/canvas';
   import { navigateTo } from '$lib/services/navigation';
   import { rememberBoardReturn, clearBoardReturn, takeBoardScroll, type BoardScroll, type PendingBoardScroll } from '$lib/stores/boardReturn';
@@ -426,7 +426,12 @@
     if (projectId) {
       untrack(() => {
         void loadCollapsedColumns(projectId);
-        loadTasks();
+        // #1123: a board does not read its cards while a save from the note
+        // that just closed is in flight, so a card never shows a stale title,
+        // status, or folder. `loading` stays true meanwhile ("Loading tasks...",
+        // and the scroll restore waits on it). The save settling is the event.
+        loading = true;
+        whenEditorSaved().then(() => loadTasks());
       });
     }
   });

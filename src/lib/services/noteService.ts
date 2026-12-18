@@ -2,6 +2,7 @@ import * as api from '$lib/api';
 import { notes, activeNote, activeNotebook, activeProject } from '$lib/stores/app';
 import { editorSavePromise } from '$lib/stores/editorSave';
 import { canvasState } from '$lib/stores/canvas';
+import { clearBoardReturn } from '$lib/stores/boardReturn';
 import { get } from 'svelte/store';
 import type { NoteMeta, NoteContent, TaskStatus, TaskPriority } from '$lib/types';
 
@@ -87,6 +88,8 @@ export async function createNewNote(): Promise<void> {
   const newNote: NoteContent = { meta: newMeta, content: '' };
   logActiveNoteSet('createNewNote[set-new]', get(activeNote), newNote);
   activeNote.set(newNote);
+  // #1114: a new note ends the board trip, so Board opens on All cards.
+  clearBoardReturn();
 
   canvasState.update(state => ({
     ...state,
