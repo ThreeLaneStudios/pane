@@ -1966,3 +1966,50 @@ test('#919 a note with a checklist opened from a subtask notification: the row c
   await expect(row).not.toHaveClass(/is-routed/);
   await expect(page.locator('.nb-row.is-routed')).toHaveCount(0);
 });
+
+/**
+ * #1123 (part of #799), after the Linux smoke failed on be1c672: the heading of the
+ * settings page of a project just created from the new-project form must be on screen.
+ * The form is long, the person scrolls to "Create Project" near its bottom, and the next
+ * page is a different project's page. It must open at its top, not at the old scroll.
+ * Measured against the Desk's own box, so no fixed number is in it.
+ */
+test('#1123 create a project from the new-project form scrolled down: the new settings heading is inside the visible Desk', async ({ page }) => {
+  const rows = boardRows(['Ads']);
+  await page.setViewportSize({ width: 1200, height: 420 });
+  await setupHomeView(page, { projects: rows.all });
+  await page.evaluate(async (data) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'create_project') return data.project;
+      if (cmd === 'get_agents') return [{ id: 'agent-0', name: 'Scout', is_default: true, is_active: true, role: 'main', runtime_type: 'mock', runtime_ref: null, source: 'local', provider: 'mock', model: 'mock-model' }];
+      if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true }];
+      if (cmd === 'get_project_settings') return { id: data.project.id, name: data.project.name, color: null, category: null, is_favorite: true, description: '' };
+      if (cmd === 'get_project_or_folder') return data.project;
+      if (cmd === 'get_folders') return [];
+      if (cmd === 'get_hidden_folder_ids' || cmd === 'list_context_pins' || cmd === 'list_categories') return [];
+      if (cmd === 'get_project_memory') return { exists: false, content: '', word_count: 0, token_estimate: 0, id: '' };
+      return inner(cmd, args);
+    };
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    canvas.canvasState.set({ view: 'project_config', data: {}, context: {} });
+  }, { project: rows.project });
+  await page.locator('[placeholder="Enter project name..."]').fill('Marketing Launch');
+  await page.locator('.apr-pick--sel').waitFor();
+  await page.locator('.toggle-checkbox').click();
+  const create = page.getByText('Create Project', { exact: true });
+  await create.scrollIntoViewIfNeeded();
+  const scrolled = await page.locator('.canvas-content').evaluate((el) => el.scrollTop);
+  expect(scrolled, 'the form is long enough to scroll').toBeGreaterThan(0);
+  await create.click();
+  const heading = page.getByText('Project configuration and AI context', { exact: true });
+  await heading.waitFor();
+  const box = await heading.boundingBox();
+  const desk = await page.locator('.canvas-content').boundingBox();
+  console.log(`#1123 form scrolled ${scrolled}; heading ${JSON.stringify(box)}; desk ${JSON.stringify(desk)}`);
+  expect(box && desk, 'both boxes exist').toBeTruthy();
+  expect(box!.y, 'the heading starts inside the Desk').toBeGreaterThanOrEqual(desk!.y);
+  expect(box!.y + box!.height, 'the heading ends inside the Desk').toBeLessThanOrEqual(desk!.y + desk!.height);
+});

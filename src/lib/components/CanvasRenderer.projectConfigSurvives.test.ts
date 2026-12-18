@@ -162,3 +162,77 @@ describe('#1123 the other views behind the gate stay as they are', () => {
     await flush();
   }, 15000);
 });
+
+describe('#1123 a different project\'s settings page opens fresh, from the top (the Linux smoke, be1c672)', () => {
+  const NEW_ID = 'p-created';
+  const CREATED: Project = { ...PROJECT, id: NEW_ID, name: 'Marketing Launch' } as any;
+
+  // jsdom has no layout, so the Desk's scroll position is a plain recorded value on its element.
+  function recordScroll(el: HTMLElement) {
+    let top = 0;
+    Object.defineProperty(el, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => { top = v; } });
+  }
+
+  it('31b: from the new-project form to a created project\'s settings: a new page, the Desk is back at the top, nothing from the form is kept', async () => {
+    mockData.projects = [PROJECT, CREATED] as any;
+    projects.set([PROJECT, CREATED]);
+    vi.spyOn(api, 'listProjects').mockResolvedValue([PROJECT, CREATED]);
+    render(CanvasRenderer, { props: {} });
+    canvasState.set({ view: 'project_config', data: {}, context: {} } as any);
+    await flush();
+    const name = await vi.waitFor(() => {
+      const el = document.querySelector<HTMLInputElement>('[placeholder="Enter project name..."]');
+      expect(el, 'the new-project form is drawn').not.toBeNull();
+      return el!;
+    });
+    const desk = document.querySelector<HTMLElement>('.canvas-content')!;
+    recordScroll(desk);
+    desk.scrollTop = 519; // "Create Project" sits near the bottom of the form
+    const formHeader = document.querySelector<HTMLElement>('.page-header')!;
+    (formHeader as any).__formPage = true;
+    expect(document.body.textContent).toContain('Create a new project');
+
+    // What ProjectSettings does after create_project resolves.
+    canvasState.set({ view: 'project_config', data: {}, context: { projectId: NEW_ID } } as any);
+    await flush();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Project configuration and AI context'));
+
+    expect(desk.scrollTop, 'the new page opens at the top of the Desk').toBe(0);
+    expect(document.querySelector('.page-header'), 'a new page, not the form page carried over').not.toBe(formHeader);
+    expect((document.querySelector('.page-header') as any).__formPage, 'nothing of the form page is kept').toBeUndefined();
+    expect(document.body.contains(name), 'the name field of the form is gone').toBe(false);
+  }, 15000);
+
+  it('31c: from one project\'s settings to another\'s: the Desk is back at the top', async () => {
+    mockData.projects = [PROJECT, CREATED] as any;
+    projects.set([PROJECT, CREATED]);
+    vi.spyOn(api, 'listProjects').mockResolvedValue([PROJECT, CREATED]);
+    render(CanvasRenderer, { props: {} });
+    canvasState.set({ view: 'project_config', data: {}, context: { projectId: PROJECT_ID } } as any);
+    await flush();
+    await vi.waitFor(() => expect(backLink()).not.toBeNull());
+    const desk = document.querySelector<HTMLElement>('.canvas-content')!;
+    recordScroll(desk);
+    desk.scrollTop = 300;
+    canvasState.set({ view: 'project_config', data: {}, context: { projectId: NEW_ID } } as any);
+    await flush();
+    await vi.waitFor(() => expect(backLink()).not.toBeNull());
+    expect(desk.scrollTop).toBe(0);
+  }, 15000);
+
+  it('31d: PIN: the same project (the gear trip) is not scrolled or replaced when its context is set again', async () => {
+    vi.spyOn(api, 'listProjects').mockResolvedValue([PROJECT]);
+    render(CanvasRenderer, { props: {} });
+    canvasState.set({ view: 'project_config', data: {}, context: { projectId: PROJECT_ID } } as any);
+    await flush();
+    await vi.waitFor(() => expect(backLink()).not.toBeNull());
+    const before = backLink()!;
+    const desk = document.querySelector<HTMLElement>('.canvas-content')!;
+    recordScroll(desk);
+    desk.scrollTop = 120;
+    canvasState.set({ view: 'project_config', data: {}, context: { projectId: PROJECT_ID, projectName: 'Settings Project' } } as any);
+    await flush();
+    expect(backLink()).toBe(before);
+    expect(desk.scrollTop).toBe(120);
+  }, 15000);
+});
