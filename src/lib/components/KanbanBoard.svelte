@@ -431,7 +431,7 @@
         // status, or folder. `loading` stays true meanwhile ("Loading tasks...",
         // and the scroll restore waits on it). The save settling is the event.
         loading = true;
-        whenEditorSaved().then(() => loadTasks());
+        whenEditorSaved().then(() => loadTasks()).catch((e) => console.error('[KANBAN] Reload after the editor save failed:', e));
       });
     }
   });

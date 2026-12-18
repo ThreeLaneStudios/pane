@@ -43,6 +43,19 @@
   let previousState: any = null;
   
   // Track navigation history
+  // #1123: the Desk is one scroll box that outlives every page in it. Arriving on a settings
+  // page for a different project (or the new-project form, or leaving and coming back) shows it
+  // from the top. The same project's page keeps its place. Runs after the page is drawn.
+  let deskEl: HTMLElement | undefined = $state();
+  let settingsPageKey: string | null = null;
+  $effect(() => {
+    const key = currentCanvasState.view === 'project_config' ? (currentCanvasState.context.projectId ?? '') : null;
+    untrack(() => {
+      if (key !== null && key !== settingsPageKey && deskEl) deskEl.scrollTop = 0;
+      settingsPageKey = key;
+    });
+  });
+
   $effect(() => {
     const current = currentCanvasState;
     if (previousState && JSON.stringify(previousState) !== JSON.stringify(current)) {
@@ -483,7 +496,7 @@
     </div>
   {/if}
 
-  <div class="canvas-content">
+  <div class="canvas-content" bind:this={deskEl}>
     {#if isLoading && currentCanvasState.view !== 'all_tasks' && currentCanvasState.view !== 'trash' && currentCanvasState.view !== 'notes_browser' && currentCanvasState.view !== 'note_editor' && currentCanvasState.view !== 'project_config'}
       <div class="loading-state">
         <div class="loading-spinner"></div>
@@ -557,7 +570,12 @@
       <Settings />
     
     {:else if currentCanvasState.view === 'project_config'}
-      <ProjectSettings projectId={currentCanvasState.context.projectId} />
+      <!-- #1123: keyed by the project it is for. The same project is never remounted while
+           its project loads (the gear trip); a different one, or the created project after the
+           new-project form, is a new page with nothing of the old one kept. -->
+      {#key currentCanvasState.context.projectId ?? ''}
+        <ProjectSettings projectId={currentCanvasState.context.projectId} />
+      {/key}
     
     {:else if currentCanvasState.view === 'home'}
       <HomeDashboard />
