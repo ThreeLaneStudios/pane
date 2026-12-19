@@ -369,3 +369,57 @@ describe('a page action the page registers (New Project, Empty Trash)', () => {
     expect(document.querySelectorAll('[data-testid="desk-band-page-action"]')).toHaveLength(1);
   });
 });
+
+describe('the back button on the project settings page: its icon follows its label', () => {
+  const icon = () => q('board')!.querySelector('svg');
+  const sidebar = readFileSync(resolve(__dirname, 'Sidebar.svelte'), 'utf-8');
+
+  beforeEach(() => {
+    canvasState.set({ view: 'project_config', data: {}, context: { projectId: 'p-one' } } as any);
+  });
+
+  it('reads "All Projects" with the icon the left menu uses for All Projects (four squares), not the board icon', async () => {
+    registerDeskActions({}, { board: () => {}, boardLabel: 'All Projects' });
+    await mount();
+    expect(icon()!.getAttribute('data-icon')).toBe('all-projects');
+    expect(icon()!.querySelectorAll('rect')).toHaveLength(4);
+    // The same four squares as the left menu's All Projects button.
+    const menu = sidebar.slice(sidebar.indexOf('title="All Projects"'));
+    const menuSvg = menu.slice(menu.indexOf('<svg'), menu.indexOf('</svg>'));
+    const squares = (t: string) => Array.from(t.matchAll(/<rect x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)"/g)).map((m) => m.slice(1, 5).join(','));
+    expect(squares(icon()!.outerHTML).sort()).toEqual(squares(menuSvg).sort());
+  });
+
+  it('reads "Board" with the board icon', async () => {
+    registerDeskActions({}, { board: () => {}, boardLabel: 'Board' });
+    await mount();
+    expect(icon()!.getAttribute('data-icon')).toBe('board');
+    expect(icon()!.querySelectorAll('rect')).toHaveLength(2);
+  });
+
+  it('follows the label when the page changes it', async () => {
+    registerDeskActions({}, { board: () => {}, boardLabel: 'Board' });
+    await mount();
+    expect(icon()!.getAttribute('data-icon')).toBe('board');
+    registerDeskActions({}, { board: () => {}, boardLabel: 'All Projects' });
+    await tick();
+    expect(icon()!.getAttribute('data-icon')).toBe('all-projects');
+  });
+
+  it('a note\'s Board button keeps the board icon', async () => {
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one' } } as any);
+    activeNote.set(noteIn('p-one', null));
+    registerDeskActions({}, { board: () => {} });
+    await mount();
+    expect(icon()!.getAttribute('data-icon')).toBe('board');
+  });
+
+  it('the hidden measuring clones draw the same icon, so the measured width is the drawn width', async () => {
+    registerDeskActions({}, { board: () => {}, boardLabel: 'All Projects' });
+    await mount();
+    for (const key of ['board-full', 'board-icon']) {
+      const clone = document.querySelector(`.desk-band__measure [data-measure="${key}"] svg`);
+      expect(clone!.getAttribute('data-icon'), key).toBe('all-projects');
+    }
+  });
+});

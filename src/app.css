@@ -37,6 +37,11 @@
   --desk-band-h: calc(var(--desk-control-h) + 2 * var(--desk-band-pad-y));
   --desk-btn-pad-x: 14px;
   --desk-btn-radius: 4px;
+  /* #1139 PR 4: the Desk's arrival motion (spec home-views §42.3, the Softer level Matt chose). One
+     set of numbers, so the Desk opening (#925) and a change of content cannot drift apart. */
+  --desk-motion-distance: 56px;                   /* how far new content slides in */
+  --desk-motion-in: 0.22s;                        /* how long it takes to slide and fade in */
+  --desk-motion-dir: 1;                           /* 1 arrives from the right; #925's side swap flips it to -1 */
   --accent-deep: #00C8C8;                         /* the filled accent button's hover */
 }
 
@@ -286,6 +291,22 @@ html {
    NOT .btn--ghost — rejected in the locked addendum ("Its fg-3 label on a
    faint border reads as tertiary — a 'more options' affordance — not as the
    second of two ways to create something"). */
+/* #1139 PR 4: the arrival of new content on the Desk (DeskFrame puts this class on the body of a page
+   that replaces another). Slide in and fade in, nothing else: no exit (the old page is unmounted at
+   once, never two pages at a time), no teal edge line (those belong to the Desk opening, #925). The
+   animation has no fill mode, so after it ends the body holds no transform or opacity and starts no
+   stacking context (a popover in it still paints above the chat, #916). */
+@keyframes desk-arrive {
+  from { opacity: 0; transform: translateX(calc(var(--desk-motion-distance) * var(--desk-motion-dir))); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.desk-arrive {
+  animation: desk-arrive var(--desk-motion-in) var(--ease);
+}
+@media (prefers-reduced-motion: reduce) {
+  .desk-arrive { animation: none; }
+}
+
 .btn--outline {
   background: transparent;
   color: var(--accent);
