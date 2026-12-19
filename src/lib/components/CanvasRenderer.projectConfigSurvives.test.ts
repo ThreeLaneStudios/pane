@@ -187,7 +187,7 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     Object.defineProperty(el, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => { top = v; } });
   }
 
-  it('31b: from the new-project form to a created project\'s settings: a new page, the Desk is back at the top, nothing from the form is kept', async () => {
+  it('31b: from the new-project form to another project\'s settings (the open menu\'s item): a new page, the Desk is back at the top, nothing from the form is kept', async () => {
     mockData.projects = [PROJECT, CREATED] as any;
     projects.set([PROJECT, CREATED]);
     vi.spyOn(api, 'listProjects').mockResolvedValue([PROJECT, CREATED]);
@@ -206,7 +206,7 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     const formHeader = document.querySelector<HTMLElement>('.config-flow')!;
     expect(document.body.textContent).toContain('Create a new project');
 
-    // What ProjectSettings does after create_project resolves.
+    // What the open menu's "Open project settings" item does from the form: it reaches another project's settings.
     canvasState.set({ view: 'project_config', data: {}, context: { projectId: NEW_ID } } as any);
     await flush();
     await vi.waitFor(() => expect(document.body.textContent).toContain('Project configuration and AI context'));

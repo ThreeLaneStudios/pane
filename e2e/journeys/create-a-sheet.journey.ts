@@ -118,7 +118,7 @@ const steps: JourneyStep[] = [
   {
     name: 'create-a-project',
     title: `Create a project.`,
-    caption: `Open “All Projects” and click “New Project.” Give it a name, check “Add to favorites” so it shows in the left menu, then create it.`,
+    caption: `Open “All Projects” and click “New Project.” Give it a name, check “Add to favorites” so it shows in the left menu, then create it. Pane opens the new project's board.`,
     action: async (tauriPage) => {
       await tauriPage.getByTitle('All Projects').click();
       await tauriPage.getByText('New Project', { exact: true }).click();
@@ -138,23 +138,14 @@ const steps: JourneyStep[] = [
       // from the sidebar at all; see this file's header comment.
       await tauriPage.click('.toggle-checkbox');
       await tauriPage.getByText('Create Project', { exact: true }).click();
-      await tauriPage.getByText('Project configuration and AI context', { exact: true }).waitFor(10000);
+      await tauriPage.waitForSelector('[data-testid="kanban-board"]', 10000);
     },
     check: async (tauriPage) => {
-      // "Project configuration and AI context" only renders in edit mode
-      // — proves the real `create_project` IPC round trip finished and
-      // this screen is the just-created project's own settings, not
-      // still the create form. Deliberately not asserting on the project
-      // NAME text here: `<Sidebar>` is mounted globally on every screen,
-      // and its own now-favorited project link renders that same exact
-      // string simultaneously (clipped, not gone — see this file's
-      // header comment on the rail) — the same kind of ambiguous-match
-      // risk `create-an-agent.journey.ts`'s own round 3 fix named and
-      // avoided for "Research Agent".
-      expect(
-        await tauriPage.getByText('Project configuration and AI context', { exact: true }).isVisible(),
-      ).toBe(true);
-      expect(await tauriPage.isVisible('.favorite-btn.favorited')).toBe(true);
+      // Create lands on the new project's board (#1140). The band's test id is
+      // unique on the page; the project name text is not (the left menu repeats it).
+      expect(await tauriPage.isVisible('[data-testid="kanban-board"]')).toBe(true);
+      expect((await tauriPage.textContent('[data-testid="desk-band-name"]'))?.trim()).toBe('Marketing Launch');
+      expect(await tauriPage.isVisible('[data-testid="desk-band-settings"]')).toBe(true);
     },
   },
   {
@@ -171,6 +162,8 @@ const steps: JourneyStep[] = [
       // this is the one non-hover path to a project's board that exists
       // on `main` today (#504).
       await tauriPage.click('[aria-label="Toggle sidebar menu"]');
+      // The favorite is proven here, not in step 1: `.project-name-link` is in the
+      // left menu only if the project is a favorite (#1140 moved step 1 to the board).
       // Exactly one favorited root project exists in this fresh fixture
       // (the one step 1 just created) — `.project-name-link` is unique,
       // no text match needed.

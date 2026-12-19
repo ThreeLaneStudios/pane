@@ -2123,26 +2123,46 @@ test('#919 a note with a checklist opened from a subtask notification: the row c
 });
 
 /**
- * #1123 (part of #799), after the Linux smoke failed on be1c672: the heading of the
- * settings page of a project just created from the new-project form must be on screen.
- * The form is long, the person scrolls to "Create Project" near its bottom, and the next
- * page is a different project's page. It must open at its top, not at the old scroll.
- * Measured against the Desk's own box, so no fixed number is in it.
+ * #1140 (part of #799), real engine with the mocked Tauri layer. Create Project lands on the
+ * new project's board, not on its settings page. The project is absent from the project list
+ * until Create is clicked, and the list call that follows is held, so the race is real: the
+ * board must not show before the list holds the project, and the band must never read "Tasks".
+ * From the form scrolled down (#1123), the board opens at the top, and "Project settings" in
+ * the band opens that project's settings at the top.
  */
-test('#1123 create a project from the new-project form scrolled down: the new settings heading is inside the visible Desk', async ({ page }) => {
+test('#1140 create a project from the new-project form: the board opens, named, with its tab row, and Project settings opens its settings at the top', async ({ page }) => {
   const rows = boardRows(['Ads']);
+  const stamp = new Date().toISOString();
+  const created = { ...rows.project, id: 'proj_created', name: 'Marketing Launch', default_folder_id: 'fld_created', created_at: stamp, updated_at: stamp };
+  const createdFolder = { id: 'fld_created', name: 'General', parent_id: 'proj_created', sort_order: 0, is_system: false, created_at: stamp, updated_at: stamp };
   await page.setViewportSize({ width: 1200, height: 420 });
   await setupHomeView(page, { projects: rows.all });
   await page.evaluate(async (data) => {
     const w = window as any;
     const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__made = false;
+    w.__listCallsAfterCreate = 0;
+    w.__release = () => {};
+    const hold = new Promise<void>((resolve) => { w.__release = resolve; });
+    // Every band name seen from the first moment a board exists.
+    w.__bandNames = [] as string[];
+    new MutationObserver(() => {
+      if (!document.querySelector('[data-testid="kanban-board"]')) return;
+      w.__bandNames.push(document.querySelector('[data-testid="desk-band-name"]')?.textContent?.trim() ?? '(no band name)');
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
     w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
-      if (cmd === 'create_project') return data.project;
+      if (cmd === 'create_project') { w.__made = true; return data.project; }
+      if (w.__made && (cmd === 'get_projects' || cmd === 'list_projects')) {
+        w.__listCallsAfterCreate++;
+        await hold;
+        return [...data.all, data.project, data.folder];
+      }
       if (cmd === 'get_agents') return [{ id: 'agent-0', name: 'Scout', is_default: true, is_active: true, role: 'main', runtime_type: 'mock', runtime_ref: null, source: 'local', provider: 'mock', model: 'mock-model' }];
       if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true }];
       if (cmd === 'get_project_settings') return { id: data.project.id, name: data.project.name, color: null, category: null, is_favorite: true, description: '' };
       if (cmd === 'get_project_or_folder') return data.project;
-      if (cmd === 'get_folders') return [];
+      if (cmd === 'get_folders') return args?.projectId === data.project.id ? [data.folder] : [];
+      if (cmd === 'get_project_notes_for_kanban') return [];
       if (cmd === 'get_hidden_folder_ids' || cmd === 'list_context_pins' || cmd === 'list_categories') return [];
       if (cmd === 'get_project_memory') return { exists: false, content: '', word_count: 0, token_estimate: 0, id: '' };
       return inner(cmd, args);
@@ -2150,7 +2170,7 @@ test('#1123 create a project from the new-project form scrolled down: the new se
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
     const canvas = await load('/src/lib/stores/canvas.ts');
     canvas.canvasState.set({ view: 'project_config', data: {}, context: {} });
-  }, { project: rows.project });
+  }, { project: created, folder: createdFolder, all: rows.all });
   await page.locator('[placeholder="Enter project name..."]').fill('Marketing Launch');
   await page.locator('.apr-pick--sel').waitFor();
   await page.locator('.toggle-checkbox').click();
@@ -2159,14 +2179,31 @@ test('#1123 create a project from the new-project form scrolled down: the new se
   const scrolled = await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollTop);
   expect(scrolled, 'the form is long enough to scroll').toBeGreaterThan(0);
   await create.click();
+  // The list call is held: the project is not in the list, so the board is not up yet.
+  await expect.poll(() => page.evaluate(() => (window as any).__listCallsAfterCreate)).toBeGreaterThan(0);
+  expect(await page.locator('[data-testid="kanban-board"]').count(), 'no board before the list holds the project').toBe(0);
+  await page.evaluate(() => (window as any).__release());
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-name"]')).toHaveText('Marketing Launch');
+  await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
+  await expect(page.locator('[data-testid="folder-tabs"] [role="tab"]').filter({ hasText: 'General' })).toHaveCount(1);
+  await expect(page.locator('[data-testid="desk-band-settings"]')).toBeEnabled();
+  const names = await page.evaluate(() => (window as any).__bandNames as string[]);
+  console.log(`#1140 band names seen with a board up: ${JSON.stringify([...new Set(names)])}`);
+  expect(names.length, 'the observer saw the board').toBeGreaterThan(0);
+  expect(names.every((n) => n === 'Marketing Launch'), 'the band never read "Tasks" or empty').toBe(true);
+  expect(await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollTop), 'the board opens at the top').toBe(0);
+  // Project settings is the way to finish setup, and it opens at the top.
+  await page.locator('[data-testid="desk-band-settings"]').click();
   const heading = page.getByText('Project configuration and AI context', { exact: true });
   await heading.waitFor();
   const box = await heading.boundingBox();
   const desk = await page.locator('[data-testid="desk-frame"]').boundingBox();
-  console.log(`#1123 form scrolled ${scrolled}; heading ${JSON.stringify(box)}; desk ${JSON.stringify(desk)}`);
   expect(box && desk, 'both boxes exist').toBeTruthy();
   expect(box!.y, 'the heading starts inside the Desk').toBeGreaterThanOrEqual(desk!.y);
   expect(box!.y + box!.height, 'the heading ends inside the Desk').toBeLessThanOrEqual(desk!.y + desk!.height);
+  await expect(page.locator('[data-testid="desk-band-name"]')).toHaveText('Marketing Launch');
+  await expect(page.locator('[data-testid="desk-band-board"]')).toHaveText('Board');
 });
 
 /**
