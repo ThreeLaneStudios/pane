@@ -303,6 +303,12 @@
     if (event.target === chatEl && event.propertyName === 'width') glideSettled();
   }
 
+  /** Svelte has no attribute for `animationcancel` (it bubbles from the frame like `animationend`): listen on the node. */
+  function onAnimationCancel(node: HTMLElement, handler: (event: AnimationEvent) => void) {
+    node.addEventListener('animationcancel', handler);
+    return { destroy: () => node.removeEventListener('animationcancel', handler) };
+  }
+
   /** Sets or removes the `inert` attribute itself, so every engine (and jsdom) sees the attribute, not only a property. */
   function inertWhen(node: HTMLElement, on: boolean) {
     const apply = (value: boolean) => (value ? node.setAttribute('inert', '') : node.removeAttribute('inert'));
@@ -832,7 +838,7 @@
   {/if}
 
   <!-- The Desk -->
-  <div class="main-content" class:hidden={deskPhase === 'closed'} bind:this={mainEl} use:inertWhen={deskPhase === 'leaving'} onanimationend={onDeskAnimationDone} onanimationcancel={onDeskAnimationDone}>
+  <div class="main-content" class:hidden={deskPhase === 'closed'} bind:this={mainEl} use:inertWhen={deskPhase === 'leaving'} onanimationend={onDeskAnimationDone} use:onAnimationCancel={onDeskAnimationDone}>
     <CanvasRenderer motion={deskPhase} />
   </div>
 </div>

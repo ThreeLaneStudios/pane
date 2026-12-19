@@ -77,7 +77,8 @@ describe('#925 B the phase, not Home, hides and shows the Desk', () => {
 describe('#925 B settled is event based', () => {
   it('onanimationend and onanimationcancel on the Desk act only for the frame, once it has no running animation', () => {
     expect(markup).toMatch(/onanimationend=\{onDeskAnimationDone\}/);
-    expect(markup).toMatch(/onanimationcancel=\{onDeskAnimationDone\}/);
+    expect(markup).toMatch(/use:onAnimationCancel=\{onDeskAnimationDone\}/);
+    expect(script).toMatch(/addEventListener\('animationcancel', handler\)/);
     const handler = fn(script, /function onDeskAnimationDone\([^)]*\)\s*\{/);
     expect(handler).toMatch(/event\.target/);
     expect(handler).toMatch(/desk-frame/);
