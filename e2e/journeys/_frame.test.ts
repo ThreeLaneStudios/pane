@@ -15,8 +15,8 @@
 // assuming a fixed call order -- robust to `deriveStepFrame`/
 // `growFrameToAvoidForeignSlicing`'s own internal call sequence changing
 // later without this test silently mis-reading the wrong queued value.
-import { describe, it, expect, vi } from 'vitest';
-import { deriveStepFrame, type TouchedElement, type Rect } from './_frame';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { deriveStepFrame, withTouchedElementRecording, type TouchedElement, type Rect } from './_frame';
 
 type Viewport = { width: number; height: number };
 
@@ -141,5 +141,190 @@ describe('_frame.ts growFrameToAvoidForeignSlicing (PR 594 fix pass)', () => {
     // edge (1200); growth must be a true no-op here.
     expect(frame.x).toBeCloseTo(436, 0);
     expect(frame.width).toBeCloseTo(348, 0);
+  });
+});
+
+// #925 amendment 5 (PR #1153): `measureTouched` measures what a reader can see. A touched
+// element inside a scroll box (or any ancestor that clips it) counts only for its visible part,
+// clipped again to the window. These cases run the REAL measuring script, through the real
+// recording wrapper, against a jsdom DOM: jsdom has no layout, so each node's
+// `getBoundingClientRect` is stubbed with the box measured in real Chrome, `elementFromPoint`
+// is stubbed on `document`, and the window size is `document.documentElement`'s client size.
+// The first case's numbers are the `create-a-sheet` step `add-a-sheet` at 1200 by 800 with the
+// chat on the left (CI job 155932815211's union {"x":477,"width":1140}).
+type Box = { x: number; y: number; width: number; height: number };
+
+function place(el: Element, b: Box) {
+  (el as HTMLElement).getBoundingClientRect = () => ({
+    x: b.x, y: b.y, left: b.x, top: b.y, width: b.width, height: b.height,
+    right: b.x + b.width, bottom: b.y + b.height, toJSON: () => b,
+  }) as DOMRect;
+}
+
+function setWindow(width: number, height: number) {
+  Object.defineProperty(document.documentElement, 'clientWidth', { configurable: true, value: width });
+  Object.defineProperty(document.documentElement, 'clientHeight', { configurable: true, value: height });
+}
+
+/** A page whose `evaluate` runs the real script in jsdom, except the two calls the fake above
+ * already answers by marker (the candidate sweep and the window size `deriveStepFrame` reads). */
+function jsdomPage(candidates: Rect[], viewport: Viewport) {
+  const evaluate = vi.fn(async <T>(script: string): Promise<T> => {
+    if (script.includes('role="dialog"')) return candidates as unknown as T;
+    if (script.includes('window.innerWidth')) return viewport.width as unknown as T;
+    if (script.includes('window.innerHeight')) return viewport.height as unknown as T;
+    return (0, eval)(script) as T;
+  });
+  return { evaluate, waitForSelector: vi.fn(async () => undefined) } as unknown as Parameters<typeof deriveStepFrame>[0];
+}
+
+/** Touches `selector` through the real recording wrapper and returns what was recorded. */
+async function touch(page: Parameters<typeof deriveStepFrame>[0], selector: string): Promise<TouchedElement[]> {
+  const touched: TouchedElement[] = [];
+  await withTouchedElementRecording(page, touched, 'check').waitForSelector(selector);
+  return touched;
+}
+
+/** The sheet's shape: a wide grid (477..1617) inside its scroll box (477..1187), inside the Desk. */
+function sheetDom() {
+  document.body.innerHTML = `
+    <div class="app" style="overflow-x: hidden; overflow-y: hidden">
+      <div class="main-content" style="overflow-x: hidden; overflow-y: hidden">
+        <div class="desk-frame" style="overflow-x: hidden; overflow-y: hidden">
+          <div class="sh-gridwrap" style="overflow-x: auto; overflow-y: auto">
+            <div data-testid="sheet-grid"></div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  place(document.querySelector('.app')!, { x: 0, y: 0, width: 1200, height: 800 });
+  place(document.querySelector('.main-content')!, { x: 464, y: 0, width: 736, height: 800 });
+  place(document.querySelector('.desk-frame')!, { x: 476, y: 12, width: 712, height: 776 });
+  place(document.querySelector('.sh-gridwrap')!, { x: 477, y: 196.8, width: 710, height: 513.3 });
+  const grid = document.querySelector('[data-testid="sheet-grid"]')!;
+  place(grid, { x: 477, y: 196.8, width: 1140, height: 242 });
+  return grid;
+}
+
+describe('_frame.ts measureTouched measures the visible part (#925 amendment 5)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete (document.documentElement as unknown as Record<string, unknown>).clientWidth;
+    delete (document.documentElement as unknown as Record<string, unknown>).clientHeight;
+    delete (document as unknown as Record<string, unknown>).elementFromPoint;
+  });
+
+  it('a wide grid inside a scroll box counts only for the scroll box\'s part of it', async () => {
+    const grid = sheetDom();
+    setWindow(1200, 800);
+    (document as unknown as { elementFromPoint: () => Element }).elementFromPoint = () => grid;
+    const touched = await touch(jsdomPage([], { width: 1200, height: 800 }), '[data-testid="sheet-grid"]');
+    const m = await touched[0].measure();
+    expect(m.box).toEqual({ x: 477, y: 196.8, width: 710, height: 242 });
+    expect(m.covered).toBe(false);
+  });
+
+  it('create-a-sheet add-a-sheet: the step resolves to a boundary inside the window instead of throwing "no recognized boundary"', async () => {
+    const grid = sheetDom();
+    setWindow(1200, 800);
+    (document as unknown as { elementFromPoint: () => Element }).elementFromPoint = () => grid;
+    // The candidate sweep measured in real Chrome on the branch: `.app`, its direct children
+    // (rail spacer, menu, chat, divider, `.main-content`), `.main-content`'s child (the canvas
+    // that holds the Desk frame), and `.chat-panel`'s child.
+    const candidates: Rect[] = [
+      { x: 0, y: 0, width: 1200, height: 800 }, // .app
+      { x: 0, y: 0, width: 40, height: 800 }, // .sidebar-rail-spacer
+      { x: 0, y: 0, width: 40, height: 800 }, // .sidebar
+      { x: 40, y: 0, width: 420, height: 800 }, // .chat-panel
+      { x: 460, y: 0, width: 4, height: 800 }, // .resize-handle
+      { x: 464, y: 0, width: 736, height: 800 }, // .main-content
+      { x: 464, y: 0, width: 736, height: 800 }, // .canvas-container (holds the Desk frame)
+      { x: 40, y: 0, width: 420, height: 800 }, // .chat-sidebar
+    ];
+    const page = jsdomPage(candidates, { width: 1200, height: 800 });
+    const touched = await touch(page, '[data-testid="sheet-grid"]');
+    const frame = await deriveStepFrame(page, 'add-a-sheet', touched);
+    // Inside the window, and it shows the whole visible grid (477..1187).
+    expect(frame.x).toBeGreaterThanOrEqual(0);
+    expect(frame.x + frame.width).toBeLessThanOrEqual(1200);
+    expect(frame.x).toBeLessThanOrEqual(477);
+    expect(frame.x + frame.width).toBeGreaterThanOrEqual(1187);
+  });
+
+  it('a position: fixed element is not cut by a scrolling ancestor (it is not in its containing-block chain)', async () => {
+    document.body.innerHTML = `
+      <div class="scroller" style="overflow-x: auto; overflow-y: auto">
+        <div class="dropdown-list" style="position: fixed"></div>
+      </div>`;
+    place(document.querySelector('.scroller')!, { x: 0, y: 0, width: 100, height: 100 });
+    const list = document.querySelector('.dropdown-list')!;
+    place(list, { x: 50, y: 50, width: 250, height: 200 });
+    setWindow(1200, 800);
+    (document as unknown as { elementFromPoint: () => Element }).elementFromPoint = () => list;
+    const touched = await touch(jsdomPage([], { width: 1200, height: 800 }), '.dropdown-list');
+    const m = await touched[0].measure();
+    expect(m.box).toEqual({ x: 50, y: 50, width: 250, height: 200 });
+  });
+
+  it('a position: absolute element skips a static scrolling ancestor and is cut by its positioned one', async () => {
+    document.body.innerHTML = `
+      <div class="positioned" style="position: relative; overflow-x: hidden; overflow-y: hidden">
+        <div class="static-scroller" style="overflow-x: auto; overflow-y: auto">
+          <div class="pop" style="position: absolute"></div>
+        </div>
+      </div>`;
+    place(document.querySelector('.positioned')!, { x: 0, y: 0, width: 400, height: 400 });
+    place(document.querySelector('.static-scroller')!, { x: 0, y: 0, width: 100, height: 100 });
+    const pop = document.querySelector('.pop')!;
+    place(pop, { x: 50, y: 50, width: 500, height: 100 });
+    setWindow(1200, 800);
+    (document as unknown as { elementFromPoint: () => Element }).elementFromPoint = () => pop;
+    const touched = await touch(jsdomPage([], { width: 1200, height: 800 }), '.pop');
+    const m = await touched[0].measure();
+    expect(m.box).toEqual({ x: 50, y: 50, width: 350, height: 100 });
+  });
+
+  it('an element scrolled entirely out of its scroll box has no box (dropped), not an error', async () => {
+    document.body.innerHTML = `
+      <div class="scroller" style="overflow-x: auto; overflow-y: auto">
+        <div class="cell"></div>
+      </div>`;
+    place(document.querySelector('.scroller')!, { x: 0, y: 0, width: 100, height: 100 });
+    const cell = document.querySelector('.cell')!;
+    place(cell, { x: 200, y: 10, width: 100, height: 20 });
+    setWindow(1200, 800);
+    (document as unknown as { elementFromPoint: () => Element }).elementFromPoint = () => cell;
+    const touched = await touch(jsdomPage([], { width: 1200, height: 800 }), '.cell');
+    expect(await touched[0].measure()).toEqual({ box: null, covered: false });
+  });
+
+  it('covered is read at the centre of the visible part, not the raw centre that is scrolled away', async () => {
+    document.body.innerHTML = `
+      <div class="scroller" style="overflow-x: auto; overflow-y: auto">
+        <div class="row"></div>
+      </div>
+      <div class="neighbour"></div>`;
+    place(document.querySelector('.scroller')!, { x: 0, y: 0, width: 100, height: 100 });
+    const row = document.querySelector('.row')!;
+    const neighbour = document.querySelector('.neighbour')!;
+    place(row, { x: 0, y: 0, width: 400, height: 40 });
+    setWindow(1200, 800);
+    // Left of the scroll box's edge the row is what is painted; right of it, the neighbour.
+    (document as unknown as { elementFromPoint: (x: number) => Element }).elementFromPoint = (x: number) => (x < 100 ? row : neighbour);
+    const touched = await touch(jsdomPage([], { width: 1200, height: 800 }), '.row');
+    const m = await touched[0].measure();
+    expect(m.covered, 'the visible part of the row is what is painted there').toBe(false);
+    expect(m.box).toEqual({ x: 0, y: 0, width: 100, height: 40 });
+  });
+
+  it('a box running past the window is clipped to the window\'s client size', async () => {
+    document.body.innerHTML = `<div class="wide"></div>`;
+    const wide = document.querySelector('.wide')!;
+    place(wide, { x: 1000, y: 700, width: 500, height: 300 });
+    setWindow(1200, 800);
+    (document as unknown as { elementFromPoint: () => Element }).elementFromPoint = () => wide;
+    const touched = await touch(jsdomPage([], { width: 1200, height: 800 }), '.wide');
+    const m = await touched[0].measure();
+    expect(m.box).toEqual({ x: 1000, y: 700, width: 200, height: 100 });
   });
 });
