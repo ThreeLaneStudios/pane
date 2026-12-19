@@ -16,7 +16,7 @@ import { deskActions } from '$lib/stores/deskActions';
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
-vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn().mockResolvedValue(() => {}) }));
+vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn(async () => () => {}) }));
 
 const NEW_PROJECT = {
   id: 'proj-new', name: 'Marketing Launch', description: '', color: null, category: null,
@@ -59,7 +59,6 @@ afterEach(() => {
   cleanup();
   navSpy.mockRestore();
   vi.restoreAllMocks();
-  vi.clearAllMocks();
 });
 
 async function fillAndCreate() {

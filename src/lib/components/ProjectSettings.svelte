@@ -338,8 +338,16 @@
         }
       });
       
-      // Navigate to the new project
-      navigateTo({ view: 'project_config', projectId: project.id });
+      // #1140: land on the new project's board. The board and the band read
+      // `$projects`, which does not hold the new project yet, so refresh the
+      // list first. A failed refresh is logged and the board still opens (the
+      // sidebar's data-changed handler patches the list a moment later).
+      try {
+        $projects = await api.listProjects();
+      } catch (e) {
+        console.error('Failed to refresh projects after create:', e);
+      }
+      navigateTo({ view: 'kanban', projectId: project.id });
     } catch (e) {
       console.error('Failed to create project:', e);
       alert('Failed to create project: ' + e);
