@@ -82,6 +82,7 @@
   // gives the chat its width back (#1108). `$chatSidebarOpen` is the user's intent; "no room" is
   // derived each pass, never stored.
   const CHAT_WIDTH_KEY = 'pane-chat-width';
+  const NO_ROOM_MESSAGE = 'Not enough room for the chat. Unpin the menu or make the window wider.';
   let appEl: HTMLElement | undefined = $state();
   let appWidth = $state(0);
   let chatTokens: ChatTokens | null = $state(null);
@@ -189,7 +190,11 @@
     saveChatWidth(chatTokens.defaultWidth);
   }
 
-  /** The divider as a keyboard window splitter: arrows move it by the step token, Enter folds and unfolds. */
+  /**
+   * The divider as a keyboard window splitter: arrows move it by the step token, Enter folds and unfolds.
+   * With no room for the chat the keys do what the strip does: nothing, and the divider's title says why.
+   * The intent stays as it was, so the chat comes back by itself when there is room again.
+   */
   function onDividerKey(e: KeyboardEvent) {
     if (!chatTokens) return;
     const next = keyIntent({
@@ -198,14 +203,18 @@
     });
     if (!next) return;
     e.preventDefault();
-    $chatSidebarOpen = next.open;
-    if (next.open && next.desired !== chatWidth) {
-      const r = resolveChatLayout({
-        available: appWidth - chatTokens.rail, desired: next.desired, open: true, chatMin: chatTokens.chatMin,
-        deskMin: chatTokens.deskMin, divider: chatTokens.divider, max: chatTokens.max, defaultWidth: chatTokens.defaultWidth,
-      });
-      if (!r.folded) saveChatWidth(r.width);
+    if (chatLayout.noRoom) {
+      console.log('[CHAT-LAYOUT] Divider key refused: not enough room for the chat beside the Desk');
+      return;
     }
+    $chatSidebarOpen = next.open;
+    if (!next.open) return;
+    const r = resolveChatLayout({
+      available: appWidth - chatTokens.rail, desired: next.desired, open: true, chatMin: chatTokens.chatMin,
+      deskMin: chatTokens.deskMin, divider: chatTokens.divider, max: chatTokens.max, defaultWidth: chatTokens.defaultWidth,
+    });
+    // Save only a real change: a key that the clamp turns back into the same width never rewrites the saved width (#1108).
+    if (!r.folded && !chatFolded && r.width !== chatLayout.width) saveChatWidth(r.width);
   }
 
   function expandChat() {
@@ -706,7 +715,7 @@
           class="chat-expand-btn"
           aria-label="Expand chat"
           aria-disabled={chatLayout.noRoom ? 'true' : undefined}
-          title={chatLayout.noRoom ? 'Not enough room for the chat. Unpin the menu or make the window wider.' : 'Expand chat'}
+          title={chatLayout.noRoom ? NO_ROOM_MESSAGE : 'Expand chat'}
           onclick={expandChat}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -728,6 +737,7 @@
         role="separator"
         aria-orientation="vertical"
         aria-label="Resize the chat"
+        title={chatLayout.noRoom ? NO_ROOM_MESSAGE : undefined}
         aria-valuemin={0}
         aria-valuemax={chatLayout.room}
         aria-valuenow={chatFolded ? 0 : chatLayout.width}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
+  import { fitMenuToWindow } from '$lib/utils/menuClamp';
   import { notes, activeNote } from '$lib/stores/app';
   import { SYSTEM_NOTE_TYPES } from '$lib/constants/systemNoteTypes';
   import { get } from 'svelte/store';
@@ -2358,7 +2359,7 @@
             {noteMeta.task_due_date ? new Date(noteMeta.task_due_date + 'T00:00:00').toLocaleDateString() : 'No due date'}
           </button>
           {#if editorDueDateOpen && pillDueDateAnchor}
-            <input type="date" class="pill-date-picker" style="position: fixed; top: {pillDueDateAnchor.top}px; left: {pillDueDateAnchor.left}px" value={noteMeta.task_due_date || ''} onchange={(e) => updateEditorMeta('task_due_date', e.currentTarget.value)} />
+            <input type="date" class="pill-date-picker" style="position: fixed" use:fitMenuToWindow={{ x: pillDueDateAnchor.left, y: pillDueDateAnchor.top }} style:top="{pillDueDateAnchor.top}px" style:left="{pillDueDateAnchor.left}px" value={noteMeta.task_due_date || ''} onchange={(e) => updateEditorMeta('task_due_date', e.currentTarget.value)} />
           {/if}
         </div>
       </div>
