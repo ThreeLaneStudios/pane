@@ -250,6 +250,20 @@
   let deskGlide: 'in' | 'out' | null = $state(null);
   let mainEl: HTMLElement | undefined = $state();
   let chatEl: HTMLElement | undefined = $state();
+  // The Desk is its final box from the first frame of the opening and stays it through the closing (so a
+  // page that measures once, on mount, never sees a half-grown column; #919). While the glide runs app.css
+  // takes the Desk out of the flow and insets it by the chat's final outer width: the chat, or its strip,
+  // and the divider. Written as one custom property on `.app`; none of its numbers is typed here.
+  let deskInset = $derived.by(() => {
+    if ($canvasState.view === 'settings' || !chatTokens) return '0px';
+    return `${(chatLayout.folded ? chatTokens.strip : chatLayout.width) + chatTokens.divider}px`;
+  });
+  /** The inset the Desk had while a page was open: the leaving Desk keeps it. */
+  let lastInset = $state('0px');
+  $effect.pre(() => {
+    if (!isHome) lastInset = deskInset;
+  });
+
   /** Which side of Home the page was last on. Plain: read only by the effect below. */
   let homeSeen = get(canvasState).view === 'home';
 
@@ -279,6 +293,7 @@
       ? frame.getAnimations().filter((a) => a.playState !== 'finished')
       : [];
     if (running.length === 0) deskPhase = nextDeskPhase(deskPhase, 'settled');
+    glideSettled();
   }
 
   /** The Desk's animation events bubble from the frame's body and band too: only the frame's own end counts. */
@@ -295,6 +310,8 @@
   /** The glide ends when the chat has no transition left (none to run: Settings, a folded chat, equal widths, reduced motion). */
   function glideSettled() {
     if (deskGlide === null) return;
+    // A closing keeps the Desk's box until it is hidden: the glide back ends with the leaving, not before.
+    if (deskGlide === 'out' && deskPhase === 'leaving') return;
     const running = chatEl && typeof chatEl.getAnimations === 'function' ? chatEl.getAnimations() : [];
     if (running.length === 0) endGlide();
   }
@@ -763,7 +780,7 @@
     } catch {}
   }} />
 {/if}
-<div class="app" class:menu-pinned={$sidebarMenuOpen} data-chat-side={$chatSide} data-desk={deskPhase} data-desk-glide={deskGlide} bind:this={appEl} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
+<div class="app" class:menu-pinned={$sidebarMenuOpen} data-chat-side={$chatSide} data-desk={deskPhase} data-desk-glide={deskGlide} style:--desk-glide-inset={deskGlide === 'out' ? lastInset : deskInset} bind:this={appEl} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
   <!-- Navigation sidebar: always the far left (#925, Matt's ruling of Dec 19). -->
   <Sidebar />
 

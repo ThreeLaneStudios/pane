@@ -57,7 +57,7 @@ describe('#925 B the phase, not Home, hides and shows the Desk', () => {
 
   it('the phase comes from deskMotion.ts and is stepped in an $effect.pre on isHome', () => {
     expect(script).toMatch(/from '\$lib\/utils\/deskMotion'/);
-    const pre = fn(script, /\$effect\.pre\(\(\)\s*=>\s*\{/);
+    const pre = [...script.matchAll(/\$effect\.pre\(\(\)\s*=>\s*\{/g)].map((m) => fn(script.slice(m.index!), /\$effect\.pre\(\(\)\s*=>\s*\{/)).find((b) => /nextDeskPhase\(/.test(b)) ?? '';
     expect(pre).toMatch(/isHome/);
     expect(pre).toMatch(/nextDeskPhase\(/);
     expect(pre).toMatch(/[gG]lide\s*=/);

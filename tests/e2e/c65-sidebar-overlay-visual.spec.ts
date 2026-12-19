@@ -4145,8 +4145,9 @@ for (const side of SIDES) {
     expect(t0.chatAnims.map((a) => a.name), 'the chat glides its width').toContain('width');
     expect(t0.chatAnims.find((a) => a.name === 'width')!.duration, 'the glide lasts --desk-motion-in').toBe(t0.tok.inMs);
     expect(t0.chat!.width, 'the chat starts at the Home width').toBeCloseTo(t0.appRect!.width - t0.tok.rail, 0);
-    // On the right side the Desk's divider is before the chat in the row, so the chat starts one divider width later.
-    expect(t0.chat!.left, 'its left edge is the rail\'s right edge (and the divider\'s width on the right)').toBeCloseTo(t0.rail!.right + (side === 'right' ? (await tokens925(page)).divider : 0), 0);
+    // The Desk keeps its final box (B14), so on either side the chat starts at the window's edge it will sit on.
+    if (side === 'left') expect(t0.chat!.left, 'its left edge is the rail\'s right edge').toBeCloseTo(t0.rail!.right, 0);
+    else expect(t0.chat!.right, 'its right edge is the window\'s right edge').toBeCloseTo(t0.appRect!.right, 0);
     expect(t0.frameCss!.boxShadow, 'the edge line starts at its brightest').not.toBe(t0.tok.shadow);
 
     // The middle of the edge line: the ring is brighter than the frame's own token.
@@ -4324,16 +4325,25 @@ for (const side of SIDES) {
     await go925(page, 'board', { hold: true });
     await seek925(page, 0.6);
     expect((await snap925(page)).glide, 'a glide is on').toBe('in');
-    const d = (await page.locator('.app > .chat-resize-handle').boundingBox())!;
-    await page.mouse.move(d.x + d.width / 2, d.y + d.height / 2);
-    await page.mouse.down();
-    await expect(page.locator('.app')).not.toHaveAttribute('data-desk-glide', /.+/);
-    // The first step of the drag changes the width asked for, so the engine drops the transition and the chat is where the drag says at once.
-    await page.mouse.move(d.x + d.width / 2 + (side === 'left' ? 20 : -20), d.y + d.height / 2);
-    const left = (await snap925(page)).chatAnims.filter((a) => a.name === 'width');
-    expect(left, `the chat's transition stopped: ${JSON.stringify(left)}`).toEqual([]);
-    expect((await shell925(page)).chat!.width, 'the chat is where the drag put it, at once').toBeCloseTo(settledWidth + 20, 0);
-    await page.mouse.up();
+    if (side === 'left') {
+      const d = (await page.locator('.app > .chat-resize-handle').boundingBox())!;
+      await page.mouse.move(d.x + d.width / 2, d.y + d.height / 2);
+      await page.mouse.down();
+      await expect(page.locator('.app')).not.toHaveAttribute('data-desk-glide', /.+/);
+      // The first step of the drag changes the width asked for, so the engine drops the transition and the chat is where the drag says at once.
+      await page.mouse.move(d.x + d.width / 2 + 20, d.y + d.height / 2);
+      const left = (await snap925(page)).chatAnims.filter((a) => a.name === 'width');
+      expect(left, `the chat's transition stopped: ${JSON.stringify(left)}`).toEqual([]);
+      expect((await shell925(page)).chat!.width, 'the chat is where the drag put it, at once').toBeCloseTo(settledWidth + 20, 0);
+      await page.mouse.up();
+    } else {
+      // On the right the divider is under the gliding chat (the chat holds the window's edge, B14), so the divider's key is the gesture.
+      await page.locator('.app > .chat-resize-handle').focus();
+      await page.keyboard.press('ArrowRight');
+      await expect(page.locator('.app')).not.toHaveAttribute('data-desk-glide', /.+/);
+      const left = (await snap925(page)).chatAnims.filter((a) => a.name === 'width');
+      expect(left, `the chat's transition stopped: ${JSON.stringify(left)}`).toEqual([]);
+    }
     await release925(page);
     await settled925(page, 'open');
   });
@@ -4470,7 +4480,7 @@ for (const side of SIDES) {
     expect(errors.filter((e) => !/unregisterListener/.test(e)), 'nothing threw').toEqual([]);
   });
 
-  test(`#925 B11 Settings (chat ${side}): Home to Settings opens the frame with no chat; Settings to Home reaches closed, the Home chat is at its full width in the first read, and the leaving Desk is 0 wide`, async ({ page }) => {
+  test(`#925 B11 Settings (chat ${side}): Home to Settings opens the frame with no chat; Settings to Home reaches closed, the Home chat is at its full width in the first read, and the leaving Desk keeps the box it had`, async ({ page }) => {
     await startAtHome925(page, side);
     await go925(page, 'settings', { hold: true });
     let s = await snap925(page);
@@ -4479,11 +4489,12 @@ for (const side of SIDES) {
     expect(s.chat, 'there is no chat on Settings').toBeNull();
     await release925(page);
     await settled925(page, 'open');
+    const settingsMain = (await snap925(page)).main!;
     await go925(page, 'home', { hold: true });
     s = await snap925(page);
     expect(s.desk).toBe('leaving');
     expect(s.chat!.width, 'the Home chat is at full width in the first read').toBeCloseTo(s.appRect!.width - s.tok.rail, 0);
-    expect(s.main!.width, 'the leaving Desk is 0 wide').toBeLessThanOrEqual(EPS925);
+    expect(s.main, 'the leaving Desk keeps the box it had on Settings').toEqual(settingsMain);
     await release925(page);
     await settled925(page, 'closed');
   });
@@ -4596,7 +4607,8 @@ for (const side of SIDES) {
 
     await go925(page, 'board', { hold: true });
     const widths: number[] = [];
-    for (const frac of [0, 0.5, 1]) {
+    // The last instant before the end: seeking exactly to the end would finish the held animation by hand.
+    for (const frac of [0, 0.5, 0.999]) {
       await seek925(page, frac);
       const b = await deskBoxes925(page);
       const label = `opening at ${frac}`;
@@ -4621,7 +4633,8 @@ for (const side of SIDES) {
     const start = await deskBoxes925(page);
     expect(start.main, 'at the start of the closing the Desk is where it was').toEqual(ref.main);
     const cw: number[] = [];
-    for (const frac of [0, 0.5, 1]) {
+    // The last instant before the end: seeking exactly to the end would finish the held animation by hand.
+    for (const frac of [0, 0.5, 0.999]) {
       await seek925(page, frac);
       const b = await deskBoxes925(page);
       expect(b.main, `closing at ${frac}: .main-content`).toEqual(start.main);

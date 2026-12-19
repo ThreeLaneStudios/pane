@@ -353,6 +353,32 @@ html {
 .app[data-desk-glide='out'] > .chat-panel {
   transition: width var(--desk-motion-out) var(--ease);
 }
+/* The Desk keeps its final box while the glide runs (spec home-views §42.3 and §42.11, #919): out of the
+   flow, inset by the chat's final outer width (--desk-glide-inset, from the page), so a page that measures
+   once on mount never sees a half-grown column. Only the chat's width, the frame's transform and opacity,
+   and its edge move. No z-index or other stacking context: a popover still paints above the chat (#916).
+   With the Desk out of the flow, the chat on the right is held to the window's edge by the divider (and,
+   on Home, by itself); the divider gives its own width back to the chat while the glide runs, so Home's
+   full-width chat does not overflow by it. The attribute is cleared when the glide ends and the Desk is back in the flow in
+   the same box. */
+.app[data-desk-glide] > .main-content {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--sidebar-rail-width) + var(--desk-glide-inset));
+  right: 0;
+}
+.app[data-chat-side='right'][data-desk-glide] > .main-content {
+  left: var(--sidebar-rail-width);
+  right: var(--desk-glide-inset);
+}
+.app[data-chat-side='right'][data-desk-glide] > .chat-resize-handle {
+  margin-left: auto;
+  margin-right: calc(-1 * var(--divider-width));
+}
+.app[data-chat-side='right'][data-desk-glide] > .chat-panel.home-view {
+  margin-left: auto;
+}
 /* A folded chat has no width of its own to glide (its strip is the same width either way): it sits at once. */
 .app[data-desk-glide] > .chat-panel.collapsed {
   transition: none;
