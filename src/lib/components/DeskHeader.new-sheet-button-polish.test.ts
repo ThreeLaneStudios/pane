@@ -45,6 +45,7 @@ function extractCssRule(css: string, selector: string): string {
 // The widths the band measures: a labelled button and an icon-only button.
 const FULL: Record<string, number> = { board: 80, 'new-sheet': 100, 'new-note': 90, settings: 120 };
 const ICON = 30;
+const SETTINGS_SHORT = 60;
 let roomWidth = 5000;
 let nameWidth = 100;
 
@@ -58,7 +59,7 @@ beforeEach(() => {
     let width = 0;
     if (key === 'left') width = nameWidth;
     else if (key === 'caret') width = ICON;
-    else if (key === 'settings') width = FULL.settings;
+    else if (key === 'settings-short') width = SETTINGS_SHORT;
     else if (key.endsWith('-icon')) width = ICON;
     else if (key.endsWith('-full')) width = FULL[key.slice(0, -5)] ?? 0;
     return { width, height: 0, top: 0, left: 0, right: width, bottom: 0, x: 0, y: 0, toJSON() { return this; } } as DOMRect;
@@ -97,12 +98,20 @@ async function setRoom(room: number, name = nameWidth) {
 }
 
 describe('New Sheet button polish, now in the band (#2339 PR 15c, #1139)', () => {
-  it('New Sheet carries the SAME plus glyph path as New Note, not the grid glyph', () => {
-    const plusGlyph = '<path d="M7 2V12M2 7H12" stroke-width="1.5" stroke-linecap="round"/>';
-    // One shared snippet, used by New Sheet, New Note, and the caret row (and the measuring clones).
-    expect(SOURCE.split(plusGlyph).length - 1).toBe(1);
-    expect(SOURCE.split('{@render plusGlyph()}').length - 1).toBeGreaterThanOrEqual(3);
-    expect(SOURCE).not.toContain('rx="1.2" stroke-width="1.3"');
+  it('New Sheet carries the grid glyph sheet cards use, New Note keeps the plus, and the two are not the same markup (Matt, Dec 19)', async () => {
+    const gridGlyph = '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>';
+    // Card.svelte's sheet-card glyph, copied path for path (one shared snippet here).
+    expect(SOURCE.split(gridGlyph).length - 1).toBe(1);
+    expect(readFileSync(resolve(__dirname, 'Card.svelte'), 'utf-8')).toContain(gridGlyph);
+    await mount();
+    const icon = (id: string) => q(id)!.querySelector('svg')!;
+    expect(icon('new-sheet').getAttribute('data-icon')).toBe('grid');
+    expect(icon('new-note').getAttribute('data-icon')).toBe('plus');
+    expect(icon('new-sheet').innerHTML).not.toBe(icon('new-note').innerHTML);
+    // The same grid in the icon state.
+    await setRoom(400, 100);
+    expect(q('new-sheet')!.classList.contains('desk-btn--icon')).toBe(true);
+    expect(icon('new-sheet').getAttribute('data-icon')).toBe('grid');
   });
 
   it('New Sheet applies .btn--outline and never .btn--ghost (rejected in the locked addendum)', () => {
@@ -157,24 +166,38 @@ describe('New Sheet button polish, now in the band (#2339 PR 15c, #1139)', () =>
     expect(rule).toMatch(/width:\s*var\(--desk-control-h\)/);
   });
 
-  it('the first step to go is New Sheet; New Note keeps its label until the third', async () => {
+  it('the first step to go is "Project settings" to "Settings"; New Sheet and New Note keep their labels until later', async () => {
     await mount();
-    // 100 (name) + 12 + [80 board absent] ... on the board: sheet 100 + note 90 + settings 120 + 2 gaps of 0 (jsdom has no gap)
+    // On the board: sheet 100 + note 90 + settings 120 + name 100, no gaps in jsdom. One short of that.
     await setRoom(100 + 100 + 90 + 120 - 1, 100);
+    expect(q('settings')!.textContent?.trim()).toBe('Settings');
+    expect(q('new-sheet')!.classList.contains('desk-btn--icon')).toBe(false);
+    expect(q('new-sheet')!.textContent).toContain('New Sheet');
+    expect(q('new-note')!.textContent).toContain('New Note');
+  });
+
+  it('then New Sheet goes to its icon, and New Note keeps its label until the later step', async () => {
+    await mount();
+    await setRoom(100 + 100 + 90 + SETTINGS_SHORT - 1, 100);
+    expect(q('settings')!.textContent?.trim()).toBe('Settings');
     expect(q('new-sheet')!.classList.contains('desk-btn--icon')).toBe(true);
     expect(q('new-note')!.textContent).toContain('New Note');
   });
 
-  it('Project settings keeps its words at every step and is never folded', async () => {
+  it('Project settings is always words, keeps its title and accessible name "Project settings", and is never folded', async () => {
     await mount();
     for (const room of [5000, 400, 200, 0]) {
       await setRoom(room, 400);
       const settings = q('settings')!;
-      expect(settings.textContent?.trim(), `at room ${room}`).toBe('Project settings');
+      expect(['Project settings', 'Settings'], `at room ${room}`).toContain(settings.textContent?.trim());
+      expect(settings.getAttribute('title')).toBe('Project settings');
+      expect(settings.getAttribute('aria-label')).toBe('Project settings');
       expect(settings.querySelector('svg')).toBeNull();
       expect(settings.closest('.sheet-caret-menu')).toBeNull();
       expect(document.querySelector('.desk-band__actions')!.lastElementChild).toBe(settings);
     }
+    // Narrow: the words are the short form.
+    expect(q('settings')!.textContent?.trim()).toBe('Settings');
   });
 
   it('when the name cannot be saved by any step, New Sheet folds into the caret beside New Note, and the caret menu holds exactly one row: New Sheet', async () => {

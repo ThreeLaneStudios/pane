@@ -4,10 +4,11 @@
  * measured numbers, never window sizes: no width appears in the rule, and no
  * width appears in this file's cases either (every case is built from the boxes).
  *
- * The rule: the project name gives way first. While the name is being cut, the
- * buttons step down one at a time: New Sheet to icon, Board to icon, New Note to
- * icon, then New Sheet folds into the caret. Project settings never steps down
- * and never folds. Board never folds.
+ * The rule (Matt's Dec 19 ruling, #1139): the project name gives way first. While
+ * the name is being cut, the buttons step down one at a time: "Project settings"
+ * shortens to "Settings", New Sheet to icon, Board to icon, New Note to icon,
+ * then New Sheet folds into the caret. Project settings is always words (never
+ * an icon) and never folds. Board never folds.
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -22,61 +23,79 @@ const boxes = (over: Partial<BandBoxes> = {}): BandBoxes => ({
   board: { full: 80, icon: 30 },
   newSheet: { full: 100, icon: 30 },
   newNote: { full: 90, icon: 30 },
-  settings: 120,
+  settings: { full: 120, short: 60 },
   caret: 20,
   ...over,
 });
 
+type Layout = ReturnType<typeof resolveBandLayout>;
+/** A layout literal: `settings` is 'full' (Project settings) or 'short' (Settings). */
+const L = (step: number, settings: Layout['settings'], newSheet: Layout['newSheet'], board: Layout['board'], newNote: Layout['newNote']): Layout =>
+  ({ settings, newSheet, board, newNote, step });
+const need = (layout: Layout, b: BandBoxes) => b.left + GAP + buttonsWidth(layout, b);
+
+// The whole order, every step, for a band that has all four buttons.
+const ORDER: Layout[] = [
+  L(0, 'full', 'full', 'full', 'full'),
+  L(1, 'short', 'full', 'full', 'full'),
+  L(2, 'short', 'icon', 'full', 'full'),
+  L(3, 'short', 'icon', 'icon', 'full'),
+  L(4, 'short', 'icon', 'icon', 'icon'),
+  L(5, 'short', 'menu', 'icon', 'icon'),
+];
+
 describe('resolveBandLayout: the steps and their order', () => {
   it('with room for everything, nothing steps down', () => {
     const b = boxes();
-    const full = b.left + GAP + buttonsWidth({ newSheet: 'full', board: 'full', newNote: 'full', step: 0 }, b);
-    expect(resolveBandLayout(full, b)).toEqual({ newSheet: 'full', board: 'full', newNote: 'full', step: 0 });
+    const full = need(ORDER[0], b);
+    expect(resolveBandLayout(full, b)).toEqual(ORDER[0]);
     expect(resolveBandLayout(full + 500, b).step).toBe(0);
   });
 
-  it('one unit short of everything: New Sheet is the first to go to its icon', () => {
+  it('one unit short of everything: "Project settings" becomes "Settings" first, and both create buttons keep their labels', () => {
     const b = boxes();
-    const full = b.left + GAP + buttonsWidth({ newSheet: 'full', board: 'full', newNote: 'full', step: 0 }, b);
-    expect(resolveBandLayout(full - 1, b)).toEqual({ newSheet: 'icon', board: 'full', newNote: 'full', step: 1 });
+    const got = resolveBandLayout(need(ORDER[0], b) - 1, b);
+    expect(got).toEqual(ORDER[1]);
+    expect(got.newSheet).toBe('full');
+    expect(got.newNote).toBe('full');
   });
 
-  it('the order is New Sheet icon, Board icon, New Note icon, then New Sheet folds into the caret', () => {
+  it('the order is Settings, New Sheet icon, Board icon, New Note icon, then New Sheet folds into the caret', () => {
     const b = boxes();
-    const after = (layout: { newSheet: 'full' | 'icon' | 'menu'; board: 'full' | 'icon'; newNote: 'full' | 'icon'; step: number }) =>
-      b.left + GAP + buttonsWidth(layout, b);
-    const steps = [
-      { newSheet: 'full', board: 'full', newNote: 'full', step: 0 },
-      { newSheet: 'icon', board: 'full', newNote: 'full', step: 1 },
-      { newSheet: 'icon', board: 'icon', newNote: 'full', step: 2 },
-      { newSheet: 'icon', board: 'icon', newNote: 'icon', step: 3 },
-      { newSheet: 'menu', board: 'icon', newNote: 'icon', step: 4 },
-    ] as const;
-    for (const layout of steps) {
+    for (const layout of ORDER) {
       // The room that holds exactly this step (and no less) lands on it.
-      expect(resolveBandLayout(after(layout), b), `step ${layout.step} exactly fits`).toEqual(layout);
+      expect(resolveBandLayout(need(layout, b), b), `step ${layout.step} exactly fits`).toEqual(layout);
     }
     // Each step is narrower than the one before it (so every step is progress).
-    for (let i = 1; i < steps.length; i++) expect(after(steps[i])).toBeLessThan(after(steps[i - 1]));
+    for (let i = 1; i < ORDER.length; i++) expect(need(ORDER[i], b)).toBeLessThan(need(ORDER[i - 1], b));
+  });
+
+  it('"Settings" comes before any create button loses its label, at every room', () => {
+    const b = boxes();
+    for (let room = 0; room <= 800; room += 7) {
+      const got = resolveBandLayout(room, b);
+      if (got.newSheet !== 'full' || got.newNote !== 'full' || got.board !== 'full') {
+        expect(got.settings, `room ${room}: a button lost its label, so settings is already short`).toBe('short');
+      }
+    }
   });
 
   it('the project name gives way first: it is the buttons that step only while the name is cut', () => {
     // A short name leaves room for every button labelled: nothing steps.
     const short = boxes({ left: 20 });
-    const need = short.left + GAP + buttonsWidth({ newSheet: 'full', board: 'full', newNote: 'full', step: 0 }, short);
-    expect(resolveBandLayout(need, short).step).toBe(0);
+    expect(resolveBandLayout(need(ORDER[0], short), short).step).toBe(0);
     // A long name does not fit even with every step taken: all steps are used, and the name is what is cut.
     const long = boxes({ left: 5000 });
-    expect(resolveBandLayout(300, long)).toEqual({ newSheet: 'menu', board: 'icon', newNote: 'icon', step: 4 });
+    expect(resolveBandLayout(300, long)).toEqual(ORDER[5]);
   });
 
-  it('Project settings never steps down and never folds, at any room', () => {
+  it('Project settings never becomes an icon and never folds: its form is full or short, and it is always counted', () => {
     const b = boxes();
     for (const room of [0, 50, 200, 400, 800, 5000]) {
       const layout = resolveBandLayout(room, b);
-      // The layout has no field for Project settings: it is always labelled, and it is always counted in full.
-      expect(Object.keys(layout).sort()).toEqual(['board', 'newNote', 'newSheet', 'step']);
-      expect(buttonsWidth(layout, b)).toBeGreaterThanOrEqual(b.settings!);
+      expect(Object.keys(layout).sort()).toEqual(['board', 'newNote', 'newSheet', 'settings', 'step']);
+      expect(['full', 'short']).toContain(layout.settings);
+      expect(buttonsWidth(layout, b)).toBeGreaterThanOrEqual(b.settings!.short);
     }
   });
 
@@ -97,19 +116,18 @@ describe('resolveBandLayout: the steps and their order', () => {
 describe('resolveBandLayout: buttons that are not there', () => {
   it('on the board there is no Board button: that step is skipped, the rest keep their order', () => {
     const b = boxes({ board: null });
-    const l1 = { newSheet: 'icon', board: 'full', newNote: 'full', step: 1 } as const;
-    const l2 = { newSheet: 'icon', board: 'full', newNote: 'icon', step: 2 } as const;
-    const l3 = { newSheet: 'menu', board: 'full', newNote: 'icon', step: 3 } as const;
-    expect(resolveBandLayout(b.left + GAP + buttonsWidth(l1, b), b)).toEqual(l1);
-    expect(resolveBandLayout(b.left + GAP + buttonsWidth(l2, b), b)).toEqual(l2);
-    expect(resolveBandLayout(b.left + GAP + buttonsWidth(l3, b), b)).toEqual(l3);
-    expect(resolveBandLayout(0, b).step).toBe(3);
+    const l1 = L(1, 'short', 'full', 'full', 'full');
+    const l2 = L(2, 'short', 'icon', 'full', 'full');
+    const l3 = L(3, 'short', 'icon', 'full', 'icon');
+    const l4 = L(4, 'short', 'menu', 'full', 'icon');
+    for (const l of [l1, l2, l3, l4]) expect(resolveBandLayout(need(l, b), b)).toEqual(l);
+    expect(resolveBandLayout(0, b).step).toBe(4);
   });
 
   it('a note with no project has only Board: it steps to its icon and nothing else', () => {
     const b = boxes({ newSheet: null, newNote: null, settings: null, left: 0 });
     expect(resolveBandLayout(1000, b).step).toBe(0);
-    expect(resolveBandLayout(0, b)).toEqual({ newSheet: 'full', board: 'icon', newNote: 'full', step: 1 });
+    expect(resolveBandLayout(0, b)).toEqual(L(1, 'full', 'full', 'icon', 'full'));
   });
 
   it('with no buttons at all, nothing steps', () => {
@@ -119,7 +137,7 @@ describe('resolveBandLayout: buttons that are not there', () => {
 
   it('zero measured widths (nothing measured yet) leave every button labelled', () => {
     const zero = { full: 0, icon: 0 };
-    const b = boxes({ left: 0, gap: 0, board: zero, newSheet: zero, newNote: zero, settings: 0, caret: 0 });
+    const b = boxes({ left: 0, gap: 0, board: zero, newSheet: zero, newNote: zero, settings: { full: 0, short: 0 }, caret: 0 });
     expect(resolveBandLayout(0, b).step).toBe(0);
   });
 });
@@ -139,10 +157,10 @@ describe('the rule has no widths in it', () => {
 describe('resolveBandLayout: the caret as wide as the icon it replaces', () => {
   it('the fold is the last step: it is used exactly when no earlier step stops the name being cut', () => {
     const b = boxes({ caret: 30, newSheet: { full: 100, icon: 30 } });
-    const fits3 = b.left + GAP + buttonsWidth({ newSheet: 'icon', board: 'icon', newNote: 'icon', step: 3 }, b);
-    // Room for step 3 exactly: step 3, the fold is not needed.
-    expect(resolveBandLayout(fits3, b).step).toBe(3);
+    const fits4 = need(ORDER[4], b);
+    // Room for step 4 exactly: step 4, the fold is not needed.
+    expect(resolveBandLayout(fits4, b).step).toBe(4);
     // One unit less: nothing fits, so every step is taken, the fold included.
-    expect(resolveBandLayout(fits3 - 1, b)).toEqual({ newSheet: 'menu', board: 'icon', newNote: 'icon', step: 4 });
+    expect(resolveBandLayout(fits4 - 1, b)).toEqual(ORDER[5]);
   });
 });

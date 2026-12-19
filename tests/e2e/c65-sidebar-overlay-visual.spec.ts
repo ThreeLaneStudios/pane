@@ -1014,6 +1014,12 @@ async function headerBoxes(page: import('@playwright/test').Page) {
       gear: r(settings),
       gearText: settings ? settings.innerText.trim() : null,
       gearHasSvg: !!settings?.querySelector('svg'),
+      gearTitle: settings?.getAttribute('title') ?? null,
+      gearAria: settings?.getAttribute('aria-label') ?? null,
+      newSheetSvg: byId('desk-band-new-sheet')?.querySelector('svg')?.innerHTML ?? null,
+      newNoteSvg: byId('desk-band-new-note')?.querySelector('svg')?.innerHTML ?? null,
+      newSheetGlyph: byId('desk-band-new-sheet')?.querySelector('svg')?.getAttribute('data-icon') ?? null,
+      newNoteGlyph: byId('desk-band-new-note')?.querySelector('svg')?.getAttribute('data-icon') ?? null,
       newNote: r(byId('desk-band-new-note')),
       newSheet: r(byId('desk-band-new-sheet')),
       board: r(byId('desk-band-board')),
@@ -1053,7 +1059,10 @@ function gearHeaderProblems(b: HeaderBoxes): string[] {
     }
   }
   if (!b.gear) return [...problems, 'there is no Project settings button'];
-  if (b.gearText !== 'Project settings' || b.gearHasSvg) problems.push(`Project settings lost its words ("${b.gearText}", svg ${b.gearHasSvg})`);
+  if (!['Project settings', 'Settings'].includes(b.gearText ?? '') || b.gearHasSvg) problems.push(`Project settings lost its words ("${b.gearText}", svg ${b.gearHasSvg})`);
+  if (b.gearTitle !== 'Project settings' || b.gearAria !== 'Project settings') problems.push(`Project settings lost its title or accessible name ("${b.gearTitle}", "${b.gearAria}")`);
+  // Matt, Dec 19: "Settings" comes before either create button loses its label.
+  if (b.gearText === 'Project settings' && (b.newSheetIcon || b.newNoteIcon || b.caret)) problems.push('a create button lost its label while the settings button still read "Project settings"');
   if (!b.lastIsGear) problems.push('Project settings is not the last button');
   if (b.cutButtons.length) problems.push(`cut buttons: ${b.cutButtons.join(', ')}`);
   if (b.newNote && Math.abs(b.gear.height - b.newNote.height) > EPS) problems.push(`Project settings is ${b.gear.height} tall, New Note ${b.newNote.height}`);
@@ -1088,6 +1097,42 @@ test('#913 stepping the band down: Project settings is visible, whole, and click
     report.push(`content ${w}: mode ${b.mode}, Project settings ${b.gear!.left.toFixed(1)} to ${b.gear!.right.toFixed(1)}`);
   }
   console.log('#913 steps:\n' + report.join('\n'));
+});
+
+/** Narrows the Desk step by step until `reached` holds; returns the boxes there. */
+async function narrowUntil(page: import('@playwright/test').Page, reached: (b: HeaderBoxes) => boolean): Promise<HeaderBoxes | null> {
+  // Fine steps: the window between two band steps is only tens of pixels wide.
+  for (let w = 1400; w >= 300; w -= 10) {
+    await setBoardContentWidth(page, w);
+    let b = await headerBoxes(page);
+    await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: `settled at ${w}` }).toEqual([]);
+    if (reached(b)) return b;
+  }
+  return null;
+}
+
+test('#1139 (Dec 19) the first step down is "Settings": both create buttons still have their words, and the settings button keeps the name "Project settings"', async ({ page }) => {
+  await openMenuBoard(page, { width: 1600, height: 900 }, { projectName: GEAR_LONG_NAME });
+  const b = await narrowUntil(page, (x) => x.gearText === 'Settings');
+  expect(b, 'the band reaches the "Settings" step').not.toBeNull();
+  expect(b!.gearText).toBe('Settings');
+  expect(b!.newSheetIcon, 'New Sheet still has its words').toBe(false);
+  expect(b!.newNoteIcon, 'New Note still has its words').toBe(false);
+  expect(b!.gearTitle).toBe('Project settings');
+  expect(b!.gearAria).toBe('Project settings');
+  await expect(page.getByRole('button', { name: 'Project settings' })).toHaveCount(1);
+});
+
+test('#1139 (Dec 19) where both create buttons are icons, New Sheet shows the sheet grid and New Note shows the plus: they are not the same picture', async ({ page }) => {
+  await openMenuBoard(page, { width: 1600, height: 900 }, { projectName: GEAR_LONG_NAME });
+  const b = await narrowUntil(page, (x) => x.newSheetIcon && x.newNoteIcon);
+  expect(b, 'the band reaches a width where both create buttons are icons').not.toBeNull();
+  expect(b!.caret, 'New Sheet is still its own button here').toBeNull();
+  expect(b!.newSheetGlyph).toBe('grid');
+  expect(b!.newNoteGlyph).toBe('plus');
+  expect(b!.newSheetSvg).not.toBeNull();
+  expect(b!.newSheetSvg).not.toBe(b!.newNoteSvg);
+  expect(b!.gearText).toBe('Settings');
 });
 
 test('#913 a long project name is cut with an ellipsis inside its row', async ({ page }) => {
