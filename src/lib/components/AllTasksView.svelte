@@ -499,24 +499,21 @@
 </script>
 
 <div class="all-tasks-view">
-  <div class="tasks-header">
-    <div class="header-top">
-      <h2>All Tasks</h2>
-      <div class="header-right">
-        <span class="task-count">{filteredNotes.length} tasks</span>
-      </div>
-    </div>
-    <div class="filter-bar">
-      <select class="filter-select" bind:value={selectedPriority}>
-        <option value="all">All Priorities</option>
-        <option value="urgent">Urgent</option>
-        <option value="high">High</option>
-        <option value="medium">Medium</option>
-        <option value="low">Low</option>
-      </select>
-      {#if selectedPriority !== 'all'}
-        <button class="clear-btn" onclick={clearFilters}>Clear</button>
-      {/if}
+  <!-- #1139 PR 3: the page's title is the Desk band's. What stays is the page's own tools: the
+       priority filter and the count. -->
+  <div class="tasks-toolbar">
+    <select class="filter-select" bind:value={selectedPriority}>
+      <option value="all">All Priorities</option>
+      <option value="urgent">Urgent</option>
+      <option value="high">High</option>
+      <option value="medium">Medium</option>
+      <option value="low">Low</option>
+    </select>
+    {#if selectedPriority !== 'all'}
+      <button class="clear-btn" onclick={clearFilters}>Clear</button>
+    {/if}
+    <div class="header-right">
+      <span class="task-count">{filteredNotes.length} tasks</span>
     </div>
   </div>
 
@@ -690,25 +687,10 @@
     color: #e0e0e0;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;
   }
-  .tasks-header {
-    flex-shrink: 0;
-    border-bottom: 1px solid rgba(255,255,255,0.06);
-    padding: 24px;
-    position: sticky;
-    top: 0;
-    background: #0a0a0f;
-    z-index: 10;
-  }
-  .header-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 12px;
-  }
-  .header-top h2 { font-size: 20px; font-weight: 600; color: #e0e0e0; margin: 0; }
-  .header-right { display: flex; align-items: center; gap: 12px; }
+  /* The columns' own 16px inset (.kanban-container), so the filter lines up with the first column. */
+  .tasks-toolbar { flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 16px 16px 0; }
+  .header-right { display: flex; align-items: center; gap: 12px; margin-left: auto; }
   .task-count { font-size: 13px; color: #888888; }
-  .filter-bar { display: flex; align-items: center; gap: 10px; }
   .filter-select {
     padding: 6px 10px; border: 1px solid rgba(255,255,255,0.06);
     border-radius: 4px; background: rgba(255,255,255,0.05); color: #e0e0e0;

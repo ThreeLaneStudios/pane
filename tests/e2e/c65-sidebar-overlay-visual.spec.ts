@@ -2015,9 +2015,9 @@ test('#1123 gear round trip: the back link reads "Board", and the folder tab, th
   const before = await scrollTheBoard(page);
   await page.locator('[data-testid="desk-band-settings"]').click();
   await expect(page.locator('[data-testid="kanban-board"]')).toHaveCount(0);
-  await expect(page.locator('.back-link')).toContainText('Board');
-  await expect(page.locator('.back-link')).not.toContainText('All Projects');
-  await page.locator('.back-link').click();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toContainText('Board');
+  await expect(page.locator('[data-testid="desk-band-board"]')).not.toContainText('All Projects');
+  await page.locator('[data-testid="desk-band-board"]').click();
   await expectBoardAt(page, before, 'gear trip');
   expect(await selectedTab(), 'the folder tab is the one the user left').toBe(tabBefore);
   console.log(`#1123 gear trip tab: before "${tabBefore}", after "${await selectedTab()}"`);
@@ -2289,14 +2289,14 @@ async function bandGeometry(page: Pg) {
       return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
     };
     const id = (x: string) => document.querySelector(`[data-testid="${x}"]`);
-    const band = id('desk-band') as HTMLElement;
-    const cs = getComputedStyle(band);
+    const band = id('desk-band') as HTMLElement | null;
+    const cs = band ? getComputedStyle(band) : null;
     return {
       bands: document.querySelectorAll('[data-testid="desk-band"]').length,
       frames: document.querySelectorAll('[data-testid="desk-frame"]').length,
       frame: r(id('desk-frame')),
       band: r(band),
-      pad: [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft],
+      pad: cs ? [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft] : null,
       newSheet: r(id('desk-band-new-sheet')),
       newNote: r(id('desk-band-new-note')),
       settings: r(id('desk-band-settings')),
@@ -2397,7 +2397,7 @@ test('#1139 no spinner flash: the frame and the band do not change while a note 
 test('#1130 a different page opens at the top, and the same page keeps its place when it is told to load again', async ({ page }) => {
   await openScrollBoard(page, 1200, 420);
   await page.locator('[data-testid="desk-band-settings"]').click();
-  await expect(page.locator('.back-link')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   const body = page.locator('[data-testid="desk-frame-body"]');
   const room = await body.evaluate((el) => el.scrollHeight - el.clientHeight);
   expect(room, 'the settings page is taller than the Desk, so there is room to scroll').toBeGreaterThan(40);
@@ -2412,30 +2412,228 @@ test('#1130 a different page opens at the top, and the same page keeps its place
     let cur: any; canvas.canvasState.subscribe((v: any) => (cur = v))();
     canvas.canvasState.set({ ...cur, context: { ...cur.context, projectId: pid } });
   }, BOARD_PROJECT_ID);
-  await expect(page.locator('.back-link')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   expect(await body.evaluate((el) => el.scrollTop), 'the same page keeps its place').toBe(placed);
   // A different page (the board) and then this one again: opens at the top.
-  await page.locator('.back-link').click();
+  await page.locator('[data-testid="desk-band-board"]').click();
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   expect(await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollTop), 'the board is at the top').toBe(0);
   await page.locator('[data-testid="desk-band-settings"]').click();
-  await expect(page.locator('.back-link')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   expect(await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollTop), 'the settings page opens at the top').toBe(0);
 });
 
-test('#1139 a page with no project shows no band and no project buttons', async ({ page }) => {
-  await openScrollBoard(page, 1200, 800);
-  await expect(page.locator('[data-testid="desk-band"]')).toHaveCount(1);
+/**
+ * #1139 PR 3 (part of #799, #1130): every other Desk page adopts the frame's one
+ * header band. Real engine with the mocked Tauri layer; every number is read from
+ * the page. The pages: the board, a note, the project's settings, the new-project
+ * form, All Projects, All Tasks, Trash, and search results.
+ */
+type DeskPageKey = 'board' | 'note' | 'settings' | 'newProject' | 'allProjects' | 'allTasks' | 'trash' | 'search';
+const DESK_PAGES: DeskPageKey[] = ['board', 'note', 'settings', 'newProject', 'allProjects', 'allTasks', 'trash', 'search'];
+const PAGE_BAND_TEXT: Record<DeskPageKey, string> = {
+  board: 'Website Redesign', note: 'Website Redesign', settings: 'Website Redesign',
+  newProject: 'New Project', allProjects: 'All Projects', allTasks: 'All Tasks', trash: 'Trash', search: 'Search results',
+};
+
+/** The board, with the mock answering every page the Desk can show, tall enough that the pages without a scroll of their own overflow. */
+async function openDeskPages(page: Pg, width: number, height: number) {
+  await openScrollBoard(page, width, height);
   await page.evaluate(async () => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = new Date().toISOString();
+    const many = Array.from({ length: 60 }, (_, i) => ({
+      id: `extra_${i}`, name: `Extra project ${i}`, category: 'Work', is_favorite: false, parent_id: null,
+      sort_order: 10 + i, default_folder_id: null, created_at: stamp, updated_at: stamp,
+    }));
+    const hits = Array.from({ length: 60 }, (_, i) => ({
+      note_id: `hit_${i}`, title: `Search hit ${i}`, project_id: 'proj_1', folder_id: null,
+      note_type: null, created_at: stamp, updated_at: stamp, tags: [], snippet: '',
+    }));
+    const trashed = [{ id: 'trash_1', title: 'Old note', project_name: 'Website Redesign', deleted_at: stamp, file_path: 'Website Redesign/Ads' }];
+    w.__gate = null as null | Promise<void>;
+    w.__release = () => {};
+    // The commands each page loads with: the note, the project list's note counts, the trash, the search, the settings.
+    const gated = new Set(['get_note', 'get_project_note_counts', 'get_trash', 'search_notes', 'get_project_settings']);
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (w.__gate && gated.has(cmd)) await w.__gate;
+      if (cmd === 'get_projects') return [...(await inner(cmd, args)), ...many];
+      if (cmd === 'search_notes') return hits;
+      if (cmd === 'get_tasks') return [];
+      if (cmd === 'get_trash') return trashed;
+      return inner(cmd, args);
+    };
+  });
+  await expect(page.locator('[data-testid="desk-band-settings"]')).toBeVisible();
+}
+
+async function goToDeskPage(page: Pg, key: DeskPageKey) {
+  await page.evaluate(async ({ key, pid }) => {
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
     const canvas = await load('/src/lib/stores/canvas.ts');
-    canvas.canvasState.set({ view: 'project_list', data: {}, context: {} });
-  });
-  await expect(page.locator('[data-testid="desk-frame"]')).toBeVisible();
-  await expect(page.locator('[data-testid="desk-band"]')).toHaveCount(0);
-  for (const id of ['desk-band-new-sheet', 'desk-band-new-note', 'desk-band-settings', 'desk-band-board']) {
-    await expect(page.locator(`[data-testid="${id}"]`)).toHaveCount(0);
+    const nav = await load('/src/lib/services/navigation.ts');
+    const board = { view: 'kanban', data: {}, context: { projectId: pid, projectName: 'Website Redesign' } };
+    if (key === 'board') canvas.canvasState.set(board);
+    else if (key === 'note') await nav.navigateTo({ view: 'note_editor', projectId: pid, noteId: 'card_3' });
+    else if (key === 'settings') await nav.navigateTo({ view: 'project_config', projectId: pid });
+    else if (key === 'newProject') canvas.canvasState.set({ view: 'project_config', data: {}, context: {} });
+    else if (key === 'allProjects') canvas.canvasState.set({ view: 'project_list', data: {}, context: {} });
+    else if (key === 'allTasks') canvas.canvasState.set({ view: 'all_tasks', data: {}, context: {} });
+    else if (key === 'trash') canvas.canvasState.set({ view: 'trash', data: {}, context: {} });
+    else canvas.canvasState.set({ view: 'search_results', data: {}, context: { searchQuery: 'plan' } });
+  }, { key, pid: BOARD_PROJECT_ID });
+}
+
+/** The page is on the Desk with its band: the band's name or title says so. */
+async function deskPageUp(page: Pg, key: DeskPageKey) {
+  const id = key === 'board' || key === 'note' || key === 'settings' ? 'desk-band-name' : 'desk-band-title';
+  await expect(page.locator(`[data-testid="${id}"]`)).toHaveText(PAGE_BAND_TEXT[key]);
+  if (key === 'note') await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  if (key === 'board') await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+}
+
+/** Every page, in turn, from the board, measured once the page is up. */
+async function everyPageGeometry(page: Pg) {
+  const out = {} as Record<DeskPageKey, BandGeometry>;
+  for (const key of DESK_PAGES) {
+    await goToDeskPage(page, key);
+    await deskPageUp(page, key);
+    out[key] = await bandGeometry(page);
   }
+  return out;
+}
+
+for (const cfg of [{ width: 1440, height: 900, chat: false }, { width: 1000, height: 800, chat: true }]) {
+  test(`#1139 the band is one rectangle on every Desk page: the same frame, top, height, bottom, edges, and padding as the board's (${cfg.width} wide${cfg.chat ? ', chat open' : ''})`, async ({ page }) => {
+    await openDeskPages(page, cfg.width, cfg.height);
+    if (cfg.chat) await openChatPanel(page);
+    const board = await bandGeometry(page);
+    const all = await everyPageGeometry(page);
+    for (const key of DESK_PAGES) {
+      const g = all[key];
+      expect(g.bands, `${key}: one band`).toBe(1);
+      expect(g.frames, `${key}: one frame`).toBe(1);
+      expect(sameBox(g.band, board.band), `${key}: the band is the board's box ${JSON.stringify(g.band)} vs ${JSON.stringify(board.band)}`).toBe(true);
+      expect(sameBox(g.frame, board.frame), `${key}: the frame is the board's box`).toBe(true);
+      expect(g.pad, `${key}: the band's padding`).toEqual(board.pad);
+    }
+  });
+}
+
+test('#1139 nothing shifts when switching between any two pages: the frame and the band hold at the click and while the new page loads, and after', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  const first = await bandGeometry(page);
+  // A walk that visits every page and leaves each one for a different kind of page.
+  const walk: DeskPageKey[] = ['note', 'trash', 'settings', 'allProjects', 'newProject', 'allTasks', 'search', 'board', 'allTasks', 'note', 'newProject', 'search', 'settings', 'trash', 'board', 'allProjects'];
+  for (const key of walk) {
+    // Hold the new page's load open, switch, and measure while it is held.
+    await page.evaluate(() => { const w = window as any; w.__gate = new Promise<void>((res) => { w.__release = res; }); });
+    await goToDeskPage(page, key);
+    const id = key === 'board' || key === 'note' || key === 'settings' ? 'desk-band-name' : 'desk-band-title';
+    await expect(page.locator(`[data-testid="${id}"]`), `${key}: the band already names the page while its load is held`).toHaveText(PAGE_BAND_TEXT[key]);
+    const held = await bandGeometry(page);
+    expect(sameBox(held.frame, first.frame), `${key}: the frame holds while the page loads`).toBe(true);
+    expect(sameBox(held.band, first.band), `${key}: the band holds while the page loads`).toBe(true);
+    await page.evaluate(() => (window as any).__release());
+    await page.evaluate(() => { (window as any).__gate = null; });
+    await deskPageUp(page, key);
+    const after = await bandGeometry(page);
+    expect(sameBox(after.frame, first.frame), `${key}: the frame holds after the load`).toBe(true);
+    expect(sameBox(after.band, first.band), `${key}: the band holds after the load`).toBe(true);
+  }
+});
+
+test('#1139 a page with no project shows no project buttons: no New Sheet, New Note, or Project settings on All Projects, All Tasks, Trash, search, or the new-project form', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  for (const key of ['allProjects', 'allTasks', 'trash', 'search', 'newProject'] as DeskPageKey[]) {
+    await goToDeskPage(page, key);
+    await deskPageUp(page, key);
+    await expect(page.locator('[data-testid="desk-band"]'), `${key}: the band is there`).toHaveCount(1);
+    for (const id of ['desk-band-new-sheet', 'desk-band-new-note', 'desk-band-settings', 'desk-band-caret']) {
+      await expect(page.locator(`[data-testid="${id}"]`), `${key}: no ${id}`).toHaveCount(0);
+    }
+    expect(await page.locator('.desk-band__dot').count(), `${key}: no project dot`).toBe(0);
+  }
+});
+
+test('#1139 project settings: the band shows the dot, the project name, and Board only, and the page keeps "Project configuration and AI context"', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  await page.locator('[data-testid="desk-band-settings"]').click();
+  await deskPageUp(page, 'settings');
+  const band = await page.locator('[data-testid="desk-band"]').evaluate((el) => ({
+    dot: !!el.querySelector('.desk-band__dot'),
+    name: el.querySelector('[data-testid="desk-band-name"]')?.textContent?.trim(),
+    buttons: Array.from(el.querySelectorAll('.desk-band__actions > button')).map((b) => (b as HTMLElement).dataset.testid),
+    boardText: el.querySelector('[data-testid="desk-band-board"]')?.textContent?.trim(),
+  }));
+  expect(band.dot, 'the dot').toBe(true);
+  expect(band.name).toBe('Website Redesign');
+  expect(band.buttons, 'Board only').toEqual(['desk-band-board']);
+  expect(band.boardText).toBe('Board');
+  await expect(page.getByText('Project configuration and AI context', { exact: true })).toBeVisible();
+  // The old back link and the big title are gone, not repeated under the band.
+  expect(await page.locator('.back-link').count()).toBe(0);
+  expect(await page.locator('[data-testid="desk-frame-body"] h1').count()).toBe(0);
+});
+
+test('#1139 each page\'s own header is gone, not drawn twice: the title and the page\'s old header controls live in the band alone', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  const headings = (text: string) => page.locator('[data-testid="desk-frame"] :is(h1,h2)').filter({ hasText: new RegExp(`^${text}$`) }).count();
+  for (const [key, text] of [['allProjects', 'All Projects'], ['allTasks', 'All Tasks'], ['trash', 'Trash'], ['newProject', 'New Project']] as Array<[DeskPageKey, string]>) {
+    await goToDeskPage(page, key);
+    await deskPageUp(page, key);
+    expect(await headings(text), `${key}: "${text}" is drawn once`).toBe(1);
+    expect(await page.locator('[data-testid="desk-band-title"]').count(), `${key}: and it is the band's`).toBe(1);
+    for (const old of ['.tasks-header', '.trash-header', '.all-projects-view > .header', '.page-header', '.back-link']) {
+      expect(await page.locator(old).count(), `${key}: no ${old}`).toBe(0);
+    }
+  }
+  // The page's own button moved into the band, once.
+  await goToDeskPage(page, 'allProjects');
+  await deskPageUp(page, 'allProjects');
+  await expect(page.locator('[data-testid="desk-band"] [data-testid="desk-band-page-action"]')).toHaveText('New Project');
+  expect(await page.getByText('New Project', { exact: true }).count(), 'New Project is drawn once').toBe(1);
+  await goToDeskPage(page, 'trash');
+  await expect(page.locator('[data-testid="desk-band"] [data-testid="desk-band-page-action"]')).toHaveText('Empty Trash');
+  expect(await page.getByText('Empty Trash', { exact: true }).count(), 'Empty Trash is drawn once').toBe(1);
+  // Search: the title in the band, the query beside it.
+  await goToDeskPage(page, 'search');
+  await deskPageUp(page, 'search');
+  await expect(page.locator('[data-testid="desk-band-sub"]')).toHaveText('plan');
+});
+
+test('#1139 each page opens at the top of the Desk, under its band, after the page before was scrolled down', async ({ page }) => {
+  await openDeskPages(page, 1200, 420);
+  const scrollDown = async (label: string) => {
+    const body = page.locator('[data-testid="desk-frame-body"]');
+    const room = await body.evaluate((el) => el.scrollHeight - el.clientHeight);
+    expect(room, `${label}: tall enough to scroll`).toBeGreaterThan(40);
+    await body.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    expect(await body.evaluate((el) => el.scrollTop), `${label}: scrolled`).toBeGreaterThan(0);
+  };
+  const atTop = async (key: DeskPageKey) => {
+    await deskPageUp(page, key);
+    expect(await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollTop), `${key}: opens at the top`).toBe(0);
+    const title = await page.locator(`[data-testid="${key === 'settings' ? 'desk-band-name' : 'desk-band-title'}"]`).boundingBox();
+    const frame = await page.locator('[data-testid="desk-frame"]').boundingBox();
+    expect(title && frame, `${key}: the band's title is in the frame`).toBeTruthy();
+    expect(title!.y).toBeGreaterThanOrEqual(frame!.y);
+    expect(title!.y + title!.height).toBeLessThanOrEqual(frame!.y + frame!.height);
+  };
+  await goToDeskPage(page, 'settings');
+  await atTop('settings');
+  await scrollDown('settings');
+  // All Projects cannot be scrolled (its table is clipped by the page's own box, a finding reported in the
+  // PR, not changed here), so it is the page the scrolled settings page hands over to: it opens at the top.
+  await goToDeskPage(page, 'allProjects');
+  await atTop('allProjects');
+  await goToDeskPage(page, 'search');
+  await atTop('search');
+  await expect(page.locator('.note-item').first(), 'the search results are in').toBeVisible();
+  await scrollDown('search');
+  await goToDeskPage(page, 'settings');
+  await atTop('settings');
 });
 
 test('#1139 at 1200 by 800 with the chat docked at its default: New Sheet and New Note keep their words (no icon, no caret) and Project settings keeps its words', async ({ page }) => {
@@ -2464,12 +2662,17 @@ test('#1139 the fold: in a narrow Desk New Sheet goes into the caret menu, the m
   await openMenuBoard(page, { width: 1400, height: 900 }, { projectName: GEAR_LONG_NAME });
   await recordCreates(page, () => null);
   await openChatPanel(page);
-  // Narrow the Desk step by step until the narrow rule folds New Sheet into the caret menu.
-  for (const w of [700, 600, 520, 460, 420, 380, 340]) {
-    await setBoardContentWidth(page, w);
-    await expect.poll(async () => gearHeaderProblems(await headerBoxes(page)), { message: `settled at ${w}` }).toEqual([]);
-    if (await page.locator('[data-testid="desk-band-caret"]').count()) break;
-  }
+  // The one width that folds, read from the band's own measuring row: the room the long name and every
+  // button as its smallest form (Settings short, both create buttons as icons) need, less one pixel. The
+  // rule steps through every earlier layout and still cuts the name, so it folds New Sheet into the menu.
+  const foldWidth = await page.locator(BAND).evaluate((band) => {
+    const w = (key: string) => band.querySelector(`.desk-band__measure [data-measure="${key}"]`)!.getBoundingClientRect().width;
+    const gap = parseFloat(getComputedStyle(band).columnGap) || 0;
+    const parts = [w('new-sheet-icon'), w('new-note-icon'), w('settings-short')];
+    return Math.ceil(w('left') + gap + parts.reduce((a, b) => a + b, 0) + (parts.length - 1) * gap) - 1;
+  });
+  await setBoardContentWidth(page, foldWidth);
+  await expect.poll(async () => gearHeaderProblems(await headerBoxes(page)), { message: `settled at the fold width ${foldWidth}` }).toEqual([]);
   await expect(page.locator('[data-testid="desk-band-caret"]'), 'the narrow Desk reaches the fold').toHaveCount(1);
   const b = await headerBoxes(page);
   expect(gearHeaderProblems(b)).toEqual([]);
@@ -2526,9 +2729,9 @@ test('#1139 Project settings from a note: the back link reads Board, and it retu
   await clickAVisibleCard(page);
   await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   await page.locator('[data-testid="desk-band-settings"]').click();
-  await expect(page.locator('.back-link')).toContainText('Board');
-  await expect(page.locator('.back-link')).not.toContainText('All Projects');
-  await page.locator('.back-link').click();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toContainText('Board');
+  await expect(page.locator('[data-testid="desk-band-board"]')).not.toContainText('All Projects');
+  await page.locator('[data-testid="desk-band-board"]').click();
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   expect(await selectedTab(), 'the tab the card came from').toBe(tab);
 
@@ -2540,8 +2743,8 @@ test('#1139 Project settings from a note: the back link reads Board, and it retu
   }, BOARD_PROJECT_ID);
   await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   await page.locator('[data-testid="desk-band-settings"]').click();
-  await expect(page.locator('.back-link')).toContainText('Board');
-  await page.locator('.back-link').click();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toContainText('Board');
+  await page.locator('[data-testid="desk-band-board"]').click();
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   expect(await selectedTab(), 'All cards when there is no card to return to').toMatch(/^All/i);
 });

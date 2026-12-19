@@ -14,6 +14,14 @@
    *   to "Settings" first when narrow, never an icon, and never the left menu's Settings
    *   gear). "New session" stays with the chat.
    *
+   * #1139 PR 3: every other page the frame holds adopts the same band. A page with
+   * no project names itself in the band's title (All Projects, All Tasks, Trash,
+   * Search results with the query beside it, New Project) and draws no project
+   * name, dot, or project button. The project's settings page shows the dot, the
+   * project name, and the page's own way out (Board, or All Projects) only. The one
+   * action such a page used to carry in its own header (New Project, Empty Trash)
+   * is registered by the page and drawn here (`pageAction`).
+   *
    * The band is a dumb frame. It owns none of what its buttons do: the page on
    * the Desk registers the handlers it already has (`deskActions`), and a button
    * with no handler registered is disabled, never absent, so nothing appears or
@@ -35,20 +43,33 @@
   import { ENTITY_CATEGORY, subscribeDataChanged } from '$lib/refreshEvent';
   import { resolveBandLayout, type BandBoxes, type BandLayout } from '$lib/utils/newSheetButtonLayout';
 
+  const PAGE_TITLES: Record<string, string> = {
+    project_list: 'All Projects',
+    all_tasks: 'All Tasks',
+    trash: 'Trash',
+    search_results: 'Search results',
+  };
+
   const FULL_LAYOUT: BandLayout = { settings: 'full', newSheet: 'full', board: 'full', newNote: 'full', step: 0 };
 
   // Which project is on the Desk, and what the band names.
   let view = $derived($canvasState.view);
   let projectId = $derived(deskProjectId($canvasState, $activeNote));
-  let showBoard = $derived(view === 'note_editor');
-  let project = $derived(projectId ? $projects.find((p) => p.id === projectId) : undefined);
+  // The project the band names. The settings page names its project too, but draws none of the project buttons.
+  let namedProjectId = $derived(view === 'project_config' ? $canvasState.context.projectId : projectId);
+  // Board is a note's way out, and the settings page's (it reads "Board" or "All Projects", as the page says).
+  let showBoard = $derived(view === 'note_editor' || view === 'project_config');
+  let project = $derived(namedProjectId ? $projects.find((p) => p.id === namedProjectId) : undefined);
   let projectName = $derived.by(() => {
-    if (!projectId) return '';
+    if (!namedProjectId) return '';
     if (project) return project.name;
     const ctx = $canvasState.context;
-    if (ctx.projectId === projectId && ctx.projectName) return ctx.projectName;
+    if (ctx.projectId === namedProjectId && ctx.projectName) return ctx.projectName;
     return view === 'kanban' ? 'Tasks' : '';
   });
+  // A page with no project names itself. Settings and Home are not in the frame's band.
+  let pageTitle = $derived(namedProjectId ? '' : view === 'project_config' ? 'New Project' : (PAGE_TITLES[view] ?? ''));
+  let pageSub = $derived(view === 'search_results' ? ($canvasState.context.searchQuery ?? '') : '');
   // The item's own folder, on a note or sheet only (on the board the tab row is the folder).
   let folderId = $derived(
     view !== 'note_editor' ? undefined : $activeNote ? ($activeNote.meta?.folder_id || undefined) : $canvasState.context.folderId,
@@ -78,8 +99,11 @@
   // What the page registered. A button with no handler is disabled, not absent.
   let actions: DeskActions | undefined = $derived($deskActions?.handlers);
 
-  function run(name: 'board' | 'newNote' | 'newSheet' | 'openSettings') {
-    const handler = actions?.[name];
+  let boardLabel = $derived(actions?.boardLabel ?? 'Board');
+  let pageAction = $derived(actions?.pageAction);
+
+  function run(name: 'board' | 'newNote' | 'newSheet' | 'openSettings' | 'pageAction') {
+    const handler = name === 'pageAction' ? pageAction?.run : actions?.[name];
     if (!handler) return;
     console.log('[DESK-BAND] Button:', name);
     // Called in the click itself, as the board's own button called it, with no
@@ -126,6 +150,7 @@
       left: widthOf('left') ?? 0,
       gap: parseFloat(cs.columnGap) || 0,
       board: pair('board'),
+      pageAction: widthOf('page-action'),
       newSheet: pair('new-sheet'),
       newNote: pair('new-note'),
       settings: pair('settings', 'short'),
@@ -135,7 +160,7 @@
 
   // What the band names or draws changed: measure again, after the DOM is updated.
   $effect(() => {
-    void [projectName, folderName, showBoard, !!projectId];
+    void [projectName, folderName, showBoard, !!namedProjectId, pageTitle, pageSub, boardLabel, pageAction?.label];
     measure();
   });
 
@@ -184,7 +209,13 @@
 
 <header class="desk-band" data-testid="desk-band" bind:this={bandEl}>
   <div class="desk-band__left">
-    {#if projectId}
+    {#if pageTitle}
+      <h2 class="desk-band__name" data-testid="desk-band-title">{pageTitle}</h2>
+      {#if pageSub}
+        <span class="desk-band__sep" aria-hidden="true">/</span>
+        <span class="desk-band__folder" data-testid="desk-band-sub">{pageSub}</span>
+      {/if}
+    {:else if namedProjectId}
       <!-- #1121: where the back arrow was. A dot in the project's category colour,
            never a button. -->
       <span
@@ -212,14 +243,24 @@
         class="desk-btn btn--quiet"
         class:desk-btn--icon={layout.board === 'icon'}
         data-testid="desk-band-board"
-        title="Board"
-        aria-label="Board"
+        title={boardLabel}
+        aria-label={boardLabel}
         disabled={!actions?.board}
         onclick={() => run('board')}
       >
         {@render boardGlyph()}
-        {#if layout.board === 'full'}<span>Board</span>{/if}
+        {#if layout.board === 'full'}<span>{boardLabel}</span>{/if}
       </button>
+    {/if}
+    {#if pageAction}
+      <button
+        type="button"
+        class="desk-btn"
+        class:btn--primary={pageAction.kind !== 'danger'}
+        class:desk-btn--danger={pageAction.kind === 'danger'}
+        data-testid="desk-band-page-action"
+        onclick={() => run('pageAction')}
+      >{pageAction.label}</button>
     {/if}
     {#if projectId}
       {#if layout.newSheet !== 'menu'}
@@ -300,7 +341,13 @@
   <!-- The measuring row: every button in both forms, never seen, never reached. -->
   <div class="desk-band__measure" aria-hidden="true" inert bind:this={measureEl}>
     <span class="desk-band__left desk-band__left--natural" data-measure="left">
-      {#if projectId}
+      {#if pageTitle}
+        <span class="desk-band__name desk-band__label" data-label={pageTitle}></span>
+        {#if pageSub}
+          <span class="desk-band__sep">/</span>
+          <span class="desk-band__folder desk-band__label" data-label={pageSub}></span>
+        {/if}
+      {:else if namedProjectId}
         <span class="desk-band__dot"></span>
         <span class="desk-band__name desk-band__label" data-label={projectName}></span>
         {#if folderName}
@@ -310,8 +357,11 @@
       {/if}
     </span>
     {#if showBoard}
-      <span class="desk-btn btn--quiet" data-measure="board-full">{@render boardGlyph()}<span class="desk-band__label" data-label="Board"></span></span>
+      <span class="desk-btn btn--quiet" data-measure="board-full">{@render boardGlyph()}<span class="desk-band__label" data-label={boardLabel}></span></span>
       <span class="desk-btn desk-btn--icon btn--quiet" data-measure="board-icon">{@render boardGlyph()}</span>
+    {/if}
+    {#if pageAction}
+      <span class="desk-btn" data-measure="page-action"><span class="desk-band__label" data-label={pageAction.label}></span></span>
     {/if}
     {#if projectId}
       <span class="desk-btn btn--outline" data-measure="new-sheet-full">{@render sheetGlyph()}<span class="desk-band__label" data-label="New Sheet"></span></span>
@@ -401,6 +451,17 @@
     display: flex;
     align-items: center;
     gap: var(--desk-band-gap);
+  }
+
+  /* The red outline of a destructive page action (Empty Trash). */
+  .desk-btn--danger {
+    background: transparent;
+    color: var(--status-danger);
+    border-color: var(--status-danger);
+  }
+
+  .desk-btn--danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--status-danger) 12%, transparent);
   }
 
   .desk-band__caret {

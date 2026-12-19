@@ -26,6 +26,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, cleanup, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import Trash from './Trash.svelte';
+import DeskHeader from './DeskHeader.svelte';
+import { canvasState } from '$lib/stores/canvas';
 import * as api from '$lib/api';
 import type { TrashItem } from '$lib/types';
 
@@ -52,8 +54,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// #1139 PR 3: Empty Trash is the Desk band's button now (the page registers it), so the band is
+// mounted beside the page, as the frame puts it. The confirm flow it opens is the page's own.
+function mountBand() {
+  (globalThis as any).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  canvasState.set({ view: 'trash', data: {}, context: {} } as any);
+  render(DeskHeader, {});
+}
+
 async function renderTrashSettled(items: TrashItem[] = [TRASH_ITEM]) {
   vi.spyOn(api, 'listTrash').mockResolvedValue(items);
+  mountBand();
   render(Trash, { props: { onClose: () => {} } });
   if (items.length > 0) {
     await screen.findByText(items[0].title!);

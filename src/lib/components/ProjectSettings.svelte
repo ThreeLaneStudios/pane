@@ -5,6 +5,7 @@
   import * as api from '$lib/api';
   import { navigateTo } from '$lib/services/navigation';
   import { boardReturn, returnToBoard, clearBoardReturn } from '$lib/stores/boardReturn';
+  import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import { updateProject, getFolders, type Project as FolderRow } from '$lib/services/projectService';
   import type { Project, Agent } from '$lib/types';
   import { renderMarkdown } from '$lib/utils/markdown';
@@ -103,6 +104,7 @@
 
   onDestroy(() => {
     unlistenDataChanged.then((fn) => fn());
+    unregisterDeskActions(deskOwner);
     // #913: leaving this page any way but the back link drops the return record,
     // so a later visit by the right-click route reads "All Projects".
     clearBoardReturn();
@@ -361,6 +363,13 @@
     navigateTo({ view: 'project_list' });
   }
 
+  // The way out is the band's Board button. The page keeps the handler and the words.
+  const deskOwner = {};
+  registerDeskActions(deskOwner, {
+    board: goBack,
+    get boardLabel() { return backToBoard ? 'Board' : 'All Projects'; },
+  });
+
   async function toggleFavorite() {
     if (mode === 'create') {
       isFavorite = !isFavorite;
@@ -409,22 +418,15 @@
   </div>
 {:else}
   <div class="config-flow">
-    <div class="page-header">
-      <button class="back-link" onclick={goBack}>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="m15 18-6-6 6-6"/>
-        </svg>
-        {backToBoard ? 'Board' : 'All Projects'}
-      </button>
-      <div class="title-row">
-        <h1 class="page-title">{mode === 'create' ? 'New Project' : projectName}</h1>
-        {#if mode === 'edit'}
-          <button class="favorite-btn" class:favorited={isFavorite} onclick={toggleFavorite} title={isFavorite ? 'Remove from favorites' : 'Add to favorites'}>
-            {isFavorite ? '★' : '☆'}
-          </button>
-        {/if}
-      </div>
+    <!-- #1139 PR 3: the back link and the title are the Desk band's (the dot, the project name,
+         and the way out). What stays is the page's own line and its favorite star. -->
+    <div class="page-intro">
       <p class="page-subtitle">{mode === 'create' ? 'Create a new project' : 'Project configuration and AI context'}</p>
+      {#if mode === 'edit'}
+        <button class="favorite-btn" class:favorited={isFavorite} onclick={toggleFavorite} title={isFavorite ? 'Remove from favorites' : 'Add to favorites'}>
+          {isFavorite ? '★' : '☆'}
+        </button>
+      {/if}
     </div>
 
     <!-- Card 1: Project Settings (MOVED TO FIRST) -->
@@ -747,40 +749,12 @@
     padding: 48px 24px;
   }
 
-  .page-header {
-    margin-bottom: 40px;
-  }
-
-  .title-row {
+  .page-intro {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 12px;
-  }
-
-  .back-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: #A0A0A0;
-    font-size: 13px;
-    background: none;
-    border: none;
-    padding: 0;
-    cursor: pointer;
-    margin-bottom: 16px;
-    transition: color 0.15s;
-    font-family: inherit;
-  }
-
-  .back-link:hover {
-    color: #F0EDE8;
-  }
-
-  .page-title {
-    font-size: 32px;
-    font-weight: 700;
-    color: #F0EDE8;
-    margin-bottom: 0;
+    margin-bottom: 40px;
   }
 
   .favorite-btn {
@@ -806,7 +780,7 @@
   .page-subtitle {
     font-size: 15px;
     color: #666666;
-    margin-top: 8px;
+    margin: 0;
   }
 
   .card {
