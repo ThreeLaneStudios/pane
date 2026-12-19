@@ -5,6 +5,7 @@
   import * as api from '$lib/api';
   import type { Project, CategoryWithColor } from '$lib/types';
   import { navigateTo } from '$lib/services/navigation';
+  import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import { formatRelativeTime } from '$lib/utils/time';
   import {
     ENTITY_PROJECT,
@@ -65,6 +66,7 @@
 
   onDestroy(() => {
     unlistenDataChanged.then((fn) => fn());
+    unregisterDeskActions(deskOwner);
   });
 
   async function handleDataChangedEvent(payload: DataChangedPayload) {
@@ -186,20 +188,14 @@
   function handleNewProject() {
     navigateTo({ view: 'project_config' });
   }
+
+  // #1139 PR 3: the page's title and its New Project button are the Desk band's. The page
+  // keeps the handler and hands it to the band.
+  const deskOwner = {};
+  registerDeskActions(deskOwner, { pageAction: { label: 'New Project', run: handleNewProject, kind: 'primary' } });
 </script>
 
 <div class="all-projects-view">
-  <div class="header">
-    <h1>All Projects</h1>
-    <button class="new-project-btn" onclick={handleNewProject}>
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <path d="M5 12h14"></path>
-        <path d="M12 5v14"></path>
-      </svg>
-      New Project
-    </button>
-  </div>
-
   {#if loading || syncing}
     <div class="loading">Loading projects...</div>
   {:else if projects.length === 0}
@@ -282,40 +278,6 @@
     color: #F0EDE8;
   }
 
-  .header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 32px 40px;
-  }
-
-  .header h1 {
-    font-size: 28px;
-    font-weight: 600;
-    color: #F0EDE8;
-    margin: 0;
-  }
-
-  .new-project-btn {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 20px;
-    background: #00E4E4;
-    color: #0a0a0f;
-    border: none;
-    border-radius: 8px;
-    font-size: 14px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background 0.2s;
-    font-family: inherit;
-  }
-
-  .new-project-btn:hover {
-    background: #33EEDD;
-  }
-
   .loading,
   .empty {
     display: flex;
@@ -340,7 +302,7 @@
   }
 
   .table-container {
-    margin: 0 40px 40px;
+    margin: 24px 40px 40px;
     background: rgba(255, 255, 255, 0.05);
     border-radius: 10px;
     border: 1px solid rgba(255, 255, 255, 0.08);

@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- All Projects, All Tasks, Trash, search results, the project's settings, and the new-project form now sit under the same header band as the board, so the top of the Desk no longer jumps when you move between pages. The page's title is in the band, and New Project (All Projects) and Empty Trash (Trash) are buttons in it. On a project's settings page the band shows the project's dot and name and a Board button back. (#1139)
+- The project's settings page no longer has its own back link and big title. Its line "Project configuration and AI context" and the favorite star stay. (#1139)
+- internal: pages hand the band their own button through `deskActions` (`pageAction`, `boardLabel`); the pages' old header boxes are deleted. (#1139)
 - The Desk now sits in one fixed frame with one header band on the board, a note, and a sheet. The band shows the project's dot, name, and folder, and has Board (on a note or sheet), New Sheet, New Note, and a labelled "Project settings" button, so the buttons no longer move when you open a note. (#1139)
 - You can now make a new note or a new sheet from a note you have open, with the buttons at the top of the Desk. Both go to the project's default folder. (#1139)
 - Project settings now opens from a note too, and its back link reads "Board". (#1139)

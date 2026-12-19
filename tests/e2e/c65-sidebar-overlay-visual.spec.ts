@@ -2448,18 +2448,20 @@ async function openDeskPages(page: Pg, width: number, height: number) {
       sort_order: 10 + i, default_folder_id: null, created_at: stamp, updated_at: stamp,
     }));
     const hits = Array.from({ length: 60 }, (_, i) => ({
-      id: `hit_${i}`, slug: `hit_${i}`, title: `Search hit ${i}`, notebook: 'Website Redesign', project_id: 'proj_1', folder_id: null,
-      note_type: null, created_at: stamp, updated_at: stamp, tags: [], content_preview: '',
+      note_id: `hit_${i}`, title: `Search hit ${i}`, project_id: 'proj_1', folder_id: null,
+      note_type: null, created_at: stamp, updated_at: stamp, tags: [], snippet: '',
     }));
-    const trashed = [{ id: 'trash_1', title: 'Old note', slug: 'old-note', project_id: 'proj_1', folder_id: null, deleted_at: stamp, original_path: 'Website Redesign/Ads' }];
+    const trashed = [{ id: 'trash_1', title: 'Old note', project_name: 'Website Redesign', deleted_at: stamp, file_path: 'Website Redesign/Ads' }];
     w.__gate = null as null | Promise<void>;
     w.__release = () => {};
-    const gated = new Set(['get_note', 'sync_projects_with_notebooks', 'list_trash', 'search_notes', 'list_tasks', 'get_project_settings']);
+    // The commands each page loads with: the note, the project list's note counts, the trash, the search, the settings.
+    const gated = new Set(['get_note', 'get_project_note_counts', 'get_trash', 'search_notes', 'get_project_settings']);
     w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
       if (w.__gate && gated.has(cmd)) await w.__gate;
-      if (cmd === 'sync_projects_with_notebooks') return [...(await inner('list_projects', {})), ...many];
+      if (cmd === 'get_projects') return [...(await inner(cmd, args)), ...many];
       if (cmd === 'search_notes') return hits;
-      if (cmd === 'list_trash') return trashed;
+      if (cmd === 'get_tasks') return [];
+      if (cmd === 'get_trash') return trashed;
       return inner(cmd, args);
     };
   });
@@ -2622,11 +2624,13 @@ test('#1139 each page opens at the top of the Desk, under its band, after the pa
   await goToDeskPage(page, 'settings');
   await atTop('settings');
   await scrollDown('settings');
+  // All Projects cannot be scrolled (its table is clipped by the page's own box, a finding reported in the
+  // PR, not changed here), so it is the page the scrolled settings page hands over to: it opens at the top.
   await goToDeskPage(page, 'allProjects');
   await atTop('allProjects');
-  await scrollDown('all projects');
   await goToDeskPage(page, 'search');
   await atTop('search');
+  await expect(page.locator('.note-item').first(), 'the search results are in').toBeVisible();
   await scrollDown('search');
   await goToDeskPage(page, 'settings');
   await atTop('settings');

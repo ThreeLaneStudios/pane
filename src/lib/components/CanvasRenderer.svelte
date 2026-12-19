@@ -54,10 +54,11 @@
   // The pages that scroll inside themselves: the Desk body then has nothing to scroll.
   const SELF_SCROLLING_VIEWS = ['kanban', 'note_editor', 'all_tasks', 'trash'];
   let bodyScroll: 'self' | 'frame' = $derived(SELF_SCROLLING_VIEWS.includes(currentCanvasState.view) ? 'self' : 'frame');
-  // #1139: the header band belongs to every page that shows something from a project
-  // (the board, a note, a sheet). Other pages adopt it in a later piece.
+  // #1139: one header band for every page the frame holds. Settings (its own tab strip), Home
+  // (the Desk is hidden there), and an unknown view draw no band.
+  const BAND_VIEWS = ['note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config'];
   let bandShown = $derived(
-    currentCanvasState.view === 'note_editor' ||
+    BAND_VIEWS.includes(currentCanvasState.view) ||
       (currentCanvasState.view === 'kanban' && !!currentCanvasState.context.projectId),
   );
 

@@ -45,6 +45,8 @@ export interface BandBoxes {
   /** The space between the left side and the buttons, and between buttons. */
   gap: number;
   board: ButtonWidths | null;
+  /** The page's own action (New Project, Empty Trash), which never steps down. `null` when there is none. */
+  pageAction?: number | null;
   newSheet: ButtonWidths | null;
   newNote: ButtonWidths | null;
   /** Project settings: its two wordings. `null` when there is no project. */
@@ -78,6 +80,7 @@ function layoutAfter(steps: readonly Step[]): BandLayout {
 /** The width the buttons take in `layout`, gaps included. */
 export function buttonsWidth(layout: BandLayout, boxes: BandBoxes): number {
   const widths: number[] = [];
+  if (boxes.pageAction) widths.push(boxes.pageAction);
   if (boxes.board) widths.push(boxes.board[layout.board]);
   if (boxes.newSheet) widths.push(layout.newSheet === 'menu' ? 0 : boxes.newSheet[layout.newSheet]);
   if (boxes.newNote) widths.push(boxes.newNote[layout.newNote]);

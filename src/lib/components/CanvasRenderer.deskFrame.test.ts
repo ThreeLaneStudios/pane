@@ -127,7 +127,7 @@ describe('no page sets its own header height, padding, or border (the band is th
     for (const name of ['ProjectsView.svelte', 'AllTasksView.svelte', 'Trash.svelte', 'ProjectSettings.svelte']) {
       const src = strip(read(name));
       expect(src, name).not.toMatch(/tasks-header|trash-header|class="header"|class="page-header"|class="back-link"|class="page-title"|class="title-row"|<h1\b/);
-      expect(src, name).not.toMatch(/\.tasks-header|\.trash-header|\.header \{|\.page-header|\.back-link|\.page-title|\.title-row|\.new-project-btn|\.empty-trash-btn/);
+      expect(src, name).not.toMatch(/\.tasks-header|\.trash-header|\.header \{|\.page-header|\.back-link|\.page-title|\.new-project-btn|\.empty-trash-btn/);
     }
     // And no page draws the band's job: the page title is the band's alone.
     expect(strip(read('ProjectsView.svelte'))).not.toContain('<h1');
@@ -143,7 +143,7 @@ describe('no page sets its own header height, padding, or border (the band is th
 
   it('CanvasRenderer draws the band for every page the frame holds except Settings and Home', () => {
     const renderer = strip(read('CanvasRenderer.svelte'));
-    const rule = renderer.slice(renderer.indexOf('let bandShown'), renderer.indexOf('// Track navigation history'));
+    const rule = renderer.slice(renderer.indexOf('const BAND_VIEWS'), renderer.indexOf('function goBack'));
     for (const view of ['kanban', 'note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config']) {
       expect(rule, view).toContain(`'${view}'`);
     }

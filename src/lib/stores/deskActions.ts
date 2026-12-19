@@ -28,6 +28,27 @@ export interface DeskActions {
   readonly newSheetBusy?: boolean;
   /** Project settings. */
   openSettings?: () => void | Promise<void>;
+  /**
+   * What the Board button reads. A note's way out is "Board". The project
+   * settings page names its own: "Board" when it was opened from a board, else
+   * "All Projects". A getter on the registered object, so the band reads the
+   * page's live value (#1139 PR 3).
+   */
+  readonly boardLabel?: string;
+  /**
+   * The one action a page with no project brings to the band (New Project on
+   * All Projects, Empty Trash on Trash). The page owns the handler and the
+   * words; the band draws the button in its place at the right. A getter on the
+   * registered object lets a page offer it only while it applies (#1139 PR 3).
+   */
+  readonly pageAction?: PageAction;
+}
+
+export interface PageAction {
+  label: string;
+  run: () => void | Promise<void>;
+  /** `primary` is the filled button, `danger` the red outline. Default `primary`. */
+  kind?: 'primary' | 'danger';
 }
 
 interface Registration {

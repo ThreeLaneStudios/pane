@@ -3,6 +3,7 @@
   import * as api from '$lib/api';
   import type { TrashItem } from '$lib/types';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import {
     ENTITY_NOTE,
     REASON_DELETED,
@@ -45,6 +46,7 @@
   });
 
   onDestroy(() => {
+    unregisterDeskActions(deskOwner);
     unlistenDataChanged.then((fn) => fn());
   });
 
@@ -135,6 +137,14 @@
     );
   }
 
+  // The band draws Empty Trash while there is something to empty; the page keeps the handler.
+  const deskOwner = {};
+  registerDeskActions(deskOwner, {
+    get pageAction() {
+      return trashItems.length > 0 ? { label: 'Empty Trash', run: handleEmptyTrash, kind: 'danger' as const } : undefined;
+    },
+  });
+
   function handleEmptyTrash() {
     showConfirm(
       'Empty Trash?',
@@ -211,17 +221,9 @@
 {/if}
 
 <div class="trash-view">
-  <div class="trash-header">
-    <h2>Trash</h2>
-    <p class="subtitle">Deleted notes are kept for 30 days before being permanently removed.</p>
-    
-    {#if trashItems.length > 0}
-      <button class="empty-trash-btn" onclick={handleEmptyTrash}>
-        Empty Trash
-      </button>
-    {/if}
-  </div>
-  
+  <!-- #1139 PR 3: the title and Empty Trash are the Desk band's. What stays is the retention note. -->
+  <p class="subtitle">Deleted notes are kept for 30 days before being permanently removed.</p>
+
   <div class="trash-content">
     {#if loading}
       <div class="loading">
@@ -285,48 +287,13 @@
     height: 100%;
   }
 
-  .trash-header {
-    padding: 24px;
-    border-bottom: 1px solid rgba(255,255,255,0.06);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    position: relative;
-  }
-
-  .trash-header h2 {
-    font-size: 24px;
-    font-weight: 600;
-    color: #e0e0e0;
-    margin: 0;
-  }
-
   .subtitle {
+    flex-shrink: 0;
     font-size: 14px;
     color: #888888;
     margin: 0;
+    padding: 16px 24px 0;
     line-height: 1.4;
-  }
-
-  .empty-trash-btn {
-    position: absolute;
-    top: 24px;
-    right: 24px;
-    padding: 8px 16px;
-    border: 1px solid #EF4444;
-    border-radius: 6px;
-    background: transparent;
-    color: #EF4444;
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.15s ease;
-    font-family: inherit;
-  }
-
-  .empty-trash-btn:hover {
-    background: rgba(239, 68, 68, 0.1);
-    border-color: #F87171;
   }
 
   .trash-content {
@@ -506,12 +473,6 @@
       margin-left: 0;
       width: 100%;
       justify-content: flex-end;
-    }
-
-    .empty-trash-btn {
-      position: static;
-      align-self: flex-start;
-      margin-top: 16px;
     }
   }
 </style>
