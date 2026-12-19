@@ -3331,20 +3331,45 @@ async function setFrameWidth(page: Pg, w: number | null) {
 }
 
 /**
- * Steps the frame down one pixel at a time from `from` until `problems` reports one. Returns the
- * narrowest frame (its measured width) at which every width from there to `from` had no problem.
+ * Finds the narrowest width at which `check` reports no problem, stepping down from `from`. Every
+ * width from `from` down to `floor` is checked one pixel at a time: a token at `floor` is safe only
+ * if each of those widths passes, so a single bad pixel in that range makes the need larger than
+ * the token. Below `floor` (where the token is not claimed) the first failing width is found by
+ * halving down to 150, only to report how much room is left. `check(w)` sets the width, measures
+ * it, and returns the problems and the measured width. Returns the narrowest passing measured
+ * width (null if `from` already fails) and the problems one step below it.
  */
-async function narrowestFrame(page: Pg, from: number, problems: () => Promise<string[]>) {
-  let last: number | null = null;
+async function narrowestWidth(from: number, floor: number, check: (w: number) => Promise<{ problems: string[]; width: number }>) {
+  let need: number | null = null;
+  floor = Math.min(floor, from);
+  for (let w = from; w >= floor; w--) {
+    const c = await check(w);
+    if (c.problems.length) return { need, firstProblem: c.problems };
+    need = c.width;
+  }
+  let hi = floor; // passes, and every width above it up to `from` passes
+  let lo = 149; // treated as failing; never measured
   let firstProblem: string[] = [];
-  for (let w = from; w >= 150; w--) {
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    const c = await check(mid);
+    if (c.problems.length) { lo = mid; firstProblem = c.problems; } else { hi = mid; need = c.width; }
+  }
+  return { need, firstProblem };
+}
+
+/**
+ * The narrowest Desk frame at which `problems` reports nothing: every width from `from` down to
+ * `floor` one pixel at a time (see `narrowestWidth`), then halving below it.
+ */
+async function narrowestFrame(page: Pg, from: number, floor: number, problems: () => Promise<string[]>) {
+  const r = await narrowestWidth(from, floor, async (w) => {
     await setFrameWidth(page, w);
     const p = await problems();
-    if (p.length) { firstProblem = p; break; }
-    last = (await page.locator('[data-testid="desk-frame"]').boundingBox())!.width;
-  }
+    return { problems: p, width: p.length ? w : (await page.locator('[data-testid="desk-frame"]').boundingBox())!.width };
+  });
   await setFrameWidth(page, null);
-  return { need: last, firstProblem };
+  return r;
 }
 
 /** The composer row in the chat at its current width: what must hold at any chat width. */
@@ -3363,38 +3388,63 @@ async function composerProblems(page: Pg) {
   });
 }
 
-test('#925 the minimum widths are the real boxes\' needs: --chat-min-width and --desk-min-width are at least what the composer, the band, the tab row, and a note\'s pills measure', async ({ page }) => {
-  // The note: its band and the title row with the Folder, status, priority, and date pills.
+// #925 test 9, "the minimum widths are the real boxes' needs", is one test per box (the note's pills,
+// the composer, the board's tab row, the board's band) so each scan finishes well inside the default
+// test timeout on the Mac WebKit runner. The Desk's need is the widest of the three Desk boxes, so
+// asserting `--desk-min-width` is at least each of them is the same as asserting it is at least their max.
+test('#925 the minimum widths are the real boxes\' needs: --desk-min-width is at least what a note\'s band, title row, and pills measure', async ({ page }) => {
   await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
   await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
-  const note = await narrowestFrame(page, 600, async () => [...deskHeaderProblems(await headerBoxes(page)), ...(await notePillProblems(page))]);
+  const t = await tokens925(page);
+  const note = await narrowestFrame(page, 600, Math.floor(t.deskMin), async () => [...deskHeaderProblems(await headerBoxes(page)), ...(await notePillProblems(page))]);
+  console.log(`#925 measured: Desk frame: note ${note.need} (below: ${note.firstProblem.join('; ')}); token desk ${t.deskMin}`);
+  expect(note.need, 'the note fits at some frame width').not.toBeNull();
+  expect(t.deskMin, '--desk-min-width is at least the Desk\'s need (the note)').toBeGreaterThanOrEqual(note.need! - EPS925);
+});
 
+test('#925 the minimum widths are the real boxes\' needs: --chat-min-width is at least what the composer row measures at its last compaction level', async ({ page }) => {
   // The chat: the composer row at its last compaction level, with a long session name (cut to its floor).
+  await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
   await setLongLabel(page);
+  const t = await tokens925(page);
   const chatEl = page.locator('.app > .chat-panel');
-  let chatNeed: number | null = null;
-  let chatProblem: string[] = [];
-  for (let w = 500; w >= 120; w--) {
+  const chat = await narrowestWidth(500, Math.floor(t.chatMin), async (w) => {
     await chatEl.evaluate((el, w) => { (el as HTMLElement).style.setProperty('width', `${w}px`, 'important'); }, w);
     await frames2(page);
     const p = await composerProblems(page);
-    if (p.length) { chatProblem = p; break; }
-    chatNeed = (await chatEl.boundingBox())!.width;
+    return { problems: p, width: p.length ? w : (await chatEl.boundingBox())!.width };
+  });
+  // The level at the narrowest passing width, the one the need is read at.
+  if (chat.need !== null) {
+    await chatEl.evaluate((el, w) => { (el as HTMLElement).style.setProperty('width', `${w}px`, 'important'); }, chat.need);
+    await frames2(page);
   }
   const level = await page.locator('[data-testid="composer-row"]').getAttribute('data-compact');
   await chatEl.evaluate((el) => { (el as HTMLElement).style.removeProperty('width'); });
+  console.log(`#925 measured: chat ${chat.need} (composer level ${level}; first problem below it: ${chat.firstProblem.join('; ')}); token chat ${t.chatMin}`);
+  expect(chat.need, 'the composer fits at some chat width').not.toBeNull();
+  expect(t.chatMin, '--chat-min-width is at least the composer\'s need').toBeGreaterThanOrEqual(chat.need! - EPS925);
+});
 
+test('#925 the minimum widths are the real boxes\' needs: --desk-min-width is at least what the board\'s band and folder tab row measure', async ({ page }) => {
   // The board: the band and the folder tab row (with the "+" and More).
   await openFolderBoard(page, 1400, BOARD_MANY);
-  const board = await narrowestFrame(page, 600, async () => [
+  const t = await tokens925(page);
+  const board = await narrowestFrame(page, 600, Math.floor(t.deskMin), async () => [
     ...gearHeaderProblems(await headerBoxes(page)),
     ...folderTabProblems(await folderTabBoxes(page), BOARD_MANY.length),
   ]);
+  console.log(`#925 measured: Desk frame: board tab row ${board.need} (below: ${board.firstProblem.join('; ')}); token desk ${t.deskMin}`);
+  expect(board.need, 'the board fits at some frame width').not.toBeNull();
+  expect(t.deskMin, '--desk-min-width is at least the Desk\'s need (the board)').toBeGreaterThanOrEqual(board.need! - EPS925);
+});
 
-  // #925 amendment 2, item 2: the board's band with the #1121 dot and a normal project name, shown in full.
+test('#925 the minimum widths are the real boxes\' needs: --desk-min-width is at least what the band with the dot and a name kept to its ellipsis measures, and they pass at the token', async ({ page }) => {
+  // #925 amendment 2, item 2, and amendment 3: the board's band with the #1121 dot and a normal project name.
   await openMenuBoard(page, { width: 1400, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
   const menuDot = await sidebarDotSize(page);
-  const band = await narrowestFrame(page, 600, async () => {
+  const t = await tokens925(page);
+  const band = await narrowestFrame(page, 600, Math.floor(t.deskMin), async () => {
     const d = await dotBoxes(page);
     return [
       ...gearHeaderProblems(await headerBoxes(page)),
@@ -3402,21 +3452,11 @@ test('#925 the minimum widths are the real boxes\' needs: --chat-min-width and -
       ...nameFloorProblems(d, 'Website Redesign'),
     ];
   });
-
-  const t = await tokens925(page);
-  const deskNeed = Math.max(note.need ?? Infinity, board.need ?? Infinity, band.need ?? Infinity);
-  console.log(`#925 measured: chat ${chatNeed} (composer level ${level}; first problem below it: ${chatProblem.join('; ')}); `
-    + `Desk frame: note ${note.need} (below: ${note.firstProblem.join('; ')}), board tab row ${board.need} (below: ${board.firstProblem.join('; ')}), `
-    + `board band with the dot and the name ${band.need} (below: ${band.firstProblem.join('; ')}); `
-    + `tokens: chat ${t.chatMin}, desk ${t.deskMin}`);
+  console.log(`#925 measured: board band with the dot and the name ${band.need} (below: ${band.firstProblem.join('; ')}); token desk ${t.deskMin}`);
   expect(band.need, 'the band with the dot and the name fits at some frame width').not.toBeNull();
-  expect(chatNeed, 'the composer fits at some chat width').not.toBeNull();
-  expect(note.need, 'the note fits at some frame width').not.toBeNull();
-  expect(board.need, 'the board fits at some frame width').not.toBeNull();
-  expect(t.chatMin, '--chat-min-width is at least the composer\'s need').toBeGreaterThanOrEqual(chatNeed! - EPS925);
-  expect(t.deskMin, '--desk-min-width is at least the Desk\'s need').toBeGreaterThanOrEqual(deskNeed - EPS925);
+  expect(t.deskMin, '--desk-min-width is at least the Desk\'s need (the band)').toBeGreaterThanOrEqual(band.need! - EPS925);
 
-  // And at the token itself the band, its dot, and the short name pass (every width above it passed in the scans).
+  // And at the token itself the band, its dot, and the name pass (every width above it passed in the scan).
   await setFrameWidth(page, t.deskMin);
   const atMin = await dotBoxes(page);
   expect(gearHeaderProblems(await headerBoxes(page))).toEqual([]);
