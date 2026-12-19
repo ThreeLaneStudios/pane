@@ -1185,7 +1185,24 @@ async function dotBoxes(page: import('@playwright/test').Page) {
     document.body.appendChild(probe);
     const grey = getComputedStyle(probe).backgroundColor;
     probe.remove();
+    // #925 amendment 3: the width of an ellipsis in the name's own font, measured (the floor a cut name must keep).
+    const ell = document.createElement('span');
+    ell.style.cssText = `position:absolute;visibility:hidden;white-space:nowrap;font:${getComputedStyle(h2).font}`;
+    ell.textContent = '\u2026';
+    document.body.appendChild(ell);
+    const ellipsisWidth = ell.getBoundingClientRect().width;
+    ell.remove();
+    // The band's left side at its natural width, from the hidden measuring row the band's own rule reads.
+    const natural = header.querySelector('[data-measure="left"]') as HTMLElement | null;
+    const naturalLeft = natural ? natural.getBoundingClientRect().width : NaN;
+    const hcs = getComputedStyle(header);
+    const room = header.clientWidth - (parseFloat(hcs.paddingLeft) || 0) - (parseFloat(hcs.paddingRight) || 0);
+    const actionsWidth = header.querySelector('.desk-band__actions')!.getBoundingClientRect().width;
     return {
+      nameText: h2.textContent ?? '',
+      ellipsisWidth,
+      naturalLeft,
+      naturalFits: naturalLeft + (parseFloat(hcs.columnGap) || 0) + actionsWidth <= room + 0.5,
       header: rect(header)!,
       padLeft: parseFloat(getComputedStyle(header).paddingLeft) || 0,
       gap: parseFloat(getComputedStyle(left).columnGap) || 0,
@@ -1206,6 +1223,16 @@ async function dotBoxes(page: import('@playwright/test').Page) {
   });
 }
 type DotBoxes = Awaited<ReturnType<typeof dotBoxes>>;
+
+/** #925 amendment 3 (Matt, Dec 19): a name that does not fit keeps at least its ellipsis, ends in one, and keeps its full text in the page. */
+function nameFloorProblems(d: DotBoxes, fullName: string): string[] {
+  const EPS = 0.5;
+  const problems: string[] = [];
+  if (d.name.width < d.ellipsisWidth - EPS) problems.push(`the name box collapsed below its own ellipsis (${d.name.width.toFixed(1)} < ${d.ellipsisWidth.toFixed(1)})`);
+  if (d.nameText.trim() !== fullName) problems.push(`the full name is not available ("${d.nameText.trim()}")`);
+  if (d.nameCut && d.nameOverflow !== 'ellipsis') problems.push('a cut name is not ended with an ellipsis');
+  return problems;
+}
 
 /** Everything #1121 requires of the header at any width. Empty means it holds. */
 function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: number; height: number }): string[] {
@@ -1239,12 +1266,15 @@ for (const width of [700, 900, 1000, 1400]) {
     expect(menuDot.width, 'the left menu dot size was read from Sidebar.svelte').toBeGreaterThan(0);
     let b = await dotBoxes(page);
     await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB, menuDot); }, { message: `settled at ${width}` }).toEqual([]);
-    expect(b.nameCut, 'a short name is not cut').toBe(false);
+    // #925 amendment 3 (Matt, Dec 19): at the narrowest Desk a normal name may end in an ellipsis. Whether it fits is read
+    // from the band's own measuring row, not from a width typed here.
+    if (b.naturalFits) expect(b.nameCut, 'a short name is not cut when it fits').toBe(false);
+    else expect(nameFloorProblems(b, 'Website Redesign'), 'a name that does not fit ends in an ellipsis and keeps its text').toEqual([]);
     expect(b.dotLabel).toBe(DOT_CATEGORY);
     expect(b.dotTitle).toBe(DOT_CATEGORY);
     const hb = await headerBoxes(page);
     expect(gearHeaderProblems(hb)).toEqual([]);
-    console.log(`#1121 header at ${width}: dot ${b.dot!.left.toFixed(1)} to ${b.dot!.right.toFixed(1)} (${b.dot!.width} by ${b.dot!.height}), name from ${b.name.left.toFixed(1)}, gap ${b.gap}`);
+    console.log(`#1121 header at ${width}: dot ${b.dot!.left.toFixed(1)} to ${b.dot!.right.toFixed(1)} (${b.dot!.width} by ${b.dot!.height}), name from ${b.name.left.toFixed(1)}, gap ${b.gap}, name fits ${b.naturalFits}, cut ${b.nameCut}`);
   });
 }
 
@@ -3369,7 +3399,7 @@ test('#925 the minimum widths are the real boxes\' needs: --chat-min-width and -
     return [
       ...gearHeaderProblems(await headerBoxes(page)),
       ...dotHeaderProblems(d, DOT_RGB, menuDot),
-      ...(d.nameCut ? ['the short project name is cut'] : []),
+      ...nameFloorProblems(d, 'Website Redesign'),
     ];
   });
 
@@ -3391,7 +3421,8 @@ test('#925 the minimum widths are the real boxes\' needs: --chat-min-width and -
   const atMin = await dotBoxes(page);
   expect(gearHeaderProblems(await headerBoxes(page))).toEqual([]);
   expect(dotHeaderProblems(atMin, DOT_RGB, menuDot)).toEqual([]);
-  expect(atMin.nameCut, 'the short project name is shown in full at --desk-min-width').toBe(false);
+  expect(nameFloorProblems(atMin, 'Website Redesign')).toEqual([]);
+  console.log(`#925 at --desk-min-width ${t.deskMin}: the name is ${atMin.name.width.toFixed(1)} wide, cut ${atMin.nameCut} (${atMin.nameOverflow})`);
 });
 
 test('#925 default: on a project the menu rail, then the chat, then one divider, then the Desk; the chat draws no border on the Desk side', async ({ page }) => {
