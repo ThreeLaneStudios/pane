@@ -3963,3 +3963,558 @@ test('#925 Home keeps the chat centered with no divider, no strip, and no frame;
   expect(s.dividers).toBe(0);
   expect(s.strip).toBeNull();
 });
+
+/**
+ * #925 Piece B (part of #799, fixes #1155): the Desk's opening and closing motion, and the chat's
+ * glide between Home and the Desk. Real engine. No timers and no fixed waits: a navigation is made
+ * through the app's own store, every running animation on the frame, the body, and the chat is held
+ * with the Web Animations API at an exact time (pause, then `currentTime`), and every read is then
+ * exact. To finish, each is `finish()`ed and the page's own state (`data-desk`, `data-desk-glide`,
+ * the Desk's computed `display`) is polled. Durations are compared to `getComputedTiming()`, never
+ * to a typed number; tokens are read from the page.
+ */
+type Where925 = 'home' | 'board' | 'settings';
+
+/** Navigates through the store, lets Svelte flush (microtasks only), and holds every motion at time 0 when asked. */
+async function go925(page: Pg, where: Where925, opts: { hold?: boolean } = {}) {
+  return page.evaluate(async ({ where, pid, hold }) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    if (where === 'home') canvas.canvasState.set({ view: 'home', data: {}, context: {} });
+    else if (where === 'settings') canvas.canvasState.set({ view: 'settings', data: {}, context: {} });
+    else canvas.canvasState.set({ view: 'kanban', data: {}, context: { projectId: pid, projectName: 'Website Redesign' } });
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    const motion = () => document.getAnimations().filter((a) => {
+      const t = a.effect && (a.effect as KeyframeEffect).target as Element | null;
+      return !!t && (t.matches('.desk-frame') || t.matches('.app > .chat-panel') || t.matches('[data-testid="desk-frame-body"]'));
+    });
+    if (hold) for (const a of motion()) { a.pause(); a.currentTime = 0; }
+    return motion().length;
+  }, { where, pid: BOARD_PROJECT_ID, hold: !!opts.hold });
+}
+
+/** Sets every held motion to `frac` of its own end (delay included); `only` limits it to one animation name or transition property. */
+async function seek925(page: Pg, frac: number, only?: string) {
+  await page.evaluate(({ frac, only }) => {
+    for (const a of document.getAnimations()) {
+      const t = a.effect && (a.effect as KeyframeEffect).target as Element | null;
+      if (!t || !(t.matches('.desk-frame') || t.matches('.app > .chat-panel') || t.matches('[data-testid="desk-frame-body"]'))) continue;
+      const name = (a as any).animationName ?? (a as any).transitionProperty;
+      if (only && name !== only) continue;
+      a.currentTime = frac * (a.effect!.getComputedTiming().endTime as number);
+    }
+  }, { frac, only });
+}
+
+/** Finishes every held motion and waits on the engine's own `finished` promises. */
+async function release925(page: Pg) {
+  await page.evaluate(async () => {
+    const mine = document.getAnimations().filter((a) => {
+      const t = a.effect && (a.effect as KeyframeEffect).target as Element | null;
+      return !!t && (t.matches('.desk-frame') || t.matches('.app > .chat-panel') || t.matches('[data-testid="desk-frame-body"]'));
+    });
+    for (const a of mine) { try { a.finish(); } catch { /* an animation with no end */ } }
+    await Promise.all(mine.map((a) => a.finished.catch(() => undefined)));
+  });
+}
+
+type Snap925 = Awaited<ReturnType<typeof snap925>>;
+async function snap925(page: Pg) {
+  return page.evaluate(() => {
+    const rect = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+    };
+    const app = document.querySelector('.app') as HTMLElement;
+    const root = getComputedStyle(document.documentElement);
+    const tok = (n: string) => root.getPropertyValue(n).trim();
+    const ms = (n: string) => parseFloat(tok(n)) * 1000;
+    const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement | null;
+    const main = document.querySelector('.main-content') as HTMLElement | null;
+    const chat = document.querySelector('.app > .chat-panel') as HTMLElement | null;
+    const body = document.querySelector('[data-testid="desk-frame-body"]') as HTMLElement | null;
+    const fcs = frame ? getComputedStyle(frame) : null;
+    const anims = (el: Element | null) => (el ? el.getAnimations() : []).map((a) => {
+      const t = a.effect!.getComputedTiming();
+      return { name: (a as any).animationName ?? (a as any).transitionProperty, kind: a.constructor.name, duration: t.duration as number, delay: t.delay as number, state: a.playState };
+    });
+    const matrix = fcs?.transform ?? 'none';
+    const edge = (fcs?.boxShadow ?? '').match(/rgba?\(([^)]+)\)/);
+    return {
+      side: app.dataset.chatSide ?? null,
+      desk: app.dataset.desk ?? null,
+      glide: app.dataset.deskGlide ?? null,
+      appRect: rect(app),
+      rail: rect(document.querySelector('.app > .sidebar-rail-spacer')),
+      chat: rect(chat),
+      chatHome: !!chat?.classList.contains('home-view'),
+      chatAnims: anims(chat),
+      main: rect(main),
+      mainDisplay: main ? getComputedStyle(main).display : null,
+      mainInert: main?.hasAttribute('inert') ?? false,
+      frame: rect(frame),
+      frameClass: frame?.className ?? '',
+      frameAnims: anims(frame),
+      frameTx: matrix === 'none' ? 0 : parseFloat(matrix.replace(/^matrix\(/, '').split(',')[4]),
+      frameCss: fcs ? { transform: fcs.transform, opacity: fcs.opacity, filter: fcs.filter, willChange: fcs.willChange, isolation: fcs.isolation, zIndex: fcs.zIndex, boxShadow: fcs.boxShadow } : null,
+      edgeAlpha: edge ? parseFloat(edge[1].split(',')[3] ?? '1') : null,
+      bodyAnims: anims(body),
+      bodyClass: body?.className ?? '',
+      bodyText: (body?.textContent ?? '').trim(),
+      board: document.querySelectorAll('[data-testid="kanban-board"]').length,
+      dir: parseFloat(fcs?.getPropertyValue('--desk-motion-dir') ?? 'NaN'),
+      tok: {
+        distance: parseFloat(tok('--desk-motion-distance')), inMs: ms('--desk-motion-in'), outMs: ms('--desk-motion-out'),
+        edgeMs: ms('--desk-edge-in'), edgeDelay: ms('--desk-edge-delay'), shadow: tok('--desk-frame-shadow'),
+        shadowAlpha: parseFloat((tok('--desk-frame-shadow').match(/rgba?\(([^)]+)\)/)?.[1] ?? '').split(',')[3] ?? 'NaN'),
+        rail: parseFloat(getComputedStyle(app).getPropertyValue('--sidebar-rail-width')),
+      },
+    };
+  });
+}
+
+/** Everything has settled: the page's own phase says so, with no frame, body, or chat motion left. */
+async function settled925(page: Pg, desk: 'open' | 'closed') {
+  await expect(page.locator('.app')).toHaveAttribute('data-desk', desk);
+  if (desk === 'closed') await expect(page.locator('.main-content')).toBeHidden();
+  await expect.poll(async () => { const s = await snap925(page); return s.frameAnims.length + s.chatAnims.length + s.bodyAnims.length; }).toBe(0);
+  await expect(page.locator('.app')).not.toHaveAttribute('data-desk-glide', /.+/);
+}
+
+/** A board on the Desk with the chat on `side`, then Home, settled: the start of a Home to a project run. */
+async function startAtHome925(page: Pg, side: Side925, size = { width: 1200, height: 800 }) {
+  await openDeskPages(page, size.width, size.height);
+  await setChatSide(page, side);
+  await frames2(page);
+  await go925(page, 'home');
+  await settled925(page, 'closed');
+}
+
+const edgeAlphaOf = (shadow: string) => parseFloat((shadow.match(/rgba?\(([^)]+)\)/)?.[1] ?? '').split(',')[3] ?? 'NaN');
+
+for (const side of SIDES) {
+  test(`#925 B1 opening (chat ${side}): held at the start, the middle of the edge, and the end, the frame, the chat, and the edge line are the tokens' and the settled layout passes Piece A's checks`, async ({ page }) => {
+    await startAtHome925(page, side);
+    // The reference: the same navigation with reduced motion, which has no motion at all.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await go925(page, 'board');
+    await settled925(page, 'open');
+    const reference = await snap925(page);
+    await go925(page, 'home');
+    await settled925(page, 'closed');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+
+    const held = await go925(page, 'board', { hold: true });
+    expect(held, 'the frame and the chat both have motion to hold').toBeGreaterThanOrEqual(3);
+    const t0 = await snap925(page);
+    const names = t0.frameAnims.map((a) => a.name).sort();
+    expect(names, 'the frame plays the arrival and the edge line').toEqual(['desk-arrive', 'desk-edge']);
+    const arrive = t0.frameAnims.find((a) => a.name === 'desk-arrive')!;
+    const edge = t0.frameAnims.find((a) => a.name === 'desk-edge')!;
+    expect(arrive.duration, 'the arrival lasts --desk-motion-in').toBe(t0.tok.inMs);
+    expect(edge.duration, 'the edge lasts --desk-edge-in').toBe(t0.tok.edgeMs);
+    expect(edge.delay, 'the edge waits --desk-edge-delay').toBe(t0.tok.edgeDelay);
+    expect(t0.desk).toBe('opening');
+    expect(t0.frameCss!.opacity, 'faded out at the start').toBe('0');
+    expect(t0.dir, 'the side sets the direction').toBe(side === 'left' ? 1 : -1);
+    expect(t0.frameTx, 'slid out by the token distance toward the side').toBeCloseTo(t0.dir * t0.tok.distance, 1);
+    expect(t0.mainDisplay, 'the Desk is shown').not.toBe('none');
+    expect(t0.chatAnims.map((a) => a.name), 'the chat glides its width').toContain('width');
+    expect(t0.chatAnims.find((a) => a.name === 'width')!.duration, 'the glide lasts --desk-motion-in').toBe(t0.tok.inMs);
+    expect(t0.chat!.width, 'the chat starts at the Home width').toBeCloseTo(t0.appRect!.width - t0.tok.rail, 0);
+    expect(t0.chat!.left, 'its left edge is the rail\'s right edge').toBeCloseTo(t0.rail!.right, 0);
+    expect(t0.frameCss!.boxShadow, 'the edge line starts at its brightest').not.toBe(t0.tok.shadow);
+
+    // The middle of the edge line: the ring is brighter than the frame's own token.
+    await seek925(page, 1, 'desk-arrive');
+    await seek925(page, 0.5, 'desk-edge');
+    const mid = await snap925(page);
+    expect(mid.edgeAlpha!, 'the ring is above the frame token\'s').toBeGreaterThan(mid.tok.shadowAlpha + 0.01);
+    expect(mid.frameCss!.transform, 'the arrival is over').toBe('none');
+
+    // The end, held: the layout is the settled one.
+    await seek925(page, 1);
+    const end = await snap925(page);
+    expect(end.frameCss!.boxShadow, 'the edge is back to the frame token').toBe(reference.frameCss!.boxShadow);
+    expect(end.frameCss!.transform).toBe('none');
+    expect(end.frameCss!.opacity).toBe('1');
+    for (const k of ['left', 'right', 'top', 'bottom'] as const) {
+      expect(Math.abs(end.frame![k] - reference.frame![k]), `frame ${k}: the same as a run with reduced motion`).toBeLessThanOrEqual(EPS925);
+      expect(Math.abs(end.chat![k] - reference.chat![k]), `chat ${k}: the layout rule's own`).toBeLessThanOrEqual(EPS925);
+    }
+    await release925(page);
+    await settled925(page, 'open');
+    expect(await page.evaluate(() => {
+      const body = document.querySelector('[data-testid="desk-frame-body"]') as HTMLElement;
+      return body.scrollWidth <= body.clientWidth;
+    }), 'nothing scrolls sideways').toBe(true);
+    expect(gearHeaderProblems(await headerBoxes(page)), 'the band: nothing overlapped or clipped').toEqual([]);
+    const settledFrame = (await snap925(page)).frame!;
+    expect(Math.abs(settledFrame.width - reference.frame!.width)).toBeLessThanOrEqual(EPS925);
+  });
+
+  test(`#925 B2 closing (chat ${side}): held at the start the Desk is shown, inert, and empty; after it ends the Desk is hidden, no inert is left, and the Home chat is where it was`, async ({ page }) => {
+    await startAtHome925(page, side);
+    const before = await snap925(page);
+    await go925(page, 'board');
+    await settled925(page, 'open');
+    await go925(page, 'home', { hold: true });
+    const t0 = await snap925(page);
+    expect(t0.desk).toBe('leaving');
+    expect(t0.frameAnims.map((a) => a.name), 'the frame leaves').toEqual(['desk-leave']);
+    expect(t0.frameAnims[0].duration, 'it leaves in --desk-motion-out').toBe(t0.tok.outMs);
+    expect(t0.mainDisplay, 'the Desk is shown while it leaves').not.toBe('none');
+    expect(t0.mainInert, 'and it is inert').toBe(true);
+    expect(t0.board, 'the frame holds no page content').toBe(0);
+    expect(t0.bodyText, 'the frame is empty').toBe('');
+    expect(t0.chatHome, 'the chat is the Home chat').toBe(true);
+    expect(t0.chatAnims.map((a) => a.name), 'the chat glides back').toContain('width');
+    expect(t0.chatAnims.find((a) => a.name === 'width')!.duration, 'in --desk-motion-out').toBe(t0.tok.outMs);
+    await release925(page);
+    await settled925(page, 'closed');
+    const after = await snap925(page);
+    expect(after.mainDisplay).toBe('none');
+    expect(after.mainInert, 'no inert is left').toBe(false);
+    for (const k of ['left', 'right', 'top', 'bottom'] as const) {
+      expect(Math.abs(after.chat![k] - before.chat![k]), `the Home chat's ${k}: a round trip restores it`).toBeLessThanOrEqual(EPS925);
+    }
+  });
+
+  test(`#925 B3 reduced motion (chat ${side}): no animation and no transition at any moment, the Desk is shown and hidden at once, and the layout is final in the first read`, async ({ page }) => {
+    await startAtHome925(page, side);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__ran = 0;
+      for (const type of ['animationstart', 'animationrun', 'transitionrun', 'transitionstart']) document.addEventListener(type, () => { w.__ran++; }, true);
+    });
+    await go925(page, 'board');
+    const opened = await snap925(page);
+    expect(opened.frameAnims.length + opened.chatAnims.length + opened.bodyAnims.length, 'nothing runs').toBe(0);
+    expect(opened.mainDisplay, 'the Desk is shown at once').not.toBe('none');
+    const layout = await shell925(page);
+    expect(layout.chat!.width, 'the chat width is final in the first read').toBeLessThan(opened.appRect!.width - opened.tok.rail - 1);
+    await settled925(page, 'open');
+    expect((await shell925(page)).chat!.width, 'it did not move after').toBe(layout.chat!.width);
+    await go925(page, 'home');
+    const closed = await snap925(page);
+    expect(closed.frameAnims.length + closed.chatAnims.length).toBe(0);
+    await settled925(page, 'closed');
+    expect(await page.evaluate(() => (window as any).__ran), 'no animation or transition ever started').toBe(0);
+  });
+
+  test(`#925 B4 reversal (chat ${side}): a Home click mid-opening leaves, a project click mid-leaving opens, never stuck hidden, never stuck visible, never inert when open; ten fast clicks end as the last click says`, async ({ page }) => {
+    await startAtHome925(page, side);
+    // Project, held at 40 percent, then Home.
+    await go925(page, 'board', { hold: true });
+    await seek925(page, 0.4);
+    await go925(page, 'home', { hold: true });
+    let s = await snap925(page);
+    expect(s.desk).toBe('leaving');
+    expect(s.frameClass).toContain('desk-leaving');
+    expect(s.frameClass).not.toContain('desk-opening');
+    expect(s.mainDisplay, 'the Desk is not hidden').not.toBe('none');
+    await release925(page);
+    await settled925(page, 'closed');
+    // Home, project, hold, Home, hold, project, finish.
+    await go925(page, 'board', { hold: true });
+    await seek925(page, 0.4);
+    await go925(page, 'home', { hold: true });
+    await seek925(page, 0.5);
+    await go925(page, 'board', { hold: true });
+    s = await snap925(page);
+    expect(s.desk).toBe('opening');
+    await release925(page);
+    await settled925(page, 'open');
+    s = await snap925(page);
+    expect(s.mainDisplay).not.toBe('none');
+    expect(s.mainInert, 'not inert when open').toBe(false);
+    expect(s.frameAnims.length, 'the frame has no animation').toBe(0);
+    // A project, Home, project, the same way, from open.
+    await go925(page, 'home', { hold: true });
+    await seek925(page, 0.5);
+    await go925(page, 'board', { hold: true });
+    await release925(page);
+    await settled925(page, 'open');
+    expect((await snap925(page)).mainInert).toBe(false);
+    // Ten clicks with no wait between them, each a separate round trip into the page, in each direction.
+    for (let i = 0; i < 10; i++) await go925(page, i % 2 === 0 ? 'home' : 'board');
+    await settled925(page, 'open');
+    s = await snap925(page);
+    expect(s.mainDisplay).not.toBe('none');
+    expect(s.mainInert).toBe(false);
+    for (let i = 0; i < 9; i++) await go925(page, i % 2 === 0 ? 'home' : 'board');
+    await go925(page, 'home');
+    await settled925(page, 'closed');
+    expect((await snap925(page)).mainInert).toBe(false);
+  });
+
+  test(`#925 B5 no glide outside the opening and the closing (chat ${side}): a pinned menu, a window resize, a divider drag, and a divider key move the chat at once; a divider press during a held opening ends the glide`, async ({ page }) => {
+    await startAtHome925(page, side);
+    await go925(page, 'board');
+    await settled925(page, 'open');
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__glides = 0;
+      for (const type of ['transitionrun', 'transitionstart']) {
+        document.addEventListener(type, (e) => {
+          const t = e as TransitionEvent;
+          if ((t.target as Element).matches('.app > .chat-panel') && t.propertyName === 'width') w.__glides++;
+        }, true);
+      }
+    });
+    const noGlide = async (label: string) => {
+      await frames2(page);
+      expect(await page.evaluate(() => (window as any).__glides), `${label}: no width transition ran`).toBe(0);
+      expect((await snap925(page)).chatAnims, `${label}: the chat has no running animation`).toEqual([]);
+      await expect(page.locator('.app')).not.toHaveAttribute('data-desk-glide', /.+/);
+    };
+    await setMenuPinned(page, true);
+    await noGlide('a pinned menu');
+    await setMenuPinned(page, false);
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await noGlide('a window resize');
+    await page.setViewportSize({ width: 1200, height: 800 });
+    const start = await shell925(page);
+    const y = await pointerOnDivider(page);
+    await page.mouse.move(start.divider!.left + start.divider!.width / 2 + (side === 'left' ? 60 : -60), y);
+    const dragged = await shell925(page);
+    expect(Math.round(dragged.chat!.width - start.chat!.width), 'the drag moved the chat at once').toBe(60);
+    await page.mouse.up();
+    await noGlide('a divider drag');
+    await page.locator('.app > .chat-resize-handle').focus();
+    await page.keyboard.press(side === 'left' ? 'ArrowLeft' : 'ArrowRight');
+    await noGlide('a divider key');
+    // A press on the divider during a held opening clears the glide and the chat's transition stops.
+    await go925(page, 'home');
+    await settled925(page, 'closed');
+    await go925(page, 'board', { hold: true });
+    await seek925(page, 0.6);
+    expect((await snap925(page)).glide, 'a glide is on').toBe('in');
+    const d = (await page.locator('.app > .chat-resize-handle').boundingBox())!;
+    await page.mouse.move(d.x + d.width / 2, d.y + d.height / 2);
+    await page.mouse.down();
+    await expect(page.locator('.app')).not.toHaveAttribute('data-desk-glide', /.+/);
+    expect((await snap925(page)).chatAnims.filter((a) => a.name === 'width'), 'the chat\'s transition stopped').toEqual([]);
+    await page.mouse.up();
+    await release925(page);
+    await settled925(page, 'open');
+  });
+
+  test(`#925 B6 direction (chat ${side}): the frame's opening and a body's arrival both start toward the chat's side, by the token distance`, async ({ page }) => {
+    await startAtHome925(page, side);
+    await go925(page, 'board', { hold: true });
+    const opening = await snap925(page);
+    expect(opening.frameTx, 'the frame\'s first keyframe').toBeCloseTo((side === 'left' ? 1 : -1) * opening.tok.distance, 1);
+    await release925(page);
+    await settled925(page, 'open');
+    const { held } = await arriveOn(page, 'note', { holdAt: 0 });
+    expect(held, 'a body arrival is held').not.toBeNull();
+    expect(tx(held!.matrix), 'the body\'s first keyframe').toBeCloseTo((side === 'left' ? 1 : -1) * opening.tok.distance, 1);
+    await page.evaluate(() => (window as any).__arrival.play());
+    await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
+  });
+
+  test(`#925 B7 never both (chat ${side}): Home to a project opens the frame and the body does not arrive; a change inside the open Desk arrives on the body and the frame and the edge line do not play`, async ({ page }) => {
+    await startAtHome925(page, side);
+    await go925(page, 'board', { hold: true });
+    const open = await snap925(page);
+    expect(open.frameClass).toContain('desk-opening');
+    expect(open.bodyClass).not.toContain('desk-arrive');
+    expect(open.bodyAnims, 'the body has no animation while the frame opens').toEqual([]);
+    await release925(page);
+    await settled925(page, 'open');
+    const { held } = await arriveOn(page, 'note', { holdAt: 60 });
+    expect(held, 'the content change arrives').not.toBeNull();
+    const s = await snap925(page);
+    expect(s.frameClass).not.toContain('desk-opening');
+    expect(s.frameAnims, 'the frame has no animation').toEqual([]);
+    expect(await page.evaluate(() => document.getAnimations().filter((a) => (a as any).animationName === 'desk-edge').length), 'the edge line does not play').toBe(0);
+    await page.evaluate(() => (window as any).__arrival.play());
+    await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
+  });
+
+  test(`#925 B8 the opening leaves no stacking context (chat ${side}): after it ends the frame has its resting values, and a Folder picker is topmost over the chat`, async ({ page }) => {
+    await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await go925(page, 'home');
+    await settled925(page, 'closed');
+    await page.evaluate(async () => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      const nav = await load('/src/lib/services/navigation.ts');
+      await nav.navigateTo({ view: 'note_editor', projectId: 'proj_1', noteId: 'card_3' });
+    });
+    await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+    await settled925(page, 'open');
+    const s = await snap925(page);
+    expect(s.frameCss).toMatchObject({ transform: 'none', opacity: '1', filter: 'none', willChange: 'auto', isolation: 'auto', zIndex: 'auto' });
+    await page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.folder-pill').evaluate((el) => (el as HTMLElement).click());
+    const pop = page.locator('.folder-picker-dropdown').first();
+    await expect(pop).toBeVisible();
+    await coverWithChat(page, pop);
+    const hit = await topmostAtCentre(pop);
+    expect(hit.overChat, 'its centre is inside the chat\'s box').toBe(true);
+    expect(hit.ok, `the Folder picker is topmost over the chat: ${JSON.stringify(hit)}`).toBe(true);
+    await uncoverChat(page);
+  });
+
+  test(`#925 B9 a round trip restores (chat ${side}): the Home chat's rectangle and the Jobs panel are the same after Home, project, Home, twice, and at 900 with the menu pinned`, async ({ page }) => {
+    await startAtHome925(page, side);
+    const homeState = async () => {
+      const s = await snap925(page);
+      return { chat: s.chat, jobs: await page.locator('[data-testid="scheduled-panel"]').count() };
+    };
+    const first = await homeState();
+    console.log(`#925 B9 Home chat rectangle (${side}): ${JSON.stringify(first.chat)}, Jobs panel ${first.jobs}`);
+    expect(first.jobs, 'the Jobs panel is on Home').toBe(1);
+    for (let i = 0; i < 2; i++) {
+      await go925(page, 'board');
+      await settled925(page, 'open');
+      await go925(page, 'home');
+      await settled925(page, 'closed');
+      const again = await homeState();
+      for (const k of ['left', 'right', 'top', 'bottom'] as const) expect(Math.abs(again.chat![k] - first.chat![k]), `round ${i}: ${k}`).toBeLessThanOrEqual(EPS925);
+      expect(again.jobs).toBe(first.jobs);
+    }
+    await page.setViewportSize({ width: 900, height: 800 });
+    await setMenuPinned(page, true);
+    await frames2(page);
+    await settled925(page, 'closed');
+    const pinned = await homeState();
+    const t = await tokens925(page);
+    console.log(`#925 B9 Home chat rectangle (${side}, 900 wide, menu pinned): ${JSON.stringify(pinned.chat)}, rail ${t.rail}`);
+    expect(pinned.chat!.width, 'the pinned rail is read from the token').toBeCloseTo(900 - t.rail, 0);
+    await go925(page, 'board');
+    await settled925(page, 'open');
+    await go925(page, 'home');
+    await settled925(page, 'closed');
+    const back = await homeState();
+    for (const k of ['left', 'right', 'top', 'bottom'] as const) expect(Math.abs(back.chat![k] - pinned.chat![k]), `pinned: ${k}`).toBeLessThanOrEqual(EPS925);
+    expect(back.jobs).toBe(pinned.jobs);
+  });
+
+  test(`#925 B10 a folded chat (chat ${side}): opening onto the strip still opens the frame, throws nothing, and the chat never widens; the same at 900 with no room`, async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(String(e)));
+    await startAtHome925(page, side);
+    await page.evaluate(async () => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      const app = await load('/src/lib/stores/app.ts');
+      app.chatSidebarOpen.set(false);
+    });
+    const run = async (label: string) => {
+      await go925(page, 'board', { hold: true });
+      await expect(page.locator('.app > .chat-panel-collapsed'), `${label}: the strip shows`).toBeVisible();
+      for (const frac of [0, 0.5, 1]) {
+        await seek925(page, frac);
+        const s = await snap925(page);
+        expect(s.chat!.width, `${label}: the chat never widens at ${frac}`).toBeLessThanOrEqual(EPS925);
+        expect(s.frameAnims.map((a) => a.name).sort(), `${label}: the frame still opens`).toEqual(['desk-arrive', 'desk-edge']);
+      }
+      await expect(page.locator('.app'), `${label}: no glide is left on with no chat to glide`).not.toHaveAttribute('data-desk-glide', /.+/);
+      await release925(page);
+      await settled925(page, 'open');
+      await go925(page, 'home');
+      await settled925(page, 'closed');
+    };
+    await run('intent off');
+    await page.evaluate(async () => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      const app = await load('/src/lib/stores/app.ts');
+      app.chatSidebarOpen.set(true);
+    });
+    await page.setViewportSize({ width: 900, height: 800 });
+    await setMenuPinned(page, true);
+    await run('no room at 900 with the menu pinned');
+    expect(errors, 'nothing threw').toEqual([]);
+  });
+
+  test(`#925 B11 Settings (chat ${side}): Home to Settings opens the frame with no chat; Settings to Home reaches closed, the Home chat is at its full width in the first read, and the leaving Desk is 0 wide`, async ({ page }) => {
+    await startAtHome925(page, side);
+    await go925(page, 'settings', { hold: true });
+    let s = await snap925(page);
+    expect(s.desk).toBe('opening');
+    expect(s.frameAnims.map((a) => a.name).sort(), 'the frame opens').toEqual(['desk-arrive', 'desk-edge']);
+    expect(s.chat, 'there is no chat on Settings').toBeNull();
+    await release925(page);
+    await settled925(page, 'open');
+    await go925(page, 'home', { hold: true });
+    s = await snap925(page);
+    expect(s.desk).toBe('leaving');
+    expect(s.chat!.width, 'the Home chat is at full width in the first read').toBeCloseTo(s.appRect!.width - s.tok.rail, 0);
+    expect(s.main!.width, 'the leaving Desk is 0 wide').toBeLessThanOrEqual(EPS925);
+    await release925(page);
+    await settled925(page, 'closed');
+  });
+
+  test(`#1155 B12 a drag or a double-click with no room leaves the intent and the saved width alone (chat ${side}), and the chat comes back when there is room`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await setMenuPinned(page, true);
+    await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+    const intent = () => page.evaluate(async () => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      const app = await load('/src/lib/stores/app.ts');
+      let v: unknown; app.chatSidebarOpen.subscribe((x: unknown) => (v = x))();
+      return v;
+    });
+    expect(await intent(), 'the intent is open: the room folded it').toBe(true);
+    const savedBefore = (await shell925(page)).saved;
+    const strip = page.locator('.app > .chat-panel-collapsed .chat-expand-btn');
+    await expect(strip).toHaveAttribute('aria-disabled', 'true');
+    const towardDesk = side === 'left' ? 1 : -1;
+    const y = await pointerOnDivider(page);
+    const x0 = (await shell925(page)).divider!;
+    const cx = x0.left + x0.width / 2;
+    await page.mouse.move(cx + towardDesk, y);
+    await page.mouse.move(cx + towardDesk * 200, y);
+    await page.mouse.move(cx - towardDesk * 200, y);
+    await page.mouse.up();
+    expect(await intent(), 'the drag left the intent as it was').toBe(true);
+    expect((await shell925(page)).saved, 'the saved width is unchanged').toBe(savedBefore);
+    await expect(strip).toHaveAttribute('aria-disabled', 'true');
+    await page.locator('.app > .chat-resize-handle').dblclick();
+    expect(await intent(), 'the double-click left the intent as it was').toBe(true);
+    expect((await shell925(page)).saved, 'the saved width is unchanged by the double-click').toBe(savedBefore);
+    await setMenuPinned(page, false);
+    await expect.poll(async () => (await shell925(page)).folded, { message: 'room again: the chat is back with no click' }).toBe(false);
+  });
+
+  test(`#925 B13 clipped, not painted (chat ${side}): a point just outside the frame's edge never hits the body or its content during a held opening and a held arrival, and the body's measured box does extend past the frame`, async ({ page }) => {
+    await startAtHome925(page, side);
+    const outside = () => page.evaluate(() => {
+      const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement;
+      const f = frame.getBoundingClientRect();
+      const app = document.querySelector('.app') as HTMLElement;
+      const edgeRight = app.dataset.chatSide !== 'right';
+      const x = edgeRight ? f.right + 4 : f.left - 4;
+      const y = f.top + f.height / 2;
+      const onScreen = x >= 0 && x < window.innerWidth;
+      const hit = onScreen ? document.elementFromPoint(x, y) : null;
+      return { onScreen, x, hitInFrame: !!hit && frame.contains(hit), hit: hit ? `${hit.tagName}.${hit.className}` : null };
+    });
+    await go925(page, 'board', { hold: true });
+    for (const frac of [0, 0.5, 1]) {
+      await seek925(page, frac);
+      const o = await outside();
+      expect(o.hitInFrame, `held opening at ${frac}: ${o.hit}`).toBe(false);
+    }
+    await release925(page);
+    await settled925(page, 'open');
+    const { held } = await arriveOn(page, 'note', { holdAt: 0 });
+    expect(held, 'a body arrival is held at its start').not.toBeNull();
+    const o = await outside();
+    expect(o.onScreen, 'the point is on screen').toBe(true);
+    expect(o.hitInFrame, `held arrival: ${o.hit}`).toBe(false);
+    const past = await page.evaluate(() => {
+      const f = (document.querySelector('[data-testid="desk-frame"]') as HTMLElement).getBoundingClientRect();
+      const b = (document.querySelector('[data-testid="desk-frame-body"]') as HTMLElement).getBoundingClientRect();
+      const edgeRight = (document.querySelector('.app') as HTMLElement).dataset.chatSide !== 'right';
+      return edgeRight ? b.right - f.right : f.left - b.left;
+    });
+    expect(past, 'the body\'s box is measured past the frame (so a loss of the clip would be noticed)').toBeGreaterThan(1);
+    await page.evaluate(() => (window as any).__arrival.play());
+    await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
+  });
+}
