@@ -3538,7 +3538,12 @@ this PR:
   project is a tab (the board's own rule); anything else, a `folder_id`
   with `settings` or `project_config`, or a non-text value is refused and
   nothing navigates. `navigate` takes no `folder_id` and refuses a stray one,
-  pointing to `show_view`. See `home-views.md` §42.7.
+  pointing to `show_view`. Every `show_view` call, a success, a refusal, or an
+  unrecognized view, leaves one result for the model and one line in "Tools
+  used" (BUILT, #1137), and the call list is cut by the results the model is
+  sent, so no call is dropped. A second call for the same target in the same
+  reply, or the next iteration of it, answers "Already opening"; a different
+  target is still refused. See `home-views.md` §42.7.
   (#3036 PR2 originally also added `task_list` and
   `dashboard` here; #3043 removed both — see this subsection's ruling box
   above.)

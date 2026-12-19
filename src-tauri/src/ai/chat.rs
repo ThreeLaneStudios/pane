@@ -2209,6 +2209,39 @@ pub(crate) fn navigate_pending_reply(
     }
 }
 
+/// The answer to a `show_view` call made while a view is already pending in the
+/// same reply (#1137). The same target (same view, project, and folder, an
+/// absent folder equal to an absent folder) is "already opening", worded like
+/// `navigate_pending_reply`; any other target is told, truthfully, that one view
+/// opens per reply and this one did not. `shown` is the decision's own text for
+/// this call ("Showing board, folder 'Design'").
+pub(crate) fn show_view_pending_reply(
+    pending: &serde_json::Value,
+    target: &serde_json::Value,
+    shown: &str,
+) -> String {
+    let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    let rejected = pending.get("error").is_some() || target.get("error").is_some();
+    let same = !rejected
+        && pending.get("note_id").is_none()
+        && text(pending, "view").is_some()
+        && text(pending, "view") == text(target, "view")
+        && text(pending, "project_id") == text(target, "project_id")
+        && text(pending, "folder_id") == text(target, "folder_id");
+    if same {
+        format!("Already opening: {}.", shown.strip_prefix("Showing ").unwrap_or(shown))
+    } else {
+        "Another view is already opening. Only one view opens per reply, so this one was not opened.".to_string()
+    }
+}
+
+/// The calls of one batch that really concluded (#1137): the prefix as long as
+/// the list of results the model is sent. A cancel between calls leaves a
+/// shorter results list; every call that ran left exactly one result.
+pub(crate) fn concluded_calls<T: Clone>(calls: &[T], results_len: usize) -> Vec<T> {
+    calls[..results_len.min(calls.len())].to_vec()
+}
+
 /// Finds the note a `navigate` call names: a UUID (dashed or plain hex), an
 /// exact title, or a title that contains the text. An empty name names no note.
 fn find_note_for_navigate(conn: &rusqlite::Connection, note_id_param: &str) -> Option<String> {
@@ -2823,11 +2856,12 @@ pub(crate) fn build_show_view_navigate_action(
 
 /// What `show_view` does with one call (#1104): the action to send to the
 /// screen (none when the call is refused), the text the agent is told, and an
-/// optional line for the tool-results log.
+/// line for the tool-results log. Every decision carries a line (#1137): a call
+/// that leaves a result for the model leaves one in "Tools used" too.
 pub(crate) struct ShowViewDecision {
     pub action: Option<serde_json::Value>,
     pub reply: String,
-    pub log: Option<String>,
+    pub log: String,
 }
 
 /// Decides one `show_view` call once its project is known. `folder_param` is
@@ -2842,7 +2876,7 @@ pub(crate) fn decide_show_view(
     folder_param: Option<&serde_json::Value>,
     resolved_project_id: &str,
 ) -> ShowViewDecision {
-    let refuse = |reply: String| ShowViewDecision { action: None, log: Some(format!("⚠️ {}", reply)), reply };
+    let refuse = |reply: String| ShowViewDecision { action: None, log: format!("⚠️ {}", reply), reply };
     let folder_text: Option<String> = match folder_param {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -2852,30 +2886,34 @@ pub(crate) fn decide_show_view(
     };
     let Some(folder_text) = folder_text else {
         let action = build_show_view_navigate_action(view_param, resolved_project_id, None);
-        let reply = if action.get("error").is_some() {
-            format!("show_view failed: \"{}\" is not a view I can show.", view_param)
+        let (reply, log) = if action.get("error").is_some() {
+            let reply = format!("show_view failed: \"{}\" is not a view I can show.", view_param);
+            let log = format!("⚠️ {}", reply);
+            (reply, log)
         } else {
-            format!("Showing {} view", view_param)
+            let reply = format!("Showing {} view", view_param);
+            let log = format!("✅ {}", reply);
+            (reply, log)
         };
-        return ShowViewDecision { action: Some(action), reply, log: None };
+        return ShowViewDecision { action: Some(action), reply, log };
     };
     match view_param {
         "kanban" => match crate::ai::tools::resolve_board_folder_tab(conn, resolved_project_id, &folder_text) {
-            Ok((folder_id, folder_name)) => ShowViewDecision {
-                action: Some(build_show_view_navigate_action(view_param, resolved_project_id, Some(&folder_id))),
-                reply: format!("Showing board, folder '{}'", folder_name),
-                log: None,
-            },
+            Ok((folder_id, folder_name)) => {
+                let reply = format!("Showing board, folder '{}'", folder_name);
+                ShowViewDecision {
+                    action: Some(build_show_view_navigate_action(view_param, resolved_project_id, Some(&folder_id))),
+                    log: format!("✅ {}", reply),
+                    reply,
+                }
+            }
             Err(reason) => refuse(reason),
         },
         "settings" | "project_config" => refuse("folder_id only goes with the board.".to_string()),
         other => {
             let action = build_show_view_navigate_action(other, resolved_project_id, None);
-            ShowViewDecision {
-                action: Some(action),
-                reply: format!("show_view failed: \"{}\" is not a view I can show.", other),
-                log: None,
-            }
+            let reply = format!("show_view failed: \"{}\" is not a view I can show.", other);
+            ShowViewDecision { action: Some(action), log: format!("⚠️ {}", reply), reply }
         }
     }
 }
@@ -12821,7 +12859,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         // the default the project's board). See
                         // `SHOW_VIEW_SCREENS`, tools.rs.
                         if tool_call.name == "show_view" {
-                            if navigate_action.is_none() {
+                            {
                                 let view_param = tool_call
                                     .params
                                     .get("view")
@@ -12887,24 +12925,42 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                                 &resolved_pid,
                                             )
                                         };
-                                        if let Some(line) = decision.log {
-                                            eprintln!("[AI-STREAM] show_view: refused: {}", decision.reply);
-                                            tool_results_log.push(line);
-                                        }
-                                        tool_results_for_provider.push(decision.reply);
-                                        if decision.action.is_some() {
-                                            navigate_action = decision.action;
+                                        // #1137: every call leaves one line in
+                                        // "Tools used" and one result for the model.
+                                        // One view opens per reply: the first wins,
+                                        // and the same target again is "already opening".
+                                        match (&navigate_action, &decision.action) {
+                                            (Some(pending), Some(target)) => {
+                                                let reply = show_view_pending_reply(pending, target, &decision.reply);
+                                                let kept = reply.starts_with("Already opening");
+                                                tool_results_log.push(if kept {
+                                                    format!("✅ show_view: {}", reply)
+                                                } else {
+                                                    "⚠️ show_view: another view is already opening".to_string()
+                                                });
+                                                tool_results_for_provider.push(reply);
+                                            }
+                                            (Some(_), None) => {
+                                                // Refused as well as pending: the first view stands.
+                                                tool_results_log.push("⚠️ show_view: another view is already opening".to_string());
+                                                tool_results_for_provider.push(
+                                                    "Another view is already opening. Only one view opens per reply, so this one was not opened."
+                                                        .to_string(),
+                                                );
+                                            }
+                                            (None, _) => {
+                                                if decision.action.is_none() {
+                                                    eprintln!("[AI-STREAM] show_view: refused: {}", decision.reply);
+                                                }
+                                                tool_results_log.push(decision.log);
+                                                tool_results_for_provider.push(decision.reply);
+                                                if decision.action.is_some() {
+                                                    navigate_action = decision.action;
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            } else {
-                                // One view opens per reply; still answer, so every
-                                // call keeps its paired result.
-                                tool_results_log.push("⚠️ show_view: another view is already opening".to_string());
-                                tool_results_for_provider.push(
-                                    "Another view is already opening. Only one view opens per reply, so this one was not opened."
-                                        .to_string(),
-                                );
                             }
                             continue;
                         }
@@ -13472,11 +13528,10 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                     // `tool_calls_value`/`all_tool_calls` — built from this
                     // `tool_calls` directly, not from the zip — from reporting
                     // calls that were never dispatched.
-                    let tool_calls = if tool_results_log.len() < tool_calls.len() {
-                        tool_calls[..tool_results_log.len()].to_vec()
-                    } else {
-                        tool_calls
-                    };
+                    // #1137: cut by the results the model is sent (the list the
+                    // `zip` below uses), not by the log: a branch that forgot its
+                    // log line used to drop its call and its result with it.
+                    let tool_calls = concluded_calls(&tool_calls, tool_results_for_provider.len());
 
                     // Build tool_calls in provider-neutral canonical format (#395 PR5).
                     // Each provider adapter (stream_anthropic / stream_openrouter) translates
@@ -26803,6 +26858,25 @@ mod tests_909_agent_navigation {
         pane_navigate_emits: u64,
         /// The last request body the provider saw: it carries every tool result.
         last_request: String,
+        /// Every request body the provider saw, in order (#1137).
+        requests: Vec<String>,
+        /// The `tool_results` lines and the `toolCalls` count of the last `done` event (#1137).
+        done_results: Vec<String>,
+        done_calls: usize,
+    }
+
+    /// The content of every `tool` message in one request body, in order.
+    fn tool_msgs(body: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+        v.get("messages")
+            .and_then(|m| m.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"))
+                    .map(|m| m.get("content").and_then(|c| c.as_str()).unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     async fn run(replies: Vec<String>, context: Option<serde_json::Value>, db: &DbState) -> Out {
@@ -26836,8 +26910,19 @@ mod tests_909_agent_navigation {
         let endpoint = server.url();
         let navigates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let for_stream = navigates.clone();
+        let done: Arc<Mutex<(Vec<String>, usize)>> = Arc::new(Mutex::new((Vec::new(), 0)));
+        let for_done = done.clone();
         app.listen("ai-stream-chunk", move |event| {
             let payload: serde_json::Value = serde_json::from_str(event.payload()).expect("valid JSON");
+            if payload.get("done").and_then(|d| d.as_bool()) == Some(true) {
+                let results: Vec<String> = payload
+                    .get("tool_results")
+                    .and_then(|r| r.as_array())
+                    .map(|a| a.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect())
+                    .unwrap_or_default();
+                let calls = payload.get("toolCalls").and_then(|c| c.as_array()).map_or(0, |a| a.len());
+                *for_done.lock().unwrap() = (results, calls);
+            }
             if let Some(n) = payload.get("navigate").filter(|v| !v.is_null()) {
                 for_stream.lock().unwrap().push(n.clone());
             }
@@ -26883,9 +26968,18 @@ mod tests_909_agent_navigation {
         };
         run_agent_loop(inputs).await;
         mock.assert_async().await;
-        let last_request = bodies.lock().unwrap().last().cloned().unwrap_or_default();
+        let requests = bodies.lock().unwrap().clone();
+        let last_request = requests.last().cloned().unwrap_or_default();
         let navigates = navigates.lock().unwrap().clone();
-        Out { navigates, pane_navigate_emits: emits.load(Ordering::SeqCst), last_request }
+        let (done_results, done_calls) = done.lock().unwrap().clone();
+        Out {
+            navigates,
+            pane_navigate_emits: emits.load(Ordering::SeqCst),
+            last_request,
+            requests,
+            done_results,
+            done_calls,
+        }
     }
 
     // ---- #1088: navigate after create_note ----
@@ -27220,6 +27314,191 @@ mod tests_909_agent_navigation {
         assert_eq!(plain.navigates.len(), 1, "{:?}", plain.navigates);
     }
 
+    // ---- #1137: every show_view call leaves one result ----
+
+    fn note_exists(db: &DbState, title: &str) -> bool {
+        db.0.lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM notes WHERE title = ?1", [title], |r| r.get::<_, i64>(0))
+            .unwrap()
+            > 0
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn t1137_a_successful_show_view_is_seen_by_the_model_and_listed() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(vec![calls_body(&[("show_view", r#"{"project_id":"Alpha"}"#)])], None, &f.db).await;
+        let tools = tool_msgs(&out.requests[1]);
+        assert_eq!(tools.len(), 1, "the second request carries the result: {}", out.requests[1]);
+        assert!(tools[0].contains("Showing kanban view"), "{:?}", tools);
+        assert_eq!(out.done_results.len(), 1, "{:?}", out.done_results);
+        assert!(out.done_results[0].starts_with("✅") && out.done_results[0].contains("Showing kanban view"), "{:?}", out.done_results);
+        assert_eq!(out.done_calls, 1);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn t1137_show_view_on_a_folder_is_seen_by_the_model() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        let out = run(vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","folder_id":"Design"}"#)])], None, &f.db).await;
+        let tools = tool_msgs(&out.requests[1]);
+        assert_eq!(tools.len(), 1, "{}", out.requests[1]);
+        assert!(tools[0].contains("Showing board, folder 'Design'"), "{:?}", tools);
+        assert_eq!(out.done_calls, 1);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn t1137_show_view_then_create_note_drops_no_call() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(
+            vec![calls_body(&[
+                ("show_view", r#"{"project_id":"Alpha"}"#),
+                ("create_note", r#"{"title":"After View","project_id":"p-1"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        let tools = tool_msgs(&out.requests[1]);
+        assert_eq!(tools.len(), 2, "both calls keep a result: {}", out.requests[1]);
+        assert!(tools[0].contains("Showing kanban view"), "{:?}", tools);
+        assert!(note_exists(&f.db, "After View"));
+        assert_eq!(out.done_calls, 2);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn t1137_a_read_then_show_view_drops_no_call() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(
+            vec![calls_body(&[
+                ("list_notes", r#"{"project_id":"p-1"}"#),
+                ("show_view", r#"{"project_id":"Alpha"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        let tools = tool_msgs(&out.requests[1]);
+        assert_eq!(tools.len(), 2, "both calls keep a result: {}", out.requests[1]);
+        assert!(tools[1].contains("Showing kanban view"), "{:?}", tools);
+        assert_eq!(out.done_calls, 2);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn t1137_an_unrecognized_view_is_reported_to_the_model() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("show_view", r#"{"view":"notes_browser"}"#)])], None, &f.db).await;
+        // The schema enum may drop the call before the dispatcher sees it; when it
+        // reaches the dispatcher the model must be told.
+        if out.done_calls == 1 || !out.navigates.is_empty() {
+            let tools = tool_msgs(&out.requests[1]);
+            assert_eq!(tools.len(), 1, "{}", out.requests[1]);
+            assert!(tools[0].contains("not a view I can show"), "{:?}", tools);
+            assert!(out.done_results.iter().any(|l| l.starts_with("⚠️")), "{:?}", out.done_results);
+        } else {
+            panic!("the unrecognized view left no trace at all: {:?} / {}", out.navigates, out.last_request);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn t1137_the_same_view_twice_in_one_reply_is_already_opening() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        let args = r#"{"project_id":"Alpha","folder_id":"Design"}"#;
+        let out = run(vec![calls_body(&[("show_view", args), ("show_view", args)])], None, &f.db).await;
+        let tools = tool_msgs(&out.requests[1]);
+        assert_eq!(tools.len(), 2, "{}", out.requests[1]);
+        assert!(tools[0].contains("Showing board, folder 'Design'"), "{:?}", tools);
+        assert!(tools[1].contains("Already opening"), "{:?}", tools);
+        assert!(!tools[1].contains("was not opened"), "{:?}", tools);
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn t1137_the_same_view_asked_again_next_iteration_is_already_opening() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        let args = r#"{"project_id":"Alpha","folder_id":"Design"}"#;
+        let out = run(vec![calls_body(&[("show_view", args)]), calls_body(&[("show_view", args)])], None, &f.db).await;
+        assert_eq!(out.requests.len(), 3, "{:?}", out.requests.len());
+        let second = tool_msgs(&out.requests[1]);
+        assert!(second.iter().any(|t| t.contains("Showing board, folder 'Design'")), "the first result is seen: {:?}", second);
+        let third = tool_msgs(&out.requests[2]);
+        assert!(third.iter().any(|t| t.contains("Already opening")), "{:?}", third);
+        assert!(!third.iter().any(|t| t.contains("was not opened")), "{:?}", third);
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn t1137_a_different_view_is_still_refused_truthfully_and_the_first_wins() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        let out = run(
+            vec![calls_body(&[
+                ("show_view", r#"{"project_id":"Alpha"}"#),
+                ("show_view", r#"{"project_id":"Beta"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        let tools = tool_msgs(&out.requests[1]);
+        assert_eq!(tools.len(), 2, "{}", out.requests[1]);
+        assert!(tools[0].contains("Showing kanban view"), "{:?}", tools);
+        assert!(tools[1].contains("Only one view opens per reply"), "{:?}", tools);
+        assert!(!tools[1].contains("Already opening"), "{:?}", tools);
+        assert_eq!(out.navigates.len(), 1);
+        assert_eq!(out.navigates[0]["project_id"], "p-1", "the first view wins: {:?}", out.navigates);
+    }
+
+    #[test]
+    fn t1137_show_view_pending_reply_compares_view_project_and_folder() {
+        let board = |p: &str, f: Option<&str>| {
+            let mut v = serde_json::json!({ "view": "kanban", "project_id": p });
+            if let Some(f) = f {
+                v["folder_id"] = serde_json::json!(f);
+            }
+            v
+        };
+        let refused = "Another view is already opening. Only one view opens per reply, so this one was not opened.";
+        let same = show_view_pending_reply(&board("p-1", Some("f-1")), &board("p-1", Some("f-1")), "Showing board, folder 'Design'");
+        assert!(same.starts_with("Already opening"), "{}", same);
+        assert!(same.contains("board, folder 'Design'"), "{}", same);
+        let bare = show_view_pending_reply(&board("p-1", None), &board("p-1", None), "Showing kanban view");
+        assert!(bare.starts_with("Already opening"), "absent equals absent: {}", bare);
+        assert_eq!(show_view_pending_reply(&board("p-1", Some("f-1")), &board("p-1", Some("f-2")), "x"), refused);
+        assert_eq!(show_view_pending_reply(&board("p-1", Some("f-1")), &board("p-1", None), "x"), refused);
+        assert_eq!(show_view_pending_reply(&board("p-1", None), &board("p-2", None), "x"), refused);
+        let note = serde_json::json!({ "note_id": "n-1", "project_id": "p-1" });
+        assert_eq!(show_view_pending_reply(&note, &board("p-1", None), "x"), refused);
+        let broken = serde_json::json!({ "view": "notes_browser", "error": "bad" });
+        assert_eq!(show_view_pending_reply(&broken, &broken, "x"), refused, "a rejected view is never already opening");
+    }
+
+    #[test]
+    fn t1137_concluded_calls_follow_the_results() {
+        let calls = vec!["a", "b", "c"];
+        assert_eq!(concluded_calls(&calls, 3), vec!["a", "b", "c"]);
+        assert_eq!(concluded_calls(&calls, 2), vec!["a", "b"]);
+        assert_eq!(concluded_calls(&calls, 0), Vec::<&str>::new());
+        assert_eq!(concluded_calls(&calls, 5), vec!["a", "b", "c"], "never more than the calls");
+    }
+
     #[test]
     fn decide_show_view_names_the_folder_it_showed() {
         let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
@@ -27229,11 +27508,11 @@ mod tests_909_agent_navigation {
         let shown = decide_show_view(&conn, "kanban", Some(&serde_json::json!("design")), "p-1");
         assert_eq!(shown.reply, "Showing board, folder 'Design'");
         assert_eq!(shown.action.as_ref().unwrap()["folder_id"], "f-1");
-        assert!(shown.log.is_none());
+        assert!(shown.log.starts_with("✅") && shown.log.contains("Showing board, folder 'Design'"), "{}", shown.log);
         let refused = decide_show_view(&conn, "kanban", Some(&serde_json::json!("Nope")), "p-1");
         assert!(refused.action.is_none(), "a refusal sets no navigation");
         assert!(refused.reply.contains("is not a folder tab in this project"), "{}", refused.reply);
-        assert!(refused.log.is_some(), "a refusal is logged");
+        assert!(refused.log.starts_with("⚠️"), "{}", refused.log);
         let plain = decide_show_view(&conn, "kanban", None, "p-1");
         assert_eq!(plain.reply, "Showing kanban view");
         assert!(plain.action.as_ref().unwrap().get("folder_id").is_none());
