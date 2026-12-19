@@ -1231,7 +1231,8 @@ function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: nu
   return problems;
 }
 
-for (const width of [700, 800, 1000, 1400]) {
+// #925 amendment 2, item 2: 900 (the app's own minimum window) replaces 800.
+for (const width of [700, 900, 1000, 1400]) {
   test(`#1121 a dot in the category colour leads the board header, then the name, and no back arrow is left (${width}px)`, async ({ page }) => {
     await openMenuBoard(page, { width, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
     const menuDot = await sidebarDotSize(page);
@@ -1459,6 +1460,12 @@ const insideWindow = (box: { x: number; y: number; width: number; height: number
 
 test('#912 the tab menu stays inside the window opened at each corner of an 800 by 600 window, and in a short window it is capped and scrolls', async ({ page }) => {
   await openFolderBoard(page, 800, FEW_FOLDERS);
+  // #925 amendment 2, item 3: the chat folded so the tab row shows its tabs as on main; the subject is the window clamp, not the Desk.
+  await page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    app.chatSidebarOpen.set(false);
+  });
   await page.setViewportSize({ width: 800, height: 600 });
   const W = 800;
   const H = 600;
@@ -3206,6 +3213,7 @@ async function shell925(page: Pg) {
       chatBorders: cs ? { left: parseFloat(cs.borderLeftWidth), right: parseFloat(cs.borderRightWidth) } : null,
       folded: !!chat?.classList.contains('collapsed'),
       innerDisplay: inner ? getComputedStyle(inner).display : null,
+      innerInert: !!inner?.closest('[inert]'),
       inner: r(inner),
       dividers: document.querySelectorAll('.chat-resize-handle').length,
       divider: r(document.querySelector('.app > .chat-resize-handle')),
@@ -3353,21 +3361,37 @@ test('#925 the minimum widths are the real boxes\' needs: --chat-min-width and -
     ...folderTabProblems(await folderTabBoxes(page), BOARD_MANY.length),
   ]);
 
+  // #925 amendment 2, item 2: the board's band with the #1121 dot and a normal project name, shown in full.
+  await openMenuBoard(page, { width: 1400, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+  const menuDot = await sidebarDotSize(page);
+  const band = await narrowestFrame(page, 600, async () => {
+    const d = await dotBoxes(page);
+    return [
+      ...gearHeaderProblems(await headerBoxes(page)),
+      ...dotHeaderProblems(d, DOT_RGB, menuDot),
+      ...(d.nameCut ? ['the short project name is cut'] : []),
+    ];
+  });
+
   const t = await tokens925(page);
-  const deskNeed = Math.max(note.need ?? Infinity, board.need ?? Infinity);
+  const deskNeed = Math.max(note.need ?? Infinity, board.need ?? Infinity, band.need ?? Infinity);
   console.log(`#925 measured: chat ${chatNeed} (composer level ${level}; first problem below it: ${chatProblem.join('; ')}); `
-    + `Desk frame: note ${note.need} (below: ${note.firstProblem.join('; ')}), board ${board.need} (below: ${board.firstProblem.join('; ')}); `
+    + `Desk frame: note ${note.need} (below: ${note.firstProblem.join('; ')}), board tab row ${board.need} (below: ${board.firstProblem.join('; ')}), `
+    + `board band with the dot and the name ${band.need} (below: ${band.firstProblem.join('; ')}); `
     + `tokens: chat ${t.chatMin}, desk ${t.deskMin}`);
+  expect(band.need, 'the band with the dot and the name fits at some frame width').not.toBeNull();
   expect(chatNeed, 'the composer fits at some chat width').not.toBeNull();
   expect(note.need, 'the note fits at some frame width').not.toBeNull();
   expect(board.need, 'the board fits at some frame width').not.toBeNull();
   expect(t.chatMin, '--chat-min-width is at least the composer\'s need').toBeGreaterThanOrEqual(chatNeed! - EPS925);
   expect(t.deskMin, '--desk-min-width is at least the Desk\'s need').toBeGreaterThanOrEqual(deskNeed - EPS925);
 
-  // And at the tokens themselves, every box passes (the board here; the note above passed every width down to its need).
+  // And at the token itself the band, its dot, and the short name pass (every width above it passed in the scans).
   await setFrameWidth(page, t.deskMin);
+  const atMin = await dotBoxes(page);
   expect(gearHeaderProblems(await headerBoxes(page))).toEqual([]);
-  expect(folderTabProblems(await folderTabBoxes(page), BOARD_MANY.length)).toEqual([]);
+  expect(dotHeaderProblems(atMin, DOT_RGB, menuDot)).toEqual([]);
+  expect(atMin.nameCut, 'the short project name is shown in full at --desk-min-width').toBe(false);
 });
 
 test('#925 default: on a project the menu rail, then the chat, then one divider, then the Desk; the chat draws no border on the Desk side', async ({ page }) => {
@@ -3565,6 +3589,7 @@ for (const side of SIDES) {
     if (side === 'left') expect(Math.abs(s.divider!.left - s.strip!.right), 'the divider is at the strip\'s Desk edge').toBeLessThanOrEqual(EPS925);
     else expect(Math.abs(s.divider!.right - s.strip!.left), 'the divider is at the strip\'s Desk edge').toBeLessThanOrEqual(EPS925);
     expect(s.innerDisplay, 'the folded chat is display: none').toBe('none');
+    expect(s.innerInert, 'the folded chat is inert').toBe(true);
     expect(s.inner!.width + s.inner!.height, 'and has no box').toBe(0);
     await expect(page.getByRole('group', { name: 'Chat, collapsed' })).toBeVisible();
     const expand = page.getByRole('button', { name: 'Expand chat' });
@@ -3573,6 +3598,7 @@ for (const side of SIDES) {
     await expand.click();
     await expect.poll(async () => (await shell925(page)).folded).toBe(false);
     expect((await shell925(page)).innerDisplay).not.toBe('none');
+    expect((await shell925(page)).innerInert, 'the open chat is not inert').toBe(false);
   });
 
   test(`#925 not enough room: at 900 with the menu pinned the chat folds by itself and the strip says why; unpinning restores it with no click; 1000 to 1400 are open (chat ${side})`, async ({ page }) => {
@@ -3721,6 +3747,47 @@ test('#925 order and keyboard: the chat\'s first Tab stop comes before the Desk\
   await expect.poll(async () => (await shell925(page)).folded).toBe(false);
   await page.keyboard.press('ControlOrMeta+Backslash');
   await expect.poll(async () => (await shell925(page)).folded, { message: 'Cmd+\\ folds' }).toBe(true);
+});
+
+test('#925 #1108 a divider key that changes nothing never rewrites the saved width: a saved 600 clamped at 900 stays 600 after ArrowRight', async ({ page }) => {
+  await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 600 });
+  const divider = page.locator('.app > .chat-resize-handle');
+  const before = await shell925(page);
+  expect(before.chat!.width, 'clamped below 600').toBeLessThan(600);
+  await divider.focus();
+  await page.keyboard.press('ArrowRight');
+  await frames2(page);
+  const after = await shell925(page);
+  expect(after.chat!.width, 'nothing to grow into').toBe(before.chat!.width);
+  expect(after.saved, 'the saved 600 is kept').toBe('600');
+  // A key that does change the width saves the new width.
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(async () => (await shell925(page)).chat!.width).toBe(before.chat!.width - (await tokens925(page)).step);
+  expect((await shell925(page)).saved).toBe(String(before.chat!.width - (await tokens925(page)).step));
+});
+
+test('#925 with no room the divider keys behave like the strip: they cannot open the chat, the intent is unchanged, and the chat comes back by itself when there is room', async ({ page }) => {
+  await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+  await setMenuPinned(page, true);
+  await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+  const intent = () => page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    let v: unknown; app.chatSidebarOpen.subscribe((x: unknown) => (v = x))();
+    return v;
+  });
+  expect(await intent(), 'the intent is still open: the room folded it').toBe(true);
+  const divider = page.locator('.app > .chat-resize-handle');
+  await expect(divider).toHaveAttribute('title', 'Not enough room for the chat. Unpin the menu or make the window wider.');
+  await divider.focus();
+  for (const key of ['Enter', 'ArrowRight', 'ArrowLeft']) {
+    await page.keyboard.press(key);
+    await frames2(page);
+    expect((await shell925(page)).folded, `${key}: still folded`).toBe(true);
+    expect(await intent(), `${key}: the intent is unchanged, as with the strip`).toBe(true);
+  }
+  await setMenuPinned(page, false);
+  await expect.poll(async () => (await shell925(page)).folded, { message: 'room again: the chat is back with no click' }).toBe(false);
 });
 
 test('#925 a fold keeps the draft, the scroll position, and the open session', async ({ page }) => {
