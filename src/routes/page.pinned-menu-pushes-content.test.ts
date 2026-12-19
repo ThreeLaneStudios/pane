@@ -51,10 +51,17 @@ describe('#771 — pinned menu pushes the content', () => {
     expect(body).toMatch(/--sidebar-rail-width:\s*40px/);
   });
 
-  it('the Home chat-panel left edge follows the shared variable at narrow widths', () => {
-    expect(pageSource).toMatch(
-      /\.chat-panel\.home-view\s*\{\s*left:\s*var\(--sidebar-rail-width, 40px\);/
-    );
+  // #925 (amendment 1, row R1): the narrow slide-over is gone, so the Home
+  // chat's `left` bound went with it. The chat is in flow after the rail
+  // spacer at every width, so a pinned menu pushes it like everything else.
+  it('the Home chat sits in flow after the rail spacer, at every width', () => {
+    const mediaConditions = [...pageSource.matchAll(/@media\s*([^{]*)\{/g)].map((m) => m[1]);
+    expect(mediaConditions.filter((c) => /max-width:\s*899px/.test(c))).toEqual([]);
+    const rules = [...pageSource.matchAll(/([^{}]*)\{([^{}]*)\}/g)].map((m) => ({ sel: m[1], body: m[2] }));
+    const fixedChat = rules.filter((r) => r.sel.includes('.chat-panel') && /position:\s*fixed/.test(r.body));
+    expect(fixedChat.map((r) => r.sel.trim())).toEqual([]);
+    const homeLeft = rules.filter((r) => /\.chat-panel\.home-view/.test(r.sel) && /(^|[\s;])left\s*:/.test(r.body));
+    expect(homeLeft.map((r) => r.sel.trim())).toEqual([]);
   });
 
   it('the spacer animates its width, so the push matches the menu grow', () => {

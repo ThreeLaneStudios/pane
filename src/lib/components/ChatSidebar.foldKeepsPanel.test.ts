@@ -1,13 +1,24 @@
 /**
- * ChatSidebar.foldButton.test.ts: #905c (part of #799), spec `docs/spec/home-views.md` §42.8.
+ * ChatSidebar.foldKeepsPanel.test.ts: #925 (part of #799), spec
+ * `docs/spec/home-views.md` §42.11. Amendment 1 on #925, row R11.
  *
- * With the old session header gone, the temporary fold button in the chat is
- * the only fold control (#925 replaces it). It shows wherever the chat can be
- * folded. Home's chat is always open (`alwaysOpen`), so folding it would do
- * nothing on screen yet close the chat for the next project page: no button
- * there. The real chat, not the onboarding chat, has the session switcher.
+ * Folding the chat hides it; it no longer unmounts it. Before #925,
+ * `{#if alwaysOpen || $chatSidebarOpen}` removed `ChatPanel` on fold, so a
+ * typed draft, the scroll position, and a running stream were thrown away;
+ * with drag-to-snap that became easy to hit by accident. Now the chat's box
+ * stays mounted and carries `hidden` and `inert` (out of the Tab order and the
+ * accessibility tree) while folded.
  *
- * Same mount and mock scaffold as `ChatSidebar.composerPlaceholder.test.ts`.
+ * The fold is driven the way the page drives it: the `folded` prop (the page's
+ * layout rule says there is no room), and the intent store `chatSidebarOpen`
+ * (the strip, the divider, and Cmd+\ set it). jsdom does not apply the
+ * component's CSS, so the real-engine proof that a folded chat is drawn as
+ * nothing (`display: none`) is the #925 test 11 in
+ * `tests/e2e/c65-sidebar-overlay-visual.spec.ts`.
+ *
+ * Same mount and mock scaffold as the deleted `ChatSidebar.foldButton.test.ts`
+ * (row R4), whose mounted "the real chat has the session switcher" test moved
+ * here unchanged.
  */
 
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
@@ -117,34 +128,72 @@ afterEach(() => {
   appStoreMod.chatSidebarOpen.set(true);
 });
 
-describe('ChatSidebar: the fold button and the switcher (#905c)', () => {
-  it('a project page shows the fold button, and it folds and unfolds the chat', async () => {
+const DRAFT = 'A draft I have not sent yet';
+
+async function typeDraft() {
+  const ta = (await waitFor(() => {
+    const el = document.querySelector('textarea.message-input') as HTMLTextAreaElement | null;
+    expect(el).not.toBeNull();
+    return el!;
+  }));
+  await fireEvent.input(ta, { target: { value: DRAFT } });
+  expect(ta.value).toBe(DRAFT);
+  return ta;
+}
+
+function expectFolded(ta: HTMLTextAreaElement) {
+  expect(ta.isConnected, 'the chat box is still mounted').toBe(true);
+  expect(ta.value).toBe(DRAFT);
+  expect(ta.closest('[hidden]'), 'hidden').not.toBeNull();
+  expect(ta.closest('[inert]'), 'inert').not.toBeNull();
+  // Hidden content is out of the accessibility tree.
+  expect(screen.queryByTestId('ss-trigger')).toBeNull();
+}
+
+function expectOpen(ta: HTMLTextAreaElement) {
+  expect(ta.isConnected).toBe(true);
+  expect(ta.value).toBe(DRAFT);
+  expect(ta.closest('[hidden]')).toBeNull();
+  expect(ta.closest('[inert]')).toBeNull();
+}
+
+describe('#925: folding hides the chat and keeps it mounted', () => {
+  it('folded by the page (no room): the same node, the draft kept, hidden and inert; unfolding clears both', async () => {
+    appStoreMod.chatSidebarOpen.set(true);
+    appStoreMod.activeProject.set({ id: 'p1', name: 'Alpha' } as any);
+    const { rerender } = render(ChatSidebar, { layoutMode: 'sidebar', folded: false });
+    const ta = await typeDraft();
+    await rerender({ layoutMode: 'sidebar', folded: true });
+    await waitFor(() => expect(ta.closest('[hidden]')).not.toBeNull());
+    expectFolded(ta);
+    expect(document.querySelector('textarea.message-input')).toBe(ta);
+    await rerender({ layoutMode: 'sidebar', folded: false });
+    await waitFor(() => expect(ta.closest('[hidden]')).toBeNull());
+    expectOpen(ta);
+    expect(document.querySelector('textarea.message-input')).toBe(ta);
+  });
+
+  it('folded by the intent store (Cmd+\\, the divider, the strip): the same', async () => {
     appStoreMod.chatSidebarOpen.set(true);
     appStoreMod.activeProject.set({ id: 'p1', name: 'Alpha' } as any);
     render(ChatSidebar, { layoutMode: 'sidebar' });
-    const btn = await screen.findByRole('button', { name: 'Fold the chat' });
-    await fireEvent.click(btn);
-    expect(get(appStoreMod.chatSidebarOpen)).toBe(false);
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Fold the chat' })).toBeNull());
-    // Unfold, as the page's expand button does.
+    const ta = await typeDraft();
+    appStoreMod.chatSidebarOpen.set(false);
+    await waitFor(() => expect(ta.closest('[hidden]')).not.toBeNull());
+    expectFolded(ta);
     appStoreMod.chatSidebarOpen.set(true);
-    expect(await screen.findByRole('button', { name: 'Fold the chat' })).toBeTruthy();
+    await waitFor(() => expect(ta.closest('[hidden]')).toBeNull());
+    expectOpen(ta);
+    expect(document.querySelector('textarea.message-input')).toBe(ta);
   });
 
-  it('a project page has no other fold control and no session header', async () => {
-    appStoreMod.activeProject.set({ id: 'p1', name: 'Alpha' } as any);
-    const { container } = render(ChatSidebar, { layoutMode: 'sidebar' });
-    await screen.findByRole('button', { name: 'Fold the chat' });
-    expect(screen.getAllByRole('button', { name: /fold|collapse|close chat/i })).toHaveLength(1);
-    expect(container.querySelector('[data-testid="session-dropdown-header"], .sdh-bar, .sdh-container')).toBeNull();
-  });
-
-  it('Home (always open) shows no fold button, and a click path cannot close its chat', async () => {
+  it('Home (always open) is never folded: no hidden, no inert, whatever the intent or the prop', async () => {
     appStoreMod.activeProject.set(null);
-    render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
-    await screen.findByTestId('ss-trigger');
-    expect(screen.queryByRole('button', { name: 'Fold the chat' })).toBeNull();
-    expect(get(appStoreMod.chatSidebarOpen)).toBe(true);
+    appStoreMod.chatSidebarOpen.set(false);
+    const { container } = render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true, folded: true });
+    expect(await screen.findByTestId('ss-trigger')).toBeTruthy();
+    expect(container.querySelector('[hidden]')).toBeNull();
+    expect(container.querySelector('[inert]')).toBeNull();
   });
 
   it('the real chat has the session switcher, on Home and on a project page', async () => {

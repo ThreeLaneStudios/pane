@@ -1,101 +1,44 @@
 /**
- * responsiveLayout.test.ts — #3182 C64.
+ * responsiveLayout.test.ts: #3182 C64, narrowed by #925.
  *
- * Pure function, no DOM — jsdom-coverable exactly as the issue
- * requires for anything that isn't genuinely real-layout-dependent.
- * The real-layout half of C64 (the drawer's actual DOM parent, the
- * resize-and-back visual restore) has NO jsdom test — see
- * `tests/e2e/c64-narrow-layout-restore.spec.ts` (WebKit) for that;
- * this file only proves the state machine, not anything rendered.
+ * Pure function, no DOM. Since #925 this covers the left menu only: the
+ * chat's fold is no longer a breakpoint state machine. It is derived each
+ * pass from the user's intent and the room (`chatLayout.ts`), so the chat's
+ * restore on widen is proven by `chatLayout.test.ts` ("widening after
+ * narrowing gives the desired width back") and the real-engine #925 resize
+ * test in `tests/e2e/c65-sidebar-overlay-visual.spec.ts`.
  */
 import { describe, it, expect } from 'vitest';
 import { deriveResponsiveState, type ResponsiveLayoutState } from './responsiveLayout';
 
-function wideOpenState(): ResponsiveLayoutState {
-  return { sidebarCollapsed: false, autoCollapsed: false, chatSidebarOpen: true, autoChatCollapsed: false };
-}
+describe('#3182 C64 deriveResponsiveState (the left menu)', () => {
+  it('#925: the state is the left menu only; the chat is not a breakpoint state any more', () => {
+    const next = deriveResponsiveState(800, { sidebarCollapsed: false, autoCollapsed: false });
+    expect(Object.keys(next).sort()).toEqual(['autoCollapsed', 'sidebarCollapsed']);
+  });
 
-describe('#3182 C64 — deriveResponsiveState', () => {
-  it('narrow→medium→wide sequence restores chatSidebarOpen to its pre-narrow value', () => {
-    let state = wideOpenState();
-
-    // Narrow: sidebar collapses, chat force-closes, both flagged auto.
+  it('sidebar-only parity: the autoCollapsed restore still works exactly as before (regression guard)', () => {
+    let state: ResponsiveLayoutState = { sidebarCollapsed: false, autoCollapsed: false };
     state = deriveResponsiveState(800, state);
     expect(state.sidebarCollapsed).toBe(true);
     expect(state.autoCollapsed).toBe(true);
-    expect(state.chatSidebarOpen).toBe(false);
-    expect(state.autoChatCollapsed).toBe(true);
+    state = deriveResponsiveState(1400, state);
+    expect(state.sidebarCollapsed).toBe(false);
+    expect(state.autoCollapsed).toBe(false);
+  });
 
-    // Medium: sidebar stays collapsed; chat untouched (still closed,
-    // still flagged — C64's three states, chat has no medium-specific
-    // behavior of its own).
+  it('narrow, then medium, then wide: the menu collapses, stays collapsed, and is restored', () => {
+    let state: ResponsiveLayoutState = { sidebarCollapsed: false, autoCollapsed: false };
+    state = deriveResponsiveState(800, state);
+    expect(state).toEqual({ sidebarCollapsed: true, autoCollapsed: true });
     state = deriveResponsiveState(1000, state);
-    expect(state.sidebarCollapsed).toBe(true);
-    expect(state.chatSidebarOpen).toBe(false);
-    expect(state.autoChatCollapsed).toBe(true);
-
-    // Wide: both restore — this is the bug C64 fixes. Before this
-    // commit, nothing in the handler ever set `$chatSidebarOpen` back
-    // to true on widen; only the sidebar had this restore path.
+    expect(state).toEqual({ sidebarCollapsed: true, autoCollapsed: true });
     state = deriveResponsiveState(1400, state);
-    expect(state.sidebarCollapsed).toBe(false);
-    expect(state.autoCollapsed).toBe(false);
-    expect(state.chatSidebarOpen).toBe(true);
-    expect(state.autoChatCollapsed).toBe(false);
+    expect(state).toEqual({ sidebarCollapsed: false, autoCollapsed: false });
   });
 
-  it('a manual close while wide is never force-reopened on a later resize event', () => {
-    // User is wide, manually closes chat — in the real component this
-    // is a direct $chatSidebarOpen = false with no autoChatCollapsed
-    // write at all (no narrow/medium ever happened).
-    const manuallyClosedWide: ResponsiveLayoutState = {
-      sidebarCollapsed: false,
-      autoCollapsed: false,
-      chatSidebarOpen: false,
-      autoChatCollapsed: false,
-    };
-
-    // Any further wide-band resize event (e.g. 1200 -> 1400) must
-    // never flip chatSidebarOpen back on, because autoChatCollapsed
-    // was never set true for this close.
-    const next = deriveResponsiveState(1400, manuallyClosedWide);
-    expect(next.chatSidebarOpen).toBe(false);
-    expect(next.autoChatCollapsed).toBe(false);
-  });
-
-  it('narrowing when chat is already closed does not stamp autoChatCollapsed over a manual close', () => {
-    // User manually closed chat, THEN narrowed (manual close site is
-    // responsible for leaving autoChatCollapsed false — this asserts
-    // the narrow branch itself never second-guesses that).
-    const manuallyClosed: ResponsiveLayoutState = {
-      sidebarCollapsed: false,
-      autoCollapsed: false,
-      chatSidebarOpen: false,
-      autoChatCollapsed: false,
-    };
-    const next = deriveResponsiveState(800, manuallyClosed);
-    expect(next.chatSidebarOpen).toBe(false);
-    expect(next.autoChatCollapsed).toBe(false); // still false — not auto, still manual
-  });
-
-  it('sidebar-only parity: the pre-existing autoCollapsed restore still works exactly as before (regression guard)', () => {
-    let state: ResponsiveLayoutState = { sidebarCollapsed: false, autoCollapsed: false, chatSidebarOpen: false, autoChatCollapsed: false };
-    state = deriveResponsiveState(800, state);
-    expect(state.sidebarCollapsed).toBe(true);
-    expect(state.autoCollapsed).toBe(true);
-    state = deriveResponsiveState(1400, state);
-    expect(state.sidebarCollapsed).toBe(false);
-    expect(state.autoCollapsed).toBe(false);
-  });
-
-  it('medium band (900-1199) never touches chat state at all', () => {
-    const state = deriveResponsiveState(1000, {
-      sidebarCollapsed: false,
-      autoCollapsed: false,
-      chatSidebarOpen: true,
-      autoChatCollapsed: false,
-    });
-    expect(state.chatSidebarOpen).toBe(true);
-    expect(state.autoChatCollapsed).toBe(false);
+  it('a menu collapsed by hand while wide is never reopened by a wide resize', () => {
+    const next = deriveResponsiveState(1400, { sidebarCollapsed: true, autoCollapsed: false });
+    expect(next).toEqual({ sidebarCollapsed: true, autoCollapsed: false });
   });
 });
