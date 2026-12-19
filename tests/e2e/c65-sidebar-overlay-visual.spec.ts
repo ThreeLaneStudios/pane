@@ -676,7 +676,9 @@ function boardRows(folderNames: string[]) {
  * #925 Piece B: the Desk opening from Home is a motion (the frame slides in, the chat glides to its
  * place). A test that opens a page from Home and then reads boxes reads them once that motion has
  * ended, on the engine's own state: no animation on the frame, the body, or the chat, and the page's
- * phase (`data-desk`, absent before Piece B) is `open`. No timer.
+ * phase (`data-desk`) is `open`. No timer. The Desk's own boxes do not move during the motion (B14), so
+ * what this waits out is the frame's slide and fade (a painted rectangle off by up to the token distance,
+ * a click point read mid-slide) and the chat's own width glide, which is by design.
  */
 async function settleDeskMotion(page: import('@playwright/test').Page) {
   await expect.poll(() => page.evaluate(() => {
@@ -685,7 +687,7 @@ async function settleDeskMotion(page: import('@playwright/test').Page) {
       const t = a.effect && (a.effect as KeyframeEffect).target as Element | null;
       return !!t && (t.matches('.desk-frame') || t.matches('.app > .chat-panel') || t.matches('[data-testid="desk-frame-body"]'));
     });
-    return running.length === 0 && (app.dataset.desk === undefined || app.dataset.desk === 'open');
+    return running.length === 0 && app.dataset.desk === 'open';
   }), { message: 'the Desk has finished opening' }).toBe(true);
 }
 
@@ -2334,7 +2336,6 @@ async function openNoteOfOtherProject(page: Pg) {
     w.__activeProjectId = () => { let v: any; app.activeProject.subscribe((p: any) => (v = p?.id))(); return v; };
   }, { projectId: BOARD_PROJECT_ID, otherId: OTHER_PROJECT_ID });
   await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
-  await settleDeskMotion(page);
   expect(await page.evaluate(() => (window as any).__activeProjectId()), 'the active project is still A').toBe(BOARD_PROJECT_ID);
 }
 
