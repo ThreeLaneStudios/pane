@@ -2437,13 +2437,16 @@ const PAGE_BAND_TEXT: Record<DeskPageKey, string> = {
 };
 
 /** The board, with the mock answering every page the Desk can show, tall enough that the pages without a scroll of their own overflow. */
-async function openDeskPages(page: Pg, width: number, height: number) {
+async function openDeskPages(
+  page: Pg, width: number, height: number,
+  seed: { extraProjects?: number; noProjects?: boolean; tasks?: number; trash?: number } = {},
+) {
   await openScrollBoard(page, width, height);
-  await page.evaluate(async () => {
+  await page.evaluate(async (seed) => {
     const w = window as any;
     const inner = w.__TAURI_INTERNALS__.invoke;
     const stamp = new Date().toISOString();
-    const many = Array.from({ length: 60 }, (_, i) => ({
+    const many = Array.from({ length: seed.extraProjects ?? 60 }, (_, i) => ({
       id: `extra_${i}`, name: `Extra project ${i}`, category: 'Work', is_favorite: false, parent_id: null,
       sort_order: 10 + i, default_folder_id: null, created_at: stamp, updated_at: stamp,
     }));
@@ -2451,20 +2454,24 @@ async function openDeskPages(page: Pg, width: number, height: number) {
       note_id: `hit_${i}`, title: `Search hit ${i}`, project_id: 'proj_1', folder_id: null,
       note_type: null, created_at: stamp, updated_at: stamp, tags: [], snippet: '',
     }));
-    const trashed = [{ id: 'trash_1', title: 'Old note', project_name: 'Website Redesign', deleted_at: stamp, file_path: 'Website Redesign/Ads' }];
+    const trashed = Array.from({ length: seed.trash ?? 1 }, (_, i) => ({ id: `trash_${i + 1}`, title: `Old note ${i}`, project_name: 'Website Redesign', deleted_at: stamp, file_path: 'Website Redesign/Ads' }));
+    const tasks = Array.from({ length: seed.tasks ?? 0 }, (_, i) => ({
+      id: `task_${i}`, title: `Seeded task ${i}`, project_id: 'proj_1', folder_id: null, status: 'todo',
+      created_at: stamp, updated_at: stamp, tags: [], sort_order: i,
+    }));
     w.__gate = null as null | Promise<void>;
     w.__release = () => {};
     // The commands each page loads with: the note, the project list's note counts, the trash, the search, the settings.
     const gated = new Set(['get_note', 'get_project_note_counts', 'get_trash', 'search_notes', 'get_project_settings']);
     w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
       if (w.__gate && gated.has(cmd)) await w.__gate;
-      if (cmd === 'get_projects') return [...(await inner(cmd, args)), ...many];
+      if (cmd === 'get_projects') return seed.noProjects ? [] : [...(await inner(cmd, args)), ...many];
       if (cmd === 'search_notes') return hits;
-      if (cmd === 'get_tasks') return [];
+      if (cmd === 'get_tasks') return tasks;
       if (cmd === 'get_trash') return trashed;
       return inner(cmd, args);
     };
-  });
+  }, seed);
   await expect(page.locator('[data-testid="desk-band-settings"]')).toBeVisible();
 }
 
@@ -2624,10 +2631,10 @@ test('#1139 each page opens at the top of the Desk, under its band, after the pa
   await goToDeskPage(page, 'settings');
   await atTop('settings');
   await scrollDown('settings');
-  // All Projects cannot be scrolled (its table is clipped by the page's own box, a finding reported in the
-  // PR, not changed here), so it is the page the scrolled settings page hands over to: it opens at the top.
   await goToDeskPage(page, 'allProjects');
   await atTop('allProjects');
+  await expect(page.locator('.all-projects-view tbody tr').first(), 'the project list is in').toBeVisible();
+  await scrollDown('allProjects');
   // The new-project form shares the settings page's view but not its key (it has no project), so it is a
   // different page: it opens at the top after the scrolled settings page.
   await goToDeskPage(page, 'newProject');
@@ -2640,6 +2647,95 @@ test('#1139 each page opens at the top of the Desk, under its band, after the pa
   await atTop('newProject');
   await goToDeskPage(page, 'settings');
   await atTop('settings');
+});
+
+/**
+ * #1144 (part of #799): the long pages. All Projects scrolls in the frame's body like search results, with no rule
+ * of its own; All Tasks and Trash scroll inside themselves. Real engine; every number is read from the page.
+ */
+const insideFrame = (inner: { y: number; height: number } | null, frame: { y: number; height: number } | null) =>
+  !!inner && !!frame && inner.y >= frame.y - 0.5 && inner.y + inner.height <= frame.y + frame.height + 0.5;
+
+test('#1144 All Projects with more projects than fit: the frame body scrolls and the last row can be reached', async ({ page }) => {
+  await openDeskPages(page, 1200, 420);
+  await goToDeskPage(page, 'allProjects');
+  await deskPageUp(page, 'allProjects');
+  const rows = page.locator('.all-projects-view tbody tr');
+  await expect(rows.first()).toBeVisible();
+  const body = page.locator('[data-testid="desk-frame-body"]');
+  const room = await body.evaluate((el) => el.scrollHeight - el.clientHeight);
+  expect(room, 'the frame body has room to scroll').toBeGreaterThan(40);
+  const table = await page.locator('.all-projects-view .table-container').evaluate((el) => ({ scroll: el.scrollHeight, client: el.clientHeight }));
+  expect(table.scroll, 'the table is not clipped inside the page').toBe(table.client);
+  await body.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const last = await rows.last().boundingBox();
+  const frame = await page.locator('[data-testid="desk-frame"]').boundingBox();
+  expect(insideFrame(last, frame), 'the last row is inside the frame once scrolled to the bottom').toBe(true);
+});
+
+test('#1144 All Projects with a short list or none: the page still fills the Desk and does not scroll, and the empty line is centred', async ({ page }) => {
+  await openDeskPages(page, 1200, 800, { extraProjects: 0 });
+  await goToDeskPage(page, 'allProjects');
+  await deskPageUp(page, 'allProjects');
+  await expect(page.locator('.all-projects-view tbody tr').first()).toBeVisible();
+  const body = page.locator('[data-testid="desk-frame-body"]');
+  expect(await body.evaluate((el) => el.scrollHeight - el.clientHeight), 'a short list has nothing to scroll').toBe(0);
+  const fills = await page.evaluate(() => {
+    const view = document.querySelector('.all-projects-view')!.getBoundingClientRect();
+    const b = document.querySelector('[data-testid="desk-frame-body"]')!.getBoundingClientRect();
+    return Math.abs(view.height - b.height);
+  });
+  expect(fills, 'the page is as tall as the Desk body').toBeLessThanOrEqual(1);
+  // No projects: the empty state is centred in the Desk.
+  await openDeskPages(page, 1200, 800, { noProjects: true });
+  await goToDeskPage(page, 'allProjects');
+  await expect(page.getByText('Create your first project')).toBeVisible();
+  const empty = await page.locator('.all-projects-view .empty').boundingBox();
+  const bodyBox = await body.boundingBox();
+  const offset = Math.abs((empty!.y + empty!.height / 2) - (bodyBox!.y + bodyBox!.height / 2));
+  expect(offset, 'the empty state sits in the vertical middle of the Desk body').toBeLessThanOrEqual(bodyBox!.height * 0.1);
+});
+
+test('#1144 All Tasks with many tasks: the column scrolls inside itself, not the frame', async ({ page }) => {
+  await openDeskPages(page, 1200, 420, { tasks: 60 });
+  await goToDeskPage(page, 'allTasks');
+  await deskPageUp(page, 'allTasks');
+  const col = page.locator('.column-content').first();
+  await expect(col.locator('> *').first()).toBeVisible();
+  expect(await col.evaluate((el) => el.scrollHeight - el.clientHeight), 'the column has room to scroll').toBeGreaterThan(40);
+  expect(await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollHeight - el.clientHeight), 'the frame body has none').toBe(0);
+  await col.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const last = await col.locator('> *').last().boundingBox();
+  const frame = await page.locator('[data-testid="desk-frame"]').boundingBox();
+  expect(insideFrame(last, frame), 'the last card is inside the frame once the column is scrolled').toBe(true);
+});
+
+test('#1144 Trash with many rows: the list scrolls inside itself, not the frame', async ({ page }) => {
+  await openDeskPages(page, 1200, 420, { trash: 60 });
+  await goToDeskPage(page, 'trash');
+  await deskPageUp(page, 'trash');
+  const list = page.locator('.trash-content');
+  await expect(page.locator('.trash-item').first()).toBeVisible();
+  expect(await list.evaluate((el) => el.scrollHeight - el.clientHeight), 'the list has room to scroll').toBeGreaterThan(40);
+  expect(await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollHeight - el.clientHeight), 'the frame body has none').toBe(0);
+  await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const last = await page.locator('.trash-item').last().boundingBox();
+  const frame = await page.locator('[data-testid="desk-frame"]').boundingBox();
+  expect(insideFrame(last, frame), 'the last row is inside the frame once the list is scrolled').toBe(true);
+});
+
+test('#1144 search results with many hits: the hit list scrolls inside itself and the frame body scrolls to its end, so the last hit can be reached', async ({ page }) => {
+  await openDeskPages(page, 1200, 420);
+  await goToDeskPage(page, 'search');
+  await deskPageUp(page, 'search');
+  await expect(page.locator('.note-item').first()).toBeVisible();
+  const list = page.locator('.notes-list');
+  expect(await list.evaluate((el) => el.scrollHeight - el.clientHeight), 'the hit list has room to scroll').toBeGreaterThan(40);
+  await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const last = await page.locator('.note-item').last().boundingBox();
+  const frame = await page.locator('[data-testid="desk-frame"]').boundingBox();
+  expect(insideFrame(last, frame), 'the last hit is inside the frame once both are scrolled').toBe(true);
 });
 
 test('#1139 at 1200 by 800 with the chat docked at its default: New Sheet and New Note keep their words (no icon, no caret) and Project settings keeps its words', async ({ page }) => {
