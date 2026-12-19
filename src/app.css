@@ -42,6 +42,11 @@
   --desk-motion-distance: 56px;                   /* how far new content slides in */
   --desk-motion-in: 0.22s;                        /* how long it takes to slide and fade in */
   --desk-motion-dir: 1;                           /* 1 arrives from the right; #925's side swap flips it to -1 */
+  /* #925 Piece B: the Desk's opening and closing. The opening reuses the three above; these are the rest. */
+  --desk-motion-out: 0.18s;                       /* the Desk leaving, and the chat's glide back to Home */
+  --desk-edge-in: 0.7s;                           /* the teal edge line fading (design g2) */
+  --desk-edge-delay: 0.12s;                       /* its delay (design g2) */
+  --desk-edge-from: 0 0 0 1px rgba(0, 228, 228, 0.42), 0 18px 60px rgba(0, 0, 0, 0.55); /* the edge at its brightest (design g2, 0%); it ends at --desk-frame-shadow */
   --accent-deep: #00C8C8;                         /* the filled accent button's hover */
   /* #925 (spec home-views §42.11): the chat and the Desk side by side. One set of numbers, read by the
      one layout rule (src/lib/utils/chatLayout.ts) through getComputedStyle. The two minimums are the
@@ -314,8 +319,47 @@ html {
 .desk-arrive {
   animation: desk-arrive var(--desk-motion-in) var(--ease);
 }
+
+/* #925 Piece B (spec home-views §42.3): the Desk opening and leaving, played by the frame itself.
+   Opening: the arrival's slide and fade, and the teal edge line (design g2) fading from its brightest
+   to the frame's own shadow after a short delay. No `forwards` or `both`: after the end the frame holds
+   no transform, opacity, or stacking context, so a popover still paints above the chat (#916).
+   Leaving: the reverse of the arrival, over --desk-motion-out. It is the only rule with a fill: the
+   Desk is empty and about to be hidden, so a stacking context does no harm and the last frame holds. */
+@keyframes desk-leave {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: 0; transform: translateX(calc(var(--desk-motion-distance) * var(--desk-motion-dir))); }
+}
+@keyframes desk-edge {
+  from { box-shadow: var(--desk-edge-from); }
+  to { box-shadow: var(--desk-frame-shadow); }
+}
+.desk-frame.desk-opening {
+  animation: desk-arrive var(--desk-motion-in) var(--ease), desk-edge var(--desk-edge-in) ease-out var(--desk-edge-delay) backwards;
+}
+.desk-frame.desk-leaving {
+  animation: desk-leave var(--desk-motion-out) var(--ease) forwards;
+}
+/* The one side flip: with the chat on the right the Desk arrives from, and leaves toward, the left. */
+.app[data-chat-side='right'] {
+  --desk-motion-dir: -1;
+}
+/* The chat's width glides between Home's centred place and its place beside the Desk, only while the
+   page has set data-desk-glide (the opening and the closing); it ends on the chat's own transitionend
+   or at once on a divider gesture, so a drag, a key, a resize, or a menu pin never rides it. */
+.app[data-desk-glide='in'] > .chat-panel {
+  transition: width var(--desk-motion-in) var(--ease);
+}
+.app[data-desk-glide='out'] > .chat-panel {
+  transition: width var(--desk-motion-out) var(--ease);
+}
+/* A folded chat has no width of its own to glide (its strip is the same width either way): it sits at once. */
+.app[data-desk-glide] > .chat-panel.collapsed {
+  transition: none;
+}
 @media (prefers-reduced-motion: reduce) {
-  .desk-arrive { animation: none; }
+  .desk-arrive, .desk-frame.desk-opening, .desk-frame.desk-leaving { animation: none; }
+  .app[data-desk-glide] > .chat-panel { transition: none; }
 }
 
 .btn--outline {

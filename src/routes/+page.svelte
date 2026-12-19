@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import QuickSwitcher from '$lib/components/QuickSwitcher.svelte';
   import Templates from '$lib/components/Templates.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
@@ -31,6 +31,7 @@
   import { openNoteFromSwitcher } from '$lib/utils/quickSwitcherOpen';
   import { goToJobSessionBackTarget } from '$lib/services/jobSessionBack';
   import { deriveResponsiveState } from '$lib/utils/responsiveLayout';
+  import { nextDeskPhase, initialDeskPhase, type DeskPhase } from '$lib/utils/deskMotion';
   import { resolveChatLayout, dragChatWidth, dragIntent, keyIntent, readChatTokens, type ChatTokens } from '$lib/utils/chatLayout';
   import * as api from '$lib/api';
   import type { NoteMeta } from '$lib/types';
@@ -154,6 +155,12 @@
   function startResize(e: MouseEvent) {
     if (!chatTokens) return;
     e.preventDefault();
+    endGlide();
+    // With no room for the chat the drag refuses, like the strip and the keys: it must not close the intent (#1155).
+    if (chatLayout.noRoom) {
+      console.log('[CHAT-LAYOUT] Drag refused: not enough room for the chat beside the Desk');
+      return;
+    }
     const tokens = chatTokens;
     isResizing = true;
     const side = $chatSide;
@@ -186,6 +193,12 @@
 
   function resetChatWidth() {
     if (!chatTokens) return;
+    endGlide();
+    // The same refusal as the drag (#1155): a double-click with no room changes neither the intent nor the saved width.
+    if (chatLayout.noRoom) {
+      console.log('[CHAT-LAYOUT] Double-click refused: not enough room for the chat beside the Desk');
+      return;
+    }
     $chatSidebarOpen = true;
     saveChatWidth(chatTokens.defaultWidth);
   }
@@ -203,6 +216,7 @@
     });
     if (!next) return;
     e.preventDefault();
+    endGlide();
     if (chatLayout.noRoom) {
       console.log('[CHAT-LAYOUT] Divider key refused: not enough room for the chat beside the Desk');
       return;
@@ -225,6 +239,77 @@
     $chatSidebarOpen = true;
   }
   // #925 chat layout: end
+
+  // #925 desk motion: start
+  // Spec home-views §42.3. The Desk's opening and closing is one phase machine (`deskMotion.ts`) run here,
+  // so the Desk is hidden by the phase and never by Home itself: it stays shown until the frame's own
+  // animation has ended. Event based: no timer and no frame wait. Every duration, distance, and delay is a
+  // CSS token in `src/app.css`; none is written here.
+  let deskPhase: DeskPhase = $state(initialDeskPhase(get(canvasState).view === 'home'));
+  /** `in` while the chat glides to its place beside the Desk, `out` while it glides back to the middle of Home. */
+  let deskGlide: 'in' | 'out' | null = $state(null);
+  let mainEl: HTMLElement | undefined = $state();
+  let chatEl: HTMLElement | undefined = $state();
+  /** Which side of Home the page was last on. Plain: read only by the effect below. */
+  let homeSeen = get(canvasState).view === 'home';
+
+  // Before the DOM updates, so the phase, the glide, and the width change land in one style recalculation:
+  // the frame's classes start the animations and the chat's width starts its transition.
+  $effect.pre(() => {
+    const home = isHome;
+    if (home === homeSeen) return;
+    homeSeen = home;
+    deskPhase = nextDeskPhase(untrack(() => deskPhase), home ? 'home' : 'show');
+    deskGlide = home ? 'out' : 'in';
+    void afterDeskFlush();
+  });
+
+  /** Once the DOM has the new phase: a motion that was skipped (reduced motion, nothing to move) settles at once. */
+  async function afterDeskFlush() {
+    await tick();
+    deskSettled();
+    glideSettled();
+  }
+
+  /** The frame has no animation left running (a finished one holding its last frame does not count). */
+  function deskSettled() {
+    if (deskPhase !== 'opening' && deskPhase !== 'leaving') return;
+    const frame = mainEl?.querySelector<HTMLElement>('.desk-frame');
+    const running = frame && typeof frame.getAnimations === 'function'
+      ? frame.getAnimations().filter((a) => a.playState !== 'finished')
+      : [];
+    if (running.length === 0) deskPhase = nextDeskPhase(deskPhase, 'settled');
+  }
+
+  /** The Desk's animation events bubble from the frame's body and band too: only the frame's own end counts. */
+  function onDeskAnimationDone(event: AnimationEvent) {
+    const target = event.target as HTMLElement | null;
+    if (!target?.classList.contains('desk-frame')) return;
+    deskSettled();
+  }
+
+  function endGlide() {
+    deskGlide = null;
+  }
+
+  /** The glide ends when the chat has no transition left (none to run: Settings, a folded chat, equal widths, reduced motion). */
+  function glideSettled() {
+    if (deskGlide === null) return;
+    const running = chatEl && typeof chatEl.getAnimations === 'function' ? chatEl.getAnimations() : [];
+    if (running.length === 0) endGlide();
+  }
+
+  function onChatTransitionDone(event: TransitionEvent) {
+    if (event.target === chatEl && event.propertyName === 'width') glideSettled();
+  }
+
+  /** Sets or removes the `inert` attribute itself, so every engine (and jsdom) sees the attribute, not only a property. */
+  function inertWhen(node: HTMLElement, on: boolean) {
+    const apply = (value: boolean) => (value ? node.setAttribute('inert', '') : node.removeAttribute('inert'));
+    apply(on);
+    return { update: apply };
+  }
+  // #925 desk motion: end
 
 
   async function checkOnboarding() {
@@ -672,7 +757,7 @@
     } catch {}
   }} />
 {/if}
-<div class="app" class:menu-pinned={$sidebarMenuOpen} data-chat-side={$chatSide} bind:this={appEl} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
+<div class="app" class:menu-pinned={$sidebarMenuOpen} data-chat-side={$chatSide} data-desk={deskPhase} data-desk-glide={deskGlide} bind:this={appEl} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
   <!-- Navigation sidebar: always the far left (#925, Matt's ruling of Dec 19). -->
   <Sidebar />
 
@@ -690,7 +775,7 @@
   -->
   {#if $canvasState.view !== 'settings'}
     <!-- The chat (always mounted except on Settings; folding hides it, #925). Home centers it. -->
-    <div class="chat-panel" class:home-view={isHome} class:collapsed={chatFolded} style:width="{isHome || chatFolded ? '' : chatLayout.width + 'px'}">
+    <div class="chat-panel" class:home-view={isHome} class:collapsed={chatFolded} style:width="{isHome || chatFolded ? '' : chatLayout.width + 'px'}" bind:this={chatEl} ontransitionend={onChatTransitionDone} ontransitioncancel={onChatTransitionDone}>
       {#if $canvasState.view === 'home'}
         <!--
           §36.3.8 (#3050 PR 8): the Scheduled panel docks on the LEFT,
@@ -747,8 +832,8 @@
   {/if}
 
   <!-- The Desk -->
-  <div class="main-content" class:hidden={isHome}>
-    <CanvasRenderer />
+  <div class="main-content" class:hidden={deskPhase === 'closed'} bind:this={mainEl} use:inertWhen={deskPhase === 'leaving'} onanimationend={onDeskAnimationDone} onanimationcancel={onDeskAnimationDone}>
+    <CanvasRenderer motion={deskPhase} />
   </div>
 </div>
 
@@ -875,8 +960,12 @@
     flex-shrink: 0;
   }
 
+  /* #925 Piece B: Home's chat is a width (the window less the rail), not `flex: 1`, so the glide has a
+     width to start from. It shrinks to fit while the menu pins, as `flex: 1` followed the rail spacer. */
   .chat-panel.home-view {
-    flex: 1;
+    flex: 0 1 auto;
+    width: calc(100% - var(--sidebar-rail-width));
+    min-width: 0;
     display: flex;
     flex-direction: row; /* the Jobs panel + ChatSidebar (flex:1 centered) side-by-side */
   }

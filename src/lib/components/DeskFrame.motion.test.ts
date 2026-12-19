@@ -122,7 +122,7 @@ describe('the opening and closing motion tokens, keyframes, and rules (#925 B, s
     const out = block(appCss, /\.app\[data-desk-glide='out'\]\s*>\s*\.chat-panel\s*\{/);
     expect(inn).toMatch(/transition\s*:\s*width\s+var\(--desk-motion-in\)\s+var\(--ease\)/);
     expect(out).toMatch(/transition\s*:\s*width\s+var\(--desk-motion-out\)\s+var\(--ease\)/);
-    expect(appCss.match(/\.chat-panel[^{]*\{[^}]*\btransition\s*:/g), 'no chat transition outside the glide and its reduced-motion off switch').toHaveLength(3);
+    expect(appCss.match(/\.chat-panel[^{]*\{[^}]*\btransition\s*:/g), 'no chat transition outside the glide, a folded chat, and the reduced-motion off switch').toHaveLength(4);
   });
 
   it('one reduced-motion block names every new animated selector and the glide', () => {
@@ -140,11 +140,14 @@ describe('the opening and closing motion tokens, keyframes, and rules (#925 B, s
 
 describe('DeskFrame.svelte stays pure (#1145 finding 2, #925 B)', () => {
   const src = read('src/lib/components/DeskFrame.svelte').replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  it('no assignment to `drawn` happens inside a $derived (a derived value never writes)', () => {
+  it('no assignment to `drawn` happens inside a $derived (a derived value never writes); the one write is in the mount action', () => {
     const derived = [...src.matchAll(/\$derived(?:\.by)?\(([\s\S]*?)\n\s*\}\);|\$derived\(([^;]*)\);/g)].map((m) => m[1] ?? m[2] ?? '').join('\n');
-    expect(src).toMatch(/\$derived/);
     expect(derived).not.toMatch(/\bdrawn\s*=[^=]/);
-    expect(src.replace(/let drawn[^;]*;/, '')).not.toMatch(/\bdrawn\s*=[^=]/);
+    expect(src).not.toMatch(/\$effect/);
+    const writes = src.match(/\bdrawn\s*=[^=]/g) ?? [];
+    expect(writes.length, 'one write, in the action').toBe(1);
+    const action = /function arrival\([^)]*\)\s*\{([\s\S]*?)\n  \}/.exec(src)?.[1] ?? '';
+    expect(action).toMatch(/\bdrawn\s*=[^=]/);
   });
 });
 
@@ -177,7 +180,7 @@ describe('where the motion is and is not wired', () => {
   });
 
   it('CanvasRenderer only passes the motion to the frame (one prop)', () => {
-    expect(renderer).toMatch(/<DeskFrame[^>]*\bmotion=\{motion\}/);
+    expect(renderer).toMatch(/<DeskFrame[^>]*\{motion\}/);
     expect(renderer).not.toMatch(/desk-opening|desk-leaving/);
   });
 });

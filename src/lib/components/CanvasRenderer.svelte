@@ -33,6 +33,9 @@
     console.log('[PANE-DEBUG] stack:', new Error().stack?.split('\n').slice(1, 5).join('\n'));
   }
 
+  /** The Desk's phase from the page, passed to the frame as it is (#925 Piece B). */
+  let { motion = 'open' }: { motion?: 'closed' | 'opening' | 'open' | 'leaving' } = $props();
+
   let refreshKey = $state(0);
   let loadedNotes: NoteMeta[] = $state([]);
   let tasks: Task[] = $state([]);
@@ -419,7 +422,7 @@
     </div>
   {/if}
 
-  <DeskFrame {pageKey} scroll={bodyScroll} band={bandShown} empty={currentCanvasState.view === 'home'}>
+  <DeskFrame {pageKey} scroll={bodyScroll} band={bandShown} empty={currentCanvasState.view === 'home'} {motion}>
     {#if currentCanvasState.view === 'project_list'}
       <ProjectsView syncing={isLoading} />
     

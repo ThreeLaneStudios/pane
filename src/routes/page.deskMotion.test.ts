@@ -15,6 +15,10 @@ const scriptEnd = code.indexOf('</script>');
 const script = code.slice(0, scriptEnd);
 const markup = code.slice(scriptEnd, code.indexOf('<style'));
 const style = code.slice(code.indexOf('<style'));
+// The motion block, between its two marker comments (comments are stripped from `code`, so cut `raw`).
+const MOTION_START = '// #925 desk motion: start';
+const MOTION_END = '// #925 desk motion: end';
+const motion = strip(raw.slice(raw.indexOf(MOTION_START), raw.indexOf(MOTION_END)));
 
 /** The text of a function: from its header to its matching close brace. */
 function fn(source: string, header: RegExp): string {
@@ -32,15 +36,13 @@ function fn(source: string, header: RegExp): string {
 
 describe('#925 B the motion path has no timer and no frame wait', () => {
   it('the page script has no setTimeout, setInterval, or requestAnimationFrame in the motion code', () => {
-    const motion = script.slice(script.indexOf('#925 desk motion: start'), script.indexOf('#925 desk motion: end'));
-    expect(script).toContain('#925 desk motion: start');
-    expect(script).toContain('#925 desk motion: end');
+    expect(raw).toContain(MOTION_START);
+    expect(raw).toContain(MOTION_END);
     expect(motion.length).toBeGreaterThan(200);
     expect(motion).not.toMatch(/setTimeout|setInterval|requestAnimationFrame/);
   });
 
   it('the motion code types no number (every duration, distance, delay, and width is a token)', () => {
-    const motion = script.slice(script.indexOf('#925 desk motion: start'), script.indexOf('#925 desk motion: end'));
     expect(motion.length).toBeGreaterThan(200);
     expect(motion.replace(/\.length\s*===?\s*0/g, '')).not.toMatch(/(?<![\w$.])\d+(\.\d+)?(px|s|ms)?\b/);
   });
@@ -57,7 +59,7 @@ describe('#925 B the phase, not Home, hides and shows the Desk', () => {
     const pre = fn(script, /\$effect\.pre\(\(\)\s*=>\s*\{/);
     expect(pre).toMatch(/isHome/);
     expect(pre).toMatch(/nextDeskPhase\(/);
-    expect(pre).toMatch(/glide\s*=/);
+    expect(pre).toMatch(/[gG]lide\s*=/);
   });
 
   it('.app carries data-desk and data-desk-glide, and the frame gets the phase as its motion', () => {
