@@ -3493,68 +3493,71 @@ for (const side of SIDES) {
   });
 }
 
-test('#925 #1108 a note in a 900 window with a saved chat of 600: the band, the title row and its pills, and the tab row are unclipped, and every pill menu and the band\'s menu open inside the window, on top', async ({ page }) => {
-  await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 600 });
-  await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
-  // The note's arrival (#1139 PR 4) has ended: the engine's own state, not a timer.
-  await expect.poll(() => page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.getAnimations().length)).toBe(0);
-  await frames2(page);
-  const t = await tokens925(page);
-  const s = await shell925(page);
-  expect(s.frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
-  expect(await notePillProblems(page), 'the pills are inside the frame and do not overlap').toEqual([]);
-  expect(deskHeaderProblems(await headerBoxes(page)), 'the band').toEqual([]);
-  const band = await page.locator(BAND).evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
-  expect(band.scroll, 'the band does not scroll sideways').toBeLessThanOrEqual(band.client);
+for (const side of SIDES) {
+  test(`#925 #1108 a note in a 900 window with a saved chat of 600: the band, the title row and its pills, and the tab row are unclipped, and every pill menu and the band's menu open inside the window, on top (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 600 });
+    await setChatSide(page, side);
+    await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
+    // The note's arrival (#1139 PR 4) has ended: the engine's own state, not a timer.
+    await expect.poll(() => page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.getAnimations().length)).toBe(0);
+    await frames2(page);
+    const t = await tokens925(page);
+    const s = await shell925(page);
+    expect(s.frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+    expect(await notePillProblems(page), 'the pills are inside the frame and do not overlap').toEqual([]);
+    expect(deskHeaderProblems(await headerBoxes(page)), 'the band').toEqual([]);
+    const band = await page.locator(BAND).evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
+    expect(band.scroll, 'the band does not scroll sideways').toBeLessThanOrEqual(band.client);
 
-  const corners = (loc: import('@playwright/test').Locator) => loc.evaluate((el) => {
-    const b = el.getBoundingClientRect();
-    // Just inside each corner, past its rounding (the measured radius), so the point is on the popover's own box.
-    const i = Math.ceil(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0) + 1;
-    const pts = [[b.left + i, b.top + i], [b.right - i, b.top + i], [b.left + i, b.bottom - i], [b.right - i, b.bottom - i]];
-    return {
-      inside: b.left >= -0.5 && b.top >= -0.5 && b.right <= innerWidth + 0.5 && b.bottom <= innerHeight + 0.5,
-      corners: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return !!hit && el.contains(hit); }),
-      hits: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return hit ? `${hit.tagName}.${String(hit.className).slice(0, 40)}` : null; }),
-      box: [b.left, b.top, b.right, b.bottom].map(Math.round),
-    };
+    const corners = (loc: import('@playwright/test').Locator) => loc.evaluate((el) => {
+      const b = el.getBoundingClientRect();
+      // Just inside each corner, past its rounding (the measured radius), so the point is on the popover's own box.
+      const i = Math.ceil(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0) + 1;
+      const pts = [[b.left + i, b.top + i], [b.right - i, b.top + i], [b.left + i, b.bottom - i], [b.right - i, b.bottom - i]];
+      return {
+        inside: b.left >= -0.5 && b.top >= -0.5 && b.right <= innerWidth + 0.5 && b.bottom <= innerHeight + 0.5,
+        corners: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return !!hit && el.contains(hit); }),
+        hits: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return hit ? `${hit.tagName}.${String(hit.className).slice(0, 40)}` : null; }),
+        box: [b.left, b.top, b.right, b.bottom].map(Math.round),
+      };
+    });
+    const pill = (n: number) => `[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper:nth-child(${n}) > button.pill`;
+    const cases = [
+      { name: 'Folder picker', trigger: pill(1), popover: '.folder-picker-dropdown' },
+      { name: 'status menu', trigger: pill(2), popover: '.pill-dropdown' },
+      { name: 'priority menu', trigger: pill(3), popover: '.pill-dropdown' },
+      { name: 'date picker', trigger: '[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due', popover: '.pill-date-picker' },
+    ];
+    for (const c of cases) {
+      await page.locator(c.trigger).click();
+      const pop = page.locator(c.popover).first();
+      await expect(pop, c.name).toBeVisible();
+      const m = await corners(pop);
+      expect(m.inside, `${c.name} is inside the window: ${JSON.stringify(m)}`).toBe(true);
+      expect(m.corners, `${c.name} is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+      await page.evaluate(() => document.body.click());
+      await expect(page.locator(c.popover)).toHaveCount(0);
+    }
+    // The band's New Sheet menu: at this Desk width the band has folded New Sheet into the caret.
+    const caret = page.locator('[data-testid="desk-band-caret"]');
+    await expect(caret, 'the narrow Desk reaches the caret menu').toHaveCount(1);
+    await caret.click();
+    const menu = page.locator('[data-testid="desk-band-caret-menu"]');
+    await expect(menu).toBeVisible();
+    const mm = await corners(menu);
+    expect(mm.inside, 'the band\'s menu is inside the window').toBe(true);
+    expect(mm.corners, 'the band\'s menu is on top at its four corners').toEqual([true, true, true, true]);
+    await page.locator('.sheet-caret-overlay').dispatchEvent('click');
+    await expect(menu).toHaveCount(0);
+
+    // The board in the same window: the folder tab row is unclipped.
+    await page.locator('[data-testid="desk-band-board"]').click();
+    await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
+    const row = await page.locator('[data-testid="folder-tabs"] [data-fit-row]').evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
+    expect(row.scroll, 'the folder tab row does not scroll sideways').toBeLessThanOrEqual(row.client);
+    expect((await shell925(page)).frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
   });
-  const pill = (n: number) => `[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper:nth-child(${n}) > button.pill`;
-  const cases = [
-    { name: 'Folder picker', trigger: pill(1), popover: '.folder-picker-dropdown' },
-    { name: 'status menu', trigger: pill(2), popover: '.pill-dropdown' },
-    { name: 'priority menu', trigger: pill(3), popover: '.pill-dropdown' },
-    { name: 'date picker', trigger: '[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due', popover: '.pill-date-picker' },
-  ];
-  for (const c of cases) {
-    await page.locator(c.trigger).click();
-    const pop = page.locator(c.popover).first();
-    await expect(pop, c.name).toBeVisible();
-    const m = await corners(pop);
-    expect(m.inside, `${c.name} is inside the window: ${JSON.stringify(m)}`).toBe(true);
-    expect(m.corners, `${c.name} is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
-    await page.evaluate(() => document.body.click());
-    await expect(page.locator(c.popover)).toHaveCount(0);
-  }
-  // The band's New Sheet menu: at this Desk width the band has folded New Sheet into the caret.
-  const caret = page.locator('[data-testid="desk-band-caret"]');
-  await expect(caret, 'the narrow Desk reaches the caret menu').toHaveCount(1);
-  await caret.click();
-  const menu = page.locator('[data-testid="desk-band-caret-menu"]');
-  await expect(menu).toBeVisible();
-  const mm = await corners(menu);
-  expect(mm.inside, 'the band\'s menu is inside the window').toBe(true);
-  expect(mm.corners, 'the band\'s menu is on top at its four corners').toEqual([true, true, true, true]);
-  await page.locator('.sheet-caret-overlay').dispatchEvent('click');
-  await expect(menu).toHaveCount(0);
-
-  // The board in the same window: the folder tab row is unclipped.
-  await page.locator('[data-testid="desk-band-board"]').click();
-  await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
-  const row = await page.locator('[data-testid="folder-tabs"] [data-fit-row]').evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
-  expect(row.scroll, 'the folder tab row does not scroll sideways').toBeLessThanOrEqual(row.client);
-  expect((await shell925(page)).frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
-});
+}
 
 for (const side of SIDES) {
   test(`#925 drag: below the chat's minimum it snaps to the strip, back past it reopens at the dragged width, the strip restores the last saved width, and a double-click gives the default (chat ${side})`, async ({ page }) => {
