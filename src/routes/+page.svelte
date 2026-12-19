@@ -23,6 +23,7 @@
     activeTaskId,
     projects,
     chatSidebarOpen,
+    chatSide,
     sidebarMenuOpen,
   } from '$lib/stores/app';
   import { canvasState } from '$lib/stores/canvas';
@@ -30,6 +31,7 @@
   import { openNoteFromSwitcher } from '$lib/utils/quickSwitcherOpen';
   import { goToJobSessionBackTarget } from '$lib/services/jobSessionBack';
   import { deriveResponsiveState } from '$lib/utils/responsiveLayout';
+  import { resolveChatLayout, dragChatWidth, dragIntent, keyIntent, readChatTokens, type ChatTokens } from '$lib/utils/chatLayout';
   import * as api from '$lib/api';
   import type { NoteMeta } from '$lib/types';
   import { get } from 'svelte/store';
@@ -71,37 +73,105 @@
   let showQuickSwitcher = $state(false);
   let showTemplates = $state(false);
   let autoCollapsed = false;  // Track if sidebar was auto-collapsed by responsive breakpoint
-  // #3182 C64: chat's own `autoCollapsed` — same mechanism, second
-  // instance, per the sidebar's existing pattern above. Chat and
-  // sidebar are independently manually-overridable, so they need
-  // independent tracking: `autoChatCollapsed` records ONLY "the narrow
-  // breakpoint forced this closed," never "the user chose this,"
-  // mirroring exactly what `autoCollapsed` already means for the
-  // sidebar. Without this, `$chatSidebarOpen` conflated user intent
-  // and layout-forced state (the bug) — there was no way to tell, on
-  // widen, whether a closed chat was the user's own choice or the
-  // breakpoint's doing.
-  let autoChatCollapsed = false;
 
-  // Resizable chat panel
-  let chatWidth = $state(parseInt(localStorage.getItem('pane-chat-width') || '420'));
+  // #925 chat layout: start
+  // Spec home-views §42.11. One rule, `resolveChatLayout`, gives the chat's width and fold for the
+  // load, every resize of `.app`, every drag step, every divider key, and the strip. Every number is
+  // a CSS token (`readChatTokens`); none is written here. `chatWidth` is the width the user asked
+  // for (`pane-chat-width`): a clamp never rewrites it, so a window made small and then large again
+  // gives the chat its width back (#1108). `$chatSidebarOpen` is the user's intent; "no room" is
+  // derived each pass, never stored.
+  const CHAT_WIDTH_KEY = 'pane-chat-width';
+  let appEl: HTMLElement | undefined = $state();
+  let appWidth = $state(0);
+  let chatTokens: ChatTokens | null = $state(null);
+  let chatWidth = $state(Number(localStorage.getItem(CHAT_WIDTH_KEY)));
+  /** The raw width while the divider is dragged; null when no drag is in progress. */
+  let dragWidth: number | null = $state(null);
   let isResizing = $state(false);
 
+  // The app's own width, observed (not a window listener), and the tokens it resolves.
+  $effect(() => {
+    if (!appEl) return;
+    const el = appEl;
+    const measure = () => {
+      appWidth = el.clientWidth;
+      try {
+        chatTokens = readChatTokens(el);
+      } catch (err) {
+        chatTokens = null;
+        console.error('[CHAT-LAYOUT] Cannot read the layout tokens; the chat is not clamped:', err);
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      console.error('[CHAT-LAYOUT] ResizeObserver is not available; the chat is measured once');
+      return;
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  // The pinned menu changes the rail's target width (a CSS variable on `.app`): read it again after the class lands.
+  $effect(() => {
+    void $sidebarMenuOpen;
+    if (!appEl) return;
+    try {
+      chatTokens = readChatTokens(appEl);
+    } catch (err) {
+      console.error('[CHAT-LAYOUT] Cannot read the layout tokens after the menu changed:', err);
+    }
+  });
+
+  let chatLayout = $derived.by(() => {
+    if (!chatTokens) {
+      // No tokens (reported above): the chat is shown as asked, unclamped.
+      return { width: chatWidth, folded: !$chatSidebarOpen, noRoom: false, room: chatWidth };
+    }
+    return resolveChatLayout({
+      available: appWidth - chatTokens.rail,
+      desired: dragWidth ?? chatWidth,
+      open: $chatSidebarOpen,
+      chatMin: chatTokens.chatMin,
+      deskMin: chatTokens.deskMin,
+      divider: chatTokens.divider,
+      max: chatTokens.max,
+      defaultWidth: chatTokens.defaultWidth,
+    });
+  });
+  let isHome = $derived($canvasState.view === 'home');
+  let chatFolded = $derived(!isHome && chatLayout.folded);
+
+  /** Saves the width the user chose. Only a drag or a divider key that left the chat open calls this. */
+  function saveChatWidth(width: number) {
+    chatWidth = Math.round(width);
+    localStorage.setItem(CHAT_WIDTH_KEY, String(chatWidth));
+    console.log('[CHAT-LAYOUT] Saved chat width:', chatWidth);
+  }
+
   function startResize(e: MouseEvent) {
+    if (!chatTokens) return;
     e.preventDefault();
+    const tokens = chatTokens;
     isResizing = true;
+    const side = $chatSide;
     const startX = e.clientX;
-    const startWidth = chatWidth;
-    
+    // From folded, the strip's edge is where the drag starts.
+    const startWidth = chatFolded ? tokens.strip : chatLayout.width;
+    const saved = chatLayout.width;
+
     function onMouseMove(ev: MouseEvent) {
-      const delta = startX - ev.clientX;
-      const containerWidth = document.querySelector('.app')?.clientWidth || window.innerWidth;
-      const maxChat = Math.min(900, containerWidth - 220 - 400 - 8);
-      chatWidth = Math.max(280, Math.min(maxChat, startWidth + delta));
+      const raw = dragChatWidth({ startWidth, startX, x: ev.clientX, side });
+      const next = dragIntent(raw, tokens.chatMin, chatWidth);
+      $chatSidebarOpen = next.open;
+      dragWidth = next.open ? next.desired : null;
     }
     function onMouseUp() {
       isResizing = false;
-      localStorage.setItem('pane-chat-width', String(chatWidth));
+      if (dragWidth !== null && !chatLayout.folded) saveChatWidth(chatLayout.width);
+      else console.log('[CHAT-LAYOUT] Drag ended folded; kept the saved width:', chatWidth, 'from', saved);
+      dragWidth = null;
       document.removeEventListener('mousemove', onMouseMove);
       document.removeEventListener('mouseup', onMouseUp);
       document.body.style.cursor = '';
@@ -114,9 +184,38 @@
   }
 
   function resetChatWidth() {
-    chatWidth = 380;
-    localStorage.setItem('pane-chat-width', '380');
+    if (!chatTokens) return;
+    $chatSidebarOpen = true;
+    saveChatWidth(chatTokens.defaultWidth);
   }
+
+  /** The divider as a keyboard window splitter: arrows move it by the step token, Enter folds and unfolds. */
+  function onDividerKey(e: KeyboardEvent) {
+    if (!chatTokens) return;
+    const next = keyIntent({
+      key: e.key, side: $chatSide, width: chatLayout.width, folded: chatFolded,
+      step: chatTokens.keyStep, chatMin: chatTokens.chatMin, saved: chatWidth,
+    });
+    if (!next) return;
+    e.preventDefault();
+    $chatSidebarOpen = next.open;
+    if (next.open && next.desired !== chatWidth) {
+      const r = resolveChatLayout({
+        available: appWidth - chatTokens.rail, desired: next.desired, open: true, chatMin: chatTokens.chatMin,
+        deskMin: chatTokens.deskMin, divider: chatTokens.divider, max: chatTokens.max, defaultWidth: chatTokens.defaultWidth,
+      });
+      if (!r.folded) saveChatWidth(r.width);
+    }
+  }
+
+  function expandChat() {
+    if (chatLayout.noRoom) {
+      console.log('[CHAT-LAYOUT] Expand refused: not enough room for the chat beside the Desk');
+      return;
+    }
+    $chatSidebarOpen = true;
+  }
+  // #925 chat layout: end
 
 
   async function checkOnboarding() {
@@ -320,16 +419,13 @@
       // without a DOM/stores/window — see that file's own tests for
       // the narrow→medium→wide restore sequence and the
       // "manual close while wide is never force-reopened" guarantee.
+      // #925: the left menu only. The chat's fold is derived from the room by the layout rule.
       const next = deriveResponsiveState(windowWidth, {
         sidebarCollapsed: $sidebarCollapsed,
         autoCollapsed,
-        chatSidebarOpen: $chatSidebarOpen,
-        autoChatCollapsed,
       });
       $sidebarCollapsed = next.sidebarCollapsed;
       autoCollapsed = next.autoCollapsed;
-      $chatSidebarOpen = next.chatSidebarOpen;
-      autoChatCollapsed = next.autoChatCollapsed;
     }
     window.addEventListener('resize', handleResize);
     handleResize();
@@ -501,16 +597,8 @@
 
     if (meta && e.key === '\\') {
       e.preventDefault();
+      // The user's intent. Whether there is room is the layout rule's (#925).
       $chatSidebarOpen = !$chatSidebarOpen;
-      // #3182 C64: user manually toggled — reset auto-collapse
-      // tracking, same reasoning as the sidebar's own manual-override
-      // sites resetting `autoCollapsed`. Without this, a manual
-      // re-open while still narrow could get silently re-closed by
-      // the NEXT resize event's narrow branch (which only acts when
-      // `$chatSidebarOpen` is true — see handleResize above), and a
-      // manual close is never mistaken for a forced one that a later
-      // widen would try to undo.
-      autoChatCollapsed = false;
     }
 
 
@@ -575,15 +663,10 @@
     } catch {}
   }} />
 {/if}
-<div class="app" class:menu-pinned={$sidebarMenuOpen} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
-  <!-- Navigation sidebar -->
+<div class="app" class:menu-pinned={$sidebarMenuOpen} data-chat-side={$chatSide} bind:this={appEl} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
+  <!-- Navigation sidebar: always the far left (#925, Matt's ruling of Dec 19). -->
   <Sidebar />
-  
-  <!-- Main content area -->
-  <div class="main-content" class:hidden={$canvasState.view === 'home'}>
-    <CanvasRenderer />
-  </div>
-  
+
   <!--
     Chat/session hosting is intentionally absent on the Settings view (#2536, ADR-0063 D8).
     Settings is a configuration surface, not a conversation surface — no ChatSidebar, no
@@ -591,22 +674,14 @@
     'settings'. This also removes the trigger surface for the 8/14 stale-projectId leak,
     where navigating to Settings from within a project context carried a stale projectId
     into a Settings-hosted chat session.
+
+    #925 (spec home-views §42.11): the DOM order is chat, strip, divider, Desk, so the Tab
+    order matches the default screen (menu, chat, Desk). The side is one property,
+    `data-chat-side` on `.app` (the chatSide store); CSS `order` places the items for it.
   -->
   {#if $canvasState.view !== 'settings'}
-    <!-- Resizable divider (hidden on home view) -->
-    {#if $chatSidebarOpen && $canvasState.view !== 'home'}
-    <div class="resize-handle chat-resize-handle"
-      class:dragging={isResizing}
-      onmousedown={startResize}
-      ondblclick={resetChatWidth}
-      role="separator"
-      aria-orientation="vertical"
-      tabindex="-1"
-    ></div>
-    {/if}
-
-    <!-- Chat sidebar (always mounted except on Settings, layout changes via CSS) -->
-    <div class="chat-panel" class:home-view={$canvasState.view === 'home'} class:collapsed={!$chatSidebarOpen && $canvasState.view !== 'home'} style:width="{$canvasState.view === 'home' ? '' : chatWidth + 'px'}">
+    <!-- The chat (always mounted except on Settings; folding hides it, #925). Home centers it. -->
+    <div class="chat-panel" class:home-view={isHome} class:collapsed={chatFolded} style:width="{isHome || chatFolded ? '' : chatLayout.width + 'px'}">
       {#if $canvasState.view === 'home'}
         <!--
           §36.3.8 (#3050 PR 8): the Scheduled panel docks on the LEFT,
@@ -619,26 +694,52 @@
         <ScheduledPanel />
       {/if}
       <ChatSidebar
-        layoutMode={$canvasState.view === 'home' ? 'centered' : 'sidebar'}
-        alwaysOpen={$canvasState.view === 'home'}
+        layoutMode={isHome ? 'centered' : 'sidebar'}
+        alwaysOpen={isHome}
+        folded={chatFolded}
       />
     </div>
-    {#if !$chatSidebarOpen && $canvasState.view !== 'home'}
-      <!-- #3182 C64: matches the `.chat-panel`'s own
-           `class:collapsed={!$chatSidebarOpen && $canvasState.view !== 'home'}`
-           guard two lines above — Home's `alwaysOpen` ChatSidebar means
-           $chatSidebarOpen can be false on Home without chat actually
-           being collapsed; without this guard the sliver+expand-button
-           would render ALONGSIDE the still-visible Home chat panel. -->
-      <div class="chat-panel-collapsed">
-        <button class="chat-expand-btn" onclick={() => { $chatSidebarOpen = true; autoChatCollapsed = false; }} title="Open Chat">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="15,18 9,12 15,6"></polyline>
+    {#if chatFolded}
+      <!-- The folded chat's strip, on the chat's side. It says why when there is no room (#925). -->
+      <div class="chat-panel-collapsed" role="group" aria-label="Chat, collapsed">
+        <button
+          class="chat-expand-btn"
+          aria-label="Expand chat"
+          aria-disabled={chatLayout.noRoom ? 'true' : undefined}
+          title={chatLayout.noRoom ? 'Not enough room for the chat. Unpin the menu or make the window wider.' : 'Expand chat'}
+          onclick={expandChat}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9,18 15,12 9,6"></polyline>
           </svg>
         </button>
       </div>
     {/if}
+    {#if !isHome}
+      <!-- The one divider between the chat and the Desk, shown open or folded; a window splitter (#925).
+           A focusable separator is interactive in WAI-ARIA (the window splitter pattern); Svelte's
+           a11y check treats every separator as static, so its two warnings are silenced here. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions -->
+      <div class="resize-handle chat-resize-handle"
+        class:dragging={isResizing}
+        onmousedown={startResize}
+        ondblclick={resetChatWidth}
+        onkeydown={onDividerKey}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize the chat"
+        aria-valuemin={0}
+        aria-valuemax={chatLayout.room}
+        aria-valuenow={chatFolded ? 0 : chatLayout.width}
+        tabindex="0"
+      ></div>
+    {/if}
   {/if}
+
+  <!-- The Desk -->
+  <div class="main-content" class:hidden={isHome}>
+    <CanvasRenderer />
+  </div>
 </div>
 
 {#if showQuickSwitcher}
@@ -710,9 +811,10 @@
 
   /* #771 (Matt's ruling, option B): a menu pinned open with the toggle
      moves the page over to make room instead of covering it. The rail
-     spacer and the Home chat panel's `left` both read this variable,
-     so widening it pushes the Jobs panel, the chat, and every other
-     screen by the menu's own width. Deliberately not inside a media
+     spacer reads this variable and everything else is in flow after it
+     (#925 removed the narrow slide-over and its `left`), so widening it
+     pushes the Jobs panel, the chat, and every other screen by the
+     menu's own width; the chat layout rule reads it as the rail's width. Deliberately not inside a media
      query: it pushes at narrow widths too. Hover-open never sets
      `menu-pinned`, so it still overlays (#3190). `.sidebar.expanded` is
      220px either way, so nothing is counted twice. */
@@ -733,27 +835,10 @@
     display: none;
   }
 
-  .resize-handle {
-    width: 4px;
-    cursor: col-resize;
-    background: transparent;
-    transition: background 0.15s ease;
-    flex-shrink: 0;
-    position: relative;
-  }
-  .resize-handle:hover {
-    background: rgba(0, 228, 228, 0.3);
-  }
-  .resize-handle:active,
-  .resize-handle.dragging {
-    background: rgba(0, 228, 228, 0.5);
-  }
-
   .chat-panel {
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    border-left: 1px solid rgba(255, 255, 255, 0.06);
     position: relative;
     /* C10 (#3120 PR 3): was z-index: 1. `.main-content` (this div's own
        sibling) has no `position`/`z-index` of its own, so it never forms
@@ -773,6 +858,9 @@
     z-index: 1001;
   }
 
+  /* #925 (spec home-views §42.11): the rules below key off the one side property and the tokens.
+     They sit after the `.chat-panel` rule above on purpose: two contract tests read the first
+     `.chat-panel {` rule in this file for its z-index (amendment 1 on #925, item F). */
   .chat-panel:not(.home-view) {
     flex-shrink: 0;
   }
@@ -781,7 +869,6 @@
     flex: 1;
     display: flex;
     flex-direction: row; /* the Jobs panel + ChatSidebar (flex:1 centered) side-by-side */
-    border-left: none;
   }
 
   .chat-panel.collapsed {
@@ -789,49 +876,58 @@
     overflow: hidden;
     pointer-events: none;
     opacity: 0;
-    border-left: none;
   }
 
-  @media (max-width: 899px) {
-    .chat-panel {
-      position: fixed;
-      top: 0;
-      right: 0;
-      bottom: 0;
-      z-index: 100;
-      box-shadow: -4px 0 20px rgba(0, 0, 0, 0.5);
-      background: #0a0a0f;
-    }
+  /* The shell's order: the menu rail (order 0, from Sidebar) stays first; then the chat, its strip,
+     the divider, and the Desk on the left side, and the mirror of that on the right. */
+  .app > .chat-panel { order: 1; }
+  .app > .chat-panel-collapsed { order: 2; }
+  .app > .chat-resize-handle { order: 3; }
+  .app > .main-content { order: 4; }
+  .app[data-chat-side='right'] > .main-content { order: 1; }
+  .app[data-chat-side='right'] > .chat-resize-handle { order: 2; }
+  .app[data-chat-side='right'] > .chat-panel-collapsed { order: 3; }
+  .app[data-chat-side='right'] > .chat-panel { order: 4; }
 
-    /* #3186 C65 — every non-Home route pins an explicit inline
-       `width` on `.chat-panel` regardless of width band (see the
-       `style:width` binding on the element below), so the missing
-       `left` here is harmless for them: `right: 0` + a concrete width
-       already resolves to a bounded drawer. Home sets `style:width=""`
-       (empty) instead, so with no `left`/`width` bound at all, this
-       box's `flex: 1` child (ChatSidebar, centered layout) is free to
-       shrink-to-fit wider than the viewport — measured in WebKit at an
-       800px viewport: `left: -10.6px; width: 810.6px`, extending past
-       the left edge and painting over the 40px rail in the same
-       background color (#0a0a0f both), which reads as "the sidebar
-       disappeared" rather than "something is covering it." Bounding
-       `left` to the rail's own 40px width stops that — scoped to
-       `.home-view` only so the already-pinned non-Home drawer is
-       untouched. */
-    .chat-panel.home-view {
-      left: var(--sidebar-rail-width, 40px);
-    }
+  /* The one divider: a hit area of `--divider-width` with a hairline in it, teal on hover (design B and D). */
+  .resize-handle {
+    width: var(--divider-width);
+    cursor: col-resize;
+    background: transparent;
+    transition: background 0.15s ease;
+    flex-shrink: 0;
+    position: relative;
+  }
+  .resize-handle::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 1px;
+    transform: translateX(-50%);
+    background: rgba(255, 255, 255, 0.06);
+  }
+  .resize-handle:hover {
+    background: rgba(0, 228, 228, 0.3);
+  }
+  .resize-handle:active,
+  .resize-handle.dragging {
+    background: rgba(0, 228, 228, 0.5);
+  }
+  .resize-handle:focus-visible {
+    outline: none;
+    background: rgba(0, 228, 228, 0.5);
   }
 
   .chat-panel-collapsed {
     flex-shrink: 0;
-    width: 36px;
+    width: var(--chat-strip-width);
     display: flex;
     align-items: flex-start;
     justify-content: center;
     padding-top: 16px;
     background: #0a0a0f;
-    border-left: 1px solid rgba(255, 255, 255, 0.06);
   }
 
   .chat-expand-btn {
@@ -849,6 +945,16 @@
 
   .chat-expand-btn:hover {
     color: #00E4E4;
+  }
+  .chat-expand-btn[aria-disabled='true'] {
+    cursor: not-allowed;
+  }
+  .chat-expand-btn[aria-disabled='true']:hover {
+    color: #666666;
+  }
+  /* The chevron points toward where the chat opens: toward the Desk. */
+  .app[data-chat-side='right'] .chat-expand-btn svg {
+    transform: scaleX(-1);
   }
   .auth-loading {
     position: fixed;

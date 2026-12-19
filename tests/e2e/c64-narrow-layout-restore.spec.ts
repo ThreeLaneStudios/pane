@@ -5,9 +5,10 @@ import { setupHomeView } from './home-fixtures';
  * #3182 C64 — narrow-window layout doesn't restore.
  *
  * Root cause: `$chatSidebarOpen` conflated "the user opened it" with
- * "the layout wants it open." `autoCollapsed` (`+page.svelte`) already
- * solved this for the sidebar; `autoChatCollapsed` is its exact mirror
- * for chat (`src/lib/utils/responsiveLayout.ts`). On Home specifically,
+ * "the layout wants it open." C64 fixed it with `autoChatCollapsed`, a
+ * mirror of the sidebar's `autoCollapsed`. #925 retired that flag: the
+ * chat's fold is now derived each pass from the intent and the room
+ * (`src/lib/utils/chatLayout.ts`), and Home's chat never folds. On Home specifically,
  * `ChatSidebar` also now gets `alwaysOpen={true}` (`ChatSidebar.
  * svelte:1629`'s render gate previously depended on `$chatSidebarOpen`
  * alone, which the narrow handler clobbered — so narrowing unmounted

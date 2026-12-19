@@ -3441,6 +3441,8 @@ for (const side of SIDES) {
 test('#925 #1108 a note in a 900 window with a saved chat of 600: the band, the title row and its pills, and the tab row are unclipped, and every pill menu and the band\'s menu open inside the window, on top', async ({ page }) => {
   await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 600 });
   await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
+  // The note's arrival (#1139 PR 4) has ended: the engine's own state, not a timer.
+  await expect.poll(() => page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.getAnimations().length)).toBe(0);
   await frames2(page);
   const t = await tokens925(page);
   const s = await shell925(page);
@@ -3452,10 +3454,14 @@ test('#925 #1108 a note in a 900 window with a saved chat of 600: the band, the 
 
   const corners = (loc: import('@playwright/test').Locator) => loc.evaluate((el) => {
     const b = el.getBoundingClientRect();
-    const pts = [[b.left + 1, b.top + 1], [b.right - 1, b.top + 1], [b.left + 1, b.bottom - 1], [b.right - 1, b.bottom - 1]];
+    // Just inside each corner, past its rounding (the measured radius), so the point is on the popover's own box.
+    const i = Math.ceil(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0) + 1;
+    const pts = [[b.left + i, b.top + i], [b.right - i, b.top + i], [b.left + i, b.bottom - i], [b.right - i, b.bottom - i]];
     return {
       inside: b.left >= -0.5 && b.top >= -0.5 && b.right <= innerWidth + 0.5 && b.bottom <= innerHeight + 0.5,
       corners: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return !!hit && el.contains(hit); }),
+      hits: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return hit ? `${hit.tagName}.${String(hit.className).slice(0, 40)}` : null; }),
+      box: [b.left, b.top, b.right, b.bottom].map(Math.round),
     };
   });
   const pill = (n: number) => `[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper:nth-child(${n}) > button.pill`;
@@ -3470,8 +3476,8 @@ test('#925 #1108 a note in a 900 window with a saved chat of 600: the band, the 
     const pop = page.locator(c.popover).first();
     await expect(pop, c.name).toBeVisible();
     const m = await corners(pop);
-    expect(m.inside, `${c.name} is inside the window`).toBe(true);
-    expect(m.corners, `${c.name} is on top at its four corners`).toEqual([true, true, true, true]);
+    expect(m.inside, `${c.name} is inside the window: ${JSON.stringify(m)}`).toBe(true);
+    expect(m.corners, `${c.name} is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
     await page.evaluate(() => document.body.click());
     await expect(page.locator(c.popover)).toHaveCount(0);
   }
@@ -3484,7 +3490,8 @@ test('#925 #1108 a note in a 900 window with a saved chat of 600: the band, the 
   const mm = await corners(menu);
   expect(mm.inside, 'the band\'s menu is inside the window').toBe(true);
   expect(mm.corners, 'the band\'s menu is on top at its four corners').toEqual([true, true, true, true]);
-  await page.keyboard.press('Escape');
+  await page.locator('.sheet-caret-overlay').dispatchEvent('click');
+  await expect(menu).toHaveCount(0);
 
   // The board in the same window: the folder tab row is unclipped.
   await page.locator('[data-testid="desk-band-board"]').click();
@@ -3580,7 +3587,8 @@ for (const side of SIDES) {
     const expand = page.getByRole('button', { name: 'Expand chat' });
     await expect(expand).toHaveAttribute('aria-disabled', 'true');
     await expect(expand).toHaveAttribute('title', 'Not enough room for the chat. Unpin the menu or make the window wider.');
-    await expand.click();
+    // aria-disabled is "disabled" to Playwright's click, so the click event is sent to the button directly.
+    await expand.dispatchEvent('click');
     expect((await shell925(page)).folded, 'a click cannot open it with no room').toBe(true);
     await setMenuPinned(page, false);
     await expect.poll(async () => (await shell925(page)).folded, { message: 'unpinning restores the chat' }).toBe(false);
@@ -3733,6 +3741,15 @@ test('#925 a fold keeps the draft, the scroll position, and the open session', a
     return { scroll: area.scrollTop, thread };
   });
   expect(before.scroll).toBeGreaterThan(0);
+  // The chat may still be settling its own scroll (it keeps to the end as messages arrive): read the
+  // place once it holds across two frames, and fold from there.
+  const area = page.locator('.app > .chat-panel .messages-area');
+  await expect.poll(async () => {
+    const a = await area.evaluate((el) => el.scrollTop);
+    await frames2(page);
+    return a > 0 && a === (await area.evaluate((el) => el.scrollTop));
+  }, { message: 'the scroll position holds' }).toBe(true);
+  before.scroll = await area.evaluate((el) => el.scrollTop);
   await page.keyboard.press('ControlOrMeta+Backslash');
   await expect.poll(async () => (await shell925(page)).folded).toBe(true);
   await page.keyboard.press('ControlOrMeta+Backslash');

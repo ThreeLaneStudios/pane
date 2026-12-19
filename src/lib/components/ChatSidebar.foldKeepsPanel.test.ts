@@ -22,7 +22,7 @@
  */
 
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, isInaccessible } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import ChatSidebar from './ChatSidebar.svelte';
 import * as sessionStoreMod from '$lib/stores/sessionStore';
@@ -146,8 +146,10 @@ function expectFolded(ta: HTMLTextAreaElement) {
   expect(ta.value).toBe(DRAFT);
   expect(ta.closest('[hidden]'), 'hidden').not.toBeNull();
   expect(ta.closest('[inert]'), 'inert').not.toBeNull();
-  // Hidden content is out of the accessibility tree.
-  expect(screen.queryByTestId('ss-trigger')).toBeNull();
+  // Hidden content is out of the accessibility tree. (A test-id query ignores the tree, so the
+  // switcher's trigger is found by id and checked with the library's own accessibility rule.)
+  expect(isInaccessible(screen.getByTestId('ss-trigger')), 'the switcher is out of the accessibility tree').toBe(true);
+  expect(screen.queryByRole('textbox'), 'no textbox is reachable').toBeNull();
 }
 
 function expectOpen(ta: HTMLTextAreaElement) {
@@ -155,6 +157,7 @@ function expectOpen(ta: HTMLTextAreaElement) {
   expect(ta.value).toBe(DRAFT);
   expect(ta.closest('[hidden]')).toBeNull();
   expect(ta.closest('[inert]')).toBeNull();
+  expect(isInaccessible(screen.getByTestId('ss-trigger'))).toBe(false);
 }
 
 describe('#925: folding hides the chat and keeps it mounted', () => {

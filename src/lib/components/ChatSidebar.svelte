@@ -40,16 +40,31 @@
   interface Props {
     layoutMode?: 'centered' | 'sidebar';
     alwaysOpen?: boolean;
-    showClose?: boolean;
+    /**
+     * #925: the page's layout rule found no room for the chat beside the Desk.
+     * Folded either way (this, or the intent `chatSidebarOpen` off), the chat
+     * is hidden, never unmounted, so a draft, the scroll, and a stream survive.
+     */
+    folded?: boolean;
     homePlaceholder?: string;
   }
 
   let {
     layoutMode = 'sidebar',
     alwaysOpen = false,
-    showClose = true,
+    folded = false,
     homePlaceholder = ''
   }: Props = $props();
+
+  // #925: folded by the user's intent or by the page's layout rule; Home never folds.
+  let chatHidden = $derived(!alwaysOpen && (folded || !$chatSidebarOpen));
+
+  /** Sets or removes the `inert` attribute itself, so every engine (and jsdom) sees the attribute, not only a property. */
+  function inertWhen(node: HTMLElement, on: boolean) {
+    const apply = (value: boolean) => (value ? node.setAttribute('inert', '') : node.removeAttribute('inert'));
+    apply(on);
+    return { update: apply };
+  }
 
   // All messages across all threads (not filtered)
   let allMessages: ChatMessage[] = $state([]);
@@ -1551,10 +1566,6 @@
     }
   }
 
-  function closeSidebar() {
-    $chatSidebarOpen = false;
-  }
-
   function parseNaturalDate(dateText: string): string | undefined {
     const today = new Date();
     const tomorrow = new Date(today);
@@ -1611,8 +1622,9 @@
 
 </script>
 
-{#if alwaysOpen || $chatSidebarOpen}
-  <div class="chat-sidebar layout-{layoutMode}">
+<!-- #925: folding hides the chat (hidden + inert: out of sight, the Tab order, and the
+     accessibility tree) and keeps ChatPanel mounted. Home (alwaysOpen) never folds. -->
+<div class="chat-sidebar layout-{layoutMode}" hidden={chatHidden} use:inertWhen={chatHidden}>
     <ChatPanel
       {messages}
       {isStreaming}
@@ -1625,8 +1637,6 @@
       readOnlyState={homeReadOnlyState}
       boundAgentNameProp={homeBoundAgentName}
       agentsLoadedProp={homeAgentsLoaded}
-
-      onClose={showClose && !alwaysOpen ? closeSidebar : undefined}
       {memoryIndicator}
       {memoryToast}
       {memoryToastId}
@@ -1664,8 +1674,7 @@
       {isFreshSession}
       {jobAwareHint}
     />
-  </div>
-{/if}
+</div>
 
 <!-- Phase 2: Synthesis Review Dialog -->
 {#if showSynthesisReview && pendingSynthesis}
@@ -1740,6 +1749,10 @@
 {/if}
 
 <style>
+  .chat-sidebar[hidden] {
+    display: none;
+  }
+
   .chat-sidebar {
     display: flex;
     flex-direction: column;
