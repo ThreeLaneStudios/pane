@@ -4561,3 +4561,128 @@ for (const side of SIDES) {
     await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
   });
 }
+
+/** The layout boxes (not the painted ones: a transform does not change them) of the Desk's three boxes. */
+async function deskBoxes925(page: Pg) {
+  return page.evaluate(() => {
+    const box = (el: HTMLElement | null) => el && ({
+      offsetLeft: el.offsetLeft, offsetTop: el.offsetTop, offsetWidth: el.offsetWidth, offsetHeight: el.offsetHeight,
+      clientWidth: el.clientWidth, clientHeight: el.clientHeight, scrollLeft: el.scrollLeft,
+    });
+    const main = document.querySelector('.main-content') as HTMLElement | null;
+    const b = main?.getBoundingClientRect();
+    return {
+      main: box(main), frame: box(document.querySelector('[data-testid="desk-frame"]')),
+      body: box(document.querySelector('[data-testid="desk-frame-body"]')),
+      mainRect: b ? { left: b.left, right: b.right, top: b.top, bottom: b.bottom } : null,
+      chatRight: document.querySelector('.app > .chat-panel')?.getBoundingClientRect().right ?? null,
+      appRight: (document.querySelector('.app') as HTMLElement).getBoundingClientRect().right,
+    };
+  });
+}
+
+for (const side of SIDES) {
+  test(`#925 B14 the Desk's box does not change while it opens or closes (chat ${side}): its layout boxes are the same held at the start, the half, and the end, while the chat still glides`, async ({ page }) => {
+    await startAtHome925(page, side);
+    // The reference: the settled Desk, with reduced motion (no motion at all).
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await go925(page, 'board');
+    await settled925(page, 'open');
+    const ref = await deskBoxes925(page);
+    const refChat = (await snap925(page)).chat!.width;
+    await go925(page, 'home');
+    await settled925(page, 'closed');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+
+    await go925(page, 'board', { hold: true });
+    const widths: number[] = [];
+    for (const frac of [0, 0.5, 1]) {
+      await seek925(page, frac);
+      const b = await deskBoxes925(page);
+      const label = `opening at ${frac}`;
+      expect(b.main, `${label}: .main-content`).toEqual(ref.main);
+      expect(b.frame, `${label}: .desk-frame`).toEqual(ref.frame);
+      expect(b.body, `${label}: .desk-frame__body`).toEqual(ref.body);
+      expect(b.mainRect, `${label}: .main-content rectangle`).toEqual(ref.mainRect);
+      if (side === 'right') expect(b.chatRight, `${label}: the chat stays on the window's edge`).toBeCloseTo(b.appRight, 0);
+      widths.push((await snap925(page)).chat!.width);
+    }
+    expect(widths[0], 'the chat starts at Home\'s width').toBeGreaterThan(refChat + 1);
+    expect(widths[2], 'and ends at its place').toBeCloseTo(refChat, 0);
+    expect(widths[1], 'and is between them at the half').toBeLessThan(widths[0]);
+    expect(widths[1]).toBeGreaterThan(widths[2]);
+    await release925(page);
+    await settled925(page, 'open');
+    expect(await deskBoxes925(page), 'once it has ended the Desk is back in the flow in the same boxes').toMatchObject({ main: ref.main, frame: ref.frame, mainRect: ref.mainRect });
+
+    // Closing: the boxes it had when the project was open are its boxes throughout.
+    await go925(page, 'home', { hold: true });
+    await seek925(page, 0);
+    const start = await deskBoxes925(page);
+    expect(start.main, 'at the start of the closing the Desk is where it was').toEqual(ref.main);
+    const cw: number[] = [];
+    for (const frac of [0, 0.5, 1]) {
+      await seek925(page, frac);
+      const b = await deskBoxes925(page);
+      expect(b.main, `closing at ${frac}: .main-content`).toEqual(start.main);
+      expect(b.frame, `closing at ${frac}: .desk-frame`).toEqual(start.frame);
+      expect(b.body, `closing at ${frac}: .desk-frame__body`).toEqual(start.body);
+      expect(b.mainRect, `closing at ${frac}: .main-content rectangle`).toEqual(start.mainRect);
+      if (side === 'right') expect(b.chatRight, `closing at ${frac}: the chat stays on the window's edge`).toBeCloseTo(b.appRight, 0);
+      cw.push((await snap925(page)).chat!.width);
+    }
+    expect(cw[0], 'the chat starts at its place').toBeCloseTo(refChat, 0);
+    expect(cw[2], 'and ends at Home\'s width').toBeGreaterThan(cw[0] + 1);
+    await release925(page);
+    await settled925(page, 'closed');
+  });
+}
+
+test('#925 B15 a routed checklist row opened from Home: the row is in view and nothing was scrolled sideways', async ({ page }) => {
+  const rows = boardRows(['Ads', 'Launch']);
+  await page.setViewportSize({ width: 1400, height: 700 });
+  await setupHomeView(page, { projects: rows.all });
+  await page.evaluate(async (data) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = new Date().toISOString();
+    const meta = {
+      id: data.noteId, slug: data.noteId, title: 'Launch checklist', project_id: data.projectId, folder_id: 'fld_0',
+      note_type: null, status: 'todo', task_status: 'todo', priority: 'medium', task_priority: 'medium',
+      tags: [], created_at: stamp, updated_at: stamp,
+    };
+    const items = Array.from({ length: 60 }, (_, i) => ({
+      id: `sub_${i}`, note_id: data.noteId, text: `Item ${i}`, done: false, sort_order: i, due_date: null, created_at: stamp, updated_at: stamp,
+    }));
+    const notif = {
+      id: 'notif_1', type: 'reminder', title: 'Item 55 is due', body: 'Due today', source: 'system', read: 0,
+      created_at: '2026-12-18 12:00:00', target_kind: 'subtask', target_id: data.target,
+    };
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_note' && args?.noteId === data.noteId) return { meta, content: '<div data-component="checklist"></div>' };
+      if (cmd === 'get_note_raw' && args?.noteId === data.noteId) return { meta, content: '' };
+      if (cmd === 'get_folders') return data.folders;
+      if (cmd === 'get_notifications') return [notif];
+      if (cmd === 'get_unread_notification_count') return 1;
+      if (cmd === 'get_subtask_parent_note_id') return data.noteId;
+      if (cmd === 'get_subtasks_for_note' && args?.noteId === data.noteId) return items;
+      return inner(cmd, args);
+    };
+  }, { projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID, folders: rows.folders, target: 'sub_55' });
+  await page.hover('.sidebar');
+  await page.locator('button[title="Notifications"]').click();
+  await page.locator('.nt-row').first().click();
+  const row = page.locator('.nb-row', { hasText: 'Item 55' });
+  await expect(row).toHaveClass(/is-routed/);
+  const view = await row.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom, vh: window.innerHeight };
+  });
+  expect(view.top, 'the row top is on screen').toBeGreaterThanOrEqual(0);
+  expect(view.bottom, 'the row bottom is on screen').toBeLessThanOrEqual(view.vh);
+  await expect(page.locator('.app')).toHaveAttribute('data-desk', 'open');
+  const boxes = await deskBoxes925(page);
+  expect(boxes.main!.scrollLeft, '.main-content was not scrolled sideways').toBe(0);
+  expect(boxes.frame!.scrollLeft, '.desk-frame was not scrolled sideways').toBe(0);
+  expect(boxes.body!.scrollLeft, '.desk-frame__body was not scrolled sideways').toBe(0);
+});

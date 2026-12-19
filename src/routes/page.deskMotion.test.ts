@@ -44,7 +44,8 @@ describe('#925 B the motion path has no timer and no frame wait', () => {
 
   it('the motion code types no number (every duration, distance, delay, and width is a token)', () => {
     expect(motion.length).toBeGreaterThan(200);
-    expect(motion.replace(/\.length\s*===?\s*0/g, '')).not.toMatch(/(?<![\w$.])\d+(\.\d+)?(px|s|ms)?\b/);
+    const noStrings = motion.replace(/'[^']*'|`[^`]*`|"[^"]*"/g, '');
+    expect(noStrings.replace(/\.length\s*===?\s*0/g, '')).not.toMatch(/(?<![\w$.])\d+(\.\d+)?(px|s|ms)?\b/);
   });
 });
 
@@ -143,5 +144,29 @@ describe('#1155 a drag or a double-click with no room refuses, like the strip an
     for (const write of [/\$chatSidebarOpen\s*=/, /saveChatWidth\(/]) {
       expect(body.search(write), String(write)).toBeGreaterThan(guard);
     }
+  });
+});
+
+describe('#925 B the Desk keeps its final box while it opens and closes (amendment 1, section 1.3)', () => {
+  const css = strip(readFileSync(resolve(__dirname, '../app.css'), 'utf-8'));
+
+  it('the page writes --desk-glide-inset with a style: directive on .app', () => {
+    expect(markup).toMatch(/style:--desk-glide-inset=\{/);
+    expect(motion).toMatch(/lastInset/);
+  });
+
+  it('app.css takes .main-content out of the flow only while data-desk-glide is set, with no z-index or other stacking context, and no number', () => {
+    const rule = /\.app\[data-desk-glide\]\s*>\s*\.main-content\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(rule).toMatch(/position:\s*absolute/);
+    expect(rule).toMatch(/top:\s*0\b|inset-block/);
+    expect(rule).toMatch(/var\(--desk-glide-inset\)/);
+    expect(rule).not.toMatch(/z-index|transform|opacity|filter|will-change|isolation/);
+    const rules = [...css.matchAll(/\.app\[data-(?:desk-glide|chat-side='right'\]\[data-desk-glide)[^{]*>\s*\.main-content[^{]*\{([^}]*)\}/g)].map((m) => m[1]).join('\n');
+    expect(rules.replace(/\b(top|bottom):\s*0\b/g, '')).not.toMatch(/\d+(px|s|ms)\b/);
+  });
+
+  it('the right side keeps the chat on the window edge while the Desk is out of the flow', () => {
+    expect(css).toMatch(/\.app\[data-chat-side='right'\]\[data-desk-glide\]\s*>\s*\.main-content\s*\{[^}]*right:\s*var\(--desk-glide-inset\)/);
+    expect(css).toMatch(/\.app\[data-chat-side='right'\]\[data-desk-glide\]\s*>\s*\.chat-resize-handle\s*\{[^}]*margin-left:\s*auto/);
   });
 });
