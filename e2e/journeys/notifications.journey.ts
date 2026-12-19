@@ -151,11 +151,11 @@ const steps: JourneyStep[] = [
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('[data-testid="note-title-input"]')).toBe(true);
       expect(await tauriPage.inputValue('[data-testid="note-title-input"]')).toBe(SEEDED_TASK_TITLE);
-      // #917: the note fills the Desk. The board is gone and the note's Board
-      // button is there (a class selector: it is the one Board button on the
-      // note view, and a text match would hit the first "Board" in DOM order).
+      // #917: the note fills the Desk. The board is gone and the band's Board
+      // button is there (a test id: it is the one Board button on the Desk, and
+      // a text match would hit the first "Board" in DOM order).
       expect(await tauriPage.isVisible('[data-testid="kanban-board"]')).toBe(false);
-      expect(await tauriPage.isVisible('.desk-note__board')).toBe(true);
+      expect(await tauriPage.isVisible('[data-testid="desk-band-board"]')).toBe(true);
       // The seed's own real starting state — no due date set yet (Matt's
       // ruling 2: due_date is UNSET at seed time, never raw SQL).
       expect(await tauriPage.getByText('No due date', { exact: true }).isVisible()).toBe(true);

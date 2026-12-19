@@ -1,6 +1,5 @@
 import { test, expect } from '@playwright/test';
 import { setupHomeView } from './home-fixtures';
-import { HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD } from '../../src/lib/utils/newSheetButtonLayout';
 
 /**
  * #3190 C65 final — hover-expand is the wide state, overlaid.
@@ -969,42 +968,68 @@ async function openMenuBoard(
   await expect(page.locator('.pane-card').first()).toBeVisible();
 }
 
-/** Narrows the board so its header's content box is `contentWidth` wide (the width the header tiers key on). */
+/**
+ * #1139: the Desk's header band. One band in the frame, so the same measurements
+ * serve the board and a note. Every number is read from the page, none is typed.
+ * The band's hidden measuring row has no test id and no title, so a test id
+ * lookup can only find the real buttons.
+ */
+const BAND = '[data-testid="desk-band"]';
+
+/** Narrows the Desk frame so the band's content box is `contentWidth` wide (the width the narrow rule keys on). */
 async function setBoardContentWidth(page: import('@playwright/test').Page, contentWidth: number | null) {
   await page.evaluate((w) => {
-    const board = document.querySelector('[data-testid="kanban-board"]') as HTMLElement;
-    const header = board.querySelector('.kanban-header') as HTMLElement;
-    if (w === null) { board.style.width = ''; board.style.flex = ''; return; }
-    const cs = getComputedStyle(header);
-    const pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-    board.style.width = `${w + pad}px`;
-    board.style.flex = 'none';
+    const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement;
+    const band = frame.querySelector('[data-testid="desk-band"]') as HTMLElement;
+    if (w === null) { frame.style.width = ''; frame.style.flex = ''; return; }
+    const cs = getComputedStyle(band);
+    const content = () => band.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+    frame.style.flex = 'none';
+    frame.style.width = `${w + 200}px`;
+    // One correction for the frame's border and the band's padding, whatever they are.
+    frame.style.width = `${w + 200 + (w - content())}px`;
   }, contentWidth);
 }
 
 async function headerBoxes(page: import('@playwright/test').Page) {
-  return page.locator('.kanban-header').evaluate((header) => {
+  return page.locator(BAND).evaluate((header) => {
     const r = (el: Element | null) => {
       if (!el) return null;
       const b = el.getBoundingClientRect();
       return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
     };
-    const actions = header.querySelector('.kanban-actions')!;
+    const byId = (id: string) => header.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+    const actions = header.querySelector('.desk-band__actions')!;
     const cs = getComputedStyle(header);
     const h2 = header.querySelector('h2') as HTMLElement;
+    const settings = byId('desk-band-settings');
+    const cutButtons = Array.from(actions.querySelectorAll<HTMLElement>('button')).filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.dataset.testid);
     return {
       header: r(header)!,
       padLeft: parseFloat(cs.paddingLeft) || 0,
       padRight: parseFloat(cs.paddingRight) || 0,
-      name: r(h2)!,
-      nameCut: h2.scrollWidth > h2.clientWidth + 1,
-      nameOverflow: getComputedStyle(h2).textOverflow,
-      gear: r(header.querySelector('button[title="Project settings"]'))!,
-      newNote: r(header.querySelector('.add-task-btn'))!,
-      newSheet: r(header.querySelector('.add-sheet-btn')),
-      caret: r(header.querySelector('.sheet-caret-btn')),
-      lastIsGear: actions.lastElementChild === header.querySelector('button[title="Project settings"]'),
-      mode: header.querySelector('.sheet-caret-btn') ? 'menu' : (header.querySelector('.add-sheet-btn--icon-only') ? 'icon' : 'full'),
+      name: r(h2),
+      nameCut: h2 ? h2.scrollWidth > h2.clientWidth + 1 : false,
+      nameOverflow: h2 ? getComputedStyle(h2).textOverflow : '',
+      gear: r(settings),
+      gearText: settings ? settings.innerText.trim() : null,
+      gearHasSvg: !!settings?.querySelector('svg'),
+      gearTitle: settings?.getAttribute('title') ?? null,
+      gearAria: settings?.getAttribute('aria-label') ?? null,
+      newSheetSvg: byId('desk-band-new-sheet')?.querySelector('svg')?.innerHTML ?? null,
+      newNoteSvg: byId('desk-band-new-note')?.querySelector('svg')?.innerHTML ?? null,
+      newSheetGlyph: byId('desk-band-new-sheet')?.querySelector('svg')?.getAttribute('data-icon') ?? null,
+      newNoteGlyph: byId('desk-band-new-note')?.querySelector('svg')?.getAttribute('data-icon') ?? null,
+      newNote: r(byId('desk-band-new-note')),
+      newSheet: r(byId('desk-band-new-sheet')),
+      board: r(byId('desk-band-board')),
+      caret: r(byId('desk-band-caret')),
+      cutButtons,
+      lastIsGear: !!settings && actions.lastElementChild === settings,
+      newSheetIcon: !!byId('desk-band-new-sheet')?.classList.contains('desk-btn--icon'),
+      newNoteIcon: !!byId('desk-band-new-note')?.classList.contains('desk-btn--icon'),
+      boardIcon: !!byId('desk-band-board')?.classList.contains('desk-btn--icon'),
+      mode: byId('desk-band-caret') ? 'menu' : (byId('desk-band-new-sheet')?.classList.contains('desk-btn--icon') ? 'icon' : 'full'),
     };
   });
 }
@@ -1013,57 +1038,101 @@ type HeaderBoxes = Awaited<ReturnType<typeof headerBoxes>>;
 const overlaps = (a: { left: number; right: number; top: number; bottom: number }, b: { left: number; right: number; top: number; bottom: number }, eps = 0.5) =>
   a.left < b.right - eps && b.left < a.right - eps && a.top < b.bottom - eps && b.top < a.bottom - eps;
 
-/** What must hold at any width: inside the header, nothing overlaps, the gear is 32 by 32 and last. */
+/** What must hold at any width: inside the band, nothing overlaps or is cut, "Project settings" keeps its words and is last. */
 function gearHeaderProblems(b: HeaderBoxes): string[] {
   const EPS = 0.5;
   const problems: string[] = [];
-  const parts: Array<[string, { left: number; right: number; top: number; bottom: number; width: number; height: number } | null]> = [
-    ['name', b.name], ['gear', b.gear], ['New Note', b.newNote], ['New Sheet', b.newSheet], ['caret', b.caret],
+  type Box = { left: number; right: number; top: number; bottom: number; width: number; height: number };
+  const parts: Array<[string, Box | null]> = [
+    ['name', b.name], ['Project settings', b.gear], ['New Note', b.newNote], ['New Sheet', b.newSheet], ['Board', b.board], ['caret', b.caret],
   ];
   for (const [label, box] of parts) {
     if (!box) continue;
     if (box.width <= 0) problems.push(`${label} has no width`);
-    if (box.left < b.header.left + b.padLeft - EPS) problems.push(`${label} starts left of the header's padding`);
-    if (box.right > b.header.right - b.padRight + EPS) problems.push(`${label} ends right of the header's padding (${box.right.toFixed(1)} > ${(b.header.right - b.padRight).toFixed(1)})`);
+    if (box.left < b.header.left + b.padLeft - EPS) problems.push(`${label} starts left of the band's padding`);
+    if (box.right > b.header.right - b.padRight + EPS) problems.push(`${label} ends right of the band's padding (${box.right.toFixed(1)} > ${(b.header.right - b.padRight).toFixed(1)})`);
   }
-  const present = parts.filter(([, box]) => box) as Array<[string, NonNullable<(typeof parts)[number][1]>]>;
+  const present = parts.filter(([, box]) => box) as Array<[string, Box]>;
   for (let i = 0; i < present.length; i++) {
     for (let j = i + 1; j < present.length; j++) {
       if (overlaps(present[i][1], present[j][1])) problems.push(`${present[i][0]} overlaps ${present[j][0]}`);
     }
   }
-  if (Math.abs(b.gear.width - 32) > EPS || Math.abs(b.gear.height - 32) > EPS) problems.push(`gear is ${b.gear.width} by ${b.gear.height}, not 32 by 32`);
-  if (!b.lastIsGear) problems.push('the gear is not the last child of the actions');
+  if (!b.gear) return [...problems, 'there is no Project settings button'];
+  if (!['Project settings', 'Settings'].includes(b.gearText ?? '') || b.gearHasSvg) problems.push(`Project settings lost its words ("${b.gearText}", svg ${b.gearHasSvg})`);
+  if (b.gearTitle !== 'Project settings' || b.gearAria !== 'Project settings') problems.push(`Project settings lost its title or accessible name ("${b.gearTitle}", "${b.gearAria}")`);
+  // Matt, Dec 19: "Settings" comes before either create button loses its label.
+  if (b.gearText === 'Project settings' && (b.newSheetIcon || b.newNoteIcon || b.caret)) problems.push('a create button lost its label while the settings button still read "Project settings"');
+  if (!b.lastIsGear) problems.push('Project settings is not the last button');
+  if (b.cutButtons.length) problems.push(`cut buttons: ${b.cutButtons.join(', ')}`);
+  if (b.newNote && Math.abs(b.gear.height - b.newNote.height) > EPS) problems.push(`Project settings is ${b.gear.height} tall, New Note ${b.newNote.height}`);
   return problems;
 }
 
 for (const width of [700, 800, 1000, 1400]) {
-  test(`#913 the gear, New Note, and the project name stay inside the header and never overlap (${width}px, a 60-character name)`, async ({ page }) => {
+  test(`#913 Project settings, New Note, and the project name stay inside the band and never overlap (${width}px, a 60-character name)`, async ({ page }) => {
     expect(GEAR_LONG_NAME).toHaveLength(60);
     await openMenuBoard(page, { width, height: 900 }, { projectName: GEAR_LONG_NAME });
     let b = await headerBoxes(page);
     await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: `settled at ${width}` }).toEqual([]);
-    console.log(`#913 header at ${width}: mode ${b.mode}, header ${b.header.width.toFixed(1)} wide, name ${b.name.width.toFixed(1)}${b.nameCut ? ' (cut)' : ''}, New Note ${b.newNote.left.toFixed(1)} to ${b.newNote.right.toFixed(1)}, gear ${b.gear.left.toFixed(1)} to ${b.gear.right.toFixed(1)} x ${b.gear.width} by ${b.gear.height}`);
+    console.log(`#913 band at ${width}: mode ${b.mode}, band ${b.header.width.toFixed(1)} wide, name ${b.name!.width.toFixed(1)}${b.nameCut ? ' (cut)' : ''}, New Note ${b.newNote!.left.toFixed(1)} to ${b.newNote!.right.toFixed(1)}, Project settings ${b.gear!.left.toFixed(1)} to ${b.gear!.right.toFixed(1)}`);
   });
 }
 
-test('#913 the gear is visible and clickable on both sides of each tier edge (899 and 900, 719 and 720)', async ({ page }) => {
-  // Wide enough that narrowing the board by CSS is what decides the header's width.
+test('#913 stepping the band down: Project settings is visible, whole, and clickable at every step, and the buttons only step in the one order', async ({ page }) => {
   await openMenuBoard(page, { width: 1600, height: 900 });
-  const expectedMode = (w: number) => (w >= HEADER_WIDE_THRESHOLD ? 'full' : w >= HEADER_NARROW_THRESHOLD ? 'icon' : 'menu');
-  const edges = [HEADER_WIDE_THRESHOLD - 1, HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD - 1, HEADER_NARROW_THRESHOLD];
+  const order = ['full', 'icon', 'menu'];
+  let last = -1;
   const report: string[] = [];
-  for (const w of edges) {
+  for (const w of [1400, 1000, 800, 650, 520, 440]) {
     await setBoardContentWidth(page, w);
     let b = await headerBoxes(page);
-    await expect.poll(async () => { b = await headerBoxes(page); return b.mode; }, { message: `mode at ${w}` }).toBe(expectedMode(w));
     await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: `settled at ${w}` }).toEqual([]);
-    const gear = page.locator('.kanban-header button[title="Project settings"]');
+    const at = order.indexOf(b.mode);
+    expect(at, `the buttons never step back up as the band narrows (content ${w}: ${b.mode})`).toBeGreaterThanOrEqual(last);
+    last = at;
+    const gear = page.locator(`${BAND} [data-testid="desk-band-settings"]`);
     await expect(gear).toBeVisible();
     await gear.click({ trial: true });
-    report.push(`content ${w}: mode ${b.mode}, gear ${b.gear.left.toFixed(1)} to ${b.gear.right.toFixed(1)}`);
+    report.push(`content ${w}: mode ${b.mode}, Project settings ${b.gear!.left.toFixed(1)} to ${b.gear!.right.toFixed(1)}`);
   }
-  console.log('#913 tier edges:\n' + report.join('\n'));
+  console.log('#913 steps:\n' + report.join('\n'));
+});
+
+/** Narrows the Desk step by step until `reached` holds; returns the boxes there. */
+async function narrowUntil(page: import('@playwright/test').Page, reached: (b: HeaderBoxes) => boolean): Promise<HeaderBoxes | null> {
+  // Fine steps: the window between two band steps is only tens of pixels wide.
+  for (let w = 1400; w >= 300; w -= 10) {
+    await setBoardContentWidth(page, w);
+    let b = await headerBoxes(page);
+    await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: `settled at ${w}` }).toEqual([]);
+    if (reached(b)) return b;
+  }
+  return null;
+}
+
+test('#1139 (Dec 19) the first step down is "Settings": both create buttons still have their words, and the settings button keeps the name "Project settings"', async ({ page }) => {
+  await openMenuBoard(page, { width: 1600, height: 900 }, { projectName: GEAR_LONG_NAME });
+  const b = await narrowUntil(page, (x) => x.gearText === 'Settings');
+  expect(b, 'the band reaches the "Settings" step').not.toBeNull();
+  expect(b!.gearText).toBe('Settings');
+  expect(b!.newSheetIcon, 'New Sheet still has its words').toBe(false);
+  expect(b!.newNoteIcon, 'New Note still has its words').toBe(false);
+  expect(b!.gearTitle).toBe('Project settings');
+  expect(b!.gearAria).toBe('Project settings');
+  await expect(page.getByRole('button', { name: 'Project settings' })).toHaveCount(1);
+});
+
+test('#1139 (Dec 19) where both create buttons are icons, New Sheet shows the sheet grid and New Note shows the plus: they are not the same picture', async ({ page }) => {
+  await openMenuBoard(page, { width: 1600, height: 900 }, { projectName: GEAR_LONG_NAME });
+  const b = await narrowUntil(page, (x) => x.newSheetIcon && x.newNoteIcon);
+  expect(b, 'the band reaches a width where both create buttons are icons').not.toBeNull();
+  expect(b!.caret, 'New Sheet is still its own button here').toBeNull();
+  expect(b!.newSheetGlyph).toBe('grid');
+  expect(b!.newNoteGlyph).toBe('plus');
+  expect(b!.newSheetSvg).not.toBeNull();
+  expect(b!.newSheetSvg).not.toBe(b!.newNoteSvg);
+  expect(b!.gearText).toBe('Settings');
 });
 
 test('#913 a long project name is cut with an ellipsis inside its row', async ({ page }) => {
@@ -1073,8 +1142,8 @@ test('#913 a long project name is cut with an ellipsis inside its row', async ({
   await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: 'settled at 560' }).toEqual([]);
   expect(b.nameCut, 'the 60-character name is cut at 560').toBe(true);
   expect(b.nameOverflow).toBe('ellipsis');
-  expect(b.name.right, 'the name ends before the first action').toBeLessThanOrEqual(Math.min(b.newNote.left, b.newSheet?.left ?? Infinity, b.caret?.left ?? Infinity) + 0.5);
-  console.log(`#913 name at 560: ${b.name.width.toFixed(1)} wide, cut ${b.nameCut}, ${b.nameOverflow}`);
+  expect(b.name!.right, 'the name ends before the first action').toBeLessThanOrEqual(Math.min(b.newNote!.left, b.newSheet?.left ?? Infinity, b.caret?.left ?? Infinity) + 0.5);
+  console.log(`#913 name at 560: ${b.name!.width.toFixed(1)} wide, cut ${b.nameCut}, ${b.nameOverflow}`);
 });
 
 /**
@@ -1101,14 +1170,14 @@ async function sidebarDotSize(page: import('@playwright/test').Page) {
 }
 
 async function dotBoxes(page: import('@playwright/test').Page) {
-  return page.locator('.kanban-header').evaluate((header) => {
+  return page.locator(BAND).evaluate((header) => {
     const rect = (el: Element | null) => {
       if (!el) return null;
       const b = el.getBoundingClientRect();
       return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height, cy: (b.top + b.bottom) / 2 };
     };
-    const left = header.querySelector('.header-left')!;
-    const dot = header.querySelector('.board-category-dot') as HTMLElement | null;
+    const left = header.querySelector('.desk-band__left')!;
+    const dot = header.querySelector('.desk-band__left .desk-band__dot') as HTMLElement | null;
     const h2 = header.querySelector('h2') as HTMLElement;
     const probe = document.createElement('span');
     probe.style.background = 'var(--fg-4)';
@@ -1131,7 +1200,7 @@ async function dotBoxes(page: import('@playwright/test').Page) {
       name: rect(h2)!,
       nameCut: h2.scrollWidth > h2.clientWidth + 1,
       nameOverflow: getComputedStyle(h2).textOverflow,
-      actions: rect(header.querySelector('.kanban-actions'))!,
+      actions: rect(header.querySelector('.desk-band__actions'))!,
     };
   });
 }
@@ -1144,7 +1213,7 @@ function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: nu
   if (b.backBtns !== 0) problems.push(`${b.backBtns} .back-btn left in the header`);
   if (b.buttonsInLeft !== 0) problems.push(`${b.buttonsInLeft} button(s) inside .header-left`);
   const d = b.dot;
-  if (!d) return [...problems, 'there is no .board-category-dot'];
+  if (!d) return [...problems, 'there is no .desk-band__dot'];
   if (b.dotRole !== 'img' || b.dotVisibility !== 'visible') problems.push(`the dot is not drawn (role ${b.dotRole}, visibility ${b.dotVisibility})`);
   if (Math.abs(d.left - (b.header.left + b.padLeft)) > EPS) problems.push(`the dot starts at ${d.left.toFixed(1)}, not the header's padding edge ${(b.header.left + b.padLeft).toFixed(1)}`);
   if (Math.abs(b.name.left - (d.right + b.gap)) > EPS) problems.push(`the name starts at ${b.name.left.toFixed(1)}, not the dot's right edge plus the gap ${(d.right + b.gap).toFixed(1)}`);
@@ -1153,8 +1222,7 @@ function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: nu
   if (Math.abs(d.width - menuDot.width) > EPS || Math.abs(d.height - menuDot.height) > EPS) problems.push(`the dot is ${d.width} by ${d.height}, the left menu's dot is ${menuDot.width} by ${menuDot.height}`);
   if (d.left < b.header.left - EPS || d.right > b.header.right + EPS) problems.push('the dot is cut by the header');
   if (Math.abs(d.cy - b.name.cy) > 1) problems.push(`the dot centre ${d.cy.toFixed(1)} and the name centre ${b.name.cy.toFixed(1)} differ`);
-  // The board's own (max-width: 768px) rule stacks the header: the actions sit on a second row.
-  // Measured, not assumed: the actions share the name's row only when they start above its bottom.
+  // The band is one row at every width. Measured, not assumed: the actions share the name's row when they start above its bottom.
   const sameRow = b.actions.top < b.name.bottom - EPS;
   if (sameRow && Math.abs(d.cy - b.actions.cy) > 1) problems.push(`the dot centre ${d.cy.toFixed(1)} and the actions centre ${b.actions.cy.toFixed(1)} differ`);
   if (sameRow && Math.abs(b.name.cy - b.actions.cy) > 1) problems.push('the name and the actions do not share a centre');
@@ -1178,10 +1246,10 @@ for (const width of [700, 800, 1000, 1400]) {
   });
 }
 
-test('#1121 the dot keeps its place and size at each header tier edge (899 and 900, 719 and 720)', async ({ page }) => {
+test('#1121 the dot keeps its place and size at each step of the narrow rule', async ({ page }) => {
   await openMenuBoard(page, { width: 1600, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
   const menuDot = await sidebarDotSize(page);
-  for (const w of [HEADER_WIDE_THRESHOLD - 1, HEADER_WIDE_THRESHOLD, HEADER_NARROW_THRESHOLD - 1, HEADER_NARROW_THRESHOLD]) {
+  for (const w of [1400, 900, 720, 600, 480]) {
     await setBoardContentWidth(page, w);
     let b = await dotBoxes(page);
     await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB, menuDot); }, { message: `settled at ${w}` }).toEqual([]);
@@ -1434,9 +1502,10 @@ test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with th
 // 900 is the window's minimum width (tauri.conf.json) and the first width at which the chat is a
 // z-index 1001 panel. Below 900 the page closes the chat and its rule is a z-index 100 slide-over
 // that the app cannot open (`deriveResponsiveState`), so 800 is not a state a user can reach.
+// The tab used is a short, second folder name (not the default folder, whose delete is off): with the frame's own gap and border the Desk is a little narrower at 900 with the chat open, and a longer name sits under More there.
 for (const width of [900, 1000, 1400]) {
   test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px)`, async ({ page }) => {
-    await openFolderBoard(page, width, MANY_FOLDERS);
+    await openFolderBoard(page, width, ['Ads', 'Art', ...MANY_FOLDERS.slice(1)]);
     await page.evaluate(() => {
       const w = window as any;
       const inner = w.__TAURI_INTERNALS__.invoke;
@@ -1457,7 +1526,7 @@ for (const width of [900, 1000, 1400]) {
     };
 
     // The tab menu, opened with its pointer over the chat panel.
-    const menu = await openTabMenuAt(page, 'Content', chatCentre.x, chatCentre.y);
+    const menu = await openTabMenuAt(page, 'Art', chatCentre.x, chatCentre.y);
     const menuBox = await boxOf(menu);
     expect(overChat(menuBox), `the tab menu's centre is inside the chat's box (${JSON.stringify(menuBox)} vs ${JSON.stringify(chat)})`).toBe(true);
     expect(await topmost(menu), 'the tab menu is the topmost thing at its own centre').toBe(true);
@@ -1472,11 +1541,11 @@ for (const width of [900, 1000, 1400]) {
     await expect(rename).toHaveCount(0);
 
     // The delete confirm over the chat.
-    const menu2 = await openTabMenuAt(page, 'Content', chatCentre.x, chatCentre.y);
+    const menu2 = await openTabMenuAt(page, 'Art', chatCentre.x, chatCentre.y);
     await menu2.getByRole('menuitem', { name: 'Delete Folder' }).click();
-    const confirm = page.getByText('Delete "Content"?');
+    const confirm = page.getByText('Delete "Art"?');
     await expect(confirm).toBeVisible();
-    const confirmBox = page.locator('.confirm-dialog, [role="alertdialog"], [role="dialog"]').filter({ hasText: 'Delete "Content"?' }).first();
+    const confirmBox = page.locator('.confirm-dialog, [role="alertdialog"], [role="dialog"]').filter({ hasText: 'Delete "Art"?' }).first();
     expect(await topmost(confirmBox), 'the delete confirm is the topmost thing at its own centre').toBe(true);
     expect(await page.evaluate((pt) => !!document.elementFromPoint(pt.x, pt.y)?.closest('.confirm-overlay'), chatCentre), 'the confirm\'s overlay covers the chat').toBe(true);
     await page.getByRole('button', { name: 'Cancel' }).click();
@@ -1567,87 +1636,40 @@ async function openDeskNote(
     const nav = await load('/src/lib/services/navigation.ts');
     await nav.navigateTo({ view: 'note_editor', projectId: data.projectId, noteId: data.noteId });
   }, { projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID, folders: rows.folders, noteType: opts.noteType ?? null });
-  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   const chat = page.locator('.app > .chat-panel');
   await expect(chat).toBeVisible();
   return (await chat.boundingBox())!;
 }
 
 /** Narrows the note's box so its header's content box is `contentWidth` wide. */
-async function setDeskNoteContentWidth(page: import('@playwright/test').Page, contentWidth: number | null) {
-  await page.evaluate((w) => {
-    const note = document.querySelector('[data-testid="desk-note"]') as HTMLElement;
-    const header = note.querySelector('.desk-note__header') as HTMLElement;
-    if (w === null) { note.style.width = ''; return; }
-    const cs = getComputedStyle(header);
-    const pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-    note.style.width = `${w + pad}px`;
-  }, contentWidth);
-}
-
-async function deskHeaderBoxes(page: import('@playwright/test').Page) {
-  return page.locator('.desk-note__header').evaluate((header) => {
-    const r = (el: Element | null) => {
-      if (!el) return null;
-      const b = el.getBoundingClientRect();
-      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
-    };
-    const cs = getComputedStyle(header);
-    const project = header.querySelector('.desk-note__project') as HTMLElement;
-    return {
-      header: r(header)!,
-      padLeft: parseFloat(cs.paddingLeft) || 0,
-      padRight: parseFloat(cs.paddingRight) || 0,
-      names: r(header.querySelector('.desk-note__names'))!,
-      project: r(project)!,
-      folder: r(header.querySelector('.desk-note__folder')),
-      board: r(header.querySelector('.desk-note__board'))!,
-      boardText: (header.querySelector('.desk-note__board') as HTMLElement).innerText.trim(),
-      boardCut: (() => { const b = header.querySelector('.desk-note__board') as HTMLElement; return b.scrollWidth > b.clientWidth + 1; })(),
-      projectCut: project.scrollWidth > project.clientWidth + 1,
-      projectOverflow: getComputedStyle(project).textOverflow,
-    };
-  });
-}
-type DeskHeaderBoxes = Awaited<ReturnType<typeof deskHeaderBoxes>>;
-
-function deskHeaderProblems(b: DeskHeaderBoxes): string[] {
-  const p: string[] = [];
-  const eps = 0.5;
-  if (b.board.left < b.header.left + b.padLeft - eps || b.board.right > b.header.right - b.padRight + eps) p.push('Board is outside the header');
-  if (b.board.top < b.header.top - eps || b.board.bottom > b.header.bottom + eps) p.push('Board is taller than the header');
-  if (overlaps(b.names, b.board)) p.push('the names overlap Board');
-  if (b.names.left < b.header.left + b.padLeft - eps) p.push('the names start outside the header');
-  if (b.boardText !== 'Board' || b.boardCut) p.push(`Board is not whole ("${b.boardText}")`);
+function deskHeaderProblems(b: HeaderBoxes): string[] {
+  const p = gearHeaderProblems(b);
+  if (!b.board) p.push('there is no Board button on a note');
   return p;
 }
 
-test('#916 the header at the window minimum (900) with a wide saved chat: Board inside, no overlap, a 60-character name cut', async ({ page }) => {
-  const chat = await openDeskNote(page, { width: 900, height: 900 }, { projectName: DESK_LONG_NAME, chatWidth: 600 });
-  const b = await deskHeaderBoxes(page);
-  console.log(`#916 900 + chat ${chat.width.toFixed(0)}: header ${b.header.left.toFixed(0)}..${b.header.right.toFixed(0)}, names ${b.names.left.toFixed(0)}..${b.names.right.toFixed(0)}, Board ${b.board.left.toFixed(0)}..${b.board.right.toFixed(0)}, project cut ${b.projectCut}`);
-  expect(chat.width, 'the saved chat width is used').toBeGreaterThanOrEqual(600);
-  expect(deskHeaderProblems(b), JSON.stringify(b)).toEqual([]);
-  expect(b.header.right, 'the header ends before the chat').toBeLessThanOrEqual(chat.x + 0.5);
-  expect(b.projectCut, 'the 60-character name is cut').toBe(true);
-  expect(b.projectOverflow).toBe('ellipsis');
+test('#916 the band at the window minimum (900) with the chat at its default width: Board and every button inside, no overlap, a 60-character name cut', async ({ page }) => {
+  const chat = await openDeskNote(page, { width: 900, height: 900 }, { projectName: DESK_LONG_NAME, chatWidth: 420 });
+  let b = await headerBoxes(page);
+  await expect.poll(async () => { b = await headerBoxes(page); return deskHeaderProblems(b); }, { message: 'settled at 900 + chat' }).toEqual([]);
+  console.log(`#916 900 + chat ${chat.width.toFixed(0)}: band ${b.header.left.toFixed(0)}..${b.header.right.toFixed(0)}, name ${b.name!.left.toFixed(0)}..${b.name!.right.toFixed(0)}, Board ${b.board!.left.toFixed(0)}..${b.board!.right.toFixed(0)}, mode ${b.mode}, name cut ${b.nameCut}`);
+  expect(chat.width, 'the chat width is used').toBeGreaterThanOrEqual(420);
+  expect(b.header.right, 'the band ends before the chat').toBeLessThanOrEqual(chat.x + 0.5);
+  expect(b.nameCut, 'the 60-character name is cut').toBe(true);
+  expect(b.nameOverflow).toBe('ellipsis');
 });
 
-test('#916 the header as the note box narrows: Board stays whole and inside, the names give way, never a breakpoint', async ({ page }) => {
+test('#916 the band as the Desk narrows: every button stays whole and inside, the name gives way, in the one step order', async ({ page }) => {
   await openDeskNote(page, { width: 1400, height: 900 }, { projectName: DESK_LONG_NAME });
-  const full = await deskHeaderBoxes(page);
-  const boardWidth = full.board.width;
-  // From wide to the narrowest box that still holds Board and a sliver of name, in measured steps.
-  const steps = [900, 600, 400, 300, 220, Math.ceil(boardWidth + 40)];
-  for (const contentWidth of steps) {
-    await setDeskNoteContentWidth(page, contentWidth);
-    const b = await deskHeaderBoxes(page);
-    console.log(`#916 note box ${contentWidth}: names ${b.names.left.toFixed(0)}..${b.names.right.toFixed(0)}, Board ${b.board.left.toFixed(0)}..${b.board.right.toFixed(0)}, project cut ${b.projectCut}`);
-    expect(deskHeaderProblems(b), `${contentWidth}px: ${JSON.stringify(b)}`).toEqual([]);
-    expect(Math.abs(b.board.width - boardWidth), `${contentWidth}px: Board keeps its width`).toBeLessThanOrEqual(0.5);
-    if (b.projectCut) expect(b.projectOverflow, `${contentWidth}px: a cut name ends in an ellipsis`).toBe('ellipsis');
-    // Measured, not assumed: the name is cut exactly when its own text is wider than the room left.
-    if (contentWidth <= 400) expect(b.projectCut, `${contentWidth}px: the long name is cut`).toBe(true);
+  for (const contentWidth of [900, 700, 560, 460]) {
+    await setBoardContentWidth(page, contentWidth);
+    let b = await headerBoxes(page);
+    await expect.poll(async () => { b = await headerBoxes(page); return deskHeaderProblems(b); }, { message: `settled at ${contentWidth}` }).toEqual([]);
+    console.log(`#916 desk ${contentWidth}: name ${b.name!.left.toFixed(0)}..${b.name!.right.toFixed(0)}, Board ${b.board!.left.toFixed(0)}..${b.board!.right.toFixed(0)} (icon ${b.boardIcon}), New Sheet icon ${b.newSheetIcon}, mode ${b.mode}, name cut ${b.nameCut}`);
+    if (b.nameCut) expect(b.nameOverflow, `${contentWidth}px: a cut name ends in an ellipsis`).toBe('ellipsis');
+    // Board steps to an icon only after New Sheet has.
+    if (b.boardIcon) expect(b.newSheetIcon || b.mode === 'menu', `${contentWidth}px: Board is an icon only after New Sheet`).toBe(true);
   }
 });
 
@@ -1688,7 +1710,7 @@ async function topmostAtCentre(locator: import('@playwright/test').Locator) {
 
 for (const width of [900, 1400]) {
   test(`#916 the note's Folder, status, priority, and date menus, the save-as-template dialog, and the wiki-link list are topmost over the open chat (${width}px)`, async ({ page }) => {
-    await openDeskNote(page, { width, height: 900 }, { chatWidth: width === 900 ? 600 : 420 });
+    await openDeskNote(page, { width, height: 900 }, { chatWidth: 420 });
     const pills = '[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill';
     const cases: Array<{ name: string; trigger: string; popover: string }> = [
       { name: 'Folder picker', trigger: `${pills}.folder-pill`, popover: '.folder-picker-dropdown' },
@@ -1891,7 +1913,7 @@ async function boardScroll(page: Pg) {
       const content = c.querySelector<HTMLElement>('.column-content');
       if (content) cols[order[i]] = { top: content.scrollTop, max: content.scrollHeight - content.clientHeight };
     });
-    const canvas = document.querySelector('.canvas-content') as HTMLElement | null;
+    const canvas = document.querySelector('[data-testid="desk-frame-body"]') as HTMLElement | null;
     return {
       left: row.scrollLeft, top: row.scrollTop, maxLeft: row.scrollWidth - row.clientWidth,
       cols, canvasRoom: canvas ? canvas.scrollHeight - canvas.clientHeight : null,
@@ -1968,9 +1990,9 @@ test('#915 card round trip: leaving by a card click and coming back with Board r
   await openScrollBoard(page, 900);
   const before = await scrollTheBoard(page);
   await clickAVisibleCard(page);
-  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   await expect(page.locator('[data-testid="kanban-board"]')).toHaveCount(0);
-  await page.locator('[data-testid="desk-note"] .desk-note__board').click();
+  await page.locator('[data-testid="desk-band-board"]').click();
   await expectBoardAt(page, before, 'card trip');
 });
 
@@ -1991,7 +2013,7 @@ test('#1123 gear round trip: the back link reads "Board", and the folder tab, th
   expect(tabBefore, 'a folder tab is selected, not All cards').not.toMatch(/^All/i);
   await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
   const before = await scrollTheBoard(page);
-  await page.locator('.kanban-header button[title="Project settings"]').click();
+  await page.locator('[data-testid="desk-band-settings"]').click();
   await expect(page.locator('[data-testid="kanban-board"]')).toHaveCount(0);
   await expect(page.locator('.back-link')).toContainText('Board');
   await expect(page.locator('.back-link')).not.toContainText('All Projects');
@@ -2005,9 +2027,9 @@ test('#915 the window is made wider between leaving and coming back: the restore
   await openScrollBoard(page, 900);
   const stored = await scrollTheBoard(page);
   await clickAVisibleCard(page);
-  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   await page.setViewportSize({ width: 1400, height: 700 });
-  await page.locator('[data-testid="desk-note"] .desk-note__board').click();
+  await page.locator('[data-testid="desk-band-board"]').click();
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
   await expect.poll(async () => {
@@ -2023,7 +2045,7 @@ test('#915 PIN: leaving by a card and then clicking the project in the left menu
   await openScrollBoard(page, 900);
   await scrollTheBoard(page);
   await clickAVisibleCard(page);
-  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   await page.hover('.sidebar');
   await page.locator('.sidebar .project-name-link', { hasText: 'Website Redesign' }).first().click();
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
@@ -2034,13 +2056,13 @@ test('#915 PIN: leaving by a card and then clicking the project in the left menu
   for (const s of SCROLL_STATUSES) expect(now.cols[s].top, `${s} at the top`).toBe(0);
 });
 
-test('#915 the page does not scroll: .canvas-content has no room to scroll before leaving and after coming back', async ({ page }) => {
+test('#915 the page does not scroll: the Desk body has no room to scroll before leaving and after coming back', async ({ page }) => {
   await openScrollBoard(page, 900);
   const before = await scrollTheBoard(page);
   expect(before.canvasRoom, 'the canvas has nothing to scroll before').toBeLessThanOrEqual(0);
   await clickAVisibleCard(page);
-  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
-  await page.locator('[data-testid="desk-note"] .desk-note__board').click();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+  await page.locator('[data-testid="desk-band-board"]').click();
   await expectBoardAt(page, before, 'page check');
   expect((await boardScroll(page)).canvasRoom, 'the canvas has nothing to scroll after').toBeLessThanOrEqual(0);
 });
@@ -2134,13 +2156,13 @@ test('#1123 create a project from the new-project form scrolled down: the new se
   await page.locator('.toggle-checkbox').click();
   const create = page.getByText('Create Project', { exact: true });
   await create.scrollIntoViewIfNeeded();
-  const scrolled = await page.locator('.canvas-content').evaluate((el) => el.scrollTop);
+  const scrolled = await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollTop);
   expect(scrolled, 'the form is long enough to scroll').toBeGreaterThan(0);
   await create.click();
   const heading = page.getByText('Project configuration and AI context', { exact: true });
   await heading.waitFor();
   const box = await heading.boundingBox();
-  const desk = await page.locator('.canvas-content').boundingBox();
+  const desk = await page.locator('[data-testid="desk-frame"]').boundingBox();
   console.log(`#1123 form scrolled ${scrolled}; heading ${JSON.stringify(box)}; desk ${JSON.stringify(desk)}`);
   expect(box && desk, 'both boxes exist').toBeTruthy();
   expect(box!.y, 'the heading starts inside the Desk').toBeGreaterThanOrEqual(desk!.y);
@@ -2148,10 +2170,9 @@ test('#1123 create a project from the new-project form scrolled down: the new se
 });
 
 /**
- * #1139 PR 1 (create from a note), real engine with the mocked Tauri layer.
- * No new buttons exist yet, so New Note is Cmd+N and New Sheet is the one
- * shared function the buttons will call. Every `create_note` and `create_sheet`
- * request is recorded on `window.__created`.
+ * #1139 (create from a note), real engine with the mocked Tauri layer. New Note
+ * is Cmd+N or the band's button, New Sheet is the band's button. Every
+ * `create_note` and `create_sheet` request is recorded on `window.__created`.
  */
 const OTHER_PROJECT_ID = 'proj_other';
 
@@ -2229,21 +2250,13 @@ test('#1139 Cmd+N on a note of another project creates the new note in that note
   await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
 });
 
-test('#1139 New Sheet from a note (the shared function) creates a sheet in the note\'s project, default folder, and the sheet grid opens on the Desk', async ({ page }) => {
+test('#1139 New Sheet from a note (the band button) creates a sheet in the note\'s project, default folder, and the sheet grid opens on the Desk', async ({ page }) => {
   await openNoteOfOtherProject(page);
-  await page.evaluate(async () => {
-    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
-    const svc = await load('/src/lib/services/noteService.ts');
-    const nav = await load('/src/lib/stores/deskProject.ts');
-    const canvas = await load('/src/lib/stores/canvas.ts');
-    const app = await load('/src/lib/stores/app.ts');
-    let state: any; canvas.canvasState.subscribe((s: any) => (state = s))();
-    let note: any; app.activeNote.subscribe((n: any) => (note = n))();
-    await svc.createNewItem('sheet', nav.deskProjectId(state, note));
-  });
+  await page.locator('[data-testid="desk-band-new-sheet"]').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__created.length)).toBe(1);
   expect(await page.evaluate(() => (window as any).__created)).toEqual([{ kind: 'sheet', project_id: OTHER_PROJECT_ID, folder_id: 'fld_other' }]);
   await expect(page.locator('[data-testid="sheet-grid"]')).toBeVisible();
-  await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
 });
 
 test('#1139 after a create from a note opened from a folder tab, Board opens All cards, where the new note is', async ({ page }) => {
@@ -2253,12 +2266,282 @@ test('#1139 after a create from a note opened from a folder tab, Board opens All
   await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
   expect(await selectedTab(), 'a folder tab is selected').not.toMatch(/^All/i);
   await clickAVisibleCard(page);
-  await expect(page.locator('[data-testid="desk-note"] .desk-note__board')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   await page.keyboard.press('Meta+n');
   await expect.poll(() => page.evaluate(() => (window as any).__created.length)).toBe(1);
   // The new note is in the project's default folder (not the tab the card came from).
   expect((await page.evaluate(() => (window as any).__created[0])).folder_id).toBe('fld_0');
-  await page.locator('[data-testid="desk-note"] .desk-note__board').click();
+  await page.locator('[data-testid="desk-band-board"]').click();
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   expect(await selectedTab(), 'Board opens All cards').toMatch(/^All/i);
+});
+
+
+/**
+ * #1139 PR 2 (part of #799, #1130): the frame, the band, and the scroll rule.
+ * Real engine with the mocked Tauri layer. Every number is read from the page.
+ */
+async function bandGeometry(page: Pg) {
+  return page.evaluate(() => {
+    const r = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+    };
+    const id = (x: string) => document.querySelector(`[data-testid="${x}"]`);
+    const band = id('desk-band') as HTMLElement;
+    const cs = getComputedStyle(band);
+    return {
+      bands: document.querySelectorAll('[data-testid="desk-band"]').length,
+      frames: document.querySelectorAll('[data-testid="desk-frame"]').length,
+      frame: r(id('desk-frame')),
+      band: r(band),
+      pad: [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft],
+      newSheet: r(id('desk-band-new-sheet')),
+      newNote: r(id('desk-band-new-note')),
+      settings: r(id('desk-band-settings')),
+      board: r(id('desk-band-board')),
+    };
+  });
+}
+type BandGeometry = Awaited<ReturnType<typeof bandGeometry>>;
+
+const sameBox = (a: { left: number; top: number; width: number; height: number } | null, b: { left: number; top: number; width: number; height: number } | null) =>
+  !!a && !!b && ['left', 'top', 'width', 'height'].every((k) => Math.abs((a as any)[k] - (b as any)[k]) <= 0.5);
+
+/** The board, then a note opened from a card, then a sheet made from that note, with each page's band measured once the page is up. */
+async function boardNoteSheet(page: Pg) {
+  // Wide enough that every button keeps its words on all three pages: the narrow rule is proven by its own tests.
+  await openScrollBoard(page, 1600, 900);
+  await recordCreates(page, () => null);
+  await expect(page.locator('[data-testid="desk-band-settings"]')).toBeVisible();
+  const onBoard = await bandGeometry(page);
+  await clickAVisibleCard(page);
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  const onNote = await bandGeometry(page);
+  await page.locator('[data-testid="desk-band-new-sheet"]').click();
+  await expect(page.locator('[data-testid="sheet-grid"]')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+  const onSheet = await bandGeometry(page);
+  return { onBoard, onNote, onSheet };
+}
+
+test('#1139 one frame and one band of one height: the same top, bottom, left, right, and padding on the board, a note, and a sheet', async ({ page }) => {
+  const { onBoard, onNote, onSheet } = await boardNoteSheet(page);
+  for (const [name, g] of [['board', onBoard], ['note', onNote], ['sheet', onSheet]] as Array<[string, BandGeometry]>) {
+    expect(g.bands, `${name}: one band`).toBe(1);
+    expect(g.frames, `${name}: one frame`).toBe(1);
+    expect(sameBox(g.band, onBoard.band), `${name}: the band is the board's box ${JSON.stringify(g.band)} vs ${JSON.stringify(onBoard.band)}`).toBe(true);
+    expect(sameBox(g.frame, onBoard.frame), `${name}: the frame is the board's box`).toBe(true);
+    expect(g.pad, `${name}: the band's padding`).toEqual(onBoard.pad);
+  }
+  console.log(`#1139 band ${JSON.stringify(onBoard.band)}, frame ${JSON.stringify(onBoard.frame)}`);
+});
+
+test('#1139 New Sheet, New Note, and Project settings do not move between the board, a note, and a sheet, and Board appears to their left', async ({ page }) => {
+  const { onBoard, onNote, onSheet } = await boardNoteSheet(page);
+  expect(onBoard.board, 'Board is absent on the board').toBeNull();
+  for (const [name, g] of [['note', onNote], ['sheet', onSheet]] as Array<[string, BandGeometry]>) {
+    expect(sameBox(g.newSheet, onBoard.newSheet), `${name}: New Sheet holds its place`).toBe(true);
+    expect(sameBox(g.newNote, onBoard.newNote), `${name}: New Note holds its place`).toBe(true);
+    expect(sameBox(g.settings, onBoard.settings), `${name}: Project settings holds its place`).toBe(true);
+    expect(g.board!.right, `${name}: Board ends before New Sheet starts`).toBeLessThanOrEqual(g.newSheet!.left);
+  }
+});
+
+test('#1139 Board and New Note have one box: the same height, padding, radius, and type size', async ({ page }) => {
+  await openDeskNote(page, { width: 1400, height: 900 });
+  const style = (id: string) => page.locator(`[data-testid="${id}"]`).evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { height: el.getBoundingClientRect().height, pl: cs.paddingLeft, pr: cs.paddingRight, radius: cs.borderTopLeftRadius, bw: cs.borderTopWidth, size: cs.fontSize, weight: cs.fontWeight };
+  });
+  const board = await style('desk-band-board');
+  const note = await style('desk-band-new-note');
+  const sheet = await style('desk-band-new-sheet');
+  const gear = await style('desk-band-settings');
+  expect(board).toEqual(note);
+  expect(sheet).toEqual(note);
+  expect(gear).toEqual(note);
+});
+
+test('#1139 no spinner flash: the frame and the band do not change while a note is loading, and no Desk spinner is drawn', async ({ page }) => {
+  await openScrollBoard(page, 1200, 800);
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__release = null as null | (() => void);
+    const gate = new Promise<void>((res) => { w.__release = res; });
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_note') await gate;
+      return inner(cmd, args);
+    };
+  });
+  const before = await bandGeometry(page);
+  await clickAVisibleCard(page);
+  // The load is held: sample the frame and the band, and the page's own spinner, while it is.
+  for (let i = 0; i < 5; i++) {
+    const now = await bandGeometry(page);
+    expect(sameBox(now.frame, before.frame), `the frame holds (sample ${i})`).toBe(true);
+    expect(sameBox(now.band, before.band), `the band holds (sample ${i})`).toBe(true);
+    expect(await page.locator('.loading-spinner').count(), 'no Desk spinner').toBe(0);
+    expect(await page.locator('[data-testid="desk-frame"]').count()).toBe(1);
+  }
+  await page.evaluate(() => (window as any).__release());
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+  const after = await bandGeometry(page);
+  expect(sameBox(after.frame, before.frame), 'the frame holds after the load').toBe(true);
+  expect(sameBox(after.band, before.band), 'the band holds after the load').toBe(true);
+});
+
+test('#1130 a different page opens at the top, and the same page keeps its place when it is told to load again', async ({ page }) => {
+  await openScrollBoard(page, 1200, 420);
+  await page.locator('[data-testid="desk-band-settings"]').click();
+  await expect(page.locator('.back-link')).toBeVisible();
+  const body = page.locator('[data-testid="desk-frame-body"]');
+  const room = await body.evaluate((el) => el.scrollHeight - el.clientHeight);
+  expect(room, 'the settings page is taller than the Desk, so there is room to scroll').toBeGreaterThan(40);
+  const target = Math.floor(room / 2);
+  await body.evaluate((el, y) => { el.scrollTop = y; }, target);
+  expect(await body.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  const placed = await body.evaluate((el) => el.scrollTop);
+  // The same page asked for again: the same key, the same body, the same place.
+  await page.evaluate(async (pid) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    let cur: any; canvas.canvasState.subscribe((v: any) => (cur = v))();
+    canvas.canvasState.set({ ...cur, context: { ...cur.context, projectId: pid } });
+  }, BOARD_PROJECT_ID);
+  await expect(page.locator('.back-link')).toBeVisible();
+  expect(await body.evaluate((el) => el.scrollTop), 'the same page keeps its place').toBe(placed);
+  // A different page (the board) and then this one again: opens at the top.
+  await page.locator('.back-link').click();
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  expect(await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollTop), 'the board is at the top').toBe(0);
+  await page.locator('[data-testid="desk-band-settings"]').click();
+  await expect(page.locator('.back-link')).toBeVisible();
+  expect(await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.scrollTop), 'the settings page opens at the top').toBe(0);
+});
+
+test('#1139 a page with no project shows no band and no project buttons', async ({ page }) => {
+  await openScrollBoard(page, 1200, 800);
+  await expect(page.locator('[data-testid="desk-band"]')).toHaveCount(1);
+  await page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    canvas.canvasState.set({ view: 'project_list', data: {}, context: {} });
+  });
+  await expect(page.locator('[data-testid="desk-frame"]')).toBeVisible();
+  await expect(page.locator('[data-testid="desk-band"]')).toHaveCount(0);
+  for (const id of ['desk-band-new-sheet', 'desk-band-new-note', 'desk-band-settings', 'desk-band-board']) {
+    await expect(page.locator(`[data-testid="${id}"]`)).toHaveCount(0);
+  }
+});
+
+test('#1139 at 1200 by 800 with the chat docked at its default: New Sheet and New Note keep their words (no icon, no caret) and Project settings keeps its words', async ({ page }) => {
+  await openMenuBoard(page, { width: 1200, height: 800 }, { projectName: 'Marketing Launch' });
+  await openChatPanel(page);
+  let b = await headerBoxes(page);
+  await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: 'settled at 1200 with the chat' }).toEqual([]);
+  expect(b.mode, 'New Sheet shows its words').toBe('full');
+  expect(b.newNoteIcon, 'New Note shows its words').toBe(false);
+  expect(b.caret, 'no caret').toBeNull();
+  expect(await page.locator('[data-testid="desk-band-new-sheet"]').innerText()).toContain('New Sheet');
+  expect(await page.locator('[data-testid="desk-band-new-note"]').innerText()).toContain('New Note');
+  expect(b.gearText).toBe('Project settings');
+});
+
+test('#1139 at 900 wide with the chat open the band steps down and nothing is cut or overlapped; Project settings keeps its words', async ({ page }) => {
+  await openMenuBoard(page, { width: 900, height: 800 }, { projectName: GEAR_LONG_NAME });
+  const chat = await openChatPanel(page);
+  let b = await headerBoxes(page);
+  await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: 'settled at 900 with the chat' }).toEqual([]);
+  expect(b.header.right, 'the band ends before the chat').toBeLessThanOrEqual(chat.x + 0.5);
+  console.log(`#1139 900 + chat ${chat.width.toFixed(0)}: mode ${b.mode}, band ${b.header.width.toFixed(0)}, name cut ${b.nameCut}`);
+});
+
+test('#1139 the fold: in a narrow Desk New Sheet goes into the caret menu, the menu opens above the chat, and its New Sheet makes a sheet', async ({ page }) => {
+  await openMenuBoard(page, { width: 1400, height: 900 }, { projectName: GEAR_LONG_NAME });
+  await recordCreates(page, () => null);
+  await openChatPanel(page);
+  // Narrow the Desk step by step until the narrow rule folds New Sheet into the caret menu.
+  for (const w of [700, 600, 520, 460, 420, 380, 340]) {
+    await setBoardContentWidth(page, w);
+    await expect.poll(async () => gearHeaderProblems(await headerBoxes(page)), { message: `settled at ${w}` }).toEqual([]);
+    if (await page.locator('[data-testid="desk-band-caret"]').count()) break;
+  }
+  await expect(page.locator('[data-testid="desk-band-caret"]'), 'the narrow Desk reaches the fold').toHaveCount(1);
+  const b = await headerBoxes(page);
+  expect(gearHeaderProblems(b)).toEqual([]);
+  expect(b.newSheet, 'New Sheet is not drawn outside the menu').toBeNull();
+  await page.locator('[data-testid="desk-band-caret"]').click();
+  const menu = page.locator('[data-testid="desk-band-caret-menu"]');
+  await expect(menu).toBeVisible();
+  await coverWithChat(page, menu);
+  const hit = await topmostAtCentre(menu);
+  expect(hit.overChat, 'the menu is placed over the chat').toBe(true);
+  expect(hit.ok, `the menu is the topmost thing over the chat: ${JSON.stringify(hit)}`).toBe(true);
+  await uncoverChat(page);
+  await page.locator('[data-testid="desk-band-caret-new-sheet"]').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__created.length)).toBe(1);
+  await expect(page.locator('[data-testid="sheet-grid"]')).toBeVisible();
+});
+
+test('#1139 on a board folder tab New Note still goes to that tab, from the band', async ({ page }) => {
+  await openScrollBoard(page, 1200, 800);
+  await recordCreates(page, () => null);
+  await page.locator('[role="tablist"] [role="tab"]').nth(2).click();
+  await expect(page.locator('[role="tablist"] [role="tab"][aria-selected="true"]')).toHaveCount(1);
+  await page.locator('[data-testid="desk-band-new-note"]').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__created.length)).toBe(1);
+  expect(await page.evaluate(() => (window as any).__created[0])).toEqual({ kind: 'note', project_id: BOARD_PROJECT_ID, folder_id: 'fld_1' });
+});
+
+test('#1139 from a note, New Note and New Sheet land in the default folder, and Board opens All cards', async ({ page }) => {
+  await openScrollBoard(page, 1200, 800);
+  await recordCreates(page, () => null);
+  const selectedTab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
+  await page.locator('[role="tablist"] [role="tab"]').nth(2).click();
+  expect(await selectedTab(), 'a folder tab is selected').not.toMatch(/^All/i);
+  await clickAVisibleCard(page);
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+  await page.locator('[data-testid="desk-band-new-note"]').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__created.length)).toBe(1);
+  await page.locator('[data-testid="desk-band-new-sheet"]').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__created.length)).toBe(2);
+  const made = await page.evaluate(() => (window as any).__created);
+  expect(made.map((m: any) => m.kind)).toEqual(['note', 'sheet']);
+  for (const m of made) expect(m.folder_id, 'the default folder, not the tab the card came from').toBe('fld_0');
+  await page.locator('[data-testid="desk-band-board"]').click();
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  expect(await selectedTab(), 'Board opens All cards').toMatch(/^All/i);
+});
+
+test('#1139 Project settings from a note: the back link reads Board, and it returns the tab if the note came from a card, else All cards', async ({ page }) => {
+  await openScrollBoard(page, 1200, 800);
+  const selectedTab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
+  await page.locator('[role="tablist"] [role="tab"]').nth(2).click();
+  const tab = await selectedTab();
+  expect(tab).not.toMatch(/^All/i);
+  await clickAVisibleCard(page);
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+  await page.locator('[data-testid="desk-band-settings"]').click();
+  await expect(page.locator('.back-link')).toContainText('Board');
+  await expect(page.locator('.back-link')).not.toContainText('All Projects');
+  await page.locator('.back-link').click();
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  expect(await selectedTab(), 'the tab the card came from').toBe(tab);
+
+  // A note opened without a card (a link, the switcher): Board opens All cards.
+  await page.evaluate(async (pid) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const nav = await load('/src/lib/services/navigation.ts');
+    await nav.navigateTo({ view: 'note_editor', projectId: pid, noteId: 'card_3' });
+  }, BOARD_PROJECT_ID);
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+  await page.locator('[data-testid="desk-band-settings"]').click();
+  await expect(page.locator('.back-link')).toContainText('Board');
+  await page.locator('.back-link').click();
+  await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  expect(await selectedTab(), 'All cards when there is no card to return to').toMatch(/^All/i);
 });

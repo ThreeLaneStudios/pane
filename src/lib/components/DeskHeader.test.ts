@@ -1,0 +1,249 @@
+/**
+ * DeskHeader.test.ts: #1139 PR 2 (part of #799), spec `docs/spec/home-views.md` §42.3.
+ *
+ * The Desk's header band, in jsdom: structure, test ids, what shows with and
+ * without a project, the disabled-not-absent rule, the registry path, and the
+ * hidden measuring row. jsdom has no layout, so sizes and positions are proven
+ * in the c65 real-engine tests.
+ */
+import './_window-event-shim';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, cleanup, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
+import DeskHeader from './DeskHeader.svelte';
+import { canvasState } from '$lib/stores/canvas';
+import { activeNote, projects } from '$lib/stores/app';
+import { deskActions, registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
+import type { NoteContent, Project } from '$lib/types';
+
+const stamp = '2026-12-18T00:00:00Z';
+const P1 = { id: 'p-one', name: 'Website Redesign', parent_id: null, created_at: stamp, updated_at: stamp } as unknown as Project;
+const F1 = { id: 'f-one', name: 'Design', parent_id: 'p-one', is_system: false, created_at: stamp, updated_at: stamp } as unknown as Project;
+const P2 = { id: 'p-two', name: 'Personal Journal', parent_id: null, created_at: stamp, updated_at: stamp } as unknown as Project;
+
+const noteIn = (projectId: string | null, folderId: string | null): NoteContent => ({
+  meta: { id: 'n-open', slug: 'n-open', title: 'Open note', project_id: projectId, folder_id: folderId, created_at: stamp, updated_at: stamp, tags: [] } as any,
+  content: 'hello',
+});
+
+const q = (id: string) => document.querySelector<HTMLButtonElement>(`[data-testid="desk-band-${id}"]`);
+
+beforeEach(() => {
+  (globalThis as any).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  projects.set([P1, F1, P2]);
+  activeNote.set(null);
+  deskActions.set(null);
+  canvasState.set({ view: 'kanban', data: {}, context: { projectId: 'p-one', projectName: 'Website Redesign' } } as any);
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  projects.set([]);
+  activeNote.set(null);
+  deskActions.set(null);
+  canvasState.set({ view: 'home', data: {}, context: {} } as any);
+});
+
+async function mount() {
+  const r = render(DeskHeader, { props: {} });
+  await tick();
+  return r;
+}
+
+describe('the band on the board', () => {
+  it('names the project and has New Sheet, New Note, and Project settings, with no Board button', async () => {
+    await mount();
+    expect(document.querySelector('[data-testid="desk-band-name"]')!.textContent).toBe('Website Redesign');
+    expect(q('new-sheet')).not.toBeNull();
+    expect(q('new-note')).not.toBeNull();
+    expect(q('settings')).not.toBeNull();
+    expect(q('board')).toBeNull();
+    expect(document.querySelector('[data-testid="desk-band-folder"]')).toBeNull();
+  });
+
+  it('Project settings reads as settings and not the gear: the words, no icon, a lower-case title and label, last', async () => {
+    await mount();
+    const s = q('settings')!;
+    expect(s.textContent?.trim()).toBe('Project settings');
+    expect(s.querySelector('svg')).toBeNull();
+    expect(s.getAttribute('title')).toBe('Project settings');
+    expect(s.getAttribute('aria-label')).toBe('Project settings');
+    expect(document.querySelector('.desk-band__actions')!.lastElementChild).toBe(s);
+  });
+
+  it('getByTitle("Settings") stays unique: no title or label in the band carries the capital-S word "Settings"', async () => {
+    await mount();
+    const matching = Array.from(document.querySelectorAll('[title], [aria-label]')).filter(
+      (el) => (el.getAttribute('title') ?? '').includes('Settings') || (el.getAttribute('aria-label') ?? '').includes('Settings'),
+    );
+    expect(matching).toHaveLength(0);
+  });
+
+  it('all four button kinds are one .desk-btn box, and Board and New Note are the same class box', async () => {
+    activeNote.set(noteIn('p-one', 'f-one'));
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one', noteId: 'n-open' } } as any);
+    await mount();
+    for (const id of ['board', 'new-sheet', 'new-note', 'settings'] as const) {
+      expect(q(id)!.classList.contains('desk-btn'), id).toBe(true);
+    }
+  });
+
+  it('names no agent and never says Notebook in any title, label, or text', async () => {
+    await mount();
+    const text = document.body.textContent ?? '';
+    expect(text).not.toMatch(/notebook/i);
+    for (const el of Array.from(document.querySelectorAll('[title], [aria-label]'))) {
+      expect(`${el.getAttribute('title') ?? ''} ${el.getAttribute('aria-label') ?? ''}`).not.toMatch(/notebook/i);
+    }
+  });
+});
+
+describe('the band on a note or sheet', () => {
+  it('Board comes first, then New Sheet, New Note, and Project settings last; the folder is named', async () => {
+    activeNote.set(noteIn('p-one', 'f-one'));
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-two', noteId: 'n-open' } } as any);
+    await mount();
+    expect(Array.from(document.querySelectorAll('.desk-band__actions > button')).map((b) => b.getAttribute('data-testid'))).toEqual([
+      'desk-band-board', 'desk-band-new-sheet', 'desk-band-new-note', 'desk-band-settings',
+    ]);
+    // The note's own project, not the context's.
+    expect(document.querySelector('[data-testid="desk-band-name"]')!.textContent).toBe('Website Redesign');
+    expect(document.querySelector('[data-testid="desk-band-folder"]')!.textContent).toBe('Design');
+  });
+
+  it('a note with no project shows Board alone: no name, no dot, no New Sheet, New Note, or Project settings', async () => {
+    activeNote.set(noteIn(null, null));
+    canvasState.set({ view: 'note_editor', data: {}, context: { noteId: 'n-open' } } as any);
+    await mount();
+    expect(q('board')).not.toBeNull();
+    for (const id of ['new-sheet', 'new-note', 'settings', 'caret'] as const) expect(q(id), id).toBeNull();
+    expect(document.querySelector('[data-testid="desk-band-name"]')).toBeNull();
+    expect(document.querySelector('.desk-band__dot')).toBeNull();
+  });
+});
+
+describe('pages with no project show no project buttons', () => {
+  it.each(['project_list', 'all_tasks', 'trash', 'search_results', 'settings', 'home'])('%s', async (view) => {
+    canvasState.set({ view, data: {}, context: {} } as any);
+    await mount();
+    for (const id of ['board', 'new-sheet', 'new-note', 'settings', 'caret'] as const) expect(q(id), `${view}: ${id}`).toBeNull();
+    expect(document.querySelector('[data-testid="desk-band-name"]')).toBeNull();
+  });
+});
+
+describe('the registry: disabled, never absent, while no handler is registered', () => {
+  it('with nothing registered every project button is there and disabled', async () => {
+    await mount();
+    for (const id of ['new-sheet', 'new-note', 'settings'] as const) {
+      expect(q(id), id).not.toBeNull();
+      expect(q(id)!.disabled, id).toBe(true);
+    }
+  });
+
+  it('a button never appears or moves late: the same elements, enabled once a page registers', async () => {
+    await mount();
+    const before = ['new-sheet', 'new-note', 'settings'].map((id) => q(id as any));
+    registerDeskActions({}, { newNote: () => {}, newSheet: () => {}, openSettings: () => {} });
+    await tick();
+    const after = ['new-sheet', 'new-note', 'settings'].map((id) => q(id as any));
+    expect(after).toEqual(before);
+    for (const b of after) expect(b!.disabled).toBe(false);
+  });
+
+  it('Board is disabled on a note until the note view registers it', async () => {
+    activeNote.set(noteIn('p-one', 'f-one'));
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one' } } as any);
+    await mount();
+    expect(q('board')!.disabled).toBe(true);
+    registerDeskActions({}, { board: () => {} });
+    await tick();
+    expect(q('board')!.disabled).toBe(false);
+  });
+
+  it('each button calls the handler its page registered, once', async () => {
+    activeNote.set(noteIn('p-one', 'f-one'));
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one' } } as any);
+    const h = { board: vi.fn(), newNote: vi.fn(), newSheet: vi.fn(), openSettings: vi.fn() };
+    registerDeskActions({}, h);
+    await mount();
+    for (const [id, fn] of [['board', h.board], ['new-note', h.newNote], ['new-sheet', h.newSheet], ['settings', h.openSettings]] as const) {
+      await fireEvent.click(q(id)!);
+      await vi.waitFor(() => expect(fn, id).toHaveBeenCalledTimes(1));
+    }
+  });
+
+  it('a handler that rejects is logged, not swallowed, and does not break the band', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    registerDeskActions({}, { newNote: () => Promise.reject(new Error('boom')) });
+    await mount();
+    await fireEvent.click(q('new-note')!);
+    await vi.waitFor(() => expect(err).toHaveBeenCalledWith('[DESK-BAND] Button failed:', 'newNote', expect.any(Error)));
+    expect(q('new-note')).not.toBeNull();
+  });
+
+  it('the old page\'s destroy does not disable the buttons of the page that replaced it', async () => {
+    const board = {};
+    const note = {};
+    registerDeskActions(board, { newNote: () => {} });
+    await mount();
+    registerDeskActions(note, { newNote: () => {}, newSheet: () => {}, openSettings: () => {} });
+    unregisterDeskActions(board);
+    await tick();
+    expect(q('new-note')!.disabled).toBe(false);
+  });
+});
+
+describe('the hidden measuring row can never be reached', () => {
+  it('every clone is inside one aria-hidden, inert row and carries no title and no data-testid', async () => {
+    activeNote.set(noteIn('p-one', 'f-one'));
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one' } } as any);
+    await mount();
+    const row = document.querySelector('.desk-band__measure') as HTMLElement;
+    expect(row, 'the measuring row').not.toBeNull();
+    expect(row.getAttribute('aria-hidden')).toBe('true');
+    expect(row.hasAttribute('inert')).toBe(true);
+    const clones = Array.from(row.querySelectorAll('[data-measure]'));
+    expect(clones.length).toBeGreaterThanOrEqual(8);
+    for (const el of [row, ...Array.from(row.querySelectorAll('*'))]) {
+      expect(el.hasAttribute('title'), `${el.className} has no title`).toBe(false);
+      expect(el.hasAttribute('data-testid'), `${el.className} has no data-testid`).toBe(false);
+      expect(el.tagName, 'a clone is never a button').not.toBe('BUTTON');
+    }
+  });
+
+  it('a title or test id selector matches exactly one element: the real button', async () => {
+    activeNote.set(noteIn('p-one', 'f-one'));
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one' } } as any);
+    await mount();
+    for (const title of ['New Sheet', 'New Note', 'Project settings', 'Board']) {
+      expect(document.querySelectorAll(`[title="${title}"]`), title).toHaveLength(1);
+    }
+    for (const id of ['board', 'new-sheet', 'new-note', 'settings']) {
+      expect(document.querySelectorAll(`[data-testid="desk-band-${id}"]`), id).toHaveLength(1);
+    }
+  });
+
+  it('the clones hold no text node of a label: a text query finds each label once', async () => {
+    await mount();
+    const row = document.querySelector('.desk-band__measure') as HTMLElement;
+    expect(row.textContent?.trim()).toBe('');
+    const src = readFileSync(resolve(__dirname, 'DeskHeader.svelte'), 'utf-8');
+    expect(src).toContain('content: attr(data-label)');
+  });
+});
+
+describe('the band is drawn from the frame, not from a page', () => {
+  it('the one band element is the same node when the page it serves changes from the board to a note', async () => {
+    await mount();
+    const band = document.querySelector('[data-testid="desk-band"]');
+    activeNote.set(noteIn('p-one', 'f-one'));
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one', noteId: 'n-open' } } as any);
+    await tick();
+    expect(document.querySelector('[data-testid="desk-band"]')).toBe(band);
+    expect(q('board')).not.toBeNull();
+    // The three project buttons are the very same elements: they did not move or remount.
+    expect(document.querySelectorAll('[data-testid="desk-band-new-sheet"]')).toHaveLength(1);
+  });
+});

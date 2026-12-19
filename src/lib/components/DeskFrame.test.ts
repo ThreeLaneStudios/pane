@@ -1,0 +1,115 @@
+/**
+ * DeskFrame.test.ts: #1139 PR 2 (part of #799, #1130), spec `docs/spec/home-views.md` §42.3.
+ *
+ * The frame is one box that is never keyed or remounted. The body inside it is
+ * keyed by the page's identity: a new key is a new scroll box (so a new page
+ * starts at the top by construction), and the same key keeps its place. jsdom
+ * has no layout, so sizes are proven in the c65 real-engine tests; here is the
+ * structure.
+ */
+import './_window-event-shim';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, cleanup } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
+import DeskFrameHost from './_DeskFrameHost.svelte';
+import { canvasState } from '$lib/stores/canvas';
+import { projects } from '$lib/stores/app';
+
+const frame = () => document.querySelector<HTMLElement>('[data-testid="desk-frame"]')!;
+const body = () => document.querySelector<HTMLElement>('[data-testid="desk-frame-body"]')!;
+
+beforeEach(() => {
+  (globalThis as any).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  projects.set([{ id: 'p-1', name: 'Project One', parent_id: null, sort_order: 0, created_at: '', updated_at: '' }] as any);
+  canvasState.set({ view: 'kanban', data: {}, context: { projectId: 'p-1', projectName: 'Project One' } } as any);
+});
+afterEach(() => {
+  cleanup();
+  projects.set([]);
+  canvasState.set({ view: 'home', data: {}, context: {} } as any);
+});
+
+describe('DeskFrame structure', () => {
+  it('has the frame and one body, with the test ids the tests and journeys use', () => {
+    render(DeskFrameHost, { props: { pageKey: 'a' } });
+    expect(frame()).not.toBeNull();
+    expect(body()).not.toBeNull();
+    expect(frame().contains(body())).toBe(true);
+    expect(body().textContent).toContain('page content a');
+  });
+
+  it('a new page key builds a new body and keeps the very same frame', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a' } });
+    const f = frame();
+    const b = body();
+    await rerender({ pageKey: 'b' });
+    await tick();
+    expect(frame(), 'the frame is never remounted').toBe(f);
+    expect(body(), 'a new key is a new scroll box').not.toBe(b);
+    expect(b.isConnected).toBe(false);
+  });
+
+  it('the same page key keeps the body, and its place', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a' } });
+    const b = body();
+    // jsdom has no layout: scrollTop is a plain recorded value.
+    let top = 0;
+    Object.defineProperty(b, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => { top = v; } });
+    b.scrollTop = 120;
+    await rerender({ pageKey: 'a', text: 'changed' });
+    await tick();
+    expect(body()).toBe(b);
+    expect(b.scrollTop).toBe(120);
+    expect(b.textContent).toContain('changed');
+  });
+
+  it('a page that scrolls itself asks for scroll="self" and the body then clips instead of scrolling', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a', scroll: 'self' } });
+    expect(body().classList.contains('desk-frame__body--self')).toBe(true);
+    await rerender({ pageKey: 'b', scroll: 'frame' });
+    await tick();
+    expect(body().classList.contains('desk-frame__body--self')).toBe(false);
+  });
+
+  it('the band is drawn only when asked, and is the same band element across page keys', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a', band: false } });
+    expect(document.querySelector('[data-testid="desk-band"]')).toBeNull();
+    await rerender({ pageKey: 'a', band: true });
+    await tick();
+    const band = document.querySelector('[data-testid="desk-band"]');
+    expect(band).not.toBeNull();
+    // The band is a sibling before the body, not inside it: a page change never remounts it.
+    expect(band!.parentElement).toBe(frame());
+    expect(body().contains(band)).toBe(false);
+    await rerender({ pageKey: 'b', band: true });
+    await tick();
+    expect(document.querySelector('[data-testid="desk-band"]')).toBe(band);
+  });
+});
+
+describe('DeskFrame source: no stacking context, no scroll effect', () => {
+  const src = readFileSync(resolve(__dirname, 'DeskFrame.svelte'), 'utf-8');
+  const css = src.slice(src.indexOf('<style'));
+  const code = src.slice(0, src.indexOf('<style')).replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '');
+
+  it('the frame and body start no stacking context (no z-index, transform, opacity, or filter), so popovers compare against the chat directly', () => {
+    expect(css).not.toMatch(/z-index\s*:/);
+    expect(css).not.toMatch(/\btransform\s*:/);
+    expect(css).not.toMatch(/\bopacity\s*:/);
+    expect(css).not.toMatch(/\bfilter\s*:/);
+  });
+
+  it('takes its edge, ground, and radius from tokens, never typed here', () => {
+    expect(css).toMatch(/var\(--desk-frame-radius\)/);
+    expect(css).toMatch(/var\(--desk-frame-border\)/);
+    expect(css).toMatch(/var\(--desk-frame-bg\)/);
+    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(css.replace(/1px solid/g, '')).not.toMatch(/\d+px/);
+  });
+
+  it('has no scroll effect, timer, or frame wait: the key is the whole rule', () => {
+    expect(code).not.toMatch(/scrollTop|scrollTo|\$effect|setTimeout|requestAnimationFrame/);
+  });
+});

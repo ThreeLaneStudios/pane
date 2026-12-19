@@ -67,7 +67,8 @@ describe('#918 the dead filtered project list is gone', () => {
   const canvasTs = stripComments(readFileSync(resolve(SRC, 'lib/stores/canvas.ts'), 'utf-8'));
 
   it('10: CanvasRenderer has no handleProjectClick, filteredProjects, or projectFilter; canvas.ts has no projectFilter', () => {
-    expect(renderer).toContain('<ProjectsView />');
+    // #1139: the Desk frame passes the sync state in, so the loading line is the page's own.
+    expect(renderer).toMatch(/<ProjectsView( syncing=\{isLoading\})? \/>/);
     expect(renderer).not.toContain('handleProjectClick');
     expect(renderer).not.toContain('filteredProjects');
     expect(renderer).not.toContain('projectFilter');

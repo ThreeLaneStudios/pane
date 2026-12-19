@@ -76,7 +76,8 @@ async function openNote(noteId: string, projectId: string | null = 'p-desk') {
 const deskNoteEl = () => document.querySelector('.desk-note');
 const editorEl = () => document.querySelector('.desk-note .ProseMirror');
 const failureShown = () => (document.body.textContent ?? '').includes('This note could not be opened.');
-const boardButton = () => Array.from(document.querySelectorAll('.desk-note button')).find((b) => b.textContent?.trim() === 'Board') as HTMLElement | undefined;
+// #1139: Board is the Desk frame's band button, not part of the note view.
+const boardButton = () => document.querySelector('[data-testid="desk-band-board"]') as HTMLElement | undefined;
 
 beforeEach(() => {
   mockData.tasks = [row('n-a', 'Note A'), row('n-b', 'Note B'), row('n-agent', 'Agent daily', { project_id: null, folder_id: null }), row('s-a', 'Sheet A', { note_type: 'sheet' })] as any;

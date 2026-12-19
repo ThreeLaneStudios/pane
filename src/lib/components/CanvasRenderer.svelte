@@ -13,6 +13,7 @@
   import KanbanBoard from './KanbanBoard.svelte';
   import ProjectsView from './ProjectsView.svelte';
   import DeskNote from './DeskNote.svelte';
+  import DeskFrame from './DeskFrame.svelte';
   import { deskNotice, clearDeskNotice, keepDeskNoticeOnlyOn, showDeskNotice } from '$lib/stores/deskNotice';
   import ProjectSettings from './ProjectSettings.svelte';
   
@@ -41,18 +42,24 @@
   let currentCanvasState = $derived($canvasState);
   let previousState: any = null;
   
-  // #1123: the Desk is one scroll box that outlives every page in it. Arriving on a settings
-  // page for a different project (or the new-project form, or leaving and coming back) shows it
-  // from the top. The same project's page keeps its place. Runs after the page is drawn.
-  let deskEl: HTMLElement | undefined = $state();
-  let settingsPageKey: string | null = null;
-  $effect(() => {
-    const key = currentCanvasState.view === 'project_config' ? (currentCanvasState.context.projectId ?? '') : null;
-    untrack(() => {
-      if (key !== null && key !== settingsPageKey && deskEl) deskEl.scrollTop = 0;
-      settingsPageKey = key;
-    });
-  });
+  // #1130: one scroll rule, no list of pages. The Desk body is mounted under a key made
+  // from the page's identity (DeskFrame), so a new page builds a new scroll box and starts
+  // at the top by construction, and the same page keeps its place. The note's id is not in
+  // the key (the Editor is already keyed on the note), and a board's folder tab is not
+  // either (a tab narrows the same page).
+  let pageKey = $derived(
+    `${currentCanvasState.view}:${currentCanvasState.context.projectId ?? ''}` +
+      (currentCanvasState.view === 'search_results' ? `:${currentCanvasState.context.searchQuery ?? ''}` : ''),
+  );
+  // The pages that scroll inside themselves: the Desk body then has nothing to scroll.
+  const SELF_SCROLLING_VIEWS = ['kanban', 'note_editor', 'all_tasks', 'trash'];
+  let bodyScroll: 'self' | 'frame' = $derived(SELF_SCROLLING_VIEWS.includes(currentCanvasState.view) ? 'self' : 'frame');
+  // #1139: the header band belongs to every page that shows something from a project
+  // (the board, a note, a sheet). Other pages adopt it in a later piece.
+  let bandShown = $derived(
+    currentCanvasState.view === 'note_editor' ||
+      (currentCanvasState.view === 'kanban' && !!currentCanvasState.context.projectId),
+  );
 
   // Track navigation history
   $effect(() => {
@@ -400,8 +407,6 @@
 </script>
 
 <div class="canvas-container">
-  <!-- Header bar removed per design -->
-  
   {#if $deskNotice}
     <div class="desk-notice" role="status">
       <span class="desk-notice__text">{$deskNotice.message}</span>
@@ -413,14 +418,9 @@
     </div>
   {/if}
 
-  <div class="canvas-content" bind:this={deskEl}>
-    {#if isLoading && currentCanvasState.view !== 'all_tasks' && currentCanvasState.view !== 'trash' && currentCanvasState.view !== 'note_editor' && currentCanvasState.view !== 'project_config'}
-      <div class="loading-state">
-        <div class="loading-spinner"></div>
-        <span>Loading...</span>
-      </div>
-    {:else if currentCanvasState.view === 'project_list'}
-      <ProjectsView />
+  <DeskFrame {pageKey} scroll={bodyScroll} band={bandShown}>
+    {#if currentCanvasState.view === 'project_list'}
+      <ProjectsView syncing={isLoading} />
     
     {:else if currentCanvasState.view === 'note_editor'}
       <DeskNote loadFailed={noteLoadFailed} />
@@ -436,6 +436,10 @@
     {:else if currentCanvasState.view === 'kanban' && currentCanvasState.context.projectId}
       <KanbanBoard />
     
+    {:else if currentCanvasState.view === 'search_results' && isLoading}
+      <!-- A loading line of its own, so "No results" never flashes while the search runs. -->
+      <div class="empty-state">Searching...</div>
+
     {:else if currentCanvasState.view === 'search_results'}
       <div class="search-results-view">
         <div class="results-sections">
@@ -480,6 +484,10 @@
         </div>
       </div>
     
+    {:else if currentCanvasState.view === 'settings' && isLoading}
+      <!-- A plain placeholder inside the frame; the frame itself is never swapped. -->
+      <div class="empty-state">Loading...</div>
+
     {:else if currentCanvasState.view === 'settings'}
       <Settings />
     
@@ -499,7 +507,7 @@
         <p>Unknown view: {currentCanvasState.view}</p>
       </div>
     {/if}
-  </div>
+  </DeskFrame>
 </div>
 
 <style>
@@ -511,98 +519,11 @@
     display: flex;
     flex-direction: column;
     height: 100%;
+    /* #1139: the room around the Desk frame (the frame has the boundary). */
+    padding: var(--desk-frame-gap);
     /* #916: anchors the Desk's message. Position only, so the Desk starts no
        stacking context (see DeskNote.svelte). */
     position: relative;
-  }
-
-  .canvas-header {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-
-  .header-actions {
-    display: flex;
-    gap: 4px;
-    margin-left: auto;
-  }
-
-  .header-btn {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px 10px;
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    border-radius: 4px;
-    background: transparent;
-    color: #888888;
-    font-size: 12px;
-    font-family: inherit;
-    cursor: pointer;
-    transition: all 0.15s ease;
-  }
-
-  .header-btn:hover {
-    background: rgba(255, 255, 255, 0.06);
-    color: #e0e0e0;
-  }
-
-  .header-spacer {
-    flex: 1;
-  }
-
-  .header-action-btn {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 5px 12px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 4px;
-    background: rgba(255, 255, 255, 0.04);
-    color: #888888;
-    font-size: 12px;
-    font-family: inherit;
-    cursor: pointer;
-    transition: all 0.15s ease;
-    flex-shrink: 0;
-  }
-
-  .header-action-btn:hover {
-    background: rgba(0, 228, 228, 0.15);
-    color: #00E4E4;
-    border-color: rgba(0, 228, 228, 0.3);
-  }
-
-  .back-button {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    border: none;
-    background: transparent;
-    color: #666666;
-    cursor: pointer;
-    font-size: 14px;
-    font-weight: 500;
-    transition: color 0.15s ease;
-    margin-left: 12px;
-  }
-
-  .back-button:hover {
-    color: #e0e0e0;
-  }
-
-  .breadcrumb {
-    padding: 12px 24px 12px 0;
-    font-size: 12px;
-    color: var(--text-tertiary);
-    border-bottom: 1px solid var(--border-color);
-    font-weight: 500;
-    background: transparent;
-    flex: 1;
   }
 
   /* #916: the Desk's message, a small neutral box in the bottom right corner of
@@ -656,39 +577,6 @@
   @keyframes deskNoticeIn {
     from { opacity: 0; transform: translateY(8px); }
     to { opacity: 1; transform: translateY(0); }
-  }
-
-  .canvas-content {
-    flex: 1;
-    overflow: auto;
-    min-height: 0;
-    background: #0a0a0f;
-  }
-
-  /* Loading and error states */
-  .loading-state {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    height: 100%;
-    gap: 16px;
-    color: #666666;
-    background: #0a0a0f;
-  }
-
-  .loading-spinner {
-    width: 24px;
-    height: 24px;
-    border: 2px solid rgba(0, 228, 228, 0.2);
-    border-top: 2px solid #00E4E4;
-    border-radius: 50%;
-    animation: spin 1s linear infinite;
-  }
-
-  @keyframes spin {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
   }
 
   .error-state {

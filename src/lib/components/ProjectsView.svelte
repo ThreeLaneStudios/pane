@@ -17,6 +17,15 @@
     type DataChangedPayload,
   } from '$lib/refreshEvent';
 
+  // #1139: the Desk used to swap this whole page for a centred spinner while the project list
+  // synced. The frame is never swapped now, so CanvasRenderer says the sync is running and the
+  // page shows its own loading line under its header.
+  interface Props {
+    /** The Desk is still syncing the project list. */
+    syncing?: boolean;
+  }
+  let { syncing = false }: Props = $props();
+
   let allProjects: Project[] = $state([]);
   let categories: CategoryWithColor[] = $state([]);
   let noteCountsMap: Map<string, number> = $state(new Map());
@@ -191,7 +200,7 @@
     </button>
   </div>
 
-  {#if loading}
+  {#if loading || syncing}
     <div class="loading">Loading projects...</div>
   {:else if projects.length === 0}
     <div class="empty">

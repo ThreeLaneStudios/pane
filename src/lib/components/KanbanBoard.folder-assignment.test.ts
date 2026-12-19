@@ -180,6 +180,7 @@ describe('KanbanBoard.svelte handleCreateNewTask folder assignment — #2377', (
       }
       const { render, cleanup, fireEvent } = await import('@testing-library/svelte/svelte5');
       const { default: KanbanBoard } = await import('./KanbanBoard.svelte');
+      const { mountBand } = await import('./_mountBand');
       const { canvasState } = await import('$lib/stores/canvas');
       const { projects } = await import('$lib/stores/app');
       const api = await import('$lib/api');
@@ -193,18 +194,20 @@ describe('KanbanBoard.svelte handleCreateNewTask folder assignment — #2377', (
       } as any);
       const spy = vi.spyOn(api, 'createSheet');
       const { container } = render(KanbanBoard, { props: {} });
+      // #1139: New Sheet is the Desk band's button now; the band calls the board's own handler.
+      mountBand();
       try {
         await vi.waitFor(() => expect(container.querySelector('.kanban-columns')).toBeTruthy());
 
-        await fireEvent.click(container.querySelector('[title="New Sheet"]') as HTMLElement);
+        await fireEvent.click(document.querySelector('[title="New Sheet"]') as HTMLElement);
         await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
         expect('folder_id' in (spy.mock.calls[0][0] as object)).toBe(false);
 
         const alphaTab = container.querySelector(`[role="tab"][data-folder-id="${ALPHA_FOLDER.id}"]`) as HTMLElement;
         expect(alphaTab).toBeTruthy();
         await fireEvent.click(alphaTab);
-        await vi.waitFor(() => expect((container.querySelector('[title="New Sheet"]') as HTMLButtonElement).disabled).toBe(false));
-        await fireEvent.click(container.querySelector('[title="New Sheet"]') as HTMLElement);
+        await vi.waitFor(() => expect((document.querySelector('[title="New Sheet"]') as HTMLButtonElement).disabled).toBe(false));
+        await fireEvent.click(document.querySelector('[title="New Sheet"]') as HTMLElement);
         await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
         expect((spy.mock.calls[1][0] as any).folder_id).toBe(ALPHA_FOLDER.id);
       } finally {

@@ -12,6 +12,7 @@ import { render, cleanup, fireEvent, screen } from '@testing-library/svelte/svel
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import KanbanBoard from './KanbanBoard.svelte';
+import { mountBand } from './_mountBand';
 import * as api from '$lib/api';
 import * as entityService from '$lib/services/entityService';
 import * as navigation from '$lib/services/navigation';
@@ -101,6 +102,8 @@ async function mountBoard(context: Record<string, unknown> = {}, opts: { loadPro
     context: { projectId: PROJECT_ID, projectName: 'Tabs Project', ...context },
   } as any);
   const result = render(KanbanBoard, { props: {} });
+  // #1139: New Note and New Sheet are the Desk band's buttons; they call the board's registered handlers.
+  mountBand();
   await vi.waitFor(() => {
     expect(result.container.querySelector('.kanban-columns')).toBeTruthy();
   });

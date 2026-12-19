@@ -107,15 +107,17 @@ describe('#920 the old folder view is gone', () => {
     expect(union.length).toBeGreaterThan(100);
   });
 
-  it('5: CanvasRenderer has no old-view loader cases, no getBreadcrumb, and its gate names only all_tasks, trash, note_editor, and project_config; the other branches stay', () => {
+  it('5: CanvasRenderer has no old-view loader cases, no getBreadcrumb, and there is no spinner gate (#1139); the other branches stay', () => {
     const renderer = code('lib/components/CanvasRenderer.svelte');
     for (const gone of [OLD_VIEW_ID, 'project_detail', 'folder_detail', 'getBreadcrumb']) {
       expect(renderer, gone).not.toContain(gone);
     }
-    const line = read('lib/components/CanvasRenderer.svelte').split('\n').find((l) => l.includes('{#if isLoading &&'));
-    expect(line, 'the render gate').toBeTruthy();
-    const excluded = Array.from(line!.matchAll(/currentCanvasState\.view !== '([a-z_]+)'/g)).map((m) => m[1]).sort();
-    expect(excluded).toEqual(['all_tasks', 'note_editor', 'project_config', 'trash']);
+    // #1139: the centred Desk spinner and its `{#if isLoading && ...}` gate are gone (the frame never
+    // unmounts for a load), so no render gate names an excluded view any more.
+    const source = read('lib/components/CanvasRenderer.svelte');
+    expect(source.split('\n').find((l) => l.includes('{#if isLoading &&')), 'no spinner gate is left').toBeUndefined();
+    expect(source).not.toContain('loading-spinner');
+    expect(source).toContain('<DeskFrame');
     for (const kept of ["'project_list'", "'note_editor'", "'kanban'", "'search_results'"]) {
       expect(renderer, kept).toContain(kept);
     }

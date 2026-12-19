@@ -143,23 +143,32 @@ describe('#1123 the project settings page stays mounted while its project loads'
 });
 
 describe('#1123 the other views behind the gate stay as they are', () => {
-  it('30: the exclusion list is all_tasks, trash, note_editor, project_config (the old folder view left it in #920), and not project_list', () => {
+  // #1139 PR 2 (scope section 6): the Desk spinner and its render gate are deleted, so no view is
+  // swapped for "Loading..." any more, and the exclusion list this test pinned has nothing to list.
+  // Its job (a loading page is never replaced) is now held by the frame: see 30b and the next test.
+  it('30: the Desk spinner and its render gate are gone: no view is excluded from a gate, because there is none', () => {
     const src = readFileSync(resolve(__dirname, 'CanvasRenderer.svelte'), 'utf-8');
-    const line = src.split('\n').find((l) => l.includes('{#if isLoading &&'));
-    expect(line, 'the render gate').toBeTruthy();
-    const excluded = Array.from(line!.matchAll(/currentCanvasState\.view !== '([a-z_]+)'/g)).map((m) => m[1]).sort();
-    expect(excluded).toEqual(['all_tasks', 'note_editor', 'project_config', 'trash']);
+    expect(src.split('\n').find((l) => l.includes('{#if isLoading &&'))).toBeUndefined();
+    expect(src).not.toContain('loading-state');
+    expect(src).not.toContain('loading-spinner');
   });
 
-  it('30b: PIN: project_list still shows its placeholder while its load is held', async () => {
+  it('30b: project_list still shows a loading indication while its load is held, inside a frame that is there and not swapped, and not a blank page', async () => {
     const held = deferred<Project[]>();
     vi.spyOn(api, 'syncProjectsWithNotebooks').mockReturnValue(held.promise as any);
     render(CanvasRenderer, { props: {} });
+    const frame = document.querySelector('[data-testid="desk-frame"]');
+    expect(frame, 'the frame is mounted before any page').not.toBeNull();
     canvasState.set({ view: 'project_list', data: {}, context: {} } as any);
     await flush();
-    await vi.waitFor(() => expect(document.querySelector('.loading-state')?.textContent ?? '').toContain('Loading...'));
+    expect(document.querySelector('[data-testid="desk-frame"]'), 'the same frame, never swapped for a placeholder').toBe(frame);
+    expect(frame!.querySelector('[data-testid="desk-frame-body"]'), 'the page is drawn inside the frame').not.toBeNull();
+    // The page's own loading line (ProjectsView), not a centred Desk spinner.
+    await vi.waitFor(() => expect(frame!.textContent ?? '').toContain('Loading projects...'));
+    expect(document.querySelector('.loading-spinner')).toBeNull();
     held.resolve([PROJECT]);
     await flush();
+    expect(document.querySelector('[data-testid="desk-frame"]')).toBe(frame);
   }, 15000);
 });
 
@@ -167,7 +176,7 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
   const NEW_ID = 'p-created';
   const CREATED: Project = { ...PROJECT, id: NEW_ID, name: 'Marketing Launch' } as any;
 
-  // jsdom has no layout, so the Desk's scroll position is a plain recorded value on its element.
+  // jsdom has no layout, so the Desk body's scroll position is a plain recorded value on its element.
   function recordScroll(el: HTMLElement) {
     let top = 0;
     Object.defineProperty(el, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => { top = v; } });
@@ -185,7 +194,8 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
       expect(el, 'the new-project form is drawn').not.toBeNull();
       return el!;
     });
-    const desk = document.querySelector<HTMLElement>('.canvas-content')!;
+    const frame = document.querySelector<HTMLElement>('[data-testid="desk-frame"]')!;
+    const desk = document.querySelector<HTMLElement>('[data-testid="desk-frame-body"]')!;
     recordScroll(desk);
     desk.scrollTop = 519; // "Create Project" sits near the bottom of the form
     const formHeader = document.querySelector<HTMLElement>('.page-header')!;
@@ -196,7 +206,12 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     await flush();
     await vi.waitFor(() => expect(document.body.textContent).toContain('Project configuration and AI context'));
 
-    expect(desk.scrollTop, 'the new page opens at the top of the Desk').toBe(0);
+    // #1130: a new page is a new body (a new scroll box), so it starts at the top by construction;
+    // the frame is the same element, never remounted.
+    const deskNow = document.querySelector<HTMLElement>('[data-testid="desk-frame-body"]')!;
+    expect(deskNow, 'a different body element from the one the form was scrolled in').not.toBe(desk);
+    expect(deskNow.scrollTop, 'the new page opens at the top of the Desk').toBe(0);
+    expect(document.querySelector('[data-testid="desk-frame"]'), 'the frame is the same element').toBe(frame);
     expect(document.querySelector('.page-header'), 'a new page, not the form page carried over').not.toBe(formHeader);
     expect(document.body.contains(name), 'the name field of the form is gone').toBe(false);
   }, 15000);
@@ -209,13 +224,17 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     canvasState.set({ view: 'project_config', data: {}, context: { projectId: PROJECT_ID } } as any);
     await flush();
     await vi.waitFor(() => expect(backLink()).not.toBeNull());
-    const desk = document.querySelector<HTMLElement>('.canvas-content')!;
+    const frame = document.querySelector<HTMLElement>('[data-testid="desk-frame"]')!;
+    const desk = document.querySelector<HTMLElement>('[data-testid="desk-frame-body"]')!;
     recordScroll(desk);
     desk.scrollTop = 300;
     canvasState.set({ view: 'project_config', data: {}, context: { projectId: NEW_ID } } as any);
     await flush();
     await vi.waitFor(() => expect(backLink()).not.toBeNull());
-    expect(desk.scrollTop).toBe(0);
+    const deskNow = document.querySelector<HTMLElement>('[data-testid="desk-frame-body"]')!;
+    expect(deskNow, 'a different body element').not.toBe(desk);
+    expect(deskNow.scrollTop).toBe(0);
+    expect(document.querySelector('[data-testid="desk-frame"]'), 'the frame is the same element').toBe(frame);
   }, 15000);
 
   it('31d: PIN: the same project (the gear trip) is not scrolled or replaced when its context is set again', async () => {
@@ -225,12 +244,16 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     await flush();
     await vi.waitFor(() => expect(backLink()).not.toBeNull());
     const before = backLink()!;
-    const desk = document.querySelector<HTMLElement>('.canvas-content')!;
+    const frame = document.querySelector<HTMLElement>('[data-testid="desk-frame"]')!;
+    const desk = document.querySelector<HTMLElement>('[data-testid="desk-frame-body"]')!;
     recordScroll(desk);
     desk.scrollTop = 120;
     canvasState.set({ view: 'project_config', data: {}, context: { projectId: PROJECT_ID, projectName: 'Settings Project' } } as any);
     await flush();
     expect(backLink()).toBe(before);
+    // The same body element (same page key), with the place it had.
+    expect(document.querySelector('[data-testid="desk-frame-body"]'), 'the same body element').toBe(desk);
+    expect(document.querySelector('[data-testid="desk-frame"]'), 'the frame is the same element').toBe(frame);
     expect(desk.scrollTop).toBe(120);
   }, 15000);
 });
