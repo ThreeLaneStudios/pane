@@ -81,7 +81,9 @@ async function flush() {
     await tick();
   }
 }
-const backLink = () => document.querySelector<HTMLElement>('.back-link');
+// #1139 PR 3: the back link is the Desk band's Board button; the page itself is its `.config-flow`.
+const backLink = () => document.querySelector<HTMLElement>('[data-testid="desk-band-board"]');
+const settingsPage = () => document.querySelector<HTMLElement>('.config-flow');
 
 beforeEach(() => {
   mockData.projects = [PROJECT] as any;
@@ -113,6 +115,8 @@ describe('#1123 the project settings page stays mounted while its project loads'
     expect(listSpy, 'the loader is running and held').toHaveBeenCalled();
     await vi.waitFor(() => expect(backLink(), 'the settings page is drawn').not.toBeNull());
     const before = backLink()!;
+    const pageBefore = settingsPage()!;
+    expect(pageBefore, 'the settings page is drawn').not.toBeNull();
     expect(before.textContent).toContain('Board');
     const record = get(boardReturn);
     expect(record, 'the record is live').toEqual({ projectId: PROJECT_ID, folderId: 'folder-alpha', scroll: { left: 40, top: 7, columns: { cabinet: 90 } } });
@@ -123,6 +127,7 @@ describe('#1123 the project settings page stays mounted while its project loads'
 
     // (a) The same node: the page was never replaced by the loading placeholder.
     expect(backLink(), 'the same back link node').toBe(before);
+    expect(settingsPage(), 'the same settings page node').toBe(pageBefore);
     expect(document.body.textContent).not.toContain('Loading...');
     // (b) The record is untouched.
     expect(get(boardReturn)).toEqual(record);
@@ -198,7 +203,7 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     const desk = document.querySelector<HTMLElement>('[data-testid="desk-frame-body"]')!;
     recordScroll(desk);
     desk.scrollTop = 519; // "Create Project" sits near the bottom of the form
-    const formHeader = document.querySelector<HTMLElement>('.page-header')!;
+    const formHeader = document.querySelector<HTMLElement>('.config-flow')!;
     expect(document.body.textContent).toContain('Create a new project');
 
     // What ProjectSettings does after create_project resolves.
@@ -212,7 +217,7 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     expect(deskNow, 'a different body element from the one the form was scrolled in').not.toBe(desk);
     expect(deskNow.scrollTop, 'the new page opens at the top of the Desk').toBe(0);
     expect(document.querySelector('[data-testid="desk-frame"]'), 'the frame is the same element').toBe(frame);
-    expect(document.querySelector('.page-header'), 'a new page, not the form page carried over').not.toBe(formHeader);
+    expect(document.querySelector('.config-flow'), 'a new page, not the form page carried over').not.toBe(formHeader);
     expect(document.body.contains(name), 'the name field of the form is gone').toBe(false);
   }, 15000);
 
@@ -244,6 +249,7 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     await flush();
     await vi.waitFor(() => expect(backLink()).not.toBeNull());
     const before = backLink()!;
+    const pageBefore = settingsPage()!;
     const frame = document.querySelector<HTMLElement>('[data-testid="desk-frame"]')!;
     const desk = document.querySelector<HTMLElement>('[data-testid="desk-frame-body"]')!;
     recordScroll(desk);
@@ -251,6 +257,7 @@ describe('#1123 a different project\'s settings page opens fresh, from the top (
     canvasState.set({ view: 'project_config', data: {}, context: { projectId: PROJECT_ID, projectName: 'Settings Project' } } as any);
     await flush();
     expect(backLink()).toBe(before);
+    expect(settingsPage(), 'the same settings page node').toBe(pageBefore);
     // The same body element (same page key), with the place it had.
     expect(document.querySelector('[data-testid="desk-frame-body"]'), 'the same body element').toBe(desk);
     expect(document.querySelector('[data-testid="desk-frame"]'), 'the frame is the same element').toBe(frame);

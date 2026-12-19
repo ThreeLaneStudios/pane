@@ -247,3 +247,125 @@ describe('the band is drawn from the frame, not from a page', () => {
     expect(document.querySelectorAll('[data-testid="desk-band-new-sheet"]')).toHaveLength(1);
   });
 });
+
+/**
+ * #1139 PR 3 (part of #799): the other pages adopt the one band. A page with no
+ * project names itself in the band's title; the project's settings page shows
+ * the dot, the project name, and its way out, and none of the project buttons.
+ */
+const title = () => document.querySelector('[data-testid="desk-band-title"]');
+const pageAction = () => document.querySelector<HTMLButtonElement>('[data-testid="desk-band-page-action"]');
+
+describe('the band on the pages with no project', () => {
+  it.each([
+    ['project_list', {}, 'All Projects'],
+    ['all_tasks', {}, 'All Tasks'],
+    ['trash', {}, 'Trash'],
+    ['search_results', { searchQuery: 'plan' }, 'Search results'],
+    ['project_config', {}, 'New Project'],
+  ])('%s: the band names the page and draws no project name, dot, or project button', async (view, context, text) => {
+    canvasState.set({ view, data: {}, context } as any);
+    await mount();
+    expect(title()!.textContent).toBe(text);
+    expect(document.querySelector('[data-testid="desk-band-name"]')).toBeNull();
+    expect(document.querySelector('.desk-band__dot')).toBeNull();
+    for (const id of ['new-sheet', 'new-note', 'settings', 'caret'] as const) expect(q(id), `${view}: ${id}`).toBeNull();
+  });
+
+  it('search results put the query beside the title', async () => {
+    canvasState.set({ view: 'search_results', data: {}, context: { searchQuery: 'plan' } } as any);
+    await mount();
+    expect(document.querySelector('[data-testid="desk-band-sub"]')!.textContent).toBe('plan');
+  });
+
+  it.each(['settings', 'home'])('%s: the band has no title of its own (the frame does not draw one there)', async (view) => {
+    canvasState.set({ view, data: {}, context: {} } as any);
+    await mount();
+    expect(title()).toBeNull();
+  });
+
+  it('the page title is one heading, and nothing else in the band is a heading', async () => {
+    canvasState.set({ view: 'trash', data: {}, context: {} } as any);
+    await mount();
+    expect(document.querySelectorAll('.desk-band h1, .desk-band h2')).toHaveLength(1);
+  });
+});
+
+describe('the band on the project settings page', () => {
+  beforeEach(() => {
+    canvasState.set({ view: 'project_config', data: {}, context: { projectId: 'p-one' } } as any);
+  });
+
+  it('shows the dot and the project name, and Board only: no New Sheet, New Note, or Project settings', async () => {
+    registerDeskActions({}, { board: () => {} });
+    await mount();
+    expect(document.querySelector('.desk-band__dot')).not.toBeNull();
+    expect(document.querySelector('[data-testid="desk-band-name"]')!.textContent).toBe('Website Redesign');
+    expect(title()).toBeNull();
+    expect(Array.from(document.querySelectorAll('.desk-band__actions > button')).map((b) => b.getAttribute('data-testid'))).toEqual(['desk-band-board']);
+    expect(q('board')!.textContent?.trim()).toBe('Board');
+  });
+
+  it('Board is disabled until the page registers it, then calls the page\'s own way out', async () => {
+    await mount();
+    expect(q('board')!.disabled).toBe(true);
+    const out = vi.fn();
+    registerDeskActions({}, { board: out });
+    await tick();
+    await fireEvent.click(q('board')!);
+    await vi.waitFor(() => expect(out).toHaveBeenCalledTimes(1));
+  });
+
+  it('the page names its own way out: "All Projects" when it was not opened from a board, with that as its title and name', async () => {
+    registerDeskActions({}, { board: () => {}, boardLabel: 'All Projects' });
+    await mount();
+    expect(q('board')!.textContent?.trim()).toBe('All Projects');
+    expect(q('board')!.getAttribute('aria-label')).toBe('All Projects');
+    expect(q('board')!.getAttribute('title')).toBe('All Projects');
+  });
+
+  it('the new-project form has the same way out, and no project dot or name', async () => {
+    canvasState.set({ view: 'project_config', data: {}, context: {} } as any);
+    registerDeskActions({}, { board: () => {}, boardLabel: 'All Projects' });
+    await mount();
+    expect(title()!.textContent).toBe('New Project');
+    expect(document.querySelector('.desk-band__dot')).toBeNull();
+    expect(q('board')!.textContent?.trim()).toBe('All Projects');
+  });
+});
+
+describe('a page action the page registers (New Project, Empty Trash)', () => {
+  it('is drawn in the band with the page\'s label and calls the page\'s handler', async () => {
+    canvasState.set({ view: 'project_list', data: {}, context: {} } as any);
+    const run = vi.fn();
+    registerDeskActions({}, { pageAction: { label: 'New Project', run, kind: 'primary' } });
+    await mount();
+    expect(pageAction()!.textContent?.trim()).toBe('New Project');
+    expect(pageAction()!.classList.contains('desk-btn')).toBe(true);
+    await fireEvent.click(pageAction()!);
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  });
+
+  it('is absent when the page registers none, and follows the page\'s own live value', async () => {
+    canvasState.set({ view: 'trash', data: {}, context: {} } as any);
+    let has = false;
+    registerDeskActions({}, { get pageAction() { return has ? { label: 'Empty Trash', run: () => {}, kind: 'danger' as const } : undefined; } });
+    await mount();
+    expect(pageAction()).toBeNull();
+    has = true;
+    // The getter reads a plain value here, so a new registration tells the band to read it again.
+    registerDeskActions({}, { get pageAction() { return has ? { label: 'Empty Trash', run: () => {}, kind: 'danger' as const } : undefined; } });
+    await tick();
+    expect(pageAction()!.textContent?.trim()).toBe('Empty Trash');
+  });
+
+  it('its clone in the measuring row carries no title and no test id', async () => {
+    canvasState.set({ view: 'project_list', data: {}, context: {} } as any);
+    registerDeskActions({}, { pageAction: { label: 'New Project', run: () => {} } });
+    await mount();
+    const row = document.querySelector('.desk-band__measure') as HTMLElement;
+    expect(row.querySelector('[data-measure="page-action"]')).not.toBeNull();
+    expect(row.textContent?.trim()).toBe('');
+    expect(document.querySelectorAll('[data-testid="desk-band-page-action"]')).toHaveLength(1);
+  });
+});

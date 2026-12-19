@@ -3,11 +3,19 @@
  * `docs/spec/home-views.md` §42.7. Opened from the board's gear, the back link
  * reads "Board" and returns to the same folder tab. Any other way in, it stays
  * "All Projects" and goes to the project list.
+ *
+ * #1139 PR 3: the back link is the Desk band's Board button now (the page
+ * registers it, the band draws it), so every case mounts the band beside the
+ * page and finds the link by the band's test id. What each case asserts is the
+ * same as before.
  */
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, fireEvent, cleanup } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import ProjectSettings from './ProjectSettings.svelte';
+import DeskHeader from './DeskHeader.svelte';
+import { canvasState } from '$lib/stores/canvas';
+import { deskActions } from '$lib/stores/deskActions';
 import * as navigation from '$lib/services/navigation';
 import { boardReturn, rememberBoardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
 
@@ -54,6 +62,8 @@ beforeAll(() => {
 
 let navSpy: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
+  (globalThis as any).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  deskActions.set(null);
   installInvokeMock();
   clearBoardReturn();
   navSpy = vi.spyOn(navigation, 'navigateTo').mockResolvedValue({} as any);
@@ -65,9 +75,16 @@ afterEach(() => {
   clearBoardReturn();
 });
 
+// The page and the band beside it, as the frame puts them: the page registers the way out, the band draws it.
+function renderPage(props: { projectId?: string }) {
+  canvasState.set({ view: 'project_config', data: {}, context: props.projectId ? { projectId: props.projectId } : {} } as any);
+  if (!document.querySelector('[data-testid="desk-band"]')) render(DeskHeader, {});
+  return render(ProjectSettings, props);
+}
+
 async function backLink(): Promise<HTMLElement> {
   return waitFor(() => {
-    const el = document.querySelector<HTMLElement>('.back-link');
+    const el = document.querySelector<HTMLElement>('[data-testid="desk-band-board"]');
     expect(el).toBeTruthy();
     return el as HTMLElement;
   });
@@ -76,7 +93,7 @@ async function backLink(): Promise<HTMLElement> {
 describe('ProjectSettings back link (#913)', () => {
   it('opened with a record for this project, the back link reads "Board" and returns to the board on the same folder', async () => {
     rememberBoardReturn(PROJECT_ID, 'folder-beta');
-    render(ProjectSettings, { projectId: PROJECT_ID });
+    renderPage({ projectId: PROJECT_ID });
     const link = await backLink();
     expect(link.textContent?.trim()).toBe('Board');
     await fireEvent.click(link);
@@ -86,7 +103,7 @@ describe('ProjectSettings back link (#913)', () => {
   });
 
   it('GUARD (passes before and after): opened with no record, the link reads "All Projects" and goes to the project list', async () => {
-    render(ProjectSettings, { projectId: PROJECT_ID });
+    renderPage({ projectId: PROJECT_ID });
     const link = await backLink();
     expect(link.textContent?.trim()).toBe('All Projects');
     await fireEvent.click(link);
@@ -96,7 +113,7 @@ describe('ProjectSettings back link (#913)', () => {
 
   it('a record for another project is ignored', async () => {
     rememberBoardReturn('some-other-project', 'folder-x');
-    render(ProjectSettings, { projectId: PROJECT_ID });
+    renderPage({ projectId: PROJECT_ID });
     const link = await backLink();
     expect(link.textContent?.trim()).toBe('All Projects');
     await fireEvent.click(link);
@@ -107,19 +124,19 @@ describe('ProjectSettings back link (#913)', () => {
 
   it('after returning once, a second visit by the right-click route reads "All Projects"', async () => {
     rememberBoardReturn(PROJECT_ID, null);
-    const first = render(ProjectSettings, { projectId: PROJECT_ID });
+    const first = renderPage({ projectId: PROJECT_ID });
     await fireEvent.click(await backLink());
     expect(navSpy).toHaveBeenCalledWith({ view: 'kanban', projectId: PROJECT_ID, folderId: undefined });
     first.unmount();
 
-    render(ProjectSettings, { projectId: PROJECT_ID });
+    renderPage({ projectId: PROJECT_ID });
     const link = await backLink();
     expect(link.textContent?.trim()).toBe('All Projects');
   });
 
   it('leaving the page by any other route drops the record, so a later visit by the right-click route reads "All Projects"', async () => {
     rememberBoardReturn(PROJECT_ID, 'folder-beta');
-    const first = render(ProjectSettings, { projectId: PROJECT_ID });
+    const first = renderPage({ projectId: PROJECT_ID });
     expect((await backLink()).textContent?.trim()).toBe('Board');
     first.unmount();
     expect(get(boardReturn)).toBeNull();
@@ -127,7 +144,7 @@ describe('ProjectSettings back link (#913)', () => {
 
   it('GUARD (passes before and after): create mode (no project) still reads "All Projects" and Cancel goes to the project list', async () => {
     rememberBoardReturn(PROJECT_ID, 'folder-beta');
-    render(ProjectSettings, {});
+    renderPage({});
     const link = await backLink();
     expect(link.textContent?.trim()).toBe('All Projects');
     await fireEvent.click(link);

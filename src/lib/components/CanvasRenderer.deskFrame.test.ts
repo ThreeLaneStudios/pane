@@ -15,6 +15,7 @@ import './_window-event-shim';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import CanvasRenderer from './CanvasRenderer.svelte';
@@ -57,18 +58,29 @@ if (typeof win.clearTimeout !== 'function') win.clearTimeout = globalThis.clearT
 if (!win.document && typeof document !== 'undefined') win.document = document;
 (globalThis as any).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
 
+// The one scan for a per-view scroll reset, run on the real sources and on a sample that must fail.
+const SCROLL_RESET = /scrollTop|scrollTo\(|scrollIntoView|settingsPageKey|deskEl/;
+const findScrollReset = (src: string): string | null => SCROLL_RESET.exec(src)?.[0] ?? null;
+
 describe('one scroll rule, not a list of pages', () => {
   const renderer = strip(read('CanvasRenderer.svelte'));
   const frame = strip(read('DeskFrame.svelte').slice(0, read('DeskFrame.svelte').indexOf('<style')));
 
   it('neither CanvasRenderer nor DeskFrame resets a scroll position', () => {
     for (const [name, src] of [['CanvasRenderer', renderer], ['DeskFrame', frame]] as const) {
-      expect(src, name).not.toMatch(/scrollTop|scrollTo\(|scrollIntoView|settingsPageKey|deskEl/);
+      expect(findScrollReset(src), name).toBeNull();
     }
   });
 
-  it('the scan can fail: a per-view reset in a sample is caught', () => {
-    expect('if (view === "project_config") deskEl.scrollTop = 0;').toMatch(/scrollTop|deskEl/);
+  it('the scan can fail: the real scan, run on a sample component that resets a scroll per view, finds it', () => {
+    const sample = strip(`<script>
+      let deskEl;
+      $effect(() => { if (view === "project_config") deskEl.scrollTop = 0; });
+    </script>
+    <div bind:this={deskEl}></div>`);
+    expect(findScrollReset(sample)).not.toBeNull();
+    // A reset named only in a comment is not a reset.
+    expect(findScrollReset(strip('// deskEl.scrollTop = 0\n<div></div>'))).toBeNull();
   });
 
   it('every view the switch draws is inside DeskFrame', () => {
@@ -109,6 +121,33 @@ describe('no page sets its own header height, padding, or border (the band is th
       expect(src, name).not.toMatch(/resolveHeaderButtonMode|HEADER_WIDE_THRESHOLD|HEADER_NARROW_THRESHOLD/);
       expect(src, name).not.toMatch(/board-category-dot|loadCategories/);
     }
+  });
+
+  it('the other pages hold none of their old header: no title, back link, header box, or own header padding', () => {
+    for (const name of ['ProjectsView.svelte', 'AllTasksView.svelte', 'Trash.svelte', 'ProjectSettings.svelte']) {
+      const src = strip(read(name));
+      expect(src, name).not.toMatch(/tasks-header|trash-header|class="header"|class="page-header"|class="back-link"|class="page-title"|class="title-row"|<h1\b/);
+      expect(src, name).not.toMatch(/\.tasks-header|\.trash-header|\.header \{|\.page-header|\.back-link|\.page-title|\.title-row|\.new-project-btn|\.empty-trash-btn/);
+    }
+    // And no page draws the band's job: the page title is the band's alone.
+    expect(strip(read('ProjectsView.svelte'))).not.toContain('<h1');
+    expect(strip(read('AllTasksView.svelte'))).not.toMatch(/<h2>All Tasks<\/h2>/);
+    expect(strip(read('Trash.svelte'))).not.toMatch(/<h2>Trash<\/h2>/);
+  });
+
+  it('each page hands the band what it used to draw itself, through the registry and not a copy', () => {
+    expect(strip(read('ProjectsView.svelte'))).toMatch(/registerDeskActions[\s\S]*pageAction[\s\S]*New Project/);
+    expect(strip(read('Trash.svelte'))).toMatch(/registerDeskActions[\s\S]*pageAction[\s\S]*Empty Trash/);
+    expect(strip(read('ProjectSettings.svelte'))).toMatch(/registerDeskActions[\s\S]*board:[\s\S]*boardLabel/);
+  });
+
+  it('CanvasRenderer draws the band for every page the frame holds except Settings and Home', () => {
+    const renderer = strip(read('CanvasRenderer.svelte'));
+    const rule = renderer.slice(renderer.indexOf('let bandShown'), renderer.indexOf('// Track navigation history'));
+    for (const view of ['kanban', 'note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config']) {
+      expect(rule, view).toContain(`'${view}'`);
+    }
+    expect(rule).not.toMatch(/'settings'|'home'/);
   });
 
   it('DeskHeader\'s one band takes its height, padding, and border from the tokens', () => {
@@ -171,6 +210,63 @@ describe('rendered: the frame outlives the page in it', () => {
     canvasState.set({ view: 'project_config', data: {}, context: { projectId: 'p-frame' } } as any);
     await flush();
     expect(document.querySelector('[data-testid="desk-frame"]')).toBe(frame);
+  });
+
+  it('every page the frame holds has the one band (the same element), and Settings and Home have none', async () => {
+    render(CanvasRenderer, { props: {} });
+    const frame = document.querySelector('[data-testid="desk-frame"]');
+    canvasState.set({ view: 'kanban', data: {}, context: { projectId: 'p-frame', projectName: 'Frame Project' } } as any);
+    await flush();
+    const band = document.querySelector('[data-testid="desk-band"]');
+    expect(band).not.toBeNull();
+    const pages: Array<[string, any, string]> = [
+      ['project_list', {}, 'All Projects'],
+      ['all_tasks', {}, 'All Tasks'],
+      ['trash', {}, 'Trash'],
+      ['search_results', { searchQuery: 'zebra' }, 'Search results'],
+      ['project_config', {}, 'New Project'],
+    ];
+    for (const [view, context, text] of pages) {
+      canvasState.set({ view, data: {}, context } as any);
+      await flush();
+      expect(document.querySelector('[data-testid="desk-frame"]'), view).toBe(frame);
+      expect(document.querySelector('[data-testid="desk-band"]'), `${view}: the same band element`).toBe(band);
+      expect(document.querySelector('[data-testid="desk-band-title"]')!.textContent, view).toBe(text);
+      expect(document.querySelectorAll('[data-testid="desk-band"]'), view).toHaveLength(1);
+    }
+    canvasState.set({ view: 'project_config', data: {}, context: { projectId: 'p-frame' } } as any);
+    await flush();
+    expect(document.querySelector('[data-testid="desk-band"]')).toBe(band);
+    expect(document.querySelector('[data-testid="desk-band-name"]')!.textContent).toBe('Frame Project');
+    for (const view of ['settings', 'home']) {
+      canvasState.set({ view, data: {}, context: {} } as any);
+      await flush();
+      expect(document.querySelector('[data-testid="desk-band"]'), `${view}: no band`).toBeNull();
+    }
+  });
+
+  it('a page\'s title is drawn once: All Projects, All Tasks, and Trash have one heading, the band\'s, and no old header', async () => {
+    render(CanvasRenderer, { props: {} });
+    for (const [view, text] of [['project_list', 'All Projects'], ['all_tasks', 'All Tasks'], ['trash', 'Trash']] as const) {
+      canvasState.set({ view, data: {}, context: {} } as any);
+      await flush();
+      const same = Array.from(document.querySelectorAll('[data-testid="desk-frame"] h1, [data-testid="desk-frame"] h2')).filter((h) => h.textContent?.trim() === text);
+      expect(same, view).toHaveLength(1);
+      expect(same[0].closest('[data-testid="desk-band"]'), `${view}: it is the band's`).not.toBeNull();
+    }
+  });
+
+  it('New Project is the band\'s button on All Projects, once, and it opens the new-project form', async () => {
+    render(CanvasRenderer, { props: {} });
+    canvasState.set({ view: 'project_list', data: {}, context: {} } as any);
+    await flush();
+    const buttons = Array.from(document.querySelectorAll('button')).filter((b) => b.textContent?.trim() === 'New Project');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].closest('[data-testid="desk-band"]')).not.toBeNull();
+    buttons[0].click();
+    await flush();
+    expect(get(canvasState).view).toBe('project_config');
+    expect(get(canvasState).context.projectId).toBeUndefined();
   });
 
   it('no centred Desk spinner is drawn while a page loads', async () => {
