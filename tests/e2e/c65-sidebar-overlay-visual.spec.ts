@@ -672,6 +672,23 @@ function boardRows(folderNames: string[]) {
   return { project, folders, all: [project, ...folders, system] };
 }
 
+/**
+ * #925 Piece B: the Desk opening from Home is a motion (the frame slides in, the chat glides to its
+ * place). A test that opens a page from Home and then reads boxes reads them once that motion has
+ * ended, on the engine's own state: no animation on the frame, the body, or the chat, and the page's
+ * phase (`data-desk`, absent before Piece B) is `open`. No timer.
+ */
+async function settleDeskMotion(page: import('@playwright/test').Page) {
+  await expect.poll(() => page.evaluate(() => {
+    const app = document.querySelector('.app') as HTMLElement;
+    const running = document.getAnimations().filter((a) => {
+      const t = a.effect && (a.effect as KeyframeEffect).target as Element | null;
+      return !!t && (t.matches('.desk-frame') || t.matches('.app > .chat-panel') || t.matches('[data-testid="desk-frame-body"]'));
+    });
+    return running.length === 0 && (app.dataset.desk === undefined || app.dataset.desk === 'open');
+  }), { message: 'the Desk has finished opening' }).toBe(true);
+}
+
 async function openFolderBoard(page: import('@playwright/test').Page, width: number, folderNames: string[]) {
   const rows = boardRows(folderNames);
   await page.setViewportSize({ width, height: 900 });
@@ -699,6 +716,7 @@ async function openFolderBoard(page: import('@playwright/test').Page, width: num
   }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders });
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
+  await settleDeskMotion(page);
 }
 
 /**
@@ -967,6 +985,7 @@ async function openMenuBoard(
   }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders, categories: opts.categories ?? null });
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   await expect(page.locator('.pane-card').first()).toBeVisible();
+  await settleDeskMotion(page);
 }
 
 /**
@@ -1672,6 +1691,7 @@ async function openDeskNote(
   await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   const chat = page.locator('.app > .chat-panel');
   await expect(chat).toBeVisible();
+  await settleDeskMotion(page);
   return (await chat.boundingBox())!;
 }
 
@@ -1937,6 +1957,7 @@ async function openScrollBoard(page: Pg, width: number, height = 700) {
   await expect(page.locator('.kanban-column:nth-child(1) .column-content .pane-card').first()).toBeVisible();
   // The collapse state has arrived: Done is collapsed by default.
   await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
+  await settleDeskMotion(page);
 }
 
 /** Every position the board has, read from the live DOM, with the measured room each one has. */
@@ -2313,6 +2334,7 @@ async function openNoteOfOtherProject(page: Pg) {
     w.__activeProjectId = () => { let v: any; app.activeProject.subscribe((p: any) => (v = p?.id))(); return v; };
   }, { projectId: BOARD_PROJECT_ID, otherId: OTHER_PROJECT_ID });
   await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  await settleDeskMotion(page);
   expect(await page.evaluate(() => (window as any).__activeProjectId()), 'the active project is still A').toBe(BOARD_PROJECT_ID);
 }
 
