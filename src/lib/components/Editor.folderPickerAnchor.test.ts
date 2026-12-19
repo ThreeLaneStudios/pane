@@ -14,14 +14,14 @@ const src = readFileSync(resolve(__dirname, 'Editor.svelte'), 'utf-8')
   .replace(/^\s*\/\/.*$/gm, '');
 
 describe('#925 B the Folder picker anchor stores its left edge once', () => {
-  it('the expression "window.innerWidth - <right> - FOLDER_PICKER_WIDTH" appears at most once', () => {
-    const hits = src.match(/window\.innerWidth\s*-\s*[\w.]*\bright\b\s*-\s*FOLDER_PICKER_WIDTH/g) ?? [];
+  it('the picker\'s left edge, the right edge less FOLDER_PICKER_WIDTH, is written at most once', () => {
+    const hits = src.match(/[\w.]*\bright\b\s*-\s*FOLDER_PICKER_WIDTH/g) ?? [];
     expect(hits.length).toBeLessThanOrEqual(1);
   });
 
   it('the anchor holds { top, left } and nothing reads a stored right edge', () => {
     expect(src).not.toMatch(/pillFolderAnchor\.right/);
-    expect(src).toMatch(/pillFolderAnchor\s*=\s*\{\s*top:[^}]*left:\s*window\.innerWidth\s*-\s*r\.right\s*-\s*FOLDER_PICKER_WIDTH\s*\}/);
+    expect(src).toMatch(/pillFolderAnchor\s*=\s*\{\s*top:[^}]*left:\s*r\.right\s*-\s*FOLDER_PICKER_WIDTH\s*\}/);
   });
 
   it('the box and the window fit both read the stored left', () => {
