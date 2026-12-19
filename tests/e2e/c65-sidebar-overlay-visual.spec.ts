@@ -4379,10 +4379,10 @@ for (const side of SIDES) {
     }
     await page.setViewportSize({ width: 900, height: 800 });
     await setMenuPinned(page, true);
-    await frames2(page);
+    const t = await tokens925(page);
+    await expect.poll(async () => (await shell925(page)).rail!.width, { message: 'the pinned rail has arrived at its width' }).toBeCloseTo(t.rail, 0);
     await settled925(page, 'closed');
     const pinned = await homeState();
-    const t = await tokens925(page);
     console.log(`#925 B9 Home chat rectangle (${side}, 900 wide, menu pinned): ${JSON.stringify(pinned.chat)}, rail ${t.rail}`);
     expect(pinned.chat!.width, 'the pinned rail is read from the token').toBeCloseTo(900 - t.rail, 0);
     await go925(page, 'board');
@@ -4453,6 +4453,9 @@ for (const side of SIDES) {
     await setChatSide(page, side);
     await setMenuPinned(page, true);
     await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+    // The pinned rail glides to its width; the divider is where it will stay once the spacer has arrived.
+    const rail = (await tokens925(page)).rail;
+    await expect.poll(async () => (await shell925(page)).rail!.width, { message: 'the rail has arrived at its pinned width' }).toBeCloseTo(rail, 0);
     const intent = () => page.evaluate(async () => {
       const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
       const app = await load('/src/lib/stores/app.ts');
