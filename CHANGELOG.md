@@ -8,6 +8,13 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The chat now sits on the left and the Desk on the right, with one divider between them. Drag the divider to resize; drag the chat smaller than its minimum and it folds to a strip you can click to bring it back at its last width. Double-click the divider to go back to the default width. The divider also works from the keyboard: Tab to it, use the arrow keys to resize, and Enter to fold or unfold. (#925)
+- A wide chat can no longer squeeze the Desk, whatever size the window is. In a window too small for your chat width, the chat is drawn narrower and gets its width back when the window is wider again; if there is no room for both, the chat folds to its strip and says why. (#1108)
+- Folding the chat no longer throws away a message you were typing: the draft, the scroll position, and the open session are still there when you unfold it. (#925)
+- The small fold button in the chat's top corner is gone; the divider, its strip, and Cmd+\ fold the chat. Home keeps its chat in the middle. (#925)
+- A note's due-date picker and its Move to folder menu now open fully inside the window; they could be cut off at the window's edge. (#925)
+- internal: one layout rule (`resolveChatLayout`) and the `chatSide` store set the chat's width, fold, and side from CSS tokens; the narrow slide-over and the chat half of `deriveResponsiveState` are deleted. (#925)
+
 - After you create a project, Pane now opens its board instead of its settings page. Project settings is one click away in the header. (#1140)
 - internal: Create Project refreshes the project list before it opens the board, so the header names the new project and the folder tabs show at once. (#1140)
 - All Projects now scrolls when you have more projects than fit on the screen. (#1144)

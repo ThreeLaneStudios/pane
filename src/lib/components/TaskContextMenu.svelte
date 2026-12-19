@@ -218,8 +218,8 @@
     border: 1px solid rgba(0, 228, 228, 0.2);
     border-radius: 8px;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
-    /* Above the chat panel (1001), so a menu opened near the Desk's right edge
-       is not painted behind it. */
+    /* Above the chat panel (1001), so a menu opened near the Desk's edge on
+       the chat's side (either side, #925) is not painted behind it. */
     z-index: 1002;
     min-width: 160px;
     box-sizing: border-box;

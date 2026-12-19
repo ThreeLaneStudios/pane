@@ -95,11 +95,6 @@
     placeholder?: string;
     projectId?: string;
     disabled?: boolean;
-    /**
-     * Folds the chat. When set, the temporary fold button shows (#925 replaces
-     * it); a surface that cannot fold passes nothing.
-     */
-    onClose?: () => void;
     memoryIndicator?: string;
     memoryToast?: string;
     memoryToastId?: string;
@@ -243,7 +238,6 @@
     placeholder = 'Message your agents…',
     projectId = '__global__',
     disabled = false,
-    onClose,
     memoryIndicator = '',
     memoryToast = '',
     memoryToastId = '',
@@ -1068,18 +1062,6 @@
 </script>
 
 <div class="chat-panel" ondragover={handleDragOver} ondragleave={handleDragLeave} ondrop={handleDrop} class:drag-over={isDragOver}>
-  {#if onClose}
-    <!-- TEMPORARY fold button (#905b, Matt's ruling on #905). The old header's
-         fold button went with the header in #905c, so this is the only fold
-         control on every page until the final layout (#925) replaces it with
-         the chat's own fold control. Remove it in #925. -->
-    <div class="fold-row">
-      <button type="button" class="fold-btn" onclick={onClose} aria-label="Fold the chat" title="Fold the chat">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9,18 15,12 9,6"></polyline></svg>
-      </button>
-    </div>
-  {/if}
-
   {#if reconnectIndicator}
     <!-- §22C.12.4: Passive reconnect indicator — does NOT block input (#945) -->
     <div class="reconnect-indicator" role="status" aria-live="polite">
@@ -1613,27 +1595,6 @@
     flex-direction: column;
     flex-shrink: 0;
   }
-
-  .fold-row {
-    display: flex;
-    justify-content: flex-end;
-    flex-shrink: 0;
-    padding: 6px 8px 0;
-  }
-  .fold-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    border: 0;
-    border-radius: 6px;
-    background: none;
-    color: var(--fg-3, rgba(255, 255, 255, 0.5));
-    cursor: pointer;
-  }
-  .fold-btn:hover { color: var(--fg-1, #e0e0e0); background: rgba(255, 255, 255, 0.06); }
-  .fold-btn:focus-visible { outline: 2px solid var(--accent, #00e4e4); outline-offset: 1px; }
 
   /* §395 PR7: Old chat header styles removed. The session header itself went
      in #905c; the session switcher in the composer is the one session control. */

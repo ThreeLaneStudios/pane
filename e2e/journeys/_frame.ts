@@ -67,7 +67,9 @@
 // `getBoundingClientRect()` and nothing else is painted over its centre
 // point, so this test does not catch it. Not exercised by this journey's
 // six steps (nothing here scrolls); flagged, not solved, here and in the
-// spec.
+// spec. #925 amendment 5: `measureTouched` now measures only the part of
+// an element its clipping ancestors and the window leave visible, and
+// reads "covered" at that part's centre (see its own comment).
 import type { TauriPage } from '@srsholmes/tauri-playwright';
 // #585 PR 2 of 4: `.ts` extensions added to these two relative imports --
 // a behavior-preserving fix, not a mechanism change. Playwright's and
@@ -157,16 +159,42 @@ async function measureTouched(
   resolveExpr: string,
 ): Promise<TouchedMeasurement> {
   try {
+    // #925 amendment 5: the box is the part a reader can SEE. Starting from the element's own
+    // box, each ancestor in its containing-block chain whose overflow clips an axis (hidden,
+    // scroll, auto, or clip) cuts that axis to its border box (a safe over-estimate by the
+    // border and scrollbar). The chain: after a `position: fixed` box nothing above it clips
+    // (only the window does); after a `position: absolute` box, static ancestors are skipped
+    // until the first positioned one. The walk stops below `<body>`: the root's and body's
+    // overflow clip the window, which the window clip below already does. Then the box is cut
+    // to the window (the root's client size). Nothing left gives no box, so the element is
+    // dropped exactly as a gone one is. `covered` is read at the centre of the visible box,
+    // since the raw centre may be scrolled away. Known limit: an ancestor with a `transform`
+    // (or `filter`, or `contain`) is a containing block for fixed descendants; that is not
+    // modelled, so such a fixed descendant is clipped only by the window.
     const result = await pageLike.evaluate<TouchedMeasurement | null>(`(() => {
       const el = ${resolveExpr};
       if (!el) return null;
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return { box: null, covered: false };
-      const cx = r.left + r.width / 2;
-      const cy = r.top + r.height / 2;
-      const top = document.elementFromPoint(cx, cy);
+      const clips = (v) => v === 'hidden' || v === 'scroll' || v === 'auto' || v === 'clip';
+      let x0 = r.left, y0 = r.top, x1 = r.right, y1 = r.bottom;
+      let pos = getComputedStyle(el).position || 'static';
+      for (let a = el.parentElement; a && a !== document.body && a !== document.documentElement && pos !== 'fixed'; a = a.parentElement) {
+        const cs = getComputedStyle(a);
+        const aPos = cs.position || 'static';
+        if (pos === 'absolute' && aPos === 'static') continue;
+        const b = a.getBoundingClientRect();
+        if (clips(cs.overflowX)) { x0 = Math.max(x0, b.left); x1 = Math.min(x1, b.right); }
+        if (clips(cs.overflowY)) { y0 = Math.max(y0, b.top); y1 = Math.min(y1, b.bottom); }
+        pos = aPos;
+      }
+      const root = document.documentElement;
+      x0 = Math.max(x0, 0); y0 = Math.max(y0, 0);
+      x1 = Math.min(x1, root.clientWidth); y1 = Math.min(y1, root.clientHeight);
+      if (x1 - x0 <= 0 || y1 - y0 <= 0) return { box: null, covered: false };
+      const top = document.elementFromPoint((x0 + x1) / 2, (y0 + y1) / 2);
       const covered = !(top === el || (top && el.contains(top)));
-      return { box: { x: r.left, y: r.top, width: r.width, height: r.height }, covered };
+      return { box: { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }, covered };
     })()`);
     return result ?? { box: null, covered: false };
   } catch {
@@ -374,11 +402,11 @@ function unionRects(boxes: Rect[]): Rect | null {
  *     backdrop around it (this round's `AgentCreateOverlay.svelte` fix,
  *     §25.13's new convention line) -- that's what lets this climb land
  *     on the tight card instead of the whole screen.
- *   - `.app` -- the one and only window root (`src/routes/+page.svelte`
- *     line 642).
+ *   - `.app` -- the one and only window root (the `.app`, `.main-content`,
+ *     and `.chat-panel` shell in `src/routes/+page.svelte`).
  *   - A panel root: an element that is a direct child of one of the
  *     three fixed app-shell slots -- `.app`, `.main-content`, or
- *     `.chat-panel` (`+page.svelte` lines 642-712).
+ *     `.chat-panel` (the same shell in `src/routes/+page.svelte`).
  *
  * No "looks like a card" descent into styling/CSS to find a tighter fit
  * -- a recognized boundary is a role or a structural position, never a

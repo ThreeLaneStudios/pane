@@ -30,23 +30,30 @@ describe('#2536 — Settings page hosts no chat pane', () => {
     expect(pageSource).toMatch(/\{#if \$canvasState\.view !== 'settings'\}/);
   });
 
-  it('the settings-exclusion gate wraps the ChatSidebar mount, not just part of the chat UI', () => {
+  // #925 (amendment 1, row R6): the DOM order is now chat, divider, Desk, so
+  // the Desk (`.main-content`) follows the gate and `{/if}\n</div>` no longer
+  // marks the gate's end. The end is found by counting `{#if` and `{/if}`.
+  it('the settings-exclusion gate wraps the ChatSidebar mount, the divider, and the strip, and not the Desk', () => {
     const gateIdx = pageSource.indexOf("{#if $canvasState.view !== 'settings'}");
     expect(gateIdx).toBeGreaterThan(-1);
 
-    const chatSidebarIdx = pageSource.indexOf('<ChatSidebar', gateIdx);
-    const resizeHandleIdx = pageSource.indexOf('chat-resize-handle', gateIdx);
-    const collapsedBtnIdx = pageSource.indexOf('chat-panel-collapsed', gateIdx);
+    let depth = 0;
+    let closeIdx = -1;
+    const tag = /\{#if\b|\{\/if\}/g;
+    tag.lastIndex = gateIdx;
+    for (let m = tag.exec(pageSource); m; m = tag.exec(pageSource)) {
+      depth += m[0] === '{/if}' ? -1 : 1;
+      if (depth === 0) { closeIdx = m.index; break; }
+    }
+    expect(closeIdx).toBeGreaterThan(gateIdx);
 
-    // All three chat-hosting pieces must appear AFTER the gate opens (i.e. are inside it).
-    expect(chatSidebarIdx).toBeGreaterThan(gateIdx);
-    expect(resizeHandleIdx).toBeGreaterThan(gateIdx);
-    expect(collapsedBtnIdx).toBeGreaterThan(gateIdx);
-
-    // And the gate's matching {/if} must close after all three (find the block end by
-    // locating the final closing brace of the top-level app div: {/if}\n</div> in source).
-    const closeIdx = pageSource.indexOf('{/if}\n</div>', gateIdx);
-    expect(closeIdx).toBeGreaterThan(collapsedBtnIdx);
+    for (const piece of ['<ChatSidebar', 'chat-resize-handle', 'chat-panel-collapsed']) {
+      const at = pageSource.indexOf(piece, gateIdx);
+      expect(at, `${piece} is inside the gate`).toBeGreaterThan(gateIdx);
+      expect(at, `${piece} is inside the gate`).toBeLessThan(closeIdx);
+    }
+    // Settings keeps the Desk: it is outside the gate, after its end.
+    expect(pageSource.indexOf('class="main-content"', gateIdx)).toBeGreaterThan(closeIdx);
   });
 
   it('Settings.svelte itself does not import or reference ChatSidebar or SessionsDrawer', () => {

@@ -50,7 +50,7 @@ Reference mockups: ~/Shared/ExampleApp/docs/design/mockups/
 - Columns: Cabinet, In Progress, Done (mapped to note status)
 - Cards: transparent gray, title + metadata
 - Horizontal scroll independent of chat panel
-- Chat overlays right side, kanban scrolls underneath
+- Chat sits beside the board, on the left by default, with one divider between them; it is never drawn over the board (#925, §42.11 in `docs/spec/home-views.md`)
 - Chat closeable — when closed, kanban gets full width
 
 **State 3: Note Editor**

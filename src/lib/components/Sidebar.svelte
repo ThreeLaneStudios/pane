@@ -939,7 +939,9 @@
 
   .sidebar {
     /* #3188: was a literal `40px` duplicated here and in +page.svelte's
-       `.chat-panel.home-view { left: 40px }` — both bound to the same
+       `.chat-panel.home-view { left: 40px }` (removed with the narrow
+       slide-over in #925; the chat is in flow after the rail spacer at
+       every width now) — both bound to the same
        rail width without anything tying them together. `--sidebar-rail-
        width` is declared once on `.app` (+page.svelte), inherited down
        through the DOM to this element (CSS custom properties inherit
@@ -959,9 +961,10 @@
        item everywhere, not just at narrow/medium). Narrow *looked*
        overlay-correct only because #3187's unrelated `@media
        (max-width: 899px) { .chat-panel { position: fixed } }` rule
-       happens to take `.chat-panel` out of flow below 900px too — a
-       side effect, not a mechanism this component owns or can rely on
-       at medium/wide, where `.chat-panel` stays a normal flex sibling.
+       happened to take `.chat-panel` out of flow below 900px too — a
+       side effect, not a mechanism this component owns or can rely on.
+       #925 removed that rule: `.chat-panel` is a normal flex sibling at
+       every width now.
        `position: absolute` here, unconditionally (not just during
        hover), makes this element genuinely positioned at all three
        bands, so growing to 220px on hover is a real stacking

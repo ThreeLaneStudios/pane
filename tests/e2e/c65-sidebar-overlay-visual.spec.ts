@@ -43,7 +43,7 @@ import { setupHomeView } from './home-fixtures';
  */
 
 const VIEWPORTS = {
-  narrow: { width: 800, height: 900 },   // < 900: sidebar collapsed, chat becomes a slide-over
+  narrow: { width: 800, height: 900 },   // < 900: sidebar collapsed; the chat stays in flow beside the Desk (#925), folding to its strip when the two minimums do not fit
   medium: { width: 1000, height: 900 },  // < 1200: sidebar collapsed, chat in flow
   // #3191 correction: was commented "sidebar never collapsed — 'rest' and
   // 'hover' are the same DOM already." Reed's audit found that claim false
@@ -793,8 +793,9 @@ for (const width of [1000, 1400]) {
 }
 
 /**
- * The Desk's width is not a steady function of the window's: at 800 the chat is
- * a slide-over, so the Desk is wider than at 900. These two tests therefore
+ * The Desk's width is not a steady function of the window's: the chat's width
+ * is clamped by the layout rule and can fold to its strip (#925), so the Desk
+ * at 800 is not simply narrower than at 900. These two tests therefore
  * narrow the tab row's own box, one step at a time, which is the input the fit
  * reads.
  */
@@ -1184,7 +1185,24 @@ async function dotBoxes(page: import('@playwright/test').Page) {
     document.body.appendChild(probe);
     const grey = getComputedStyle(probe).backgroundColor;
     probe.remove();
+    // #925 amendment 3: the width of an ellipsis in the name's own font, measured (the floor a cut name must keep).
+    const ell = document.createElement('span');
+    ell.style.cssText = `position:absolute;visibility:hidden;white-space:nowrap;font:${getComputedStyle(h2).font}`;
+    ell.textContent = '\u2026';
+    document.body.appendChild(ell);
+    const ellipsisWidth = ell.getBoundingClientRect().width;
+    ell.remove();
+    // The band's left side at its natural width, from the hidden measuring row the band's own rule reads.
+    const natural = header.querySelector('[data-measure="left"]') as HTMLElement | null;
+    const naturalLeft = natural ? natural.getBoundingClientRect().width : NaN;
+    const hcs = getComputedStyle(header);
+    const room = header.clientWidth - (parseFloat(hcs.paddingLeft) || 0) - (parseFloat(hcs.paddingRight) || 0);
+    const actionsWidth = header.querySelector('.desk-band__actions')!.getBoundingClientRect().width;
     return {
+      nameText: h2.textContent ?? '',
+      ellipsisWidth,
+      naturalLeft,
+      naturalFits: naturalLeft + (parseFloat(hcs.columnGap) || 0) + actionsWidth <= room + 0.5,
       header: rect(header)!,
       padLeft: parseFloat(getComputedStyle(header).paddingLeft) || 0,
       gap: parseFloat(getComputedStyle(left).columnGap) || 0,
@@ -1205,6 +1223,16 @@ async function dotBoxes(page: import('@playwright/test').Page) {
   });
 }
 type DotBoxes = Awaited<ReturnType<typeof dotBoxes>>;
+
+/** #925 amendment 3 (Matt, Dec 19): a name that does not fit keeps at least its ellipsis, ends in one, and keeps its full text in the page. */
+function nameFloorProblems(d: DotBoxes, fullName: string): string[] {
+  const EPS = 0.5;
+  const problems: string[] = [];
+  if (d.name.width < d.ellipsisWidth - EPS) problems.push(`the name box collapsed below its own ellipsis (${d.name.width.toFixed(1)} < ${d.ellipsisWidth.toFixed(1)})`);
+  if (d.nameText.trim() !== fullName) problems.push(`the full name is not available ("${d.nameText.trim()}")`);
+  if (d.nameCut && d.nameOverflow !== 'ellipsis') problems.push('a cut name is not ended with an ellipsis');
+  return problems;
+}
 
 /** Everything #1121 requires of the header at any width. Empty means it holds. */
 function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: number; height: number }): string[] {
@@ -1230,19 +1258,23 @@ function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: nu
   return problems;
 }
 
-for (const width of [700, 800, 1000, 1400]) {
+// #925 amendment 2, item 2: 900 (the app's own minimum window) replaces 800.
+for (const width of [700, 900, 1000, 1400]) {
   test(`#1121 a dot in the category colour leads the board header, then the name, and no back arrow is left (${width}px)`, async ({ page }) => {
     await openMenuBoard(page, { width, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
     const menuDot = await sidebarDotSize(page);
     expect(menuDot.width, 'the left menu dot size was read from Sidebar.svelte').toBeGreaterThan(0);
     let b = await dotBoxes(page);
     await expect.poll(async () => { b = await dotBoxes(page); return dotHeaderProblems(b, DOT_RGB, menuDot); }, { message: `settled at ${width}` }).toEqual([]);
-    expect(b.nameCut, 'a short name is not cut').toBe(false);
+    // #925 amendment 3 (Matt, Dec 19): at the narrowest Desk a normal name may end in an ellipsis. Whether it fits is read
+    // from the band's own measuring row, not from a width typed here.
+    if (b.naturalFits) expect(b.nameCut, 'a short name is not cut when it fits').toBe(false);
+    else expect(nameFloorProblems(b, 'Website Redesign'), 'a name that does not fit ends in an ellipsis and keeps its text').toEqual([]);
     expect(b.dotLabel).toBe(DOT_CATEGORY);
     expect(b.dotTitle).toBe(DOT_CATEGORY);
     const hb = await headerBoxes(page);
     expect(gearHeaderProblems(hb)).toEqual([]);
-    console.log(`#1121 header at ${width}: dot ${b.dot!.left.toFixed(1)} to ${b.dot!.right.toFixed(1)} (${b.dot!.width} by ${b.dot!.height}), name from ${b.name.left.toFixed(1)}, gap ${b.gap}`);
+    console.log(`#1121 header at ${width}: dot ${b.dot!.left.toFixed(1)} to ${b.dot!.right.toFixed(1)} (${b.dot!.width} by ${b.dot!.height}), name from ${b.name.left.toFixed(1)}, gap ${b.gap}, name fits ${b.naturalFits}, cut ${b.nameCut}`);
   });
 }
 
@@ -1458,6 +1490,12 @@ const insideWindow = (box: { x: number; y: number; width: number; height: number
 
 test('#912 the tab menu stays inside the window opened at each corner of an 800 by 600 window, and in a short window it is capped and scrolls', async ({ page }) => {
   await openFolderBoard(page, 800, FEW_FOLDERS);
+  // #925 amendment 2, item 3: the chat folded so the tab row shows its tabs as on main; the subject is the window clamp, not the Desk.
+  await page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    app.chatSidebarOpen.set(false);
+  });
   await page.setViewportSize({ width: 800, height: 600 });
   const W = 800;
   const H = 600;
@@ -1499,9 +1537,9 @@ test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with th
   await expect(page.locator('[data-testid="folder-tabs"] [role="tab"]', { hasText: 'Content' })).toBeFocused();
 });
 
-// 900 is the window's minimum width (tauri.conf.json) and the first width at which the chat is a
-// z-index 1001 panel. Below 900 the page closes the chat and its rule is a z-index 100 slide-over
-// that the app cannot open (`deriveResponsiveState`), so 800 is not a state a user can reach.
+// 900 is the window's minimum width (tauri.conf.json). The chat is the z-index 1001 panel in flow
+// beside the Desk at every width (#925 removed the narrow slide-over); below the two minimums it
+// folds to its strip by the layout rule (`chatLayout.ts`).
 // The tab used is a short, second folder name (not the default folder, whose delete is off): with the frame's own gap and border the Desk is a little narrower at 900 with the chat open, and a longer name sits under More there.
 for (const width of [900, 1000, 1400]) {
   test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px)`, async ({ page }) => {
@@ -1551,26 +1589,21 @@ for (const width of [900, 1000, 1400]) {
     await page.getByRole('button', { name: 'Cancel' }).click();
     await expect(confirm).toHaveCount(0);
 
-    // The More list: it opens at the end of a full row, over the chat's edge.
+    // The More list: it opens at the end of a full row.
     const more = page.locator('[aria-label="More folders"]');
     await expect(more).toBeVisible();
     await more.click();
     const list = page.locator('[data-testid="folder-tabs"] [role="menu"]');
     await expect(list).toBeVisible();
     const listBox = await boxOf(list);
-    expect(listBox.x + listBox.width, 'the More list reaches into the chat\'s box').toBeGreaterThan(chat.x);
-    const moreHit = await list.evaluate((el) => {
-      // Test the point of the list that lies over the chat, not only its centre.
-      const b = el.getBoundingClientRect();
-      const chatEl = document.querySelector('.app > .chat-panel') as HTMLElement;
-      const c = chatEl.getBoundingClientRect();
-      const x = Math.min(b.right - 2, Math.max(b.left + 2, c.left + 4));
-      const y = b.top + Math.min(b.height / 2, 40);
-      const hit = document.elementFromPoint(x, y);
-      return { ok: !!hit && el.contains(hit), x, y, list: [b.left, b.right, b.top, b.bottom], chat: [c.left, c.right], hit: hit?.className, z: getComputedStyle(el).zIndex };
-    });
-    expect(moreHit.ok, `the More list is on top where it overlaps the chat: ${JSON.stringify(moreHit)}`).toBe(true);
-    console.log(`#912 ${width}: chat ${chat.x.toFixed(0)}..${(chat.x + chat.width).toFixed(0)}, tab menu centre ${(menuBox.x + menuBox.width / 2).toFixed(0)}, More list ${listBox.x.toFixed(0)}..${(listBox.x + listBox.width).toFixed(0)}`);
+    // #925 (amendment 1, R9): the More list opens at the end of the tab row, which is no longer next
+    // to the chat, so the chat is moved over it by CSS (a transform, no layout change) and the list must
+    // still be the topmost thing at its centre.
+    await coverWithChat(page, list);
+    const hit = await topmostAtCentre(list);
+    expect(hit.overChat, 'the More list centre is inside the chat\'s box').toBe(true);
+    expect(hit.ok, `the More list is topmost over the chat: ${JSON.stringify(hit)}`).toBe(true);
+    console.log(`#912 ${width}: chat ${chat.x.toFixed(0)}..${(chat.x + chat.width).toFixed(0)}, More list ${listBox.x.toFixed(0)}..${(listBox.x + listBox.width).toFixed(0)}`);
   });
 }
 
@@ -1642,6 +1675,10 @@ async function openDeskNote(
   return (await chat.boundingBox())!;
 }
 
+/** #925 (amendment 1, R7 and R8): the band is clear of the chat's box, whichever side the chat is on. */
+const clearOfChat = (r: { left: number; right: number }, chat: { x: number; width: number }) =>
+  r.right <= chat.x + 0.5 || r.left >= chat.x + chat.width - 0.5;
+
 /** Narrows the note's box so its header's content box is `contentWidth` wide. */
 function deskHeaderProblems(b: HeaderBoxes): string[] {
   const p = gearHeaderProblems(b);
@@ -1655,7 +1692,7 @@ test('#916 the band at the window minimum (900) with the chat at its default wid
   await expect.poll(async () => { b = await headerBoxes(page); return deskHeaderProblems(b); }, { message: 'settled at 900 + chat' }).toEqual([]);
   console.log(`#916 900 + chat ${chat.width.toFixed(0)}: band ${b.header.left.toFixed(0)}..${b.header.right.toFixed(0)}, name ${b.name!.left.toFixed(0)}..${b.name!.right.toFixed(0)}, Board ${b.board!.left.toFixed(0)}..${b.board!.right.toFixed(0)}, mode ${b.mode}, name cut ${b.nameCut}`);
   expect(chat.width, 'the chat width is used').toBeGreaterThanOrEqual(420);
-  expect(b.header.right, 'the band ends before the chat').toBeLessThanOrEqual(chat.x + 0.5);
+  expect(clearOfChat(b.header, chat), 'the band does not overlap the chat').toBe(true);
   expect(b.nameCut, 'the 60-character name is cut').toBe(true);
   expect(b.nameOverflow).toBe('ellipsis');
 });
@@ -2793,7 +2830,7 @@ test('#1139 at 900 wide with the chat open the band steps down and nothing is cu
   const chat = await openChatPanel(page);
   let b = await headerBoxes(page);
   await expect.poll(async () => { b = await headerBoxes(page); return gearHeaderProblems(b); }, { message: 'settled at 900 with the chat' }).toEqual([]);
-  expect(b.header.right, 'the band ends before the chat').toBeLessThanOrEqual(chat.x + 0.5);
+  expect(clearOfChat(b.header, chat), 'the band does not overlap the chat').toBe(true);
   console.log(`#1139 900 + chat ${chat.width.toFixed(0)}: mode ${b.mode}, band ${b.header.width.toFixed(0)}, name cut ${b.nameCut}`);
 });
 
@@ -3120,18 +3157,21 @@ test('#1139 PR 4 once the arrival has ended a popover from the note is still top
   await uncoverChat(page);
 });
 
-test('#1139 PR 4 the content is interactive from the first frame: a click on the new page lands while it is mid-arrival', async ({ page }) => {
+// #925 (Kitteh's audit of PR #1145, item 1): the click must land on a control and do what the control does.
+test('#1139 PR 4 the content is interactive from the first frame: a click on the Folder pill of the arriving note opens its menu while the note is mid-arrival', async ({ page }) => {
   await openDeskPages(page, 1200, 800);
   await recordCreates(page, () => null);
   const { held } = await arriveOn(page, 'note', { holdAt: 60 });
   expect(held, 'held mid-arrival').not.toBeNull();
   // The band's own button is not part of the body; click a control inside the arriving body itself.
-  const hit = await page.locator('[data-testid="desk-note"]').evaluate((el) => {
-    const b = el.getBoundingClientRect();
-    const at = document.elementFromPoint(b.left + b.width / 2, b.top + 40);
-    return { inside: !!at && el.contains(at), tag: at?.tagName ?? null };
-  });
-  expect(hit.inside, `the arriving page is hit-testable mid-animation (${hit.tag})`).toBe(true);
+  const pill = page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.folder-pill');
+  await expect(pill).toBeVisible();
+  const state = () => page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.getAnimations().map((a) => a.playState));
+  expect(await state(), 'the arrival is still held').toEqual(['paused']);
+  const box = (await pill.boundingBox())!;
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(page.locator('.folder-picker-dropdown'), 'the click landed: the Folder picker opened').toBeVisible();
+  expect(await state(), 'the click happened mid-arrival').toEqual(['paused']);
   await page.evaluate(() => (window as any).__arrival.play());
   await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
 });
@@ -3156,4 +3196,770 @@ test('#1139 PR 4 Home to a page and a page back to Home do not arrive (that is t
   await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
   await home();
   expect(await page.evaluate(() => document.querySelector('[data-testid="desk-frame-body"]')!.classList.contains('desk-arrive')), 'a page to Home: no arrival').toBe(false);
+});
+
+/**
+ * #925 Piece A (part of #799, fixes #1108): the layout. Chat on the left by default, one divider,
+ * the side property, the minimums, the snap to the strip, and fold hides (it does not unmount).
+ * Spec home-views §42.11; scope on #925 and its amendment 1. Real engine, every number read from the
+ * page: the tokens from the computed style, the boxes from `getBoundingClientRect`. The Desk is
+ * measured by the frame's own rectangle (`[data-testid="desk-frame"]`), never `.main-content`.
+ * No timers: every wait is on the page's own state.
+ */
+type Side925 = 'left' | 'right';
+type Rect925 = { left: number; right: number; top: number; bottom: number; width: number; height: number };
+const SIDES: Side925[] = ['left', 'right'];
+const EPS925 = 0.5;
+
+/** The layout tokens, as the page resolves them. Each is NaN when the token does not exist. */
+async function tokens925(page: Pg) {
+  return page.evaluate(() => {
+    const cs = getComputedStyle(document.querySelector('.app') as HTMLElement);
+    const px = (n: string) => parseFloat(cs.getPropertyValue(n));
+    return {
+      chatMin: px('--chat-min-width'), chatMax: px('--chat-max-width'), chatDefault: px('--chat-default-width'),
+      deskMin: px('--desk-min-width'), gap: px('--desk-frame-gap'), divider: px('--divider-width'),
+      step: px('--divider-key-step'), strip: px('--chat-strip-width'), rail: px('--sidebar-rail-width'),
+    };
+  });
+}
+
+/** The shell's boxes: the menu rail, the chat, the divider, the strip, and the Desk frame. */
+async function shell925(page: Pg) {
+  return page.evaluate(() => {
+    const r = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+    };
+    const chat = document.querySelector('.app > .chat-panel') as HTMLElement | null;
+    const cs = chat ? getComputedStyle(chat) : null;
+    const inner = chat?.querySelector('.chat-sidebar') as HTMLElement | null;
+    return {
+      side: (document.querySelector('.app') as HTMLElement).dataset.chatSide ?? null,
+      rail: r(document.querySelector('.app > .sidebar-rail-spacer')),
+      chat: r(chat),
+      chatPosition: cs?.position ?? null,
+      chatBorders: cs ? { left: parseFloat(cs.borderLeftWidth), right: parseFloat(cs.borderRightWidth) } : null,
+      folded: !!chat?.classList.contains('collapsed'),
+      innerDisplay: inner ? getComputedStyle(inner).display : null,
+      innerInert: !!inner?.closest('[inert]'),
+      inner: r(inner),
+      dividers: document.querySelectorAll('.chat-resize-handle').length,
+      divider: r(document.querySelector('.app > .chat-resize-handle')),
+      strip: r(document.querySelector('.app > .chat-panel-collapsed')),
+      frame: r(document.querySelector('[data-testid="desk-frame"]')),
+      saved: localStorage.getItem('pane-chat-width'),
+    };
+  });
+}
+type Shell925 = Awaited<ReturnType<typeof shell925>>;
+
+async function setChatSide(page: Pg, side: Side925) {
+  await page.evaluate(async (s) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    app.chatSide.set(s);
+  }, side);
+  await expect(page.locator('.app')).toHaveAttribute('data-chat-side', side);
+}
+
+async function setMenuPinned(page: Pg, pinned: boolean) {
+  await page.evaluate(async (p) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    app.sidebarMenuOpen.set(p);
+  }, pinned);
+}
+
+/** Two animation frames: the page's ResizeObserver and layout have run. A frame callback, not a timer. */
+const frames2 = (page: Pg) => page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+
+const intersects = (a: Rect925 | null, b: Rect925 | null) =>
+  !!a && !!b && a.width > 0 && b.width > 0 && a.left < b.right - EPS925 && b.left < a.right - EPS925 && a.top < b.bottom - EPS925 && b.top < a.bottom - EPS925;
+
+/** The x the pointer must reach, from the divider's centre at the drag's start, for the chat's raw width to be `raw`. */
+function xForRaw(start: Shell925, side: Side925, raw: number) {
+  const startX = start.divider!.left + start.divider!.width / 2;
+  const startWidth = start.folded ? 0 : start.chat!.width;
+  return side === 'left' ? startX + (raw - startWidth) : startX - (raw - startWidth);
+}
+
+async function pointerOnDivider(page: Pg) {
+  const d = (await page.locator('.app > .chat-resize-handle').boundingBox())!;
+  const y = d.y + d.height / 2;
+  await page.mouse.move(d.x + d.width / 2, y);
+  await page.mouse.down();
+  return y;
+}
+
+/** The note's title row and its pills, measured in the page: what must hold at any Desk width. */
+async function notePillProblems(page: Pg) {
+  return page.locator('[data-testid="desk-note"] .title-row').evaluate((row) => {
+    const problems: string[] = [];
+    const eps = 0.5;
+    const rb = row.getBoundingClientRect();
+    const cs = getComputedStyle(row);
+    const inL = rb.left + (parseFloat(cs.paddingLeft) || 0);
+    const inR = rb.right - (parseFloat(cs.paddingRight) || 0);
+    const frame = (document.querySelector('[data-testid="desk-frame"]') as HTMLElement);
+    const fb = frame.getBoundingClientRect();
+    const fInL = fb.left + frame.clientLeft;
+    const fInR = fInL + frame.clientWidth;
+    const pills = Array.from(row.querySelectorAll<HTMLElement>('.metadata-pills-inline > .pill-wrapper > button.pill')).map((p) => p.getBoundingClientRect());
+    if (pills.length < 3) problems.push(`only ${pills.length} pills`);
+    const title = (row.querySelector('.title-input') as HTMLElement).getBoundingClientRect();
+    if (title.width <= 0) problems.push('the title has no room');
+    pills.forEach((p, i) => {
+      if (p.left < inL - eps || p.right > inR + eps) problems.push(`pill ${i} is outside the title row (${p.left.toFixed(1)}..${p.right.toFixed(1)} vs ${inL.toFixed(1)}..${inR.toFixed(1)})`);
+      if (p.left < fInL - eps || p.right > fInR + eps) problems.push(`pill ${i} is outside the frame's inner box`);
+      if (p.left < title.right - eps) problems.push(`pill ${i} overlaps the title`);
+      pills.forEach((q, j) => { if (j > i && p.left < q.right - eps && q.left < p.right - eps) problems.push(`pill ${i} overlaps pill ${j}`); });
+    });
+    return problems;
+  });
+}
+
+/** Sets the Desk frame's own width (the input every Desk box fits to); null gives it back to the layout. */
+async function setFrameWidth(page: Pg, w: number | null) {
+  await page.evaluate((w) => {
+    const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement;
+    frame.style.flex = w === null ? '' : 'none';
+    frame.style.width = w === null ? '' : `${w}px`;
+  }, w);
+  await frames2(page);
+}
+
+/**
+ * Finds the narrowest width at which `check` reports no problem, stepping down from `from`. Every
+ * width from `from` down to `floor` is checked one pixel at a time: a token at `floor` is safe only
+ * if each of those widths passes, so a single bad pixel in that range makes the need larger than
+ * the token. Below `floor` (where the token is not claimed) the first failing width is found by
+ * halving down to 150, only to report how much room is left. `check(w)` sets the width, measures
+ * it, and returns the problems and the measured width. Returns the narrowest passing measured
+ * width (null if `from` already fails) and the problems one step below it.
+ */
+async function narrowestWidth(from: number, floor: number, check: (w: number) => Promise<{ problems: string[]; width: number }>) {
+  let need: number | null = null;
+  floor = Math.min(floor, from);
+  for (let w = from; w >= floor; w--) {
+    const c = await check(w);
+    if (c.problems.length) return { need, firstProblem: c.problems };
+    need = c.width;
+  }
+  let hi = floor; // passes, and every width above it up to `from` passes
+  let lo = 149; // treated as failing; never measured
+  let firstProblem: string[] = [];
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    const c = await check(mid);
+    if (c.problems.length) { lo = mid; firstProblem = c.problems; } else { hi = mid; need = c.width; }
+  }
+  return { need, firstProblem };
+}
+
+/**
+ * The narrowest Desk frame at which `problems` reports nothing: every width from `from` down to
+ * `floor` one pixel at a time (see `narrowestWidth`), then halving below it.
+ */
+async function narrowestFrame(page: Pg, from: number, floor: number, problems: () => Promise<string[]>) {
+  const r = await narrowestWidth(from, floor, async (w) => {
+    await setFrameWidth(page, w);
+    const p = await problems();
+    return { problems: p, width: p.length ? w : (await page.locator('[data-testid="desk-frame"]').boundingBox())!.width };
+  });
+  await setFrameWidth(page, null);
+  return r;
+}
+
+/** The composer row in the chat at its current width: what must hold at any chat width. */
+async function composerProblems(page: Pg) {
+  return page.locator('[data-testid="composer-row"]').evaluate((row) => {
+    const problems: string[] = [];
+    const eps = 0.5;
+    const box = (document.querySelector('[data-testid="composer-box"]') as HTMLElement).getBoundingClientRect();
+    if (row.scrollWidth > row.clientWidth + eps) problems.push(`the row scrolls (${row.scrollWidth} > ${row.clientWidth})`);
+    const send = (row.querySelector('.send-btn') as HTMLElement).getBoundingClientRect();
+    if (send.right > box.right + eps || send.width <= 0) problems.push('Send is not inside the composer box');
+    const ctrls = Array.from(row.querySelectorAll('button')).map((b) => b.getBoundingClientRect()).filter((r) => r.width > 0).sort((a, b) => a.left - b.left);
+    for (let i = 1; i < ctrls.length; i++) if (ctrls[i - 1].right > ctrls[i].left + eps) problems.push(`controls ${i - 1} and ${i} overlap`);
+    for (const c of ctrls) if (c.right > box.right + eps) problems.push('a control is outside the box');
+    return problems;
+  });
+}
+
+// #925 test 9, "the minimum widths are the real boxes' needs", is one test per box (the note's pills,
+// the composer, the board's tab row, the board's band) so each scan finishes well inside the default
+// test timeout on the Mac WebKit runner. The Desk's need is the widest of the three Desk boxes, so
+// asserting `--desk-min-width` is at least each of them is the same as asserting it is at least their max.
+test('#925 the minimum widths are the real boxes\' needs: --desk-min-width is at least what a note\'s band, title row, and pills measure', async ({ page }) => {
+  await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
+  await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
+  const t = await tokens925(page);
+  const note = await narrowestFrame(page, 600, Math.floor(t.deskMin), async () => [...deskHeaderProblems(await headerBoxes(page)), ...(await notePillProblems(page))]);
+  console.log(`#925 measured: Desk frame: note ${note.need} (below: ${note.firstProblem.join('; ')}); token desk ${t.deskMin}`);
+  expect(note.need, 'the note fits at some frame width').not.toBeNull();
+  expect(t.deskMin, '--desk-min-width is at least the Desk\'s need (the note)').toBeGreaterThanOrEqual(note.need! - EPS925);
+});
+
+test('#925 the minimum widths are the real boxes\' needs: --chat-min-width is at least what the composer row measures at its last compaction level', async ({ page }) => {
+  // The chat: the composer row at its last compaction level, with a long session name (cut to its floor).
+  await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
+  await setLongLabel(page);
+  const t = await tokens925(page);
+  const chatEl = page.locator('.app > .chat-panel');
+  const chat = await narrowestWidth(500, Math.floor(t.chatMin), async (w) => {
+    await chatEl.evaluate((el, w) => { (el as HTMLElement).style.setProperty('width', `${w}px`, 'important'); }, w);
+    await frames2(page);
+    const p = await composerProblems(page);
+    return { problems: p, width: p.length ? w : (await chatEl.boundingBox())!.width };
+  });
+  // The level at the narrowest passing width, the one the need is read at.
+  if (chat.need !== null) {
+    await chatEl.evaluate((el, w) => { (el as HTMLElement).style.setProperty('width', `${w}px`, 'important'); }, chat.need);
+    await frames2(page);
+  }
+  const level = await page.locator('[data-testid="composer-row"]').getAttribute('data-compact');
+  await chatEl.evaluate((el) => { (el as HTMLElement).style.removeProperty('width'); });
+  console.log(`#925 measured: chat ${chat.need} (composer level ${level}; first problem below it: ${chat.firstProblem.join('; ')}); token chat ${t.chatMin}`);
+  expect(chat.need, 'the composer fits at some chat width').not.toBeNull();
+  expect(t.chatMin, '--chat-min-width is at least the composer\'s need').toBeGreaterThanOrEqual(chat.need! - EPS925);
+});
+
+test('#925 the minimum widths are the real boxes\' needs: --desk-min-width is at least what the board\'s band and folder tab row measure', async ({ page }) => {
+  // The board: the band and the folder tab row (with the "+" and More).
+  await openFolderBoard(page, 1400, BOARD_MANY);
+  const t = await tokens925(page);
+  const board = await narrowestFrame(page, 600, Math.floor(t.deskMin), async () => [
+    ...gearHeaderProblems(await headerBoxes(page)),
+    ...folderTabProblems(await folderTabBoxes(page), BOARD_MANY.length),
+  ]);
+  console.log(`#925 measured: Desk frame: board tab row ${board.need} (below: ${board.firstProblem.join('; ')}); token desk ${t.deskMin}`);
+  expect(board.need, 'the board fits at some frame width').not.toBeNull();
+  expect(t.deskMin, '--desk-min-width is at least the Desk\'s need (the board)').toBeGreaterThanOrEqual(board.need! - EPS925);
+});
+
+test('#925 the minimum widths are the real boxes\' needs: --desk-min-width is at least what the band with the dot and a name kept to its ellipsis measures, and they pass at the token', async ({ page }) => {
+  // #925 amendment 2, item 2, and amendment 3: the board's band with the #1121 dot and a normal project name.
+  await openMenuBoard(page, { width: 1400, height: 900 }, { category: DOT_CATEGORY, categories: [{ category: DOT_CATEGORY, color: DOT_COLOR }] });
+  const menuDot = await sidebarDotSize(page);
+  const t = await tokens925(page);
+  const band = await narrowestFrame(page, 600, Math.floor(t.deskMin), async () => {
+    const d = await dotBoxes(page);
+    return [
+      ...gearHeaderProblems(await headerBoxes(page)),
+      ...dotHeaderProblems(d, DOT_RGB, menuDot),
+      ...nameFloorProblems(d, 'Website Redesign'),
+    ];
+  });
+  console.log(`#925 measured: board band with the dot and the name ${band.need} (below: ${band.firstProblem.join('; ')}); token desk ${t.deskMin}`);
+  expect(band.need, 'the band with the dot and the name fits at some frame width').not.toBeNull();
+  expect(t.deskMin, '--desk-min-width is at least the Desk\'s need (the band)').toBeGreaterThanOrEqual(band.need! - EPS925);
+
+  // And at the token itself the band, its dot, and the name pass (every width above it passed in the scan).
+  await setFrameWidth(page, t.deskMin);
+  const atMin = await dotBoxes(page);
+  expect(gearHeaderProblems(await headerBoxes(page))).toEqual([]);
+  expect(dotHeaderProblems(atMin, DOT_RGB, menuDot)).toEqual([]);
+  expect(nameFloorProblems(atMin, 'Website Redesign')).toEqual([]);
+  console.log(`#925 at --desk-min-width ${t.deskMin}: the name is ${atMin.name.width.toFixed(1)} wide, cut ${atMin.nameCut} (${atMin.nameOverflow})`);
+});
+
+test('#925 default: on a project the menu rail, then the chat, then one divider, then the Desk; the chat draws no border on the Desk side', async ({ page }) => {
+  await openFolderBoard(page, 1200, FEW_FOLDERS);
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await frames2(page);
+  const s = await shell925(page);
+  expect(s.side).toBe('left');
+  expect(s.dividers, 'exactly one divider').toBe(1);
+  expect(s.folded).toBe(false);
+  expect(s.rail!.right, 'the menu rail is left of the chat').toBeLessThanOrEqual(s.chat!.left + EPS925);
+  expect(s.chat!.right, 'the chat is left of the divider').toBeLessThanOrEqual(s.divider!.left + EPS925);
+  expect(s.divider!.right, 'the divider is left of the Desk frame').toBeLessThanOrEqual(s.frame!.left + EPS925);
+  expect(s.chatBorders!.right, 'no border on the Desk side of the chat').toBe(0);
+  expect(s.chatBorders!.left, 'no border on the chat at all').toBe(0);
+  expect(s.strip, 'no strip while open').toBeNull();
+});
+
+for (const side of SIDES) {
+  test(`#925 #1108 (a) load: a saved chat of 600 in a 900 by 900 window with a note on the Desk keeps the Desk at its minimum, and the 600 comes back when the window widens (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 600 });
+    await setChatSide(page, side);
+    await frames2(page);
+    const t = await tokens925(page);
+    const s = await shell925(page);
+    console.log(`#925 #1108 load ${side}: chat ${s.chat!.width}, frame ${s.frame!.width}, desk min ${t.deskMin}`);
+    expect(s.folded, 'the chat stays open at 900').toBe(false);
+    expect(s.frame!.width, 'the frame is at least --desk-min-width').toBeGreaterThanOrEqual(t.deskMin - EPS925);
+    expect(s.chat!.width, 'the chat is clamped below the saved 600').toBeLessThan(600);
+    expect(s.saved, 'the saved width is not rewritten by the clamp').toBe('600');
+    expect(intersects(s.chat, s.frame), 'the chat is not drawn over the Desk').toBe(false);
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await expect.poll(async () => (await shell925(page)).chat!.width, { message: 'the saved 600 comes back' }).toBe(600);
+  });
+
+  test(`#925 #1108 (b) resize: a chat of 600 at 1400 and the window made 900 keeps the Desk at its minimum; widening gives 600 back (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 600 });
+    await setChatSide(page, side);
+    await expect.poll(async () => (await shell925(page)).chat!.width).toBe(600);
+    await page.setViewportSize({ width: 900, height: 900 });
+    const t = await tokens925(page);
+    await expect.poll(async () => (await shell925(page)).frame!.width, { message: 'the frame keeps its minimum after the resize' }).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+    const s = await shell925(page);
+    expect(s.folded).toBe(false);
+    expect(s.saved).toBe('600');
+    expect(intersects(s.chat, s.frame)).toBe(false);
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await expect.poll(async () => (await shell925(page)).chat!.width, { message: 'the saved 600 comes back' }).toBe(600);
+    expect((await shell925(page)).saved).toBe('600');
+  });
+
+  test(`#925 #1108 (c) drag: dragging the divider far into the Desk stops with the Desk frame at its minimum (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await frames2(page);
+    const t = await tokens925(page);
+    const y = await pointerOnDivider(page);
+    await page.mouse.move(side === 'left' ? 899 : 1, y, { steps: 10 });
+    const during = await shell925(page);
+    expect(during.frame!.width, 'during the drag the frame keeps its minimum').toBeGreaterThanOrEqual(t.deskMin - EPS925);
+    await page.mouse.up();
+    const s = await shell925(page);
+    console.log(`#925 #1108 drag ${side}: chat ${s.chat!.width}, frame ${s.frame!.width}, saved ${s.saved}`);
+    expect(s.frame!.width, 'after the drag the frame keeps its minimum').toBeGreaterThanOrEqual(t.deskMin - EPS925);
+    // The stop is the room, not anything short of it: the frame sits at its minimum.
+    expect(s.frame!.width).toBeLessThanOrEqual(t.deskMin + 1);
+    expect(Number(s.saved), 'the drag saves the width it ended at').toBeCloseTo(s.chat!.width, 0);
+  });
+}
+
+for (const side of SIDES) {
+  test(`#925 #1108 a note in a 900 window with a saved chat of 600: the band, the title row and its pills, and the tab row are unclipped, and every pill menu and the band's menu open inside the window, on top (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 600 });
+    await setChatSide(page, side);
+    await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
+    // The note's arrival (#1139 PR 4) has ended: the engine's own state, not a timer.
+    await expect.poll(() => page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.getAnimations().length)).toBe(0);
+    await frames2(page);
+    const t = await tokens925(page);
+    const s = await shell925(page);
+    expect(s.frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+    expect(await notePillProblems(page), 'the pills are inside the frame and do not overlap').toEqual([]);
+    expect(deskHeaderProblems(await headerBoxes(page)), 'the band').toEqual([]);
+    const band = await page.locator(BAND).evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
+    expect(band.scroll, 'the band does not scroll sideways').toBeLessThanOrEqual(band.client);
+
+    const corners = (loc: import('@playwright/test').Locator) => loc.evaluate((el) => {
+      const b = el.getBoundingClientRect();
+      // Just inside each corner, past its rounding (the measured radius), so the point is on the popover's own box.
+      const i = Math.ceil(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0) + 1;
+      const pts = [[b.left + i, b.top + i], [b.right - i, b.top + i], [b.left + i, b.bottom - i], [b.right - i, b.bottom - i]];
+      return {
+        inside: b.left >= -0.5 && b.top >= -0.5 && b.right <= innerWidth + 0.5 && b.bottom <= innerHeight + 0.5,
+        corners: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return !!hit && el.contains(hit); }),
+        hits: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return hit ? `${hit.tagName}.${String(hit.className).slice(0, 40)}` : null; }),
+        box: [b.left, b.top, b.right, b.bottom].map(Math.round),
+      };
+    });
+    const pill = (n: number) => `[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper:nth-child(${n}) > button.pill`;
+    const cases = [
+      { name: 'Folder picker', trigger: pill(1), popover: '.folder-picker-dropdown' },
+      { name: 'status menu', trigger: pill(2), popover: '.pill-dropdown' },
+      { name: 'priority menu', trigger: pill(3), popover: '.pill-dropdown' },
+      { name: 'date picker', trigger: '[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due', popover: '.pill-date-picker' },
+    ];
+    for (const c of cases) {
+      await page.locator(c.trigger).click();
+      const pop = page.locator(c.popover).first();
+      await expect(pop, c.name).toBeVisible();
+      const m = await corners(pop);
+      expect(m.inside, `${c.name} is inside the window: ${JSON.stringify(m)}`).toBe(true);
+      expect(m.corners, `${c.name} is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+      await page.evaluate(() => document.body.click());
+      await expect(page.locator(c.popover)).toHaveCount(0);
+    }
+    // The band's New Sheet menu: at this Desk width the band has folded New Sheet into the caret.
+    const caret = page.locator('[data-testid="desk-band-caret"]');
+    await expect(caret, 'the narrow Desk reaches the caret menu').toHaveCount(1);
+    await caret.click();
+    const menu = page.locator('[data-testid="desk-band-caret-menu"]');
+    await expect(menu).toBeVisible();
+    const mm = await corners(menu);
+    expect(mm.inside, 'the band\'s menu is inside the window').toBe(true);
+    expect(mm.corners, 'the band\'s menu is on top at its four corners').toEqual([true, true, true, true]);
+    await page.locator('.sheet-caret-overlay').dispatchEvent('click');
+    await expect(menu).toHaveCount(0);
+
+    // The board in the same window: the folder tab row is unclipped.
+    await page.locator('[data-testid="desk-band-board"]').click();
+    await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
+    const row = await page.locator('[data-testid="folder-tabs"] [data-fit-row]').evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
+    expect(row.scroll, 'the folder tab row does not scroll sideways').toBeLessThanOrEqual(row.client);
+    expect((await shell925(page)).frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+  });
+}
+
+for (const side of SIDES) {
+  test(`#925 drag: below the chat's minimum it snaps to the strip, back past it reopens at the dragged width, the strip restores the last saved width, and a double-click gives the default (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 500 });
+    await setChatSide(page, side);
+    await frames2(page);
+    const t = await tokens925(page);
+    let start = await shell925(page);
+    expect(start.chat!.width).toBe(500);
+    const y = await pointerOnDivider(page);
+    // Below the minimum: never a width between 0 and the minimum.
+    for (const raw of [t.chatMin - 1, Math.round(t.chatMin / 2), 10]) {
+      await page.mouse.move(xForRaw(start, side, raw), y);
+      const s = await shell925(page);
+      expect(s.folded, `raw ${raw}: snapped shut`).toBe(true);
+      expect(s.chat!.width, `raw ${raw}: no half state`).toBe(0);
+      expect(s.strip, 'the strip shows').not.toBeNull();
+    }
+    // Back past the minimum: open at the dragged width.
+    const back = t.chatMin + 60;
+    await page.mouse.move(xForRaw(start, side, back), y);
+    let s = await shell925(page);
+    expect(s.folded).toBe(false);
+    expect(Math.abs(s.chat!.width - back), `reopened at ${back}`).toBeLessThanOrEqual(1);
+    await page.mouse.up();
+    s = await shell925(page);
+    expect(Math.abs(Number(s.saved) - back), 'the drag saved its width').toBeLessThanOrEqual(1);
+    const saved = s.saved;
+
+    // A drag that ends folded keeps the last good width saved.
+    start = s;
+    await pointerOnDivider(page);
+    await page.mouse.move(xForRaw(start, side, Math.round(t.chatMin / 2)), y);
+    await page.mouse.up();
+    s = await shell925(page);
+    expect(s.folded).toBe(true);
+    expect(s.saved, 'a fold by drag keeps the last good width').toBe(saved);
+
+    // The strip brings it back at that width.
+    await page.getByRole('button', { name: 'Expand chat' }).click();
+    await expect.poll(async () => (await shell925(page)).folded).toBe(false);
+    s = await shell925(page);
+    expect(Math.abs(s.chat!.width - Number(saved))).toBeLessThanOrEqual(1);
+
+    // Double-click: the one default width.
+    await page.locator('.app > .chat-resize-handle').dblclick();
+    await expect.poll(async () => (await shell925(page)).chat!.width).toBe(t.chatDefault);
+    expect((await shell925(page)).saved).toBe(String(t.chatDefault));
+  });
+
+  test(`#925 folded: still exactly one divider, at the strip's edge; the strip is named; the chat box keeps the collapsed class and draws nothing (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 1200, height: 800 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    let s = await shell925(page);
+    expect(s.folded).toBe(false);
+    expect(s.innerDisplay).not.toBe('none');
+    expect(s.inner!.width).toBeGreaterThan(0);
+    await page.keyboard.press('ControlOrMeta+Backslash');
+    await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+    s = await shell925(page);
+    expect(s.dividers, 'still exactly one divider').toBe(1);
+    expect(s.strip, 'the strip shows').not.toBeNull();
+    if (side === 'left') expect(Math.abs(s.divider!.left - s.strip!.right), 'the divider is at the strip\'s Desk edge').toBeLessThanOrEqual(EPS925);
+    else expect(Math.abs(s.divider!.right - s.strip!.left), 'the divider is at the strip\'s Desk edge').toBeLessThanOrEqual(EPS925);
+    expect(s.innerDisplay, 'the folded chat is display: none').toBe('none');
+    expect(s.innerInert, 'the folded chat is inert').toBe(true);
+    expect(s.inner!.width + s.inner!.height, 'and has no box').toBe(0);
+    await expect(page.getByRole('group', { name: 'Chat, collapsed' })).toBeVisible();
+    const expand = page.getByRole('button', { name: 'Expand chat' });
+    await expect(expand).toBeVisible();
+    await expect(expand).not.toHaveAttribute('aria-disabled', 'true');
+    await expand.click();
+    await expect.poll(async () => (await shell925(page)).folded).toBe(false);
+    expect((await shell925(page)).innerDisplay).not.toBe('none');
+    expect((await shell925(page)).innerInert, 'the open chat is not inert').toBe(false);
+  });
+
+  test(`#925 not enough room: at 900 with the menu pinned the chat folds by itself and the strip says why; unpinning restores it with no click; 1000 to 1400 are open (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    const t = await tokens925(page);
+    await setMenuPinned(page, true);
+    await expect.poll(async () => (await shell925(page)).folded, { message: 'folded by the rule' }).toBe(true);
+    let s = await shell925(page);
+    expect(s.frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+    expect(intersects(s.strip, s.frame) || intersects(s.divider, s.frame), 'nothing overlaps the Desk').toBe(false);
+    const expand = page.getByRole('button', { name: 'Expand chat' });
+    await expect(expand).toHaveAttribute('aria-disabled', 'true');
+    await expect(expand).toHaveAttribute('title', 'Not enough room for the chat. Unpin the menu or make the window wider.');
+    // aria-disabled is "disabled" to Playwright's click, so the click event is sent to the button directly.
+    await expand.dispatchEvent('click');
+    expect((await shell925(page)).folded, 'a click cannot open it with no room').toBe(true);
+    await setMenuPinned(page, false);
+    await expect.poll(async () => (await shell925(page)).folded, { message: 'unpinning restores the chat' }).toBe(false);
+
+    // A window narrower than the two minimums, menu at rest.
+    await page.setViewportSize({ width: 700, height: 900 });
+    await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+    await expect(expand).toHaveAttribute('aria-disabled', 'true');
+    s = await shell925(page);
+    expect(s.frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+
+    for (const width of [1000, 1200, 1400]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect.poll(async () => (await shell925(page)).folded, { message: `${width}: open` }).toBe(false);
+      s = await shell925(page);
+      expect(s.frame!.width, `${width}: the Desk keeps its minimum`).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+    }
+  });
+}
+
+test('#925 never over the Desk: at 800 and at 700 wide the chat and the frame do not intersect and the chat is never position: fixed', async ({ page }) => {
+  await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
+  for (const width of [800, 700]) {
+    await page.setViewportSize({ width, height: 900 });
+    await frames2(page);
+    const s = await shell925(page);
+    expect(s.chatPosition, `${width}: in flow`).not.toBe('fixed');
+    expect(intersects(s.chat, s.frame), `${width}: the chat and the frame do not intersect`).toBe(false);
+    expect(intersects(s.strip, s.frame), `${width}: the strip and the frame do not intersect`).toBe(false);
+  }
+});
+
+test('#925 a pinned menu pushes the chat by the rail\'s growth, and the Desk keeps its minimum', async ({ page }) => {
+  await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
+  const before = await shell925(page);
+  const restRail = (await tokens925(page)).rail;
+  await setMenuPinned(page, true);
+  await expect(page.locator('.app')).toHaveClass(/menu-pinned/);
+  const t = await tokens925(page);
+  const grow = t.rail - restRail;
+  expect(grow, 'the rail grows when pinned').toBeGreaterThan(0);
+  await expect.poll(async () => Math.round((await shell925(page)).chat!.left - before.chat!.left), { message: 'the chat moves by the growth' }).toBe(Math.round(grow));
+  const s = await shell925(page);
+  expect(s.frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+  expect(s.rail!.right).toBeLessThanOrEqual(s.chat!.left + EPS925);
+  await setMenuPinned(page, false);
+});
+
+test('#925 the swap flips everything from one property: the Desk, the divider, then the chat; the strip on the right with its chevron mirrored; dragging left grows the chat; "Moved to Trash" stays in the Desk', async ({ page }) => {
+  await openDeskNote(page, { width: 1200, height: 900 }, { chatWidth: 420 });
+  const chevron = () => page.locator('.chat-expand-btn svg').evaluate((el) => getComputedStyle(el).transform);
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+  const leftChevron = await chevron();
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await setChatSide(page, 'right');
+  await expect.poll(async () => (await shell925(page)).folded).toBe(false);
+  let s = await shell925(page);
+  const t = await tokens925(page);
+  expect(s.frame!.right, 'the Desk is left of the divider').toBeLessThanOrEqual(s.divider!.left + EPS925);
+  expect(s.divider!.right, 'the divider is left of the chat').toBeLessThanOrEqual(s.chat!.left + EPS925);
+  expect(Math.abs(s.chat!.right - 1200), 'the chat is at the window\'s right edge').toBeLessThanOrEqual(EPS925);
+  expect(s.rail!.right, 'the menu stays at the far left').toBeLessThanOrEqual(s.frame!.left + EPS925);
+  expect(s.chatBorders!.left, 'no border on the Desk side').toBe(0);
+  expect(s.frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+  // Dragging left grows the chat.
+  const y = await pointerOnDivider(page);
+  await page.mouse.move(s.divider!.left + s.divider!.width / 2 - 50, y, { steps: 5 });
+  await page.mouse.up();
+  const grown = await shell925(page);
+  expect(Math.round(grown.chat!.width - s.chat!.width), 'dragging left grows the chat').toBe(50);
+  // The strip on the right, its chevron mirrored.
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+  s = await shell925(page);
+  expect(s.strip!.left, 'the strip is right of the Desk').toBeGreaterThanOrEqual(s.frame!.right - EPS925);
+  const rightChevron = await chevron();
+  console.log(`#925 chevron: left ${leftChevron}, right ${rightChevron}`);
+  expect(leftChevron).toBe('none');
+  expect(rightChevron, 'mirrored').toBe('matrix(-1, 0, 0, 1, 0, 0)');
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await expect.poll(async () => (await shell925(page)).folded).toBe(false);
+  // "Moved to Trash" stays inside the Desk and off the chat.
+  await page.evaluate(async (id) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const ev = await load('/src/lib/refreshEvent.ts');
+    ev.dispatchDataChanged(id, ev.ENTITY_NOTE, ev.REASON_DELETED);
+  }, DESK_NOTE_ID);
+  const notice = page.locator('.desk-notice');
+  await expect(notice).toBeVisible();
+  await notice.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)).then(() => undefined));
+  const n = (await notice.boundingBox())!;
+  s = await shell925(page);
+  expect(n.x).toBeGreaterThanOrEqual(s.frame!.left - EPS925);
+  expect(n.x + n.width).toBeLessThanOrEqual(s.frame!.right + EPS925);
+  expect(intersects({ left: n.x, right: n.x + n.width, top: n.y, bottom: n.y + n.height, width: n.width, height: n.height }, s.chat)).toBe(false);
+});
+
+test('#925 order and keyboard: the chat\'s first Tab stop comes before the Desk\'s and is left of it; the divider is a keyboard window splitter; Cmd+\\ still folds', async ({ page }) => {
+  await openDeskNote(page, { width: 1200, height: 800 }, { chatWidth: 420 });
+  const order = await page.evaluate(() => {
+    const sel = 'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
+    const first = (root: Element) => Array.from(root.querySelectorAll<HTMLElement>(sel)).find((el) => el.getBoundingClientRect().width > 0 && !el.closest('[inert]')) ?? null;
+    const c = first(document.querySelector('.app > .chat-panel')!);
+    const d = first(document.querySelector('[data-testid="desk-frame"]')!);
+    return {
+      domBefore: !!c && !!d && !!(c.compareDocumentPosition(d) & Node.DOCUMENT_POSITION_FOLLOWING),
+      leftOf: !!c && !!d && c.getBoundingClientRect().left < d.getBoundingClientRect().left,
+    };
+  });
+  expect(order.domBefore, 'the chat\'s first stop precedes the Desk\'s in the DOM').toBe(true);
+  expect(order.leftOf, 'and is left of it on screen').toBe(true);
+
+  const t = await tokens925(page);
+  const divider = page.locator('.app > .chat-resize-handle');
+  await expect(divider).toHaveAttribute('role', 'separator');
+  await expect(divider).toHaveAttribute('tabindex', '0');
+  await expect(divider).toHaveAttribute('aria-orientation', 'vertical');
+  await expect(divider).toHaveAttribute('aria-valuenow', '420');
+  await divider.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(async () => (await shell925(page)).chat!.width).toBe(420 + t.step);
+  await expect(divider).toHaveAttribute('aria-valuenow', String(420 + t.step));
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(async () => (await shell925(page)).chat!.width).toBe(420);
+  await page.keyboard.press('Enter');
+  await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+  await expect(divider).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect.poll(async () => (await shell925(page)).folded).toBe(false);
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await expect.poll(async () => (await shell925(page)).folded, { message: 'Cmd+\\ folds' }).toBe(true);
+});
+
+test('#925 #1108 a divider key that changes nothing never rewrites the saved width: a saved 600 clamped at 900 stays 600 after ArrowRight', async ({ page }) => {
+  await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 600 });
+  const divider = page.locator('.app > .chat-resize-handle');
+  const before = await shell925(page);
+  expect(before.chat!.width, 'clamped below 600').toBeLessThan(600);
+  await divider.focus();
+  await page.keyboard.press('ArrowRight');
+  await frames2(page);
+  const after = await shell925(page);
+  expect(after.chat!.width, 'nothing to grow into').toBe(before.chat!.width);
+  expect(after.saved, 'the saved 600 is kept').toBe('600');
+  // A key that does change the width saves the new width.
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(async () => (await shell925(page)).chat!.width).toBe(before.chat!.width - (await tokens925(page)).step);
+  expect((await shell925(page)).saved).toBe(String(before.chat!.width - (await tokens925(page)).step));
+});
+
+test('#925 with no room the divider keys behave like the strip: they cannot open the chat, the intent is unchanged, and the chat comes back by itself when there is room', async ({ page }) => {
+  await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+  await setMenuPinned(page, true);
+  await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+  const intent = () => page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    let v: unknown; app.chatSidebarOpen.subscribe((x: unknown) => (v = x))();
+    return v;
+  });
+  expect(await intent(), 'the intent is still open: the room folded it').toBe(true);
+  const divider = page.locator('.app > .chat-resize-handle');
+  await expect(divider).toHaveAttribute('title', 'Not enough room for the chat. Unpin the menu or make the window wider.');
+  await divider.focus();
+  for (const key of ['Enter', 'ArrowRight', 'ArrowLeft']) {
+    await page.keyboard.press(key);
+    await frames2(page);
+    expect((await shell925(page)).folded, `${key}: still folded`).toBe(true);
+    expect(await intent(), `${key}: the intent is unchanged, as with the strip`).toBe(true);
+  }
+  await setMenuPinned(page, false);
+  await expect.poll(async () => (await shell925(page)).folded, { message: 'room again: the chat is back with no click' }).toBe(false);
+});
+
+test('#925 a fold keeps the draft, the scroll position, and the open session', async ({ page }) => {
+  await openDeskNote(page, { width: 1200, height: 800 }, { chatWidth: 420 });
+  const ta = page.locator('.app > .chat-panel textarea.message-input');
+  await ta.fill('A draft that must survive a fold');
+  const before = await page.evaluate(async () => {
+    const area = document.querySelector('.app > .chat-panel .messages-area') as HTMLElement;
+    // Content tall enough to scroll, then a place in the middle of it.
+    const tall = document.createElement('div');
+    tall.style.cssText = `flex: none; height: ${area.clientHeight * 3}px`;
+    area.appendChild(tall);
+    area.scrollTop = area.clientHeight;
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    let thread: unknown; app.activeChatThreadId.subscribe((v: unknown) => (thread = v))();
+    (window as any).__ta = document.querySelector('.app > .chat-panel textarea.message-input');
+    return { scroll: area.scrollTop, thread };
+  });
+  expect(before.scroll).toBeGreaterThan(0);
+  // The chat may still be settling its own scroll (it keeps to the end as messages arrive): read the
+  // place once it holds across two frames, and fold from there.
+  const area = page.locator('.app > .chat-panel .messages-area');
+  await expect.poll(async () => {
+    const a = await area.evaluate((el) => el.scrollTop);
+    await frames2(page);
+    return a > 0 && a === (await area.evaluate((el) => el.scrollTop));
+  }, { message: 'the scroll position holds' }).toBe(true);
+  before.scroll = await area.evaluate((el) => el.scrollTop);
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+  await page.keyboard.press('ControlOrMeta+Backslash');
+  await expect.poll(async () => (await shell925(page)).folded).toBe(false);
+  const after = await page.evaluate(async () => {
+    const area = document.querySelector('.app > .chat-panel .messages-area') as HTMLElement;
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    let thread: unknown; app.activeChatThreadId.subscribe((v: unknown) => (thread = v))();
+    const ta = document.querySelector('.app > .chat-panel textarea.message-input');
+    return { scroll: area.scrollTop, thread, same: ta === (window as any).__ta };
+  });
+  await expect(ta).toHaveValue('A draft that must survive a fold');
+  expect(after.same, 'the same composer, never remounted').toBe(true);
+  expect(after.scroll, 'the scroll position').toBe(before.scroll);
+  expect(after.thread, 'the open session').toBe(before.thread);
+});
+
+test('#925 the frame does not shift: across board, note, board, and while the divider is dragged only its width changes, its left edge one frame gap from the divider', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  const t = await tokens925(page);
+  const check = (s: Shell925, ref: Shell925, label: string) => {
+    expect(Math.abs(s.frame!.top - ref.frame!.top), `${label}: top`).toBeLessThanOrEqual(EPS925);
+    expect(Math.abs(s.frame!.bottom - ref.frame!.bottom), `${label}: bottom`).toBeLessThanOrEqual(EPS925);
+    expect(Math.abs(s.frame!.right - ref.frame!.right), `${label}: right`).toBeLessThanOrEqual(EPS925);
+    expect(Math.abs(s.frame!.left - (s.divider!.right + t.gap)), `${label}: left is the divider plus the gap`).toBeLessThanOrEqual(EPS925);
+  };
+  const ref = await shell925(page);
+  check(ref, ref, 'board');
+  await goToDeskPage(page, 'note');
+  await deskPageUp(page, 'note');
+  check(await shell925(page), ref, 'note');
+  await goToDeskPage(page, 'board');
+  await deskPageUp(page, 'board');
+  check(await shell925(page), ref, 'board again');
+  const y = await pointerOnDivider(page);
+  for (const dx of [-40, 60]) {
+    await page.mouse.move(ref.divider!.left + ref.divider!.width / 2 + dx, y);
+    const s = await shell925(page);
+    check(s, ref, `drag ${dx}`);
+    expect(Math.round(ref.frame!.width - s.frame!.width), `drag ${dx}: only the width changes`).toBe(dx);
+  }
+  await page.mouse.up();
+});
+
+test('#925 Home keeps the chat centered with no divider, no strip, and no frame; Settings has no chat, no divider, and no strip', async ({ page }) => {
+  await setupHomeView(page, { projects: MOCK_PROJECTS });
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await expect(page.locator('.app > .chat-panel.home-view')).toBeVisible();
+  let s = await shell925(page);
+  expect(s.dividers).toBe(0);
+  expect(s.strip).toBeNull();
+  expect(s.folded).toBe(false);
+  await expect(page.locator('[data-testid="desk-frame"]')).toBeHidden();
+  const centred = await page.locator('.app > .chat-panel .chat-sidebar').evaluate((el) => {
+    // Centered in the room it has: from the Jobs panel docked before it (if any) to the panel's right edge.
+    const b = el.getBoundingClientRect();
+    const p = (el.parentElement as HTMLElement).getBoundingClientRect();
+    const prev = el.previousElementSibling ? el.previousElementSibling.getBoundingClientRect().right : p.left;
+    return Math.abs((b.left - prev) - (p.right - b.right));
+  });
+  expect(centred, 'Home\'s chat is centered').toBeLessThanOrEqual(1);
+  await page.evaluate(async () => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    canvas.canvasState.set({ view: 'settings', data: {}, context: {} });
+  });
+  await expect(page.locator('.app > .chat-panel')).toHaveCount(0);
+  s = await shell925(page);
+  expect(s.dividers).toBe(0);
+  expect(s.strip).toBeNull();
 });

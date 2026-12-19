@@ -88,33 +88,27 @@ describe('the switcher in the composer', () => {
   });
 });
 
-describe('the temporary fold button (removed later by #925)', () => {
-  it('shows whenever the chat can be folded, on every page, and folds on click', async () => {
-    const onClose = vi.fn();
-    render(ChatPanel, baseProps({ onClose }));
-    const btn = screen.getByRole('button', { name: 'Fold the chat' });
-    await fireEvent.click(btn);
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it('is absent when there is nothing to fold', () => {
-    render(ChatPanel, baseProps());
-    expect(screen.queryByRole('button', { name: 'Fold the chat' })).toBeNull();
-  });
-
-  it('is the only fold control, on a project page and on a Home session alike (#905c)', () => {
+// #925 (amendment 1, row R3): the temporary fold button from #905b is gone.
+// The divider (draggable, and a keyboard window splitter), the strip, and
+// Cmd+\ fold the chat now; see `ChatSidebar.foldKeepsPanel.test.ts` and the
+// real-engine #925 tests in `tests/e2e/c65-sidebar-overlay-visual.spec.ts`.
+describe('#925: no fold button in the chat', () => {
+  it('no fold control renders, on a project page or a Home session', () => {
     for (const projectId of ['proj-9', '__global__', undefined]) {
-      const { unmount } = render(ChatPanel, baseProps({ onClose: vi.fn(), projectId }));
-      expect(screen.getAllByRole('button', { name: /fold/i })).toHaveLength(1);
+      const { unmount } = render(ChatPanel, baseProps({ projectId }));
+      expect(screen.queryAllByRole('button', { name: /fold/i })).toHaveLength(0);
       unmount();
     }
   });
 
-  it('carries a code comment naming #925', () => {
+  it('ChatPanel.svelte has no fold button, its classes, or its prop', () => {
     const src = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
-    const at = src.indexOf('Fold the chat');
-    expect(at).toBeGreaterThan(0);
-    expect(src.slice(Math.max(0, at - 700), at)).toContain('#925');
+    expect(src).not.toMatch(/fold-btn|fold-row|Fold the chat|\bonClose\b/);
+  });
+
+  it('ChatSidebar.svelte passes no fold handler and has no showClose prop', () => {
+    const src = readFileSync(resolve(__dirname, 'ChatSidebar.svelte'), 'utf8');
+    expect(src).not.toMatch(/showClose|closeSidebar|\bonClose\b/);
   });
 });
 
