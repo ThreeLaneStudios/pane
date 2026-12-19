@@ -1,0 +1,144 @@
+/**
+ * page.deskMotion.test.ts: #925 Piece B (part of #799, fixes #1155), spec `docs/spec/home-views.md`
+ * §42.3 and §42.11. Source pins on the page shell: the Desk's opening and closing is one phase machine
+ * in the page, event based, with no timer, hidden by the phase and not by Home, and every number a
+ * token. What the engine computes is proven in the c65 real-engine tests (B1 to B13).
+ */
+import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
+
+const raw = readFileSync(resolve(__dirname, '+page.svelte'), 'utf-8');
+const strip = (s: string) => s.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+const code = strip(raw);
+const scriptEnd = code.indexOf('</script>');
+const script = code.slice(0, scriptEnd);
+const markup = code.slice(scriptEnd, code.indexOf('<style'));
+const style = code.slice(code.indexOf('<style'));
+
+/** The text of a function: from its header to its matching close brace. */
+function fn(source: string, header: RegExp): string {
+  const m = header.exec(source);
+  if (!m) return '';
+  let i = source.indexOf('{', m.index + m[0].length - 1);
+  const start = i;
+  let depth = 0;
+  for (; i < source.length; i++) {
+    if (source[i] === '{') depth++;
+    else if (source[i] === '}' && --depth === 0) return source.slice(start, i + 1);
+  }
+  return '';
+}
+
+describe('#925 B the motion path has no timer and no frame wait', () => {
+  it('the page script has no setTimeout, setInterval, or requestAnimationFrame in the motion code', () => {
+    const motion = script.slice(script.indexOf('#925 desk motion: start'), script.indexOf('#925 desk motion: end'));
+    expect(script).toContain('#925 desk motion: start');
+    expect(script).toContain('#925 desk motion: end');
+    expect(motion.length).toBeGreaterThan(200);
+    expect(motion).not.toMatch(/setTimeout|setInterval|requestAnimationFrame/);
+  });
+
+  it('the motion code types no number (every duration, distance, delay, and width is a token)', () => {
+    const motion = script.slice(script.indexOf('#925 desk motion: start'), script.indexOf('#925 desk motion: end'));
+    expect(motion.length).toBeGreaterThan(200);
+    expect(motion.replace(/\.length\s*===?\s*0/g, '')).not.toMatch(/(?<![\w$.])\d+(\.\d+)?(px|s|ms)?\b/);
+  });
+});
+
+describe('#925 B the phase, not Home, hides and shows the Desk', () => {
+  it('class:hidden is driven by the phase', () => {
+    expect(markup).toMatch(/class="main-content"[^>]*class:hidden=\{deskPhase === 'closed'\}/);
+    expect(markup).not.toMatch(/class:hidden=\{isHome\}/);
+  });
+
+  it('the phase comes from deskMotion.ts and is stepped in an $effect.pre on isHome', () => {
+    expect(script).toMatch(/from '\$lib\/utils\/deskMotion'/);
+    const pre = fn(script, /\$effect\.pre\(\(\)\s*=>\s*\{/);
+    expect(pre).toMatch(/isHome/);
+    expect(pre).toMatch(/nextDeskPhase\(/);
+    expect(pre).toMatch(/glide\s*=/);
+  });
+
+  it('.app carries data-desk and data-desk-glide, and the frame gets the phase as its motion', () => {
+    expect(markup).toMatch(/data-desk=\{deskPhase\}/);
+    expect(markup).toMatch(/data-desk-glide=\{deskGlide/);
+    expect(markup).toMatch(/<CanvasRenderer\s+motion=\{deskPhase\}/);
+  });
+
+  it('the Desk is inert while it leaves', () => {
+    expect(markup).toMatch(/use:inertWhen=\{deskPhase === 'leaving'\}/);
+    expect(script).toMatch(/setAttribute\('inert', ''\)/);
+  });
+});
+
+describe('#925 B settled is event based', () => {
+  it('onanimationend and onanimationcancel on the Desk act only for the frame, once it has no running animation', () => {
+    expect(markup).toMatch(/onanimationend=\{onDeskAnimationDone\}/);
+    expect(markup).toMatch(/onanimationcancel=\{onDeskAnimationDone\}/);
+    const handler = fn(script, /function onDeskAnimationDone\([^)]*\)\s*\{/);
+    expect(handler).toMatch(/event\.target/);
+    expect(handler).toMatch(/desk-frame/);
+    const check = fn(script, /function deskSettled\([^)]*\)\s*\{/);
+    expect(check).toMatch(/getAnimations\(\)/);
+    expect(check).toMatch(/\.length/);
+  });
+
+  it('the glide ends on the chat\'s own width transitionend, and at once on a divider gesture', () => {
+    expect(markup).toMatch(/ontransitionend=\{onChatTransitionDone\}/);
+    expect(fn(script, /function onChatTransitionDone\([^)]*\)\s*\{/)).toMatch(/propertyName === 'width'/);
+    expect(markup).toMatch(/onmousedown=\{startResize\}/);
+    expect(fn(script, /function startResize\([^)]*\)\s*\{/)).toMatch(/endGlide\(\)/);
+    expect(fn(script, /function resetChatWidth\([^)]*\)\s*\{/)).toMatch(/endGlide\(\)/);
+    expect(fn(script, /function onDividerKey\([^)]*\)\s*\{/)).toMatch(/endGlide\(\)/);
+  });
+});
+
+describe('#925 B the chat rules in the page', () => {
+  const firstChatRule = style.search(/\.chat-panel\s*\{/);
+
+  it('every .chat-panel rule that follows the z-index rule sits after the first `.chat-panel {` rule', () => {
+    expect(firstChatRule).toBeGreaterThanOrEqual(0);
+    const positions = [...style.matchAll(/\.chat-panel[.:\w-]*[^{]*\{/g)].map((m) => m.index!);
+    expect(positions[0]).toBe(firstChatRule);
+    expect(style.slice(firstChatRule)).toMatch(/z-index:\s*1001/);
+  });
+
+  it('.chat-panel.home-view is a width from the rail token, with no flex: 1', () => {
+    const rule = /\.chat-panel\.home-view\s*\{([^}]*)\}/.exec(style)?.[1] ?? '';
+    expect(rule).toMatch(/width:\s*calc\(100%\s*-\s*var\(--sidebar-rail-width\)\)/);
+    expect(rule).toMatch(/flex:\s*0 1 auto/);
+    expect(rule).toMatch(/min-width:\s*0/);
+    expect(rule).not.toMatch(/flex:\s*1\b/);
+    expect(rule).toMatch(/flex-direction:\s*row/);
+  });
+
+  it('the glide transitions are not in the page: they are in app.css, under data-desk-glide, from the tokens', () => {
+    expect(style).not.toMatch(/transition\s*:\s*width/);
+    const css = strip(readFileSync(resolve(__dirname, '../app.css'), 'utf-8'));
+    expect(css).toMatch(/\.app\[data-desk-glide='in'\]\s*>\s*\.chat-panel[^{]*\{[^}]*var\(--desk-motion-in\)/);
+    expect(css).toMatch(/\.app\[data-desk-glide='out'\]\s*>\s*\.chat-panel[^{]*\{[^}]*var\(--desk-motion-out\)/);
+  });
+});
+
+describe('#1155 a drag or a double-click with no room refuses, like the strip and the keys', () => {
+  it('startResize returns on noRoom before it sets isResizing, writes the intent, or calls preventDefault effects', () => {
+    const body = fn(script, /function startResize\([^)]*\)\s*\{/);
+    const guard = body.search(/chatLayout\.noRoom/);
+    expect(guard, 'a noRoom guard').toBeGreaterThan(-1);
+    expect(body).toMatch(/Drag refused/);
+    for (const write of [/isResizing\s*=\s*true/, /\$chatSidebarOpen\s*=/, /dragWidth\s*=/, /addEventListener/]) {
+      expect(body.search(write), String(write)).toBeGreaterThan(guard);
+    }
+  });
+
+  it('resetChatWidth returns on noRoom before it writes the intent or the saved width', () => {
+    const body = fn(script, /function resetChatWidth\([^)]*\)\s*\{/);
+    const guard = body.search(/chatLayout\.noRoom/);
+    expect(guard, 'a noRoom guard').toBeGreaterThan(-1);
+    expect(body).toMatch(/Double-click refused/);
+    for (const write of [/\$chatSidebarOpen\s*=/, /saveChatWidth\(/]) {
+      expect(body.search(write), String(write)).toBeGreaterThan(guard);
+    }
+  });
+});

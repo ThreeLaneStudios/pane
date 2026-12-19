@@ -6,11 +6,12 @@
     scroll?: 'self' | 'frame';
     band?: boolean;
     empty?: boolean;
+    motion?: 'closed' | 'opening' | 'open' | 'leaving';
     text?: string;
   }
-  let { pageKey, scroll = 'frame', band = false, empty = false, text = '' }: Props = $props();
+  let { pageKey, scroll = 'frame', band = false, empty = false, motion, text = '' }: Props = $props();
 </script>
 
-<DeskFrame {pageKey} {scroll} {band} {empty}>
+<DeskFrame {pageKey} {scroll} {band} {empty} {motion}>
   <div>page content {pageKey} {text}</div>
 </DeskFrame>

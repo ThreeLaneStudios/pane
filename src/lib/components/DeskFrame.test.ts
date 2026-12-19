@@ -180,3 +180,68 @@ describe('DeskFrame arrival (#1139 PR 4): the new content arrives, arrival only'
     expect(document.querySelectorAll('.desk-arrive')).toHaveLength(1);
   });
 });
+
+describe('DeskFrame motion (#925 B): the frame opens and leaves, the body arrives, never both', () => {
+  it('motion="opening" puts desk-opening on the frame and nothing on the body', () => {
+    render(DeskFrameHost, { props: { pageKey: 'a', motion: 'opening' } });
+    expect(frame().classList.contains('desk-opening')).toBe(true);
+    expect(frame().classList.contains('desk-leaving')).toBe(false);
+    expect(body().className).not.toMatch(/desk-(opening|leaving|arrive)/);
+  });
+
+  it('motion="leaving" puts desk-leaving on the frame and not desk-opening', () => {
+    render(DeskFrameHost, { props: { pageKey: 'a', motion: 'leaving' } });
+    expect(frame().classList.contains('desk-leaving')).toBe(true);
+    expect(frame().classList.contains('desk-opening')).toBe(false);
+  });
+
+  it('motion="open", "closed", and no motion put neither class on the frame', () => {
+    for (const motion of ['open', 'closed', undefined] as const) {
+      cleanup();
+      render(DeskFrameHost, { props: { pageKey: 'a', motion } });
+      expect(frame().classList.contains('desk-opening'), String(motion)).toBe(false);
+      expect(frame().classList.contains('desk-leaving'), String(motion)).toBe(false);
+    }
+  });
+
+  it('a change of content in an open Desk still arrives on the body and puts no class on the frame', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a', motion: 'open' } });
+    await rerender({ pageKey: 'b', motion: 'open' });
+    await tick();
+    expect(body().classList.contains('desk-arrive')).toBe(true);
+    expect(frame().classList.contains('desk-opening')).toBe(false);
+    expect(frame().classList.contains('desk-leaving')).toBe(false);
+  });
+
+  it('opening and a body arrival never both: Home to a page while opening gives the frame the class and the body none', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'home:', empty: true, motion: 'closed' } });
+    await rerender({ pageKey: 'kanban:p', empty: false, motion: 'opening' });
+    await tick();
+    expect(frame().classList.contains('desk-opening')).toBe(true);
+    expect(body().classList.contains('desk-arrive')).toBe(false);
+  });
+
+  it('the frame class follows the prop through a reversal', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a', motion: 'opening' } });
+    await rerender({ pageKey: 'a', motion: 'leaving' });
+    await tick();
+    expect(frame().classList.contains('desk-leaving')).toBe(true);
+    expect(frame().classList.contains('desk-opening')).toBe(false);
+    await rerender({ pageKey: 'a', motion: 'opening' });
+    await tick();
+    expect(frame().classList.contains('desk-opening')).toBe(true);
+    expect(frame().classList.contains('desk-leaving')).toBe(false);
+  });
+
+  it('a body that arrived keeps its class when the page only changes how it scrolls (the animation is not cancelled)', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a' } });
+    await rerender({ pageKey: 'b' });
+    await tick();
+    const b = body();
+    expect(b.classList.contains('desk-arrive')).toBe(true);
+    await rerender({ pageKey: 'b', scroll: 'self' });
+    await tick();
+    expect(body()).toBe(b);
+    expect(b.classList.contains('desk-arrive')).toBe(true);
+  });
+});
