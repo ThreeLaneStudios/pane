@@ -8,6 +8,12 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The Desk now sits in one fixed frame with one header band on the board, a note, and a sheet. The band shows the project's dot, name, and folder, and has Board (on a note or sheet), New Sheet, New Note, and a labelled "Project settings" button, so the buttons no longer move when you open a note. (#1139)
+- You can now make a new note or a new sheet from a note you have open, with the buttons at the top of the Desk. Both go to the project's default folder. (#1139)
+- Project settings now opens from a note too, and its back link reads "Board". (#1139)
+- In a narrow window the buttons step down in one order, New Sheet, then Board, then New Note, to a plus or board icon, then New Sheet folds into a small menu. "Project settings" always keeps its words. (#1139)
+- The Desk no longer flashes a loading spinner when you move between pages, and a different page now opens at the top while the same page keeps its place. (#1130)
+- internal: `deskActions` registry, `DeskFrame` and `DeskHeader`, and a measured `resolveBandLayout` replace the board's and the note's own headers and the 900 and 720 width steps. (#1139)
 - Cmd+N on a note you opened from another project now makes the new note in that note's own project, not in the project last opened from the left menu. (#1139)
 - internal: `createNewItem(kind, projectId)` creates a note or a sheet from a note with the project passed in; `createNewNote` wraps it, and the Desk's project is one shared `deskProjectId`. No buttons or looks change yet. (#1139, #1130)
 

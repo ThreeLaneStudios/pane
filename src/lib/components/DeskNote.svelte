@@ -2,9 +2,13 @@
   /**
    * DeskNote: #916 (part of #799), spec `docs/spec/home-views.md` §42.5.
    *
-   * The note view (`note_editor`): one note or sheet fills the Desk, with a
-   * header naming its project and folder and a Board control. Drawn only by
-   * CanvasRenderer's `note_editor` branch.
+   * The note view (`note_editor`): one note or sheet fills the Desk. Drawn only
+   * by CanvasRenderer's `note_editor` branch.
+   *
+   * #1139: the header (project, folder, Board, and the project buttons) is the
+   * Desk frame's band (DeskHeader), not part of this view. This view registers
+   * what the band's buttons do (`deskActions`): Board, New Note, New Sheet, and
+   * Project settings.
    *
    * - The shell stays mounted while `$activeNote` is null (a note switch has a
    *   short null gap), so the Desk never flashes (the #2192 lesson).
@@ -15,17 +19,22 @@
    * - A trash of the open note from anywhere (its own menu, the agent, the
    *   Trash page) closes it to that board once, with "Moved to Trash".
    * - No Escape handler: Board is the way out.
-   * - Leaving to any view but another note or the board clears the board record.
+   * - Leaving to any view but another note, the board, or the project's settings
+   *   clears the board record.
+   * - Project settings from a note goes to the settings page, which reads "Board"
+   *   and returns to the board: on the tab the note was opened from when a record
+   *   exists, else on All cards.
    */
   import { onMount, onDestroy } from 'svelte';
   import { get } from 'svelte/store';
-  import { activeNote, projects } from '$lib/stores/app';
+  import { activeNote } from '$lib/stores/app';
   import { canvasState } from '$lib/stores/canvas';
   import { deskProjectId } from '$lib/stores/deskProject';
   import * as api from '$lib/api';
   import * as noteService from '$lib/services/noteService';
   import { navigateTo } from '$lib/services/navigation';
-  import { goToBoard, clearBoardReturn } from '$lib/stores/boardReturn';
+  import { goToBoard, clearBoardReturn, peekBoardReturn, rememberBoardReturn } from '$lib/stores/boardReturn';
+  import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import { showDeskNotice } from '$lib/stores/deskNotice';
   import { navigateWikiLink } from '$lib/utils/wikiLinkNavigation';
   import { subscribeDataChanged, REASON_DELETED, type DataChangedPayload } from '$lib/refreshEvent';
@@ -40,15 +49,6 @@
   let { loadFailed = false }: Props = $props();
 
   const TRASH_MESSAGE = 'Moved to Trash';
-
-  // The header names the open note's own project and folder. With no note
-  // open (a load failure, or the null gap of a switch) it names the context's.
-  let headerProjectId = $derived(deskProjectId($canvasState, $activeNote));
-  let headerFolderId = $derived(
-    $activeNote ? ($activeNote.meta?.folder_id || undefined) : $canvasState.context.folderId
-  );
-  let projectName = $derived(headerProjectId ? ($projects.find((p) => p.id === headerProjectId)?.name ?? '') : '');
-  let folderName = $derived(headerFolderId ? ($projects.find((p) => p.id === headerFolderId)?.name ?? '') : '');
 
   /** The board Board opens, or null for Home (no project to open). */
   function boardProjectId(): string | null {
@@ -77,6 +77,49 @@
     console.log('[DESK-NOTE] Board:', boardProjectId() ?? 'home (no project)');
     leaveNote();
   }
+
+  /** The project the band names: the open note's own, else the context's. */
+  function bandProjectId(): string | undefined {
+    return deskProjectId(get(canvasState), get(activeNote));
+  }
+
+  // New Note and New Sheet from a note are Cmd+N: the one `createNewItem`, in the
+  // project the band names, in that project's default folder.
+  async function handleNewItem(kind: 'note' | 'sheet') {
+    const projectId = bandProjectId();
+    console.log('[DESK-NOTE] New', kind, 'in', projectId ?? '(no project)');
+    try {
+      await noteService.createNewItem(kind, projectId);
+    } catch (e) {
+      console.error('[DESK-NOTE] Failed to create a', kind, ':', e);
+    }
+  }
+
+  // Project settings from a note. The settings page reads the board record to say
+  // "Board" and to return to the board. A note opened by the quick switcher, a
+  // link, or a notification has none, so one is written for All cards. A record
+  // for this project (the note was opened from a board tab) is left alone, so the
+  // tab is kept.
+  function handleOpenSettings() {
+    const projectId = bandProjectId();
+    if (!projectId) return;
+    if (!peekBoardReturn(projectId)) rememberBoardReturn(projectId, null);
+    console.log('[DESK-NOTE] Project settings:', projectId);
+    navigateTo({ view: 'project_config', projectId }).catch((e) => {
+      console.error('[DESK-NOTE] Failed to open the project settings:', e);
+      clearBoardReturn();
+    });
+  }
+
+  // The band's buttons. The owner token keeps this view's destroy from clearing
+  // the registration of the page that replaced it.
+  const deskOwner = {};
+  registerDeskActions(deskOwner, {
+    board: handleBoard,
+    newNote: () => handleNewItem('note'),
+    newSheet: () => handleNewItem('sheet'),
+    openSettings: handleOpenSettings,
+  });
 
   // One close per trashed note: the note's own menu both emits the deleted
   // event and calls onDelete, and the two must navigate once.
@@ -144,34 +187,16 @@
 
   onDestroy(() => {
     unlistenDataChanged?.then((fn) => fn());
+    unregisterDeskActions(deskOwner);
     // The board record is for a round trip through notes. Any way off the
-    // note view except to the board (which clears it on mount) ends it.
+    // note view except to the board (which clears it on mount) or to the
+    // project's settings (which reads it to return to the board) ends it.
     const view = get(canvasState).view;
-    if (view !== 'note_editor' && view !== 'kanban') clearBoardReturn();
+    if (view !== 'note_editor' && view !== 'kanban' && view !== 'project_config') clearBoardReturn();
   });
 </script>
 
 <div class="desk-note" data-testid="desk-note">
-  <header class="desk-note__header">
-    <div class="desk-note__names">
-      {#if projectName}
-        <span class="desk-note__project">{projectName}</span>
-      {/if}
-      {#if projectName && folderName}
-        <span class="desk-note__sep" aria-hidden="true">/</span>
-      {/if}
-      {#if folderName}
-        <span class="desk-note__folder">{folderName}</span>
-      {/if}
-    </div>
-    <button class="desk-note__board" type="button" onclick={handleBoard}>
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="3" y="3" width="7" height="18" rx="1"/><rect x="14" y="3" width="7" height="11" rx="1"/>
-      </svg>
-      <span>Board</span>
-    </button>
-  </header>
-
   <div class="desk-note__body">
     {#if loadFailed && !$activeNote}
       <div class="desk-note__failed" role="alert">This note could not be opened.</div>
@@ -210,71 +235,7 @@
     flex-direction: column;
     height: 100%;
     min-width: 0;
-    background: #0a0a0f;
-  }
-
-  .desk-note__header {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    min-width: 0;
-    padding: 8px 16px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  }
-
-  /* The names take the room left by Board and give way together; Board never moves. */
-  .desk-note__names {
-    flex: 1 1 auto;
-    min-width: 0;
-    display: flex;
-    align-items: baseline;
-    gap: 6px;
-    overflow: hidden;
-    white-space: nowrap;
-    font-size: 12px;
-    color: #888888;
-  }
-
-  .desk-note__project,
-  .desk-note__folder {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .desk-note__project {
-    color: #e0e0e0;
-    font-weight: 500;
-  }
-
-  .desk-note__sep {
-    flex: none;
-    opacity: 0.6;
-  }
-
-  .desk-note__board {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 12px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 4px;
-    background: rgba(255, 255, 255, 0.04);
-    color: #888888;
-    font-size: 12px;
-    font-family: inherit;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .desk-note__board:hover {
-    background: rgba(0, 228, 228, 0.15);
-    color: #00E4E4;
-    border-color: rgba(0, 228, 228, 0.3);
+    background: transparent;
   }
 
   .desk-note__body {
@@ -289,7 +250,7 @@
   .desk-note__body :global(.editor-wrapper),
   .desk-note__body :global(.editor-container),
   .desk-note__body :global(.editor-header) {
-    background: #0a0a0f;
+    background: transparent;
   }
 
   .desk-note__failed {

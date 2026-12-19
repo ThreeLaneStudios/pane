@@ -2,7 +2,7 @@
   import { onMount, onDestroy, untrack, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { activeTaskId, projects } from '$lib/stores/app';
-  import type { Task, TaskStatus, CategoryWithColor } from '$lib/types';
+  import type { Task, TaskStatus } from '$lib/types';
   import * as api from '$lib/api';
   import { resolveDropIndex, normalizeInsertIndex, cardRectsFromElements, shouldShowIndicator } from '$lib/utils/dragReorderIndex';
   import Card from './Card.svelte';
@@ -28,10 +28,9 @@
   import { navigateTo } from '$lib/services/navigation';
   import { rememberBoardReturn, clearBoardReturn, takeBoardScroll, type BoardScroll, type PendingBoardScroll } from '$lib/stores/boardReturn';
   import { applyMoveToTasks } from '$lib/utils/moveTargets';
-  import { resolveHeaderButtonMode, type HeaderButtonMode } from '$lib/utils/newSheetButtonLayout';
+  import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import { noteMetaToTask } from '$lib/utils/cardNormalizers';
   import {
-    ENTITY_CATEGORY,
     ENTITY_NOTE,
     ENTITY_SHEET,
     REASON_DELETED,
@@ -61,29 +60,6 @@
     tabRowShown ? effectiveBoardFolder($canvasState.context.folderId, tabFolders) : null,
   );
   const tabCounts = $derived(folderTabCounts(tasks, tabFolders));
-
-  // #1121: the dot in the header. The category is the project's own (`$projects`
-  // is patched by the `project/edited` events, so this follows a change with no
-  // reload). The colour comes from `api.listCategories()`, the left menu's own
-  // source, kept here as one list. The dot is drawn only once both have loaded.
-  let categories: CategoryWithColor[] = $state([]);
-  let categoriesLoaded = $state(false);
-  const boardProject = $derived($projects.find(p => p.id === boardProjectId));
-  const categoryName = $derived(boardProject?.category?.trim() || null);
-  const categoryDotShown = $derived(projectsLoaded && categoriesLoaded);
-  const categoryColor = $derived(
-    categoryName ? categories.find(c => c.category === categoryName)?.color : undefined,
-  );
-  const categoryLabel = $derived(categoryName ?? 'Uncategorized');
-
-  async function loadCategories() {
-    try {
-      categories = await api.listCategories();
-      categoriesLoaded = true;
-    } catch (e) {
-      console.error('[KANBAN] Failed to load categories for the header dot:', e);
-    }
-  }
 
   // The one writer for a tab click: `folderId` and `folderName` in the context
   // and nothing else (no `view` key, no navigateTo), so nothing reloads.
@@ -251,11 +227,6 @@
   // channel — Tauri IPC is invisible to DOM listeners (#2215).
   async function handleDataChangedEvent(payload: DataChangedPayload) {
     const { entity_id, entity_type, reason } = payload;
-    // #1121: a category was added, renamed, recoloured, or deleted: read the list again.
-    if (entity_type === ENTITY_CATEGORY) {
-      await loadCategories();
-      return;
-    }
     // The board only ever shows note/sheet entities as cards.
     if (entity_type !== ENTITY_NOTE && entity_type !== ENTITY_SHEET) return;
 
@@ -434,20 +405,9 @@
     clearBoardReturn();
     window.addEventListener('pane-new-task', handleNewTaskEvent);
     window.addEventListener('keydown', handleKeydown);
-    loadCategories();
     unlistenDataChanged = subscribeDataChanged((payload) => {
       handleDataChangedEvent(payload);
     });
-
-    // #2339 PR 15c: header-width-based New Sheet/New Note collapse tracking.
-    if (kanbanHeaderEl) {
-      headerResizeObs = new ResizeObserver(entries => {
-        for (const entry of entries) {
-          kanbanHeaderWidth = entry.contentRect.width;
-        }
-      });
-      headerResizeObs.observe(kanbanHeaderEl);
-    }
   });
 
   $effect(() => {
@@ -511,7 +471,7 @@
     window.removeEventListener('pane-new-task', handleNewTaskEvent);
     window.removeEventListener('keydown', handleKeydown);
     unlistenDataChanged?.then(fn => fn());
-    headerResizeObs?.disconnect();
+    unregisterDeskActions(deskOwner);
   });
 
   /**
@@ -862,25 +822,17 @@
     }
   }
 
-  // #2339 PR 15c — New Sheet button polish: three-step narrow collapse keyed to
-  // the HOST HEADER's own rendered width, per docs/design/sheets/NOTES.md §A /
-  // README.md "Addendum rulings" #7. Same ResizeObserver-on-own-wrapper pattern
-  // as SessionDropdownHeader.svelte's containerWidth tracking.
-  let kanbanHeaderEl: HTMLElement | null = $state(null);
-  let kanbanHeaderWidth = $state(1200); // start wide to avoid a narrow-mode flash
-  let headerResizeObs: ResizeObserver | null = null;
-  let headerButtonMode: HeaderButtonMode = $derived(resolveHeaderButtonMode(kanbanHeaderWidth));
-
-  // Caret popover (menu mode, header width < 720px). #2339 PR 15c collision
-  // check: KanbanBoard's .kanban-header has no existing overflow/kebab menu
-  // (grepped for kebab/overflow-menu/dots-btn/chevD-style affordances — none
-  // found), so this caret is a genuinely new affordance, not a join. See PR body.
-  let sheetCaretOpen = $state(false);
-
-  function handleNewSheetFromCaret() {
-    sheetCaretOpen = false;
-    handleCreateNewSheet();
-  }
+  // #1139: the Desk's header band (DeskHeader, in the frame) draws New Sheet,
+  // New Note, and Project settings. The band owns none of what they do: the board
+  // registers the handlers it already has, and the band calls them. The owner
+  // token keeps an old page's destroy from clearing a newer page's registration.
+  const deskOwner = {};
+  registerDeskActions(deskOwner, {
+    newNote: handleCreateNewTask,
+    newSheet: handleCreateNewSheet,
+    get newSheetBusy() { return creatingSheet; },
+    openSettings: handleOpenProjectSettings,
+  });
 
   async function handleTaskUpdated(updatedTask: Task) {
     tasks = tasks.map(t => t.id === updatedTask.id ? updatedTask : t);
@@ -910,103 +862,6 @@
      rendered" directly, instead of on a weaker CSS-class/text-content
      signal (see tests/e2e/502-sidebar-toggle-keyboard-click.spec.ts). -->
 <div class="kanban-board" data-testid="kanban-board">
-  <div class="kanban-header" bind:this={kanbanHeaderEl}>
-    <div class="header-left">
-      <!-- #1121: where the back arrow was. A dot in the project's category colour,
-           never a button. It keeps its place (hidden) until the project and the
-           category list have loaded, so the name never moves when it arrives. -->
-      <span
-        class="board-category-dot"
-        class:board-category-dot--none={categoryDotShown && !categoryColor}
-        class:board-category-dot--pending={!categoryDotShown}
-        style:background-color={categoryDotShown ? categoryColor : undefined}
-        role={categoryDotShown ? 'img' : undefined}
-        aria-hidden={categoryDotShown ? undefined : 'true'}
-        aria-label={categoryDotShown ? categoryLabel : undefined}
-        title={categoryDotShown ? categoryLabel : undefined}
-      ></span>
-      <h2>{$canvasState.context.projectName || 'Tasks'}</h2>
-    </div>
-    <div class="kanban-actions">
-      <!-- #2339 PR 15c: New Sheet sits LEFT of New Note (New Note stays rightmost
-           and stays the labelled/primary action at every header width), per
-           sheets-addendum.jsx's HostHeader ordering and its own annotation
-           ("New Note stays primary and stays rightmost... New Sheet sits to its
-           left, so the primary button never moves from where people reach for it"). -->
-      {#if headerButtonMode !== 'menu'}
-        <button
-          class="add-sheet-btn btn--outline"
-          class:add-sheet-btn--icon-only={headerButtonMode === 'icon'}
-          onclick={handleCreateNewSheet}
-          disabled={creatingSheet}
-          title="New Sheet"
-        >
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor">
-            <path d="M7 2V12M2 7H12" stroke-width="1.5" stroke-linecap="round"/>
-          </svg>
-          {#if headerButtonMode === 'full'}New Sheet{/if}
-        </button>
-      {/if}
-      <button
-        class="add-task-btn"
-        onclick={handleCreateNewTask}
-        title="New Note"
-      >
-        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor">
-          <path d="M7 2V12M2 7H12" stroke-width="1.5" stroke-linecap="round"/>
-        </svg>
-        New Note
-      </button>
-      {#if headerButtonMode === 'menu'}
-        <div class="sheet-caret-wrap">
-          <button
-            class="sheet-caret-btn"
-            onclick={() => sheetCaretOpen = !sheetCaretOpen}
-            title="More create options"
-            aria-haspopup="menu"
-            aria-expanded={sheetCaretOpen}
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="6,9 12,15 18,9"/>
-            </svg>
-          </button>
-          {#if sheetCaretOpen}
-            <div class="sheet-caret-overlay" onclick={() => sheetCaretOpen = false}></div>
-            <div class="sheet-caret-menu" role="menu">
-              <button class="sheet-caret-item" onclick={handleNewSheetFromCaret} disabled={creatingSheet}>
-                <span class="sheet-caret-icon sheet-caret-icon--accent">
-                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor">
-                    <path d="M7 2V12M2 7H12" stroke-width="1.5" stroke-linecap="round"/>
-                  </svg>
-                </span>
-                New Sheet
-              </button>
-            </div>
-          {/if}
-        </div>
-      {/if}
-      <!-- #913: the gear is the last child of .kanban-actions at every header
-           width and never folds into the caret menu. "Project settings" (lower
-           case s) on purpose: the pane-driver's getByTitle('Settings') is a
-           case-sensitive substring match and must stay unique. -->
-      <button
-        class="project-settings-btn"
-        type="button"
-        aria-label="Project settings"
-        title="Project settings"
-        disabled={!boardProjectId}
-        onclick={handleOpenProjectSettings}
-      >
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="3"/>
-          <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>
-        </svg>
-      </button>
-    </div>
-  </div>
-
-
-
   {#if tabRowShown}
     <BoardFolderTabs
       folders={tabFolders}
@@ -1167,100 +1022,12 @@
 </div>
 
 <style>
+  /* #1139: no ground of its own: the Desk frame's ground shows through. */
   .kanban-board {
     height: 100%;
     display: flex;
     flex-direction: column;
-    background: #0a0a0f;
-  }
-
-  .kanban-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 24px;
-    border-bottom: 1px solid rgba(255,255,255,0.06);
-    flex-shrink: 0;
-    position: sticky;
-    top: 0;
-    background: #0a0a0f;
-    z-index: 10;
-  }
-
-  .header-left {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    /* #913: the name gives way (cut with an ellipsis) so the actions, with the
-       gear last, never leave the header. */
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  /* #1121: the left menu's own category dot (.ps-cat__dot in Sidebar.svelte), without
-     its margin that lines it up with the nav icons. */
-  .board-category-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    display: block;
-  }
-
-  /* No category: the grey of the left menu's "Uncategorized" group. */
-  .board-category-dot--none {
-    background: var(--fg-4);
-  }
-
-  /* Keeps the dot's place while the project or the category list loads. */
-  .board-category-dot--pending {
-    visibility: hidden;
-  }
-
-  .kanban-header h2 {
-    font-size: 20px;
-    font-weight: 600;
-    color: #e0e0e0;
-    margin: 0;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .kanban-actions {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex: none;
-  }
-
-  /* #913: 32 by 32 like the header's other controls, never shrinks, always the
-     last child of .kanban-actions. */
-  .project-settings-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex: none;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    border: none;
-    border-radius: 6px;
     background: transparent;
-    color: #A0A0A0;
-    cursor: pointer;
-    transition: all 0.15s ease;
-  }
-
-  .project-settings-btn:hover:not(:disabled) {
-    background: rgba(255,255,255,0.06);
-    color: #e0e0e0;
-  }
-
-  .project-settings-btn:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
   }
 
   /* #914: read by screen readers, never seen. */
@@ -1277,187 +1044,6 @@
   }
 
 
-
-  .add-task-btn {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 8px 16px;
-    border: none;
-    border-radius: 4px;
-    background: #00E4E4;
-    color: #0a0a0f;
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.15s ease;
-    white-space: nowrap;
-  }
-
-  @media (max-width: 768px) {
-    .kanban-header {
-      padding: 16px;
-      flex-direction: column;
-      align-items: stretch;
-      gap: 12px;
-    }
-
-    .header-left {
-      min-width: unset;
-      width: 100%;
-    }
-
-    .kanban-actions {
-      justify-content: space-between;
-      width: 100%;
-    }
-
-    .add-task-btn,
-    .add-sheet-btn {
-      padding: 8px 16px;
-      font-size: 13px;
-      flex: 1;
-      max-width: 150px;
-      margin-left: auto;
-    }
-  }
-
-  @media (max-width: 480px) {
-    .add-task-btn,
-    .add-sheet-btn {
-      padding: 6px 12px;
-      font-size: 12px;
-      max-width: 120px;
-    }
-
-
-  }
-
-  .add-task-btn:hover {
-    background: #00C8C8;
-  }
-
-  /* #2339 PR 15c: same box model as .add-task-btn (New Note) — height, padding,
-     radius, gap, font are IDENTICAL between the two buttons, so the pair reads
-     as siblings. Fill (background/color/border-color) intentionally NOT set
-     here — it comes from the global .btn--outline class (src/app.css) applied
-     alongside this class in the template, so it never fights that class's
-     higher-specificity scoped selector. See app.css's .btn--outline comment. */
-  .add-sheet-btn {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 8px 16px;
-    border-width: 1px;
-    border-style: solid;
-    border-radius: 4px;
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.15s ease;
-    white-space: nowrap;
-  }
-
-  .add-sheet-btn:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  /* #2339 PR 15c: 720–900px header width — New Sheet drops its label but keeps
-     a 32px square icon-only box (design: "holds its square box—the glyph alone
-     is legible and the target stays full size"). */
-  .add-sheet-btn--icon-only {
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    justify-content: center;
-    gap: 0;
-  }
-
-  /* #2339 PR 15c: caret popover (header width < 720px) — New Sheet folds in
-     beside New Note. New collision-check finding (PR body): .kanban-header
-     has no pre-existing overflow/kebab menu, so this caret is a genuinely
-     new affordance, not a join. */
-  .sheet-caret-wrap {
-    position: relative;
-  }
-
-  .sheet-caret-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 32px;
-    height: 32px;
-    border: 1px solid transparent;
-    border-radius: 4px;
-    background: transparent;
-    color: #888888;
-    cursor: pointer;
-    transition: all 0.15s ease;
-  }
-
-  .sheet-caret-btn:hover {
-    background: rgba(255,255,255,0.06);
-    color: #e0e0e0;
-  }
-
-  .sheet-caret-overlay {
-    position: fixed;
-    inset: 0;
-    z-index: 999;
-  }
-
-  .sheet-caret-menu {
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    z-index: 1000;
-    background: #1a1a1f;
-    border: 1px solid rgba(255,255,255,0.12);
-    border-radius: 6px;
-    padding: 4px;
-    min-width: 168px;
-    box-shadow: 0 4px 20px rgba(0,0,0,0.6);
-  }
-
-  .sheet-caret-item {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    width: 100%;
-    padding: 7px 9px;
-    border: 0;
-    background: transparent;
-    border-radius: 4px;
-    color: #ccc;
-    font-family: inherit;
-    font-size: 13px;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .sheet-caret-item:hover {
-    background: rgba(255,255,255,0.08);
-    color: #e0e0e0;
-  }
-
-  .sheet-caret-item:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  .sheet-caret-icon {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 16px;
-    flex-shrink: 0;
-    color: #888888;
-  }
-
-  .sheet-caret-icon--accent {
-    color: #00E4E4;
-  }
 
   .loading, .error {
     display: flex;

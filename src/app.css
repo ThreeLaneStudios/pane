@@ -18,6 +18,26 @@
   --dur-norm: 250ms;    /* dismiss slide-out and medium transitions — #1811 PR5 */
   --ease: cubic-bezier(0.25, 0.46, 0.45, 0.94);
   --z-above-chat: 1002; /* #916: a popover over the chat; must stay above .chat-panel's z-index (src/routes/+page.svelte:797) */
+
+  /* #1139: the Desk frame and its header band. One set of numbers, used by
+     DeskFrame.svelte, DeskHeader.svelte, and `.desk-btn` below, so no page sets
+     its own header height, padding, or border. The boundary is the one in
+     docs/design/home/home-views-design.html (the Desk `section`): a rounded box,
+     a faint teal border, a lighter ground, and a shadow. */
+  --desk-frame-gap: 12px;                         /* room between the frame and the window / chat */
+  --desk-frame-bg: #101016;
+  --desk-frame-border: rgba(0, 228, 228, 0.22);
+  --desk-frame-radius: 16px;
+  --desk-frame-shadow: 0 0 0 1px rgba(0, 228, 228, 0.04), 0 18px 60px rgba(0, 0, 0, 0.55);
+  --desk-band-pad-x: 20px;
+  --desk-band-pad-y: 12px;
+  --desk-band-gap: 12px;                          /* between the band's left side and its buttons, and between buttons */
+  --desk-band-border: rgba(255, 255, 255, 0.07);
+  --desk-control-h: 34px;                         /* every band button is this tall; an icon-only one is this wide */
+  --desk-band-h: calc(var(--desk-control-h) + 2 * var(--desk-band-pad-y));
+  --desk-btn-pad-x: 14px;
+  --desk-btn-radius: 4px;
+  --accent-deep: #00C8C8;                         /* the filled accent button's hover */
 }
 
 /* === Dark Theme (SHIPPING DEFAULT) === */
@@ -258,16 +278,11 @@ html {
    ("identical geometry [to .btn--primary], transparent ground, cyan border and
    label" — .btn--ghost was explicitly rejected as too recessive to read as a
    sibling, per the addendum's own annotation).
-   This app has no shared global .btn/.btn--primary box model — every host view
-   (KanbanBoard, AllTasksView) still hardcodes its own local New
-   Note button geometry (scoped Svelte styles, not this file). Rather than force
-   a brand-new shared .btn box onto three already-established, independently-
-   sized buttons (a much larger unrelated refactor), .btn--outline here is
-   FILL-ONLY: background/color/border-color/hover. Each call site applies it
-   alongside its own existing scoped geometry class (padding/radius/font/gap),
-   so New Sheet keeps matching ITS OWN New Note's exact box model at each site,
-   with only the fill inverted — the addendum's actual premise ("same box,
-   inverted ground") — without literally sharing a DOM class for geometry.
+   #1139: the one shared button BOX is now `.desk-btn` (below), used by every
+   button in the Desk's header band (Board, New Sheet, New Note, Project
+   settings), so the four read as siblings by construction. `.btn--outline`,
+   `.btn--primary`, and `.btn--quiet` are FILL-ONLY: background/color/
+   border-color/hover. Each is applied alongside `.desk-btn`.
    NOT .btn--ghost — rejected in the locked addendum ("Its fg-3 label on a
    faint border reads as tertiary — a 'more options' affordance — not as the
    second of two ways to create something"). */
@@ -281,6 +296,66 @@ html {
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent);
+}
+
+/* #1139: the primary (filled) fill, New Note. */
+.btn--primary {
+  background: var(--accent);
+  color: var(--fg-on-accent);
+  border-color: transparent;
+}
+
+.btn--primary:hover:not(:disabled) {
+  background: var(--accent-deep);
+}
+
+/* #1139: the quiet fill (faint ground, faint border, grey label), Board and
+   Project settings. */
+.btn--quiet {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--fg-2);
+  border-color: var(--border);
+}
+
+.btn--quiet:hover:not(:disabled) {
+  background: var(--accent-light);
+  color: var(--accent);
+  border-color: var(--accent-light-border);
+}
+
+/* #1139: the one box every button in the Desk's header band shares. Same
+   height and padding for all four, so Board and New Note are the same size. */
+.desk-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 6px;
+  height: var(--desk-control-h);
+  padding: 0 var(--desk-btn-pad-x);
+  border-width: 1px;
+  border-style: solid;
+  border-color: transparent;
+  border-radius: var(--desk-btn-radius);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+/* The icon-only form: the same height, square. */
+.desk-btn--icon {
+  width: var(--desk-control-h);
+  padding: 0;
+  gap: 0;
+}
+
+.desk-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 /* #2339 PR 15b-alpha — Shared Sheets popover shell (`.sh-pop*`).

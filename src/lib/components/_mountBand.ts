@@ -11,7 +11,7 @@ export function mountBand(): { band: HTMLElement; unmount: () => void } {
   const target = document.createElement('div');
   target.setAttribute('data-test-band-host', '');
   document.body.appendChild(target);
-  const result = render(DeskHeader, { target, props: {} });
+  const result = render(DeskHeader as any, { target, props: {} });
   return {
     band: target,
     unmount: () => {

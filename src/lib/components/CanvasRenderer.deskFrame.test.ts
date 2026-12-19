@@ -23,6 +23,30 @@ import { canvasState } from '$lib/stores/canvas';
 import { activeNote, projects } from '$lib/stores/app';
 import { mockData } from '../../../vitest-setup';
 
+// The project settings page reads its own commands; everything else goes to the shared mock backend.
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: async (cmd: string, args: any = {}) => {
+    switch (cmd) {
+      case 'list_categories': return [];
+      case 'get_project_settings':
+        return { id: 'p-frame', name: 'Frame Project', color: null, category: null, is_favorite: false, description: '' };
+      case 'get_project_or_folder':
+        return {
+          id: 'p-frame', name: 'Frame Project', description: '', color: null, parent_id: null, sort_order: 0,
+          created_at: '', updated_at: '', category: null, is_system: false, is_favorite: false, default_folder_id: null,
+        };
+      case 'get_folders': return [];
+      case 'get_hidden_folder_ids': return [];
+      case 'list_context_pins': return [];
+      case 'get_project_memory': return { exists: false, content: '', word_count: 0, token_estimate: 0, id: '' };
+      case 'get_agents': return [];
+      case 'ai_list_runtime_connections': return [];
+      default: return (globalThis.window as any).__TAURI_INTERNALS__.invoke(cmd, args);
+    }
+  },
+  convertFileSrc: (path: string) => `asset://localhost/${path}`,
+}));
+
 const read = (name: string) => readFileSync(resolve(__dirname, name), 'utf-8');
 const strip = (src: string) => src.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 

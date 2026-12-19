@@ -1,30 +1,98 @@
-// #2339 PR 15c — New Sheet button pair, narrow-collapse breakpoint logic.
+// #2339 PR 15c, replaced by #1139 PR 2 (part of #799): how the Desk's header
+// band steps its buttons down when it is too narrow.
 //
-// Pure, DOM-free (same convention as sheetResize.ts / sheetView.ts / sheetCellRender.ts).
-// Keyed to the HOST HEADER's own rendered width (via a ResizeObserver each call site
-// attaches to its own header element), not the viewport — see
-// docs/design/sheets/NOTES.md §A and README.md "Addendum rulings" #7:
+// Pure and DOM-free (same convention as sheetResize.ts / sheetView.ts /
+// sheetCellRender.ts). There is no width in this file. The band measures its own
+// boxes (its room, the left side's natural width, and each button's labelled and
+// icon-only width, from a hidden measuring row) and hands the numbers here, the
+// same method the folder tabs use (`pickVisibleFolderTabs`, spec §42.4: "never
+// from a window width").
 //
-//   >= 900px        both New Sheet and New Note labelled
-//   720px – 900px   New Sheet drops its label, keeps its square 32px box
-//   < 720px         New Sheet folds into a caret menu beside New Note
-//
-// The primary button (New Note) never gives way — it keeps its label at every width.
+// The rule. The project name gives way first (the band cuts it with an
+// ellipsis). While the name is being cut, the buttons step down, one step at a
+// time, until it is not cut or no step is left:
+//   1. New Sheet to its icon
+//   2. Board to its icon
+//   3. New Note to its icon
+//   4. New Sheet folds into a caret menu beside New Note
+// Project settings never steps down and never folds, and Board never folds.
 
-export type HeaderButtonMode = 'full' | 'icon' | 'menu';
+export type ButtonForm = 'full' | 'icon';
 
-/** >= this width: both buttons show their label. */
-export const HEADER_WIDE_THRESHOLD = 900;
-/** >= this width (and below HEADER_WIDE_THRESHOLD): New Sheet is icon-only. */
-export const HEADER_NARROW_THRESHOLD = 720;
+/** What a button is drawn as. New Sheet alone can fold into the caret menu. */
+export interface BandLayout {
+  newSheet: ButtonForm | 'menu';
+  board: ButtonForm;
+  newNote: ButtonForm;
+  /** How many steps were taken (0 is everything labelled). */
+  step: number;
+}
+
+export interface ButtonWidths {
+  /** Width with its label. */
+  full: number;
+  /** Width as its icon alone. */
+  icon: number;
+}
+
+/** Measured widths in pixels. A button that is not on the page is `null`. */
+export interface BandBoxes {
+  /** The left side (dot, project name, folder) at its natural, uncut width. */
+  left: number;
+  /** The space between the left side and the buttons, and between buttons. */
+  gap: number;
+  board: ButtonWidths | null;
+  newSheet: ButtonWidths | null;
+  newNote: ButtonWidths | null;
+  /** Project settings, always labelled. `null` when there is no project. */
+  settings: number | null;
+  /** The caret button New Sheet folds into. */
+  caret: number;
+}
+
+type Step = 'newSheetIcon' | 'boardIcon' | 'newNoteIcon' | 'newSheetMenu';
+const STEP_ORDER: readonly Step[] = ['newSheetIcon', 'boardIcon', 'newNoteIcon', 'newSheetMenu'];
+
+function stepApplies(step: Step, boxes: BandBoxes): boolean {
+  if (step === 'boardIcon') return boxes.board !== null;
+  if (step === 'newNoteIcon') return boxes.newNote !== null;
+  return boxes.newSheet !== null;
+}
+
+function layoutAfter(steps: readonly Step[]): BandLayout {
+  const layout: BandLayout = { newSheet: 'full', board: 'full', newNote: 'full', step: steps.length };
+  for (const step of steps) {
+    if (step === 'newSheetIcon') layout.newSheet = 'icon';
+    else if (step === 'boardIcon') layout.board = 'icon';
+    else if (step === 'newNoteIcon') layout.newNote = 'icon';
+    else layout.newSheet = 'menu';
+  }
+  return layout;
+}
+
+/** The width the buttons take in `layout`, gaps included. */
+export function buttonsWidth(layout: BandLayout, boxes: BandBoxes): number {
+  const widths: number[] = [];
+  if (boxes.board) widths.push(boxes.board[layout.board]);
+  if (boxes.newSheet) widths.push(layout.newSheet === 'menu' ? 0 : boxes.newSheet[layout.newSheet]);
+  if (boxes.newNote) widths.push(boxes.newNote[layout.newNote]);
+  if (boxes.newSheet && layout.newSheet === 'menu') widths.push(boxes.caret);
+  if (boxes.settings !== null) widths.push(boxes.settings);
+  const present = widths.filter((w) => w > 0);
+  return present.reduce((sum, w) => sum + w, 0) + Math.max(0, present.length - 1) * boxes.gap;
+}
 
 /**
- * Resolves the New Sheet / New Note button-pair layout mode from a header's
- * rendered width. Boundaries are inclusive on the wide side of each step,
- * matching the design's own inclusive "≥" phrasing.
+ * The fewest steps that stop the name being cut, or every step when none does.
+ * `available` is the band's content width.
  */
-export function resolveHeaderButtonMode(headerWidth: number): HeaderButtonMode {
-  if (headerWidth >= HEADER_WIDE_THRESHOLD) return 'full';
-  if (headerWidth >= HEADER_NARROW_THRESHOLD) return 'icon';
-  return 'menu';
+export function resolveBandLayout(available: number, boxes: BandBoxes): BandLayout {
+  const steps = STEP_ORDER.filter((s) => stepApplies(s, boxes));
+  let layout = layoutAfter([]);
+  for (let taken = 0; taken <= steps.length; taken++) {
+    layout = layoutAfter(steps.slice(0, taken));
+    const needed = boxes.left + boxes.gap + buttonsWidth(layout, boxes);
+    if (needed <= available) return layout;
+  }
+  return layout;
 }

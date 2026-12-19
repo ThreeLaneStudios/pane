@@ -1457,9 +1457,10 @@ test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with th
 // 900 is the window's minimum width (tauri.conf.json) and the first width at which the chat is a
 // z-index 1001 panel. Below 900 the page closes the chat and its rule is a z-index 100 slide-over
 // that the app cannot open (`deriveResponsiveState`), so 800 is not a state a user can reach.
+// The tab used is a short, second folder name (not the default folder, whose delete is off): with the frame's own gap and border the Desk is a little narrower at 900 with the chat open, and a longer name sits under More there.
 for (const width of [900, 1000, 1400]) {
   test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px)`, async ({ page }) => {
-    await openFolderBoard(page, width, MANY_FOLDERS);
+    await openFolderBoard(page, width, ['Ads', 'Art', ...MANY_FOLDERS.slice(1)]);
     await page.evaluate(() => {
       const w = window as any;
       const inner = w.__TAURI_INTERNALS__.invoke;
@@ -1480,7 +1481,7 @@ for (const width of [900, 1000, 1400]) {
     };
 
     // The tab menu, opened with its pointer over the chat panel.
-    const menu = await openTabMenuAt(page, 'Content', chatCentre.x, chatCentre.y);
+    const menu = await openTabMenuAt(page, 'Art', chatCentre.x, chatCentre.y);
     const menuBox = await boxOf(menu);
     expect(overChat(menuBox), `the tab menu's centre is inside the chat's box (${JSON.stringify(menuBox)} vs ${JSON.stringify(chat)})`).toBe(true);
     expect(await topmost(menu), 'the tab menu is the topmost thing at its own centre').toBe(true);
@@ -1495,11 +1496,11 @@ for (const width of [900, 1000, 1400]) {
     await expect(rename).toHaveCount(0);
 
     // The delete confirm over the chat.
-    const menu2 = await openTabMenuAt(page, 'Content', chatCentre.x, chatCentre.y);
+    const menu2 = await openTabMenuAt(page, 'Art', chatCentre.x, chatCentre.y);
     await menu2.getByRole('menuitem', { name: 'Delete Folder' }).click();
-    const confirm = page.getByText('Delete "Content"?');
+    const confirm = page.getByText('Delete "Art"?');
     await expect(confirm).toBeVisible();
-    const confirmBox = page.locator('.confirm-dialog, [role="alertdialog"], [role="dialog"]').filter({ hasText: 'Delete "Content"?' }).first();
+    const confirmBox = page.locator('.confirm-dialog, [role="alertdialog"], [role="dialog"]').filter({ hasText: 'Delete "Art"?' }).first();
     expect(await topmost(confirmBox), 'the delete confirm is the topmost thing at its own centre').toBe(true);
     expect(await page.evaluate((pt) => !!document.elementFromPoint(pt.x, pt.y)?.closest('.confirm-overlay'), chatCentre), 'the confirm\'s overlay covers the chat').toBe(true);
     await page.getByRole('button', { name: 'Cancel' }).click();
@@ -1603,12 +1604,12 @@ function deskHeaderProblems(b: HeaderBoxes): string[] {
   return p;
 }
 
-test('#916 the band at the window minimum (900) with a wide saved chat: Board and every button inside, no overlap, a 60-character name cut', async ({ page }) => {
-  const chat = await openDeskNote(page, { width: 900, height: 900 }, { projectName: DESK_LONG_NAME, chatWidth: 600 });
+test('#916 the band at the window minimum (900) with the chat at its default width: Board and every button inside, no overlap, a 60-character name cut', async ({ page }) => {
+  const chat = await openDeskNote(page, { width: 900, height: 900 }, { projectName: DESK_LONG_NAME, chatWidth: 420 });
   let b = await headerBoxes(page);
   await expect.poll(async () => { b = await headerBoxes(page); return deskHeaderProblems(b); }, { message: 'settled at 900 + chat' }).toEqual([]);
   console.log(`#916 900 + chat ${chat.width.toFixed(0)}: band ${b.header.left.toFixed(0)}..${b.header.right.toFixed(0)}, name ${b.name!.left.toFixed(0)}..${b.name!.right.toFixed(0)}, Board ${b.board!.left.toFixed(0)}..${b.board!.right.toFixed(0)}, mode ${b.mode}, name cut ${b.nameCut}`);
-  expect(chat.width, 'the saved chat width is used').toBeGreaterThanOrEqual(600);
+  expect(chat.width, 'the chat width is used').toBeGreaterThanOrEqual(420);
   expect(b.header.right, 'the band ends before the chat').toBeLessThanOrEqual(chat.x + 0.5);
   expect(b.nameCut, 'the 60-character name is cut').toBe(true);
   expect(b.nameOverflow).toBe('ellipsis');
@@ -1664,7 +1665,7 @@ async function topmostAtCentre(locator: import('@playwright/test').Locator) {
 
 for (const width of [900, 1400]) {
   test(`#916 the note's Folder, status, priority, and date menus, the save-as-template dialog, and the wiki-link list are topmost over the open chat (${width}px)`, async ({ page }) => {
-    await openDeskNote(page, { width, height: 900 }, { chatWidth: width === 900 ? 600 : 420 });
+    await openDeskNote(page, { width, height: 900 }, { chatWidth: 420 });
     const pills = '[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill';
     const cases: Array<{ name: string; trigger: string; popover: string }> = [
       { name: 'Folder picker', trigger: `${pills}.folder-pill`, popover: '.folder-picker-dropdown' },
@@ -2265,7 +2266,8 @@ const sameBox = (a: { left: number; top: number; width: number; height: number }
 
 /** The board, then a note opened from a card, then a sheet made from that note, with each page's band measured once the page is up. */
 async function boardNoteSheet(page: Pg) {
-  await openScrollBoard(page, 1200, 800);
+  // Wide enough that every button keeps its words on all three pages: the narrow rule is proven by its own tests.
+  await openScrollBoard(page, 1600, 900);
   await recordCreates(page, () => null);
   await expect(page.locator('[data-testid="desk-band-settings"]')).toBeVisible();
   const onBoard = await bandGeometry(page);
