@@ -49,7 +49,7 @@ function stubMeasures() {
   vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function () { return bandRoom; });
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
     const key = this.getAttribute?.('data-measure') ?? '';
-    const width = !key ? 0 : key === 'left' ? 100 : key.endsWith('-icon') || key === 'caret' ? 30 : 100;
+    const width = !key ? 0 : key === 'left' ? 100 : key === 'settings-short' ? 50 : key.endsWith('-icon') || key === 'caret' ? 30 : 100;
     return { width, height: 0, top: 0, left: 0, right: width, bottom: 0, x: 0, y: 0, toJSON() { return this; } } as DOMRect;
   });
 }
@@ -115,8 +115,8 @@ describe('#913 Project settings in the Desk band', () => {
       const gear = gears[0];
       expect(gear.tagName).toBe('BUTTON');
       expect(gear.getAttribute('aria-label')).toBe('Project settings');
-      // The words, never an icon, and never narrower than its label.
-      expect(gear.textContent?.trim()).toBe('Project settings');
+      // The words, never an icon: "Project settings", or "Settings" once the band is narrow (Matt, Dec 19).
+      expect(gear.textContent?.trim()).toBe(step === 'full' ? 'Project settings' : 'Settings');
       expect(gear.querySelector('svg')).toBeNull();
       const actions = document.querySelector('.desk-band__actions')!;
       expect(actions.lastElementChild, `last child in ${step}`).toBe(gear);

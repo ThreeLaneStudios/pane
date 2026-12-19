@@ -109,7 +109,7 @@ describe('New Sheet button polish, now in the band (#2339 PR 15c, #1139)', () =>
     expect(icon('new-note').getAttribute('data-icon')).toBe('plus');
     expect(icon('new-sheet').innerHTML).not.toBe(icon('new-note').innerHTML);
     // The same grid in the icon state.
-    await setRoom(400, 100);
+    await setRoom(300, 100);
     expect(q('new-sheet')!.classList.contains('desk-btn--icon')).toBe(true);
     expect(icon('new-sheet').getAttribute('data-icon')).toBe('grid');
   });
@@ -156,7 +156,7 @@ describe('New Sheet button polish, now in the band (#2339 PR 15c, #1139)', () =>
 
   it('the icon form keeps its title and aria-label, and is the square .desk-btn--icon', async () => {
     await mount();
-    await setRoom(400, 100);
+    await setRoom(300, 100);
     const sheet = q('new-sheet')!;
     expect(sheet.classList.contains('desk-btn--icon')).toBe(true);
     expect(sheet.textContent?.trim()).toBe('');

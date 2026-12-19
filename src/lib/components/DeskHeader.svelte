@@ -9,8 +9,9 @@
    *
    * - left: the category dot, the project name, and (on a note or sheet) the
    *   item's folder;
-   * - right: Board (only on a note or sheet), New Sheet, New Note, and a labelled
-   *   "Project settings" (never an icon, and never the left menu's Settings
+   * - right: Board (only on a note or sheet), New Sheet (the sheet cards' grid
+   *   glyph), New Note (the plus), and a labelled "Project settings" (it shortens
+   *   to "Settings" first when narrow, never an icon, and never the left menu's Settings
    *   gear). "New session" stays with the chat.
    *
    * The band is a dumb frame. It owns none of what its buttons do: the page on
@@ -34,7 +35,7 @@
   import { ENTITY_CATEGORY, subscribeDataChanged } from '$lib/refreshEvent';
   import { resolveBandLayout, type BandBoxes, type BandLayout } from '$lib/utils/newSheetButtonLayout';
 
-  const FULL_LAYOUT: BandLayout = { newSheet: 'full', board: 'full', newNote: 'full', step: 0 };
+  const FULL_LAYOUT: BandLayout = { settings: 'full', newSheet: 'full', board: 'full', newNote: 'full', step: 0 };
 
   // Which project is on the Desk, and what the band names.
   let view = $derived($canvasState.view);
@@ -109,10 +110,12 @@
     return el ? el.getBoundingClientRect().width : null;
   }
 
-  function pair(name: string) {
+  function pair(name: string): { full: number; icon: number } | null;
+  function pair(name: string, small: 'short'): { full: number; short: number } | null;
+  function pair(name: string, small: 'icon' | 'short' = 'icon') {
     const full = widthOf(`${name}-full`);
-    const icon = widthOf(`${name}-icon`);
-    return full === null || icon === null ? null : { full, icon };
+    const other = widthOf(`${name}-${small}`);
+    return full === null || other === null ? null : { full, [small]: other };
   }
 
   function measure() {
@@ -125,7 +128,7 @@
       board: pair('board'),
       newSheet: pair('new-sheet'),
       newNote: pair('new-note'),
-      settings: widthOf('settings'),
+      settings: pair('settings', 'short'),
       caret: widthOf('caret') ?? 0,
     };
   }
@@ -160,8 +163,16 @@
 </script>
 
 {#snippet plusGlyph()}
-  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" aria-hidden="true">
+  <svg data-icon="plus" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" aria-hidden="true">
     <path d="M7 2V12M2 7H12" stroke-width="1.5" stroke-linecap="round"/>
+  </svg>
+{/snippet}
+
+<!-- The sheet cards' own glyph (Card.svelte, `.sh-card__glyph`): New Sheet wears it so
+     it is never mistaken for New Note's plus (Matt, Dec 19). -->
+{#snippet sheetGlyph()}
+  <svg data-icon="grid" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
   </svg>
 {/snippet}
 
@@ -222,7 +233,7 @@
           disabled={!actions?.newSheet || !!actions?.newSheetBusy}
           onclick={() => run('newSheet')}
         >
-          {@render plusGlyph()}
+          {@render sheetGlyph()}
           {#if layout.newSheet === 'full'}<span>New Sheet</span>{/if}
         </button>
       {/if}
@@ -267,9 +278,11 @@
         </div>
       {/if}
       <!-- #913: Project settings is the last button at every width and never folds
-           into the caret menu, and it is never an icon. "Project settings" (lower
-           case s) on purpose: the pane-driver's getByTitle('Settings') is a
-           case-sensitive substring match and must stay unique. -->
+           into the caret menu, and it is never an icon. It shortens to the word
+           "Settings" before either create button loses its label (Matt, Dec 19);
+           its title and accessible name stay "Project settings" (lower case s) on
+           purpose: the pane-driver's getByTitle('Settings') is a case-sensitive
+           substring match and must stay unique. -->
       <button
         type="button"
         class="desk-btn btn--quiet"
@@ -279,7 +292,7 @@
         disabled={!actions?.openSettings}
         onclick={() => run('openSettings')}
       >
-        Project settings
+        {layout.settings === 'short' ? 'Settings' : 'Project settings'}
       </button>
     {/if}
   </div>
@@ -301,12 +314,13 @@
       <span class="desk-btn desk-btn--icon btn--quiet" data-measure="board-icon">{@render boardGlyph()}</span>
     {/if}
     {#if projectId}
-      <span class="desk-btn btn--outline" data-measure="new-sheet-full">{@render plusGlyph()}<span class="desk-band__label" data-label="New Sheet"></span></span>
-      <span class="desk-btn desk-btn--icon btn--outline" data-measure="new-sheet-icon">{@render plusGlyph()}</span>
+      <span class="desk-btn btn--outline" data-measure="new-sheet-full">{@render sheetGlyph()}<span class="desk-band__label" data-label="New Sheet"></span></span>
+      <span class="desk-btn desk-btn--icon btn--outline" data-measure="new-sheet-icon">{@render sheetGlyph()}</span>
       <span class="desk-btn btn--primary" data-measure="new-note-full">{@render plusGlyph()}<span class="desk-band__label" data-label="New Note"></span></span>
       <span class="desk-btn desk-btn--icon btn--primary" data-measure="new-note-icon">{@render plusGlyph()}</span>
       <span class="desk-btn desk-btn--icon" data-measure="caret"></span>
-      <span class="desk-btn btn--quiet" data-measure="settings"><span class="desk-band__label" data-label="Project settings"></span></span>
+      <span class="desk-btn btn--quiet" data-measure="settings-full"><span class="desk-band__label" data-label="Project settings"></span></span>
+      <span class="desk-btn btn--quiet" data-measure="settings-short"><span class="desk-band__label" data-label="Settings"></span></span>
     {/if}
   </div>
 </header>

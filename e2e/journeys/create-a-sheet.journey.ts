@@ -106,7 +106,7 @@
 // §25.13 known-limit line.
 //
 // The buttons are in the Desk's header band: "New Sheet" is a plain labelled
-// button at this window size and a plus sign in a narrow window, so the journey
+// button at this window size and the sheet grid icon in a narrow window, so the journey
 // clicks the visible "New Sheet" button by its title (`[title="New Sheet"]`),
 // which the band keeps in every state.
 import { test, expect } from '../fixtures';
@@ -197,7 +197,7 @@ const steps: JourneyStep[] = [
   {
     name: 'add-a-sheet',
     title: `Add a sheet.`,
-    caption: `Click “New Sheet” at the top of the Desk. In a narrow window it shows as a plus sign. Pane creates a blank sheet and opens it full size on the Desk, ready to fill in.`,
+    caption: `Click “New Sheet” at the top of the Desk. In a narrow window it shows as the small grid icon sheets use. Pane creates a blank sheet and opens it full size on the Desk, ready to fill in.`,
     action: async (tauriPage) => {
       await tauriPage.click('[title="New Sheet"]');
       // The new sheet's grid is a real, unmocked IPC round trip (`api.createSheet`

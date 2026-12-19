@@ -10,17 +10,20 @@
 //
 // The rule. The project name gives way first (the band cuts it with an
 // ellipsis). While the name is being cut, the buttons step down, one step at a
-// time, until it is not cut or no step is left:
-//   1. New Sheet to its icon
-//   2. Board to its icon
-//   3. New Note to its icon
-//   4. New Sheet folds into a caret menu beside New Note
-// Project settings never steps down and never folds, and Board never folds.
+// time, until it is not cut or no step is left (Matt's Dec 19 ruling, #1139):
+//   1. "Project settings" becomes "Settings" (still words, never an icon)
+//   2. New Sheet to its icon
+//   3. Board to its icon
+//   4. New Note to its icon
+//   5. New Sheet folds into a caret menu beside New Note
+// Project settings is never an icon and never folds, and Board never folds.
 
 export type ButtonForm = 'full' | 'icon';
 
 /** What a button is drawn as. New Sheet alone can fold into the caret menu. */
 export interface BandLayout {
+  /** 'full' reads "Project settings", 'short' reads "Settings". */
+  settings: 'full' | 'short';
   newSheet: ButtonForm | 'menu';
   board: ButtonForm;
   newNote: ButtonForm;
@@ -44,25 +47,27 @@ export interface BandBoxes {
   board: ButtonWidths | null;
   newSheet: ButtonWidths | null;
   newNote: ButtonWidths | null;
-  /** Project settings, always labelled. `null` when there is no project. */
-  settings: number | null;
+  /** Project settings: its two wordings. `null` when there is no project. */
+  settings: { full: number; short: number } | null;
   /** The caret button New Sheet folds into. */
   caret: number;
 }
 
-type Step = 'newSheetIcon' | 'boardIcon' | 'newNoteIcon' | 'newSheetMenu';
-const STEP_ORDER: readonly Step[] = ['newSheetIcon', 'boardIcon', 'newNoteIcon', 'newSheetMenu'];
+type Step = 'settingsShort' | 'newSheetIcon' | 'boardIcon' | 'newNoteIcon' | 'newSheetMenu';
+const STEP_ORDER: readonly Step[] = ['settingsShort', 'newSheetIcon', 'boardIcon', 'newNoteIcon', 'newSheetMenu'];
 
 function stepApplies(step: Step, boxes: BandBoxes): boolean {
+  if (step === 'settingsShort') return boxes.settings !== null;
   if (step === 'boardIcon') return boxes.board !== null;
   if (step === 'newNoteIcon') return boxes.newNote !== null;
   return boxes.newSheet !== null;
 }
 
 function layoutAfter(steps: readonly Step[]): BandLayout {
-  const layout: BandLayout = { newSheet: 'full', board: 'full', newNote: 'full', step: steps.length };
+  const layout: BandLayout = { settings: 'full', newSheet: 'full', board: 'full', newNote: 'full', step: steps.length };
   for (const step of steps) {
-    if (step === 'newSheetIcon') layout.newSheet = 'icon';
+    if (step === 'settingsShort') layout.settings = 'short';
+    else if (step === 'newSheetIcon') layout.newSheet = 'icon';
     else if (step === 'boardIcon') layout.board = 'icon';
     else if (step === 'newNoteIcon') layout.newNote = 'icon';
     else layout.newSheet = 'menu';
@@ -77,7 +82,7 @@ export function buttonsWidth(layout: BandLayout, boxes: BandBoxes): number {
   if (boxes.newSheet) widths.push(layout.newSheet === 'menu' ? 0 : boxes.newSheet[layout.newSheet]);
   if (boxes.newNote) widths.push(boxes.newNote[layout.newNote]);
   if (boxes.newSheet && layout.newSheet === 'menu') widths.push(boxes.caret);
-  if (boxes.settings !== null) widths.push(boxes.settings);
+  if (boxes.settings !== null) widths.push(boxes.settings[layout.settings]);
   const present = widths.filter((w) => w > 0);
   return present.reduce((sum, w) => sum + w, 0) + Math.max(0, present.length - 1) * boxes.gap;
 }
