@@ -157,6 +157,20 @@ describe('DeskFrame arrival (#1139 PR 4): the new content arrives, arrival only'
     expect(body().textContent).toContain('page content a');
   });
 
+  it('Home (nothing on the Desk) to a page, and a page back to Home, do not arrive: that is the Desk opening and closing, #925', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'home:', empty: true } });
+    await rerender({ pageKey: 'kanban:p', empty: false });
+    await tick();
+    expect(arrived(), 'Home to a page').toBe(false);
+    await rerender({ pageKey: 'home:', empty: true });
+    await tick();
+    expect(arrived(), 'a page to Home').toBe(false);
+    await rerender({ pageKey: 'kanban:p', empty: false });
+    await rerender({ pageKey: 'note_editor:p', empty: false });
+    await tick();
+    expect(arrived(), 'a page to another page').toBe(true);
+  });
+
   it('the frame and the band are never given the arrival: only the body is', async () => {
     const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a', band: true } });
     await rerender({ pageKey: 'b', band: true });

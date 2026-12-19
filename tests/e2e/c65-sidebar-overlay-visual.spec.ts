@@ -2825,9 +2825,11 @@ async function arriveOn(page: Pg, key: DeskPageKey, opts: { holdAt?: number } = 
     const before = rects();
     w.__ends = 0;
     const onEnd = (e: Event) => { if ((e.target as HTMLElement)?.dataset?.testid === 'desk-frame-body') w.__ends++; };
+    if (w.__onEnd) document.removeEventListener('animationend', w.__onEnd, true);
+    w.__onEnd = onEnd;
     document.addEventListener('animationend', onEnd, true);
-    let held: { rects: ReturnType<typeof rects>; cs: Record<string, string>; matrix: string; bodies: number } | null = null;
-    let anim: Animation | null = null;
+    const box: { held: { rects: ReturnType<typeof rects>; cs: Record<string, string>; matrix: string; bodies: number } | null } = { held: null };
+    const hold: { anim: Animation | null } = { anim: null };
     const seen = new Promise<void>((resolve) => {
       const mo = new MutationObserver(() => {
         const body = frame.querySelector('[data-testid="desk-frame-body"]') as HTMLElement | null;
@@ -2836,11 +2838,11 @@ async function arriveOn(page: Pg, key: DeskPageKey, opts: { holdAt?: number } = 
         mo.disconnect();
         const a = body.getAnimations();
         if (holdAt != null && a.length) {
-          anim = a[0];
-          anim.pause();
-          anim.currentTime = holdAt;
+          hold.anim = a[0];
+          hold.anim!.pause();
+          hold.anim!.currentTime = holdAt;
           const cs = getComputedStyle(body);
-          held = {
+          box.held = {
             rects: rects(),
             cs: { opacity: cs.opacity, animationName: cs.animationName },
             matrix: cs.transform,
@@ -2861,8 +2863,8 @@ async function arriveOn(page: Pg, key: DeskPageKey, opts: { holdAt?: number } = 
     else if (key === 'newProject') canvas.canvasState.set({ view: 'project_config', data: {}, context: {} });
     else canvas.canvasState.set({ view: 'search_results', data: {}, context: { searchQuery: 'plan' } });
     await seen;
-    w.__arrival = { before, held, play: () => anim?.play() };
-    return { before, held };
+    w.__arrival = { before, held: box.held, play: () => hold.anim?.play() };
+    return { before, held: box.held };
   }, { key, pid: BOARD_PROJECT_ID, holdAt: opts.holdAt ?? null });
 }
 
@@ -2999,4 +3001,26 @@ test('#1139 PR 4 the content is interactive from the first frame: a click on the
   expect(hit.inside, `the arriving page is hit-testable mid-animation (${hit.tag})`).toBe(true);
   await page.evaluate(() => (window as any).__arrival.play());
   await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
+});
+
+test('#1139 PR 4 Home to a page and a page back to Home do not arrive (that is the Desk opening and closing, #925), and the next change after Home does', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  const home = async () => {
+    await page.evaluate(async () => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      const canvas = await load('/src/lib/stores/canvas.ts');
+      canvas.canvasState.set({ view: 'home', data: {}, context: {} });
+    });
+    await expect.poll(() => page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.getAnimations().length)).toBe(0);
+  };
+  await home();
+  const fromHome = await arriveOn(page, 'note', { holdAt: 110 });
+  expect(fromHome.held, 'Home to a note: no arrival').toBeNull();
+  expect((await restingBody(page)).cls).not.toContain('desk-arrive');
+  const second = await arriveOn(page, 'board', { holdAt: 110 });
+  expect(second.held, 'a note to the board: arrives').not.toBeNull();
+  await page.evaluate(() => (window as any).__arrival.play());
+  await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
+  await home();
+  expect(await page.evaluate(() => document.querySelector('[data-testid="desk-frame-body"]')!.classList.contains('desk-arrive')), 'a page to Home: no arrival').toBe(false);
 });

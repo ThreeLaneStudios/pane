@@ -419,7 +419,7 @@
     </div>
   {/if}
 
-  <DeskFrame {pageKey} scroll={bodyScroll} band={bandShown}>
+  <DeskFrame {pageKey} scroll={bodyScroll} band={bandShown} empty={currentCanvasState.view === 'home'}>
     {#if currentCanvasState.view === 'project_list'}
       <ProjectsView syncing={isLoading} />
     

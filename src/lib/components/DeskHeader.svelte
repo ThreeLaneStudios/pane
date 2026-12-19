@@ -195,16 +195,21 @@
 
 <!-- The sheet cards' own glyph (Card.svelte, `.sh-card__glyph`): New Sheet wears it so
      it is never mistaken for New Note's plus (Matt, Dec 19). -->
-{#snippet sheetGlyph()}
-  <svg data-icon="grid" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+{#snippet sheetGlyph(icon: string = 'grid')}
+  <svg data-icon={icon} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
   </svg>
 {/snippet}
 
 {#snippet boardGlyph()}
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <rect x="3" y="3" width="7" height="18" rx="1"/><rect x="14" y="3" width="7" height="11" rx="1"/>
-  </svg>
+  {#if boardLabel === 'All Projects'}
+    <!-- The same four squares the left menu draws for All Projects (Sidebar.svelte): the same words wear the same picture. -->
+    {@render sheetGlyph('all-projects')}
+  {:else}
+    <svg data-icon="board" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="3" y="3" width="7" height="18" rx="1"/><rect x="14" y="3" width="7" height="11" rx="1"/>
+    </svg>
+  {/if}
 {/snippet}
 
 <header class="desk-band" data-testid="desk-band" bind:this={bandEl}>
