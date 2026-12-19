@@ -4477,8 +4477,10 @@ for (const side of SIDES) {
     await page.setViewportSize({ width: 900, height: 800 });
     await setMenuPinned(page, true);
     await run('no room at 900 with the menu pinned');
-    // The mock's Tauri event plugin has no unlisten, so every unmount logs this one TypeError, with or without the motion.
-    expect(errors.filter((e) => !/unregisterListener/.test(e)), 'nothing threw').toEqual([]);
+    // The mock's Tauri event plugin has no unlisten, so an unmount logs exactly this one TypeError. The same
+    // message, and only it, is thrown by a board to Home on main's source (8b73127), so the motion adds nothing.
+    const mockUnlisten = "TypeError: Cannot read properties of undefined (reading 'unregisterListener')";
+    expect(errors.filter((e) => e !== mockUnlisten), 'nothing else threw').toEqual([]);
   });
 
   test(`#925 B11 Settings (chat ${side}): Home to Settings opens the frame with no chat; Settings to Home reaches closed, the Home chat is at its full width in the first read, and the leaving Desk keeps the box it had`, async ({ page }) => {
