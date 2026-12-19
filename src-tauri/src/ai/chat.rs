@@ -2220,16 +2220,26 @@ pub(crate) fn show_view_pending_reply(
     target: &serde_json::Value,
     shown: &str,
 ) -> String {
-    let _ = (pending, target, shown);
-    "Another view is already opening. Only one view opens per reply, so this one was not opened.".to_string()
+    let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    let rejected = pending.get("error").is_some() || target.get("error").is_some();
+    let same = !rejected
+        && pending.get("note_id").is_none()
+        && text(pending, "view").is_some()
+        && text(pending, "view") == text(target, "view")
+        && text(pending, "project_id") == text(target, "project_id")
+        && text(pending, "folder_id") == text(target, "folder_id");
+    if same {
+        format!("Already opening: {}.", shown.strip_prefix("Showing ").unwrap_or(shown))
+    } else {
+        "Another view is already opening. Only one view opens per reply, so this one was not opened.".to_string()
+    }
 }
 
 /// The calls of one batch that really concluded (#1137): the prefix as long as
 /// the list of results the model is sent. A cancel between calls leaves a
 /// shorter results list; every call that ran left exactly one result.
 pub(crate) fn concluded_calls<T: Clone>(calls: &[T], results_len: usize) -> Vec<T> {
-    let _ = results_len;
-    calls.to_vec()
+    calls[..results_len.min(calls.len())].to_vec()
 }
 
 /// Finds the note a `navigate` call names: a UUID (dashed or plain hex), an
@@ -2846,11 +2856,12 @@ pub(crate) fn build_show_view_navigate_action(
 
 /// What `show_view` does with one call (#1104): the action to send to the
 /// screen (none when the call is refused), the text the agent is told, and an
-/// optional line for the tool-results log.
+/// line for the tool-results log. Every decision carries a line (#1137): a call
+/// that leaves a result for the model leaves one in "Tools used" too.
 pub(crate) struct ShowViewDecision {
     pub action: Option<serde_json::Value>,
     pub reply: String,
-    pub log: Option<String>,
+    pub log: String,
 }
 
 /// Decides one `show_view` call once its project is known. `folder_param` is
@@ -2865,7 +2876,7 @@ pub(crate) fn decide_show_view(
     folder_param: Option<&serde_json::Value>,
     resolved_project_id: &str,
 ) -> ShowViewDecision {
-    let refuse = |reply: String| ShowViewDecision { action: None, log: Some(format!("⚠️ {}", reply)), reply };
+    let refuse = |reply: String| ShowViewDecision { action: None, log: format!("⚠️ {}", reply), reply };
     let folder_text: Option<String> = match folder_param {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -2875,30 +2886,34 @@ pub(crate) fn decide_show_view(
     };
     let Some(folder_text) = folder_text else {
         let action = build_show_view_navigate_action(view_param, resolved_project_id, None);
-        let reply = if action.get("error").is_some() {
-            format!("show_view failed: \"{}\" is not a view I can show.", view_param)
+        let (reply, log) = if action.get("error").is_some() {
+            let reply = format!("show_view failed: \"{}\" is not a view I can show.", view_param);
+            let log = format!("⚠️ {}", reply);
+            (reply, log)
         } else {
-            format!("Showing {} view", view_param)
+            let reply = format!("Showing {} view", view_param);
+            let log = format!("✅ {}", reply);
+            (reply, log)
         };
-        return ShowViewDecision { action: Some(action), reply, log: None };
+        return ShowViewDecision { action: Some(action), reply, log };
     };
     match view_param {
         "kanban" => match crate::ai::tools::resolve_board_folder_tab(conn, resolved_project_id, &folder_text) {
-            Ok((folder_id, folder_name)) => ShowViewDecision {
-                action: Some(build_show_view_navigate_action(view_param, resolved_project_id, Some(&folder_id))),
-                reply: format!("Showing board, folder '{}'", folder_name),
-                log: None,
-            },
+            Ok((folder_id, folder_name)) => {
+                let reply = format!("Showing board, folder '{}'", folder_name);
+                ShowViewDecision {
+                    action: Some(build_show_view_navigate_action(view_param, resolved_project_id, Some(&folder_id))),
+                    log: format!("✅ {}", reply),
+                    reply,
+                }
+            }
             Err(reason) => refuse(reason),
         },
         "settings" | "project_config" => refuse("folder_id only goes with the board.".to_string()),
         other => {
             let action = build_show_view_navigate_action(other, resolved_project_id, None);
-            ShowViewDecision {
-                action: Some(action),
-                reply: format!("show_view failed: \"{}\" is not a view I can show.", other),
-                log: None,
-            }
+            let reply = format!("show_view failed: \"{}\" is not a view I can show.", other);
+            ShowViewDecision { action: Some(action), log: format!("⚠️ {}", reply), reply }
         }
     }
 }
@@ -12844,7 +12859,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         // the default the project's board). See
                         // `SHOW_VIEW_SCREENS`, tools.rs.
                         if tool_call.name == "show_view" {
-                            if navigate_action.is_none() {
+                            {
                                 let view_param = tool_call
                                     .params
                                     .get("view")
@@ -12910,24 +12925,42 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                                 &resolved_pid,
                                             )
                                         };
-                                        if let Some(line) = decision.log {
-                                            eprintln!("[AI-STREAM] show_view: refused: {}", decision.reply);
-                                            tool_results_log.push(line);
-                                        }
-                                        tool_results_for_provider.push(decision.reply);
-                                        if decision.action.is_some() {
-                                            navigate_action = decision.action;
+                                        // #1137: every call leaves one line in
+                                        // "Tools used" and one result for the model.
+                                        // One view opens per reply: the first wins,
+                                        // and the same target again is "already opening".
+                                        match (&navigate_action, &decision.action) {
+                                            (Some(pending), Some(target)) => {
+                                                let reply = show_view_pending_reply(pending, target, &decision.reply);
+                                                let kept = reply.starts_with("Already opening");
+                                                tool_results_log.push(if kept {
+                                                    format!("✅ show_view: {}", reply)
+                                                } else {
+                                                    "⚠️ show_view: another view is already opening".to_string()
+                                                });
+                                                tool_results_for_provider.push(reply);
+                                            }
+                                            (Some(_), None) => {
+                                                // Refused as well as pending: the first view stands.
+                                                tool_results_log.push("⚠️ show_view: another view is already opening".to_string());
+                                                tool_results_for_provider.push(
+                                                    "Another view is already opening. Only one view opens per reply, so this one was not opened."
+                                                        .to_string(),
+                                                );
+                                            }
+                                            (None, _) => {
+                                                if decision.action.is_none() {
+                                                    eprintln!("[AI-STREAM] show_view: refused: {}", decision.reply);
+                                                }
+                                                tool_results_log.push(decision.log);
+                                                tool_results_for_provider.push(decision.reply);
+                                                if decision.action.is_some() {
+                                                    navigate_action = decision.action;
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            } else {
-                                // One view opens per reply; still answer, so every
-                                // call keeps its paired result.
-                                tool_results_log.push("⚠️ show_view: another view is already opening".to_string());
-                                tool_results_for_provider.push(
-                                    "Another view is already opening. Only one view opens per reply, so this one was not opened."
-                                        .to_string(),
-                                );
                             }
                             continue;
                         }
@@ -13495,11 +13528,10 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                     // `tool_calls_value`/`all_tool_calls` — built from this
                     // `tool_calls` directly, not from the zip — from reporting
                     // calls that were never dispatched.
-                    let tool_calls = if tool_results_log.len() < tool_calls.len() {
-                        tool_calls[..tool_results_log.len()].to_vec()
-                    } else {
-                        tool_calls
-                    };
+                    // #1137: cut by the results the model is sent (the list the
+                    // `zip` below uses), not by the log: a branch that forgot its
+                    // log line used to drop its call and its result with it.
+                    let tool_calls = concluded_calls(&tool_calls, tool_results_for_provider.len());
 
                     // Build tool_calls in provider-neutral canonical format (#395 PR5).
                     // Each provider adapter (stream_anthropic / stream_openrouter) translates
@@ -27476,11 +27508,11 @@ mod tests_909_agent_navigation {
         let shown = decide_show_view(&conn, "kanban", Some(&serde_json::json!("design")), "p-1");
         assert_eq!(shown.reply, "Showing board, folder 'Design'");
         assert_eq!(shown.action.as_ref().unwrap()["folder_id"], "f-1");
-        assert!(shown.log.is_none());
+        assert!(shown.log.starts_with("✅") && shown.log.contains("Showing board, folder 'Design'"), "{}", shown.log);
         let refused = decide_show_view(&conn, "kanban", Some(&serde_json::json!("Nope")), "p-1");
         assert!(refused.action.is_none(), "a refusal sets no navigation");
         assert!(refused.reply.contains("is not a folder tab in this project"), "{}", refused.reply);
-        assert!(refused.log.is_some(), "a refusal is logged");
+        assert!(refused.log.starts_with("⚠️"), "{}", refused.log);
         let plain = decide_show_view(&conn, "kanban", None, "p-1");
         assert_eq!(plain.reply, "Showing kanban view");
         assert!(plain.action.as_ref().unwrap().get("folder_id").is_none());

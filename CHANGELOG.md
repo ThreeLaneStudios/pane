@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- When you ask the agent to open a folder or a project, it now knows the view opened and no longer says it was refused. Asking for the same view twice in one reply is answered as already opening. (#1137)
+- internal: every `show_view` call now logs one tool-result line, the loop cuts the call list by the results sent to the model instead of the log, and `ShowViewDecision.log` is a required `String`. (#1137)
 - When the Desk changes from one page to another (the board to a note, a note to the board, any page to All Projects), the new content now slides in and fades in, so it feels like it is being made on the Desk instead of a screen being switched. The frame and the top band stay still. With reduced motion turned on, the content simply appears. (#1139)
 - On the project settings page, the back button shows the same four-square icon as All Projects in the left menu when it reads "All Projects", and keeps the board icon when it reads "Board". (#1139)
 - All Projects, All Tasks, Trash, search results, the project's settings, and the new-project form now sit under the same header band as the board, so the top of the Desk no longer jumps when you move between pages. The page's title is in the band, and New Project (All Projects) and Empty Trash (Trash) are buttons in it. On a project's settings page the band shows the project's dot and name and a Board button back. (#1139)
