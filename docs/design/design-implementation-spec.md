@@ -51,6 +51,7 @@ Reference mockups: ~/Shared/ExampleApp/docs/design/mockups/
 - Cards: transparent gray, title + metadata
 - Horizontal scroll independent of chat panel
 - Chat sits beside the board, on the left by default, with one divider between them; it is never drawn over the board (#925, §42.11 in `docs/spec/home-views.md`)
+- The Desk opens and closes with the 0.22s slide and fade, and the chat glides between centred and beside (#925 B)
 - Chat closeable — when closed, kanban gets full width
 
 **State 3: Note Editor**
@@ -64,8 +65,8 @@ Reference mockups: ~/Shared/ExampleApp/docs/design/mockups/
 
 ### Transitions Between States
 - Home → Project: sidebar highlights project, center swaps to cards (200ms fade)
-- Project → Note: cards slide out left, editor slides in (250ms ease)
-- Note → Project: editor slides out, cards slide in (250ms ease)
+- Project → Note: RETIRED by #1139 PR 4 and #925 B. The new page slides in and fades in over 0.22s with no exit (`home-views.md` §42.3)
+- Note → Project: RETIRED the same way (the same arrival, no exit)
 - All transitions: smooth, not instant
 
 ## Resizable Panels

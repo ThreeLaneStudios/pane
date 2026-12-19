@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The Desk now opens and closes with a short slide and fade, and a teal edge that fades, and the chat glides between the middle of Home and its place beside the Desk. With reduced motion on, nothing moves. (#925)
+- A drag or a double-click on the divider with no room for the chat no longer closes it for good; the chat comes back when the window has room, like the strip and the keys. (#1155)
+- internal: the Desk's opening and closing is one phase machine in the page (`deskMotion.ts`); `DeskFrame`'s arrival check no longer writes from inside a derived value; the Folder picker's left edge is computed once. (#925)
 - The chat now sits on the left and the Desk on the right, with one divider between them. Drag the divider to resize; drag the chat smaller than its minimum and it folds to a strip you can click to bring it back at its last width. Double-click the divider to go back to the default width. The divider also works from the keyboard: Tab to it, use the arrow keys to resize, and Enter to fold or unfold. (#925)
 - A wide chat can no longer squeeze the Desk, whatever size the window is. In a window too small for your chat width, the chat is drawn narrower and gets its width back when the window is wider again; if there is no room for both, the chat folds to its strip and says why. (#1108)
 - Folding the chat no longer throws away a message you were typing: the draft, the scroll position, and the open session are still there when you unfold it. (#925)
