@@ -113,3 +113,56 @@ describe('DeskFrame source: no stacking context, no scroll effect', () => {
     expect(code).not.toMatch(/scrollTop|scrollTo|\$effect|setTimeout|requestAnimationFrame/);
   });
 });
+
+describe('DeskFrame arrival (#1139 PR 4): the new content arrives, arrival only', () => {
+  const arrived = () => body().classList.contains('desk-arrive');
+
+  it('the first page the frame draws does not carry the arrival (the Desk opening is #925)', () => {
+    render(DeskFrameHost, { props: { pageKey: 'a' } });
+    expect(arrived()).toBe(false);
+  });
+
+  it('a new page key gives the new body the arrival class, and the old body is gone at once (no exit, never two pages mounted)', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a' } });
+    const old = body();
+    await rerender({ pageKey: 'b' });
+    await tick();
+    expect(arrived()).toBe(true);
+    expect(old.isConnected, 'the old page is not kept for an exit').toBe(false);
+    expect(document.querySelectorAll('[data-testid="desk-frame-body"]')).toHaveLength(1);
+  });
+
+  it('the same page re-rendering keeps its body and does not replay the arrival', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a' } });
+    await rerender({ pageKey: 'b' });
+    await tick();
+    const b = body();
+    expect(arrived()).toBe(true);
+    await rerender({ pageKey: 'b', text: 'changed' });
+    await tick();
+    expect(body(), 'the same element, so the animation cannot restart').toBe(b);
+    expect(b.textContent).toContain('changed');
+    await rerender({ pageKey: 'b', scroll: 'self' });
+    await tick();
+    expect(body()).toBe(b);
+  });
+
+  it('every later change arrives, including a return to an earlier page', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a' } });
+    await rerender({ pageKey: 'b' });
+    await tick();
+    await rerender({ pageKey: 'a' });
+    await tick();
+    expect(arrived()).toBe(true);
+    expect(body().textContent).toContain('page content a');
+  });
+
+  it('the frame and the band are never given the arrival: only the body is', async () => {
+    const { rerender } = render(DeskFrameHost, { props: { pageKey: 'a', band: true } });
+    await rerender({ pageKey: 'b', band: true });
+    await tick();
+    expect(frame().classList.contains('desk-arrive')).toBe(false);
+    expect(document.querySelector('[data-testid="desk-band"]')!.classList.contains('desk-arrive')).toBe(false);
+    expect(document.querySelectorAll('.desk-arrive')).toHaveLength(1);
+  });
+});

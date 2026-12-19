@@ -2628,10 +2628,16 @@ test('#1139 each page opens at the top of the Desk, under its band, after the pa
   // PR, not changed here), so it is the page the scrolled settings page hands over to: it opens at the top.
   await goToDeskPage(page, 'allProjects');
   await atTop('allProjects');
+  // The new-project form shares the settings page's view but not its key (it has no project), so it is a
+  // different page: it opens at the top after the scrolled settings page.
+  await goToDeskPage(page, 'newProject');
+  await atTop('newProject');
   await goToDeskPage(page, 'search');
   await atTop('search');
   await expect(page.locator('.note-item').first(), 'the search results are in').toBeVisible();
   await scrollDown('search');
+  await goToDeskPage(page, 'newProject');
+  await atTop('newProject');
   await goToDeskPage(page, 'settings');
   await atTop('settings');
 });
@@ -2747,4 +2753,250 @@ test('#1139 Project settings from a note: the back link reads Board, and it retu
   await page.locator('[data-testid="desk-band-board"]').click();
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   expect(await selectedTab(), 'All cards when there is no card to return to').toMatch(/^All/i);
+});
+
+/**
+ * #1139 PR 3 audit follow-up: a page's own band button (All Projects "New Project") is counted
+ * by the narrow rule. Narrowing the band never clips it, never overlaps the title, and never
+ * shrinks it below its full width (it has no smaller form).
+ */
+test('#1139 a page with a band button of its own (All Projects, "New Project") narrows with nothing clipped or overlapped', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  await goToDeskPage(page, 'allProjects');
+  await deskPageUp(page, 'allProjects');
+  const action = page.locator('[data-testid="desk-band-page-action"]');
+  await expect(action).toHaveText('New Project');
+  const read = () => page.locator(BAND).evaluate((band) => {
+    const r = (el: Element | null) => { if (!el) return null; const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, width: b.width }; };
+    const cs = getComputedStyle(band);
+    const act = band.querySelector<HTMLElement>('[data-testid="desk-band-page-action"]')!;
+    return {
+      band: r(band)!, padL: parseFloat(cs.paddingLeft), padR: parseFloat(cs.paddingRight),
+      title: r(band.querySelector('[data-testid="desk-band-title"]')), action: r(act)!, cut: act.scrollWidth > act.clientWidth + 1,
+    };
+  });
+  const wide = await read();
+  expect(wide.cut).toBe(false);
+  for (const w of [900, 600, 450, 360, 300]) {
+    await setBoardContentWidth(page, w);
+    let b = await read();
+    await expect.poll(async () => { b = await read(); return Math.abs(b.band.width - (w + 200)) > 400 ? 'not settled' : 'ok'; }).toBe('ok');
+    expect(b.action.left, `${w}: the action starts inside the band's padding`).toBeGreaterThanOrEqual(b.band.left + b.padL - 0.5);
+    expect(b.action.right, `${w}: the action ends inside the band's padding`).toBeLessThanOrEqual(b.band.right - b.padR + 0.5);
+    expect(b.action.width, `${w}: the action keeps its full width`).toBeGreaterThanOrEqual(wide.action.width - 0.5);
+    expect(b.cut, `${w}: the action is not clipped`).toBe(false);
+    expect(b.title!.right, `${w}: the title ends before the action`).toBeLessThanOrEqual(b.action.left + 0.5);
+  }
+  await setBoardContentWidth(page, null);
+});
+
+test('#1139 the back button on the project settings band wears the left menu\'s All Projects icon when it reads All Projects, and the board icon when it reads Board', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  await goToDeskPage(page, 'newProject');
+  await deskPageUp(page, 'newProject');
+  const glyph = () => page.locator('[data-testid="desk-band-board"] svg').getAttribute('data-icon');
+  await expect(page.locator('[data-testid="desk-band-board"]')).toContainText('All Projects');
+  expect(await glyph()).toBe('all-projects');
+  expect(await page.locator('[data-testid="desk-band-board"] svg rect').count()).toBe(4);
+  // Opened from a board, the same button reads Board and wears the board icon.
+  await goToDeskPage(page, 'board');
+  await deskPageUp(page, 'board');
+  await page.locator('[data-testid="desk-band-settings"]').click();
+  await expect(page.locator('[data-testid="desk-band-board"]')).toContainText('Board');
+  expect(await glyph()).toBe('board');
+});
+
+/**
+ * #1139 PR 4 (part of #799, #1130): the arrival motion when the content inside the frame changes.
+ * Real engine. The animation is held with the Web Animations API at a known time, never waited
+ * on with a timer: the page change is observed, the animation is paused at once, measured, and
+ * then played to its `animationend`.
+ */
+async function arriveOn(page: Pg, key: DeskPageKey, opts: { holdAt?: number } = {}) {
+  // One in-page script: arm an observer for the new body, hold its animation (if asked), and make the change.
+  return page.evaluate(async ({ key, pid, holdAt }) => {
+    const w = window as any;
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    const nav = await load('/src/lib/services/navigation.ts');
+    const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement;
+    const r = (el: Element | null) => { if (!el) return null; const b = el.getBoundingClientRect(); return { left: b.left, top: b.top, width: b.width, height: b.height }; };
+    const rects = () => ({ frame: r(frame), band: r(document.querySelector('[data-testid="desk-band"]')) });
+    const before = rects();
+    w.__ends = 0;
+    const onEnd = (e: Event) => { if ((e.target as HTMLElement)?.dataset?.testid === 'desk-frame-body') w.__ends++; };
+    document.addEventListener('animationend', onEnd, true);
+    let held: { rects: ReturnType<typeof rects>; cs: Record<string, string>; matrix: string; bodies: number } | null = null;
+    let anim: Animation | null = null;
+    const seen = new Promise<void>((resolve) => {
+      const mo = new MutationObserver(() => {
+        const body = frame.querySelector('[data-testid="desk-frame-body"]') as HTMLElement | null;
+        if (!body || body.dataset.seen) return;
+        body.dataset.seen = '1';
+        mo.disconnect();
+        const a = body.getAnimations();
+        if (holdAt != null && a.length) {
+          anim = a[0];
+          anim.pause();
+          anim.currentTime = holdAt;
+          const cs = getComputedStyle(body);
+          held = {
+            rects: rects(),
+            cs: { opacity: cs.opacity, animationName: cs.animationName },
+            matrix: cs.transform,
+            bodies: frame.querySelectorAll('[data-testid="desk-frame-body"]').length,
+          };
+        }
+        resolve();
+      });
+      mo.observe(frame, { childList: true });
+    });
+    const board = { view: 'kanban', data: {}, context: { projectId: pid, projectName: 'Website Redesign' } };
+    if (key === 'board') canvas.canvasState.set(board);
+    else if (key === 'note') await nav.navigateTo({ view: 'note_editor', projectId: pid, noteId: 'card_3' });
+    else if (key === 'settings') await nav.navigateTo({ view: 'project_config', projectId: pid });
+    else if (key === 'allProjects') canvas.canvasState.set({ view: 'project_list', data: {}, context: {} });
+    else if (key === 'allTasks') canvas.canvasState.set({ view: 'all_tasks', data: {}, context: {} });
+    else if (key === 'trash') canvas.canvasState.set({ view: 'trash', data: {}, context: {} });
+    else if (key === 'newProject') canvas.canvasState.set({ view: 'project_config', data: {}, context: {} });
+    else canvas.canvasState.set({ view: 'search_results', data: {}, context: { searchQuery: 'plan' } });
+    await seen;
+    w.__arrival = { before, held, play: () => anim?.play() };
+    return { before, held };
+  }, { key, pid: BOARD_PROJECT_ID, holdAt: opts.holdAt ?? null });
+}
+
+async function restingBody(page: Pg) {
+  return page.locator('[data-testid="desk-frame-body"]').evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      transform: cs.transform, opacity: cs.opacity, filter: cs.filter, zIndex: cs.zIndex, willChange: cs.willChange, isolation: cs.isolation,
+      animations: el.getAnimations().length, cls: el.className, name: cs.animationName, duration: cs.animationDuration,
+      token: getComputedStyle(document.documentElement).getPropertyValue('--desk-motion-in').trim(),
+      distance: getComputedStyle(document.documentElement).getPropertyValue('--desk-motion-distance').trim(),
+    };
+  });
+}
+
+const tx = (matrix: string) => (matrix === 'none' ? 0 : parseFloat(matrix.replace(/^matrix\(/, '').split(',')[4]));
+
+test('#1139 PR 4 a change of page: the new body arrives (slides in from the right and fades in over the token duration), the frame and band do not move, and nothing is left behind', async ({ page }) => {
+  await openDeskPages(page, 1440, 900);
+  await openChatPanel(page);
+  const start = await bandGeometry(page);
+  const { before, held } = await arriveOn(page, 'note', { holdAt: 110 });
+  expect(held, 'the new body had an animation to hold').not.toBeNull();
+  expect(held!.cs.animationName, 'the arrival keyframe').toBe('desk-arrive');
+  expect(held!.bodies, 'one body: the old page is gone, there is no exit').toBe(1);
+  // Mid-way: offset to the right of its resting place, and partly transparent.
+  expect(tx(held!.matrix), 'it slides in from the right (a positive offset, shrinking to 0)').toBeGreaterThan(1);
+  expect(tx(held!.matrix), 'and has not travelled the whole distance').toBeLessThan(56);
+  expect(parseFloat(held!.cs.opacity)).toBeGreaterThan(0);
+  expect(parseFloat(held!.cs.opacity)).toBeLessThan(1);
+  // The frame and the band are where they were, during the animation.
+  expect(sameBox(held!.rects.frame, before.frame), 'the frame holds during').toBe(true);
+  expect(sameBox(held!.rects.band, before.band), 'the band holds during').toBe(true);
+  const tokens = await restingBody(page);
+  expect(tokens.cls).toContain('desk-arrive');
+  expect(tokens.duration, 'the computed duration is the token').toBe(tokens.token);
+  expect(tokens.token).toBe('0.22s');
+  expect(tokens.distance).toBe('56px');
+  // Play it out and wait for its own end event, not a timer.
+  await page.evaluate(() => (window as any).__arrival.play());
+  await expect.poll(() => page.evaluate(() => (window as any).__ends), { message: 'the body\'s animationend' }).toBe(1);
+  const rest = await restingBody(page);
+  expect(rest.transform, 'no transform left after the end').toBe('none');
+  expect(rest.opacity).toBe('1');
+  expect(rest.filter).toBe('none');
+  expect(rest.zIndex).toBe('auto');
+  expect(rest.willChange).toBe('auto');
+  expect(rest.isolation).toBe('auto');
+  expect(rest.animations, 'nothing is still running on the body').toBe(0);
+  const end = await bandGeometry(page);
+  expect(sameBox(end.frame, start.frame), 'the frame holds after').toBe(true);
+  expect(sameBox(end.band, start.band), 'the band holds after').toBe(true);
+  expect(end.pad).toEqual(start.pad);
+});
+
+test('#1139 PR 4 every page change arrives, in each direction (board, note, settings, All Projects, All Tasks, Trash, search, the new-project form), and none leaves two bodies', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  const walk: DeskPageKey[] = ['note', 'trash', 'settings', 'allProjects', 'newProject', 'allTasks', 'search', 'board'];
+  for (const key of walk) {
+    const { held } = await arriveOn(page, key, { holdAt: 60 });
+    expect(held, `${key}: arrives with an animation`).not.toBeNull();
+    expect(held!.cs.animationName, `${key}: the arrival keyframe`).toBe('desk-arrive');
+    expect(held!.bodies, `${key}: one body`).toBe(1);
+    await page.evaluate(() => (window as any).__arrival.play());
+    await expect.poll(() => page.evaluate(() => (window as any).__ends), { message: `${key}: animationend` }).toBe(1);
+    await deskPageUp(page, key);
+    expect((await restingBody(page)).transform, `${key}: resting`).toBe('none');
+  }
+});
+
+test('#1139 PR 4 the same page drawing again does not replay the arrival', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  await arriveOn(page, 'settings', { holdAt: 60 });
+  await page.evaluate(() => (window as any).__arrival.play());
+  await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
+  await deskPageUp(page, 'settings');
+  await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => { (el as any).__mark = 'same'; });
+  // The same page asked for again (same key), as the #1130 test does.
+  await page.evaluate(async (pid) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    let cur: any; canvas.canvasState.subscribe((v: any) => (cur = v))();
+    canvas.canvasState.set({ ...cur, context: { ...cur.context, projectId: pid } });
+  }, BOARD_PROJECT_ID);
+  await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+  const after = await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => ({ mark: (el as any).__mark, running: el.getAnimations().length }));
+  expect(after.mark, 'the same body element').toBe('same');
+  expect(after.running, 'no animation started').toBe(0);
+  expect(await page.evaluate(() => (window as any).__ends), 'no second animationend').toBe(1);
+});
+
+test('#1139 PR 4 with reduced motion the content is there at once: no animation, resting transform and opacity', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const { held } = await arriveOn(page, 'note', { holdAt: 110 });
+  expect(held, 'no animation to hold').toBeNull();
+  const rest = await restingBody(page);
+  expect(rest.name, 'the animation name is none').toBe('none');
+  expect(rest.animations).toBe(0);
+  expect(rest.transform).toBe('none');
+  expect(rest.opacity).toBe('1');
+  await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__ends), 'nothing ended because nothing ran').toBe(0);
+});
+
+test('#1139 PR 4 once the arrival has ended a popover from the note is still topmost over the open chat (no stacking context is left on the body)', async ({ page }) => {
+  await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
+  // Wait on the engine's own state: the body has no animation running.
+  await expect.poll(() => page.locator('[data-testid="desk-frame-body"]').evaluate((el) => el.getAnimations().length)).toBe(0);
+  const rest = await restingBody(page);
+  expect(rest.transform).toBe('none');
+  expect(rest.opacity).toBe('1');
+  await page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.folder-pill').evaluate((el) => (el as HTMLElement).click());
+  const pop = page.locator('.folder-picker-dropdown').first();
+  await expect(pop).toBeVisible();
+  await coverWithChat(page, pop);
+  const hit = await topmostAtCentre(pop);
+  expect(hit.overChat, 'its centre is inside the chat\'s box').toBe(true);
+  expect(hit.ok, `the Folder picker is topmost over the chat: ${JSON.stringify(hit)}`).toBe(true);
+  await uncoverChat(page);
+});
+
+test('#1139 PR 4 the content is interactive from the first frame: a click on the new page lands while it is mid-arrival', async ({ page }) => {
+  await openDeskPages(page, 1200, 800);
+  await recordCreates(page, () => null);
+  const { held } = await arriveOn(page, 'note', { holdAt: 60 });
+  expect(held, 'held mid-arrival').not.toBeNull();
+  // The band's own button is not part of the body; click a control inside the arriving body itself.
+  const hit = await page.locator('[data-testid="desk-note"]').evaluate((el) => {
+    const b = el.getBoundingClientRect();
+    const at = document.elementFromPoint(b.left + b.width / 2, b.top + 40);
+    return { inside: !!at && el.contains(at), tag: at?.tagName ?? null };
+  });
+  expect(hit.inside, `the arriving page is hit-testable mid-animation (${hit.tag})`).toBe(true);
+  await page.evaluate(() => (window as any).__arrival.play());
+  await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
 });

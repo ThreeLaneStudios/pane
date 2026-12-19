@@ -164,3 +164,31 @@ describe('resolveBandLayout: the caret as wide as the icon it replaces', () => {
     expect(resolveBandLayout(fits4 - 1, b)).toEqual(ORDER[5]);
   });
 });
+
+describe('resolveBandLayout: a page action (New Project, Empty Trash) is counted, never stepped', () => {
+  it('buttonsWidth counts the page action and one gap for it', () => {
+    const b = boxes({ board: null, newSheet: null, newNote: null, settings: null });
+    const none = buttonsWidth(L(0, 'full', 'full', 'full', 'full'), b);
+    expect(none).toBe(0);
+    const withAction = buttonsWidth(L(0, 'full', 'full', 'full', 'full'), { ...b, pageAction: 140 });
+    expect(withAction).toBe(140);
+    const both = buttonsWidth(L(0, 'full', 'full', 'full', 'full'), { ...b, board: { full: 80, icon: 30 }, pageAction: 140 });
+    expect(both, 'the action, a gap, and Board').toBe(140 + GAP + 80);
+  });
+
+  it('a wide page action makes the buttons step down sooner than without it, and it never steps itself', () => {
+    const b = boxes();
+    const room = need(ORDER[0], b);
+    expect(resolveBandLayout(room, b)).toEqual(ORDER[0]);
+    const withAction = { ...b, pageAction: 140 };
+    const got = resolveBandLayout(room, withAction);
+    expect(got.step, 'the same room is now too small for every label').toBeGreaterThan(0);
+    // It has no form to step to: every layout counts its whole width.
+    for (const l of ORDER) expect(buttonsWidth(l, withAction) - buttonsWidth(l, b)).toBe(140 + GAP);
+  });
+
+  it('a page whose only button is its action never steps anything', () => {
+    const only = boxes({ board: null, newSheet: null, newNote: null, settings: null, pageAction: 140 });
+    expect(resolveBandLayout(1, only).step).toBe(0);
+  });
+});
