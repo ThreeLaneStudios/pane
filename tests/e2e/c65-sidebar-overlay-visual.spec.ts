@@ -5090,3 +5090,117 @@ test('#925 B15 a routed checklist row opened from Home: the row is in view and n
   expect(boxes.frame!.scrollLeft, '.desk-frame was not scrolled sideways').toBe(0);
   expect(boxes.body!.scrollLeft, '.desk-frame__body was not scrolled sideways').toBe(0);
 });
+
+/**
+ * #1162 (part of #799): the session list shows at every chat width. The panel's group wrappers once
+ * shared the class `ss-group` with the trigger's "· Home" label, which the row hides from compaction
+ * level 1, so a narrow chat showed SESSIONS and the search box and no list. Real engine; the chat
+ * width comes from `pane-chat-width` (as `openDeskNote` sets it), the tokens are read from the page,
+ * and every box and level is in the message.
+ */
+const SS_ROWS_1162 = ['Plan the week', 'Review the launch'].map((title, i) => ({
+  id: i === 0 ? 'seeded-session' : `other-session-${i}`, project_id: 'workspace', title, origin: 'user',
+  agent_id: 'agent-0', crew_agent_ids: null, created_at: '2026-12-01T10:00:00Z', last_active_at: `2026-12-01T1${i}:00:00Z`,
+  hidden_at: null, is_active: true, has_messages: true,
+}));
+
+async function openSessionList1162(
+  page: Pg,
+  o: { win: { width: number; height: number }; chat: 'min' | 'default' | 'max'; side: Side925; title: string },
+) {
+  // The widths are the page's own tokens, read from a throwaway page first. The default is no saved width.
+  const probe = await page.context().newPage();
+  await probe.setViewportSize(o.win);
+  await setupHomeView(probe, { projects: MOCK_PROJECTS });
+  const pt = await tokens925(probe);
+  await probe.close();
+  const asked = o.chat === 'min' ? pt.chatMin : o.chat === 'max' ? pt.chatMax : undefined;
+  const chatBox = await openDeskNote(page, o.win, asked ? { chatWidth: asked } : {});
+  await setChatSide(page, o.side);
+  await settleDeskMotion(page);
+  await page.evaluate(async (rows) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: unknown) => (cmd === 'list_all_sessions' ? rows : inner(cmd, args));
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const groups = await load('/src/lib/stores/sessionGroups.ts');
+    await groups.refreshSessionGroups();
+  }, SS_ROWS_1162);
+  await seedOpenSession(page, { title: o.title, origin: 'user' });
+  await frames2(page);
+  const t = await tokens925(page);
+  const chat = (await shell925(page)).chat!;
+  await page.locator('[data-testid="ss-trigger"]').click();
+  await expect(page.locator('[data-testid="ss-panel"]')).toBeVisible();
+  return { chatWidth: chat.width, chatBox, tokens: t };
+}
+
+async function sessionListState1162(page: Pg) {
+  return page.evaluate(() => {
+    const r = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+    };
+    const panel = document.querySelector('[data-testid="ss-panel"]') as HTMLElement;
+    const head = panel.querySelector('.ss-group-head') as HTMLElement | null;
+    const group = panel.querySelector('[role="group"]') as HTMLElement | null;
+    const hb = head?.getBoundingClientRect();
+    const hit = hb ? document.elementFromPoint(hb.left + hb.width / 2, hb.top + hb.height / 2) : null;
+    return {
+      level: (document.querySelector('[data-testid="composer-row"]') as HTMLElement).dataset.compact ?? null,
+      groupDisplay: group ? getComputedStyle(group).display : null,
+      panel: r(panel), scroll: r(panel.querySelector('.ss-scroll')), head: r(head), row: r(panel.querySelector('.ss-row')),
+      headHit: !!head && !!hit && (hit === head || head.contains(hit)),
+      win: { width: window.innerWidth, height: window.innerHeight },
+    };
+  });
+}
+
+async function expectSessionListShown1162(page: Pg, label: string) {
+  const s = await sessionListState1162(page);
+  const msg = `${label}: data-compact ${s.level}, group display ${s.groupDisplay}, panel ${JSON.stringify(s.panel)}, scroll ${JSON.stringify(s.scroll)}, head ${JSON.stringify(s.head)}, row ${JSON.stringify(s.row)}`;
+  console.log(`#1162 measured: ${msg}`);
+  expect(s.groupDisplay, `a group is rendered: ${msg}`).not.toBe('none');
+  expect(s.scroll?.height ?? 0, `the list has a height: ${msg}`).toBeGreaterThan(0);
+  expect(s.head, `the Home group head has a box: ${msg}`).not.toBeNull();
+  expect(s.head!.width, `the Home head is not collapsed: ${msg}`).toBeGreaterThan(0);
+  expect(s.head!.left, `the head is inside the panel: ${msg}`).toBeGreaterThanOrEqual(s.panel!.left - EPS925);
+  expect(s.head!.right, `the head is inside the panel: ${msg}`).toBeLessThanOrEqual(s.panel!.right + EPS925);
+  expect(s.head!.top, `the head is inside the panel: ${msg}`).toBeGreaterThanOrEqual(s.panel!.top - EPS925);
+  expect(s.head!.bottom, `the head is inside the panel: ${msg}`).toBeLessThanOrEqual(s.panel!.bottom + EPS925);
+  expect(s.panel!.left, `the panel is inside the window: ${msg}`).toBeGreaterThanOrEqual(-EPS925);
+  expect(s.panel!.top, `the panel is inside the window: ${msg}`).toBeGreaterThanOrEqual(-EPS925);
+  expect(s.panel!.right, `the panel is inside the window: ${msg}`).toBeLessThanOrEqual(s.win.width + EPS925);
+  expect(s.panel!.bottom, `the panel is inside the window: ${msg}`).toBeLessThanOrEqual(s.win.height + EPS925);
+  expect(s.headHit, `a click at the head's centre lands on the head: ${msg}`).toBe(true);
+  expect(s.row?.width ?? 0, `a seeded row is rendered: ${msg}`).toBeGreaterThan(0);
+  expect(s.row!.top, `the row is inside the list: ${msg}`).toBeGreaterThanOrEqual(s.scroll!.top - EPS925);
+  expect(s.row!.bottom, `the row is inside the list: ${msg}`).toBeLessThanOrEqual(s.scroll!.bottom + EPS925);
+  await page.locator('[data-testid="ss-panel"] .ss-search').fill('zzzz-no-match');
+  const empty = page.locator('[data-testid="ss-panel"] .ss-empty');
+  await expect(empty, `"No sessions match" shows inside the panel: ${msg}`).toBeVisible();
+  await expect(empty).toContainText('No sessions match');
+  return s;
+}
+
+for (const side of SIDES) {
+  // `--chat-default-width` is 420 on this tree, so the scope's 420 and the default are one width.
+  for (const chat of ['min', 'default'] as const) {
+    test(`#1162 the session list shows with a long session name at chat ${chat} (chat ${side})`, async ({ page }) => {
+      const o = await openSessionList1162(page, { win: { width: 1440, height: 900 }, chat, side, title: LONG_TITLE });
+      await expectSessionListShown1162(page, `chat ${o.chatWidth} (${chat}, min ${o.tokens.chatMin}), side ${side}`);
+    });
+  }
+
+  test(`#1162 the session list shows in the shortest window (900 by 600) at the chat's minimum (chat ${side})`, async ({ page }) => {
+    const o = await openSessionList1162(page, { win: { width: 900, height: 600 }, chat: 'min', side, title: LONG_TITLE });
+    await expectSessionListShown1162(page, `900 by 600, chat ${o.chatWidth} (min ${o.tokens.chatMin}), side ${side}`);
+  });
+}
+
+test('#1162 control: the session list shows at level 0 (a short name, the chat at its maximum)', async ({ page }) => {
+  const o = await openSessionList1162(page, { win: { width: 1440, height: 900 }, chat: 'max', side: 'left', title: 'Plan' });
+  const s = await expectSessionListShown1162(page, `chat ${o.chatWidth}, short name`);
+  expect(s.level, 'the control row is at level 0').toBe('0');
+});

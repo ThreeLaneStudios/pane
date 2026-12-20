@@ -1029,3 +1029,34 @@ describe('every shrink level is a live rule in the compiled stylesheet (#1078)',
     expect(css).not.toMatch(/\(unused\)[^\n]*data-compact/);
   });
 });
+
+describe('the panel shares no class with the row compaction rules (#1162)', () => {
+  const src = () => readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
+
+  it('no class named after a :global(.composer-row ...) selector appears in the panel markup', () => {
+    const s = src();
+    const styleAt = s.indexOf('<style');
+    const css = s.slice(styleAt);
+    const rowClasses = new Set<string>();
+    for (const line of css.split('\n')) {
+      if (!line.includes(':global(.composer-row')) continue;
+      const after = line.slice(line.lastIndexOf('))') + 2);
+      for (const m of after.matchAll(/\.([a-z][\w-]*)/g)) rowClasses.add(m[1]);
+    }
+    expect(rowClasses.size, 'the scan found the compaction rules').toBeGreaterThan(3);
+    const panelAt = s.indexOf('data-testid="ss-panel"');
+    expect(panelAt, 'the panel marker is in the file').toBeGreaterThan(0);
+    const panel = s.slice(panelAt, styleAt);
+    const used = new Set<string>();
+    for (const m of panel.matchAll(/class="([^"]*)"/g)) for (const c of m[1].split(/\s+/)) used.add(c);
+    for (const m of panel.matchAll(/class:([\w-]+)/g)) used.add(m[1]);
+    const clash = [...rowClasses].filter((c) => used.has(c));
+    expect(clash, `panel classes also named by the row rules: ${clash.join(', ')}`).toEqual([]);
+  });
+
+  it('the trigger still renders .ss-group (the label the row rule is for)', () => {
+    const s = src();
+    const trigger = s.slice(0, s.indexOf('data-testid="ss-panel"'));
+    expect(trigger).toContain('<span class="ss-group">');
+  });
+});
