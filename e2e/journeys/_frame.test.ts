@@ -16,7 +16,15 @@
 // `growFrameToAvoidForeignSlicing`'s own internal call sequence changing
 // later without this test silently mis-reading the wrong queued value.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { deriveStepFrame, withTouchedElementRecording, type TouchedElement, type Rect } from './_frame';
+import { readFileSync } from 'node:fs';
+import {
+  deriveStepFrame,
+  withTouchedElementRecording,
+  FRAME_ANIMATION_WAIT_MS,
+  FRAME_ANIMATIONS_SETTLED_EXPR,
+  type TouchedElement,
+  type Rect,
+} from './_frame';
 
 type Viewport = { width: number; height: number };
 
@@ -37,9 +45,12 @@ function fakeTauriPage(candidates: Rect[], viewport: Viewport, touchedBox: Rect)
       // both times (nothing in these scenarios re-renders mid-step).
       return candidates as unknown as T;
     }
+    if (script.includes('getAnimations')) return [] as unknown as T;
     throw new Error(`fakeTauriPage: unrecognized evaluate() script: ${script.slice(0, 80)}...`);
   });
-  return { evaluate } as unknown as Parameters<typeof deriveStepFrame>[0];
+  // #925 Q1: `deriveStepFrame` waits for the page's animations through the plugin's own wait.
+  const waitForFunction = vi.fn(async (_expr: string, _timeout?: number) => undefined);
+  return { evaluate, waitForFunction } as unknown as Parameters<typeof deriveStepFrame>[0];
 }
 
 function oneTouchedElement(label: string): TouchedElement[] {
@@ -173,9 +184,14 @@ function jsdomPage(candidates: Rect[], viewport: Viewport) {
     if (script.includes('role="dialog"')) return candidates as unknown as T;
     if (script.includes('window.innerWidth')) return viewport.width as unknown as T;
     if (script.includes('window.innerHeight')) return viewport.height as unknown as T;
+    if (script.includes('getAnimations')) return [] as unknown as T;
     return (0, eval)(script) as T;
   });
-  return { evaluate, waitForSelector: vi.fn(async () => undefined) } as unknown as Parameters<typeof deriveStepFrame>[0];
+  return {
+    evaluate,
+    waitForSelector: vi.fn(async () => undefined),
+    waitForFunction: vi.fn(async (_expr: string, _timeout?: number) => undefined),
+  } as unknown as Parameters<typeof deriveStepFrame>[0];
 }
 
 /** Touches `selector` through the real recording wrapper and returns what was recorded. */
@@ -326,5 +342,91 @@ describe('_frame.ts measureTouched measures the visible part (#925 amendment 5)'
     const touched = await touch(jsdomPage([], { width: 1200, height: 800 }), '.wide');
     const m = await touched[0].measure();
     expect(m.box).toEqual({ x: 1000, y: 700, width: 200, height: 100 });
+  });
+});
+
+// #925 Q1 (Matt: yes): before `deriveStepFrame` measures anything it waits for every running,
+// finite CSS animation or transition on the page to end, using the plugin's own
+// `waitForFunction` (the same primitive `notifications.journey.ts` uses). No timer of ours.
+describe('_frame.ts waits for the page\'s animations before measuring (#925 Q1)', () => {
+  const box: Rect = { x: 100, y: 100, width: 50, height: 20 };
+  const candidates: Rect[] = [{ x: 40, y: 0, width: 736, height: 800 }];
+  const viewport: Viewport = { width: 1600, height: 800 };
+
+  it('waits with the settled expression and the bound, before each of the two measuring passes', async () => {
+    const page = fakeTauriPage(candidates, viewport, box);
+    const touched = wireTouchedToPage(oneTouchedElement('.thing'), page);
+    await deriveStepFrame(page, 'a-step', touched);
+    const wait = page.waitForFunction as unknown as ReturnType<typeof vi.fn>;
+    const evaluate = page.evaluate as unknown as ReturnType<typeof vi.fn>;
+    expect(wait).toHaveBeenCalledTimes(2);
+    for (const call of wait.mock.calls) expect(call).toEqual([FRAME_ANIMATIONS_SETTLED_EXPR, FRAME_ANIMATION_WAIT_MS]);
+    const measureOrder = evaluate.mock.calls
+      .map((c, i) => ({ script: c[0] as string, order: evaluate.mock.invocationCallOrder[i] }))
+      .filter((c) => c.script === 'elementFromPoint')
+      .map((c) => c.order);
+    expect(measureOrder).toHaveLength(2);
+    const waitOrder = wait.mock.invocationCallOrder;
+    expect(waitOrder[0]).toBeLessThan(measureOrder[0]);
+    expect(waitOrder[1]).toBeGreaterThan(measureOrder[0]);
+    expect(waitOrder[1]).toBeLessThan(measureOrder[1]);
+  });
+
+  it('the bound is the screenshot stability wait\'s 10000 ms', () => {
+    expect(FRAME_ANIMATION_WAIT_MS).toBe(10000);
+  });
+
+  describe('the settled expression, run for real against document.getAnimations', () => {
+    const anim = (playState: string, endTime: number | null) => ({
+      playState,
+      effect: endTime === null ? null : { getComputedTiming: () => ({ endTime }) },
+    });
+    const run = (list: unknown[]) => {
+      (document as unknown as { getAnimations: () => unknown[] }).getAnimations = () => list;
+      return (0, eval)(FRAME_ANIMATIONS_SETTLED_EXPR) as boolean;
+    };
+    afterEach(() => {
+      delete (document as unknown as Record<string, unknown>).getAnimations;
+    });
+
+    it('a running finite animation is not settled', () => expect(run([anim('running', 220)])).toBe(false));
+    it('a pending finite animation is not settled', () => expect(run([anim('pending', 220)])).toBe(false));
+    it('a running infinite animation (a spinner, a caret) is settled', () => expect(run([anim('running', Infinity)])).toBe(true));
+    it('a paused animation is settled', () => expect(run([anim('paused', 220)])).toBe(true));
+    it('a finished animation is settled', () => expect(run([anim('finished', 220)])).toBe(true));
+    it('an idle animation is settled', () => expect(run([anim('idle', 220)])).toBe(true));
+    it('no animations is settled', () => expect(run([])).toBe(true));
+    it('one running finite animation among settled ones is not settled', () =>
+      expect(run([anim('finished', 220), anim('running', Infinity), anim('running', 820)])).toBe(false));
+  });
+
+  it('a wait that never settles rejects naming the step and the animations, and returns no frame', async () => {
+    const page = fakeTauriPage(candidates, viewport, box);
+    const touched = wireTouchedToPage(oneTouchedElement('.thing'), page);
+    (page.waitForFunction as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('timed out'));
+    const base = (page.evaluate as unknown as (s: string) => Promise<unknown>).bind(page);
+    (page as unknown as { evaluate: unknown }).evaluate = vi.fn(async (script: string) =>
+      script.includes('getAnimations') ? ['desk-edge on DIV.desk-frame'] : base(script),
+    );
+    await expect(deriveStepFrame(page, 'open-the-desk', touched)).rejects.toThrow(
+      /journey step "open-the-desk": the page still has a running animation after 10000ms.*desk-edge on DIV\.desk-frame/s,
+    );
+  });
+
+  it('a wait that never settles still rejects when the listing itself fails', async () => {
+    const page = fakeTauriPage(candidates, viewport, box);
+    const touched = wireTouchedToPage(oneTouchedElement('.thing'), page);
+    (page.waitForFunction as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('timed out'));
+    (page as unknown as { evaluate: unknown }).evaluate = vi.fn(async () => {
+      throw new Error('webview gone');
+    });
+    await expect(deriveStepFrame(page, 's', touched)).rejects.toThrow(/journey step "s": the page still has a running animation/);
+  });
+
+  it('_frame.ts writes no timer, interval, timeout wait, or sleep of its own', () => {
+    const src = readFileSync('e2e/journeys/_frame.ts', 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+    expect(src).not.toMatch(/setTimeout|setInterval|waitForTimeout|sleep|requestAnimationFrame/);
   });
 });

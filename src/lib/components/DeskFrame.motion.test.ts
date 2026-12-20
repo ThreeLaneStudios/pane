@@ -67,8 +67,87 @@ describe('the arrival motion tokens and keyframe (src/app.css)', () => {
     expect(appCss.match(/\.desk-arrive[^{]*\{[^}]*animation\s*:\s*none/g)).toHaveLength(1);
   });
 
-  it('has no exit keyframe for a swap (the exit belongs to the Desk closing, #925)', () => {
-    expect(appCss).not.toMatch(/@keyframes\s+desk-(leave|exit|out)\b/);
+  it('the exit keyframe desk-leave exists once, uses only tokens and no typed number, is used only by the leaving frame, and not by the body arrival (#925 B)', () => {
+    expect(appCss.match(/@keyframes\s+desk-leave\b/g)).toHaveLength(1);
+    const frames = block(appCss, /@keyframes\s+desk-leave\b/);
+    expect(frames).toMatch(/translateX\([^)]*var\(--desk-motion-distance\)/);
+    expect(frames.replace(/translateX\(0\)/g, '').replace(/opacity\s*:\s*[01]/g, '')).not.toMatch(/\d+(px|s|ms)\b/);
+    const users = [...appCss.matchAll(/([^{}]*)\{[^{}]*animation\s*:[^;}]*desk-leave\b/g)].map((m) => m[1].trim());
+    expect(users).toEqual(['.desk-frame.desk-leaving']);
+    expect(block(appCss, /\.desk-arrive\s*\{/)).not.toMatch(/desk-leave/);
+    expect(block(appCss, /\.desk-frame\.desk-opening\s*\{/)).not.toMatch(/desk-leave/);
+  });
+});
+
+describe('the opening and closing motion tokens, keyframes, and rules (#925 B, src/app.css)', () => {
+  it('declares the four new tokens once each, in :root, with the ruled values', () => {
+    for (const [name, value] of [
+      ['--desk-motion-out', '0.18s'],
+      ['--desk-edge-in', '0.7s'],
+      ['--desk-edge-delay', '0.12s'],
+      ['--desk-edge-from', '0 0 0 1px rgba(0, 228, 228, 0.42), 0 18px 60px rgba(0, 0, 0, 0.55)'],
+    ] as const) {
+      expect(appCss.match(new RegExp(`${name}\\s*:`, 'g')), name).toHaveLength(1);
+      expect(appCss, name).toContain(`${name}: ${value};`);
+    }
+    const root = block(appCss, /:root\s*\{/);
+    for (const name of ['--desk-motion-out', '--desk-edge-in', '--desk-edge-delay', '--desk-edge-from']) expect(root, name).toContain(name);
+  });
+
+  it('the edge keyframe goes from the bright edge token to the frame shadow token', () => {
+    const frames = block(appCss, /@keyframes\s+desk-edge\b/);
+    expect(frames).toMatch(/from\s*\{\s*box-shadow\s*:\s*var\(--desk-edge-from\)\s*;?\s*\}/);
+    expect(frames).toMatch(/to\s*\{\s*box-shadow\s*:\s*var\(--desk-frame-shadow\)\s*;?\s*\}/);
+    expect(frames).not.toMatch(/\d+(px|s|ms)\b/);
+  });
+
+  it('the opening rule plays the arrival and the edge from tokens, with no forwards or both fill', () => {
+    const rule = block(appCss, /\.desk-frame\.desk-opening\s*\{/);
+    expect(rule).toMatch(/desk-arrive\s+var\(--desk-motion-in\)\s+var\(--ease\)/);
+    expect(rule).toMatch(/desk-edge\s+var\(--desk-edge-in\)[^;]*var\(--desk-edge-delay\)/);
+    expect(rule).not.toMatch(/\b(forwards|both)\b/);
+    expect(rule).not.toMatch(/will-change/);
+    expect(rule).not.toMatch(/\d(px|ms)\b|\b0?\.\d+s\b/);
+  });
+
+  it('the leaving rule takes its duration from the out token and is the only rule with forwards', () => {
+    const rule = block(appCss, /\.desk-frame\.desk-leaving\s*\{/);
+    expect(rule).toMatch(/desk-leave\s+var\(--desk-motion-out\)\s+var\(--ease\)\s+forwards/);
+    expect(rule).not.toMatch(/\d(px|ms)\b|\b0?\.\d+s\b/);
+    expect(appCss.match(/\bforwards\b/g)).toHaveLength(1);
+  });
+
+  it('the glide is a width transition on the chat, keyed by data-desk-glide, from the two duration tokens', () => {
+    const inn = block(appCss, /\.app\[data-desk-glide='in'\]\s*>\s*\.chat-panel\s*\{/);
+    const out = block(appCss, /\.app\[data-desk-glide='out'\]\s*>\s*\.chat-panel\s*\{/);
+    expect(inn).toMatch(/transition\s*:\s*width\s+var\(--desk-motion-in\)\s+var\(--ease\)/);
+    expect(out).toMatch(/transition\s*:\s*width\s+var\(--desk-motion-out\)\s+var\(--ease\)/);
+    expect(appCss.match(/\.chat-panel[^{]*\{[^}]*\btransition\s*:/g), 'no chat transition outside the glide, a folded chat, and the reduced-motion off switch').toHaveLength(4);
+  });
+
+  it('one reduced-motion block names every new animated selector and the glide', () => {
+    expect(appCss.match(/@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/g)).toHaveLength(1);
+    const media = block(appCss, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/);
+    expect(media).toMatch(/\.desk-arrive[^{]*\.desk-frame\.desk-opening[^{]*\.desk-frame\.desk-leaving[^{]*\{[^}]*animation\s*:\s*none/);
+    expect(media).toMatch(/\.app\[data-desk-glide\]\s*>\s*\.chat-panel\s*\{[^}]*transition\s*:\s*none/);
+  });
+
+  it('the side flip is one rule, and --desk-motion-dir is set nowhere else but :root', () => {
+    expect(appCss.match(/\.app\[data-chat-side='right'\]\s*\{[^}]*--desk-motion-dir\s*:\s*-1/g)).toHaveLength(1);
+    expect(appCss.match(/--desk-motion-dir\s*:/g)).toHaveLength(2);
+  });
+});
+
+describe('DeskFrame.svelte stays pure (#1145 finding 2, #925 B)', () => {
+  const src = read('src/lib/components/DeskFrame.svelte').replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  it('no assignment to `drawn` happens inside a $derived (a derived value never writes); the one write is in the mount action', () => {
+    const derived = [...src.matchAll(/\$derived(?:\.by)?\(([\s\S]*?)\n\s*\}\);|\$derived\(([^;]*)\);/g)].map((m) => m[1] ?? m[2] ?? '').join('\n');
+    expect(derived).not.toMatch(/\bdrawn\s*=[^=]/);
+    expect(src).not.toMatch(/\$effect/);
+    const writes = src.match(/\bdrawn\s*=[^=]/g) ?? [];
+    expect(writes.length, 'one write, in the action').toBe(1);
+    const action = /function arrival\([^)]*\)\s*\{([\s\S]*?)\n  \}/.exec(src)?.[1] ?? '';
+    expect(action).toMatch(/\bdrawn\s*=[^=]/);
   });
 });
 
@@ -89,7 +168,19 @@ describe('where the motion is and is not wired', () => {
     }
   });
 
-  it('the motion has no timer and no frame wait', () => {
+  it('DeskFrame has no setTimeout, requestAnimationFrame, or animationend (the listener is in the page)', () => {
     expect(frame).not.toMatch(/setTimeout|requestAnimationFrame|animationend/);
+  });
+
+  it('DeskFrame puts desk-opening and desk-leaving on the frame itself and types no duration, distance, or shadow for them (#925 B)', () => {
+    expect(frame).toMatch(/desk-opening/);
+    expect(frame).toMatch(/desk-leaving/);
+    const style = frame.slice(frame.indexOf('<style'));
+    expect(style).not.toMatch(/@keyframes|animation\s*:|transition\s*:/);
+  });
+
+  it('CanvasRenderer only passes the motion to the frame (one prop)', () => {
+    expect(renderer).toMatch(/<DeskFrame[^>]*\{motion\}/);
+    expect(renderer).not.toMatch(/desk-opening|desk-leaving/);
   });
 });

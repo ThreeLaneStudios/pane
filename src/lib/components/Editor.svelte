@@ -351,8 +351,8 @@
   let pillStatusAnchor = $state<{ top: number; left: number } | null>(null);
   let pillPriorityAnchor = $state<{ top: number; left: number } | null>(null);
   let pillDueDateAnchor = $state<{ top: number; left: number } | null>(null);
-  // Folder picker aligns its right edge to the pill button's right edge.
-  let pillFolderAnchor = $state<{ top: number; right: number } | null>(null);
+  // Folder picker aligns its right edge to the pill button's right edge; the left edge is worked out once, when it opens.
+  let pillFolderAnchor = $state<{ top: number; left: number } | null>(null);
   // The picker's width, mirroring `.folder-picker-dropdown { width: 240px }` below: turns the right-edge
   // anchor into the left edge `fitMenuToWindow` needs, which then keeps the box inside the window (#925).
   const FOLDER_PICKER_WIDTH = 240;
@@ -650,7 +650,7 @@
     }
     // Compute fixed viewport anchor so the dropdown escapes overflow:hidden ancestors (#2205).
     const r = btn.getBoundingClientRect();
-    pillFolderAnchor = { top: r.bottom + 6, right: window.innerWidth - r.right };
+    pillFolderAnchor = { top: r.bottom + 6, left: r.right - FOLDER_PICKER_WIDTH };
     // Lazy-load folders on first open
     try {
       const folders = await api.listFolders(noteMeta.project_id);
@@ -2287,7 +2287,7 @@
               </svg>
             </button>
             {#if editorFolderOpen && pillFolderAnchor}
-              <div class="folder-picker-dropdown" use:fitMenuToWindow={{ x: window.innerWidth - pillFolderAnchor.right - FOLDER_PICKER_WIDTH, y: pillFolderAnchor.top }} style:top="{pillFolderAnchor.top}px" style:left="{window.innerWidth - pillFolderAnchor.right - FOLDER_PICKER_WIDTH}px">
+              <div class="folder-picker-dropdown" use:fitMenuToWindow={{ x: pillFolderAnchor.left, y: pillFolderAnchor.top }} style:top="{pillFolderAnchor.top}px" style:left="{pillFolderAnchor.left}px">
                 <div class="folder-picker-header">Move to folder</div>
                 {#each projectFolders as folder}
                   <button

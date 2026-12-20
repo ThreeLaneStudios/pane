@@ -16,8 +16,13 @@
    * The arrival (#1139 PR 4, spec §42.3): when the key changes the new body carries `desk-arrive`
    * (app.css: slide in and fade in, from tokens). Arrival only: the old body is unmounted at once, so
    * two pages are never on the Desk together and there is no exit to wait for. The first page the
-   * frame draws does not arrive, nor does Home to a page or back (the Desk opening and closing are #925), and the same page drawing again keeps its
-   * body, so it does not replay. The frame and the band never animate: only the body does.
+   * frame draws does not arrive, nor does Home to a page or back (that is the frame opening or
+   * leaving, below), and the same page drawing again keeps its body, so it does not replay. The
+   * band and the body never animate for an opening or a closing: only the frame does.
+   *
+   * The opening and the closing (#925 Piece B, spec §42.3): the page runs the phase machine and
+   * passes it as `motion`. `opening` and `leaving` put `desk-opening` and `desk-leaving` on the
+   * frame itself; app.css holds every number. The frame is never keyed or remounted for it.
    *
    * No stacking context here (no z-index, transform, opacity, or filter on the
    * frame or its body), so a popover inside the Desk compares directly against
@@ -35,24 +40,33 @@
     band?: boolean;
     /** Nothing is on the Desk (Home). Going to or from it is the Desk opening or closing (#925), not a change of content. */
     empty?: boolean;
+    /** The Desk's phase (the page's `deskMotion` machine). `opening` and `leaving` play the frame's motion. */
+    motion?: 'closed' | 'opening' | 'open' | 'leaving';
     children: Snippet;
   }
 
-  let { pageKey, scroll = 'frame', band = false, empty = false, children }: Props = $props();
+  let { pageKey, scroll = 'frame', band = false, empty = false, motion = 'open', children }: Props = $props();
 
   // What the frame last drew. A key that differs from it, with something on the Desk before and after,
   // is a change of content. The first key is not, and neither is Home (empty) to a page or back: that is
-  // the Desk opening or closing, which is #925's. Plain (not reactive) on purpose: it is only read when
-  // `pageKey` changes, to decide that body's class.
+  // the Desk opening or closing, which the frame plays. Plain (not reactive) on purpose: it is read once
+  // per body, when the body mounts, by the action below; no derived value writes it (#1145 finding 2).
   let drawn: { key: string; empty: boolean } | null = null;
-  let arrives = $derived.by(() => {
-    const changed = drawn !== null && drawn.key !== pageKey && !drawn.empty && !empty;
-    drawn = { key: pageKey, empty };
-    return changed;
-  });
+
+  /** Runs once when a new body mounts: the body carries `desk-arrive` if the content changed, and the frame remembers what it drew. */
+  function arrival(node: HTMLElement, now: { key: string; empty: boolean }) {
+    const changed = drawn !== null && drawn.key !== now.key && !drawn.empty && !now.empty;
+    drawn = { key: now.key, empty: now.empty };
+    if (changed) node.classList.add('desk-arrive');
+  }
 </script>
 
-<div class="desk-frame" data-testid="desk-frame">
+<div
+  class="desk-frame"
+  class:desk-opening={motion === 'opening'}
+  class:desk-leaving={motion === 'leaving'}
+  data-testid="desk-frame"
+>
   {#if band}
     <DeskHeader />
   {/if}
@@ -60,7 +74,7 @@
     <div
       class="desk-frame__body"
       class:desk-frame__body--self={scroll === 'self'}
-      class:desk-arrive={arrives}
+      use:arrival={{ key: pageKey, empty }}
       data-testid="desk-frame-body"
     >
       {@render children()}

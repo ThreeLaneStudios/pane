@@ -36,7 +36,7 @@ If we did not decide: Home would stay a chat that sends the user away, each proj
 14. **Jobs moves into the left menu**, under Home, and opens as a column that pushes. Opening a job switches the chat and leaves the Desk alone.
 15. **The Calendar page is removed.** Due dates stay.
 16. **History keeps a chip, not a snapshot.** A reply that opened something shows a chip that opens it again, live.
-17. **Motion is plain CSS**, and off with reduced motion.
+17. **Motion is plain CSS**, and off with reduced motion. (Amendment, #925 Piece B: the Desk's opening and closing is one phase machine in the page, `closed`, `opening`, `open`, `leaving`, and the Desk is hidden only after the frame's `animationend`, never by Home itself. The chat's glide is a width transition keyed by `data-desk-glide` on `.app`. Home's chat is a width, the window less the rail, not `flex: 1`. While the glide runs the Desk is out of the flow, inset by the chat's final outer width (`--desk-glide-inset`), so it is its final box from the first frame and a page that measures once on mount never sees a half-grown column.)
 
 ## Consequences
 
