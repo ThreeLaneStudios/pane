@@ -648,6 +648,53 @@ function boxWithinFrame(frame: Rect, box: Rect, eps = 0.5): boolean {
   return box.x >= left && box.y >= top && box.x + box.width <= right && box.y + box.height <= bottom;
 }
 
+/** #925 Q1: how long `deriveStepFrame` waits for the page's animations to end. The same bound
+ * the screenshot stability wait uses (`screenshot.ts`). */
+export const FRAME_ANIMATION_WAIT_MS = 10000;
+
+/** True when no CSS animation or transition on the page is running or pending with a finite
+ * end. Paused, finished, and idle ones are not moving, and an infinite one (a spinner, a caret
+ * blink) never ends, so neither can hang the wait. Run inside the webview by the plugin's own
+ * `waitForFunction`. */
+export const FRAME_ANIMATIONS_SETTLED_EXPR =
+  "document.getAnimations().every((a) => { if (a.playState !== 'running' && a.playState !== 'pending') return true; " +
+  'const t = a.effect ? a.effect.getComputedTiming().endTime : 0; return t === Infinity; })';
+
+// Lists up to five still-moving animations, for the error below only.
+const FRAME_ANIMATIONS_LIST_EXPR = `(() => document.getAnimations()
+  .filter((a) => (a.playState === 'running' || a.playState === 'pending')
+    && !(a.effect && a.effect.getComputedTiming().endTime === Infinity))
+  .slice(0, 5)
+  .map((a) => {
+    const name = a.animationName || a.transitionProperty || 'animation';
+    const target = a.effect && a.effect.target;
+    const cls = target && typeof target.className === 'string' && target.className ? '.' + target.className.trim().split(/\\s+/).join('.') : '';
+    return name + ' on ' + (target ? target.tagName + cls : 'no target');
+  }))()`;
+
+/**
+ * Waits until the page has no running finite animation, so the measuring passes below read a
+ * still page. The wait is the plugin's own `waitForFunction`; this file writes no timer. A
+ * timeout throws, naming the step and the animations, and no frame is derived.
+ */
+async function waitForPageAnimations(tauriPage: TauriPage, stepName: string): Promise<void> {
+  try {
+    await tauriPage.waitForFunction(FRAME_ANIMATIONS_SETTLED_EXPR, FRAME_ANIMATION_WAIT_MS);
+  } catch {
+    let names = 'unknown (the page could not be asked)';
+    try {
+      const list = await tauriPage.evaluate<string[]>(FRAME_ANIMATIONS_LIST_EXPR);
+      if (list.length > 0) names = list.join(', ');
+    } catch {
+      // keep the default: the step still fails below
+    }
+    throw new Error(
+      `journey step "${stepName}": the page still has a running animation after ${FRAME_ANIMATION_WAIT_MS}ms, ` +
+      `so its boxes cannot be measured: ${names}`,
+    );
+  }
+}
+
 /**
  * §25.13 rule 12 -- the new, mandatory gate, replacing the old native-
  * pixel-width ceiling as the thing that fails a run. Climbs from the
@@ -669,6 +716,7 @@ function boxWithinFrame(frame: Rect, box: Rect, eps = 0.5): boolean {
  * root), not a frame to silently produce full-window.
  */
 export async function deriveStepFrame(tauriPage: TauriPage, stepName: string, touched: TouchedElement[]): Promise<Rect> {
+  await waitForPageAnimations(tauriPage, stepName);
   const firstPass = await measureAllSequentially(touched);
 
   // Half 2 runs first, before the union is even built: a CHECK that
@@ -728,6 +776,7 @@ export async function deriveStepFrame(tauriPage: TauriPage, stepName: string, to
   // the same way Half 2 does above (nothing should have changed between
   // passes, but if it did, a covered check still never passes silently),
   // and only 'use' elements are actually checked for containment.
+  await waitForPageAnimations(tauriPage, stepName);
   const secondPass = await measureAllSequentially(touched);
   const failures: string[] = [];
   secondPass.forEach((m, i) => {
