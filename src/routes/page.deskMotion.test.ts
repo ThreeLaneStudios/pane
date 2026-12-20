@@ -169,6 +169,13 @@ describe('#925 B the Desk keeps its final box while it opens and closes (amendme
     expect(motion).toMatch(/lastInset/);
   });
 
+  it('the page script types no unit: the inset is a number or null, the default lives in app.css (#1157)', () => {
+    expect(script).not.toMatch(/['"`]0px['"`]/);
+    expect(script).not.toMatch(/\}px`/);
+    expect(css).toMatch(/\.app\s*\{[^}]*--desk-glide-inset:\s*0px/);
+    expect(markup).toMatch(/style:--desk-glide-inset=\{px\(/);
+  });
+
   it('app.css takes .main-content out of the flow only while data-desk-glide is set, with no z-index or other stacking context, and no number', () => {
     const rule = /\.app\[data-desk-glide\]\s*>\s*\.main-content\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
     expect(rule).toMatch(/position:\s*absolute/);
