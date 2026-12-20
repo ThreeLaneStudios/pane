@@ -3698,8 +3698,8 @@ for (const side of SIDES) {
 /**
  * #1152: every pop-up a note opens stays inside the window through the one `fitMenuToWindow`.
  * The real minimum (900 by 600) already shows the pill menus fit when they open (the test above), so
- * these drive the path a window resize takes: open the pop-up, then make the window one whose edge cuts
- * the pop-up's box, and the clamp has to react. The margin is read from the page's own constant.
+ * these make the window one whose edge cuts the pop-up's box (the note's pill dropdowns close on a window
+ * resize or a scroll, `Editor.svelte` `handlePillClose`, so the window is that size before they open). The margin is read from the page's own constant.
  */
 async function popupFit(loc: import('@playwright/test').Locator) {
   return loc.evaluate(async (el) => {
@@ -3719,7 +3719,7 @@ async function popupFit(loc: import('@playwright/test').Locator) {
 }
 
 for (const side of SIDES) {
-  test(`#1152 the status and priority menus stay inside the window when the window's bottom edge cuts them (chat ${side}; the window is resized after they open)`, async ({ page }) => {
+  test(`#1152 the status and priority menus open inside a window whose bottom edge would cut them (chat ${side}; the dropdowns close on a window resize, so the window is made that size first)`, async ({ page }) => {
     await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
     await setChatSide(page, side);
     await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
@@ -3727,14 +3727,18 @@ for (const side of SIDES) {
     for (const [name, n] of [['status', 2], ['priority', 3]] as const) {
       await page.setViewportSize({ width: 900, height: 900 });
       const trigger = page.locator(`[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper:nth-child(${n}) > button.pill`);
-      await trigger.click();
-      const pop = page.locator('.pill-dropdown');
-      await expect(pop, name).toBeVisible();
       const t = (await trigger.boundingBox())!;
       const height = Math.round(t.y + t.height + 40);
       await page.setViewportSize({ width: 900, height });
-      await expect.poll(async () => (await popupFit(pop)).inside, { message: `${name} menu is inside a ${900} by ${height} window after the resize (the resize listener of fitMenuToWindow)` }).toBe(true);
+      // The resize event has been handled (it closes any open dropdown) before the pill is clicked.
+      await frames2(page);
+      await expect(trigger, `${name} pill is still on screen in a 900 by ${height} window`).toBeVisible();
+      // A script click: a real click scrolls the pill into view in a window this short, and a scroll closes the dropdown.
+      await trigger.dispatchEvent('click');
+      const pop = page.locator('.pill-dropdown');
+      await expect(pop, name).toBeVisible();
       const m = await popupFit(pop);
+      expect(m.inside, `${name} menu is inside a 900 by ${height} window: ${JSON.stringify(m)}`).toBe(true);
       expect(m.corners, `${name} menu is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
       await page.evaluate(() => document.body.click());
       await expect(page.locator('.pill-dropdown')).toHaveCount(0);
@@ -3765,10 +3769,15 @@ async function typeWikiTrigger(page: Pg, lead: string) {
   return wiki;
 }
 
-for (const side of SIDES) {
+// Chat on the left only: the Desk's right edge is the window's. With the chat on the right the Desk's right
+// edge is 420 inside the window and a list that crosses it lands over the chat on purpose (#916), so no
+// window edge is cut there (the bottom edge is tested on both sides, below).
+{
+  const side: Side925 = 'left';
   test(`#1152 the [[ list stays inside the window when the caret is near the Desk's right edge (chat ${side})`, async ({ page }) => {
     await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
     await setChatSide(page, side);
+    await settleDeskMotion(page);
     await frames2(page);
     // A line of words that ends where a 200-wide list would cross the window's right edge: measured from the editor's own font and box.
     const lead = await page.locator('[data-testid="desk-note"] .ProseMirror').evaluate((pm) => {
@@ -3789,7 +3798,9 @@ for (const side of SIDES) {
     expect(await wiki.evaluate((el) => getComputedStyle(el).position), 'the list is fixed, so the clamp can place it').toBe('fixed');
     expect(await wiki.evaluate((el) => getComputedStyle(el).overflowY), 'and keeps its own scroll').toBe('auto');
   });
+}
 
+for (const side of SIDES) {
   test(`#1152 the [[ list stays inside the window when the caret is near the window's bottom (chat ${side})`, async ({ page }) => {
     await openDeskNote(page, { width: 900, height: 600 }, { chatWidth: 420 });
     await setChatSide(page, side);
