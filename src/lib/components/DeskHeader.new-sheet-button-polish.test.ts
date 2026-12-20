@@ -235,4 +235,14 @@ describe('New Sheet button polish, now in the band (#2339 PR 15c, #1139)', () =>
     expect(body).not.toMatch(/\b(900|720)\b/);
     expect(body).not.toMatch(/['"`]#[0-9a-fA-F]{3,8}['"`]/);
   });
+  it('#1164 the shared box .desk-btn comes before the fills, so a fill\'s border colour is not overridden by the box\'s transparent one', () => {
+    const at = (needle: string) => APP_CSS.search(new RegExp(`^${needle.replace(/[.]/g, '\\.')} \\{`, 'm'));
+    const box = at('.desk-btn');
+    expect(box, '.desk-btn is in app.css').toBeGreaterThan(-1);
+    for (const fill of ['.btn--outline', '.btn--primary', '.btn--quiet']) {
+      const f = at(fill);
+      expect(f, `${fill} is in app.css`).toBeGreaterThan(-1);
+      expect(box, `.desk-btn (${box}) is above ${fill} (${f})`).toBeLessThan(f);
+    }
+  });
 });

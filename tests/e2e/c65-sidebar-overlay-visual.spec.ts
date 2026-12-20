@@ -5204,3 +5204,79 @@ test('#1162 control: the session list shows at level 0 (a short name, the chat a
   const s = await expectSessionListShown1162(page, `chat ${o.chatWidth}, short name`);
   expect(s.level, 'the control row is at level 0').toBe('0');
 });
+
+/**
+ * #1164 (part of #799): New Sheet has a visible outline. `.btn--outline` sets the border colour, but
+ * the shared box `.desk-btn` was later in app.css with a transparent one at the same specificity, so
+ * only the hover rule (more specific) ever drew it. Read at rest, never on hover. The probe is a bare
+ * `.btn--outline` element, so the expected colour is the page's own.
+ */
+async function bandButtonStyle1164(page: Pg) {
+  return page.evaluate(() => {
+    const probe = document.createElement('button');
+    probe.className = 'btn--outline';
+    document.body.appendChild(probe);
+    const outline = getComputedStyle(probe).borderTopColor;
+    probe.remove();
+    const alpha = (c: string) => { const m = c.match(/rgba?\(([^)]*)\)/); if (!m) return NaN; const p = m[1].split(',').map((x) => parseFloat(x)); return p.length > 3 ? p[3] : 1; };
+    const one = (id: string) => {
+      const el = document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+      if (!el) return null;
+      const cs = getComputedStyle(el);
+      return { border: cs.borderTopColor, alpha: alpha(cs.borderTopColor), bg: cs.backgroundColor, bw: cs.borderTopWidth, width: el.getBoundingClientRect().width, height: el.getBoundingClientRect().height };
+    };
+    const app = getComputedStyle(document.querySelector('.app') as HTMLElement);
+    return {
+      outline, controlH: parseFloat(app.getPropertyValue('--desk-control-h')),
+      sheet: one('desk-band-new-sheet'), note: one('desk-band-new-note'), board: one('desk-band-board'),
+      settings: one('desk-band-settings'), caret: one('desk-band-caret'),
+    };
+  });
+}
+
+/** The same four boxes with every border colour forced transparent: the colour must not move a box. */
+async function bandWidthsWithoutColour1164(page: Pg) {
+  return page.evaluate(() => {
+    const ids = ['desk-band-new-sheet', 'desk-band-new-note', 'desk-band-board', 'desk-band-settings'];
+    const read = () => ids.map((id) => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect().width ?? null);
+    const withColour = read();
+    const style = document.createElement('style');
+    style.textContent = '[data-testid^="desk-band-"] { border-color: transparent !important; }';
+    document.head.appendChild(style);
+    const without = read();
+    style.remove();
+    return { withColour, without };
+  });
+}
+
+test('#1164 New Sheet wears the .btn--outline border at rest at every band step (full, icon, menu); the colour moves no box', async ({ page }) => {
+  await openMenuBoard(page, { width: 1600, height: 900 }, { projectName: 'Marketing Launch' });
+  const full = await narrowUntil(page, (x) => x.mode === 'full');
+  expect(full, 'the band has a full step').not.toBeNull();
+  const f = await bandButtonStyle1164(page);
+  const fm = `full: outline ${f.outline}, New Sheet border ${f.sheet?.border} bg ${f.sheet?.bg}, widths sheet ${f.sheet?.width} note ${f.note?.width} board ${f.board?.width} settings ${f.settings?.width}`;
+  console.log(`#1164 measured: ${fm}`);
+  expect(f.sheet!.alpha, `New Sheet's border is visible: ${fm}`).toBeGreaterThan(0);
+  expect(f.sheet!.border, `New Sheet's border is the .btn--outline colour: ${fm}`).toBe(f.outline);
+  expect(f.sheet!.bw, `the border is 1px as before: ${fm}`).toBe(f.note!.bw);
+  const flat = await bandWidthsWithoutColour1164(page);
+  expect(flat.withColour, `a border colour moves no box: ${JSON.stringify(flat)}`).toEqual(flat.without);
+
+  const icon = await narrowUntil(page, (x) => x.newSheetIcon && x.caret === null);
+  expect(icon, 'the band has an icon step').not.toBeNull();
+  const i = await bandButtonStyle1164(page);
+  const im = `icon: outline ${i.outline}, New Sheet border ${i.sheet?.border}, box ${i.sheet?.width} by ${i.sheet?.height}, --desk-control-h ${i.controlH}, widths sheet ${i.sheet?.width} note ${i.note?.width} board ${i.board?.width} settings ${i.settings?.width}`;
+  console.log(`#1164 measured: ${im}`);
+  expect(i.sheet!.alpha, `New Sheet's border is visible: ${im}`).toBeGreaterThan(0);
+  expect(i.sheet!.border, `New Sheet's border is the .btn--outline colour: ${im}`).toBe(i.outline);
+  expect(i.sheet!.width, `the icon box is still square: ${im}`).toBeCloseTo(i.controlH, 1);
+  expect(i.sheet!.height, `the icon box is still square: ${im}`).toBeCloseTo(i.controlH, 1);
+
+  const menu = await narrowUntil(page, (x) => x.mode === 'menu');
+  expect(menu, 'the band has a menu step').not.toBeNull();
+  const m = await bandButtonStyle1164(page);
+  const mm = `menu: New Sheet ${JSON.stringify(m.sheet)}, caret border ${m.caret?.border} alpha ${m.caret?.alpha}`;
+  console.log(`#1164 measured: ${mm}`);
+  expect(m.sheet, `New Sheet is not drawn in the menu step: ${mm}`).toBeNull();
+  expect(m.caret!.alpha, `the caret keeps a transparent border: ${mm}`).toBe(0);
+});
