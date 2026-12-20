@@ -304,7 +304,14 @@
   }
 
   function endGlide() {
+    if (deskGlide === null) return;
     deskGlide = null;
+    // Removing the rule drops the chat's transition in most engines, but WebKit keeps one a script has paused: end it here, the same way everywhere.
+    // Only the chat's own width transition; its `transitioncancel` reaches glideSettled(), which returns at once with the glide already null.
+    if (typeof CSSTransition === 'undefined' || !chatEl || typeof chatEl.getAnimations !== 'function') return;
+    for (const a of chatEl.getAnimations()) {
+      if (a instanceof CSSTransition && a.transitionProperty === 'width') a.cancel();
+    }
   }
 
   /** The glide ends when the chat has no transition left (none to run: Settings, a folded chat, equal widths, reduced motion). */
