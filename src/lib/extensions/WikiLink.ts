@@ -1,6 +1,7 @@
 import { Node, mergeAttributes } from '@tiptap/core'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 import * as api from '$lib/api'
+import { fitMenuToWindow } from '$lib/utils/menuClamp'
 import type { NoteSearchResult } from '$lib/types'
 
 export interface WikiLinkOptions {
@@ -16,6 +17,9 @@ declare module '@tiptap/core' {
     }
   }
 }
+
+/** The gap between the caret's line and the list (existing number, named so the clamp's anchor and the first paint agree). */
+const WIDGET_OFFSET = 8
 
 // WikiLink suggestion plugin key
 const wikiLinkPluginKey = new PluginKey('wikiLinkSuggestion')
@@ -77,8 +81,8 @@ export function renderWidget(view: any, state: SuggestionState) {
 
   // Position the popup
   const coords = view.coordsAtPos(state.range.from)
-  widget.style.position = 'absolute'
-  widget.style.top = `${coords.bottom + 8}px`
+  widget.style.position = 'fixed'
+  widget.style.top = `${coords.bottom + WIDGET_OFFSET}px`
   widget.style.left = `${coords.left}px`
   // #916: appended to <body>, so its stacking is decided here: above the chat
   // panel (`--z-above-chat` in app.css), not under it.
@@ -323,6 +327,15 @@ export const WikiLink = Node.create<WikiLinkOptions>({
         
         view: () => {
           let widget: HTMLElement | null = null
+          // #1152: the one clamp (`fitMenuToWindow`) keeps the list inside the window; it is
+          // attached once the widget is in the page (it measures the real box) and let go with it.
+          let fit: { destroy: () => void } | null = null
+          const removeWidget = () => {
+            fit?.destroy()
+            fit = null
+            widget?.remove()
+            widget = null
+          }
           
           return {
             update: (view, prevState) => {
@@ -334,30 +347,25 @@ export const WikiLink = Node.create<WikiLinkOptions>({
               
               if (state?.active && (!prevPluginState?.active || state !== prevPluginState)) {
                 // Remove old widget
-                if (widget) {
-                  widget.remove()
-                  widget = null
-                }
+                removeWidget()
                 
                 // Create new widget
                 if (state.range) {
                   widget = renderWidget(view, state)
                   if (widget) {
                     document.body.appendChild(widget)
+                    const coords = view.coordsAtPos(state.range.from)
+                    fit = fitMenuToWindow(widget, { x: coords.left, y: coords.bottom + WIDGET_OFFSET })
                   }
                 }
               } else if (!state?.active && widget) {
                 // Remove widget
-                widget.remove()
-                widget = null
+                removeWidget()
               }
             },
             
             destroy: () => {
-              if (widget) {
-                widget.remove()
-                widget = null
-              }
+              removeWidget()
             }
           }
         }

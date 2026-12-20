@@ -2323,7 +2323,7 @@
             {formatEditorStatus(noteMeta.task_status || 'cabinet')}
           </button>
           {#if editorStatusOpen && pillStatusAnchor}
-            <div class="pill-dropdown" style="top: {pillStatusAnchor.top}px; left: {pillStatusAnchor.left}px">
+            <div class="pill-dropdown" use:fitMenuToWindow={{ x: pillStatusAnchor.left, y: pillStatusAnchor.top }} style:top="{pillStatusAnchor.top}px" style:left="{pillStatusAnchor.left}px">
               {#each ['cabinet', 'todo', 'in_progress', 'review', 'done'] as s}
                 <button class="pill-dropdown-option" class:selected={noteMeta.task_status === s} onclick={() => updateEditorMeta('task_status', s)}>
                   {formatEditorStatus(s)}
@@ -2343,7 +2343,7 @@
             {(noteMeta.task_priority || 'medium').charAt(0).toUpperCase() + (noteMeta.task_priority || 'medium').slice(1)}
           </button>
           {#if editorPriorityOpen && pillPriorityAnchor}
-            <div class="pill-dropdown" style="top: {pillPriorityAnchor.top}px; left: {pillPriorityAnchor.left}px">
+            <div class="pill-dropdown" use:fitMenuToWindow={{ x: pillPriorityAnchor.left, y: pillPriorityAnchor.top }} style:top="{pillPriorityAnchor.top}px" style:left="{pillPriorityAnchor.left}px">
               {#each ['low', 'medium', 'high', 'urgent'] as p}
                 <button class="pill-dropdown-option" class:selected={noteMeta.task_priority === p} onclick={() => updateEditorMeta('task_priority', p)}>
                   {p.charAt(0).toUpperCase() + p.slice(1)}
