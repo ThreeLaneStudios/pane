@@ -3746,6 +3746,30 @@ for (const side of SIDES) {
   });
 }
 
+for (const side of SIDES) {
+  test(`#1152 the More menu at the window's real minimum (900 by 600) stays inside the window and scrolls to its last item (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 600 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    await frames2(page);
+    await page.locator('[data-testid="desk-note"] .tpl-more-btn').evaluate((el) => (el as HTMLElement).click());
+    const menu = page.locator('[data-testid="desk-note"] .tpl-menu');
+    await expect(menu).toBeVisible();
+    const m = await popupFit(menu);
+    expect(m.inside, `the More menu is inside the window: ${JSON.stringify(m)}`).toBe(true);
+    expect(m.corners, `the More menu is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+    const scroll = await menu.evaluate((el) => ({ room: el.scrollHeight - el.clientHeight, overflowY: getComputedStyle(el).overflowY }));
+    expect(scroll.overflowY, `a menu taller than the window scrolls inside itself: ${JSON.stringify(scroll)}`).toBe('auto');
+    await menu.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    const last = await menu.locator('[role="menuitem"]').last().evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { box: [r.left, r.top, r.right, r.bottom].map(Math.round), reached: !!at && el.contains(at), inside: r.bottom <= innerHeight };
+    });
+    expect(last, `the last item can be reached once the menu is scrolled: ${JSON.stringify(last)}`).toMatchObject({ reached: true, inside: true });
+  });
+}
+
 /** Types into the open note: from an empty note, `lead`, then a `[[` query, with the list's own search mocked to many titles. */
 async function typeWikiTrigger(page: Pg, lead: string) {
   await page.evaluate(() => {
