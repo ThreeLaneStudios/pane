@@ -3389,7 +3389,11 @@ async function pointerOnDivider(page: Pg) {
   return y;
 }
 
-/** The note's title row and its pills, measured in the page: what must hold at any Desk width. */
+/**
+ * The note's title row and its pills, measured in the page: what must hold at any Desk width. The title
+ * keeps at least `--note-title-min-width` (read from the page), and the pills, which drop to their own
+ * line under it when it would get less, are whole, inside the row, and never over the title's box.
+ */
 async function notePillProblems(page: Pg) {
   return page.locator('[data-testid="desk-note"] .title-row').evaluate((row) => {
     const problems: string[] = [];
@@ -3405,12 +3409,16 @@ async function notePillProblems(page: Pg) {
     const pills = Array.from(row.querySelectorAll<HTMLElement>('.metadata-pills-inline > .pill-wrapper > button.pill')).map((p) => p.getBoundingClientRect());
     if (pills.length < 3) problems.push(`only ${pills.length} pills`);
     const title = (row.querySelector('.title-input') as HTMLElement).getBoundingClientRect();
-    if (title.width <= 0) problems.push('the title has no room');
+    const floor = parseFloat(getComputedStyle(document.querySelector('.app') as HTMLElement).getPropertyValue('--note-title-min-width'));
+    if (!(floor > 0)) problems.push('--note-title-min-width is not a token');
+    else if (title.width < floor - eps) problems.push(`the title has ${title.width.toFixed(1)}px, less than --note-title-min-width ${floor}`);
     pills.forEach((p, i) => {
       if (p.left < inL - eps || p.right > inR + eps) problems.push(`pill ${i} is outside the title row (${p.left.toFixed(1)}..${p.right.toFixed(1)} vs ${inL.toFixed(1)}..${inR.toFixed(1)})`);
+      if (p.bottom > rb.bottom + eps || p.top < rb.top - eps) problems.push(`pill ${i} is outside the title row's height`);
       if (p.left < fInL - eps || p.right > fInR + eps) problems.push(`pill ${i} is outside the frame's inner box`);
-      if (p.left < title.right - eps) problems.push(`pill ${i} overlaps the title`);
-      pills.forEach((q, j) => { if (j > i && p.left < q.right - eps && q.left < p.right - eps) problems.push(`pill ${i} overlaps pill ${j}`); });
+      const overTitle = p.left < title.right - eps && title.left < p.right - eps && p.top < title.bottom - eps && title.top < p.bottom - eps;
+      if (overTitle) problems.push(`pill ${i} overlaps the title`);
+      pills.forEach((q, j) => { if (j > i && p.left < q.right - eps && q.left < p.right - eps && p.top < q.bottom - eps && q.top < p.bottom - eps) problems.push(`pill ${i} overlaps pill ${j}`); });
     });
     return problems;
   });
@@ -3481,6 +3489,65 @@ async function composerProblems(page: Pg) {
     for (let i = 1; i < ctrls.length; i++) if (ctrls[i - 1].right > ctrls[i].left + eps) problems.push(`controls ${i - 1} and ${i} overlap`);
     for (const c of ctrls) if (c.right > box.right + eps) problems.push('a control is outside the box');
     return problems;
+  });
+}
+
+/** The title row at the Desk's width: the title, its text, the pills, and the row, as boxes. */
+async function titleRowBoxes(page: Pg) {
+  return page.locator('[data-testid="desk-note"] .title-row').evaluate((row) => {
+    const r = (el: Element) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+    const title = row.querySelector('.title-input') as HTMLInputElement;
+    const root = getComputedStyle(document.querySelector('.app') as HTMLElement);
+    return {
+      row: r(row), title: r(title), titleCut: title.scrollWidth > title.clientWidth + 1, titleScroll: [title.scrollWidth, title.clientWidth],
+      pills: Array.from(row.querySelectorAll('.metadata-pills-inline > .pill-wrapper > button.pill')).map(r),
+      minWidth: parseFloat(root.getPropertyValue('--note-title-min-width')),
+      rowHeight: parseFloat(root.getPropertyValue('--note-title-row-height')),
+    };
+  });
+}
+
+for (const side of SIDES) {
+  test(`#1154 a note's title is readable at the Desk's minimum and the pills are whole under it; at 1400 it is one line as before (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
+    await frames2(page);
+    const t = await tokens925(page);
+    const frame = (await shell925(page)).frame!;
+    let b = await titleRowBoxes(page);
+    const note = `frame ${frame.width.toFixed(0)}, token ${b.minWidth}, title ${b.title.width.toFixed(1)} (scroll ${b.titleScroll}), row ${JSON.stringify(b.row)}, pills ${JSON.stringify(b.pills)}`;
+    expect(b.minWidth, 'the title floor is a token').toBeGreaterThan(0);
+    expect(frame.width, `the Desk is narrow (${note})`).toBeLessThan(t.deskMin + 100);
+    expect(b.title.width, `the title keeps its floor: ${note}`).toBeGreaterThanOrEqual(b.minWidth - EPS925);
+    expect(b.titleCut, `"Launch checklist" is not cut: ${note}`).toBe(false);
+    expect(await notePillProblems(page), `the pills are whole, inside the row, and clear of the title: ${note}`).toEqual([]);
+    expect(Math.min(...b.pills.map((p) => p.top)), `the pills are under the title: ${note}`).toBeGreaterThanOrEqual(b.title.bottom - EPS925);
+    // A wide Desk: one line, the pills level with the title, the row its token height.
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await expect.poll(async () => (await shell925(page)).frame!.width, { message: 'the Desk widens' }).toBeGreaterThan(t.deskMin + 300);
+    await frames2(page);
+    b = await titleRowBoxes(page);
+    const wide = `row ${JSON.stringify(b.row)}, title ${JSON.stringify(b.title)}, pills ${JSON.stringify(b.pills)}`;
+    expect(b.row.height, `one line at 1400 at the token height ${b.rowHeight}: ${wide}`).toBeCloseTo(b.rowHeight, 0);
+    const titleMid = (b.title.top + b.title.bottom) / 2;
+    for (const p of b.pills) expect(Math.abs((p.top + p.bottom) / 2 - titleMid), `a pill is level with the title: ${wide}`).toBeLessThanOrEqual(EPS925 + 1);
+    expect(await notePillProblems(page), 'and nothing is wrong at 1400').toEqual([]);
+  });
+
+  test(`#1154 a 60-character title ends in an ellipsis at the Desk's minimum and the pills stay whole (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    await frames2(page);
+    await page.locator('[data-testid="desk-note"] .title-input').fill(GEAR_LONG_NAME);
+    await frames2(page);
+    const b = await titleRowBoxes(page);
+    const note = `title ${b.title.width.toFixed(1)} (scroll ${b.titleScroll}), row ${JSON.stringify(b.row)}, pills ${JSON.stringify(b.pills)}`;
+    expect(b.titleCut, `the long title is cut with an ellipsis: ${note}`).toBe(true);
+    expect(b.title.width, `and still has its floor: ${note}`).toBeGreaterThanOrEqual(b.minWidth - EPS925);
+    expect(await notePillProblems(page), `the pills are whole: ${note}`).toEqual([]);
   });
 }
 
