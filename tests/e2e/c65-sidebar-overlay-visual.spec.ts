@@ -3434,6 +3434,17 @@ async function setFrameWidth(page: Pg, w: number | null) {
   await frames2(page);
 }
 
+/** `setFrameWidth` and the frame's measured width after the two frames, in one round trip (the scans run this per pixel). */
+async function setFrameWidthAndRead(page: Pg, w: number) {
+  return page.evaluate(async (w) => {
+    const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement;
+    frame.style.flex = 'none';
+    frame.style.width = `${w}px`;
+    await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+    return frame.getBoundingClientRect().width;
+  }, w);
+}
+
 /**
  * Finds the narrowest width at which `check` reports no problem, stepping down from `from`. Every
  * width from `from` down to `floor` is checked one pixel at a time: a token at `floor` is safe only
@@ -3468,9 +3479,11 @@ async function narrowestWidth(from: number, floor: number, check: (w: number) =>
  */
 async function narrowestFrame(page: Pg, from: number, floor: number, problems: () => Promise<string[]>) {
   const r = await narrowestWidth(from, floor, async (w) => {
-    await setFrameWidth(page, w);
+    // One round trip sets the width, waits the two frames, and reads the frame's measured width; the
+    // measure functions then run on that settled page (3 round trips a step, not 5).
+    const width = await setFrameWidthAndRead(page, w);
     const p = await problems();
-    return { problems: p, width: p.length ? w : (await page.locator('[data-testid="desk-frame"]').boundingBox())!.width };
+    return { problems: p, width: p.length ? w : width };
   });
   await setFrameWidth(page, null);
   return r;
