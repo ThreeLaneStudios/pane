@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- New Sheet in the Desk's header now has a visible outline. (#1164)
 - The chat's session list now shows when the chat is narrow. (#1162)
 
 ## [1.0.105] - 2026-12-20
