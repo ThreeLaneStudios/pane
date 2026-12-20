@@ -428,7 +428,7 @@
       <div class="ss-scroll">
         {#each shownGroups as g (g.projectId)}
           {@const name = groupName(g.projectId)}
-          <div role="group" aria-label={name} class="ss-group">
+          <div role="group" aria-label={name} class="ss-section">
             <button
               type="button"
               class="ss-group-head"
@@ -588,7 +588,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .ss-group {
+  /* `.ss-section` is the panel's group wrapper. It is not `.ss-group`: the row's compaction rule below hides that name. */
+  .ss-group,
+  .ss-section {
     flex-shrink: 0;
     white-space: nowrap;
     font-size: 12px;

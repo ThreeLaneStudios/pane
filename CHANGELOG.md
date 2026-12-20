@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The chat's session list now shows when the chat is narrow. (#1162)
+
 ## [1.0.105] - 2026-12-20
 
 - Search results now scroll as one page, with no scroll box inside the Desk. (#1148)
