@@ -3695,6 +3695,114 @@ for (const side of SIDES) {
   });
 }
 
+/**
+ * #1152: every pop-up a note opens stays inside the window through the one `fitMenuToWindow`.
+ * The real minimum (900 by 600) already shows the pill menus fit when they open (the test above), so
+ * these drive the path a window resize takes: open the pop-up, then make the window one whose edge cuts
+ * the pop-up's box, and the clamp has to react. The margin is read from the page's own constant.
+ */
+async function popupFit(loc: import('@playwright/test').Locator) {
+  return loc.evaluate(async (el) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const { MENU_VIEWPORT_MARGIN: m } = await load('/src/lib/utils/moveTargets.ts');
+    const b = el.getBoundingClientRect();
+    const i = Math.ceil(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0) + 1;
+    const pts = [[b.left + i, b.top + i], [b.right - i, b.top + i], [b.left + i, b.bottom - i], [b.right - i, b.bottom - i]];
+    return {
+      margin: m as number,
+      inside: b.left >= m - 0.5 && b.top >= m - 0.5 && b.right <= innerWidth - m + 0.5 && b.bottom <= innerHeight - m + 0.5,
+      corners: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return !!hit && el.contains(hit); }),
+      box: [b.left, b.top, b.right, b.bottom].map(Math.round),
+      window: [innerWidth, innerHeight],
+    };
+  });
+}
+
+for (const side of SIDES) {
+  test(`#1152 the status and priority menus stay inside the window when the window's bottom edge cuts them (chat ${side}; the window is resized after they open)`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
+    await frames2(page);
+    for (const [name, n] of [['status', 2], ['priority', 3]] as const) {
+      await page.setViewportSize({ width: 900, height: 900 });
+      const trigger = page.locator(`[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper:nth-child(${n}) > button.pill`);
+      await trigger.click();
+      const pop = page.locator('.pill-dropdown');
+      await expect(pop, name).toBeVisible();
+      const t = (await trigger.boundingBox())!;
+      const height = Math.round(t.y + t.height + 40);
+      await page.setViewportSize({ width: 900, height });
+      await expect.poll(async () => (await popupFit(pop)).inside, { message: `${name} menu is inside a ${900} by ${height} window after the resize (the resize listener of fitMenuToWindow)` }).toBe(true);
+      const m = await popupFit(pop);
+      expect(m.corners, `${name} menu is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+      await page.evaluate(() => document.body.click());
+      await expect(page.locator('.pill-dropdown')).toHaveCount(0);
+    }
+  });
+}
+
+/** Types into the open note: from an empty note, `lead`, then a `[[` query, with the list's own search mocked to many titles. */
+async function typeWikiTrigger(page: Pg, lead: string) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'search_notes' && args?.request?.title_prefix) {
+        return Array.from({ length: 8 }, (_, i) => ({ id: `wl_${i}`, note_id: `wl_${i}`, title: `Linked note ${i}`, project_id: 'proj_1', snippet: '', tags: [] }));
+      }
+      return inner(cmd, args);
+    };
+  });
+  const editor = page.locator('[data-testid="desk-note"] .ProseMirror');
+  await editor.click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.type(`${lead}[[Linked`);
+  const wiki = page.locator('body > .wiki-link-autocomplete');
+  await expect(wiki).toBeVisible();
+  await expect(wiki.locator('.autocomplete-item').first()).toHaveText(/Linked note/);
+  return wiki;
+}
+
+for (const side of SIDES) {
+  test(`#1152 the [[ list stays inside the window when the caret is near the Desk's right edge (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await frames2(page);
+    // A line of words that ends where a 200-wide list would cross the window's right edge: measured from the editor's own font and box.
+    const lead = await page.locator('[data-testid="desk-note"] .ProseMirror').evaluate((pm) => {
+      const cs = getComputedStyle(pm);
+      const ctx = document.createElement('canvas').getContext('2d')!;
+      ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      const avail = pm.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      let s = '';
+      while (ctx.measureText(`${s}word [[Linked`).width <= avail - 8) s += 'word ';
+      return s;
+    });
+    const wiki = await typeWikiTrigger(page, lead);
+    const caret = await page.evaluate(() => { const r = getSelection()!.getRangeAt(0).getBoundingClientRect(); return { left: r.left, bottom: r.bottom }; });
+    const m = await popupFit(wiki);
+    expect(caret.left + (m.box[2] - m.box[0]), `the caret is near the right edge: caret ${JSON.stringify(caret)}, list ${JSON.stringify(m)}`).toBeGreaterThan(m.window[0] - m.margin);
+    expect(m.inside, `the [[ list is inside the window: ${JSON.stringify(m)}`).toBe(true);
+    expect(m.corners, `the [[ list is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+    expect(await wiki.evaluate((el) => getComputedStyle(el).position), 'the list is fixed, so the clamp can place it').toBe('fixed');
+    expect(await wiki.evaluate((el) => getComputedStyle(el).overflowY), 'and keeps its own scroll').toBe('auto');
+  });
+
+  test(`#1152 the [[ list stays inside the window when the caret is near the window's bottom (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 600 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await frames2(page);
+    const wiki = await typeWikiTrigger(page, '\n'.repeat(40));
+    const caret = await page.evaluate(() => { const r = getSelection()!.getRangeAt(0).getBoundingClientRect(); return { left: r.left, bottom: r.bottom }; });
+    const m = await popupFit(wiki);
+    expect(caret.bottom + (m.box[3] - m.box[1]), `the caret is near the bottom: caret ${JSON.stringify(caret)}, list ${JSON.stringify(m)}`).toBeGreaterThan(m.window[1] - m.margin);
+    expect(m.inside, `the [[ list is inside the window: ${JSON.stringify(m)}`).toBe(true);
+    expect(m.corners, `the [[ list is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+  });
+}
+
 for (const side of SIDES) {
   test(`#925 drag: below the chat's minimum it snaps to the strip, back past it reopens at the dragged width, the strip restores the last saved width, and a double-click gives the default (chat ${side})`, async ({ page }) => {
     await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 500 });
