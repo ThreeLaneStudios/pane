@@ -5369,3 +5369,82 @@ for (const side of SIDES) {
     await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   });
 }
+
+/**
+ * #1165 (part of #799): a note's title, toolbar, and body start at one left edge at every Desk width.
+ * `.pane-editor` was centred in its container (`margin: 0 auto` under a 720 cap), so from a Desk wider
+ * than the cap plus the side padding the body sat right of the title by half the extra. Cosmetic
+ * default (Matt sees it after): the body is capped and left-aligned. Chat 420, windows picked so the
+ * Desk frame is about 700, 1000, and 1500 wide (the frame's measured width is in every message).
+ */
+const LONG_BODY_1165 = Array.from({ length: 12 }, (_, i) => `<p>Paragraph ${i}: ${'a line of words that goes on and on past any reading width '.repeat(6)}</p>`).join('');
+
+async function noteEdges1165(page: Pg) {
+  return page.evaluate(() => {
+    const L = (el: Element | null) => (el ? el.getBoundingClientRect().left : null);
+    const R = (el: Element | null) => (el ? el.getBoundingClientRect().right : null);
+    const note = document.querySelector('[data-testid="desk-note"]') as HTMLElement;
+    const root = getComputedStyle(document.querySelector('.app') as HTMLElement);
+    const container = note.querySelector('.editor-container') as HTMLElement;
+    const ccs = getComputedStyle(container);
+    const para = note.querySelector('.pane-editor p') as HTMLElement | null;
+    const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement;
+    return {
+      frame: frame.getBoundingClientRect().width,
+      title: L(note.querySelector('.title-input')),
+      pillsLeft: L(note.querySelector('.metadata-pills-inline')),
+      toolbar: L(note.querySelector('.editor-toolbar button')),
+      editor: L(note.querySelector('.pane-editor')),
+      editorRight: R(note.querySelector('.pane-editor')),
+      para: L(para), paraWidth: para ? para.getBoundingClientRect().width : null,
+      containerContentRight: container.getBoundingClientRect().right - parseFloat(ccs.paddingRight),
+      backlinks: L(note.querySelector('.backlinks-container')),
+      backlinksPad: (() => { const b = note.querySelector('.backlinks-container'); return b ? parseFloat(getComputedStyle(b).paddingLeft) : null; })(),
+      cap: parseFloat(root.getPropertyValue('--note-body-max-width')),
+      padX: parseFloat(root.getPropertyValue('--note-pad-x')),
+    };
+  });
+}
+
+for (const side of SIDES) {
+  for (const win of [1200, 1500, 2000]) {
+    test(`#1165 a note's title, toolbar, and body share one left edge in a Desk fitted by a ${win} window (chat ${side})`, async ({ page }) => {
+      await openDeskNote(page, { width: win, height: 900 }, { chatWidth: 420, body: LONG_BODY_1165 });
+      await setChatSide(page, side);
+      await settleDeskMotion(page);
+      await expect(page.locator('[data-testid="desk-note"] .pane-editor p').first()).toBeVisible();
+      await frames2(page);
+      const e = await noteEdges1165(page);
+      const msg = `window ${win}, Desk frame ${e.frame.toFixed(0)}, lefts: title ${e.title}, toolbar button ${e.toolbar}, .pane-editor ${e.editor}, paragraph ${e.para}, pills ${e.pillsLeft}, backlinks ${e.backlinks} (pad ${e.backlinksPad}); paragraph width ${e.paraWidth}, cap ${e.cap}, container content right ${e.containerContentRight}, .pane-editor right ${e.editorRight}, --note-pad-x ${e.padX}`;
+      console.log(`#1165 measured: ${msg}`);
+      expect(Number.isFinite(e.cap), `--note-body-max-width is a token: ${msg}`).toBe(true);
+      expect(Math.abs(e.toolbar! - e.title!), `the toolbar starts at the title's edge: ${msg}`).toBeLessThanOrEqual(EPS925);
+      expect(Math.abs(e.editor! - e.title!), `.pane-editor starts at the title's edge: ${msg}`).toBeLessThanOrEqual(EPS925);
+      expect(Math.abs(e.para! - e.title!), `the first paragraph starts at the title's edge: ${msg}`).toBeLessThanOrEqual(EPS925);
+      expect(Math.abs(e.backlinks! + e.backlinksPad! - e.title!), `the backlinks' text starts at the title's edge (container left + its side padding): ${msg}`).toBeLessThanOrEqual(EPS925);
+      expect(e.pillsLeft!, `the pills are not left of the title: ${msg}`).toBeGreaterThanOrEqual(e.title! - EPS925);
+      expect(e.paraWidth!, `the paragraph is at most the cap: ${msg}`).toBeLessThanOrEqual(e.cap + EPS925);
+      if (e.frame > e.cap + 2 * e.padX + 100) {
+        // A Desk wider than the cap: the body is left-aligned, with the spare room on its right.
+        expect(e.editorRight!, `the body is not centred: ${msg}`).toBeLessThan(e.containerContentRight - EPS925);
+      }
+    });
+  }
+}
+
+test('#1165 a sheet in a wide Desk: the grid runs full width from the note\'s left edge, as before; it is not moved (a pin that passes on main: it guards the sheet, it is not the red test)', async ({ page }) => {
+  await openDeskNote(page, { width: 2000, height: 900 }, { chatWidth: 420, noteType: 'sheet', body: '' });
+  await expect(page.locator('[data-testid="sheet-grid-wrap"]')).toBeVisible();
+  await frames2(page);
+  const e = await page.evaluate(() => {
+    const note = document.querySelector('[data-testid="desk-note"]') as HTMLElement;
+    const L = (el: Element | null) => (el ? el.getBoundingClientRect().left : null);
+    return { noteLeft: L(note), title: L(note.querySelector('.title-input')), grid: L(note.querySelector('[data-testid="sheet-grid-wrap"]')), gridCol: L(note.querySelector('.sh-gridcol')), frame: document.querySelector('[data-testid="desk-frame"]')!.getBoundingClientRect().width };
+  });
+  const msg = `Desk frame ${e.frame.toFixed(0)}, note left ${e.noteLeft}, title left ${e.title}, grid wrap left ${e.grid}, grid column left ${e.gridCol}`;
+  console.log(`#1165 measured (sheet): ${msg}`);
+  expect(e.title, `the sheet shows the title: ${msg}`).not.toBeNull();
+  // Measured on main: the grid starts at the note's own left edge, 32px left of the title (the sheet's header has no side padding
+  // of its own). Reported in the PR, not changed here (the scope says a sheet is left as it is).
+  expect(Math.abs(e.grid! - e.noteLeft!), `the grid starts at the note's left edge: ${msg}`).toBeLessThanOrEqual(EPS925);
+});
