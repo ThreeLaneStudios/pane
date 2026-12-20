@@ -18,6 +18,7 @@
   --dur-norm: 250ms;    /* dismiss slide-out and medium transitions — #1811 PR5 */
   --ease: cubic-bezier(0.25, 0.46, 0.45, 0.94);
   --z-above-chat: 1002; /* #916: a popover over the chat; must stay above .chat-panel's z-index (src/routes/+page.svelte:797) */
+  --z-desk-glide-divider: 1000; /* #925: the chat divider during a Desk glide: above the Desk (z-index auto), below .chat-panel (1001) and --z-above-chat (1002) */
 
   /* #1139: the Desk frame and its header band. One set of numbers, used by
      DeskFrame.svelte, DeskHeader.svelte, and `.desk-btn` below, so no page sets
@@ -356,7 +357,8 @@ html {
 /* The Desk keeps its final box while the glide runs (spec home-views §42.3 and §42.11, #919): out of the
    flow, inset by the chat's final outer width (--desk-glide-inset, from the page), so a page that measures
    once on mount never sees a half-grown column. Only the chat's width, the frame's transform and opacity,
-   and its edge move. No z-index or other stacking context: a popover still paints above the chat (#916).
+   and its edge move. The Desk has no z-index or other stacking context (a popover still paints above the chat, #916);
+   the divider has one token, during the glide only (--z-desk-glide-divider).
    With the Desk out of the flow, the chat on the right is held to the window's edge by the divider (and,
    on Home, by itself); the divider gives its own width back to the chat while the glide runs, so Home's
    full-width chat does not overflow by it. The attribute is cleared when the glide ends and the Desk is back in the flow in
@@ -375,6 +377,11 @@ html {
 .app[data-chat-side='right'][data-desk-glide] > .chat-resize-handle {
   margin-left: auto;
   margin-right: calc(-1 * var(--divider-width));
+}
+/* The divider is never under the Desk during the glide (a press on it ends the glide, #925). On the right it is
+   still under the chat by design (chat 1001), for the glide's length only. */
+.app[data-desk-glide] > .chat-resize-handle {
+  z-index: var(--z-desk-glide-divider);
 }
 .app[data-chat-side='right'][data-desk-glide] > .chat-panel.home-view {
   margin-left: auto;
