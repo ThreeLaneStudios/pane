@@ -2979,7 +2979,7 @@
     flex-wrap: wrap;
     align-items: center;
     align-content: center;
-    padding: var(--note-title-wrap-pad) 32px;
+    padding: var(--note-title-wrap-pad) var(--note-pad-x);
     min-height: var(--note-title-row-height);
     min-width: 0;
     overflow: hidden;
@@ -3177,7 +3177,7 @@
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 8px 32px;
+    padding: 8px var(--note-pad-x);
     border-bottom: 1px solid rgba(255,255,255,0.05);
     flex-shrink: 0;
   }
@@ -3271,12 +3271,12 @@
   .editor-container {
     flex: 1;
     overflow-y: auto;
-    padding: 20px 32px;
+    padding: 20px var(--note-pad-x);
     background: #0a0a0f;
   }
 
   .backlinks-container {
-    padding: 0 56px 16px;
+    padding: 0 var(--note-pad-x) 16px;
     background: #0a0a0f;
   }
 
@@ -3288,8 +3288,8 @@
     color: #E4E4E7;
     font-weight: 400;
     letter-spacing: 0;
-    max-width: 720px;
-    margin: 0 auto;
+    max-width: var(--note-body-max-width);
+    margin: 0;
   }
 
   .editor-container :global(.pane-editor > * + *) {
