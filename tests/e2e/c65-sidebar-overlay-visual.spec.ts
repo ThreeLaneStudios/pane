@@ -4326,6 +4326,17 @@ for (const side of SIDES) {
     await go925(page, 'board', { hold: true });
     await seek925(page, 0.6);
     expect((await snap925(page)).glide, 'a glide is on').toBe('in');
+    // What is on top at the divider's centre during the held opening, before any press. The stack is in the message and the log.
+    const dividerTop = await page.evaluate(() => {
+      const h = document.querySelector('.app > .chat-resize-handle')!.getBoundingClientRect();
+      const x = h.left + h.width / 2;
+      const y = h.top + h.height / 2;
+      const stack = document.elementsFromPoint(x, y).map((e) => `${e.tagName.toLowerCase()}.${String(e.className).trim().split(/\s+/).join('.')}`);
+      const top = document.elementFromPoint(x, y);
+      return { stack, top: top?.closest('.chat-resize-handle') ? 'divider' : top?.closest('.chat-panel') ? 'chat' : 'other' };
+    });
+    console.log(`[925 B5 ${side}] elementsFromPoint at the divider centre: ${JSON.stringify(dividerTop.stack)}`);
+    expect(dividerTop.top, `the top of the stack at the divider's centre during the held opening (chat ${side}) is the ${side === 'left' ? 'divider' : 'chat'}; stack: ${JSON.stringify(dividerTop.stack)}`).toBe(side === 'left' ? 'divider' : 'chat');
     if (side === 'left') {
       const d = (await page.locator('.app > .chat-resize-handle').boundingBox())!;
       await page.mouse.move(d.x + d.width / 2, d.y + d.height / 2);
