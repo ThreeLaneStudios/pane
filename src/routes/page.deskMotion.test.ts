@@ -96,6 +96,20 @@ describe('#925 B settled is event based', () => {
     expect(fn(script, /function resetChatWidth\([^)]*\)\s*\{/)).toMatch(/endGlide\(\)/);
     expect(fn(script, /function onDividerKey\([^)]*\)\s*\{/)).toMatch(/endGlide\(\)/);
   });
+
+  it('endGlide ends the motion itself: it clears the glide, then cancels only the chat\'s width transitions (#925, WebKit keeps a held one)', () => {
+    const body = fn(script, /function endGlide\([^)]*\)\s*\{/);
+    expect(body).toMatch(/getAnimations/);
+    expect(body).toMatch(/CSSTransition/);
+    expect(body).toMatch(/'width'/);
+    expect(body).toMatch(/\.cancel\(\)/);
+    expect(body).toMatch(/if \(deskGlide === null\) return;/);
+    expect(body.indexOf('deskGlide = null')).toBeGreaterThan(-1);
+    expect(body.indexOf('deskGlide = null')).toBeLessThan(body.indexOf('.cancel()'));
+    // Only the chat's own width transition: no cancel on every animation, no frame, no timer.
+    expect(body).toMatch(/chatEl/);
+    expect(body).not.toMatch(/desk-frame|setTimeout|requestAnimationFrame/);
+  });
 });
 
 describe('#925 B the chat rules in the page', () => {
