@@ -123,6 +123,14 @@ describe('no page sets its own header height, padding, or border (the band is th
     }
   });
 
+  it('the search results\' lists have no scroll box of their own: the frame body is the one scroll (#1148)', () => {
+    const css = strip(read('CanvasRenderer.svelte'));
+    for (const cls of ['notes-list', 'tasks-list']) {
+      const rules = [...css.matchAll(new RegExp(`[^{}]*\\.${cls}\\b[^{}]*\\{([^}]*)\\}`, 'g'))].map((m) => m[1]).join('\n');
+      expect(rules, cls).not.toMatch(/overflow|max-height:\s*\d/);
+    }
+  });
+
   it('the other pages hold none of their old header: no title, back link, header box, or own header padding', () => {
     for (const name of ['ProjectsView.svelte', 'AllTasksView.svelte', 'Trash.svelte', 'ProjectSettings.svelte']) {
       const src = strip(read(name));

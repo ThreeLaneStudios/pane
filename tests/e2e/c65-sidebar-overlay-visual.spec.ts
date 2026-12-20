@@ -2821,18 +2821,30 @@ test('#1144 Trash with many rows: the list scrolls inside itself, not the frame'
   expect(insideFrame(last, frame), 'the last row is inside the frame once the list is scrolled').toBe(true);
 });
 
-test('#1144 search results with many hits: the hit list scrolls inside itself and the frame body scrolls to its end, so the last hit can be reached', async ({ page }) => {
+test('#1148 search results with many hits: the frame body is the one scroll, the hit list has no box of its own, and the last hit can be reached', async ({ page }) => {
   await openDeskPages(page, 1200, 420);
   await goToDeskPage(page, 'search');
   await deskPageUp(page, 'search');
   await expect(page.locator('.note-item').first()).toBeVisible();
   const list = page.locator('.notes-list');
-  expect(await list.evaluate((el) => el.scrollHeight - el.clientHeight), 'the hit list has room to scroll').toBeGreaterThan(40);
-  await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
-  await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => { el.scrollTop = el.scrollHeight; });
-  const last = await page.locator('.note-item').last().boundingBox();
+  const body = page.locator('[data-testid="desk-frame-body"]');
+  const listRoom = await list.evaluate((el) => el.scrollHeight - el.clientHeight);
+  const listOverflow = await list.evaluate((el) => getComputedStyle(el).overflowY);
+  expect(listRoom, `the hit list has no scroll of its own (room ${listRoom}, overflow-y ${listOverflow})`).toBe(0);
+  expect(listOverflow, 'the hit list has no overflow rule').toBe('visible');
+  const bodyRoom = await body.evaluate((el) => el.scrollHeight - el.clientHeight);
+  expect(bodyRoom, `the frame body has room to scroll (room ${bodyRoom})`).toBeGreaterThan(40);
+  await body.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const lastHit = page.locator('.note-item').last();
+  const last = await lastHit.boundingBox();
   const frame = await page.locator('[data-testid="desk-frame"]').boundingBox();
-  expect(insideFrame(last, frame), 'the last hit is inside the frame once both are scrolled').toBe(true);
+  expect(insideFrame(last, frame), `the last hit is inside the frame once the body is scrolled (hit ${JSON.stringify(last)}, frame ${JSON.stringify(frame)})`).toBe(true);
+  const hit = await lastHit.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !!at && (at === el || el.contains(at));
+  });
+  expect(hit, 'the point at the last hit\'s centre lands on that hit').toBe(true);
 });
 
 test('#1139 at 1200 by 800 with the chat docked at its default: New Sheet and New Note keep their words (no icon, no caret) and Project settings keeps its words', async ({ page }) => {
