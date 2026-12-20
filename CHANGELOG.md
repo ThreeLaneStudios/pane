@@ -10,7 +10,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 - Search results now scroll as one page, with no scroll box inside the Desk. (#1148)
 - A project, folder, or search name that is cut with an ellipsis in the Desk's header now shows its full text when you hover it. (#1151)
-- A note's status, priority, and `[[` menus, and its More menu, now stay inside the window; a tall More menu scrolls. (#1152)
+- A note's status, priority, and `[[` menus, and its More menu, now stay inside the window; a tall More menu scrolls, and it closes when the note scrolls or the window resizes. (#1152)
 - In a narrow Desk a note's status pills now drop to a line under the title, so the title stays readable. (#1154)
 - internal: the journey frame wait now reports a lost webview or a bad expression as that, and blames an animation only on a real timeout. (#1157)
 - internal: the Desk glide inset is a number in the page script; its unit and default live in `app.css`. (#1157)

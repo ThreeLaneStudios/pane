@@ -2133,11 +2133,15 @@
 
     // Close fixed-position pill dropdowns on scroll or resize so they don't
     // float detached from their anchor pill (#2205).
-    const handlePillClose = () => {
+    // The fixed More menu (#1152) closes the same way, except for a scroll whose target is inside the
+    // menu: the capture listener also sees the menu's own list scroll, and that must keep it open.
+    const handlePillClose = (e?: Event) => {
       editorStatusOpen = false;
       editorPriorityOpen = false;
       editorDueDateOpen = false;
       editorFolderOpen = false;
+      const inMenu = e?.type === 'scroll' && e.target instanceof Element && !!e.target.closest('.tpl-menu');
+      if (!inMenu) moreMenuOpen = false;
     };
     window.addEventListener('scroll', handlePillClose, true);
     window.addEventListener('resize', handlePillClose);
