@@ -8,6 +8,12 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Search results now scroll as one page, with no scroll box inside the Desk. (#1148)
+- A project, folder, or search name that is cut with an ellipsis in the Desk's header now shows its full text when you hover it. (#1151)
+- A note's status, priority, and `[[` menus, and its More menu, now stay inside the window; a tall More menu scrolls. (#1152)
+- In a narrow Desk a note's status pills now drop to a line under the title, so the title stays readable. (#1154)
+- internal: the journey frame wait now reports a lost webview or a bad expression as that, and blames an animation only on a real timeout. (#1157)
+- internal: the Desk glide inset is a number in the page script; its unit and default live in `app.css`. (#1157)
 - The Desk now opens and closes with a short slide and fade, and a teal edge that fades, and the chat glides between the middle of Home and its place beside the Desk. With reduced motion on, nothing moves. (#925)
 - A drag or a double-click on the divider with no room for the chat no longer closes it for good; the chat comes back when the window has room, like the strip and the keys. (#1155)
 - internal: the Desk's opening and closing is one phase machine in the page (`deskMotion.ts`); `DeskFrame`'s arrival check no longer writes from inside a derived value; the Folder picker's left edge is computed once. (#925)
