@@ -5358,7 +5358,11 @@ for (const side of SIDES) {
       const g = row.querySelector('button[title="Project settings"]')!.getBoundingClientRect();
       return { name: row.querySelector('.project-name')!.textContent, opacity: parseFloat(getComputedStyle(actions).opacity), gear: { left: g.left, top: g.top, width: g.width, height: g.height } };
     });
-    expect(state.opacity, `the gear shows when its row has focus: ${JSON.stringify(state)}`).toBeGreaterThan(0);
+    // The actions fade in (the row's opacity transition): read the page's own state until it has started.
+    await expect.poll(
+      () => page.evaluate(() => parseFloat(getComputedStyle((document.activeElement as HTMLElement).querySelector('.actions')!).opacity)),
+      { message: `the gear shows when its row has focus (first read ${state.opacity}): ${JSON.stringify(state)}` },
+    ).toBeGreaterThan(0);
     await page.keyboard.press('Enter');
     await settleDeskMotion(page);
     await expect(page.locator('[data-testid="desk-band-name"]'), `Enter opens the board: ${JSON.stringify(state)} ${JSON.stringify(await bandState1161(page))}`).toHaveText(state.name!);

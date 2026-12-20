@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Clicking a project on All Projects now opens its board; the gear on the row opens its settings, and shows when the row has keyboard focus. (#1161)
 - New Sheet in the Desk's header now has a visible outline. (#1164)
 - The chat's session list now shows when the chat is narrow. (#1162)
 
