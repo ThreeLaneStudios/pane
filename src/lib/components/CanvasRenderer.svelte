@@ -663,12 +663,7 @@
     border-radius: 12px;
   }
 
-  /* Note and task items */
-  .notes-list, .tasks-list {
-    max-height: 400px;
-    overflow-y: auto;
-  }
-
+  /* Note and task items. The hit lists have no scroll box of their own: the Desk frame body is the one scroll (#1148). */
   .note-item, .task-item {
     display: flex;
     align-items: center;
