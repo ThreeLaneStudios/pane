@@ -5325,7 +5325,11 @@ for (const side of SIDES) {
     await row.hover();
     const gear = row.locator('button[title="Project settings"]');
     const gearBox = await gear.boundingBox();
-    expect(await gear.evaluate((el) => parseFloat(getComputedStyle(el.closest('.actions')!).opacity)), `the gear is visible on a hovered row: box ${JSON.stringify(gearBox)}`).toBeGreaterThan(0);
+    // The actions fade in (the row's opacity transition): read the page's own state until it has started.
+    await expect.poll(
+      () => gear.evaluate((el) => parseFloat(getComputedStyle(el.closest('.actions')!).opacity)),
+      { message: `the gear is visible on a hovered row: box ${JSON.stringify(gearBox)}` },
+    ).toBeGreaterThan(0);
     await gear.click();
     await expect(page.locator('[data-testid="desk-band-name"]'), `the gear opens the settings: ${JSON.stringify(await bandState1161(page))}`).toHaveText('Extra project 0');
     await expect(page.locator('[data-testid="kanban-board"]'), 'the gear does not open the board').toHaveCount(0);
