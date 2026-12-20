@@ -69,4 +69,27 @@ describe('--z-above-chat (#916)', () => {
     expect(body, 'the rule is still there').not.toBeNull();
     expect(body!).not.toMatch(/z-index/);
   });
+
+  it('--z-desk-glide-divider (#925) is declared once, is below the chat panel, and only the glide divider rule uses it', () => {
+    const css = read('src/app.css');
+    const rootBody = ruleBody(css, ':root');
+    expect(rootBody, ':root in app.css').not.toBeNull();
+    const m = /--z-desk-glide-divider:\s*(\d+)\s*;/.exec(rootBody!);
+    expect(m, '--z-desk-glide-divider in :root of src/app.css').not.toBeNull();
+    const z = Number(m![1]);
+    expect(z).toBeGreaterThan(0);
+    expect(z).toBeLessThan(chatZ());
+    expect(css.match(/--z-desk-glide-divider\s*:/g)?.length ?? 0, 'declared once').toBe(1);
+    const body = ruleBody(css, ".app[data-desk-glide] > .chat-resize-handle");
+    expect(body, 'the glide divider rule').not.toBeNull();
+    const zs = [...body!.matchAll(/z-index:\s*([^;]+);/g)].map((x) => x[1].trim());
+    expect(zs).toEqual(['var(--z-desk-glide-divider)']);
+    // No other rule uses the token, and the Desk gains no z-index or pointer-events during the glide.
+    expect(css.match(/var\(--z-desk-glide-divider\)/g)?.length ?? 0, 'used once').toBe(1);
+    for (const sel of ['.app[data-desk-glide] > .main-content', ".app[data-chat-side='right'][data-desk-glide] > .main-content"]) {
+      const b = ruleBody(css, sel);
+      expect(b, sel).not.toBeNull();
+      expect(b!, `${sel} has no z-index or pointer-events`).not.toMatch(/z-index|pointer-events/);
+    }
+  });
 });
