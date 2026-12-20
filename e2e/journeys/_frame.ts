@@ -673,14 +673,30 @@ const FRAME_ANIMATIONS_LIST_EXPR = `(() => document.getAnimations()
   }))()`;
 
 /**
+ * True when `waitForFunction` rejected because its bound ran out, and not for another reason.
+ * Two backends reject differently, both read from the package: the Tauri socket plugin throws
+ * `waitForFunction timeout: <expr>` in the webview (the client wraps it as `TauriPage command
+ * 'wait_for_function' failed: ...`), and the Playwright browser backend throws a `TimeoutError`.
+ */
+export function isWaitTimeout(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  return e.name === 'TimeoutError' || e.message.includes('waitForFunction timeout');
+}
+
+/**
  * Waits until the page has no running finite animation, so the measuring passes below read a
  * still page. The wait is the plugin's own `waitForFunction`; this file writes no timer. A
- * timeout throws, naming the step and the animations, and no frame is derived.
+ * timeout throws, naming the step and the animations (any other failure says so, without the listing), and no frame is derived.
  */
 async function waitForPageAnimations(tauriPage: TauriPage, stepName: string): Promise<void> {
   try {
     await tauriPage.waitForFunction(FRAME_ANIMATIONS_SETTLED_EXPR, FRAME_ANIMATION_WAIT_MS);
-  } catch {
+  } catch (e) {
+    if (!isWaitTimeout(e)) {
+      throw new Error(
+        `journey step "${stepName}": waiting for the page's animations failed: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
     let names = 'unknown (the page could not be asked)';
     try {
       const list = await tauriPage.evaluate<string[]>(FRAME_ANIMATIONS_LIST_EXPR);
