@@ -4041,6 +4041,18 @@ async function release925(page: Pg) {
   });
 }
 
+/** What the chat is doing at this moment, for a message that must decide between two readings of an engine (#925 B5). */
+async function chatMotion925(page: Pg) {
+  return page.evaluate(() => {
+    const chat = document.querySelector('.app > .chat-panel') as HTMLElement;
+    const anims = chat.getAnimations().map((a) => {
+      const t = a.effect!.getComputedTiming();
+      return { name: (a as any).animationName ?? (a as any).transitionProperty, kind: a.constructor.name, playState: a.playState, currentTime: a.currentTime as number | null, duration: t.duration as number };
+    });
+    return { anims, boxWidth: chat.getBoundingClientRect().width, inlineWidth: chat.style.width, glide: (document.querySelector('.app') as HTMLElement).dataset.deskGlide ?? null };
+  });
+}
+
 type Snap925 = Awaited<ReturnType<typeof snap925>>;
 async function snap925(page: Pg) {
   return page.evaluate(() => {
@@ -4342,11 +4354,16 @@ for (const side of SIDES) {
       await page.mouse.move(d.x + d.width / 2, d.y + d.height / 2);
       await page.mouse.down();
       await expect(page.locator('.app')).not.toHaveAttribute('data-desk-glide', /.+/);
-      // The first step of the drag changes the width asked for, so the engine drops the transition and the chat is where the drag says at once.
+      const afterDown = await chatMotion925(page);
+      console.log(`[925 B5 ${side}] after the press: ${JSON.stringify(afterDown)}`);
+      // The first step of the drag changes the width asked for, so the chat is where the drag says at once and no width transition is left.
       await page.mouse.move(d.x + d.width / 2 + 20, d.y + d.height / 2);
-      const left = (await snap925(page)).chatAnims.filter((a) => a.name === 'width');
-      expect(left, `the chat's transition stopped: ${JSON.stringify(left)}`).toEqual([]);
-      expect((await shell925(page)).chat!.width, 'the chat is where the drag put it, at once').toBeCloseTo(settledWidth + 20, 0);
+      const afterMove = await chatMotion925(page);
+      console.log(`[925 B5 ${side}] after the first drag step: ${JSON.stringify(afterMove)}`);
+      const report = `after the press ${JSON.stringify(afterDown)}; after the first step ${JSON.stringify(afterMove)}; expected width ${settledWidth + 20}`;
+      // Soft: the width check below still runs and reports when this one fails.
+      expect.soft(afterMove.anims.filter((a) => a.name === 'width'), `the chat's transition stopped: ${report}`).toEqual([]);
+      expect(afterMove.boxWidth, `the chat is where the drag put it, at once (box ${afterMove.boxWidth}, inline ${afterMove.inlineWidth}, expected ${settledWidth + 20}): ${report}`).toBeCloseTo(settledWidth + 20, 0);
       await page.mouse.up();
     } else {
       // On the right the divider is under the gliding chat (the chat holds the window's edge, B14), so the divider's key is the gesture.
