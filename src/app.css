@@ -57,6 +57,11 @@
   --chat-max-width: 900px;
   --chat-default-width: 420px;                    /* a new install and the divider's double-click */
   --desk-min-width: 400px;                        /* the Desk frame: a note's title row and pills (measured 396), the band, the tab row */
+  /* #1154: a note's title row. The title keeps at least --note-title-min-width; below that the pills wrap under it. */
+  --note-title-min-width: 160px;
+  --note-title-row-height: 48px;                  /* one line (the row's height before the wrap) */
+  --note-title-row-gap: 6px;                      /* between the title line and the pills line; the pills' own gap */
+  --note-title-wrap-pad: 6px;                     /* above and below the row's lines (inside the row's one-line height) */
   --chat-strip-width: 36px;                       /* the folded chat's strip */
   --divider-width: 4px;                           /* the divider's hit area; the line in it is 1px */
   --divider-key-step: 16px;                       /* one arrow key on the divider */

@@ -2968,20 +2968,25 @@
   .sh-paused__sub { font-size: 12.5px; color: var(--fg-4); }
   .sh-paused__sp { flex: 1; }
 
+  /* #1154: one line while the title keeps --note-title-min-width; when it would get less, the pills
+     wrap onto their own line under it (right-aligned as before) and the row grows. */
   .title-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    padding: 0 32px;
-    height: 48px;
+    align-content: center;
+    padding: var(--note-title-wrap-pad) 32px;
+    min-height: var(--note-title-row-height);
     min-width: 0;
     overflow: hidden;
     border-bottom: 1px solid rgba(255,255,255,0.06);
     flex-shrink: 0;
     gap: 12px;
+    row-gap: var(--note-title-row-gap);
   }
 
   .title-input {
-    flex: 1;
+    flex: 1 1 var(--note-title-min-width);
     font-size: 22px;
     font-weight: 600;
     color: #fff;
@@ -3005,6 +3010,7 @@
     gap: 6px;
     align-items: center;
     flex-shrink: 0;
+    margin-left: auto;
   }
 
   .pill-wrapper {
