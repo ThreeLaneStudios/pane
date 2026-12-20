@@ -206,7 +206,15 @@
   let collisionMultiChecklist = $state('');
   let collisionMultiSel: string | null = $state(null);
 
-  function openMoreMenu() { moreMenuOpen = !moreMenuOpen; }
+  // #1152: the More menu is a fixed pop-up placed by the one clamp (`fitMenuToWindow`), right-aligned
+  // under its button: the anchor is the button's rect at open, the menu's own width is bound once drawn.
+  let moreMenuAnchor = $state<{ right: number; top: number } | null>(null);
+  let moreMenuWidth = $state(0);
+  function openMoreMenu(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    moreMenuAnchor = { right: r.right, top: r.bottom };
+    moreMenuOpen = !moreMenuOpen;
+  }
 
   function openApplyPicker() {
     moreMenuOpen = false;
@@ -2503,8 +2511,13 @@
             <circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/>
           </svg>
         </button>
-        {#if moreMenuOpen}
-          <div class="tpl-menu" role="menu">
+        {#if moreMenuOpen && moreMenuAnchor}
+          <div
+            class="tpl-menu"
+            role="menu"
+            bind:offsetWidth={moreMenuWidth}
+            use:fitMenuToWindow={{ x: moreMenuAnchor.right - moreMenuWidth, y: moreMenuAnchor.top }}
+          >
             {#if isNarrow}
               <!-- Formatting group: collapsed toolbar items (only at narrow width) -->
               <div class="tpl-menu__label">Formatting</div>
@@ -3917,10 +3930,11 @@
 
   /* dropdown menu */
   .tpl-menu {
-    position: absolute;
+    /* #1152: fixed, placed by fitMenuToWindow (left and top from the button's rect at open); a menu
+       taller than the window is capped by the clamp and scrolls inside itself. */
+    position: fixed;
+    overflow-y: auto;
     z-index: var(--z-above-chat); /* #916: above the chat panel */
-    top: 38px;
-    right: 0;
     min-width: 232px;
     padding: 5px;
     background: #2C2C30;
