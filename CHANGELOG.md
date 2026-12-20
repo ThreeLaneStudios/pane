@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.105] - 2026-12-20
+
 - Search results now scroll as one page, with no scroll box inside the Desk. (#1148)
 - A project, folder, or search name that is cut with an ellipsis in the Desk's header now shows its full text when you hover it. (#1151)
 - A note's status, priority, and `[[` menus, and its More menu, now stay inside the window; a tall More menu scrolls, and it closes when the note scrolls or the window resizes. (#1152)
