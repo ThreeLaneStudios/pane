@@ -2707,6 +2707,67 @@ test('#1139 each page\'s own header is gone, not drawn twice: the title and the 
   await expect(page.locator('[data-testid="desk-band-sub"]')).toHaveText('plan');
 });
 
+/**
+ * #1151: a name the band cuts shows its full text on hover, only while it is cut. The tooltip is the
+ * browser's own (`title`), which Playwright cannot see, so the assertion is the attribute, and "cut" is
+ * measured the way the band's own tests do (scrollWidth over clientWidth by more than 1).
+ */
+async function cutAndTitle(page: Pg, testId: string) {
+  return page.locator(`[data-testid="${testId}"]`).evaluate((el) => ({
+    cut: el.scrollWidth > el.clientWidth + 1,
+    title: el.getAttribute('title'),
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+}
+
+test('#1151 a cut project name shows its full name as a tooltip, and a name that fits shows none (the attribute is the tooltip)', async ({ page }) => {
+  await openMenuBoard(page, { width: 900, height: 800 }, { projectName: GEAR_LONG_NAME });
+  await openChatPanel(page);
+  await expect.poll(async () => (await cutAndTitle(page, 'desk-band-name')).cut, { message: 'the 60-character name is cut at 900 with the chat' }).toBe(true);
+  const cut = await cutAndTitle(page, 'desk-band-name');
+  expect(cut.title, `cut name carries its full text as the title (${JSON.stringify(cut)})`).toBe(GEAR_LONG_NAME);
+  await page.setViewportSize({ width: 1400, height: 800 });
+  await expect.poll(async () => (await cutAndTitle(page, 'desk-band-name')).cut, { message: 'the name fits at 1400' }).toBe(false);
+  const fits = await cutAndTitle(page, 'desk-band-name');
+  expect(fits.title, `a name that fits has no title (${JSON.stringify(fits)})`).toBeNull();
+});
+
+test('#1151 a short name at 900 with the chat has no tooltip', async ({ page }) => {
+  await openMenuBoard(page, { width: 900, height: 800 }, { projectName: 'Website' });
+  await openChatPanel(page);
+  const m = await cutAndTitle(page, 'desk-band-name');
+  expect(m.cut, `a short name is not cut (${JSON.stringify(m)})`).toBe(false);
+  expect(m.title, `and has no title (${JSON.stringify(m)})`).toBeNull();
+});
+
+test('#1151 a cut folder name on a note and a cut search query each show their full text', async ({ page }) => {
+  const longFolder = 'Quarterly planning and launch review folder for the whole team'.padEnd(62, 'y');
+  const longQuery = 'the long search query that cannot fit beside the page title when the chat is open'.padEnd(84, 'q');
+  await openDeskPages(page, 900, 800);
+  await openChatPanel(page);
+  await goToDeskPage(page, 'note');
+  await deskPageUp(page, 'note');
+  await page.evaluate(async (name) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    app.projects.update((list: any[]) => list.map((p) => (p.id === 'fld_1' ? { ...p, name } : p)));
+  }, longFolder);
+  await expect(page.locator('[data-testid="desk-band-folder"]')).toHaveText(longFolder);
+  const folder = await cutAndTitle(page, 'desk-band-folder');
+  expect(folder.cut, `the long folder name is cut (${JSON.stringify(folder)})`).toBe(true);
+  expect(folder.title, `and carries its full text (${JSON.stringify(folder)})`).toBe(longFolder);
+  await page.evaluate(async (query) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    canvas.canvasState.set({ view: 'search_results', data: {}, context: { searchQuery: query } });
+  }, longQuery);
+  await expect(page.locator('[data-testid="desk-band-sub"]')).toHaveText(longQuery);
+  const sub = await cutAndTitle(page, 'desk-band-sub');
+  expect(sub.cut, `the long query is cut (${JSON.stringify(sub)})`).toBe(true);
+  expect(sub.title, `and carries its full text (${JSON.stringify(sub)})`).toBe(longQuery);
+});
+
 test('#1139 each page opens at the top of the Desk, under its band, after the page before was scrolled down', async ({ page }) => {
   await openDeskPages(page, 1200, 420);
   const scrollDown = async (label: string) => {
