@@ -1661,7 +1661,7 @@ function deskRows(projectName: string) {
 async function openDeskNote(
   page: import('@playwright/test').Page,
   size: { width: number; height: number },
-  opts: { projectName?: string; chatWidth?: number; noteType?: string } = {},
+  opts: { projectName?: string; chatWidth?: number; noteType?: string; body?: string } = {},
 ) {
   const rows = deskRows(opts.projectName ?? 'Website Redesign');
   if (opts.chatWidth) {
@@ -1679,7 +1679,7 @@ async function openDeskNote(
       tags: [], created_at: stamp, updated_at: stamp,
     };
     w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
-      if (cmd === 'get_note' && args?.noteId === data.noteId) return { meta, content: 'Body text' };
+      if (cmd === 'get_note' && args?.noteId === data.noteId) return { meta, content: data.body };
       if (cmd === 'get_folders') return data.folders;
       if (cmd === 'get_project_notes_for_kanban') return [];
       return inner(cmd, args);
@@ -1689,7 +1689,7 @@ async function openDeskNote(
     app.chatSidebarOpen.set(true);
     const nav = await load('/src/lib/services/navigation.ts');
     await nav.navigateTo({ view: 'note_editor', projectId: data.projectId, noteId: data.noteId });
-  }, { projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID, folders: rows.folders, noteType: opts.noteType ?? null });
+  }, { projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID, folders: rows.folders, noteType: opts.noteType ?? null, body: opts.body ?? 'Body text' });
   await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   const chat = page.locator('.app > .chat-panel');
   await expect(chat).toBeVisible();
@@ -3847,6 +3847,66 @@ for (const side of SIDES) {
       return { box: [r.left, r.top, r.right, r.bottom].map(Math.round), reached: !!at && el.contains(at), inside: r.bottom <= innerHeight };
     });
     expect(last, `the last item can be reached once the menu is scrolled: ${JSON.stringify(last)}`).toMatchObject({ reached: true, inside: true });
+  });
+}
+
+/**
+ * #1152 (Kitteh's audit of 6ac2755, finding 1): the More menu is fixed, so it closes when the note's body
+ * scrolls or the window resizes (it would drift from its button), the way the pill menus do, and it does
+ * NOT close when its own list scrolls. Real wheel events: the pointer is moved over the box and the wheel
+ * turned, so the engine fires the `scroll` events itself.
+ */
+async function openLongNoteMore(page: Pg, side: Side925, height = 600) {
+  const body = Array.from({ length: 80 }, (_, i) => `<p>Line ${i}</p>`).join('');
+  await openDeskNote(page, { width: 900, height }, { chatWidth: 420, body });
+  await setChatSide(page, side);
+  await settleDeskMotion(page);
+  await frames2(page);
+  const container = page.locator('[data-testid="desk-note"] .editor-container');
+  const room = await container.evaluate((el) => ({ room: el.scrollHeight - el.clientHeight, top: el.scrollTop }));
+  expect(room.room, `the note is long enough to scroll: ${JSON.stringify(room)}`).toBeGreaterThan(100);
+  const menu = page.locator('[data-testid="desk-note"] .tpl-menu');
+  await page.locator('[data-testid="desk-note"] .tpl-more-btn').evaluate((el) => (el as HTMLElement).click());
+  await expect(menu).toBeVisible();
+  return { container, menu };
+}
+
+// The behaviour does not depend on the side (the menu is fixed and placed by the same clamp on both), but
+// both sides are run: the menu's box and the body's box differ by side, and so does what a wheel lands on.
+for (const side of SIDES) {
+  test(`#1152 the More menu closes when the note's body scrolls (chat ${side})`, async ({ page }) => {
+    const { container, menu } = await openLongNoteMore(page, side);
+    const mb = (await menu.boundingBox())!;
+    const cb = (await container.boundingBox())!;
+    // The wheel is turned over the text, clear of the menu: the engine fires the body's `scroll` event itself.
+    await page.mouse.move(cb.x + 40, cb.y + cb.height / 2);
+    await page.mouse.wheel(0, 200);
+    // The engine's wheel scroll can animate, so the body's scrollTop is polled, not read once.
+    await expect.poll(() => container.evaluate((el) => el.scrollTop), { message: `the wheel scrolled the note's body (menu box ${JSON.stringify(mb)}, container ${JSON.stringify(cb)})` }).toBeGreaterThan(0);
+    await expect(menu, `the menu is closed once the body scrolled to ${await container.evaluate((el) => el.scrollTop)}`).toHaveCount(0);
+  });
+
+  test(`#1152 the More menu stays open while its own list scrolls, and the last item comes into view (chat ${side})`, async ({ page }) => {
+    // A window short enough (400 high) that the 530-high list does not fit and must scroll inside itself.
+    const { menu } = await openLongNoteMore(page, side, 400);
+    const mb = (await menu.boundingBox())!;
+    const list = await menu.evaluate((el) => ({ room: el.scrollHeight - el.clientHeight, top: el.scrollTop }));
+    expect(list.room, `the list is taller than its box, so it scrolls: ${JSON.stringify(list)} in ${JSON.stringify(mb)}`).toBeGreaterThan(0);
+    // A real wheel over the menu: its `scroll` event has the menu itself as its target.
+    await page.mouse.move(mb.x + mb.width / 2, mb.y + mb.height / 2);
+    await page.mouse.wheel(0, 2000);
+    await expect.poll(() => menu.evaluate((el) => el.scrollTop), { message: `the wheel scrolled the menu's own list (room ${list.room})` }).toBeGreaterThan(0);
+    // The scroll is over when the last item is in view; the menu must still be there at that point.
+    const last = menu.locator('[role="menuitem"]').last();
+    await expect.poll(() => last.evaluate((el) => { const r = el.getBoundingClientRect(); const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!at && el.contains(at) && r.bottom <= innerHeight; }), { message: 'the last item is scrolled into view' }).toBe(true);
+    const inner = await menu.evaluate((el) => ({ top: el.scrollTop, room: el.scrollHeight - el.clientHeight }));
+    await expect(menu, `the menu stays open while its list scrolls (scrollTop ${inner.top} of ${inner.room})`).toBeVisible();
+  });
+
+  test(`#1152 the More menu closes when the window resizes (chat ${side})`, async ({ page }) => {
+    const { menu } = await openLongNoteMore(page, side);
+    await page.setViewportSize({ width: 900, height: 560 });
+    await expect(menu, 'the menu is closed after the window resized from 600 to 560 high').toHaveCount(0);
   });
 }
 
