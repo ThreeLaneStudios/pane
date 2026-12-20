@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { activeProject, activeNotebook, projects as projectsStore } from '$lib/stores/app';
+  import { projects as projectsStore } from '$lib/stores/app';
   import { invoke } from '@tauri-apps/api/core';
   import * as api from '$lib/api';
   import type { Project, CategoryWithColor } from '$lib/types';
   import { navigateTo } from '$lib/services/navigation';
+  import { goToBoard } from '$lib/stores/boardReturn';
   import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import { formatRelativeTime } from '$lib/utils/time';
   import {
@@ -176,13 +177,19 @@
     });
   }
 
+  // #1161: a row opens the project's board, as the left menu does. `goToBoard` is the one board opener
+  // (boardReturn.ts); `navigateTo` sets the active project. The gear is the way to the settings.
   function openProject(project: Project) {
-    $activeProject = project;
-    $activeNotebook = project.name;
-    navigateTo({
-      view: 'project_config',
-      projectId: project.id
-    });
+    goToBoard(project.id);
+  }
+
+  // The row is a tab stop. Enter or Space opens the board only when the row itself has focus, so a key on
+  // the star or the gear acts on that button alone (the rule the session switcher uses, home-views §42.8).
+  function onRowKeydown(event: KeyboardEvent, project: Project) {
+    if (event.target !== event.currentTarget) return;
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    openProject(project);
   }
 
   function handleNewProject() {
@@ -218,7 +225,7 @@
         <tbody>
           {#each projects as project (project.id)}
             {@const isPinned = project.is_favorite}
-            <tr onclick={() => openProject(project)}>
+            <tr tabindex="0" onclick={() => openProject(project)} onkeydown={(e) => onRowKeydown(e, project)}>
               <td class="cell-indicator">
                 <div class="category-indicator" style:background={getCategoryColor(project)}></div>
               </td>
@@ -359,8 +366,21 @@
     background: rgba(255, 255, 255, 0.03);
   }
 
-  tbody tr:hover .actions {
+  /* The star and the gear show on hover, on keyboard focus anywhere in the row, and always where there is no hover. */
+  tbody tr:hover .actions,
+  tbody tr:focus-within .actions {
     opacity: 1;
+  }
+
+  tbody tr:focus-visible {
+    outline: 2px solid var(--accent, #00e4e4);
+    outline-offset: -2px;
+  }
+
+  @media (hover: none) {
+    .actions {
+      opacity: 1;
+    }
   }
 
   td {

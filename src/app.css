@@ -62,6 +62,9 @@
   --note-title-row-height: 48px;                  /* one line (the row's height before the wrap) */
   --note-title-row-gap: 6px;                      /* between the title line and the pills line; the pills' own gap */
   --note-title-wrap-pad: 6px;                     /* above and below the row's lines (inside the row's one-line height) */
+  /* #1165: a note's one left edge. The title row, the toolbar, and the body start at --note-pad-x; the body is capped and not centred. */
+  --note-pad-x: 32px;                             /* the note's side padding */
+  --note-body-max-width: 720px;                   /* the body's reading cap */
   --chat-strip-width: 36px;                       /* the folded chat's strip */
   --divider-width: 4px;                           /* the divider's hit area; the line in it is 1px */
   --divider-key-step: 16px;                       /* one arrow key on the divider */
@@ -404,6 +407,41 @@ html {
   .app[data-desk-glide] > .chat-panel { transition: none; }
 }
 
+/* #1139: the one box every button in the Desk's header band shares. Same
+   height and padding for all four, so Board and New Note are the same size. */
+.desk-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 6px;
+  height: var(--desk-control-h);
+  padding: 0 var(--desk-btn-pad-x);
+  border-width: 1px;
+  border-style: solid;
+  border-color: transparent;
+  border-radius: var(--desk-btn-radius);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+/* The icon-only form: the same height, square. */
+.desk-btn--icon {
+  width: var(--desk-control-h);
+  padding: 0;
+  gap: 0;
+}
+
+.desk-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .btn--outline {
   background: transparent;
   color: var(--accent);
@@ -439,41 +477,6 @@ html {
   background: var(--accent-light);
   color: var(--accent);
   border-color: var(--accent-light-border);
-}
-
-/* #1139: the one box every button in the Desk's header band shares. Same
-   height and padding for all four, so Board and New Note are the same size. */
-.desk-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  gap: 6px;
-  height: var(--desk-control-h);
-  padding: 0 var(--desk-btn-pad-x);
-  border-width: 1px;
-  border-style: solid;
-  border-color: transparent;
-  border-radius: var(--desk-btn-radius);
-  font-family: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
-}
-
-/* The icon-only form: the same height, square. */
-.desk-btn--icon {
-  width: var(--desk-control-h);
-  padding: 0;
-  gap: 0;
-}
-
-.desk-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
 }
 
 /* #2339 PR 15b-alpha — Shared Sheets popover shell (`.sh-pop*`).

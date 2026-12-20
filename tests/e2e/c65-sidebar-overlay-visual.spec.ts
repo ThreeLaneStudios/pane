@@ -5090,3 +5090,365 @@ test('#925 B15 a routed checklist row opened from Home: the row is in view and n
   expect(boxes.frame!.scrollLeft, '.desk-frame was not scrolled sideways').toBe(0);
   expect(boxes.body!.scrollLeft, '.desk-frame__body was not scrolled sideways').toBe(0);
 });
+
+/**
+ * #1162 (part of #799): the session list shows at every chat width. The panel's group wrappers once
+ * shared the class `ss-group` with the trigger's "· Home" label, which the row hides from compaction
+ * level 1, so a narrow chat showed SESSIONS and the search box and no list. Real engine; the chat
+ * width comes from `pane-chat-width` (as `openDeskNote` sets it), the tokens are read from the page,
+ * and every box and level is in the message.
+ */
+const SS_ROWS_1162 = ['Plan the week', 'Review the launch'].map((title, i) => ({
+  id: i === 0 ? 'seeded-session' : `other-session-${i}`, project_id: 'workspace', title, origin: 'user',
+  agent_id: 'agent-0', crew_agent_ids: null, created_at: '2026-12-01T10:00:00Z', last_active_at: `2026-12-01T1${i}:00:00Z`,
+  hidden_at: null, is_active: true, has_messages: true,
+}));
+
+async function openSessionList1162(
+  page: Pg,
+  o: { win: { width: number; height: number }; chat: 'min' | 'default' | 'max'; side: Side925; title: string },
+) {
+  // The widths are the page's own tokens, read from a throwaway page first. The default is no saved width.
+  const probe = await page.context().newPage();
+  await probe.setViewportSize(o.win);
+  await setupHomeView(probe, { projects: MOCK_PROJECTS });
+  const pt = await tokens925(probe);
+  await probe.close();
+  const asked = o.chat === 'min' ? pt.chatMin : o.chat === 'max' ? pt.chatMax : undefined;
+  const chatBox = await openDeskNote(page, o.win, asked ? { chatWidth: asked } : {});
+  await setChatSide(page, o.side);
+  await settleDeskMotion(page);
+  await page.evaluate(async (rows) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: unknown) => (cmd === 'list_all_sessions' ? rows : inner(cmd, args));
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const groups = await load('/src/lib/stores/sessionGroups.ts');
+    await groups.refreshSessionGroups();
+  }, SS_ROWS_1162);
+  await seedOpenSession(page, { title: o.title, origin: 'user' });
+  await frames2(page);
+  const t = await tokens925(page);
+  const chat = (await shell925(page)).chat!;
+  await page.locator('[data-testid="ss-trigger"]').click();
+  await expect(page.locator('[data-testid="ss-panel"]')).toBeVisible();
+  return { chatWidth: chat.width, chatBox, tokens: t };
+}
+
+async function sessionListState1162(page: Pg) {
+  return page.evaluate(() => {
+    const r = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+    };
+    const panel = document.querySelector('[data-testid="ss-panel"]') as HTMLElement;
+    const head = panel.querySelector('.ss-group-head') as HTMLElement | null;
+    const group = panel.querySelector('[role="group"]') as HTMLElement | null;
+    const hb = head?.getBoundingClientRect();
+    const hit = hb ? document.elementFromPoint(hb.left + hb.width / 2, hb.top + hb.height / 2) : null;
+    return {
+      level: (document.querySelector('[data-testid="composer-row"]') as HTMLElement).dataset.compact ?? null,
+      groupDisplay: group ? getComputedStyle(group).display : null,
+      panel: r(panel), scroll: r(panel.querySelector('.ss-scroll')), head: r(head), row: r(panel.querySelector('.ss-row')),
+      headHit: !!head && !!hit && (hit === head || head.contains(hit)),
+      win: { width: window.innerWidth, height: window.innerHeight },
+    };
+  });
+}
+
+async function expectSessionListShown1162(page: Pg, label: string) {
+  const s = await sessionListState1162(page);
+  const msg = `${label}: data-compact ${s.level}, group display ${s.groupDisplay}, panel ${JSON.stringify(s.panel)}, scroll ${JSON.stringify(s.scroll)}, head ${JSON.stringify(s.head)}, row ${JSON.stringify(s.row)}`;
+  console.log(`#1162 measured: ${msg}`);
+  expect(s.groupDisplay, `a group is rendered: ${msg}`).not.toBe('none');
+  expect(s.scroll?.height ?? 0, `the list has a height: ${msg}`).toBeGreaterThan(0);
+  expect(s.head, `the Home group head has a box: ${msg}`).not.toBeNull();
+  expect(s.head!.width, `the Home head is not collapsed: ${msg}`).toBeGreaterThan(0);
+  expect(s.head!.left, `the head is inside the panel: ${msg}`).toBeGreaterThanOrEqual(s.panel!.left - EPS925);
+  expect(s.head!.right, `the head is inside the panel: ${msg}`).toBeLessThanOrEqual(s.panel!.right + EPS925);
+  expect(s.head!.top, `the head is inside the panel: ${msg}`).toBeGreaterThanOrEqual(s.panel!.top - EPS925);
+  expect(s.head!.bottom, `the head is inside the panel: ${msg}`).toBeLessThanOrEqual(s.panel!.bottom + EPS925);
+  expect(s.panel!.left, `the panel is inside the window: ${msg}`).toBeGreaterThanOrEqual(-EPS925);
+  expect(s.panel!.top, `the panel is inside the window: ${msg}`).toBeGreaterThanOrEqual(-EPS925);
+  expect(s.panel!.right, `the panel is inside the window: ${msg}`).toBeLessThanOrEqual(s.win.width + EPS925);
+  expect(s.panel!.bottom, `the panel is inside the window: ${msg}`).toBeLessThanOrEqual(s.win.height + EPS925);
+  expect(s.headHit, `a click at the head's centre lands on the head: ${msg}`).toBe(true);
+  expect(s.row?.width ?? 0, `a seeded row is rendered: ${msg}`).toBeGreaterThan(0);
+  expect(s.row!.top, `the row is inside the list: ${msg}`).toBeGreaterThanOrEqual(s.scroll!.top - EPS925);
+  expect(s.row!.bottom, `the row is inside the list: ${msg}`).toBeLessThanOrEqual(s.scroll!.bottom + EPS925);
+  await page.locator('[data-testid="ss-panel"] .ss-search').fill('zzzz-no-match');
+  const empty = page.locator('[data-testid="ss-panel"] .ss-empty');
+  await expect(empty, `"No sessions match" shows inside the panel: ${msg}`).toBeVisible();
+  await expect(empty).toContainText('No sessions match');
+  return s;
+}
+
+for (const side of SIDES) {
+  // `--chat-default-width` is 420 on this tree, so the scope's 420 and the default are one width.
+  for (const chat of ['min', 'default'] as const) {
+    test(`#1162 the session list shows with a long session name at chat ${chat} (chat ${side})`, async ({ page }) => {
+      const o = await openSessionList1162(page, { win: { width: 1440, height: 900 }, chat, side, title: LONG_TITLE });
+      await expectSessionListShown1162(page, `chat ${o.chatWidth} (${chat}, min ${o.tokens.chatMin}), side ${side}`);
+    });
+  }
+
+  test(`#1162 the session list shows in the shortest window (900 by 600) at the chat's minimum (chat ${side})`, async ({ page }) => {
+    const o = await openSessionList1162(page, { win: { width: 900, height: 600 }, chat: 'min', side, title: LONG_TITLE });
+    await expectSessionListShown1162(page, `900 by 600, chat ${o.chatWidth} (min ${o.tokens.chatMin}), side ${side}`);
+  });
+}
+
+test('#1162 control: the session list shows at level 0 (a short name, the chat at its maximum)', async ({ page }) => {
+  const o = await openSessionList1162(page, { win: { width: 1440, height: 900 }, chat: 'max', side: 'left', title: 'Plan' });
+  const s = await expectSessionListShown1162(page, `chat ${o.chatWidth}, short name`);
+  expect(s.level, 'the control row is at level 0').toBe('0');
+});
+
+/**
+ * #1164 (part of #799): New Sheet has a visible outline. `.btn--outline` sets the border colour, but
+ * the shared box `.desk-btn` was later in app.css with a transparent one at the same specificity, so
+ * only the hover rule (more specific) ever drew it. Read at rest, never on hover. The probe is a bare
+ * `.btn--outline` element, so the expected colour is the page's own.
+ */
+async function bandButtonStyle1164(page: Pg) {
+  return page.evaluate(() => {
+    const probe = document.createElement('button');
+    probe.className = 'btn--outline';
+    document.body.appendChild(probe);
+    const outline = getComputedStyle(probe).borderTopColor;
+    probe.remove();
+    const alpha = (c: string) => { const m = c.match(/rgba?\(([^)]*)\)/); if (!m) return NaN; const p = m[1].split(',').map((x) => parseFloat(x)); return p.length > 3 ? p[3] : 1; };
+    const one = (id: string) => {
+      const el = document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+      if (!el) return null;
+      const cs = getComputedStyle(el);
+      return { border: cs.borderTopColor, alpha: alpha(cs.borderTopColor), bg: cs.backgroundColor, bw: cs.borderTopWidth, width: el.getBoundingClientRect().width, height: el.getBoundingClientRect().height };
+    };
+    const app = getComputedStyle(document.querySelector('.app') as HTMLElement);
+    return {
+      outline, controlH: parseFloat(app.getPropertyValue('--desk-control-h')),
+      sheet: one('desk-band-new-sheet'), note: one('desk-band-new-note'), board: one('desk-band-board'),
+      settings: one('desk-band-settings'), caret: one('desk-band-caret'),
+    };
+  });
+}
+
+/** The same four boxes with every border colour forced transparent: the colour must not move a box. */
+async function bandWidthsWithoutColour1164(page: Pg) {
+  return page.evaluate(() => {
+    const ids = ['desk-band-new-sheet', 'desk-band-new-note', 'desk-band-board', 'desk-band-settings'];
+    const read = () => ids.map((id) => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect().width ?? null);
+    const withColour = read();
+    const style = document.createElement('style');
+    style.textContent = '[data-testid^="desk-band-"] { border-color: transparent !important; }';
+    document.head.appendChild(style);
+    const without = read();
+    style.remove();
+    return { withColour, without };
+  });
+}
+
+test('#1164 New Sheet wears the .btn--outline border at rest at every band step (full, icon, menu); the colour moves no box', async ({ page }) => {
+  await openMenuBoard(page, { width: 1600, height: 900 }, { projectName: 'Marketing Launch' });
+  const full = await narrowUntil(page, (x) => x.mode === 'full');
+  expect(full, 'the band has a full step').not.toBeNull();
+  const f = await bandButtonStyle1164(page);
+  const fm = `full: outline ${f.outline}, New Sheet border ${f.sheet?.border} bg ${f.sheet?.bg}, widths sheet ${f.sheet?.width} note ${f.note?.width} board ${f.board?.width} settings ${f.settings?.width}`;
+  console.log(`#1164 measured: ${fm}`);
+  expect(f.sheet!.alpha, `New Sheet's border is visible: ${fm}`).toBeGreaterThan(0);
+  expect(f.sheet!.border, `New Sheet's border is the .btn--outline colour: ${fm}`).toBe(f.outline);
+  expect(f.sheet!.bw, `the border is 1px as before: ${fm}`).toBe(f.note!.bw);
+  const flat = await bandWidthsWithoutColour1164(page);
+  expect(flat.withColour, `a border colour moves no box: ${JSON.stringify(flat)}`).toEqual(flat.without);
+
+  const icon = await narrowUntil(page, (x) => x.newSheetIcon && x.caret === null);
+  expect(icon, 'the band has an icon step').not.toBeNull();
+  const i = await bandButtonStyle1164(page);
+  const im = `icon: outline ${i.outline}, New Sheet border ${i.sheet?.border}, box ${i.sheet?.width} by ${i.sheet?.height}, --desk-control-h ${i.controlH}, widths sheet ${i.sheet?.width} note ${i.note?.width} board ${i.board?.width} settings ${i.settings?.width}`;
+  console.log(`#1164 measured: ${im}`);
+  expect(i.sheet!.alpha, `New Sheet's border is visible: ${im}`).toBeGreaterThan(0);
+  expect(i.sheet!.border, `New Sheet's border is the .btn--outline colour: ${im}`).toBe(i.outline);
+  expect(i.sheet!.width, `the icon box is still square: ${im}`).toBeCloseTo(i.controlH, 1);
+  expect(i.sheet!.height, `the icon box is still square: ${im}`).toBeCloseTo(i.controlH, 1);
+
+  const menu = await narrowUntil(page, (x) => x.mode === 'menu');
+  expect(menu, 'the band has a menu step').not.toBeNull();
+  const m = await bandButtonStyle1164(page);
+  const mm = `menu: New Sheet ${JSON.stringify(m.sheet)}, caret border ${m.caret?.border} alpha ${m.caret?.alpha}`;
+  console.log(`#1164 measured: ${mm}`);
+  expect(m.sheet, `New Sheet is not drawn in the menu step: ${mm}`).toBeNull();
+  expect(m.caret!.alpha, `the caret keeps a transparent border: ${mm}`).toBe(0);
+});
+
+/**
+ * #1161 (part of #799): a row on All Projects opens the project's board; the gear opens its settings,
+ * whose way out reads "All Projects"; a row is a tab stop and shows its star and gear on focus. Real
+ * engine, both chat sides. The project's own name is read from the band, the board by its own selector.
+ */
+async function bandState1161(page: Pg) {
+  return page.evaluate(() => {
+    const t = (id: string) => (document.querySelector(`[data-testid="${id}"]`)?.textContent ?? '').trim();
+    return {
+      name: t('desk-band-name'), title: t('desk-band-title'), board: t('desk-band-board'),
+      kanban: !!document.querySelector('[data-testid="kanban-board"]'),
+      settings: !!document.querySelector('.project-settings, [data-testid="project-settings"]'),
+      projects: !!document.querySelector('.all-projects-view'),
+    };
+  });
+}
+
+for (const side of SIDES) {
+  test(`#1161 a click on an All Projects row opens that project's board; the gear opens its settings and the way out reads "All Projects" (chat ${side})`, async ({ page }) => {
+    await openDeskPages(page, 1200, 800, { extraProjects: 3 });
+    await setChatSide(page, side);
+    await goToDeskPage(page, 'allProjects');
+    await deskPageUp(page, 'allProjects');
+    const row = page.locator('.all-projects-view tbody tr', { hasText: 'Extra project 0' });
+    await expect(row).toBeVisible();
+
+    // The row's name cell opens the board.
+    await row.locator('.project-name').click();
+    await settleDeskMotion(page);
+    await expect(page.locator('[data-testid="desk-band-name"]'), `the row opens the board: ${JSON.stringify(await bandState1161(page))}`).toHaveText('Extra project 0');
+    await expect(page.locator('[data-testid="kanban-board"]'), `the board is the page: ${JSON.stringify(await bandState1161(page))}`).toBeVisible();
+
+    // The band's Project settings, then Board, return to the board.
+    await page.locator('[data-testid="desk-band-settings"]').click();
+    await expect(page.locator('[data-testid="kanban-board"]')).toHaveCount(0);
+    await page.locator('[data-testid="desk-band-board"]').click();
+    await expect(page.locator('[data-testid="kanban-board"]'), `Board returns to the board: ${JSON.stringify(await bandState1161(page))}`).toBeVisible();
+
+    // The row's gear (shown by hovering the row) opens the settings; the way out reads "All Projects" and goes back.
+    await goToDeskPage(page, 'allProjects');
+    await deskPageUp(page, 'allProjects');
+    await row.hover();
+    const gear = row.locator('button[title="Project settings"]');
+    const gearBox = await gear.boundingBox();
+    // The actions fade in (the row's opacity transition): read the page's own state until it has started.
+    await expect.poll(
+      () => gear.evaluate((el) => parseFloat(getComputedStyle(el.closest('.actions')!).opacity)),
+      { message: `the gear is visible on a hovered row: box ${JSON.stringify(gearBox)}` },
+    ).toBeGreaterThan(0);
+    await gear.click();
+    await expect(page.locator('[data-testid="desk-band-name"]'), `the gear opens the settings: ${JSON.stringify(await bandState1161(page))}`).toHaveText('Extra project 0');
+    await expect(page.locator('[data-testid="kanban-board"]'), 'the gear does not open the board').toHaveCount(0);
+    const out = page.locator('[data-testid="desk-band-board"]');
+    await expect(out, `the way out reads "All Projects": ${JSON.stringify(await bandState1161(page))}`).toContainText('All Projects');
+    await out.click();
+    await deskPageUp(page, 'allProjects');
+  });
+
+  test(`#1161 a row is a tab stop: its star and gear show on focus, and Enter on the row opens the board (chat ${side})`, async ({ page }) => {
+    await openDeskPages(page, 1200, 800, { extraProjects: 3 });
+    await setChatSide(page, side);
+    await goToDeskPage(page, 'allProjects');
+    await deskPageUp(page, 'allProjects');
+    await expect(page.locator('.all-projects-view tbody tr').first()).toBeVisible();
+    await page.mouse.move(0, 0);
+    // Tab from the top of the page until a row has focus: the loop is bounded by the number of controls on the page.
+    let focusedRow = false;
+    const seen: string[] = [];
+    for (let i = 0; i < 40 && !focusedRow; i++) {
+      await page.keyboard.press('Tab');
+      const at = await page.evaluate(() => { const a = document.activeElement as HTMLElement | null; return { row: !!a?.matches('.all-projects-view tbody tr'), tag: a ? `${a.tagName}.${a.className}` : 'none' }; });
+      seen.push(at.tag);
+      focusedRow = at.row;
+    }
+    expect(focusedRow, `Tab reaches a row: ${seen.join(' > ')}`).toBe(true);
+    const state = await page.evaluate(() => {
+      const row = document.activeElement as HTMLElement;
+      const actions = row.querySelector('.actions') as HTMLElement;
+      const g = row.querySelector('button[title="Project settings"]')!.getBoundingClientRect();
+      return { name: row.querySelector('.project-name')!.textContent, opacity: parseFloat(getComputedStyle(actions).opacity), gear: { left: g.left, top: g.top, width: g.width, height: g.height } };
+    });
+    // The actions fade in (the row's opacity transition): read the page's own state until it has started.
+    await expect.poll(
+      () => page.evaluate(() => parseFloat(getComputedStyle((document.activeElement as HTMLElement).querySelector('.actions')!).opacity)),
+      { message: `the gear shows when its row has focus (first read ${state.opacity}): ${JSON.stringify(state)}` },
+    ).toBeGreaterThan(0);
+    await page.keyboard.press('Enter');
+    await settleDeskMotion(page);
+    await expect(page.locator('[data-testid="desk-band-name"]'), `Enter opens the board: ${JSON.stringify(state)} ${JSON.stringify(await bandState1161(page))}`).toHaveText(state.name!);
+    await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  });
+}
+
+/**
+ * #1165 (part of #799): a note's title, toolbar, and body start at one left edge at every Desk width.
+ * `.pane-editor` was centred in its container (`margin: 0 auto` under a 720 cap), so from a Desk wider
+ * than the cap plus the side padding the body sat right of the title by half the extra. Cosmetic
+ * default (Matt sees it after): the body is capped and left-aligned. Chat 420, windows picked so the
+ * Desk frame is about 700, 1000, and 1500 wide (the frame's measured width is in every message).
+ */
+const LONG_BODY_1165 = Array.from({ length: 12 }, (_, i) => `<p>Paragraph ${i}: ${'a line of words that goes on and on past any reading width '.repeat(6)}</p>`).join('');
+
+async function noteEdges1165(page: Pg) {
+  return page.evaluate(() => {
+    const L = (el: Element | null) => (el ? el.getBoundingClientRect().left : null);
+    const R = (el: Element | null) => (el ? el.getBoundingClientRect().right : null);
+    const note = document.querySelector('[data-testid="desk-note"]') as HTMLElement;
+    const root = getComputedStyle(document.querySelector('.app') as HTMLElement);
+    const container = note.querySelector('.editor-container') as HTMLElement;
+    const ccs = getComputedStyle(container);
+    const para = note.querySelector('.pane-editor p') as HTMLElement | null;
+    const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement;
+    return {
+      frame: frame.getBoundingClientRect().width,
+      title: L(note.querySelector('.title-input')),
+      pillsLeft: L(note.querySelector('.metadata-pills-inline')),
+      toolbar: L(note.querySelector('.editor-toolbar button')),
+      editor: L(note.querySelector('.pane-editor')),
+      editorRight: R(note.querySelector('.pane-editor')),
+      para: L(para), paraWidth: para ? para.getBoundingClientRect().width : null,
+      containerContentRight: container.getBoundingClientRect().right - parseFloat(ccs.paddingRight),
+      backlinks: L(note.querySelector('.backlinks-container')),
+      backlinksPad: (() => { const b = note.querySelector('.backlinks-container'); return b ? parseFloat(getComputedStyle(b).paddingLeft) : null; })(),
+      cap: parseFloat(root.getPropertyValue('--note-body-max-width')),
+      padX: parseFloat(root.getPropertyValue('--note-pad-x')),
+    };
+  });
+}
+
+for (const side of SIDES) {
+  for (const win of [1200, 1500, 2000]) {
+    test(`#1165 a note's title, toolbar, and body share one left edge in a Desk fitted by a ${win} window (chat ${side})`, async ({ page }) => {
+      await openDeskNote(page, { width: win, height: 900 }, { chatWidth: 420, body: LONG_BODY_1165 });
+      await setChatSide(page, side);
+      await settleDeskMotion(page);
+      await expect(page.locator('[data-testid="desk-note"] .pane-editor p').first()).toBeVisible();
+      await frames2(page);
+      const e = await noteEdges1165(page);
+      const msg = `window ${win}, Desk frame ${e.frame.toFixed(0)}, lefts: title ${e.title}, toolbar button ${e.toolbar}, .pane-editor ${e.editor}, paragraph ${e.para}, pills ${e.pillsLeft}, backlinks ${e.backlinks} (pad ${e.backlinksPad}); paragraph width ${e.paraWidth}, cap ${e.cap}, container content right ${e.containerContentRight}, .pane-editor right ${e.editorRight}, --note-pad-x ${e.padX}`;
+      console.log(`#1165 measured: ${msg}`);
+      expect(Number.isFinite(e.cap), `--note-body-max-width is a token: ${msg}`).toBe(true);
+      expect(Math.abs(e.toolbar! - e.title!), `the toolbar starts at the title's edge: ${msg}`).toBeLessThanOrEqual(EPS925);
+      expect(Math.abs(e.editor! - e.title!), `.pane-editor starts at the title's edge: ${msg}`).toBeLessThanOrEqual(EPS925);
+      expect(Math.abs(e.para! - e.title!), `the first paragraph starts at the title's edge: ${msg}`).toBeLessThanOrEqual(EPS925);
+      expect(Math.abs(e.backlinks! + e.backlinksPad! - e.title!), `the backlinks' text starts at the title's edge (container left + its side padding): ${msg}`).toBeLessThanOrEqual(EPS925);
+      expect(e.pillsLeft!, `the pills are not left of the title: ${msg}`).toBeGreaterThanOrEqual(e.title! - EPS925);
+      expect(e.paraWidth!, `the paragraph is at most the cap: ${msg}`).toBeLessThanOrEqual(e.cap + EPS925);
+      if (e.frame > e.cap + 2 * e.padX + 100) {
+        // A Desk wider than the cap: the body is left-aligned, with the spare room on its right.
+        expect(e.editorRight!, `the body is not centred: ${msg}`).toBeLessThan(e.containerContentRight - EPS925);
+      }
+    });
+  }
+}
+
+test('#1165 a sheet in a wide Desk: the grid runs full width from the note\'s left edge, as before; it is not moved (a pin that passes on main: it guards the sheet, it is not the red test)', async ({ page }) => {
+  await openDeskNote(page, { width: 2000, height: 900 }, { chatWidth: 420, noteType: 'sheet', body: '' });
+  await expect(page.locator('[data-testid="sheet-grid-wrap"]')).toBeVisible();
+  await frames2(page);
+  const e = await page.evaluate(() => {
+    const note = document.querySelector('[data-testid="desk-note"]') as HTMLElement;
+    const L = (el: Element | null) => (el ? el.getBoundingClientRect().left : null);
+    return { noteLeft: L(note), title: L(note.querySelector('.title-input')), grid: L(note.querySelector('[data-testid="sheet-grid-wrap"]')), gridCol: L(note.querySelector('.sh-gridcol')), frame: document.querySelector('[data-testid="desk-frame"]')!.getBoundingClientRect().width };
+  });
+  const msg = `Desk frame ${e.frame.toFixed(0)}, note left ${e.noteLeft}, title left ${e.title}, grid wrap left ${e.grid}, grid column left ${e.gridCol}`;
+  console.log(`#1165 measured (sheet): ${msg}`);
+  expect(e.title, `the sheet shows the title: ${msg}`).not.toBeNull();
+  // Measured on main: the grid starts at the note's own left edge, 32px left of the title (the sheet's header has no side padding
+  // of its own). Reported in the PR, not changed here (the scope says a sheet is left as it is).
+  expect(Math.abs(e.grid! - e.noteLeft!), `the grid starts at the note's left edge: ${msg}`).toBeLessThanOrEqual(EPS925);
+});
