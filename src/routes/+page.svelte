@@ -254,12 +254,14 @@
   // page that measures once, on mount, never sees a half-grown column; #919). While the glide runs app.css
   // takes the Desk out of the flow and insets it by the chat's final outer width: the chat, or its strip,
   // and the divider. Written as one custom property on `.app`; none of its numbers is typed here.
-  let deskInset = $derived.by(() => {
-    if ($canvasState.view === 'settings' || !chatTokens) return '0px';
-    return `${(chatLayout.folded ? chatTokens.strip : chatLayout.width) + chatTokens.divider}px`;
+  let deskInset = $derived.by((): number | null => {
+    if ($canvasState.view === 'settings' || !chatTokens) return null;
+    return (chatLayout.folded ? chatTokens.strip : chatLayout.width) + chatTokens.divider;
   });
   /** The inset the Desk had while a page was open: the leaving Desk keeps it. */
-  let lastInset = $state('0px');
+  let lastInset: number | null = $state(null);
+  /** The one place the unit is added; a null removes the property and app.css's default applies. */
+  const px = (n: number | null) => (n === null ? undefined : n + 'px');
   $effect.pre(() => {
     if (!isHome) lastInset = deskInset;
   });
@@ -787,7 +789,7 @@
     } catch {}
   }} />
 {/if}
-<div class="app" class:menu-pinned={$sidebarMenuOpen} data-chat-side={$chatSide} data-desk={deskPhase} data-desk-glide={deskGlide} style:--desk-glide-inset={deskGlide === 'out' ? lastInset : deskInset} bind:this={appEl} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
+<div class="app" class:menu-pinned={$sidebarMenuOpen} data-chat-side={$chatSide} data-desk={deskPhase} data-desk-glide={deskGlide} style:--desk-glide-inset={px(deskGlide === 'out' ? lastInset : deskInset)} bind:this={appEl} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
   <!-- Navigation sidebar: always the far left (#925, Matt's ruling of Dec 19). -->
   <Sidebar />
 

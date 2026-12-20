@@ -21,6 +21,7 @@ import {
   deriveStepFrame,
   withTouchedElementRecording,
   FRAME_ANIMATION_WAIT_MS,
+  isWaitTimeout,
   FRAME_ANIMATIONS_SETTLED_EXPR,
   type TouchedElement,
   type Rect,
@@ -400,10 +401,17 @@ describe('_frame.ts waits for the page\'s animations before measuring (#925 Q1)'
       expect(run([anim('finished', 220), anim('running', Infinity), anim('running', 820)])).toBe(false));
   });
 
+  // The plugin's own timeout shape, read from tauri-plugin-playwright 0.4.1 `server.rs`
+  // (`throw new Error('waitForFunction timeout: ' + expr)`) wrapped by the node client as
+  // `TauriPage command 'wait_for_function' failed: <error>` (`@srsholmes/tauri-playwright`
+  // `command()`). The old tests used a made-up `timed out`, which the plugin never sends.
+  const PLUGIN_TIMEOUT = () =>
+    new Error("TauriPage command 'wait_for_function' failed: waitForFunction timeout: document.getAnimations()");
+
   it('a wait that never settles rejects naming the step and the animations, and returns no frame', async () => {
     const page = fakeTauriPage(candidates, viewport, box);
     const touched = wireTouchedToPage(oneTouchedElement('.thing'), page);
-    (page.waitForFunction as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('timed out'));
+    (page.waitForFunction as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(PLUGIN_TIMEOUT());
     const base = (page.evaluate as unknown as (s: string) => Promise<unknown>).bind(page);
     (page as unknown as { evaluate: unknown }).evaluate = vi.fn(async (script: string) =>
       script.includes('getAnimations') ? ['desk-edge on DIV.desk-frame'] : base(script),
@@ -416,11 +424,35 @@ describe('_frame.ts waits for the page\'s animations before measuring (#925 Q1)'
   it('a wait that never settles still rejects when the listing itself fails', async () => {
     const page = fakeTauriPage(candidates, viewport, box);
     const touched = wireTouchedToPage(oneTouchedElement('.thing'), page);
-    (page.waitForFunction as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('timed out'));
+    (page.waitForFunction as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(PLUGIN_TIMEOUT());
     (page as unknown as { evaluate: unknown }).evaluate = vi.fn(async () => {
       throw new Error('webview gone');
     });
     await expect(deriveStepFrame(page, 's', touched)).rejects.toThrow(/journey step "s": the page still has a running animation/);
+  });
+
+  it('a wait that fails for another reason says so and does not blame an animation (#1157)', async () => {
+    const page = fakeTauriPage(candidates, viewport, box);
+    const touched = wireTouchedToPage(oneTouchedElement('.thing'), page);
+    (page.waitForFunction as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('webview gone'));
+    const evaluate = vi.fn(async () => ['desk-edge on DIV.desk-frame']);
+    (page as unknown as { evaluate: unknown }).evaluate = evaluate;
+    const err = await deriveStepFrame(page, 'open-the-desk', touched).then(
+      () => new Error('resolved'),
+      (e: Error) => e,
+    );
+    expect(err.message).toContain('journey step "open-the-desk": waiting for the page\'s animations failed: webview gone');
+    expect(err.message).not.toContain('still has a running animation');
+    expect(evaluate).not.toHaveBeenCalled();
+  });
+
+  it('isWaitTimeout reads the plugin timeout text and the Playwright TimeoutError name only', () => {
+    expect(isWaitTimeout(PLUGIN_TIMEOUT())).toBe(true);
+    const named = new Error('Timeout 10000ms exceeded.');
+    named.name = 'TimeoutError';
+    expect(isWaitTimeout(named)).toBe(true);
+    expect(isWaitTimeout(new Error('webview gone'))).toBe(false);
+    expect(isWaitTimeout('waitForFunction timeout: x')).toBe(false);
   });
 
   it('_frame.ts writes no timer, interval, timeout wait, or sleep of its own', () => {

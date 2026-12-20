@@ -206,7 +206,15 @@
   let collisionMultiChecklist = $state('');
   let collisionMultiSel: string | null = $state(null);
 
-  function openMoreMenu() { moreMenuOpen = !moreMenuOpen; }
+  // #1152: the More menu is a fixed pop-up placed by the one clamp (`fitMenuToWindow`), right-aligned
+  // under its button: the anchor is the button's rect at open, the menu's own width is bound once drawn.
+  let moreMenuAnchor = $state<{ right: number; top: number } | null>(null);
+  let moreMenuWidth = $state(0);
+  function openMoreMenu(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    moreMenuAnchor = { right: r.right, top: r.bottom };
+    moreMenuOpen = !moreMenuOpen;
+  }
 
   function openApplyPicker() {
     moreMenuOpen = false;
@@ -2125,11 +2133,15 @@
 
     // Close fixed-position pill dropdowns on scroll or resize so they don't
     // float detached from their anchor pill (#2205).
-    const handlePillClose = () => {
+    // The fixed More menu (#1152) closes the same way, except for a scroll whose target is inside the
+    // menu: the capture listener also sees the menu's own list scroll, and that must keep it open.
+    const handlePillClose = (e?: Event) => {
       editorStatusOpen = false;
       editorPriorityOpen = false;
       editorDueDateOpen = false;
       editorFolderOpen = false;
+      const inMenu = e?.type === 'scroll' && e.target instanceof Element && !!e.target.closest('.tpl-menu');
+      if (!inMenu) moreMenuOpen = false;
     };
     window.addEventListener('scroll', handlePillClose, true);
     window.addEventListener('resize', handlePillClose);
@@ -2323,7 +2335,7 @@
             {formatEditorStatus(noteMeta.task_status || 'cabinet')}
           </button>
           {#if editorStatusOpen && pillStatusAnchor}
-            <div class="pill-dropdown" style="top: {pillStatusAnchor.top}px; left: {pillStatusAnchor.left}px">
+            <div class="pill-dropdown" use:fitMenuToWindow={{ x: pillStatusAnchor.left, y: pillStatusAnchor.top }} style:top="{pillStatusAnchor.top}px" style:left="{pillStatusAnchor.left}px">
               {#each ['cabinet', 'todo', 'in_progress', 'review', 'done'] as s}
                 <button class="pill-dropdown-option" class:selected={noteMeta.task_status === s} onclick={() => updateEditorMeta('task_status', s)}>
                   {formatEditorStatus(s)}
@@ -2343,7 +2355,7 @@
             {(noteMeta.task_priority || 'medium').charAt(0).toUpperCase() + (noteMeta.task_priority || 'medium').slice(1)}
           </button>
           {#if editorPriorityOpen && pillPriorityAnchor}
-            <div class="pill-dropdown" style="top: {pillPriorityAnchor.top}px; left: {pillPriorityAnchor.left}px">
+            <div class="pill-dropdown" use:fitMenuToWindow={{ x: pillPriorityAnchor.left, y: pillPriorityAnchor.top }} style:top="{pillPriorityAnchor.top}px" style:left="{pillPriorityAnchor.left}px">
               {#each ['low', 'medium', 'high', 'urgent'] as p}
                 <button class="pill-dropdown-option" class:selected={noteMeta.task_priority === p} onclick={() => updateEditorMeta('task_priority', p)}>
                   {p.charAt(0).toUpperCase() + p.slice(1)}
@@ -2503,8 +2515,13 @@
             <circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/>
           </svg>
         </button>
-        {#if moreMenuOpen}
-          <div class="tpl-menu" role="menu">
+        {#if moreMenuOpen && moreMenuAnchor}
+          <div
+            class="tpl-menu"
+            role="menu"
+            bind:offsetWidth={moreMenuWidth}
+            use:fitMenuToWindow={{ x: moreMenuAnchor.right - moreMenuWidth, y: moreMenuAnchor.top }}
+          >
             {#if isNarrow}
               <!-- Formatting group: collapsed toolbar items (only at narrow width) -->
               <div class="tpl-menu__label">Formatting</div>
@@ -2955,20 +2972,25 @@
   .sh-paused__sub { font-size: 12.5px; color: var(--fg-4); }
   .sh-paused__sp { flex: 1; }
 
+  /* #1154: one line while the title keeps --note-title-min-width; when it would get less, the pills
+     wrap onto their own line under it (right-aligned as before) and the row grows. */
   .title-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    padding: 0 32px;
-    height: 48px;
+    align-content: center;
+    padding: var(--note-title-wrap-pad) 32px;
+    min-height: var(--note-title-row-height);
     min-width: 0;
     overflow: hidden;
     border-bottom: 1px solid rgba(255,255,255,0.06);
     flex-shrink: 0;
     gap: 12px;
+    row-gap: var(--note-title-row-gap);
   }
 
   .title-input {
-    flex: 1;
+    flex: 1 1 var(--note-title-min-width);
     font-size: 22px;
     font-weight: 600;
     color: #fff;
@@ -2992,6 +3014,7 @@
     gap: 6px;
     align-items: center;
     flex-shrink: 0;
+    margin-left: auto;
   }
 
   .pill-wrapper {
@@ -3917,10 +3940,11 @@
 
   /* dropdown menu */
   .tpl-menu {
-    position: absolute;
+    /* #1152: fixed, placed by fitMenuToWindow (left and top from the button's rect at open); a menu
+       taller than the window is capped by the clamp and scrolls inside itself. */
+    position: fixed;
+    overflow-y: auto;
     z-index: var(--z-above-chat); /* #916: above the chat panel */
-    top: 38px;
-    right: 0;
     min-width: 232px;
     padding: 5px;
     background: #2C2C30;

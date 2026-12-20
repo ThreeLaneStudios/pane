@@ -42,6 +42,7 @@
   import type { CategoryWithColor } from '$lib/types';
   import { ENTITY_CATEGORY, subscribeDataChanged } from '$lib/refreshEvent';
   import { resolveBandLayout, type BandBoxes, type BandLayout } from '$lib/utils/newSheetButtonLayout';
+  import { titleWhenCut } from '$lib/utils/titleWhenCut';
 
   const PAGE_TITLES: Record<string, string> = {
     project_list: 'All Projects',
@@ -215,10 +216,10 @@
 <header class="desk-band" data-testid="desk-band" bind:this={bandEl}>
   <div class="desk-band__left">
     {#if pageTitle}
-      <h2 class="desk-band__name" data-testid="desk-band-title">{pageTitle}</h2>
+      <h2 class="desk-band__name" data-testid="desk-band-title" use:titleWhenCut={pageTitle}>{pageTitle}</h2>
       {#if pageSub}
         <span class="desk-band__sep" aria-hidden="true">/</span>
-        <span class="desk-band__folder" data-testid="desk-band-sub">{pageSub}</span>
+        <span class="desk-band__folder" data-testid="desk-band-sub" use:titleWhenCut={pageSub}>{pageSub}</span>
       {/if}
     {:else if namedProjectId}
       <!-- #1121: where the back arrow was. A dot in the project's category colour,
@@ -233,10 +234,10 @@
         aria-label={categoryDotShown ? categoryLabel : undefined}
         title={categoryDotShown ? categoryLabel : undefined}
       ></span>
-      <h2 class="desk-band__name" data-testid="desk-band-name">{projectName}</h2>
+      <h2 class="desk-band__name" data-testid="desk-band-name" use:titleWhenCut={projectName}>{projectName}</h2>
       {#if folderName}
         <span class="desk-band__sep" aria-hidden="true">/</span>
-        <span class="desk-band__folder" data-testid="desk-band-folder">{folderName}</span>
+        <span class="desk-band__folder" data-testid="desk-band-folder" use:titleWhenCut={folderName}>{folderName}</span>
       {/if}
     {/if}
   </div>

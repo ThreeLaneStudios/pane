@@ -1661,7 +1661,7 @@ function deskRows(projectName: string) {
 async function openDeskNote(
   page: import('@playwright/test').Page,
   size: { width: number; height: number },
-  opts: { projectName?: string; chatWidth?: number; noteType?: string } = {},
+  opts: { projectName?: string; chatWidth?: number; noteType?: string; body?: string } = {},
 ) {
   const rows = deskRows(opts.projectName ?? 'Website Redesign');
   if (opts.chatWidth) {
@@ -1679,7 +1679,7 @@ async function openDeskNote(
       tags: [], created_at: stamp, updated_at: stamp,
     };
     w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
-      if (cmd === 'get_note' && args?.noteId === data.noteId) return { meta, content: 'Body text' };
+      if (cmd === 'get_note' && args?.noteId === data.noteId) return { meta, content: data.body };
       if (cmd === 'get_folders') return data.folders;
       if (cmd === 'get_project_notes_for_kanban') return [];
       return inner(cmd, args);
@@ -1689,7 +1689,7 @@ async function openDeskNote(
     app.chatSidebarOpen.set(true);
     const nav = await load('/src/lib/services/navigation.ts');
     await nav.navigateTo({ view: 'note_editor', projectId: data.projectId, noteId: data.noteId });
-  }, { projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID, folders: rows.folders, noteType: opts.noteType ?? null });
+  }, { projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID, folders: rows.folders, noteType: opts.noteType ?? null, body: opts.body ?? 'Body text' });
   await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
   const chat = page.locator('.app > .chat-panel');
   await expect(chat).toBeVisible();
@@ -2707,6 +2707,67 @@ test('#1139 each page\'s own header is gone, not drawn twice: the title and the 
   await expect(page.locator('[data-testid="desk-band-sub"]')).toHaveText('plan');
 });
 
+/**
+ * #1151: a name the band cuts shows its full text on hover, only while it is cut. The tooltip is the
+ * browser's own (`title`), which Playwright cannot see, so the assertion is the attribute, and "cut" is
+ * measured the way the band's own tests do (scrollWidth over clientWidth by more than 1).
+ */
+async function cutAndTitle(page: Pg, testId: string) {
+  return page.locator(`[data-testid="${testId}"]`).evaluate((el) => ({
+    cut: el.scrollWidth > el.clientWidth + 1,
+    title: el.getAttribute('title'),
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+}
+
+test('#1151 a cut project name shows its full name as a tooltip, and a name that fits shows none (the attribute is the tooltip)', async ({ page }) => {
+  await openMenuBoard(page, { width: 900, height: 800 }, { projectName: GEAR_LONG_NAME });
+  await openChatPanel(page);
+  await expect.poll(async () => (await cutAndTitle(page, 'desk-band-name')).cut, { message: 'the 60-character name is cut at 900 with the chat' }).toBe(true);
+  const cut = await cutAndTitle(page, 'desk-band-name');
+  expect(cut.title, `cut name carries its full text as the title (${JSON.stringify(cut)})`).toBe(GEAR_LONG_NAME);
+  await page.setViewportSize({ width: 1400, height: 800 });
+  await expect.poll(async () => (await cutAndTitle(page, 'desk-band-name')).cut, { message: 'the name fits at 1400' }).toBe(false);
+  const fits = await cutAndTitle(page, 'desk-band-name');
+  expect(fits.title, `a name that fits has no title (${JSON.stringify(fits)})`).toBeNull();
+});
+
+test('#1151 a short name at 900 with the chat has no tooltip', async ({ page }) => {
+  await openMenuBoard(page, { width: 900, height: 800 }, { projectName: 'Website' });
+  await openChatPanel(page);
+  const m = await cutAndTitle(page, 'desk-band-name');
+  expect(m.cut, `a short name is not cut (${JSON.stringify(m)})`).toBe(false);
+  expect(m.title, `and has no title (${JSON.stringify(m)})`).toBeNull();
+});
+
+test('#1151 a cut folder name on a note and a cut search query each show their full text', async ({ page }) => {
+  const longFolder = 'Quarterly planning and launch review folder for the whole team'.padEnd(62, 'y');
+  const longQuery = 'the long search query that cannot fit beside the page title when the chat is open'.padEnd(84, 'q');
+  await openDeskPages(page, 900, 800);
+  await openChatPanel(page);
+  await goToDeskPage(page, 'note');
+  await deskPageUp(page, 'note');
+  await page.evaluate(async (name) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    app.projects.update((list: any[]) => list.map((p) => (p.id === 'fld_1' ? { ...p, name } : p)));
+  }, longFolder);
+  await expect(page.locator('[data-testid="desk-band-folder"]')).toHaveText(longFolder);
+  const folder = await cutAndTitle(page, 'desk-band-folder');
+  expect(folder.cut, `the long folder name is cut (${JSON.stringify(folder)})`).toBe(true);
+  expect(folder.title, `and carries its full text (${JSON.stringify(folder)})`).toBe(longFolder);
+  await page.evaluate(async (query) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    canvas.canvasState.set({ view: 'search_results', data: {}, context: { searchQuery: query } });
+  }, longQuery);
+  await expect(page.locator('[data-testid="desk-band-sub"]')).toHaveText(longQuery);
+  const sub = await cutAndTitle(page, 'desk-band-sub');
+  expect(sub.cut, `the long query is cut (${JSON.stringify(sub)})`).toBe(true);
+  expect(sub.title, `and carries its full text (${JSON.stringify(sub)})`).toBe(longQuery);
+});
+
 test('#1139 each page opens at the top of the Desk, under its band, after the page before was scrolled down', async ({ page }) => {
   await openDeskPages(page, 1200, 420);
   const scrollDown = async (label: string) => {
@@ -2821,18 +2882,30 @@ test('#1144 Trash with many rows: the list scrolls inside itself, not the frame'
   expect(insideFrame(last, frame), 'the last row is inside the frame once the list is scrolled').toBe(true);
 });
 
-test('#1144 search results with many hits: the hit list scrolls inside itself and the frame body scrolls to its end, so the last hit can be reached', async ({ page }) => {
+test('#1148 search results with many hits: the frame body is the one scroll, the hit list has no box of its own, and the last hit can be reached', async ({ page }) => {
   await openDeskPages(page, 1200, 420);
   await goToDeskPage(page, 'search');
   await deskPageUp(page, 'search');
   await expect(page.locator('.note-item').first()).toBeVisible();
   const list = page.locator('.notes-list');
-  expect(await list.evaluate((el) => el.scrollHeight - el.clientHeight), 'the hit list has room to scroll').toBeGreaterThan(40);
-  await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
-  await page.locator('[data-testid="desk-frame-body"]').evaluate((el) => { el.scrollTop = el.scrollHeight; });
-  const last = await page.locator('.note-item').last().boundingBox();
+  const body = page.locator('[data-testid="desk-frame-body"]');
+  const listRoom = await list.evaluate((el) => el.scrollHeight - el.clientHeight);
+  const listOverflow = await list.evaluate((el) => getComputedStyle(el).overflowY);
+  expect(listRoom, `the hit list has no scroll of its own (room ${listRoom}, overflow-y ${listOverflow})`).toBe(0);
+  expect(listOverflow, 'the hit list has no overflow rule').toBe('visible');
+  const bodyRoom = await body.evaluate((el) => el.scrollHeight - el.clientHeight);
+  expect(bodyRoom, `the frame body has room to scroll (room ${bodyRoom})`).toBeGreaterThan(40);
+  await body.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const lastHit = page.locator('.note-item').last();
+  const last = await lastHit.boundingBox();
   const frame = await page.locator('[data-testid="desk-frame"]').boundingBox();
-  expect(insideFrame(last, frame), 'the last hit is inside the frame once both are scrolled').toBe(true);
+  expect(insideFrame(last, frame), `the last hit is inside the frame once the body is scrolled (hit ${JSON.stringify(last)}, frame ${JSON.stringify(frame)})`).toBe(true);
+  const hit = await lastHit.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !!at && (at === el || el.contains(at));
+  });
+  expect(hit, 'the point at the last hit\'s centre lands on that hit').toBe(true);
 });
 
 test('#1139 at 1200 by 800 with the chat docked at its default: New Sheet and New Note keep their words (no icon, no caret) and Project settings keeps its words', async ({ page }) => {
@@ -3316,7 +3389,11 @@ async function pointerOnDivider(page: Pg) {
   return y;
 }
 
-/** The note's title row and its pills, measured in the page: what must hold at any Desk width. */
+/**
+ * The note's title row and its pills, measured in the page: what must hold at any Desk width. The title
+ * keeps at least `--note-title-min-width` (read from the page), and the pills, which drop to their own
+ * line under it when it would get less, are whole, inside the row, and never over the title's box.
+ */
 async function notePillProblems(page: Pg) {
   return page.locator('[data-testid="desk-note"] .title-row').evaluate((row) => {
     const problems: string[] = [];
@@ -3332,12 +3409,16 @@ async function notePillProblems(page: Pg) {
     const pills = Array.from(row.querySelectorAll<HTMLElement>('.metadata-pills-inline > .pill-wrapper > button.pill')).map((p) => p.getBoundingClientRect());
     if (pills.length < 3) problems.push(`only ${pills.length} pills`);
     const title = (row.querySelector('.title-input') as HTMLElement).getBoundingClientRect();
-    if (title.width <= 0) problems.push('the title has no room');
+    const floor = parseFloat(getComputedStyle(document.querySelector('.app') as HTMLElement).getPropertyValue('--note-title-min-width'));
+    if (!(floor > 0)) problems.push('--note-title-min-width is not a token');
+    else if (title.width < floor - eps) problems.push(`the title has ${title.width.toFixed(1)}px, less than --note-title-min-width ${floor}`);
     pills.forEach((p, i) => {
       if (p.left < inL - eps || p.right > inR + eps) problems.push(`pill ${i} is outside the title row (${p.left.toFixed(1)}..${p.right.toFixed(1)} vs ${inL.toFixed(1)}..${inR.toFixed(1)})`);
+      if (p.bottom > rb.bottom + eps || p.top < rb.top - eps) problems.push(`pill ${i} is outside the title row's height`);
       if (p.left < fInL - eps || p.right > fInR + eps) problems.push(`pill ${i} is outside the frame's inner box`);
-      if (p.left < title.right - eps) problems.push(`pill ${i} overlaps the title`);
-      pills.forEach((q, j) => { if (j > i && p.left < q.right - eps && q.left < p.right - eps) problems.push(`pill ${i} overlaps pill ${j}`); });
+      const overTitle = p.left < title.right - eps && title.left < p.right - eps && p.top < title.bottom - eps && title.top < p.bottom - eps;
+      if (overTitle) problems.push(`pill ${i} overlaps the title`);
+      pills.forEach((q, j) => { if (j > i && p.left < q.right - eps && q.left < p.right - eps && p.top < q.bottom - eps && q.top < p.bottom - eps) problems.push(`pill ${i} overlaps pill ${j}`); });
     });
     return problems;
   });
@@ -3351,6 +3432,17 @@ async function setFrameWidth(page: Pg, w: number | null) {
     frame.style.width = w === null ? '' : `${w}px`;
   }, w);
   await frames2(page);
+}
+
+/** `setFrameWidth` and the frame's measured width after the two frames, in one round trip (the scans run this per pixel). */
+async function setFrameWidthAndRead(page: Pg, w: number) {
+  return page.evaluate(async (w) => {
+    const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement;
+    frame.style.flex = 'none';
+    frame.style.width = `${w}px`;
+    await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+    return frame.getBoundingClientRect().width;
+  }, w);
 }
 
 /**
@@ -3387,9 +3479,11 @@ async function narrowestWidth(from: number, floor: number, check: (w: number) =>
  */
 async function narrowestFrame(page: Pg, from: number, floor: number, problems: () => Promise<string[]>) {
   const r = await narrowestWidth(from, floor, async (w) => {
-    await setFrameWidth(page, w);
+    // One round trip sets the width, waits the two frames, and reads the frame's measured width; the
+    // measure functions then run on that settled page (3 round trips a step, not 5).
+    const width = await setFrameWidthAndRead(page, w);
     const p = await problems();
-    return { problems: p, width: p.length ? w : (await page.locator('[data-testid="desk-frame"]').boundingBox())!.width };
+    return { problems: p, width: p.length ? w : width };
   });
   await setFrameWidth(page, null);
   return r;
@@ -3408,6 +3502,65 @@ async function composerProblems(page: Pg) {
     for (let i = 1; i < ctrls.length; i++) if (ctrls[i - 1].right > ctrls[i].left + eps) problems.push(`controls ${i - 1} and ${i} overlap`);
     for (const c of ctrls) if (c.right > box.right + eps) problems.push('a control is outside the box');
     return problems;
+  });
+}
+
+/** The title row at the Desk's width: the title, its text, the pills, and the row, as boxes. */
+async function titleRowBoxes(page: Pg) {
+  return page.locator('[data-testid="desk-note"] .title-row').evaluate((row) => {
+    const r = (el: Element) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+    const title = row.querySelector('.title-input') as HTMLInputElement;
+    const root = getComputedStyle(document.querySelector('.app') as HTMLElement);
+    return {
+      row: r(row), title: r(title), titleCut: title.scrollWidth > title.clientWidth + 1, titleScroll: [title.scrollWidth, title.clientWidth],
+      pills: Array.from(row.querySelectorAll('.metadata-pills-inline > .pill-wrapper > button.pill')).map(r),
+      minWidth: parseFloat(root.getPropertyValue('--note-title-min-width')),
+      rowHeight: parseFloat(root.getPropertyValue('--note-title-row-height')),
+    };
+  });
+}
+
+for (const side of SIDES) {
+  test(`#1154 a note's title is readable at the Desk's minimum and the pills are whole under it; at 1400 it is one line as before (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
+    await frames2(page);
+    const t = await tokens925(page);
+    const frame = (await shell925(page)).frame!;
+    let b = await titleRowBoxes(page);
+    const note = `frame ${frame.width.toFixed(0)}, token ${b.minWidth}, title ${b.title.width.toFixed(1)} (scroll ${b.titleScroll}), row ${JSON.stringify(b.row)}, pills ${JSON.stringify(b.pills)}`;
+    expect(b.minWidth, 'the title floor is a token').toBeGreaterThan(0);
+    expect(frame.width, `the Desk is narrow (${note})`).toBeLessThan(t.deskMin + 100);
+    expect(b.title.width, `the title keeps its floor: ${note}`).toBeGreaterThanOrEqual(b.minWidth - EPS925);
+    expect(b.titleCut, `"Launch checklist" is not cut: ${note}`).toBe(false);
+    expect(await notePillProblems(page), `the pills are whole, inside the row, and clear of the title: ${note}`).toEqual([]);
+    expect(Math.min(...b.pills.map((p) => p.top)), `the pills are under the title: ${note}`).toBeGreaterThanOrEqual(b.title.bottom - EPS925);
+    // A wide Desk: one line, the pills level with the title, the row its token height.
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await expect.poll(async () => (await shell925(page)).frame!.width, { message: 'the Desk widens' }).toBeGreaterThan(t.deskMin + 300);
+    await frames2(page);
+    b = await titleRowBoxes(page);
+    const wide = `row ${JSON.stringify(b.row)}, title ${JSON.stringify(b.title)}, pills ${JSON.stringify(b.pills)}`;
+    expect(b.row.height, `one line at 1400 at the token height ${b.rowHeight}: ${wide}`).toBeCloseTo(b.rowHeight, 0);
+    const titleMid = (b.title.top + b.title.bottom) / 2;
+    for (const p of b.pills) expect(Math.abs((p.top + p.bottom) / 2 - titleMid), `a pill is level with the title: ${wide}`).toBeLessThanOrEqual(EPS925 + 1);
+    expect(await notePillProblems(page), 'and nothing is wrong at 1400').toEqual([]);
+  });
+
+  test(`#1154 a 60-character title ends in an ellipsis at the Desk's minimum and the pills stay whole (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    await frames2(page);
+    await page.locator('[data-testid="desk-note"] .title-input').fill(GEAR_LONG_NAME);
+    await frames2(page);
+    const b = await titleRowBoxes(page);
+    const note = `title ${b.title.width.toFixed(1)} (scroll ${b.titleScroll}), row ${JSON.stringify(b.row)}, pills ${JSON.stringify(b.pills)}`;
+    expect(b.titleCut, `the long title is cut with an ellipsis: ${note}`).toBe(true);
+    expect(b.title.width, `and still has its floor: ${note}`).toBeGreaterThanOrEqual(b.minWidth - EPS925);
+    expect(await notePillProblems(page), `the pills are whole: ${note}`).toEqual([]);
   });
 }
 
@@ -3619,6 +3772,209 @@ for (const side of SIDES) {
     const row = await page.locator('[data-testid="folder-tabs"] [data-fit-row]').evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
     expect(row.scroll, 'the folder tab row does not scroll sideways').toBeLessThanOrEqual(row.client);
     expect((await shell925(page)).frame!.width).toBeGreaterThanOrEqual(t.deskMin - EPS925);
+  });
+}
+
+/**
+ * #1152: every pop-up a note opens stays inside the window through the one `fitMenuToWindow`.
+ * The real minimum (900 by 600) already shows the pill menus fit when they open (the test above), so
+ * these make the window one whose edge cuts the pop-up's box (the note's pill dropdowns close on a window
+ * resize or a scroll, `Editor.svelte` `handlePillClose`, so the window is that size before they open). The margin is read from the page's own constant.
+ */
+async function popupFit(loc: import('@playwright/test').Locator) {
+  return loc.evaluate(async (el) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const { MENU_VIEWPORT_MARGIN: m } = await load('/src/lib/utils/moveTargets.ts');
+    const b = el.getBoundingClientRect();
+    const i = Math.ceil(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0) + 1;
+    const pts = [[b.left + i, b.top + i], [b.right - i, b.top + i], [b.left + i, b.bottom - i], [b.right - i, b.bottom - i]];
+    return {
+      margin: m as number,
+      inside: b.left >= m - 0.5 && b.top >= m - 0.5 && b.right <= innerWidth - m + 0.5 && b.bottom <= innerHeight - m + 0.5,
+      corners: pts.map(([x, y]) => { const hit = document.elementFromPoint(x, y); return !!hit && el.contains(hit); }),
+      box: [b.left, b.top, b.right, b.bottom].map(Math.round),
+      window: [innerWidth, innerHeight],
+    };
+  });
+}
+
+for (const side of SIDES) {
+  test(`#1152 the status and priority menus open inside a window whose bottom edge would cut them (chat ${side}; the dropdowns close on a window resize, so the window is made that size first)`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await expect(page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.due')).toBeVisible();
+    await frames2(page);
+    for (const [name, n] of [['status', 2], ['priority', 3]] as const) {
+      await page.setViewportSize({ width: 900, height: 900 });
+      const trigger = page.locator(`[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper:nth-child(${n}) > button.pill`);
+      const t = (await trigger.boundingBox())!;
+      const height = Math.round(t.y + t.height + 40);
+      await page.setViewportSize({ width: 900, height });
+      // The resize event has been handled (it closes any open dropdown) before the pill is clicked.
+      await frames2(page);
+      await expect(trigger, `${name} pill is still on screen in a 900 by ${height} window`).toBeVisible();
+      // A script click: a real click scrolls the pill into view in a window this short, and a scroll closes the dropdown.
+      await trigger.dispatchEvent('click');
+      const pop = page.locator('.pill-dropdown');
+      await expect(pop, name).toBeVisible();
+      const m = await popupFit(pop);
+      expect(m.inside, `${name} menu is inside a 900 by ${height} window: ${JSON.stringify(m)}`).toBe(true);
+      expect(m.corners, `${name} menu is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+      await page.evaluate(() => document.body.click());
+      await expect(page.locator('.pill-dropdown')).toHaveCount(0);
+    }
+  });
+}
+
+for (const side of SIDES) {
+  test(`#1152 the More menu at the window's real minimum (900 by 600) stays inside the window and scrolls to its last item (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 600 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    await frames2(page);
+    await page.locator('[data-testid="desk-note"] .tpl-more-btn').evaluate((el) => (el as HTMLElement).click());
+    const menu = page.locator('[data-testid="desk-note"] .tpl-menu');
+    await expect(menu).toBeVisible();
+    const m = await popupFit(menu);
+    expect(m.inside, `the More menu is inside the window: ${JSON.stringify(m)}`).toBe(true);
+    expect(m.corners, `the More menu is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+    const scroll = await menu.evaluate((el) => ({ room: el.scrollHeight - el.clientHeight, overflowY: getComputedStyle(el).overflowY }));
+    expect(scroll.overflowY, `a menu taller than the window scrolls inside itself: ${JSON.stringify(scroll)}`).toBe('auto');
+    await menu.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    const last = await menu.locator('[role="menuitem"]').last().evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { box: [r.left, r.top, r.right, r.bottom].map(Math.round), reached: !!at && el.contains(at), inside: r.bottom <= innerHeight };
+    });
+    expect(last, `the last item can be reached once the menu is scrolled: ${JSON.stringify(last)}`).toMatchObject({ reached: true, inside: true });
+  });
+}
+
+/**
+ * #1152 (Kitteh's audit of 6ac2755, finding 1): the More menu is fixed, so it closes when the note's body
+ * scrolls or the window resizes (it would drift from its button), the way the pill menus do, and it does
+ * NOT close when its own list scrolls. Real wheel events: the pointer is moved over the box and the wheel
+ * turned, so the engine fires the `scroll` events itself.
+ */
+async function openLongNoteMore(page: Pg, side: Side925, height = 600) {
+  const body = Array.from({ length: 80 }, (_, i) => `<p>Line ${i}</p>`).join('');
+  await openDeskNote(page, { width: 900, height }, { chatWidth: 420, body });
+  await setChatSide(page, side);
+  await settleDeskMotion(page);
+  await frames2(page);
+  const container = page.locator('[data-testid="desk-note"] .editor-container');
+  const room = await container.evaluate((el) => ({ room: el.scrollHeight - el.clientHeight, top: el.scrollTop }));
+  expect(room.room, `the note is long enough to scroll: ${JSON.stringify(room)}`).toBeGreaterThan(100);
+  const menu = page.locator('[data-testid="desk-note"] .tpl-menu');
+  await page.locator('[data-testid="desk-note"] .tpl-more-btn').evaluate((el) => (el as HTMLElement).click());
+  await expect(menu).toBeVisible();
+  return { container, menu };
+}
+
+// The behaviour does not depend on the side (the menu is fixed and placed by the same clamp on both), but
+// both sides are run: the menu's box and the body's box differ by side, and so does what a wheel lands on.
+for (const side of SIDES) {
+  test(`#1152 the More menu closes when the note's body scrolls (chat ${side})`, async ({ page }) => {
+    const { container, menu } = await openLongNoteMore(page, side);
+    const mb = (await menu.boundingBox())!;
+    const cb = (await container.boundingBox())!;
+    // The wheel is turned over the text, clear of the menu: the engine fires the body's `scroll` event itself.
+    await page.mouse.move(cb.x + 40, cb.y + cb.height / 2);
+    await page.mouse.wheel(0, 200);
+    // The engine's wheel scroll can animate, so the body's scrollTop is polled, not read once.
+    await expect.poll(() => container.evaluate((el) => el.scrollTop), { message: `the wheel scrolled the note's body (menu box ${JSON.stringify(mb)}, container ${JSON.stringify(cb)})` }).toBeGreaterThan(0);
+    await expect(menu, `the menu is closed once the body scrolled to ${await container.evaluate((el) => el.scrollTop)}`).toHaveCount(0);
+  });
+
+  test(`#1152 the More menu stays open while its own list scrolls, and the last item comes into view (chat ${side})`, async ({ page }) => {
+    // A window short enough (400 high) that the 530-high list does not fit and must scroll inside itself.
+    const { menu } = await openLongNoteMore(page, side, 400);
+    const mb = (await menu.boundingBox())!;
+    const list = await menu.evaluate((el) => ({ room: el.scrollHeight - el.clientHeight, top: el.scrollTop }));
+    expect(list.room, `the list is taller than its box, so it scrolls: ${JSON.stringify(list)} in ${JSON.stringify(mb)}`).toBeGreaterThan(0);
+    // A real wheel over the menu: its `scroll` event has the menu itself as its target.
+    await page.mouse.move(mb.x + mb.width / 2, mb.y + mb.height / 2);
+    await page.mouse.wheel(0, 2000);
+    await expect.poll(() => menu.evaluate((el) => el.scrollTop), { message: `the wheel scrolled the menu's own list (room ${list.room})` }).toBeGreaterThan(0);
+    // The scroll is over when the last item is in view; the menu must still be there at that point.
+    const last = menu.locator('[role="menuitem"]').last();
+    await expect.poll(() => last.evaluate((el) => { const r = el.getBoundingClientRect(); const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!at && el.contains(at) && r.bottom <= innerHeight; }), { message: 'the last item is scrolled into view' }).toBe(true);
+    const inner = await menu.evaluate((el) => ({ top: el.scrollTop, room: el.scrollHeight - el.clientHeight }));
+    await expect(menu, `the menu stays open while its list scrolls (scrollTop ${inner.top} of ${inner.room})`).toBeVisible();
+  });
+
+  test(`#1152 the More menu closes when the window resizes (chat ${side})`, async ({ page }) => {
+    const { menu } = await openLongNoteMore(page, side);
+    await page.setViewportSize({ width: 900, height: 560 });
+    await expect(menu, 'the menu is closed after the window resized from 600 to 560 high').toHaveCount(0);
+  });
+}
+
+/** Types into the open note: from an empty note, `lead`, then a `[[` query, with the list's own search mocked to many titles. */
+async function typeWikiTrigger(page: Pg, lead: string) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'search_notes' && args?.request?.title_prefix) {
+        return Array.from({ length: 8 }, (_, i) => ({ id: `wl_${i}`, note_id: `wl_${i}`, title: `Linked note ${i}`, project_id: 'proj_1', snippet: '', tags: [] }));
+      }
+      return inner(cmd, args);
+    };
+  });
+  const editor = page.locator('[data-testid="desk-note"] .ProseMirror');
+  await editor.click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.type(`${lead}[[Linked`);
+  const wiki = page.locator('body > .wiki-link-autocomplete');
+  await expect(wiki).toBeVisible();
+  await expect(wiki.locator('.autocomplete-item').first()).toHaveText(/Linked note/);
+  return wiki;
+}
+
+// Chat on the left only: the Desk's right edge is the window's. With the chat on the right the Desk's right
+// edge is 420 inside the window and a list that crosses it lands over the chat on purpose (#916), so no
+// window edge is cut there (the bottom edge is tested on both sides, below).
+{
+  const side: Side925 = 'left';
+  test(`#1152 the [[ list stays inside the window when the caret is near the Desk's right edge (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    await frames2(page);
+    // A line of words that ends where a 200-wide list would cross the window's right edge: measured from the editor's own font and box.
+    const lead = await page.locator('[data-testid="desk-note"] .ProseMirror').evaluate((pm) => {
+      const cs = getComputedStyle(pm);
+      const ctx = document.createElement('canvas').getContext('2d')!;
+      ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      const avail = pm.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      let s = '';
+      while (ctx.measureText(`${s}word [[Linked`).width <= avail - 8) s += 'word ';
+      return s;
+    });
+    const wiki = await typeWikiTrigger(page, lead);
+    const caret = await page.evaluate(() => { const r = getSelection()!.getRangeAt(0).getBoundingClientRect(); return { left: r.left, bottom: r.bottom }; });
+    const m = await popupFit(wiki);
+    expect(caret.left + (m.box[2] - m.box[0]), `the caret is near the right edge: caret ${JSON.stringify(caret)}, list ${JSON.stringify(m)}`).toBeGreaterThan(m.window[0] - m.margin);
+    expect(m.inside, `the [[ list is inside the window: ${JSON.stringify(m)}`).toBe(true);
+    expect(m.corners, `the [[ list is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+    expect(await wiki.evaluate((el) => getComputedStyle(el).position), 'the list is fixed, so the clamp can place it').toBe('fixed');
+    expect(await wiki.evaluate((el) => getComputedStyle(el).overflowY), 'and keeps its own scroll').toBe('auto');
+  });
+}
+
+for (const side of SIDES) {
+  test(`#1152 the [[ list stays inside the window when the caret is near the window's bottom (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 900, height: 600 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await frames2(page);
+    const wiki = await typeWikiTrigger(page, '\n'.repeat(40));
+    const caret = await page.evaluate(() => { const r = getSelection()!.getRangeAt(0).getBoundingClientRect(); return { left: r.left, bottom: r.bottom }; });
+    const m = await popupFit(wiki);
+    expect(caret.bottom + (m.box[3] - m.box[1]), `the caret is near the bottom: caret ${JSON.stringify(caret)}, list ${JSON.stringify(m)}`).toBeGreaterThan(m.window[1] - m.margin);
+    expect(m.inside, `the [[ list is inside the window: ${JSON.stringify(m)}`).toBe(true);
+    expect(m.corners, `the [[ list is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
   });
 }
 
