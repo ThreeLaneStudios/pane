@@ -5280,3 +5280,88 @@ test('#1164 New Sheet wears the .btn--outline border at rest at every band step 
   expect(m.sheet, `New Sheet is not drawn in the menu step: ${mm}`).toBeNull();
   expect(m.caret!.alpha, `the caret keeps a transparent border: ${mm}`).toBe(0);
 });
+
+/**
+ * #1161 (part of #799): a row on All Projects opens the project's board; the gear opens its settings,
+ * whose way out reads "All Projects"; a row is a tab stop and shows its star and gear on focus. Real
+ * engine, both chat sides. The project's own name is read from the band, the board by its own selector.
+ */
+async function bandState1161(page: Pg) {
+  return page.evaluate(() => {
+    const t = (id: string) => (document.querySelector(`[data-testid="${id}"]`)?.textContent ?? '').trim();
+    return {
+      name: t('desk-band-name'), title: t('desk-band-title'), board: t('desk-band-board'),
+      kanban: !!document.querySelector('[data-testid="kanban-board"]'),
+      settings: !!document.querySelector('.project-settings, [data-testid="project-settings"]'),
+      projects: !!document.querySelector('.all-projects-view'),
+    };
+  });
+}
+
+for (const side of SIDES) {
+  test(`#1161 a click on an All Projects row opens that project's board; the gear opens its settings and the way out reads "All Projects" (chat ${side})`, async ({ page }) => {
+    await openDeskPages(page, 1200, 800, { extraProjects: 3 });
+    await setChatSide(page, side);
+    await goToDeskPage(page, 'allProjects');
+    await deskPageUp(page, 'allProjects');
+    const row = page.locator('.all-projects-view tbody tr', { hasText: 'Extra project 0' });
+    await expect(row).toBeVisible();
+
+    // The row's name cell opens the board.
+    await row.locator('.project-name').click();
+    await settleDeskMotion(page);
+    await expect(page.locator('[data-testid="desk-band-name"]'), `the row opens the board: ${JSON.stringify(await bandState1161(page))}`).toHaveText('Extra project 0');
+    await expect(page.locator('[data-testid="kanban-board"]'), `the board is the page: ${JSON.stringify(await bandState1161(page))}`).toBeVisible();
+
+    // The band's Project settings, then Board, return to the board.
+    await page.locator('[data-testid="desk-band-settings"]').click();
+    await expect(page.locator('[data-testid="kanban-board"]')).toHaveCount(0);
+    await page.locator('[data-testid="desk-band-board"]').click();
+    await expect(page.locator('[data-testid="kanban-board"]'), `Board returns to the board: ${JSON.stringify(await bandState1161(page))}`).toBeVisible();
+
+    // The row's gear (shown by hovering the row) opens the settings; the way out reads "All Projects" and goes back.
+    await goToDeskPage(page, 'allProjects');
+    await deskPageUp(page, 'allProjects');
+    await row.hover();
+    const gear = row.locator('button[title="Project settings"]');
+    const gearBox = await gear.boundingBox();
+    expect(await gear.evaluate((el) => parseFloat(getComputedStyle(el.closest('.actions')!).opacity)), `the gear is visible on a hovered row: box ${JSON.stringify(gearBox)}`).toBeGreaterThan(0);
+    await gear.click();
+    await expect(page.locator('[data-testid="desk-band-name"]'), `the gear opens the settings: ${JSON.stringify(await bandState1161(page))}`).toHaveText('Extra project 0');
+    await expect(page.locator('[data-testid="kanban-board"]'), 'the gear does not open the board').toHaveCount(0);
+    const out = page.locator('[data-testid="desk-band-board"]');
+    await expect(out, `the way out reads "All Projects": ${JSON.stringify(await bandState1161(page))}`).toContainText('All Projects');
+    await out.click();
+    await deskPageUp(page, 'allProjects');
+  });
+
+  test(`#1161 a row is a tab stop: its star and gear show on focus, and Enter on the row opens the board (chat ${side})`, async ({ page }) => {
+    await openDeskPages(page, 1200, 800, { extraProjects: 3 });
+    await setChatSide(page, side);
+    await goToDeskPage(page, 'allProjects');
+    await deskPageUp(page, 'allProjects');
+    await expect(page.locator('.all-projects-view tbody tr').first()).toBeVisible();
+    await page.mouse.move(0, 0);
+    // Tab from the top of the page until a row has focus: the loop is bounded by the number of controls on the page.
+    let focusedRow = false;
+    const seen: string[] = [];
+    for (let i = 0; i < 40 && !focusedRow; i++) {
+      await page.keyboard.press('Tab');
+      const at = await page.evaluate(() => { const a = document.activeElement as HTMLElement | null; return { row: !!a?.matches('.all-projects-view tbody tr'), tag: a ? `${a.tagName}.${a.className}` : 'none' }; });
+      seen.push(at.tag);
+      focusedRow = at.row;
+    }
+    expect(focusedRow, `Tab reaches a row: ${seen.join(' > ')}`).toBe(true);
+    const state = await page.evaluate(() => {
+      const row = document.activeElement as HTMLElement;
+      const actions = row.querySelector('.actions') as HTMLElement;
+      const g = row.querySelector('button[title="Project settings"]')!.getBoundingClientRect();
+      return { name: row.querySelector('.project-name')!.textContent, opacity: parseFloat(getComputedStyle(actions).opacity), gear: { left: g.left, top: g.top, width: g.width, height: g.height } };
+    });
+    expect(state.opacity, `the gear shows when its row has focus: ${JSON.stringify(state)}`).toBeGreaterThan(0);
+    await page.keyboard.press('Enter');
+    await settleDeskMotion(page);
+    await expect(page.locator('[data-testid="desk-band-name"]'), `Enter opens the board: ${JSON.stringify(state)} ${JSON.stringify(await bandState1161(page))}`).toHaveText(state.name!);
+    await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
+  });
+}
