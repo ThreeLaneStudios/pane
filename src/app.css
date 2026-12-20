@@ -341,6 +341,10 @@ html {
 .desk-frame.desk-leaving {
   animation: desk-leave var(--desk-motion-out) var(--ease) forwards;
 }
+/* The Desk's glide inset (px) is written inline by the page while a page is open; with none written this default applies. */
+.app {
+  --desk-glide-inset: 0px;
+}
 /* The one side flip: with the chat on the right the Desk arrives from, and leaves toward, the left. */
 .app[data-chat-side='right'] {
   --desk-motion-dir: -1;
