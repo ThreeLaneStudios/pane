@@ -639,6 +639,21 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
             access: ToolAccess::Read,
         },
         ToolDef {
+            name: "show_due_today".to_string(),
+            description: "Show what is due on one date on the Desk: tasks and task-list items from every project. Use when the user asks what is due today or on a date. It does not list items in chat. For all tasks use navigate_all_tasks.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "date": {
+                        "type": "string",
+                        "description": "YYYY-MM-DD. Optional: defaults to today in the user's time zone."
+                    }
+                },
+                "required": []
+            }),
+            access: ToolAccess::Read,
+        },
+        ToolDef {
             name: "move_note".to_string(),
             description: "Move a note to a different project and/or folder".to_string(),
             parameters: json!({
@@ -2402,7 +2417,7 @@ pub(crate) const RERANKER_MAX_TOKENS: u32 = 100;
 
 /// Normalize a date string to YYYY-MM-DD format.
 /// Handles common AI date formats: "3/19", "March 19", "Mar 19, 2026", etc.
-fn normalize_date(input: &str) -> String {
+pub(crate) fn normalize_date(input: &str) -> String {
     let trimmed = input.trim();
 
     // Already ISO format
@@ -13733,6 +13748,7 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
         "navigate_all_projects" => Ok("Navigation handled separately".to_string()),
         "navigate_all_tasks" => Ok("Navigation handled separately".to_string()),
         "navigate_trash" => Ok("Navigation handled separately".to_string()),
+        "show_due_today" => Ok("View navigation handled separately".to_string()),
         "move_note" => execute_move_note(params, db),
         "move_folder" => execute_move_folder(params, db),
         "list_daily_logs" => execute_list_daily_logs(params, db),
@@ -25102,10 +25118,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 45, "d40cf064c463c25081be3c9c331a4f0076c674ee1aaae6f3a891ad297c36dc08"),
-            ("anthropic", true, 46, "d477534e241cbdb9b171df4acf2d53e8c49e891a0c66c00ae9aa6f394a108ae9"),
-            ("openclaw", false, 42, "2c532133297ac784032090ffdb4d5db82e860c35613c64b6c1dcf88c7b8b06f6"),
-            ("openclaw", true, 43, "fbc019e91aca71329164bf7bd62bf3caaa812d6406b5fd4aa46ddb8bb90902c6"),
+            ("anthropic", false, 45, "e997a5bc8453b2a897c19ec424bbdb6e6c21f53890d725555af72c72055c79e2"),
+            ("anthropic", true, 46, "3f4058327b66cd8ebe561b55a59bb1c0efd1b0b7eae712c3e56d51be573eebe2"),
+            ("openclaw", false, 42, "35f1394f0737d2a3660d808bfc6b839a94d34d71948b186deac2cb817c8e5ccf"),
+            ("openclaw", true, 43, "7cf113a1913bbc54334339be0a80a1341f46a51473ceef6be31d847c70f4db06"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };

@@ -2205,7 +2205,7 @@ pub(crate) fn navigate_pending_reply(
     if same {
         format!("Already opening '{}'.", label)
     } else {
-        "Another view is already opening. Only one view opens per reply, so this one was not opened.".to_string()
+        ONE_VIEW_REFUSED_REPLY.to_string()
     }
 }
 
@@ -2231,7 +2231,7 @@ pub(crate) fn show_view_pending_reply(
     if same {
         format!("Already opening: {}.", shown.strip_prefix("Showing ").unwrap_or(shown))
     } else {
-        "Another view is already opening. Only one view opens per reply, so this one was not opened.".to_string()
+        ONE_VIEW_REFUSED_REPLY.to_string()
     }
 }
 
@@ -2918,13 +2918,101 @@ pub(crate) fn decide_show_view(
     }
 }
 
-/// #921 (red stub, replaced by the real decision in the next commit).
+/// Decides one `show_due_today` call (#921): the action for the screen (none
+/// when the call is refused), the text the agent is told, and the line for the
+/// tool-results log. `today` is passed in, so the default is testable and the
+/// resolved date rides in the action (the view is anchored to it and does not
+/// roll over at midnight). A blank or absent `date` means `today`. A value that
+/// is not text, or text that is not a real calendar date, is refused with the
+/// format named and nothing opens, so a corrected call in the same reply still
+/// works. The parse decides, not `normalize_date`, which returns text it cannot
+/// read as it is. The reply gives counts only, never titles: the view shows
+/// them. It reuses `get_due_today_items_query`, the Due Today block's query.
 pub(crate) fn decide_due_today(
-    _conn: &rusqlite::Connection,
-    _date_param: Option<&serde_json::Value>,
-    _today: chrono::NaiveDate,
+    conn: &rusqlite::Connection,
+    date_param: Option<&serde_json::Value>,
+    today: chrono::NaiveDate,
 ) -> ShowViewDecision {
-    ShowViewDecision { action: None, reply: String::new(), log: String::new() }
+    let refuse = |reply: String| ShowViewDecision { action: None, log: format!("⚠️ {}", reply), reply };
+    let format_hint = "show_due_today: date must be text in the form YYYY-MM-DD. Nothing was opened.";
+    let date = match date_param {
+        None | Some(serde_json::Value::Null) => today,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => today,
+        Some(serde_json::Value::String(s)) => {
+            let readable = crate::ai::tools::normalize_date(s);
+            match chrono::NaiveDate::parse_from_str(&readable, "%Y-%m-%d") {
+                Ok(d) => d,
+                Err(_) => return refuse(format_hint.to_string()),
+            }
+        }
+        Some(_) => return refuse(format_hint.to_string()),
+    };
+    let date_text = date.format("%Y-%m-%d").to_string();
+    let items = match crate::subtasks::get_due_today_items_query(conn, &date_text) {
+        Ok(items) => items,
+        Err(e) => {
+            eprintln!("[AI-STREAM] show_due_today: query failed: {}", e);
+            return refuse("show_due_today failed: could not read what is due. Nothing was opened.".to_string());
+        }
+    };
+    let action = serde_json::json!({ "view": crate::ai::tools::DUE_TODAY_VIEW, "date": date_text });
+    let reply = if items.is_empty() {
+        format!("Nothing is due on {}.", date_text)
+    } else {
+        let tasks = items.iter().filter(|i| i.kind == "task").count();
+        let lists = items.iter().filter(|i| i.kind == "subtask").count();
+        let done = items.iter().filter(|i| i.done).count();
+        format!(
+            "Showing what is due on {}: {} {}, {} {}, {} done.",
+            date_text,
+            tasks,
+            if tasks == 1 { "task" } else { "tasks" },
+            lists,
+            if lists == 1 { "task-list item" } else { "task-list items" },
+            done
+        )
+    };
+    ShowViewDecision { action: Some(action), log: format!("✅ {}", reply), reply }
+}
+
+/// The answer to a `show_due_today` call made while a view is already pending
+/// in the same reply (#921). Only the same view for the same date is "already
+/// opening"; anything else is told, truthfully, that one view opens per reply.
+pub(crate) fn due_today_pending_reply(pending: &serde_json::Value, target: &serde_json::Value) -> String {
+    let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    let view = crate::ai::tools::DUE_TODAY_VIEW;
+    let same = text(pending, "view").as_deref() == Some(view)
+        && text(target, "view").as_deref() == Some(view)
+        && text(pending, "date").is_some()
+        && text(pending, "date") == text(target, "date");
+    if same {
+        format!("Already opening: what is due on {}.", text(target, "date").unwrap_or_default())
+    } else {
+        ONE_VIEW_REFUSED_REPLY.to_string()
+    }
+}
+
+/// What a page tool (`navigate_home`, `navigate_all_projects`,
+/// `navigate_all_tasks`, `navigate_trash`) does once a view may already be
+/// pending (#921). Nothing pending: it sets its view. The same page pending (a
+/// bare `{ "view": v }`): "Already opening". Any other pending view: refused,
+/// and the result is the refusal, never "Navigated".
+pub(crate) fn decide_page_tool(
+    pending: Option<&serde_json::Value>,
+    view: &str,
+    label: &str,
+) -> (bool, String, String) {
+    match pending {
+        None => {
+            let reply = format!("Navigated to {}", label);
+            (true, reply.clone(), reply)
+        }
+        Some(p) if *p == serde_json::json!({ "view": view }) => {
+            let reply = format!("Already opening: {}.", label);
+            (false, reply.clone(), format!("✅ {}", reply))
+        }
+        Some(_) => (false, ONE_VIEW_REFUSED_REPLY.to_string(), ONE_VIEW_LOG.to_string()),
+    }
 }
 
 /// True when a `navigate` call carries a `folder_id` it must refuse: the field
@@ -3317,7 +3405,8 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
     }
 }
 
-/// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view`).
+/// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view` /
+/// `show_due_today`).
 /// Offered but a no-op in a proactive turn — see the
 /// `NAV_TOOLS.contains(...)` wrapper inside `run_agent_loop`'s tool-call
 /// loop, placed immediately after the `check_proactive_tool_policy` gate and
@@ -3330,13 +3419,19 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
 /// pins the two together.
 const ONE_VIEW_LOG: &str = "Only one view shows at a time.";
 
-const NAV_TOOLS: [&str; 6] = [
+/// What the agent is told when a second view is refused: the same words at every
+/// refusing site. (The user sees `ONE_VIEW_LOG`, not this.)
+const ONE_VIEW_REFUSED_REPLY: &str =
+    "Another view is already opening. Only one view opens per reply, so this one was not opened.";
+
+const NAV_TOOLS: [&str; 7] = [
     "navigate",
     "show_view",
     "navigate_home",
     "navigate_all_projects",
     "navigate_all_tasks",
     "navigate_trash",
+    "show_due_today",
 ];
 
 /// §36.5.1 — the dispatch-time half of the two-layer proactive-turn tool
@@ -12951,17 +13046,14 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                                 tool_results_log.push(if kept {
                                                     format!("✅ show_view: {}", reply)
                                                 } else {
-                                                    "⚠️ show_view: another view is already opening".to_string()
+                                                    ONE_VIEW_LOG.to_string()
                                                 });
                                                 tool_results_for_provider.push(reply);
                                             }
                                             (Some(_), None) => {
                                                 // Refused as well as pending: the first view stands.
-                                                tool_results_log.push("⚠️ show_view: another view is already opening".to_string());
-                                                tool_results_for_provider.push(
-                                                    "Another view is already opening. Only one view opens per reply, so this one was not opened."
-                                                        .to_string(),
-                                                );
+                                                tool_results_log.push(ONE_VIEW_LOG.to_string());
+                                                tool_results_for_provider.push(ONE_VIEW_REFUSED_REPLY.to_string());
                                             }
                                             (None, _) => {
                                                 if decision.action.is_none() {
@@ -12974,6 +13066,43 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        // #921: `show_due_today`. Read-only, needs no project, and
+                        // reads nothing from the page. One result and one log line
+                        // per call. One view opens per reply: the first wins.
+                        if tool_call.name == "show_due_today" {
+                            let decision = {
+                                let conn_guard = db_clone.0.lock().unwrap();
+                                decide_due_today(&conn_guard, tool_call.params.get("date"), chrono::Local::now().date_naive())
+                            };
+                            match (&navigate_action, &decision.action) {
+                                (Some(pending), Some(target)) => {
+                                    let reply = due_today_pending_reply(pending, target);
+                                    tool_results_log.push(if reply.starts_with("Already opening") {
+                                        format!("✅ show_due_today: {}", reply)
+                                    } else {
+                                        ONE_VIEW_LOG.to_string()
+                                    });
+                                    tool_results_for_provider.push(reply);
+                                }
+                                (Some(_), None) => {
+                                    // Refused as well as pending: the first view stands.
+                                    tool_results_log.push(ONE_VIEW_LOG.to_string());
+                                    tool_results_for_provider.push(ONE_VIEW_REFUSED_REPLY.to_string());
+                                }
+                                (None, _) => {
+                                    if decision.action.is_none() {
+                                        eprintln!("[AI-STREAM] show_due_today: refused: {}", decision.reply);
+                                    }
+                                    tool_results_log.push(decision.log);
+                                    tool_results_for_provider.push(decision.reply);
+                                    if decision.action.is_some() {
+                                        navigate_action = decision.action;
                                     }
                                 }
                             }
@@ -12998,11 +13127,14 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             };
                             // The done event is the one path that moves the
                             // screen (#909, #1093): no `pane-navigate` emit.
-                            if navigate_action.is_none() {
+                            // #921: when a view is already pending, the result and the
+                            // log are the refusal (or "already opening"), never "Navigated".
+                            let (sets, reply, log) = decide_page_tool(navigate_action.as_ref(), view, label);
+                            if sets {
                                 navigate_action = Some(serde_json::json!({ "view": view }));
                             }
-                            tool_results_log.push(format!("Navigated to {}", label));
-                            tool_results_for_provider.push(format!("Navigated to {}", label));
+                            tool_results_log.push(log);
+                            tool_results_for_provider.push(reply);
                             continue;
                         }
 
@@ -13050,7 +13182,11 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         project_id.as_deref(),
                                         &label,
                                     );
-                                    tool_results_log.push(format!("ℹ️ {}", reply));
+                                    tool_results_log.push(if reply.starts_with("Already opening") {
+                                        format!("ℹ️ {}", reply)
+                                    } else {
+                                        ONE_VIEW_LOG.to_string()
+                                    });
                                     tool_results_for_provider.push(reply);
                                 }
                             }
@@ -25846,7 +25982,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "fbc019e91aca71329164bf7bd62bf3caaa812d6406b5fd4aa46ddb8bb90902c6",
+            "7cf113a1913bbc54334339be0a80a1341f46a51473ceef6be31d847c70f4db06",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -27849,6 +27985,7 @@ mod tests_921_due_today_tool {
     #[serial(pane_test_root)]
     async fn a_bad_date_in_the_loop_navigates_nowhere_and_a_corrected_call_still_works() {
         let f = fixture();
+        task(&f.db.0.lock().unwrap(), "t-1", "todo", "2026-12-02", None, false);
         let out = run(
             vec![calls_body(&[("show_due_today", r#"{"date":"blursday"}"#), ("show_due_today", r#"{"date":"2026-12-02"}"#)])],
             None,
