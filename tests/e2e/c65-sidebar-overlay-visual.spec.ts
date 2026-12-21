@@ -4326,7 +4326,7 @@ test('#925 Home keeps the chat centered with no divider, no strip, and no frame;
   expect(s.folded).toBe(false);
   await expect(page.locator('[data-testid="desk-frame"]')).toBeHidden();
   const centred = await page.locator('.app > .chat-panel .chat-sidebar').evaluate((el) => {
-    // Centered in the room it has: from the Jobs panel docked before it (if any) to the panel's right edge.
+    // Centered in the room it has: from anything docked before it (nothing since #927) to the panel's right edge.
     const b = el.getBoundingClientRect();
     const p = (el.parentElement as HTMLElement).getBoundingClientRect();
     const prev = el.previousElementSibling ? el.previousElementSibling.getBoundingClientRect().right : p.left;
@@ -4931,7 +4931,7 @@ for (const side of SIDES) {
     await settled925(page, 'open');
   });
 
-  test(`#925 B9 a round trip restores (chat ${side}): the Home chat's rectangle and the Jobs panel are the same after Home, project, Home, twice, and at 900 with the menu pinned`, async ({ page }) => {
+  test(`#925 B9 a round trip restores (chat ${side}): the Home chat's rectangle is the same, with no Jobs panel (#927), after Home, project, Home, twice, and at 900 with the menu pinned`, async ({ page }) => {
     await startAtHome925(page, side);
     const homeState = async () => {
       const s = await snap925(page);
@@ -4939,7 +4939,7 @@ for (const side of SIDES) {
     };
     const first = await homeState();
     console.log(`#925 B9 Home chat rectangle (${side}): ${JSON.stringify(first.chat)}, Jobs panel ${first.jobs}`);
-    expect(first.jobs, 'the Jobs panel is on Home').toBe(1);
+    expect(first.jobs, '#927: Home has no Jobs panel').toBe(0);
     for (let i = 0; i < 2; i++) {
       await go925(page, 'board');
       await settled925(page, 'open');
@@ -6186,5 +6186,155 @@ for (const side of SIDES) {
     await expect(page.locator('[data-testid="due-today-title"]')).toHaveText('Due');
     await expect(page.locator('[data-testid="due-today-empty"]')).toHaveText('Nothing is due on Monday, December 7.');
     await expect(chipOf(page, 'm_due').locator('.history-chip__status')).toHaveText('Showing');
+  });
+}
+
+/**
+ * #927 + #928 (Part of #799): Jobs is a page on the Desk, opened from the left menu. Real engine,
+ * measured boxes. The jobs list is mocked; nothing here runs a job.
+ */
+const JOB_ROWS_927 = [
+  { id: 'job_ok', title: 'Weekly review of every open project and everything waiting on a reply', needs_ok: true, status: 'pending', kind: 'recurring', cron: '0 0 16 * * Fri' },
+  { id: 'job_run', title: 'Morning brief', needs_ok: false, status: 'running', kind: 'recurring', cron: '0 0 7 * * *' },
+  { id: 'job_pause', title: 'Follow-ups', needs_ok: false, status: 'paused', kind: 'recurring', cron: '0 0 9 * * *' },
+].map((j) => ({
+  ...j, agent: 'Agent 1', agent_id: 'agent-0', project: 'Website Redesign', project_id: BOARD_PROJECT_ID, brief: 'Brief',
+  next_run_at: '2026-12-25T16:00:00Z', run_at: null, missed_count: 0, started_at: null, finished_at: null, last_error: null,
+  session_id: `session_${j.id}`,
+}));
+
+const jobsMenu927 = (page: Pg) => page.locator('.nav-item[title="Jobs"]');
+
+/** Home, settled, with three jobs read into the one jobs store. */
+async function startJobs927(page: Pg, side: Side925, size = { width: 1400, height: 800 }) {
+  await startAtHome925(page, side, size);
+  await page.evaluate(async (rows) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'list_scheduled_jobs') return rows;
+      if (cmd === 'switch_session') {
+        return { id: args.sessionId, project_id: rows[0].project_id, title: 'Job session', origin: 'job', agent_id: 'agent-0', crew_agent_ids: null, created_at: '2026-12-01T10:00:00Z', last_active_at: '2026-12-01T10:00:00Z', hidden_at: null, is_active: true };
+      }
+      return inner(cmd, args);
+    };
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    await (await load('/src/lib/stores/jobs.ts')).refreshJobs();
+  }, JOB_ROWS_927);
+}
+
+async function openJobs927(page: Pg) {
+  await jobsMenu927(page).click();
+  // The pointer goes on into the page, as a user's does: the hovered menu overlays the Desk's left edge.
+  await page.mouse.move(600, 400);
+  await settled925(page, 'open');
+  await expect(page.locator('[data-testid="scheduled-row"]')).toHaveCount(JOB_ROWS_927.length);
+}
+
+/** Boxes of the Jobs page: the frame, the body, the column, and each row with its parts. */
+async function jobsBoxes927(page: Pg) {
+  return page.evaluate(() => {
+    const r = (el: Element) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+    const one = (sel: string) => document.querySelector(sel) as HTMLElement;
+    const body = one('[data-testid="desk-frame-body"]');
+    const pageEl = one('[data-testid="scheduled-panel"]');
+    const cs = getComputedStyle(pageEl);
+    return {
+      frame: r(one('[data-testid="desk-frame"]')), body: r(body), bodyScrollWidth: body.scrollWidth, bodyClientWidth: body.clientWidth,
+      pad: parseFloat(cs.paddingLeft), max: parseFloat(cs.getPropertyValue('--jobs-block-max-width')),
+      column: r(one('.jobs-block')),
+      rows: Array.from(document.querySelectorAll('[data-testid="scheduled-row"]')).map((row) => ({
+        box: r(row), scrollWidth: row.scrollWidth, clientWidth: row.clientWidth,
+        parts: Array.from(row.querySelectorAll('.sc-main, .sc-r, .sc-acts')).map(r),
+      })),
+    };
+  });
+}
+
+for (const side of SIDES) {
+  test(`#927 the menu opens Jobs from Home and from a project, one centred capped column, and the menu count sits in the rail (chat ${side})`, async ({ page }) => {
+    await startJobs927(page, side);
+    const badge = page.locator('[data-testid="jobs-badge"]');
+    await expect(badge).toHaveText('3');
+    await expect(badge).toHaveAttribute('aria-label', '3 active, 1 needs your OK');
+    const rail = (await shell925(page)).rail!;
+    const bb = (await badge.boundingBox())!;
+    const badgeNote = `badge ${JSON.stringify(bb)}, rail ${JSON.stringify(rail)}`;
+    expect(bb.x, `the count is inside the rail: ${badgeNote}`).toBeGreaterThanOrEqual(rail.left - EPS925);
+    expect(bb.x + bb.width, `the count is inside the rail: ${badgeNote}`).toBeLessThanOrEqual(rail.right + EPS925);
+    await openJobs927(page);
+    await expect(jobsMenu927(page)).toHaveClass(/active/);
+    const b = await jobsBoxes927(page);
+    const note = `body ${b.body.width.toFixed(1)}, column ${JSON.stringify(b.column)}, pad ${b.pad}, max ${b.max}`;
+    expect(b.column.width, `the column is the smaller of its cap and the room: ${note}`).toBeCloseTo(Math.min(b.max, b.bodyClientWidth - 2 * b.pad), 0);
+    expect(Math.abs((b.column.left - b.body.left) - (b.body.left + b.bodyClientWidth - b.column.right)), `the column is centred: ${note}`).toBeLessThanOrEqual(1);
+    await go925(page, 'board');
+    await settled925(page, 'open');
+    await jobsMenu927(page).click();
+    await expect(page.locator('[data-testid="scheduled-row"]')).toHaveCount(JOB_ROWS_927.length);
+  });
+
+  test(`#927 at --desk-min-width the rows wrap whole, with no sideways scroll and no overlap (chat ${side})`, async ({ page }) => {
+    await startJobs927(page, side);
+    await openJobs927(page);
+    const t = await tokens925(page);
+    await setFrameWidth(page, t.deskMin);
+    const b = await jobsBoxes927(page);
+    expect(b.frame.width, `the Desk is at its minimum: ${b.frame.width}`).toBeCloseTo(t.deskMin, 0);
+    expect(b.bodyScrollWidth, `no sideways scroll: ${b.bodyScrollWidth} against ${b.bodyClientWidth}`).toBeLessThanOrEqual(b.bodyClientWidth);
+    for (const [i, row] of b.rows.entries()) {
+      const note = `row ${i}: ${JSON.stringify(row)}, frame ${JSON.stringify(b.frame)}`;
+      expect(row.scrollWidth, `the row is not clipped: ${note}`).toBeLessThanOrEqual(row.clientWidth);
+      for (const [j, part] of row.parts.entries()) {
+        expect(part.left, `a part is inside its row: ${note}`).toBeGreaterThanOrEqual(row.box.left - EPS925);
+        expect(part.right, `a part is inside its row: ${note}`).toBeLessThanOrEqual(row.box.right + EPS925);
+        for (const other of row.parts.slice(j + 1)) expect(intersects(part, other), `parts do not overlap: ${note}`).toBe(false);
+      }
+    }
+  });
+
+  test(`#927 opening a job switches the chat and leaves the Desk box and page (chat ${side})`, async ({ page }) => {
+    await startJobs927(page, side);
+    await openJobs927(page);
+    const before = (await shell925(page)).frame!;
+    await page.locator('[data-testid="scheduled-row"]').filter({ hasText: 'Morning brief' }).locator('.sc-t').click();
+    await expect(page.locator('[data-testid="ss-trigger"]')).toContainText('Job session');
+    await frames2(page);
+    const after = (await shell925(page)).frame!;
+    expect(sameBox(before, after), `the Desk did not move: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`).toBe(true);
+    await expect(page.locator('[data-testid="scheduled-row"]')).toHaveCount(JOB_ROWS_927.length);
+  });
+
+  test(`#927 the New job window sits inside the Desk frame, its fields and arrows inside it, and the chat stays on top of nothing (chat ${side})`, async ({ page }) => {
+    await startJobs927(page, side, { width: 1200, height: 800 });
+    await openJobs927(page);
+    await page.getByRole('button', { name: 'New job' }).click();
+    const modal = page.locator('[data-testid="new-schedule-modal"]');
+    await expect(modal).toBeVisible();
+    const b = await page.evaluate(() => {
+      const r = (el: Element) => { const x = el.getBoundingClientRect(); return { left: x.left, right: x.right, top: x.top, bottom: x.bottom, width: x.width, height: x.height }; };
+      const m = document.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
+      const chat = document.querySelector('.app > .chat-panel') as HTMLElement;
+      const c = chat.getBoundingClientRect();
+      const hit = document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2);
+      return {
+        frame: r(document.querySelector('[data-testid="desk-frame"]')!), scrim: r(m.parentElement!), modal: r(m),
+        sideways: m.scrollWidth - m.clientWidth, hitsChat: !!hit && chat.contains(hit),
+        fields: Array.from(m.querySelectorAll('.inp, .pc')).map((el) => ({ ...r(el), tag: el.tagName, padRight: parseFloat(getComputedStyle(el).paddingRight), arrow: getComputedStyle(el).backgroundPositionX })),
+      };
+    });
+    const note = `frame ${JSON.stringify(b.frame)}, scrim ${JSON.stringify(b.scrim)}, window ${JSON.stringify(b.modal)}`;
+    expect(b.hitsChat, `the chat is what is under its own centre: ${note}`).toBe(true);
+    for (const k of ['left', 'right', 'top', 'bottom'] as const) expect(Math.abs(b.scrim[k] - b.frame[k]), `the dim covers the frame, ${k}: ${note}`).toBeLessThanOrEqual(1);
+    expect(b.modal.left >= b.frame.left && b.modal.right <= b.frame.right && b.modal.top >= b.frame.top && b.modal.bottom <= b.frame.bottom, `the window is inside the frame: ${note}`).toBe(true);
+    expect(b.sideways, `the window does not scroll sideways: ${note}`).toBeLessThanOrEqual(0);
+    for (const f of b.fields) {
+      expect(f.left >= b.modal.left - EPS925 && f.right <= b.modal.right + EPS925, `a field is inside the window: ${JSON.stringify(f)}, ${note}`).toBe(true);
+      if (f.tag === 'SELECT') {
+        expect(f.arrow, `the arrow is inset from the edge: ${JSON.stringify(f)}`).not.toBe('100%');
+        expect(f.padRight, `the text stops before the arrow: ${JSON.stringify(f)}`).toBeGreaterThanOrEqual(30);
+      }
+    }
+    expect(b.fields.filter((f) => f.tag === 'SELECT').length, 'the window has selects to check').toBeGreaterThan(0);
   });
 }

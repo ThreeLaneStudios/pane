@@ -23,6 +23,8 @@ test.describe('#3182 — SearchableSelect inline dropdown height cap', () => {
   test('Agent list (8 agents) is capped to ~5 rows and scrolls, not unbounded', async ({ page }) => {
     await setupHomeView(page, { agentCount: 8 });
 
+    // #927: Jobs is a page on the Desk, opened from the left menu.
+    await page.locator('.nav-item[title="Jobs"]').click();
     await page.getByRole('button', { name: 'New job' }).click();
     await page.waitForSelector('[data-testid="new-schedule-modal"]', { timeout: 10000 });
 
