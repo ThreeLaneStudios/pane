@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Jobs is now a page on the Desk, opened from the left menu under Home or by asking your agent. The menu shows how many jobs are active and turns amber when one needs your OK. Jobs is no longer on Home. (#927, #928)
 - When a reply opens something on the Desk, a chip under it now opens it again. If the note or project is gone, the chip says "No longer available". (#924)
 - Asking "What is due today?" now shows a live list in the middle of the Desk: tasks and checklist items due that day, from every project, that you can tick. Click a title to open the note. (#923)
 - internal: the list of what can be on the Desk is declared once and pinned to the agent's tool list by tests. (#922)
