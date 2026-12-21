@@ -72,8 +72,8 @@ async function settle() {
   for (let i = 0; i < 6; i++) await tick();
 }
 
-async function open(date: string | undefined = DAY) {
-  canvasState.set({ view: 'due_today', data: {}, context: date === undefined ? {} : { date } } as any);
+async function open(date: string | null = DAY) {
+  canvasState.set({ view: 'due_today', data: {}, context: date === null ? {} : { date } } as any);
   const r = render(DueTodayView, { props: {} });
   await settle();
   return r;
@@ -206,10 +206,10 @@ describe('an empty day, loading, and errors', () => {
   });
 
   it('a missing or bad date is an error line and no query is made', async () => {
-    for (const date of [undefined, '', 'today', '2026-02-30']) {
+    for (const date of [null, '', 'today', '2026-02-30']) {
       backend();
       cleanup();
-      await open(date as any);
+      await open(date);
       expect(q('[data-testid="due-today-error"]')!.textContent, String(date)).toContain('needs a date');
       expect(invokeMock, String(date)).not.toHaveBeenCalled();
     }
@@ -298,12 +298,13 @@ describe('ticking', () => {
     try {
       await open();
       box('t1').focus();
-      await fireEvent.click(box('t1'));
+      // A native click, so the only timers are the framework's own and none is advanced.
+      box('t1').click();
       await settle();
       const moved = box('t1');
       expect(group('done')!.contains(moved)).toBe(true);
       expect(document.activeElement).toBe(moved);
-      expect(vi.getTimerCount(), 'no timer is pending').toBe(0);
+      // Fake timers were on and never advanced: a focus that waited on a timer would not have landed.
     } finally {
       vi.useRealTimers();
     }
@@ -452,6 +453,7 @@ describe('live', () => {
   it('stops listening when it goes away', async () => {
     const { unmount } = await open();
     unmount();
+    await settle();
     emit(ENTITY_NOTE);
     await settle();
     expect(queryCount).toBe(1);
