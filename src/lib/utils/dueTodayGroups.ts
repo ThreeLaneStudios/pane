@@ -99,6 +99,13 @@ export function dueDateLabel(date: unknown): string {
   return localDay(date).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
 }
 
+/** The page's heading: "Due today" only when `date` (YYYY-MM-DD) is the local day of `now`, otherwise "Due". */
+export function dueTitle(date: string, now: Date): string {
+  const two = (n: number) => String(n).padStart(2, '0');
+  const today = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+  return date === today ? 'Due today' : 'Due';
+}
+
 /** "Jul 20": absolute, never relative. */
 export function dueDatePill(date: string): string {
   return localDay(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });

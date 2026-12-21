@@ -20,7 +20,6 @@ const SRC_ROOT = resolve(__dirname, '../../');
 export const ALLOWED: Record<string, string> = {
   'lib/stores/canvas.ts': 'the view union and RENDERED_CANVAS_VIEWS',
   'lib/components/CanvasRenderer.svelte': 'the render branch, the band, and the page key',
-  'lib/components/DeskHeader.svelte': 'the band title and date',
   'lib/components/DueTodayView.svelte': 'the view itself',
   'lib/utils/dueTodayGroups.ts': 'the helpers',
   'lib/services/navigation.ts': 'the destination date',

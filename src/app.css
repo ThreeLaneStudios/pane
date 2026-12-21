@@ -93,6 +93,12 @@
   --due-font-meta: 12px;                          /* the project, the pill, the note's title, and a heading */
   --due-font-summary: 13px;
   --due-line-height: 1.35;
+  --due-block-max-width: 680px;                   /* the composed block: 640 of rows inside its side padding */
+  --due-block-top-grow: 1;                        /* the free space above the block, to the space below as 1 is to 2 */
+  --due-block-bottom-grow: 2;
+  --due-block-top-max: 240px;                     /* and never more above than this */
+  --due-font-heading: 20px;                       /* "Due today", or "Due" */
+  --due-font-date: 14px;                          /* the day in words under it */
 }
 
 /* === Dark Theme (SHIPPING DEFAULT) === */
