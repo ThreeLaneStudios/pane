@@ -414,10 +414,10 @@ describe('_frame.ts waits for the page\'s animations before measuring (#925 Q1)'
     (page.waitForFunction as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(PLUGIN_TIMEOUT());
     const base = (page.evaluate as unknown as (s: string) => Promise<unknown>).bind(page);
     (page as unknown as { evaluate: unknown }).evaluate = vi.fn(async (script: string) =>
-      script.includes('getAnimations') ? ['desk-bloom on DIV.desk-frame'] : base(script),
+      script.includes('getAnimations') ? ['desk-edge on DIV.desk-frame'] : base(script),
     );
     await expect(deriveStepFrame(page, 'open-the-desk', touched)).rejects.toThrow(
-      /journey step "open-the-desk": the page still has a running animation after 10000ms.*desk-bloom on DIV\.desk-frame/s,
+      /journey step "open-the-desk": the page still has a running animation after 10000ms.*desk-edge on DIV\.desk-frame/s,
     );
   });
 
@@ -435,7 +435,7 @@ describe('_frame.ts waits for the page\'s animations before measuring (#925 Q1)'
     const page = fakeTauriPage(candidates, viewport, box);
     const touched = wireTouchedToPage(oneTouchedElement('.thing'), page);
     (page.waitForFunction as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('webview gone'));
-    const evaluate = vi.fn(async () => ['desk-bloom on DIV.desk-frame']);
+    const evaluate = vi.fn(async () => ['desk-edge on DIV.desk-frame']);
     (page as unknown as { evaluate: unknown }).evaluate = evaluate;
     const err = await deriveStepFrame(page, 'open-the-desk', touched).then(
       () => new Error('resolved'),
