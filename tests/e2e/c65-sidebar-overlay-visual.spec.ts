@@ -6194,12 +6194,12 @@ for (const side of SIDES) {
  * measured boxes. The jobs list is mocked; nothing here runs a job.
  */
 const JOB_ROWS_927 = [
-  { id: 'job_ok', title: 'Weekly review of every open project and everything waiting on a reply', needs_ok: true, status: 'pending', kind: 'recurring', cron: '0 0 16 * * Fri' },
-  { id: 'job_run', title: 'Morning brief', needs_ok: false, status: 'running', kind: 'recurring', cron: '0 0 7 * * *' },
-  { id: 'job_pause', title: 'Follow-ups', needs_ok: false, status: 'paused', kind: 'recurring', cron: '0 0 9 * * *' },
+  { id: 'job_ok', title: 'Weekly review of every open project and everything waiting on a reply', needs_ok: true, status: 'pending', kind: 'recurring', cron: '0 16 * * 1' },
+  { id: 'job_run', title: 'Morning brief', needs_ok: false, status: 'running', kind: 'recurring', cron: '0 7 * * *' },
+  { id: 'job_pause', title: 'Follow-ups', needs_ok: false, status: 'paused', kind: 'recurring', cron: '0 9 * * 1-5' },
 ].map((j) => ({
   ...j, agent: 'Agent 1', agent_id: 'agent-0', project: 'Website Redesign', project_id: BOARD_PROJECT_ID, brief: 'Brief',
-  next_run_at: '2026-12-25T16:00:00Z', run_at: null, missed_count: 0, started_at: null, finished_at: null, last_error: null,
+  next_run_at: '2026-12-25 16:00:00', run_at: null, missed_count: 0, started_at: null, finished_at: '2026-12-18 16:00:00', last_error: null,
   session_id: `session_${j.id}`,
 }));
 
@@ -6324,6 +6324,8 @@ for (const side of SIDES) {
       };
     });
     const note = `frame ${JSON.stringify(b.frame)}, scrim ${JSON.stringify(b.scrim)}, window ${JSON.stringify(b.modal)}`;
+    const x = (await modal.locator('[aria-label="Close"] svg').boundingBox()) ?? { width: 0, height: 0 };
+    expect(Math.min(x.width, x.height), `the window's X is drawn: ${JSON.stringify(x)}`).toBeGreaterThan(0);
     expect(b.hitsChat, `the chat is what is under its own centre: ${note}`).toBe(true);
     for (const k of ['left', 'right', 'top', 'bottom'] as const) expect(Math.abs(b.scrim[k] - b.frame[k]), `the dim covers the frame, ${k}: ${note}`).toBeLessThanOrEqual(1);
     expect(b.modal.left >= b.frame.left && b.modal.right <= b.frame.right && b.modal.top >= b.frame.top && b.modal.bottom <= b.frame.bottom, `the window is inside the frame: ${note}`).toBe(true);
