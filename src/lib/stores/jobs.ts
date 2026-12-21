@@ -1,0 +1,72 @@
+/**
+ * jobs.ts: #927 + #928 (Part of #799), spec `docs/spec/home-views.md` §42.12.
+ *
+ * The one reader of the jobs list. The left menu's count and the Jobs page both read this store, so
+ * they can never disagree. It starts on the first subscriber (one read, and the two events that
+ * change a job) and clears when the last one leaves.
+ */
+import { listen } from '@tauri-apps/api/event';
+import { get, writable } from 'svelte/store';
+import * as api from '$lib/api';
+import { partitionScheduledJobs, type ScheduledJobRow } from '$lib/scheduledPanel';
+
+export interface JobsState {
+  rows: ScheduledJobRow[];
+  /** True from the first good read on (#957). */
+  loaded: boolean;
+  /** The latest read failed. A flag, never the rejection's text (#957). */
+  loadFailed: boolean;
+}
+
+const EMPTY: JobsState = { rows: [], loaded: false, loadFailed: false };
+const EVENTS = ['pane-chip-changed', 'pane-consent-changed'];
+
+// Numbers each read, so a read that is not the latest is ignored (#957).
+let latest = 0;
+
+const state = writable<JobsState>(EMPTY, () => {
+  void refreshJobs();
+  let stopped = false;
+  const unlisteners: (() => void)[] = [];
+  for (const name of EVENTS) {
+    const failed = (e: unknown) => console.warn('[JOBS] Could not listen for', name, e);
+    try {
+      Promise.resolve(listen(name, () => void refreshJobs()))
+        .then((off) => {
+          if (stopped) off?.();
+          else unlisteners.push(off);
+        })
+        .catch(failed);
+    } catch (e) {
+      failed(e);
+    }
+  }
+  return () => {
+    stopped = true;
+    unlisteners.forEach((off) => off?.());
+    latest++;
+    state.set(EMPTY);
+  };
+});
+
+export const jobs = { subscribe: state.subscribe };
+
+/** Reads the list again. A failure keeps the last rows and sets `loadFailed`. */
+export async function refreshJobs(): Promise<void> {
+  const seq = ++latest;
+  try {
+    const rows = await api.listScheduledJobs();
+    if (seq !== latest) return;
+    state.set({ rows, loaded: true, loadFailed: false });
+  } catch (e) {
+    console.error('[JOBS] listScheduledJobs failed:', e);
+    if (seq !== latest) return;
+    state.set({ ...get(state), loadFailed: true });
+  }
+}
+
+/** The menu's numbers: the Active tab's rows, and those among them that need the user's OK. */
+export function jobBadge(rows: ScheduledJobRow[]): { active: number; needsOk: number } {
+  const { active } = partitionScheduledJobs(rows);
+  return { active: active.length, needsOk: active.filter((r) => r.needs_ok).length };
+}
