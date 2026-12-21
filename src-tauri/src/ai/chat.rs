@@ -2159,7 +2159,7 @@ pub(crate) fn created_item_navigate_action(
     };
     eprintln!("[AI-STREAM] Auto-navigate to created {}: {}", tool_name, note_id);
     let nav_ctx = conn.query_row(
-        "SELECT COALESCE(n.project_id, ''), COALESCE(p.name, ''), n.folder_id, COALESCE(f.name, '') \
+        "SELECT COALESCE(n.project_id, ''), COALESCE(p.name, ''), n.folder_id, COALESCE(f.name, ''), n.title \
          FROM notes n LEFT JOIN projects p ON p.id = n.project_id \
          LEFT JOIN projects f ON f.id = n.folder_id \
          WHERE n.id = ?1",
@@ -2170,12 +2170,14 @@ pub(crate) fn created_item_navigate_action(
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         },
     );
     Some(match nav_ctx {
-        Ok((pid, pname, fid, fname)) => serde_json::json!({
+        Ok((pid, pname, fid, fname, title)) => serde_json::json!({
             "note_id": note_id,
+            "note_title": title,
             "project_id": pid,
             "project_name": pname,
             "folder_id": fid,
@@ -2240,6 +2242,27 @@ pub(crate) fn show_view_pending_reply(
 /// shorter results list; every call that ran left exactly one result.
 pub(crate) fn concluded_calls<T: Clone>(calls: &[T], results_len: usize) -> Vec<T> {
     calls[..results_len.min(calls.len())].to_vec()
+}
+
+/// #924 (spec home-views §42.14): puts `opened`, the view the Desk opens for
+/// this reply, on the saved call at `index`, and takes it off every other one,
+/// so a reply holds at most one. An `error` action opens nothing and is never
+/// put on a call. Only the saved calls are touched, never what a provider is sent.
+fn stamp_opened_call(calls: &mut [serde_json::Value], index: usize, action: &serde_json::Value) {
+    if action.get("error").is_some() {
+        return;
+    }
+    for call in calls.iter_mut() {
+        if let Some(fields) = call.as_object_mut() {
+            fields.remove("opened");
+        }
+    }
+    match calls.get_mut(index).and_then(|c| c.as_object_mut()) {
+        Some(fields) => {
+            fields.insert("opened".to_string(), action.clone());
+        }
+        None => eprintln!("[AI-STREAM] No saved call at {} to hold the opened view", index),
+    }
 }
 
 /// Finds the note a `navigate` call names: a UUID (dashed or plain hex), an
@@ -4720,7 +4743,7 @@ mod auto_continue_tests_3050_pr3 {
     /// Mutation check (actually run, not claimed — this is the exact gap
     /// Reed's audit named): disabling ONLY the inner per-call check
     /// (`if cancel.load(Ordering::Relaxed) { ... break; }` inside the
-    /// `for (_tool_call_idx, tool_call) in tool_calls.iter().enumerate()`
+    /// `for (tool_call_idx, tool_call) in tool_calls.iter().enumerate()`
     /// loop — mutated to `if false && cancel.load(Ordering::Relaxed)`),
     /// leaving the outer top-of-loop check at the top of `loop { .. }`
     /// untouched, turns this red:
@@ -12419,7 +12442,10 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                     // (the old `tool_call_idx > 0` exemption is removed
                     // below); `enumerate()` kept only so a future need for
                     // positional logging doesn't require re-adding it.
-                    for (_tool_call_idx, tool_call) in tool_calls.iter().enumerate() {
+                    // #924: the call of this batch whose view is the pending one.
+                    let mut opened_at: Option<usize> = None;
+
+                    for (tool_call_idx, tool_call) in tool_calls.iter().enumerate() {
                         eprintln!(
                             "[AI-STREAM] Executing: {} with params: {:?}",
                             tool_call.name, tool_call.params
@@ -13063,6 +13089,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                                 tool_results_for_provider.push(decision.reply);
                                                 if decision.action.is_some() {
                                                     navigate_action = decision.action;
+                                                    opened_at = Some(tool_call_idx);
                                                 }
                                             }
                                         }
@@ -13103,6 +13130,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                     tool_results_for_provider.push(decision.reply);
                                     if decision.action.is_some() {
                                         navigate_action = decision.action;
+                                        opened_at = Some(tool_call_idx);
                                     }
                                 }
                             }
@@ -13132,6 +13160,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             let (sets, reply, log) = decide_page_tool(navigate_action.as_ref(), view, label);
                             if sets {
                                 navigate_action = Some(serde_json::json!({ "view": view }));
+                                opened_at = Some(tool_call_idx);
                             }
                             tool_results_log.push(log);
                             tool_results_for_provider.push(reply);
@@ -13224,6 +13253,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
 
                                     if let Ok(ctx) = nav_context {
                                         navigate_action = Some(ctx);
+                                        opened_at = Some(tool_call_idx);
                                         let title = navigate_action
                                             .as_ref()
                                             .and_then(|n| n.get("note_title"))
@@ -13277,6 +13307,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                             &pid,
                                             &project_name,
                                         ));
+                                        opened_at = Some(tool_call_idx);
                                         tool_results_log
                                             .push(format!("✅ Navigating to {}", project_name));
                                         tool_results_for_provider
@@ -13510,6 +13541,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                             created_item_navigate_action(&conn_guard2, &tool_call.name, &msg)
                                         {
                                             navigate_action = Some(action);
+                                            opened_at = Some(tool_call_idx);
                                         }
                                     }
                                     // #2972 stage 1 (§34.7): unconditional, entity-identified
@@ -13597,6 +13629,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         created_item_navigate_action(&conn_guard2, &tool_call.name, &msg)
                                     {
                                         navigate_action = Some(action);
+                                        opened_at = Some(tool_call_idx);
                                     }
                                 }
                                 // For read_project_memory: compose a conversational response if model didn't
@@ -13691,8 +13724,13 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         super::canonical_format::tool_calls_to_canonical(&tool_calls);
 
                     // Accumulate tool calls and results for final done event
+                    let batch_start = all_tool_calls.len();
                     if let serde_json::Value::Array(ref arr) = tool_calls_value {
                         all_tool_calls.extend(arr.clone());
+                    }
+                    // #924: the saved call whose view the done event carries.
+                    if let (Some(index), Some(action)) = (opened_at, &navigate_action) {
+                        stamp_opened_call(&mut all_tool_calls, batch_start + index, action);
                     }
                     all_tool_results.extend(tool_results_log.clone());
                     // #3161 PR 1 — the one extend site, same shape as
