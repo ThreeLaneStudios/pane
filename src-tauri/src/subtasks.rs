@@ -336,9 +336,11 @@ pub(crate) fn get_due_today_items_query(
                 NULL             AS parent_note_id,
                 n.id             AS note_id,
                 CASE WHEN n.status = 'done' THEN 2 ELSE 0 END AS sort_group,
-                lower(n.title)   AS title_lower
+                lower(n.title)   AS title_lower,
+                cc.color         AS category_color
             FROM notes n
             LEFT JOIN projects p ON p.id = n.project_id
+            LEFT JOIN category_colors cc ON cc.category = p.category
             WHERE n.due_date = ?1
               AND n.deleted_at IS NULL
 
@@ -354,10 +356,12 @@ pub(crate) fn get_due_today_items_query(
                 n.id             AS parent_note_id,
                 n.id             AS note_id,
                 CASE WHEN s.done = 0 THEN 1 ELSE 3 END AS sort_group,
-                lower(s.text)    AS title_lower
+                lower(s.text)    AS title_lower,
+                cc.color         AS category_color
             FROM subtasks s
             JOIN notes n ON n.id = s.note_id
             LEFT JOIN projects p ON p.id = n.project_id
+            LEFT JOIN category_colors cc ON cc.category = p.category
             WHERE s.due_date = ?1
               AND n.deleted_at IS NULL
 
@@ -377,7 +381,7 @@ pub(crate) fn get_due_today_items_query(
                 parent_note_title: row.get(5)?,
                 parent_note_id: row.get(6)?,
                 note_id: row.get(7)?,
-                category_color: None,
+                category_color: row.get(10)?,
             })
         })
         .map_err(|e| format!("Failed to query due-today items: {}", e))?
