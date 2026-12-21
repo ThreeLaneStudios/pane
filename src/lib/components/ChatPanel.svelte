@@ -15,6 +15,7 @@
   import ConsentCard from '$lib/components/ConsentCard.svelte';
   import JobReceipt from '$lib/components/JobReceipt.svelte';
   import { receiptAnchor } from '$lib/jobReceipt';
+  import { ONE_VIEW_NOTICE, hasOneViewNotice } from '$lib/utils/oneViewNotice';
   import { formatModelName } from '$lib/utils/modelNames';
   import { FRESH_SESSION_HINT, FRESH_SESSION_HINT_HOME } from '$lib/stores/sessionStore';
   import { isSystemNoiseMessage } from '$lib/services/messageVisibility';
@@ -1287,6 +1288,9 @@
               </div>
             {/if}
           {/if}
+          {#if message.role === 'assistant' && hasOneViewNotice(message.tool_results)}
+            <div class="one-view-notice">{ONE_VIEW_NOTICE}</div>
+          {/if}
           {#if message.attachment_ids}
             <div class="message-attachments">
               {#each message.attachment_ids.split(',').filter(Boolean) as attId (attId)}
@@ -1542,6 +1546,12 @@
 {/if}
 
 <style>
+  /* #921: the line under a reply that asked for a second view. */
+  .one-view-notice {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--text-tertiary);
+  }
   .tool-calls-section {
     margin-top: 6px;
     background: rgba(255, 255, 255, 0.03);

@@ -2205,7 +2205,7 @@ pub(crate) fn navigate_pending_reply(
     if same {
         format!("Already opening '{}'.", label)
     } else {
-        "Another view is already opening. Only one view opens per reply, so this one was not opened.".to_string()
+        ONE_VIEW_REFUSED_REPLY.to_string()
     }
 }
 
@@ -2231,7 +2231,7 @@ pub(crate) fn show_view_pending_reply(
     if same {
         format!("Already opening: {}.", shown.strip_prefix("Showing ").unwrap_or(shown))
     } else {
-        "Another view is already opening. Only one view opens per reply, so this one was not opened.".to_string()
+        ONE_VIEW_REFUSED_REPLY.to_string()
     }
 }
 
@@ -2918,6 +2918,103 @@ pub(crate) fn decide_show_view(
     }
 }
 
+/// Decides one `show_due_today` call (#921): the action for the screen (none
+/// when the call is refused), the text the agent is told, and the line for the
+/// tool-results log. `today` is passed in, so the default is testable and the
+/// resolved date rides in the action (the view is anchored to it and does not
+/// roll over at midnight). A blank or absent `date` means `today`. A value that
+/// is not text, or text that is not a real calendar date, is refused with the
+/// format named and nothing opens, so a corrected call in the same reply still
+/// works. The parse decides, not `normalize_date`, which returns text it cannot
+/// read as it is. The reply gives counts only, never titles: the view shows
+/// them. It reuses `get_due_today_items_query`, the Due Today block's query.
+pub(crate) fn decide_due_today(
+    conn: &rusqlite::Connection,
+    date_param: Option<&serde_json::Value>,
+    today: chrono::NaiveDate,
+) -> ShowViewDecision {
+    let refuse = |reply: String| ShowViewDecision { action: None, log: format!("⚠️ {}", reply), reply };
+    let format_hint = "show_due_today: date must be text in the form YYYY-MM-DD. Nothing was opened.";
+    let date = match date_param {
+        None | Some(serde_json::Value::Null) => today,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => today,
+        Some(serde_json::Value::String(s)) => {
+            let readable = crate::ai::tools::normalize_date(s);
+            match chrono::NaiveDate::parse_from_str(&readable, "%Y-%m-%d") {
+                Ok(d) => d,
+                Err(_) => return refuse(format_hint.to_string()),
+            }
+        }
+        Some(_) => return refuse(format_hint.to_string()),
+    };
+    let date_text = date.format("%Y-%m-%d").to_string();
+    let items = match crate::subtasks::get_due_today_items_query(conn, &date_text) {
+        Ok(items) => items,
+        Err(e) => {
+            eprintln!("[AI-STREAM] show_due_today: query failed: {}", e);
+            return refuse("show_due_today failed: could not read what is due. Nothing was opened.".to_string());
+        }
+    };
+    let action = serde_json::json!({ "view": crate::ai::tools::DUE_TODAY_VIEW, "date": date_text });
+    let reply = if items.is_empty() {
+        format!("Nothing is due on {}.", date_text)
+    } else {
+        let tasks = items.iter().filter(|i| i.kind == "task").count();
+        let lists = items.iter().filter(|i| i.kind == "subtask").count();
+        let done = items.iter().filter(|i| i.done).count();
+        format!(
+            "Showing what is due on {}: {} {}, {} {}, {} done.",
+            date_text,
+            tasks,
+            if tasks == 1 { "task" } else { "tasks" },
+            lists,
+            if lists == 1 { "task-list item" } else { "task-list items" },
+            done
+        )
+    };
+    ShowViewDecision { action: Some(action), log: format!("✅ {}", reply), reply }
+}
+
+/// The answer to a `show_due_today` call made while a view is already pending
+/// in the same reply (#921). Only the same view for the same date is "already
+/// opening"; anything else is told, truthfully, that one view opens per reply.
+pub(crate) fn due_today_pending_reply(pending: &serde_json::Value, target: &serde_json::Value) -> String {
+    let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    let view = crate::ai::tools::DUE_TODAY_VIEW;
+    let same = text(pending, "view").as_deref() == Some(view)
+        && text(target, "view").as_deref() == Some(view)
+        && text(pending, "date").is_some()
+        && text(pending, "date") == text(target, "date");
+    if same {
+        format!("Already opening: what is due on {}.", text(target, "date").unwrap_or_default())
+    } else {
+        ONE_VIEW_REFUSED_REPLY.to_string()
+    }
+}
+
+/// What a page tool (`navigate_home`, `navigate_all_projects`,
+/// `navigate_all_tasks`, `navigate_trash`) does once a view may already be
+/// pending (#921). Nothing pending: it sets its view. The same page pending (a
+/// bare `{ "view": v }`): "Already opening". Any other pending view: refused,
+/// and the result is the refusal, never "Navigated".
+pub(crate) fn decide_page_tool(
+    pending: Option<&serde_json::Value>,
+    view: &str,
+    label: &str,
+) -> (bool, String, String) {
+    match pending {
+        None => {
+            let reply = format!("Navigated to {}", label);
+            (true, reply.clone(), reply)
+        }
+        Some(p) if *p == serde_json::json!({ "view": view }) => {
+            let reply = format!("Already opening: {}.", label);
+            (false, reply.clone(), format!("✅ {}", reply))
+        }
+        Some(_) => (false, ONE_VIEW_REFUSED_REPLY.to_string(), ONE_VIEW_LOG.to_string()),
+    }
+}
+
 /// True when a `navigate` call carries a `folder_id` it must refuse: the field
 /// is present and is not null or blank text. `navigate` opens a note or a
 /// project's board; a folder's tab is `show_view`'s.
@@ -3308,20 +3405,33 @@ pub(crate) async fn call_remote_tool_with_oauth_refresh_via<R: tauri::Runtime>(
     }
 }
 
-/// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view`).
+/// §36.5.3 — every tool name that drives the UI (`navigate*` / `show_view` /
+/// `show_due_today`).
 /// Offered but a no-op in a proactive turn — see the
 /// `NAV_TOOLS.contains(...)` wrapper inside `run_agent_loop`'s tool-call
 /// loop, placed immediately after the `check_proactive_tool_policy` gate and
 /// before any of the three structurally-separate navigate-family branches
 /// (plain `navigate`, `show_view`, and the four-way navigate_home/.../
 /// navigate_trash match) that follow it.
-const NAV_TOOLS: [&str; 6] = [
+/// #921: the one line Pane writes under a reply that asked for a second view.
+/// Saved bare (no emoji prefix) as the tool-results entry of every refusing
+/// call; `src/lib/utils/oneViewNotice.ts` holds the same text and a vitest
+/// pins the two together.
+const ONE_VIEW_LOG: &str = "Only one view shows at a time.";
+
+/// What the agent is told when a second view is refused: the same words at every
+/// refusing site. (The user sees `ONE_VIEW_LOG`, not this.)
+const ONE_VIEW_REFUSED_REPLY: &str =
+    "Another view is already opening. Only one view opens per reply, so this one was not opened.";
+
+const NAV_TOOLS: [&str; 7] = [
     "navigate",
     "show_view",
     "navigate_home",
     "navigate_all_projects",
     "navigate_all_tasks",
     "navigate_trash",
+    "show_due_today",
 ];
 
 /// §36.5.1 — the dispatch-time half of the two-layer proactive-turn tool
@@ -12936,17 +13046,14 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                                 tool_results_log.push(if kept {
                                                     format!("✅ show_view: {}", reply)
                                                 } else {
-                                                    "⚠️ show_view: another view is already opening".to_string()
+                                                    ONE_VIEW_LOG.to_string()
                                                 });
                                                 tool_results_for_provider.push(reply);
                                             }
                                             (Some(_), None) => {
                                                 // Refused as well as pending: the first view stands.
-                                                tool_results_log.push("⚠️ show_view: another view is already opening".to_string());
-                                                tool_results_for_provider.push(
-                                                    "Another view is already opening. Only one view opens per reply, so this one was not opened."
-                                                        .to_string(),
-                                                );
+                                                tool_results_log.push(ONE_VIEW_LOG.to_string());
+                                                tool_results_for_provider.push(ONE_VIEW_REFUSED_REPLY.to_string());
                                             }
                                             (None, _) => {
                                                 if decision.action.is_none() {
@@ -12959,6 +13066,43 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        // #921: `show_due_today`. Read-only, needs no project, and
+                        // reads nothing from the page. One result and one log line
+                        // per call. One view opens per reply: the first wins.
+                        if tool_call.name == "show_due_today" {
+                            let decision = {
+                                let conn_guard = db_clone.0.lock().unwrap();
+                                decide_due_today(&conn_guard, tool_call.params.get("date"), chrono::Local::now().date_naive())
+                            };
+                            match (&navigate_action, &decision.action) {
+                                (Some(pending), Some(target)) => {
+                                    let reply = due_today_pending_reply(pending, target);
+                                    tool_results_log.push(if reply.starts_with("Already opening") {
+                                        format!("✅ show_due_today: {}", reply)
+                                    } else {
+                                        ONE_VIEW_LOG.to_string()
+                                    });
+                                    tool_results_for_provider.push(reply);
+                                }
+                                (Some(_), None) => {
+                                    // Refused as well as pending: the first view stands.
+                                    tool_results_log.push(ONE_VIEW_LOG.to_string());
+                                    tool_results_for_provider.push(ONE_VIEW_REFUSED_REPLY.to_string());
+                                }
+                                (None, _) => {
+                                    if decision.action.is_none() {
+                                        eprintln!("[AI-STREAM] show_due_today: refused: {}", decision.reply);
+                                    }
+                                    tool_results_log.push(decision.log);
+                                    tool_results_for_provider.push(decision.reply);
+                                    if decision.action.is_some() {
+                                        navigate_action = decision.action;
                                     }
                                 }
                             }
@@ -12983,11 +13127,14 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             };
                             // The done event is the one path that moves the
                             // screen (#909, #1093): no `pane-navigate` emit.
-                            if navigate_action.is_none() {
+                            // #921: when a view is already pending, the result and the
+                            // log are the refusal (or "already opening"), never "Navigated".
+                            let (sets, reply, log) = decide_page_tool(navigate_action.as_ref(), view, label);
+                            if sets {
                                 navigate_action = Some(serde_json::json!({ "view": view }));
                             }
-                            tool_results_log.push(format!("Navigated to {}", label));
-                            tool_results_for_provider.push(format!("Navigated to {}", label));
+                            tool_results_log.push(log);
+                            tool_results_for_provider.push(reply);
                             continue;
                         }
 
@@ -13035,7 +13182,11 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         project_id.as_deref(),
                                         &label,
                                     );
-                                    tool_results_log.push(format!("ℹ️ {}", reply));
+                                    tool_results_log.push(if reply.starts_with("Already opening") {
+                                        format!("ℹ️ {}", reply)
+                                    } else {
+                                        ONE_VIEW_LOG.to_string()
+                                    });
                                     tool_results_for_provider.push(reply);
                                 }
                             }
@@ -25822,7 +25973,7 @@ mod tests_1030_drop_tools_section {
     #[test]
     fn openclaw_prompt_names_no_tool_but_the_wire_still_carries_them() {
         let tools = tools_for("openclaw");
-        assert_eq!(tools.len(), 42, "the OpenClaw wire list changed (with crew)");
+        assert_eq!(tools.len(), 43, "the OpenClaw wire list changed (with crew)");
         let mut hasher = Sha256::new();
         for t in &tools {
             let v = serde_json::json!({"name": t.name, "description": t.description, "parameters": t.parameters});
@@ -25831,7 +25982,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "fbc019e91aca71329164bf7bd62bf3caaa812d6406b5fd4aa46ddb8bb90902c6",
+            "7cf113a1913bbc54334339be0a80a1341f46a51473ceef6be31d847c70f4db06",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -26772,16 +26923,17 @@ mod tests_902_list_all_sessions {
 }
 
 /// #907 (Part of #799): `NAV_TOOLS` shrinks to the six tools that remain.
+/// #921 adds `show_due_today`, so it is seven.
 #[cfg(test)]
 mod tests_907_nav_tools {
     use super::*;
 
-    /// R2: exactly the six remaining navigation tools, each a registered tool.
+    /// R2: exactly the seven navigation tools, each a registered tool.
     #[test]
-    fn r2_nav_tools_is_exactly_the_six_remaining_and_each_is_registered() {
+    fn r2_nav_tools_is_exactly_the_seven_and_each_is_registered() {
         assert_eq!(
             NAV_TOOLS.to_vec(),
-            vec!["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash"]
+            vec!["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today"]
         );
         let registered: Vec<String> = crate::ai::tools::get_pane_tools().into_iter().map(|t| t.name).collect();
         for n in NAV_TOOLS {
@@ -26813,7 +26965,7 @@ mod tests_909_agent_navigation {
     }
 
     /// One provider reply carrying every named tool call, in order.
-    fn calls_body(calls: &[(&str, &str)]) -> String {
+    pub(super) fn calls_body(calls: &[(&str, &str)]) -> String {
         let items: Vec<String> = calls
             .iter()
             .map(|(name, args)| format!(r#"{{"function":{{"name":"{}","arguments":{}}}}}"#, name, args))
@@ -26829,12 +26981,12 @@ mod tests_909_agent_navigation {
         "{\"model\":\"test-model\",\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}\n".to_string()
     }
 
-    struct Fixture {
-        db: DbState,
+    pub(super) struct Fixture {
+        pub(super) db: DbState,
         _root: tempfile::TempDir,
     }
 
-    fn fixture() -> Fixture {
+    pub(super) fn fixture() -> Fixture {
         let root = tempfile::tempdir().expect("tempdir");
         std::env::set_var("PANE_TEST_ROOT", root.path());
         let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
@@ -26842,7 +26994,7 @@ mod tests_909_agent_navigation {
         Fixture { db: DbState::new(conn), _root: root }
     }
 
-    fn seed_project(db: &DbState, id: &str, name: &str) {
+    pub(super) fn seed_project(db: &DbState, id: &str, name: &str) {
         db.0.lock()
             .unwrap()
             .execute(
@@ -26852,21 +27004,21 @@ mod tests_909_agent_navigation {
             .expect("seed project");
     }
 
-    struct Out {
+    pub(super) struct Out {
         /// Every `ai-stream-chunk` payload that carried a non-null `navigate`.
-        navigates: Vec<serde_json::Value>,
-        pane_navigate_emits: u64,
+        pub(super) navigates: Vec<serde_json::Value>,
+        pub(super) pane_navigate_emits: u64,
         /// The last request body the provider saw: it carries every tool result.
-        last_request: String,
+        pub(super) last_request: String,
         /// Every request body the provider saw, in order (#1137).
-        requests: Vec<String>,
+        pub(super) requests: Vec<String>,
         /// The `tool_results` lines and the `toolCalls` count of the last `done` event (#1137).
-        done_results: Vec<String>,
-        done_calls: usize,
+        pub(super) done_results: Vec<String>,
+        pub(super) done_calls: usize,
     }
 
     /// The content of every `tool` message in one request body, in order.
-    fn tool_msgs(body: &str) -> Vec<String> {
+    pub(super) fn tool_msgs(body: &str) -> Vec<String> {
         let v: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
         v.get("messages")
             .and_then(|m| m.as_array())
@@ -26879,7 +27031,18 @@ mod tests_909_agent_navigation {
             .unwrap_or_default()
     }
 
-    async fn run(replies: Vec<String>, context: Option<serde_json::Value>, db: &DbState) -> Out {
+    pub(super) async fn run(replies: Vec<String>, context: Option<serde_json::Value>, db: &DbState) -> Out {
+        run_as(replies, context, db, TurnOrigin::User, None).await
+    }
+
+    /// `run`, for a chosen turn origin (a background job is `TurnOrigin::Job`).
+    pub(super) async fn run_as(
+        replies: Vec<String>,
+        context: Option<serde_json::Value>,
+        db: &DbState,
+        origin: TurnOrigin,
+        policy: Option<ContinuePolicy>,
+    ) -> Out {
         let call_count = Arc::new(AtomicU64::new(0));
         let for_mock = call_count.clone();
         let total = replies.len();
@@ -26962,8 +27125,8 @@ mod tests_909_agent_navigation {
             tools: vec![],
             own_turn_session_id: "test-session-909".to_string(),
             own_turn_is_openclaw: false,
-            turn_origin: TurnOrigin::User,
-            continue_policy: None,
+            turn_origin: origin,
+            continue_policy: policy,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         run_agent_loop(inputs).await;
@@ -27645,5 +27808,365 @@ mod tests_909_agent_navigation {
         assert!(r13.contains("create_note") && r13.contains("create_sheet"), "{}", r13);
         assert!(r13.contains("by themselves") || r13.contains("on their own"), "creation opens the result by itself: {}", r13);
         assert!(!rules.contains("the Desk's project") && !rules.contains("Home's project"));
+    }
+}
+
+/// #921 (Part of #799): the due-today tool and the one-view line.
+#[cfg(test)]
+mod tests_921_due_today_tool {
+    use super::tests_909_agent_navigation::{calls_body, fixture, run, run_as, seed_project, tool_msgs};
+    use super::*;
+    use serial_test::serial;
+
+    const TODAY: &str = "2026-12-18";
+    const REFUSED: &str = "Another view is already opening. Only one view opens per reply, so this one was not opened.";
+
+    fn day(s: &str) -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").expect("test date")
+    }
+
+    fn conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("migrations");
+        conn
+    }
+
+    fn task(conn: &rusqlite::Connection, id: &str, status: &str, due: &str, project: Option<&str>, deleted: bool) {
+        conn.execute(
+            "INSERT INTO notes (id, title, status, due_date, project_id, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, format!("Title of {}", id), status, due, project, if deleted { Some("2026-12-01") } else { None }],
+        )
+        .unwrap();
+    }
+
+    fn item(conn: &rusqlite::Connection, id: &str, note_id: &str, due: &str, done: bool) {
+        conn.execute(
+            "INSERT INTO subtasks (id, note_id, text, due_date, done, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, datetime('now'), datetime('now'))",
+            rusqlite::params![id, note_id, format!("Text of {}", id), due, done as i64],
+        )
+        .unwrap();
+    }
+
+    fn text(s: &str) -> serde_json::Value {
+        serde_json::json!(s)
+    }
+
+    // ---- the registry and the permission lists ----
+
+    #[test]
+    fn due_today_is_in_nav_tools_and_not_in_mutate_existing_tools() {
+        assert!(NAV_TOOLS.contains(&"show_due_today"), "a job must no-op it");
+        assert!(!MUTATE_EXISTING_TOOLS.contains(&"show_due_today"));
+        assert!(!crate::ai::tools::PROACTIVE_WITHHELD_TOOLS.contains(&"show_due_today"), "offered in a job, then a no-op");
+        assert_eq!(MUTATE_EXISTING_TOOLS.len(), 23, "the write list does not move");
+    }
+
+    // ---- the decision ----
+
+    #[test]
+    fn decide_due_today_defaults_to_the_passed_in_today() {
+        let conn = conn();
+        for param in [None, Some(serde_json::Value::Null), Some(text("")), Some(text("   "))] {
+            let d = decide_due_today(&conn, param.as_ref(), day(TODAY));
+            let action = d.action.expect("a blank date means today");
+            assert_eq!(action["date"], TODAY, "{:?}", param);
+        }
+        let d = decide_due_today(&conn, Some(&text("2026-12-01")), day(TODAY));
+        assert_eq!(d.action.expect("an explicit date")["date"], "2026-12-01");
+    }
+
+    #[test]
+    fn decide_due_today_refuses_a_bad_date_and_sets_no_action() {
+        let conn = conn();
+        for bad in [text("2026-02-30"), text("tomorrow"), text("blursday"), serde_json::json!(5), serde_json::json!(true), serde_json::json!({"d": 1})] {
+            let d = decide_due_today(&conn, Some(&bad), day(TODAY));
+            assert!(d.action.is_none(), "{:?} must not navigate", bad);
+            assert!(d.reply.contains("YYYY-MM-DD"), "the refusal names the format: {}", d.reply);
+            assert!(d.reply.contains("Nothing was opened"), "{}", d.reply);
+            assert!(d.log.starts_with("⚠️ "), "{}", d.log);
+        }
+    }
+
+    #[test]
+    fn decide_due_today_refuses_when_the_query_fails() {
+        let conn = conn();
+        conn.execute("DROP TABLE subtasks", []).unwrap();
+        let d = decide_due_today(&conn, None, day(TODAY));
+        assert!(d.action.is_none(), "a database error must not navigate");
+        assert!(d.reply.contains("Nothing was opened"), "{}", d.reply);
+        assert!(!d.reply.is_empty() && d.log.starts_with("⚠️ "), "{:?}", d.log);
+    }
+
+    #[test]
+    fn due_today_result_counts_come_from_the_existing_query() {
+        let conn = conn();
+        conn.execute("INSERT INTO projects (id, name) VALUES ('p-1', 'Alpha')", []).unwrap();
+        conn.execute("INSERT INTO projects (id, name) VALUES ('p-2', 'Beta')", []).unwrap();
+        task(&conn, "t-open-1", "todo", TODAY, Some("p-1"), false);
+        task(&conn, "t-open-2", "todo", TODAY, Some("p-2"), false);
+        task(&conn, "t-done", "done", TODAY, Some("p-1"), false);
+        task(&conn, "t-deleted", "todo", TODAY, Some("p-1"), true);
+        task(&conn, "t-other-day", "todo", "2026-12-19", Some("p-1"), false);
+        item(&conn, "s-open", "t-open-1", TODAY, false);
+        item(&conn, "s-done", "t-open-2", TODAY, true);
+        item(&conn, "s-other-day", "t-open-1", "2026-12-19", false);
+        let rows = crate::subtasks::get_due_today_items_query(&conn, TODAY).unwrap();
+        let d = decide_due_today(&conn, None, day(TODAY));
+        let tasks = rows.iter().filter(|r| r.kind == "task").count();
+        let items = rows.iter().filter(|r| r.kind == "subtask").count();
+        let done = rows.iter().filter(|r| r.done).count();
+        assert_eq!((tasks, items, done), (3, 2, 2), "the fixture itself");
+        assert_eq!(d.reply, format!("Showing what is due on {}: 3 tasks, 2 task-list items, 2 done.", TODAY));
+        assert!(!d.reply.contains("Title of") && !d.reply.contains("Text of"), "counts only, never titles: {}", d.reply);
+        // A date with nothing still opens the view.
+        let empty = decide_due_today(&conn, Some(&text("2026-01-02")), day(TODAY));
+        assert_eq!(empty.reply, "Nothing is due on 2026-01-02.");
+        assert_eq!(empty.action.expect("an empty day still opens the view")["date"], "2026-01-02");
+    }
+
+    #[test]
+    fn due_today_result_line_shape_is_pinned() {
+        let conn = conn();
+        task(&conn, "t-1", "todo", TODAY, None, false);
+        let one = decide_due_today(&conn, None, day(TODAY));
+        assert_eq!(one.reply, "Showing what is due on 2026-12-18: 1 task, 0 task-list items, 0 done.");
+        assert_eq!(one.log, format!("✅ {}", one.reply));
+        item(&conn, "s-1", "t-1", TODAY, true);
+        let two = decide_due_today(&conn, None, day(TODAY));
+        assert_eq!(two.reply, "Showing what is due on 2026-12-18: 1 task, 1 task-list item, 1 done.");
+    }
+
+    #[test]
+    fn due_today_action_has_the_view_and_the_date_and_no_project() {
+        let conn = conn();
+        let d = decide_due_today(&conn, Some(&text(" 2026-12-01 ")), day(TODAY));
+        let action = d.action.expect("action");
+        assert_eq!(action, serde_json::json!({ "view": crate::ai::tools::DUE_TODAY_VIEW, "date": "2026-12-01" }));
+        assert!(action.get("project_id").is_none());
+    }
+
+    // ---- the loop ----
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn due_today_works_in_a_home_session_and_in_a_project_session() {
+        for context in [None, Some(serde_json::json!({ "projectId": "p-1" }))] {
+            let f = fixture();
+            seed_project(&f.db, "p-1", "Alpha");
+            seed_project(&f.db, "p-2", "Beta");
+            {
+                let conn = f.db.0.lock().unwrap();
+                task(&conn, "t-a", "todo", "2026-12-01", Some("p-1"), false);
+                task(&conn, "t-b", "todo", "2026-12-01", Some("p-2"), false);
+            }
+            let out = run(vec![calls_body(&[("show_due_today", r#"{"date":"2026-12-01"}"#)])], context.clone(), &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+            assert_eq!(out.navigates[0], serde_json::json!({ "view": "due_today", "date": "2026-12-01" }), "{:?}", context);
+            let told = tool_msgs(&out.requests[1]);
+            assert_eq!(told, vec!["Showing what is due on 2026-12-01: 2 tasks, 0 task-list items, 0 done.".to_string()], "every project, {:?}", context);
+            assert_eq!(out.pane_navigate_emits, 0, "the done event is the only path");
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn due_today_with_no_date_uses_the_local_date_and_puts_it_in_the_action() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("show_due_today", "{}")])], None, &f.db).await;
+        let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+        // A run across midnight could differ by a day; the action must be one of the two.
+        let got = out.navigates[0]["date"].as_str().expect("a date").to_string();
+        let tomorrow = (chrono::Local::now().date_naive() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        assert!(got == today || got == tomorrow, "{} vs {}", got, today);
+        assert_eq!(out.navigates[0]["view"], "due_today");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_bad_date_in_the_loop_navigates_nowhere_and_a_corrected_call_still_works() {
+        let f = fixture();
+        task(&f.db.0.lock().unwrap(), "t-1", "todo", "2026-12-02", None, false);
+        let out = run(
+            vec![calls_body(&[("show_due_today", r#"{"date":"blursday"}"#), ("show_due_today", r#"{"date":"2026-12-02"}"#)])],
+            None,
+            &f.db,
+        )
+        .await;
+        let told = tool_msgs(&out.requests[1]);
+        assert!(told[0].contains("YYYY-MM-DD") && told[0].contains("Nothing was opened"), "{:?}", told);
+        assert!(told[1].starts_with("Showing what is due on 2026-12-02"), "{:?}", told);
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        assert_eq!(out.navigates[0]["date"], "2026-12-02");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn due_today_in_a_background_job_does_nothing_and_says_so() {
+        let f = fixture();
+        let out = run_as(
+            vec![calls_body(&[("show_due_today", "{}")])],
+            None,
+            &f.db,
+            TurnOrigin::Job,
+            Some(ContinuePolicy { ceiling_remaining: 200 }),
+        )
+        .await;
+        assert!(out.navigates.is_empty(), "a job never moves the screen: {:?}", out.navigates);
+        assert_eq!(tool_msgs(&out.requests[1]), vec!["Not available in a background job.".to_string()]);
+    }
+
+    /// The first view of each kind opens; the second call is refused and the first stays.
+    async fn pending_then(first: &[(&str, &str)], then: (&str, &str)) -> super::tests_909_agent_navigation::Out {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        f.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, project_id, file_path, status, updated_at) VALUES ('n-any', 'Any Note', '', 'p-1', '', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        let mut calls: Vec<(&str, &str)> = first.to_vec();
+        calls.push(then);
+        let out = run(vec![calls_body(&calls)], None, &f.db).await;
+        drop(f);
+        out
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn due_today_after_a_pending_view_is_refused_and_the_first_view_stays() {
+        for first in [
+            ("show_view", r#"{"project_id":"Alpha"}"#),
+            ("navigate", r#"{"project_id":"Alpha"}"#),
+            ("create_note", r#"{"title":"Plan One","project_id":"p-1"}"#),
+        ] {
+            let out = pending_then(&[first], ("show_due_today", "{}")).await;
+            let told = tool_msgs(&out.requests[1]);
+            assert_eq!(told[1], REFUSED, "{}: {:?}", first.0, told);
+            assert_eq!(out.navigates.len(), 1, "{}: {:?}", first.0, out.navigates);
+            assert_ne!(out.navigates[0]["view"], "due_today", "{}: the first view wins", first.0);
+            assert!(out.done_results.iter().any(|r| r == ONE_VIEW_LOG), "{}: {:?}", first.0, out.done_results);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_view_after_due_today_is_refused() {
+        for then in [
+            ("show_view", r#"{"project_id":"Alpha"}"#),
+            ("navigate", r#"{"project_id":"Beta"}"#),
+            ("navigate_all_tasks", "{}"),
+        ] {
+            let out = pending_then(&[("show_due_today", r#"{"date":"2026-12-01"}"#)], then).await;
+            let told = tool_msgs(&out.requests[1]);
+            assert_eq!(told[1], REFUSED, "{}: {:?}", then.0, told);
+            assert_eq!(out.navigates.len(), 1, "{}: {:?}", then.0, out.navigates);
+            assert_eq!(out.navigates[0], serde_json::json!({ "view": "due_today", "date": "2026-12-01" }));
+            assert!(out.done_results.iter().any(|r| r == ONE_VIEW_LOG), "{}: {:?}", then.0, out.done_results);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn due_today_twice_for_the_same_date_is_already_opening_and_a_second_date_is_refused() {
+        let out = pending_then(&[("show_due_today", r#"{"date":"2026-12-01"}"#)], ("show_due_today", r#"{"date":"2026-12-01"}"#)).await;
+        let told = tool_msgs(&out.requests[1]);
+        assert!(told[1].starts_with("Already opening"), "{:?}", told);
+        assert!(!out.done_results.iter().any(|r| r == ONE_VIEW_LOG), "{:?}", out.done_results);
+        let out = pending_then(&[("show_due_today", r#"{"date":"2026-12-01"}"#)], ("show_due_today", r#"{"date":"2026-12-02"}"#)).await;
+        let told = tool_msgs(&out.requests[1]);
+        assert_eq!(told[1], REFUSED, "{:?}", told);
+        assert!(out.done_results.iter().any(|r| r == ONE_VIEW_LOG), "{:?}", out.done_results);
+        assert_eq!(out.navigates[0]["date"], "2026-12-01");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn every_refusing_site_saves_the_one_view_log() {
+        let first = ("show_view", r#"{"project_id":"Alpha"}"#);
+        for then in [
+            ("show_view", r#"{"project_id":"Beta"}"#),
+            ("show_view", r#"{"view":"settings"}"#),
+            ("navigate", r#"{"project_id":"Beta"}"#),
+            ("show_due_today", "{}"),
+            ("navigate_home", "{}"),
+            ("navigate_all_projects", "{}"),
+            ("navigate_all_tasks", "{}"),
+            ("navigate_trash", "{}"),
+        ] {
+            let out = pending_then(&[first], then).await;
+            assert_eq!(
+                out.done_results.iter().filter(|r| r.as_str() == ONE_VIEW_LOG).count(),
+                1,
+                "{}: the bare line, saved once: {:?}",
+                then.0,
+                out.done_results
+            );
+            assert!(!out.done_results.iter().any(|r| r.contains(ONE_VIEW_LOG) && r.as_str() != ONE_VIEW_LOG), "bare, never prefixed: {:?}", out.done_results);
+            assert_eq!(out.navigates.len(), 1, "{}: {:?}", then.0, out.navigates);
+            assert_eq!(out.navigates[0]["project_id"], "p-1", "{}: the first view wins", then.0);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn already_opening_does_not_save_the_one_view_log() {
+        let first = ("show_view", r#"{"project_id":"Alpha"}"#);
+        for then in [("show_view", r#"{"project_id":"Alpha"}"#), ("navigate", r#"{"project_id":"Alpha"}"#)] {
+            let out = pending_then(&[first], then).await;
+            assert!(
+                !out.done_results.iter().any(|r| r.contains("Only one view shows")),
+                "{}: {:?}",
+                then.0,
+                out.done_results
+            );
+            assert!(out.done_results.iter().any(|r| r.contains("Already opening")), "{}: {:?}", then.0, out.done_results);
+        }
+        let out = pending_then(&[("navigate_all_tasks", "{}")], ("navigate_all_tasks", "{}")).await;
+        assert!(!out.done_results.iter().any(|r| r.contains("Only one view shows")), "{:?}", out.done_results);
+        // The same check is not vacuous: a different target does save the line.
+        let out = pending_then(&[first], ("show_view", r#"{"project_id":"Beta"}"#)).await;
+        assert!(out.done_results.iter().any(|r| r == ONE_VIEW_LOG), "{:?}", out.done_results);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_refused_while_pending_saves_the_one_view_log_not_the_old_line() {
+        let out = pending_then(&[("show_view", r#"{"project_id":"Alpha"}"#)], ("show_view", r#"{"project_id":"Beta"}"#)).await;
+        assert!(out.done_results.iter().any(|r| r == ONE_VIEW_LOG), "{:?}", out.done_results);
+        assert!(!out.done_results.iter().any(|r| r.contains("another view is already opening")), "{:?}", out.done_results);
+        // A refused call (a folder that is not there) while a view is pending, the other branch.
+        let out = pending_then(&[("show_view", r#"{"project_id":"Alpha"}"#)], ("show_view", r#"{"project_id":"Beta","folder_id":"nope"}"#)).await;
+        assert!(out.done_results.iter().any(|r| r == ONE_VIEW_LOG), "{:?}", out.done_results);
+        assert!(!out.done_results.iter().any(|r| r.contains("another view is already opening")), "{:?}", out.done_results);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn page_tool_after_a_pending_view_does_not_claim_navigation() {
+        let out = pending_then(&[("show_view", r#"{"project_id":"Alpha"}"#)], ("navigate_all_tasks", "{}")).await;
+        let told = tool_msgs(&out.requests[1]);
+        assert_eq!(told[1], REFUSED, "{:?}", told);
+        assert!(!told.iter().any(|t| t.contains("Navigated to")), "{:?}", told);
+        assert!(!out.done_results.iter().any(|r| r.contains("Navigated to")), "{:?}", out.done_results);
+        assert_eq!(out.navigates.len(), 1);
+        assert_eq!(out.navigates[0]["view"], "kanban");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn the_same_page_tool_twice_says_already_opening_and_a_different_one_is_refused() {
+        let out = pending_then(&[("navigate_all_tasks", "{}")], ("navigate_all_tasks", "{}")).await;
+        let told = tool_msgs(&out.requests[1]);
+        assert_eq!(told, vec!["Navigated to All Tasks".to_string(), "Already opening: All Tasks.".to_string()]);
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        let out = pending_then(&[("navigate_all_tasks", "{}")], ("navigate_trash", "{}")).await;
+        let told = tool_msgs(&out.requests[1]);
+        assert_eq!(told[1], REFUSED, "{:?}", told);
+        assert_eq!(out.navigates[0]["view"], "all_tasks");
+        // Nothing pending: the happy path is unchanged.
+        let f = fixture();
+        let out = run(vec![calls_body(&[("navigate_trash", "{}")])], None, &f.db).await;
+        assert_eq!(tool_msgs(&out.requests[1]), vec!["Navigated to Trash".to_string()]);
+        assert_eq!(out.navigates[0]["view"], "trash");
     }
 }

@@ -21,12 +21,12 @@
 ---
 
 ## 4. AI Tool Layer
-> **Status:** BUILT - 42 tools implemented, among them (create_note, edit_note, append_to_note, delete_note, move_note, create_project, create_folder, create_subtask, set_status, search_notes, search_memory, read_chat_context, list_notes, navigate, navigate_home, navigate_all_projects, navigate_all_tasks, navigate_trash, show_view, star_project, move_folder, list_daily_logs, list_folders, create_sheet, get_sheet_data, set_sheet_cells, add_sheet_row, add_sheet_column, add_sheet_rows, add_sheet_columns). `list_tasks` not implemented (use `list_notes` instead). `rename_note` handled via `edit_note`. pin_message DEPRECATED.
+> **Status:** BUILT - 43 tools implemented, among them (create_note, edit_note, append_to_note, delete_note, move_note, create_project, create_folder, create_subtask, set_status, search_notes, search_memory, read_chat_context, list_notes, navigate, navigate_home, navigate_all_projects, navigate_all_tasks, navigate_trash, show_view, show_due_today, star_project, move_folder, list_daily_logs, list_folders, create_sheet, get_sheet_data, set_sheet_cells, add_sheet_row, add_sheet_column, add_sheet_rows, add_sheet_columns). `list_tasks` not implemented (use `list_notes` instead). `rename_note` handled via `edit_note`. pin_message DEPRECATED.
 
 The AI has full CRUD control over Pane. Every tool is a function the LLM can call via tool-use / function-calling. Each tool maps to a Tauri command on the backend.
 
 ### 4.1 Tool Definitions
-> **Status:** BUILT - 42 tools implemented. See tools.rs for current inventory. *Code status (#1002):* `read_chat_context` is a read tool (`ToolAccess::Read`) registered in `get_pane_tools` next to `search_memory`, so every runtime offered `search_memory` is offered it, and no other. `search_memory` takes an optional `scope` (`all` or `this_chat`).
+> **Status:** BUILT - 43 tools implemented. See tools.rs for current inventory. *Code status (#1002):* `read_chat_context` is a read tool (`ToolAccess::Read`) registered in `get_pane_tools` next to `search_memory`, so every runtime offered `search_memory` is offered it, and no other. `search_memory` takes an optional `scope` (`all` or `this_chat`).
 
 ---
 
@@ -3763,7 +3763,7 @@ navigate_and_show_view` in `commands.rs`, which builds the real per-screen
 `navigate_action` JSON through a real project (`create_project_internal`),
 never a raw `INSERT`).
 
-**#799 (§42, DRAFT; the removal of `navigate_kanban`, `navigate_calendar`, and `set_filter` is BUILT, #907; agent navigation landing on the board and the note view is BUILT, #909): one chat, one Desk.** §42 (`docs/spec/home-views.md`, ADR-0072) keeps this subsection's two rulings and changes what the navigation tools do. The chat stops moving with the page, so what `navigate` and `show_view` open lands on the Desk, the main region, beside the same conversation. `navigate({project_id})` opens the project's board (BUILT, #909; the optional `folder_id` for a folder tab arrives with #910); a note opens in `note_editor` (BUILT, #909); and `SHOW_VIEW_SCREENS` swaps `notes_browser` for `kanban` in Rust and TypeScript together (BUILT, #909). `navigate_kanban` (#800), `set_filter`, and `navigate_calendar` are removed, and one new reads tool shows what is due today. #3043 holds, with one named exception: the due-today view has no menu item and shows what the Due Today block already shows in a note. #3044 holds: there is no typed command and no button. Until each piece is built, the text above stands.
+**#799 (§42, DRAFT; the removal of `navigate_kanban`, `navigate_calendar`, and `set_filter` is BUILT, #907; agent navigation landing on the board and the note view is BUILT, #909): one chat, one Desk.** §42 (`docs/spec/home-views.md`, ADR-0072) keeps this subsection's two rulings and changes what the navigation tools do. The chat stops moving with the page, so what `navigate` and `show_view` open lands on the Desk, the main region, beside the same conversation. `navigate({project_id})` opens the project's board (BUILT, #909; the optional `folder_id` for a folder tab arrives with #910); a note opens in `note_editor` (BUILT, #909); and `SHOW_VIEW_SCREENS` swaps `notes_browser` for `kanban` in Rust and TypeScript together (BUILT, #909). `navigate_kanban` (#800), `set_filter`, and `navigate_calendar` are removed, and one new reads tool, `show_due_today`, shows what is due today (BUILT, #921; its view arrives in #923). #3043 holds, with one named exception: the due-today view has no menu item and shows what the Due Today block already shows in a note. #3044 holds: there is no typed command and no button. Until each piece is built, the text above stands.
 
 ---
 

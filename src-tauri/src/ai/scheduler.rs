@@ -17764,16 +17764,16 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             }
         }
         let expected: [(&str, &str); 10] = [
-            ("anthropic/crew=false", "c6e3d2927b3bcadf3997ed6b319d631d6df180b9b084c617490b36c34f8d354b"),
-            ("anthropic/crew=true", "689734eab05cc847cf005273565285db8de6421e7c8fc2879dcdfed1d8c0d777"),
-            ("openrouter/crew=false", "c6e3d2927b3bcadf3997ed6b319d631d6df180b9b084c617490b36c34f8d354b"),
-            ("openrouter/crew=true", "689734eab05cc847cf005273565285db8de6421e7c8fc2879dcdfed1d8c0d777"),
-            ("venice/crew=false", "c6e3d2927b3bcadf3997ed6b319d631d6df180b9b084c617490b36c34f8d354b"),
-            ("venice/crew=true", "689734eab05cc847cf005273565285db8de6421e7c8fc2879dcdfed1d8c0d777"),
-            ("ollama/crew=false", "c6e3d2927b3bcadf3997ed6b319d631d6df180b9b084c617490b36c34f8d354b"),
-            ("ollama/crew=true", "689734eab05cc847cf005273565285db8de6421e7c8fc2879dcdfed1d8c0d777"),
-            ("openclaw/crew=false", "c95a0f305dc9cae6333f8b79c0c70fd85d717bbf1805067df5c0fa7e77b247cb"),
-            ("openclaw/crew=true", "3f7f3c8862b466d4984cc9db8f9f03d567421c87aef7dce4276234fa723c93e5"),
+            ("anthropic/crew=false", "028a1a271bbb3513900069c98174fb7a950fd5a6f73dc08b90fd416cc28ecc72"),
+            ("anthropic/crew=true", "c139b1577e5298b22b0d7862ff37949f4eebd6d6e249ac5e84f3391b8779c262"),
+            ("openrouter/crew=false", "028a1a271bbb3513900069c98174fb7a950fd5a6f73dc08b90fd416cc28ecc72"),
+            ("openrouter/crew=true", "c139b1577e5298b22b0d7862ff37949f4eebd6d6e249ac5e84f3391b8779c262"),
+            ("venice/crew=false", "028a1a271bbb3513900069c98174fb7a950fd5a6f73dc08b90fd416cc28ecc72"),
+            ("venice/crew=true", "c139b1577e5298b22b0d7862ff37949f4eebd6d6e249ac5e84f3391b8779c262"),
+            ("ollama/crew=false", "028a1a271bbb3513900069c98174fb7a950fd5a6f73dc08b90fd416cc28ecc72"),
+            ("ollama/crew=true", "c139b1577e5298b22b0d7862ff37949f4eebd6d6e249ac5e84f3391b8779c262"),
+            ("openclaw/crew=false", "2756e2f3c84d3856443f9bb177a444013f48ea9e111ea2a8f2024956e18d14d1"),
+            ("openclaw/crew=true", "d4495a0bc595778d7b8d0bdb04d844f7d355ebf4ebfb9cefeaafecbdf876a8d4"),
         ];
         let expected: Vec<(String, String)> = expected.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         assert_eq!(got, expected, "the job wire tool list changed");
