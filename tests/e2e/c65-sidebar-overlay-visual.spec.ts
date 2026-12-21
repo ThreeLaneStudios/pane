@@ -6262,6 +6262,10 @@ for (const side of SIDES) {
     const badgeNote = `badge ${JSON.stringify(bb)}, rail ${JSON.stringify(rail)}`;
     expect(bb.x, `the count is inside the rail: ${badgeNote}`).toBeGreaterThanOrEqual(rail.left - EPS925);
     expect(bb.x + bb.width, `the count is inside the rail: ${badgeNote}`).toBeLessThanOrEqual(rail.right + EPS925);
+    const icon = (await jobsMenu927(page).locator('svg').boundingBox())!;
+    const covered = Math.max(0, Math.min(icon.x + icon.width, bb.x + bb.width) - Math.max(icon.x, bb.x))
+      * Math.max(0, Math.min(icon.y + icon.height, bb.y + bb.height) - Math.max(icon.y, bb.y));
+    expect(covered / (icon.width * icon.height), `the count leaves the stopwatch readable: icon ${JSON.stringify(icon)}, ${badgeNote}`).toBeLessThanOrEqual(0.15);
     await openJobs927(page);
     await expect(jobsMenu927(page)).toHaveClass(/active/);
     const b = await jobsBoxes927(page);
