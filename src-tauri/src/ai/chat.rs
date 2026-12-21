@@ -28170,3 +28170,40 @@ mod tests_921_due_today_tool {
         assert_eq!(out.navigates[0]["view"], "trash");
     }
 }
+
+/// #922 (Part of #799): the same pin as `tools.rs`'s `tests_922_desk_views`,
+/// with the real (private) `NAV_TOOLS` passed in.
+#[cfg(test)]
+mod tests_922_desk_views {
+    use super::*;
+    use crate::ai::tools::tests_922_desk_views::{check_desk_views, check_schemas, parsed};
+
+    #[test]
+    fn nav_tools_are_exactly_the_declared_view_and_page_tools() {
+        let json = parsed();
+        let registered: Vec<String> = crate::ai::tools::get_pane_tools().into_iter().map(|t| t.name).collect();
+        if let Err(e) = check_desk_views(
+            &json,
+            &registered,
+            &crate::ai::tools::SHOW_VIEW_SCREENS,
+            &NAV_TOOLS,
+            crate::ai::tools::DUE_TODAY_VIEW,
+        ) {
+            panic!("NAV_TOOLS and deskViews.json disagree:\n{}", e);
+        }
+        if let Err(e) = check_schemas(&json, &crate::ai::tools::get_pane_tools()) {
+            panic!("{}", e);
+        }
+    }
+
+    #[test]
+    fn a_nav_tool_with_no_declared_view_is_caught_here_too() {
+        let json = parsed();
+        let registered: Vec<String> = crate::ai::tools::get_pane_tools().into_iter().map(|t| t.name).collect();
+        let mut nav = NAV_TOOLS.to_vec();
+        nav.push("navigate_new_thing");
+        let e = check_desk_views(&json, &registered, &crate::ai::tools::SHOW_VIEW_SCREENS, &nav, crate::ai::tools::DUE_TODAY_VIEW)
+            .unwrap_err();
+        assert!(e.contains("rule 4: NAV_TOOLS has navigate_new_thing"), "{}", e);
+    }
+}

@@ -4,20 +4,19 @@
  * One definition of "the project on the Desk" for stamping a message, and
  * the Save to Memory project rule. Kept in `utils`, not `services`.
  */
-import type { CanvasState } from '$lib/stores/canvas';
+import { DESK_PROJECT_VIEWS, type CanvasState } from '$lib/stores/canvas';
 
 /**
- * Views that carry a project. An allow-list: a view not named here (a
- * spanning view such as All Tasks, Trash, All Projects, Home, due today, or
- * any view added later) stamps no project, so its facts go to the agent's
- * memory.
+ * Views that carry a project are an allow-list, `DESK_PROJECT_VIEWS` (declared
+ * once in `deskViews.json`, #922). A view not named there (a spanning view
+ * such as All Tasks, Trash, All Projects, Home, due today, or any view added
+ * later) stamps no project, so its facts go to the agent's memory.
  */
-const PROJECT_CARRYING_VIEWS: readonly string[] = ['kanban', 'note_editor', 'project_config'];
 
 /** The project to stamp on a message sent now, or null. Read at SEND time only. */
 export function deskProjectForStamp(state: CanvasState | null | undefined): string | null {
   const projectId = state?.context?.projectId;
-  if (!state || !PROJECT_CARRYING_VIEWS.includes(state.view)) return null;
+  if (!state || !DESK_PROJECT_VIEWS.includes(state.view)) return null;
   if (!projectId || projectId === 'workspace') return null;
   return projectId;
 }

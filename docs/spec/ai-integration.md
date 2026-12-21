@@ -3694,6 +3694,8 @@ columnTypesParity.test.ts` (#2874 item 64) precedent, with an added
 injection-based proof (inject a name on only one side, assert the
 comparison actually fails) that those two precedent tests didn't have.
 
+**Desk views and `NAV_TOOLS` (#922).** `src/lib/stores/deskViews.json` declares each Desk view, the agent tool that opens it, and the page tools. A Rust test (`tests_922_desk_views` in `tools.rs` and `chat.rs`) pins `NAV_TOOLS` to exactly those tools and checks the `SHOW_VIEW_SCREENS` set against the same file, so a navigation tool with no declared view fails.
+
 **The former honest limitation (Reed's WARN on the #3036 PR2 audit,
 restated on the delta-2 audit after `search_results` was found sitting in
 `USER_REACHABLE_VIEWS` with ZERO real control behind it — the EXACT defect

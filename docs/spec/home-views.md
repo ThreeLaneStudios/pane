@@ -38,7 +38,7 @@ Rules that hold for everything below (Matt, #799):
 
 ## 42.3 The Desk
 
-**What can be on the Desk.** `DESK_VIEWS` is declared once in `canvas.ts` and pinned to the Rust tool enums by a parity test with an injection proof, following `canvas.showViewParity.test.ts`.
+**What can be on the Desk.** `DESK_VIEWS` is declared once in `src/lib/stores/deskViews.json` (each view's agent tool, whether it carries a project, whether only the agent opens it), exported by `canvas.ts` as `DESK_VIEWS`, and pinned to the agent's tool list by a Rust test and a vitest, each with an injection proof (BUILT, #922).
 
 | View | Shows | Opened by |
 |---|---|---|
@@ -233,7 +233,7 @@ Written red first. Kitteh's scopes on #799 name the red tests, the tests that mu
 - **One note host:** `note_editor` is drawn only by `DeskNote`, and no editor remains inside the board (BUILT, #917).
 - **The board does not reload on a tab switch**, and a data change patches the card in place (the board has no open editor since #917; the open note's own survival is DeskNote's, #916). A tab switch calls `listNotesForKanban` zero more times, never shows "Loading tasks...", and keeps the columns' DOM nodes (`KanbanBoard.folderTabs.test.ts`: "a tab switch calls listNotesForKanban zero more times", "a tab switch with no note open keeps the columns' DOM node", and "a canvasState write that only changes folderId does not re-run the load").
 - **No timers in navigation paths.** The scroll restore and the subtask highlight wait for events (the cards loaded, the list loaded, `animationend`), never a delay (BUILT, #915, #919; `KanbanBoard.scrollReturn.test.ts`, `ChecklistNodeView.highlight.test.ts`, `DueTodayNodeView.highlight.test.ts`, `NotificationPanel.subtaskHighlight.test.ts`, and the c65 real-engine tests).
-- **The view lists agree** across Rust and TypeScript, with an injection proof.
+- **The view lists agree** across Rust and TypeScript, with an injection proof (BUILT, #922): `deskViews.json` is read by `canvas.ts`, by `deskStamp.ts` (the project-carrying views), and by `tests_922_desk_views` in `tools.rs` and `chat.rs` and `canvas.deskViews.test.ts`.
 - **Nothing opens the old folder view (BUILT, #918).** No non-test file writes `view: 'notes_browser'` or dispatches `pane-select-note`; `notes_browser` is in neither `USER_REACHABLE_VIEWS` nor `RENDERED_CANVAS_VIEWS`, so a stray agent payload naming it is a visible error; the quick switcher has no timer; right-click "Open" lands on the board with no note open (`CanvasRenderer.noFolderViewCallers.test.ts`, `canvas.showViewParity.test.ts`, `navigationDispatch.test.ts`, `quickSwitcherOpen.test.ts`, `page.quickSwitcher-direct.test.ts`, `Sidebar.noFolders.test.ts`).
 - **The old folder view is gone (BUILT, #920 and #1121).** `noFolderView.sourceScan.test.ts` (tests 1 to 9: no component, view id, store, listener, event, shortcut, or capital-N "Notebook" word is left in `src`, and the deleted files do not exist), `KanbanBoard.noBackArrow.test.ts` (tests 10 and 12 to 15: no back arrow; the header dot's colour source, its no-category and loading states, its live update, and its accessible name), and the c65 real-engine tests named "#1121" (test 11: the dot and the name lead the header at 700, 800, 1000, and 1400 wide and at the tier edges, measured). The deleted view's tests are gone on purpose; the board and All Tasks keep their own.
 - **The frame and the band (BUILT, #1139 PR 2).** Real-engine tests (`c65-sidebar-overlay-visual.spec.ts`) measure one frame and one band of one height with the same top, bottom, and padding on the board, a note, and a sheet; New Sheet, New Note, and Project settings holding their place when Board appears; Board, New Note, and the other buttons sharing one box; the frame and band holding while a load is held, with no Desk spinner; a different page opening at the top and the same page keeping its place; no project dot, name, or project button on a page with no project (its band carries only the page's title); the narrow rule at 1200 by 800, at 900 wide with the chat open, and in a narrow Desk with a 60-character name (nothing cut or overlapped, Project settings keeping its words and shortening to "Settings" before either create button loses its label, New Sheet and New Note drawing different icons, the caret menu above the chat and its New Sheet making a sheet); and create and back-from-settings from a note. Unit tests pin that no page draws a create or settings button of its own and that no page resets its own scroll.
@@ -275,7 +275,7 @@ One pull request each, after this docs PR merges. Each piece gets Kitteh's scope
 23. Subtask highlight without a timer (BUILT, #919).
 24. Delete the old folder view (BUILT, #920), and the board header's dead back arrow (BUILT, #1121).
 25. The due-today tool (BUILT, #921).
-26. The Desk view list.
+26. The Desk view list (BUILT, #922).
 27. Layout: sides, one divider, snap, and minimums. Piece A (the layout, the side property, the minimums, the snap, the fold, and the temporary fold button's removal; fixes #1108) is BUILT (#925); Piece B (the Desk's opening and closing motion, the teal edge bloom, the chat's width glide, and #1155) is BUILT (#925).
 28. The chat-side setting.
 29. The Jobs store, menu item, and badge.
