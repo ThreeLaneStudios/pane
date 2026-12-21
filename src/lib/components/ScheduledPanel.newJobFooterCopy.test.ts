@@ -14,6 +14,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -74,7 +75,7 @@ describe('#3171 PR 2 (C43) — New job dialog footer copy', () => {
   it('shows the honest no-fake-name sentence when the Name field is empty', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     expect(modal.querySelector('.sum')?.textContent).toBe('Runs go to a new session, named after the job.');
@@ -88,7 +89,7 @@ describe('#3171 PR 2 (C43) — New job dialog footer copy', () => {
   it('updates the footer live, character by character, as the Name field is typed', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const nameInput = modal.querySelector('input[placeholder="Job name"]') as HTMLInputElement;
@@ -116,7 +117,7 @@ describe('#3171 PR 2 (C43) — New job dialog footer copy', () => {
   it('mutation guard: a footer that only renders once at mount would fail the live-update assertions', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const nameInput = modal.querySelector('input[placeholder="Job name"]') as HTMLInputElement;

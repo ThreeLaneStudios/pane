@@ -13,6 +13,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -86,7 +87,7 @@ describe('#3166 C56 / #3171 PR 2 — New job dialog Project field lists projects
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
 
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     expect(modal).toBeTruthy();
@@ -118,7 +119,7 @@ describe('#3166 C56 / #3171 PR 2 — New job dialog Project field lists projects
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
 
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = within(modal).getByTestId('project-search') as HTMLInputElement;

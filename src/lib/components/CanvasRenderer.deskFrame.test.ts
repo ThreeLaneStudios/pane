@@ -101,7 +101,7 @@ describe('one scroll rule, not a list of pages', () => {
     const drawn = new Set(views.filter((v) => inside.includes(`currentCanvasState.view === '${v}'`)));
     expect(drawn.size).toBe(new Set(views).size);
     expect([...drawn].sort()).toEqual(
-      ['all_tasks', 'due_today', 'home', 'kanban', 'note_editor', 'project_config', 'project_list', 'search_results', 'settings', 'trash'].sort(),
+      ['all_tasks', 'due_today', 'home', 'jobs', 'kanban', 'note_editor', 'project_config', 'project_list', 'search_results', 'settings', 'trash'].sort(),
     );
   });
 
@@ -155,7 +155,7 @@ describe('no page sets its own header height, padding, or border (the band is th
   it('CanvasRenderer draws the band for every page the frame holds except Settings and Home', () => {
     const renderer = strip(read('CanvasRenderer.svelte'));
     const rule = renderer.slice(renderer.indexOf('const BAND_VIEWS'), renderer.indexOf('function goBack'));
-    for (const view of ['kanban', 'note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config', 'due_today']) {
+    for (const view of ['kanban', 'note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config', 'due_today', 'jobs']) {
       expect(rule, view).toContain(`'${view}'`);
     }
     expect(rule).not.toMatch(/'settings'|'home'/);

@@ -128,10 +128,11 @@ describe('ScheduledPanel: the "Needs your OK" pill (#553 4d, frame 7)', () => {
 
   /// The existing link still leads to the card (the row's own click opens
   /// the job's session), and the row has no Allow control.
-  it('keeps the "Open session" link and offers no Allow button', async () => {
+  it('offers "Review" in place of "Open session", and no Allow button', async () => {
     const { container, getByText } = render(ScheduledPanel, {});
     await waitFor(() => expect(container.querySelector('.sc:not(.done)')).toBeTruthy());
-    expect(getByText('Open session')).toBeTruthy();
+    expect(getByText('Review')).toBeTruthy();
+    expect(container.textContent).not.toContain('Open session');
     const buttonText = Array.from(container.querySelectorAll('.sc:not(.done) button'))
       .map((b) => (b.textContent ?? '') + (b.getAttribute('title') ?? ''))
       .join(' ');
@@ -167,13 +168,13 @@ describe('ScheduledPanel: a finished one-time job on the Done tab (#553 4d)', ()
 
   /// Mutation: leave the Done tab drawing "Completed" for a row with a
   /// pending request, and this reddens.
-  it('shows "Needs your OK" in place of "Completed", with Open session', async () => {
+  it('shows "Needs your OK" in place of "Completed", with Review', async () => {
     listScheduledJobsMock.mockResolvedValue([doneRow()]);
     const { container, getByText } = render(ScheduledPanel, {});
     await openDoneTab(container, getByText);
     expect(donePill(container)).toBe('Needs your OK');
     expect(container.querySelector('.sc.done .st')?.classList.contains('st-needs')).toBe(true);
-    expect(container.textContent).toContain('Open session');
+    expect(container.textContent).toContain('Review');
   });
 
   /// Allow, Not now, and a supersede each close the request; the panel
@@ -231,13 +232,13 @@ describe('ScheduledPanel: a finished one-time job waiting on the user (#939)', (
 
   /// Mutation: give the row the Active row's body and "Next" appears, or
   /// "Ended" is lost, so this reddens.
-  it('uses the Done row body: Ended and Open session, no Next or Last', async () => {
+  it('uses the Done row body: Ended and Review, no Next or Last', async () => {
     listScheduledJobsMock.mockResolvedValue([waitingRow()]);
     const { container } = render(ScheduledPanel, {});
     await waitFor(() => expect(rowEl(container)).toBeTruthy());
     const text = rowEl(container)!.textContent ?? '';
     expect(text).toContain('Ended');
-    expect(text).toContain('Open session');
+    expect(text).toContain('Review');
     expect(text).not.toContain('Next');
     expect(text).not.toContain('Last');
   });

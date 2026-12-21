@@ -8,6 +8,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -99,7 +100,7 @@ beforeEach(() => {
 async function openOnceForm() {
   const utils = render(ScheduledPanel, { props: { editDatetimeTz: 'UTC' } });
   await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-  await fireEvent.click(await waitFor(() => utils.getByText('New job')));
+  await openNewJob();
   await waitFor(() => expect(utils.container.querySelector('[data-testid="new-schedule-modal"]')).toBeTruthy());
   const sel = utils.container.querySelector('[data-testid="frequency-select"]') as HTMLSelectElement;
   await fireEvent.change(sel, { target: { value: 'once' } });

@@ -13,6 +13,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -157,7 +158,7 @@ describe('#3151 PR1 Commit G / #3171 PR 2 — Agent field is locked while editin
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
 
     // New job: Agent field is enabled.
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
     await waitFor(() => expect(container.querySelector('[data-testid="new-schedule-modal"]')).toBeTruthy());
     const newJobAgentInput = getByTestId('agent-search') as HTMLInputElement;
     expect(newJobAgentInput.disabled).toBe(false);
@@ -182,7 +183,7 @@ describe('#3151 PR1 Commit G / #3171 PR 2 — Agent field is locked while editin
     const { container, getByTitle, getByText, queryByText } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
 
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
     await waitFor(() => expect(container.querySelector('[data-testid="new-schedule-modal"]')).toBeTruthy());
     expect(queryByText('Change agent = new job')).toBeNull();
     await fireEvent.click(getByText('Cancel'));
@@ -357,7 +358,7 @@ describe('#3134 C26 — not a silent third edit mode', () => {
     await waitFor(() => expect(container.querySelector('[data-testid="new-schedule-modal"]')).toBeNull());
 
     // Now open New job.
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
     await waitFor(() => expect(container.querySelector('[data-testid="new-schedule-modal"]')).toBeTruthy());
 
     expect(container.querySelector('[data-testid="raw-cron-input"]')).toBeNull();
@@ -373,7 +374,7 @@ describe('leftover 1 (#3139, live test #4) — "Create schedule" button renamed 
     const { getByText, queryByText } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
 
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     await waitFor(() => expect(getByText('Create job')).toBeTruthy());
     expect(queryByText('Create schedule')).toBeNull();
