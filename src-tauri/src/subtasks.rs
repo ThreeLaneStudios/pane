@@ -287,6 +287,10 @@ pub struct DueTodayItem {
     /// The note to open when the row body is tapped.
     /// For tasks: the note's own id. For subtasks: the parent note id.
     pub note_id: String,
+    /// The color of the project's category (`category_colors.color`), for the
+    /// Desk's due-today view (#923). `None` when the item has no project, the
+    /// project has no category, or the category has no color row.
+    pub category_color: Option<String>,
 }
 
 /// Returns all tasks and subtasks due on `date` (YYYY-MM-DD), done-inclusive.
@@ -373,6 +377,7 @@ pub(crate) fn get_due_today_items_query(
                 parent_note_title: row.get(5)?,
                 parent_note_id: row.get(6)?,
                 note_id: row.get(7)?,
+                category_color: None,
             })
         })
         .map_err(|e| format!("Failed to query due-today items: {}", e))?
@@ -893,8 +898,14 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("
             CREATE TABLE projects (
-                id   TEXT NOT NULL PRIMARY KEY,
-                name TEXT NOT NULL DEFAULT ''
+                id       TEXT NOT NULL PRIMARY KEY,
+                name     TEXT NOT NULL DEFAULT '',
+                category TEXT
+            );
+
+            CREATE TABLE category_colors (
+                category TEXT NOT NULL DEFAULT '' PRIMARY KEY,
+                color    TEXT NOT NULL DEFAULT '#6B7280'
             );
 
             CREATE TABLE notes (
@@ -1101,5 +1112,72 @@ mod tests {
         assert_eq!(task_ids.len(), 2, "Expected 2 open tasks");
         assert_eq!(task_ids[0], "a-twin", "Lower id must appear first (tiebreak)");
         assert_eq!(task_ids[1], "b-twin");
+    }
+    // ── Category color on due-today rows (#923) ───────────────────────────────────────
+
+    fn set_category(conn: &Connection, project_id: &str, category: &str, color: Option<&str>) {
+        conn.execute("UPDATE projects SET category = ?2 WHERE id = ?1", params![project_id, category]).unwrap();
+        if let Some(c) = color {
+            conn.execute(
+                "INSERT OR REPLACE INTO category_colors (category, color) VALUES (?1, ?2)",
+                params![category, c],
+            ).unwrap();
+        }
+    }
+
+    fn color_of<'a>(items: &'a [DueTodayItem], id: &str) -> &'a Option<String> {
+        &items.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("row {} missing", id)).category_color
+    }
+
+    #[test]
+    fn due_today_rows_carry_the_category_color() {
+        let conn = setup_db_full();
+        let d = "2026-07-20";
+        insert_project(&conn, "p-red", "Red Project");
+        insert_project(&conn, "p-blue", "Blue Project");
+        set_category(&conn, "p-red", "Work", Some("#AA0000"));
+        set_category(&conn, "p-blue", "Home", Some("#0000BB"));
+        insert_task(&conn, "t-red", "Red task", "todo", Some(d), Some("p-red"));
+        insert_task(&conn, "t-blue", "Blue task", "todo", Some(d), Some("p-blue"));
+
+        let items = get_due_today_items_query(&conn, d).unwrap();
+        assert_eq!(color_of(&items, "t-red").as_deref(), Some("#AA0000"));
+        assert_eq!(color_of(&items, "t-blue").as_deref(), Some("#0000BB"));
+    }
+
+    #[test]
+    fn due_today_color_is_none_without_a_category_or_a_color_row_or_a_project() {
+        let conn = setup_db_full();
+        let d = "2026-07-20";
+        insert_project(&conn, "p-nocat", "No Category");
+        insert_project(&conn, "p-nocolor", "No Color Row");
+        set_category(&conn, "p-nocolor", "Orphan", None);
+        insert_task(&conn, "t-nocat", "A", "todo", Some(d), Some("p-nocat"));
+        insert_task(&conn, "t-nocolor", "B", "todo", Some(d), Some("p-nocolor"));
+        insert_task(&conn, "t-noproject", "C", "todo", Some(d), None);
+
+        let items = get_due_today_items_query(&conn, d).unwrap();
+        assert_eq!(items.len(), 3, "none of the three rows may be dropped by the color join");
+        assert_eq!(color_of(&items, "t-nocat"), &None);
+        assert_eq!(color_of(&items, "t-nocolor"), &None);
+        assert_eq!(color_of(&items, "t-noproject"), &None);
+    }
+
+    #[test]
+    fn due_today_color_is_on_task_and_task_list_rows_alike() {
+        let conn = setup_db_full();
+        let d = "2026-07-20";
+        insert_project(&conn, "p1", "Project");
+        set_category(&conn, "p1", "Work", Some("#112233"));
+        insert_task(&conn, "note-1", "Parent", "todo", None, Some("p1"));
+        insert_task(&conn, "t-1", "Task", "todo", Some(d), Some("p1"));
+        insert_subtask_full(&conn, "s-1", "note-1", "Item", Some(d), false);
+        insert_subtask_full(&conn, "s-2", "note-1", "Done item", Some(d), true);
+
+        let items = get_due_today_items_query(&conn, d).unwrap();
+        assert_eq!(items.len(), 3);
+        for id in ["t-1", "s-1", "s-2"] {
+            assert_eq!(color_of(&items, id).as_deref(), Some("#112233"), "row {}", id);
+        }
     }
 }
