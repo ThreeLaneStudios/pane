@@ -26176,3 +26176,90 @@ pub(crate) mod tests_922_desk_views {
         assert!(e.contains("show_view's view enum is missing kanban"), "{}", e);
     }
 }
+
+/// #927 (Part of #799), spec home-views §42.12: the Jobs page and the menu count follow the agent's
+/// own `cancel_job`, `pause_job`, and `resume_job`, and `navigate_jobs` is a registered view tool.
+#[cfg(test)]
+mod tests_927_jobs {
+    use super::*;
+    use serial_test::serial;
+    use std::sync::{Arc, Mutex};
+    use tauri::{Listener, Manager};
+
+    fn setup() -> (tauri::App<tauri::test::MockRuntime>, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("migrations");
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path, runtime_type, model) \
+             VALUES ('a-1', 'a-1', 'a-1', 'main', 0, 1, 'a-1', 'anthropic', 'test-model')",
+            [],
+        )
+        .expect("seed agent");
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, agent_id, origin, is_active, created_at, last_active_at) \
+             VALUES ('sess-job', 'workspace', 'a-1', 'job', 0, datetime('now'), datetime('now'))",
+            [],
+        )
+        .expect("seed session");
+        conn.execute(
+            "INSERT INTO agent_jobs (id, kind, title, brief, agent_id, project_id, session_id, status, created_at, updated_at) \
+             VALUES ('job-1', 'once', 'Brief', 'b', 'a-1', 'workspace', 'sess-job', 'pending', datetime('now'), datetime('now'))",
+            [],
+        )
+        .expect("seed job");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        app.listen(crate::ai::scheduler::CHIP_CHANGED_EVENT, move |e| {
+            seen.lock().unwrap().push(serde_json::from_str(e.payload()).expect("JSON payload"));
+        });
+        (app, events)
+    }
+
+    fn call(app: &tauri::App<tauri::test::MockRuntime>, name: &str, job: &str) -> Result<String, String> {
+        let db = app.state::<DbState>();
+        execute_single_tool(name, &serde_json::json!({ "job_id": job }), &db, &None, app.handle())
+    }
+
+    #[test]
+    #[serial]
+    fn agent_pause_resume_and_cancel_emit_the_jobs_own_session() {
+        let (app, events) = setup();
+        for (name, status) in [("pause_job", "paused"), ("resume_job", "pending"), ("cancel_job", "cancelled")] {
+            events.lock().unwrap().clear();
+            call(&app, name, "job-1").unwrap_or_else(|e| panic!("{}: {}", name, e));
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![serde_json::json!({ "job_id": "job-1", "session_id": "sess-job", "status": status })],
+                "{}",
+                name
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_refused_call_emits_nothing() {
+        let (app, events) = setup();
+        assert!(call(&app, "resume_job", "job-1").is_err(), "a pending job cannot be resumed");
+        for name in ["pause_job", "resume_job", "cancel_job"] {
+            assert!(call(&app, name, "no-such-job").is_err(), "{}", name);
+        }
+        assert!(events.lock().unwrap().is_empty(), "{:?}", events.lock().unwrap());
+    }
+
+    #[test]
+    fn navigate_jobs_is_a_read_tool_with_no_parameters_beside_the_other_view_tools() {
+        let tools = get_pane_tools();
+        let pos = |n: &str| tools.iter().position(|t| t.name == n).unwrap_or_else(|| panic!("{} is registered", n));
+        let def = &tools[pos("navigate_jobs")];
+        assert!(matches!(def.access, ToolAccess::Read));
+        assert_eq!(def.parameters["properties"], serde_json::json!({}));
+        assert_eq!(pos("navigate_jobs"), pos("show_due_today") + 1);
+        assert!(def.description.contains("list_jobs"), "it points listing elsewhere: {}", def.description);
+        for name in ["Captain", "Brit", "Stia", "Reed", "Len", "Kitteh"] {
+            assert!(!def.description.contains(name), "no agent is named: {}", def.description);
+        }
+    }
+}

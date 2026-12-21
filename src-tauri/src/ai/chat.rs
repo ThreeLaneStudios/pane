@@ -28439,3 +28439,41 @@ mod tests_924_opened {
         assert_eq!(sheet["note_title"], "N One", "{}", sheet);
     }
 }
+
+/// #927 (Part of #799): `navigate_jobs` shows the Jobs page through the same path as the other
+/// page tools.
+#[cfg(test)]
+mod tests_927_jobs {
+    use super::tests_909_agent_navigation::{calls_body, fixture, run, run_as};
+    use super::TurnOrigin;
+    use serial_test::serial;
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_jobs_streams_the_jobs_view_and_stamps_the_call() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("navigate_jobs", "{}")])], None, &f.db).await;
+        assert_eq!(out.navigates, vec![serde_json::json!({ "view": "jobs" })], "{}", out.last_request);
+        assert!(out.last_request.contains("Navigated to Jobs"), "{}", out.last_request);
+        assert_eq!(out.done_tool_calls[0]["opened"], serde_json::json!({ "view": "jobs" }), "{:?}", out.done_tool_calls);
+        assert_eq!(out.pane_navigate_emits, 0);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_jobs_does_nothing_in_a_job_turn() {
+        let f = fixture();
+        let out = run_as(vec![calls_body(&[("navigate_jobs", "{}")])], None, &f.db, TurnOrigin::Job, None).await;
+        assert!(out.navigates.is_empty(), "{:?}", out.navigates);
+        assert!(!out.last_request.contains("Navigated to Jobs"), "{}", out.last_request);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_jobs_after_another_view_is_refused() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("navigate_trash", "{}"), ("navigate_jobs", "{}")])], None, &f.db).await;
+        assert_eq!(out.navigates, vec![serde_json::json!({ "view": "trash" })]);
+        assert!(out.last_request.contains("Only one view opens per reply"), "{}", out.last_request);
+    }
+}
