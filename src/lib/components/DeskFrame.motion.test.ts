@@ -31,11 +31,19 @@ function block(source: string, header: RegExp): string {
 }
 
 describe('the arrival motion tokens and keyframe (src/app.css)', () => {
-  it('names the distance and the duration once each, in :root, with the ruled values (56px, 0.22s)', () => {
-    expect(appCss.match(/--desk-motion-distance\s*:/g)).toHaveLength(1);
-    expect(appCss.match(/--desk-motion-in\s*:/g)).toHaveLength(1);
-    expect(appCss).toMatch(/--desk-motion-distance\s*:\s*56px/);
-    expect(appCss).toMatch(/--desk-motion-in\s*:\s*0\.22s/);
+  it('names the distance and each duration once, in :root, with the ruled values (56px, slide 0.14s, fade 0.5s, bloom 1.4s, arrival 0.22s) (#1163)', () => {
+    const root = block(appCss, /:root\s*\{/);
+    for (const [name, value] of [
+      ['--desk-motion-distance', '56px'],
+      ['--desk-motion-in', '0.14s'],
+      ['--desk-fade-in', '0.5s'],
+      ['--desk-bloom-in', '1.4s'],
+      ['--desk-arrive-in', '0.22s'],
+    ] as const) {
+      expect(appCss.match(new RegExp(`${name}\\s*:`, 'g')), `${name} is typed once`).toHaveLength(1);
+      expect(appCss, name).toContain(`${name}: ${value};`);
+      expect(root, `${name} is in :root`).toContain(`${name}:`);
+    }
   });
 
   it('the keyframe slides from the token distance and fades from 0, and types no number of its own', () => {
@@ -46,9 +54,10 @@ describe('the arrival motion tokens and keyframe (src/app.css)', () => {
     expect(frames.replace(/translateX\(0\)/g, '').replace(/opacity\s*:\s*[01]/g, '')).not.toMatch(/\d+(px|s|ms)\b/);
   });
 
-  it('the arrival class takes its duration from the token and its curve from --ease', () => {
+  it('the arrival class takes its duration from its own token and its curve from --ease (#1163)', () => {
     const rule = block(appCss, /\.desk-arrive\s*\{/);
-    expect(rule).toMatch(/animation\s*:[^;]*desk-arrive[^;]*var\(--desk-motion-in\)[^;]*var\(--ease\)|animation\s*:[^;]*var\(--desk-motion-in\)[^;]*var\(--ease\)[^;]*desk-arrive/);
+    expect(rule).toMatch(/desk-arrive\s+var\(--desk-arrive-in\)\s+var\(--ease\)/);
+    expect(rule).not.toMatch(/--desk-motion-in/);
     expect(rule).not.toMatch(/\d(px|ms)\b|\b0?\.\d+s\b/);
   });
 
@@ -80,32 +89,58 @@ describe('the arrival motion tokens and keyframe (src/app.css)', () => {
 });
 
 describe('the opening and closing motion tokens, keyframes, and rules (#925 B, src/app.css)', () => {
-  it('declares the four new tokens once each, in :root, with the ruled values', () => {
+  it('declares the closing, bloom, ring, glow, and drop tokens once each, in :root, with the ruled values (#1163)', () => {
     for (const [name, value] of [
-      ['--desk-motion-out', '0.18s'],
-      ['--desk-edge-in', '0.7s'],
-      ['--desk-edge-delay', '0.12s'],
-      ['--desk-edge-from', '0 0 0 1px rgba(0, 228, 228, 0.42), 0 18px 60px rgba(0, 0, 0, 0.55)'],
+      ['--desk-motion-out', '0.13s'],
+      ['--desk-frame-drop', '0 18px 60px rgba(0, 0, 0, 0.55)'],
+      ['--desk-bloom-ring-off', '0 0 0 1px rgba(0, 228, 228, 0)'],
+      ['--desk-bloom-ring-peak', '0 0 0 1px rgba(0, 228, 228, 0.9)'],
+      ['--desk-bloom-glow-off', '0 0 0 rgba(0, 228, 228, 0)'],
+      ['--desk-bloom-glow-peak', '0 0 28px rgba(0, 228, 228, 0.5)'],
     ] as const) {
       expect(appCss.match(new RegExp(`${name}\\s*:`, 'g')), name).toHaveLength(1);
       expect(appCss, name).toContain(`${name}: ${value};`);
+      expect(block(appCss, /:root\s*\{/), name).toContain(`${name}:`);
     }
-    const root = block(appCss, /:root\s*\{/);
-    for (const name of ['--desk-motion-out', '--desk-edge-in', '--desk-edge-delay', '--desk-edge-from']) expect(root, name).toContain(name);
   });
 
-  it('the edge keyframe goes from the bright edge token to the frame shadow token', () => {
-    const frames = block(appCss, /@keyframes\s+desk-edge\b/);
-    expect(frames).toMatch(/from\s*\{\s*box-shadow\s*:\s*var\(--desk-edge-from\)\s*;?\s*\}/);
-    expect(frames).toMatch(/to\s*\{\s*box-shadow\s*:\s*var\(--desk-frame-shadow\)\s*;?\s*\}/);
-    expect(frames).not.toMatch(/\d+(px|s|ms)\b/);
+  it('the edge line tokens and keyframe are gone (replaced by the bloom)', () => {
+    expect(css.match(/desk-edge/g) ?? []).toHaveLength(0);
   });
 
-  it('the opening rule plays the arrival and the edge from tokens, with no forwards or both fill', () => {
+  it('the bloom keyframe has three stops (0%, 30%, 100%), each a list of three layers with the glow last, and types no number', () => {
+    const frames = block(appCss, /@keyframes\s+desk-bloom\b/);
+    expect([...frames.matchAll(/(\d+%)\s*\{/g)].map((m) => m[1])).toEqual(['0%', '30%', '100%']);
+    const stop = (pct: string) => /box-shadow\s*:\s*([^;}]*)/.exec(block(frames, new RegExp(`(^|\\s)${pct}\\s*\\{`)))?.[1].trim() ?? '';
+    expect(stop('0%')).toBe('var(--desk-bloom-ring-off), var(--desk-frame-drop), var(--desk-bloom-glow-off)');
+    expect(stop('30%')).toBe('var(--desk-bloom-ring-peak), var(--desk-frame-drop), var(--desk-bloom-glow-peak)');
+    expect(stop('100%')).toBe('var(--desk-frame-shadow), var(--desk-bloom-glow-off)');
+    expect(stop('100%')).toContain('var(--desk-frame-shadow)');
+    expect(frames.replace(/\d+%/g, '')).not.toMatch(/\d/);
+  });
+
+  it('the frame shadow is built from the drop token, and the drop text appears once in the file', () => {
+    expect(appCss).toMatch(/--desk-frame-shadow\s*:\s*0 0 0 1px rgba\(0, 228, 228, 0\.04\), var\(--desk-frame-drop\);/);
+    expect(appCss.split('0 18px 60px rgba(0, 0, 0, 0.55)')).toHaveLength(2);
+  });
+
+  it('desk-slide and desk-fade type no number; the slide reads the distance and direction tokens', () => {
+    const slide = block(appCss, /@keyframes\s+desk-slide\b/);
+    const fade = block(appCss, /@keyframes\s+desk-fade\b/);
+    expect(slide).toMatch(/translateX\(calc\(var\(--desk-motion-distance\)\s*\*\s*var\(--desk-motion-dir\)\)\)/);
+    expect(slide.replace(/translateX\(0\)/g, '')).not.toMatch(/\d/);
+    expect(fade).toMatch(/opacity\s*:\s*0/);
+    expect(fade).toMatch(/opacity\s*:\s*1/);
+    expect(fade.replace(/opacity\s*:\s*[01]/g, '')).not.toMatch(/\d/);
+  });
+
+  it('the opening rule plays the fade, the slide, and the bloom from tokens, with no fill, will-change, or typed time (#1163)', () => {
     const rule = block(appCss, /\.desk-frame\.desk-opening\s*\{/);
-    expect(rule).toMatch(/desk-arrive\s+var\(--desk-motion-in\)\s+var\(--ease\)/);
-    expect(rule).toMatch(/desk-edge\s+var\(--desk-edge-in\)[^;]*var\(--desk-edge-delay\)/);
-    expect(rule).not.toMatch(/\b(forwards|both)\b/);
+    expect(rule).toMatch(/desk-fade\s+var\(--desk-fade-in\)\s+ease-out/);
+    expect(rule).toMatch(/desk-slide\s+var\(--desk-motion-in\)\s+var\(--ease\)/);
+    expect(rule).toMatch(/desk-bloom\s+var\(--desk-bloom-in\)\s+ease-out/);
+    expect(rule).not.toMatch(/desk-arrive/);
+    expect(rule).not.toMatch(/\b(forwards|both|backwards)\b/);
     expect(rule).not.toMatch(/will-change/);
     expect(rule).not.toMatch(/\d(px|ms)\b|\b0?\.\d+s\b/);
   });
