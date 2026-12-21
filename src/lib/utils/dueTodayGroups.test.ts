@@ -31,7 +31,7 @@ const row = (over: Partial<DueRow>): DueRow => ({
 });
 
 describe('groupDueRows', () => {
-  it('splits into Tasks, Task-list items, and Done, in that order, each with its count', () => {
+  it('splits into Tasks, Task-list items, and Done, in that order (Done is A to Z across both kinds)', () => {
     const rows = [
       row({ id: 'a', title: 'T open', kind: 'task' }),
       row({ id: 'b', title: 'S open', kind: 'subtask', parent_note_title: 'P' }),
@@ -42,7 +42,7 @@ describe('groupDueRows', () => {
     expect(g.map((x) => [x.key, x.heading, x.rows.map((r) => r.id)])).toEqual([
       ['tasks', 'Tasks', ['a']],
       ['items', 'Task-list items', ['b']],
-      ['done', 'Done', ['c', 'd']],
+      ['done', 'Done', ['d', 'c']],
     ]);
   });
 
