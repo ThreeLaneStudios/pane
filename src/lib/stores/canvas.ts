@@ -31,7 +31,7 @@ export type CanvasViewType =
   | 'tag'            // Tag filter view
   | 'tags-manage'    // Tag management view
   | 'home'          // Home dashboard
-  | 'due_today';    // Due today (agent only; #922 declares it, #923 draws it)
+  | 'due_today';    // Due today (agent only; #922 declares it, #923 draws it, no control opens it)
 
 /**
  * Views `CanvasRenderer.svelte` actually has a render branch for — NOT the
@@ -67,6 +67,7 @@ export const RENDERED_CANVAS_VIEWS = [
   'search_results',
   'settings',
   'project_config',
+  'due_today',
 ] as const satisfies readonly CanvasViewType[];
 
 /**
@@ -172,6 +173,7 @@ export interface CanvasState {
     taskId?: string;
     searchQuery?: string;
     tagName?: string;          // Tag name for tag view
+    date?: string;             // The day the due-today view is for (YYYY-MM-DD), set by the agent's action (#923)
   };
 }
 

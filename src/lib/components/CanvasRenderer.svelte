@@ -19,6 +19,7 @@
   
   import Trash from './Trash.svelte';
   import HomeDashboard from './HomeDashboard.svelte';
+  import DueTodayView from './DueTodayView.svelte';
 
   import type { Project, NoteMeta, NoteContent, Task } from '$lib/types';
   import { get } from 'svelte/store';
@@ -52,14 +53,16 @@
   // either (a tab narrows the same page).
   let pageKey = $derived(
     `${currentCanvasState.view}:${currentCanvasState.context.projectId ?? ''}` +
-      (currentCanvasState.view === 'search_results' ? `:${currentCanvasState.context.searchQuery ?? ''}` : ''),
+      (currentCanvasState.view === 'search_results' ? `:${currentCanvasState.context.searchQuery ?? ''}` : '') +
+      // #923: another day is another page (it starts at the top and arrives); the same day keeps its place.
+      (currentCanvasState.view === 'due_today' ? `:${currentCanvasState.context.date ?? ''}` : ''),
   );
   // The pages that scroll inside themselves: the Desk body then has nothing to scroll.
   const SELF_SCROLLING_VIEWS = ['kanban', 'note_editor', 'all_tasks', 'trash'];
   let bodyScroll: 'self' | 'frame' = $derived(SELF_SCROLLING_VIEWS.includes(currentCanvasState.view) ? 'self' : 'frame');
   // #1139: one header band for every page the frame holds. Settings (its own tab strip), Home
   // (the Desk is hidden there), and an unknown view draw no band.
-  const BAND_VIEWS = ['note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config'];
+  const BAND_VIEWS = ['note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config', 'due_today'];
   let bandShown = $derived(
     BAND_VIEWS.includes(currentCanvasState.view) ||
       (currentCanvasState.view === 'kanban' && !!currentCanvasState.context.projectId),
@@ -439,6 +442,9 @@
     
     {:else if currentCanvasState.view === 'kanban' && currentCanvasState.context.projectId}
       <KanbanBoard />
+
+    {:else if currentCanvasState.view === 'due_today'}
+      <DueTodayView />
     
     {:else if currentCanvasState.view === 'search_results' && isLoading}
       <!-- A loading line of its own, so "No results" never flashes while the search runs. -->

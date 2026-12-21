@@ -46,6 +46,8 @@ export interface NavigateDestination {
   taskId?: string;
   searchQuery?: string;
   tagName?: string;
+  /** The day the due-today view is for, YYYY-MM-DD (#923). */
+  date?: string;
   // #904 (§42.12): no `sessionId` or `resolvedSession`. A destination is a
   // Desk place only. Opening a specific session is `openSessionInChat`
   // (`openInChat.ts`), which never moves the Desk.
@@ -128,6 +130,7 @@ export async function navigateTo(
       taskId: destination.taskId,
       searchQuery: destination.searchQuery,
       tagName: destination.tagName,
+      date: destination.date,
     }
   });
   

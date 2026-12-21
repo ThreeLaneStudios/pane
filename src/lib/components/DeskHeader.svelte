@@ -43,12 +43,14 @@
   import { ENTITY_CATEGORY, subscribeDataChanged } from '$lib/refreshEvent';
   import { resolveBandLayout, type BandBoxes, type BandLayout } from '$lib/utils/newSheetButtonLayout';
   import { titleWhenCut } from '$lib/utils/titleWhenCut';
+  import { dueDateLabel } from '$lib/utils/dueTodayGroups';
 
   const PAGE_TITLES: Record<string, string> = {
     project_list: 'All Projects',
     all_tasks: 'All Tasks',
     trash: 'Trash',
     search_results: 'Search results',
+    due_today: 'Due today',
   };
 
   const FULL_LAYOUT: BandLayout = { settings: 'full', newSheet: 'full', board: 'full', newNote: 'full', step: 0 };
@@ -70,7 +72,10 @@
   });
   // A page with no project names itself. Settings and Home are not in the frame's band.
   let pageTitle = $derived(namedProjectId ? '' : view === 'project_config' ? 'New Project' : (PAGE_TITLES[view] ?? ''));
-  let pageSub = $derived(view === 'search_results' ? ($canvasState.context.searchQuery ?? '') : '');
+  // The page's second name: the search's query, or the due-today page's day in words (#923).
+  let pageSub = $derived(
+    view === 'search_results' ? ($canvasState.context.searchQuery ?? '') : view === 'due_today' ? dueDateLabel($canvasState.context.date) : '',
+  );
   // The item's own folder, on a note or sheet only (on the board the tab row is the folder).
   let folderId = $derived(
     view !== 'note_editor' ? undefined : $activeNote ? ($activeNote.meta?.folder_id || undefined) : $canvasState.context.folderId,
