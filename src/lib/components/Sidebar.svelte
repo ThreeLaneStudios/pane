@@ -1431,17 +1431,17 @@
   /* #928: the count sits on the icon's corner in the rail, and at the end of the row when open. */
   .jobs-badge {
     position: absolute;
-    top: 0;
-    left: calc(var(--jobs-badge-size) + var(--jobs-gap-xs));
-    min-width: var(--jobs-badge-size);
-    height: var(--jobs-badge-size);
-    padding: 0 var(--jobs-gap-xs);
+    top: var(--jobs-badge-rail-top);
+    left: var(--jobs-badge-rail-left);
+    min-width: var(--jobs-badge-rail-size);
+    height: var(--jobs-badge-rail-size);
+    padding: 0 var(--jobs-badge-rail-pad-x);
     border-radius: var(--radius-pill);
     display: flex;
     align-items: center;
     justify-content: center;
     box-sizing: border-box;
-    font-size: var(--jobs-badge-font);
+    font-size: var(--jobs-badge-rail-font);
     font-weight: 600;
     background: var(--status-success);
     color: var(--fg-on-accent);
@@ -1450,6 +1450,10 @@
   .sidebar.expanded .jobs-badge {
     position: static;
     margin-left: auto;
+    min-width: var(--jobs-badge-size);
+    height: var(--jobs-badge-size);
+    padding: 0 var(--jobs-gap-xs);
+    font-size: var(--jobs-badge-font);
   }
 
   .jobs-badge--needs-ok {

@@ -65,8 +65,14 @@
   --jobs-frequency-width: 220px;
   --jobs-select-arrow-inset: 14px;
   --jobs-select-pad-right: 40px;
+  --jobs-close-icon: 16px;                        /* the New job window's X */
   --jobs-badge-size: 16px;
   --jobs-badge-font: 10px;
+  --jobs-badge-rail-size: 12px;                   /* in the icon rail the count is small, on the icon's corner */
+  --jobs-badge-rail-font: 9px;
+  --jobs-badge-rail-left: 24px;
+  --jobs-badge-rail-top: 1px;
+  --jobs-badge-rail-pad-x: 2px;
   /* #1139 PR 4: the Desk's arrival motion (spec home-views §42.3, the Softer level Matt chose). */
   --desk-motion-distance: 56px;                   /* how far new content slides in */
   --desk-arrive-in: 0.22s;                        /* how long a change of content inside the open Desk takes to slide and fade in */

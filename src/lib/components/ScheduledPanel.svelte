@@ -1611,6 +1611,7 @@
   }
   .md-h h3 { font-size: 16px; margin: 0; flex: 1; color: var(--fg-1); }
   .md-h .ib { background: transparent; border: none; color: var(--fg-3); cursor: pointer; }
+  .md-h .ib .ic { width: var(--jobs-close-icon); height: var(--jobs-close-icon); }
   .md-b { padding: 18px 24px 6px; display: flex; flex-direction: column; gap: 16px; }
   .md-f {
     display: flex;
