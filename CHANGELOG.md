@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Asking "What is due today?" now shows a live list in the middle of the Desk: tasks and checklist items due that day, from every project, that you can tick. Click a title to open the note. (#923)
 - internal: the list of what can be on the Desk is declared once and pinned to the agent's tool list by tests. (#922)
 - When a reply asks Pane to show two views at once, only the first opens, and a short line under the reply now says so: "Only one view shows at a time." (#921)
 - internal: Added the agent's `show_due_today` tool (read-only; a background job cannot use it). Its view arrives in #923; until then a call shows the unknown-view message. The page tools no longer say "Navigated" when a view was already opening. (#921)

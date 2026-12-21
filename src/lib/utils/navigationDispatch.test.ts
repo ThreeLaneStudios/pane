@@ -222,3 +222,41 @@ describe('decideNavigationAction — #1104 the board opens on a folder tab', () 
     expect(decideNavigationAction({ view: 'kanban', project_id: 'proj-123', folder_id: '' })).not.toHaveProperty('folderId');
   });
 });
+
+describe('decideNavigationAction: the due-today view (#923, the agent path)', () => {
+  it('opens due_today with its date', () => {
+    expect(decideNavigationAction({ view: 'due_today', date: '2026-12-12' })).toEqual({
+      kind: 'open_view',
+      view: 'due_today',
+      date: '2026-12-12',
+    });
+  });
+
+  it('a missing date is a visible error, never today', () => {
+    expect(decideNavigationAction({ view: 'due_today' })).toEqual({
+      kind: 'error',
+      message: 'Navigation failed: due today needs a date.',
+    });
+  });
+
+  it('a bad date is a visible error, never today', () => {
+    for (const date of ['', 'today', '2026-13-40', '2026-02-30', '12/12/2026', '2026-12-12T00:00:00']) {
+      expect(decideNavigationAction({ view: 'due_today', date }), date).toEqual({
+        kind: 'error',
+        message: 'Navigation failed: due today needs a date.',
+      });
+    }
+  });
+
+  it('a due_today payload with a project id still names no project (the view is project-free)', () => {
+    expect(decideNavigationAction({ view: 'due_today', date: '2026-12-12', project_id: 'proj-1' })).toEqual({
+      kind: 'open_view',
+      view: 'due_today',
+      date: '2026-12-12',
+    });
+  });
+
+  it('no other view carries a date through', () => {
+    expect(decideNavigationAction({ view: 'trash', date: '2026-12-12' })).toEqual({ kind: 'open_view', view: 'trash' });
+  });
+});

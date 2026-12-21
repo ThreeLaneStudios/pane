@@ -1266,7 +1266,7 @@
         case 'open_view': {
           logAnSet(`ChatSidebar.nav[${decision.view}]`, null);
           activeNote.set(null);
-          await navigateTo({ view: decision.view });
+          await navigateTo({ view: decision.view, ...(decision.date ? { date: decision.date } : {}) });
           return;
         }
 

@@ -41,6 +41,7 @@
 
 import { RENDERED_CANVAS_VIEWS } from '$lib/stores/canvas';
 import type { CanvasViewType } from '$lib/stores/canvas';
+import { isDueDate } from '$lib/utils/dueTodayGroups';
 
 /** The raw `navigate` payload streamed back from the backend. */
 export interface NavigateStreamPayload {
@@ -50,6 +51,8 @@ export interface NavigateStreamPayload {
   project_name?: string;
   folder_id?: string;
   folder_name?: string;
+  /** The day the due-today view is for, YYYY-MM-DD (#921 resolves it; #923 draws it). */
+  date?: string;
   /**
    * #3043 round 2 — set by the backend ONLY when it rejected an
    * unrecognized/disallowed `view` (e.g. `show_view("task_list")`).
@@ -63,7 +66,7 @@ export interface NavigateStreamPayload {
 export type NavigationDecision =
   | { kind: 'open_note'; projectId: string; noteId: string; folderId?: string }
   | { kind: 'open_project'; projectId: string; view: CanvasViewType; folderId?: string }
-  | { kind: 'open_view'; view: CanvasViewType }
+  | { kind: 'open_view'; view: CanvasViewType; date?: string }
   | { kind: 'error'; message: string };
 
 function isRenderedView(view: string): view is CanvasViewType {
@@ -103,6 +106,16 @@ export function decideNavigationAction(nav: NavigateStreamPayload): NavigationDe
       noteId: nav.note_id,
       folderId: nav.folder_id,
     };
+  }
+
+  // 1b. The due-today view (#923). It is anchored to the date the agent's action named
+  // (spec §31.2.3: never today by default, never rolling at midnight), so a missing or bad
+  // date is a visible error. It names no project; a stray one is ignored.
+  if (nav.view === 'due_today') {
+    if (!isDueDate(nav.date)) {
+      return { kind: 'error', message: 'Navigation failed: due today needs a date.' };
+    }
+    return { kind: 'open_view', view: 'due_today', date: nav.date };
   }
 
   // 2. Bare project navigation (#3036 PR2's headline fix) — opens that

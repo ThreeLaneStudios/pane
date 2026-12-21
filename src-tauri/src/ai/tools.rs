@@ -26075,6 +26075,10 @@ pub(crate) mod tests_922_desk_views {
         get_pane_tools().into_iter().map(|t| t.name).collect()
     }
 
+    /// A fixed sample of nav tool names, used ONLY to give the injection tests
+    /// below a clean baseline for the checker. It is not the real `NAV_TOOLS`
+    /// and pins nothing: the pin of the real tool list is the `chat.rs` test
+    /// that passes the actual private `NAV_TOOLS` to `check_desk_views`.
     const NAV: [&str; 7] = [
         "navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today",
     ];
@@ -26083,13 +26087,11 @@ pub(crate) mod tests_922_desk_views {
         check_desk_views(json, &registered(), &SHOW_VIEW_SCREENS, nav, DUE_TODAY_VIEW)
     }
 
-    /// The real file against the real tool list (nav tools passed as the chat.rs test does with `NAV_TOOLS`).
+    /// The real file against the real tool schemas. The nav-tool list is pinned
+    /// in `chat.rs`, against the real `NAV_TOOLS`, not here.
     #[test]
-    fn desk_views_json_agrees_with_the_tool_list() {
+    fn desk_views_json_agrees_with_the_tool_schemas() {
         let json = parsed();
-        if let Err(e) = run(&json, &NAV) {
-            panic!("deskViews.json and the tool list disagree:\n{}", e);
-        }
         if let Err(e) = check_schemas(&json, &get_pane_tools()) {
             panic!("{}", e);
         }

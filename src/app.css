@@ -73,6 +73,32 @@
   --chat-strip-width: 36px;                       /* the folded chat's strip */
   --divider-width: 4px;                           /* the divider's hit area; the line in it is 1px */
   --divider-key-step: 16px;                       /* one arrow key on the divider */
+  /* #923: the Desk's due-today view. Every number in DueTodayView.svelte is one of these. */
+  --due-pad-x: var(--desk-band-pad-x);            /* the view's side padding: the band's, so the two share one left edge */
+  --due-pad-y: 16px;                              /* above the summary and below the last group */
+  --due-gap: 12px;                                /* between the controls in a row */
+  --due-group-gap: 24px;                          /* between one group and the next */
+  --due-head-gap: 6px;                            /* under a group's heading and between the heading and its count */
+  --due-row-pad-y: 10px;                          /* above and below a row's text */
+  --due-check-size: 18px;                         /* the checkbox, a native one */
+  --due-dot-size: 8px;                            /* the project's category dot (the band's is 8 too) */
+  --due-dot-gap: 6px;                             /* between the dot and the project name */
+  --due-pill-pad-x: 8px;                          /* the date pill */
+  --due-pill-pad-y: 2px;
+  --due-pill-radius: var(--radius-pill);
+  --due-title-min-width: 120px;                   /* a row's title never shrinks below this; the project name gives way first */
+  --due-project-max-width: 160px;                 /* the project name's widest, before it ends in an ellipsis */
+  --due-project-min-width: 48px;                  /* and its narrowest */
+  --due-font-title: 14px;
+  --due-font-meta: 12px;                          /* the project, the pill, the note's title, and a heading */
+  --due-font-summary: 13px;
+  --due-line-height: 1.35;
+  --due-block-max-width: 680px;                   /* the composed block: 640 of rows inside its side padding */
+  --due-block-top-grow: 1;                        /* the free space above the block, to the space below as 1 is to 2 */
+  --due-block-bottom-grow: 2;
+  --due-block-top-max: 240px;                     /* and never more above than this */
+  --due-font-heading: 20px;                       /* "Due today", or "Due" */
+  --due-font-date: 14px;                          /* the day in words under it */
 }
 
 /* === Dark Theme (SHIPPING DEFAULT) === */

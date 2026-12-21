@@ -12,7 +12,7 @@
  *   for a page with no project.
  */
 import './_window-event-shim';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { render, cleanup } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
@@ -29,6 +29,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: async (cmd: string, args: any = {}) => {
     switch (cmd) {
       case 'list_categories': return [];
+      case 'get_due_today_items': return [];
       case 'get_project_settings':
         return { id: 'p-frame', name: 'Frame Project', color: null, category: null, is_favorite: false, description: '' };
       case 'get_project_or_folder':
@@ -100,7 +101,7 @@ describe('one scroll rule, not a list of pages', () => {
     const drawn = new Set(views.filter((v) => inside.includes(`currentCanvasState.view === '${v}'`)));
     expect(drawn.size).toBe(new Set(views).size);
     expect([...drawn].sort()).toEqual(
-      ['all_tasks', 'home', 'kanban', 'note_editor', 'project_config', 'project_list', 'search_results', 'settings', 'trash'].sort(),
+      ['all_tasks', 'due_today', 'home', 'kanban', 'note_editor', 'project_config', 'project_list', 'search_results', 'settings', 'trash'].sort(),
     );
   });
 
@@ -109,6 +110,8 @@ describe('one scroll rule, not a list of pages', () => {
     expect(line).toContain('currentCanvasState.view');
     expect(line).toContain('context.projectId');
     expect(line).toContain('searchQuery');
+    // #923: another date is another page; the same date keeps its place.
+    expect(line).toContain('context.date');
     expect(line).not.toMatch(/noteId|folderId|noteTitle/);
   });
 });
@@ -152,10 +155,18 @@ describe('no page sets its own header height, padding, or border (the band is th
   it('CanvasRenderer draws the band for every page the frame holds except Settings and Home', () => {
     const renderer = strip(read('CanvasRenderer.svelte'));
     const rule = renderer.slice(renderer.indexOf('const BAND_VIEWS'), renderer.indexOf('function goBack'));
-    for (const view of ['kanban', 'note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config']) {
+    for (const view of ['kanban', 'note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config', 'due_today']) {
       expect(rule, view).toContain(`'${view}'`);
     }
     expect(rule).not.toMatch(/'settings'|'home'/);
+  });
+
+  it('#923: the due-today page scrolls in the frame body (one scroll, no inner box) and is not self-scrolling', () => {
+    const renderer = strip(read('CanvasRenderer.svelte'));
+    const self = renderer.slice(renderer.indexOf('const SELF_SCROLLING_VIEWS'), renderer.indexOf('let bodyScroll'));
+    expect(self).not.toContain('due_today');
+    const view = strip(read('DueTodayView.svelte'));
+    expect(view.slice(view.indexOf('<style'))).not.toMatch(/overflow-y\s*:\s*(auto|scroll)|overflow\s*:\s*(auto|scroll)/);
   });
 
   it('DeskHeader\'s one band takes its height, padding, and border from the tokens', () => {
@@ -314,6 +325,40 @@ describe('rendered: the frame outlives the page in it', () => {
     await flush();
     expect(document.querySelector('[data-testid="desk-frame-body"]')).toBe(first);
     canvasState.set({ view: 'search_results', data: {}, context: { searchQuery: 'two' } } as any);
+    await flush();
+    expect(document.querySelector('[data-testid="desk-frame-body"]')).not.toBe(first);
+  });
+
+  it('#923: due_today draws DueTodayView in the frame, under the same band left empty, with the heading and date in the view', async () => {
+    vi.setSystemTime(new Date(2026, 11, 12, 12, 0, 0));
+    onTestFinished(() => void vi.useRealTimers());
+    render(CanvasRenderer, { props: {} });
+    canvasState.set({ view: 'kanban', data: {}, context: { projectId: 'p-frame', projectName: 'Frame Project' } } as any);
+    await flush();
+    const frame = document.querySelector('[data-testid="desk-frame"]');
+    const band = document.querySelector('[data-testid="desk-band"]');
+    canvasState.set({ view: 'due_today', data: {}, context: { date: '2026-12-12' } } as any);
+    await flush();
+    expect(document.querySelector('[data-testid="desk-frame"]')).toBe(frame);
+    expect(document.querySelector('[data-testid="desk-band"]'), 'the same band element').toBe(band);
+    expect(document.querySelector('[data-testid="due-today-view"]'), 'the view is drawn').not.toBeNull();
+    expect(document.body.textContent).not.toContain('Unknown view');
+    expect(document.querySelector('[data-testid="desk-band-title"]')).toBeNull();
+    expect(document.querySelector('[data-testid="desk-band-sub"]')).toBeNull();
+    const view = document.querySelector('[data-testid="due-today-view"]')!;
+    expect(view.querySelector('h2')!.textContent).toBe('Due today');
+    expect(view.querySelector('h2')!.nextElementSibling!.textContent).toBe('Saturday, December 12');
+  });
+
+  it('#923: another date is a new page; the same date keeps its body', async () => {
+    render(CanvasRenderer, { props: {} });
+    canvasState.set({ view: 'due_today', data: {}, context: { date: '2026-12-12' } } as any);
+    await flush();
+    const first = document.querySelector('[data-testid="desk-frame-body"]');
+    canvasState.set({ view: 'due_today', data: {}, context: { date: '2026-12-12', projectName: 'echo' } } as any);
+    await flush();
+    expect(document.querySelector('[data-testid="desk-frame-body"]')).toBe(first);
+    canvasState.set({ view: 'due_today', data: {}, context: { date: '2026-12-13' } } as any);
     await flush();
     expect(document.querySelector('[data-testid="desk-frame-body"]')).not.toBe(first);
   });

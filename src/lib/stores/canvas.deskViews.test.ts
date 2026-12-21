@@ -43,9 +43,9 @@ describe('deskViews.json <-> canvas.ts (#922)', () => {
     for (const name of DESK_VIEWS) expect(union, name).toContain(`'${name}'`);
   });
 
-  it('HAND-OFF PIN: the only Desk view not yet rendered is due_today (#923 renders it and changes this to empty)', () => {
+  it('every Desk view is rendered (#923 drew due_today, so the #922 hand-off list is empty)', () => {
     const rendered = new Set<string>(RENDERED_CANVAS_VIEWS);
-    expect(DESK_VIEWS.filter((v) => !rendered.has(v))).toEqual(['due_today']);
+    expect(DESK_VIEWS.filter((v) => !rendered.has(v))).toEqual([]);
   });
 
   it('no agent-only view is user-reachable', () => {
