@@ -90,10 +90,9 @@
   import { openSessionInChat } from '$lib/services/openInChat';
   import { get } from 'svelte/store';
   import { projects, activeChatThreadId } from '$lib/stores/app';
-  import { jobs as jobsStore, refreshJobs, chatNoRoom } from '$lib/stores/jobs';
+  import { jobs as jobsStore, refreshJobs, chatNoRoom, NO_ROOM_MESSAGE } from '$lib/stores/jobs';
   import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import { showDeskNotice } from '$lib/stores/deskNotice';
-  import { NO_ROOM_MESSAGE } from '$lib/utils/chatLayout';
   import { recordJobSessionEntry } from '$lib/services/jobSessionBack';
   import type { Session } from '$lib/types';
   import { matchesSearchQuery } from '$lib/utils/searchMatch';

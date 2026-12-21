@@ -4,7 +4,7 @@
   import Templates from '$lib/components/Templates.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import ChatSidebar from '$lib/components/ChatSidebar.svelte';
-  import { chatNoRoom } from '$lib/stores/jobs';
+  import { chatNoRoom, NO_ROOM_MESSAGE } from '$lib/stores/jobs';
   import CanvasRenderer from '$lib/components/CanvasRenderer.svelte';
   import Onboarding from '$lib/components/Onboarding.svelte';
   import * as noteService from '$lib/services/noteService';
@@ -32,7 +32,7 @@
   import { goToJobSessionBackTarget } from '$lib/services/jobSessionBack';
   import { deriveResponsiveState } from '$lib/utils/responsiveLayout';
   import { nextDeskPhase, initialDeskPhase, type DeskPhase } from '$lib/utils/deskMotion';
-  import { resolveChatLayout, dragChatWidth, dragIntent, keyIntent, readChatTokens, NO_ROOM_MESSAGE, type ChatTokens } from '$lib/utils/chatLayout';
+  import { resolveChatLayout, dragChatWidth, dragIntent, keyIntent, readChatTokens, type ChatTokens } from '$lib/utils/chatLayout';
   import * as api from '$lib/api';
   import type { NoteMeta } from '$lib/types';
   import { get } from 'svelte/store';
