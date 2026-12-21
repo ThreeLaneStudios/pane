@@ -16,10 +16,10 @@ button, select, textarea, input { font-family: inherit; }
 @keyframes pin{0%{opacity:0;transform:translateX(56px)}100%{opacity:1;transform:translateX(0)}}
 @keyframes pout{0%{opacity:1;transform:translateX(0)}100%{opacity:0;transform:translateX(56px)}}
 @keyframes g1{0%{box-shadow:0 0 0 1px rgba(0,228,228,.5),0 0 24px 2px rgba(0,228,228,.16)}100%{box-shadow:0 0 0 1px rgba(0,228,228,.04),0 18px 60px rgba(0,0,0,.55)}}
-@keyframes g2{0%{box-shadow:0 0 0 1px rgba(0,228,228,.42),0 18px 60px rgba(0,0,0,.55)}100%{box-shadow:0 0 0 1px rgba(0,228,228,.04),0 18px 60px rgba(0,0,0,.55)}}
+@keyframes g2{0%{box-shadow:0 0 0 1px rgba(0,228,228,0),0 18px 60px rgba(0,0,0,.55),0 0 0 rgba(0,228,228,0)}30%{box-shadow:0 0 0 1px rgba(0,228,228,.9),0 18px 60px rgba(0,0,0,.55),0 0 28px rgba(0,228,228,.5)}100%{box-shadow:0 0 0 1px rgba(0,228,228,.04),0 18px 60px rgba(0,0,0,.55),0 0 0 rgba(0,228,228,0)}}
 .pin{animation:pin .22s cubic-bezier(.25,.46,.45,.94) both}
 .pin.g1 section{animation:g1 .8s ease-out .12s both}
-.pin.g2 section{animation:g2 .7s ease-out .12s both}
+.pin.g2 section{animation:g2 1.4s ease-out both}
 .pout{animation:pout .18s cubic-bezier(.25,.46,.45,.94) both}
 .jw{transition:width .22s cubic-bezier(.25,.46,.45,.94)}
 @media (prefers-reduced-motion:reduce){.pin,.pout,.pin section{animation:none!important}.jw{transition:none}}

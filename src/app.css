@@ -29,7 +29,8 @@
   --desk-frame-bg: #101016;
   --desk-frame-border: rgba(0, 228, 228, 0.22);
   --desk-frame-radius: 16px;
-  --desk-frame-shadow: 0 0 0 1px rgba(0, 228, 228, 0.04), 0 18px 60px rgba(0, 0, 0, 0.55);
+  --desk-frame-drop: 0 18px 60px rgba(0, 0, 0, 0.55);     /* the frame's drop shadow, typed once (the resting shadow and the bloom both use it) */
+  --desk-frame-shadow: 0 0 0 1px rgba(0, 228, 228, 0.04), var(--desk-frame-drop);
   --desk-band-pad-x: 20px;
   --desk-band-pad-y: 12px;
   --desk-band-gap: 12px;                          /* between the band's left side and its buttons, and between buttons */
@@ -38,16 +39,20 @@
   --desk-band-h: calc(var(--desk-control-h) + 2 * var(--desk-band-pad-y));
   --desk-btn-pad-x: 14px;
   --desk-btn-radius: 4px;
-  /* #1139 PR 4: the Desk's arrival motion (spec home-views §42.3, the Softer level Matt chose). One
-     set of numbers, so the Desk opening (#925) and a change of content cannot drift apart. */
+  /* #1139 PR 4: the Desk's arrival motion (spec home-views §42.3, the Softer level Matt chose). */
   --desk-motion-distance: 56px;                   /* how far new content slides in */
-  --desk-motion-in: 0.22s;                        /* how long it takes to slide and fade in */
+  --desk-arrive-in: 0.22s;                        /* how long a change of content inside the open Desk takes to slide and fade in */
   --desk-motion-dir: 1;                           /* 1 arrives from the right; #925's side swap flips it to -1 */
-  /* #925 Piece B: the Desk's opening and closing. The opening reuses the three above; these are the rest. */
-  --desk-motion-out: 0.18s;                       /* the Desk leaving, and the chat's glide back to Home */
-  --desk-edge-in: 0.7s;                           /* the teal edge line fading (design g2) */
-  --desk-edge-delay: 0.12s;                       /* its delay (design g2) */
-  --desk-edge-from: 0 0 0 1px rgba(0, 228, 228, 0.42), 0 18px 60px rgba(0, 0, 0, 0.55); /* the edge at its brightest (design g2, 0%); it ends at --desk-frame-shadow */
+  /* #925 Piece B, #1163 (Matt's Version E): the Desk's opening is three motions, a quick slide, a slower fade, and the
+     slowest, the edge blooming (a teal ring and glow that rise, then settle back to the frame's own shadow). */
+  --desk-motion-in: 0.14s;                        /* the opening slide, and the chat's width glide toward the Desk */
+  --desk-fade-in: 0.5s;                           /* the opening fade */
+  --desk-bloom-in: 1.4s;                          /* the edge bloom */
+  --desk-motion-out: 0.13s;                       /* the Desk leaving, and the chat's glide back to Home; no slower than the opening slide */
+  --desk-bloom-ring-off: 0 0 0 1px rgba(0, 228, 228, 0);          /* the ring at the start */
+  --desk-bloom-ring-peak: 0 0 0 1px rgba(0, 228, 228, 0.9);       /* the ring at the bloom's peak */
+  --desk-bloom-glow-off: 0 0 0 rgba(0, 228, 228, 0);              /* the glow at the start and the end */
+  --desk-bloom-glow-peak: 0 0 28px rgba(0, 228, 228, 0.5);        /* the glow at the bloom's peak */
   --accent-deep: #00C8C8;                         /* the filled accent button's hover */
   /* #925 (spec home-views §42.11): the chat and the Desk side by side. One set of numbers, read by the
      one layout rule (src/lib/utils/chatLayout.ts) through getComputedStyle. The two minimums are the
@@ -318,7 +323,7 @@ html {
    second of two ways to create something"). */
 /* #1139 PR 4: the arrival of new content on the Desk (DeskFrame puts this class on the body of a page
    that replaces another). Slide in and fade in, nothing else: no exit (the old page is unmounted at
-   once, never two pages at a time), no teal edge line (those belong to the Desk opening, #925). The
+   once, never two pages at a time), no teal bloom (that belongs to the Desk opening, #925). The
    animation has no fill mode, so after it ends the body holds no transform or opacity and starts no
    stacking context (a popover in it still paints above the chat, #916). */
 @keyframes desk-arrive {
@@ -326,25 +331,36 @@ html {
   to { opacity: 1; transform: translateX(0); }
 }
 .desk-arrive {
-  animation: desk-arrive var(--desk-motion-in) var(--ease);
+  animation: desk-arrive var(--desk-arrive-in) var(--ease);
 }
 
 /* #925 Piece B (spec home-views §42.3): the Desk opening and leaving, played by the frame itself.
-   Opening: the arrival's slide and fade, and the teal edge line (design g2) fading from its brightest
-   to the frame's own shadow after a short delay. No `forwards` or `both`: after the end the frame holds
-   no transform, opacity, or stacking context, so a popover still paints above the chat (#916).
+   Opening (#1163, design g2): a quick slide, a slower fade, and the edge bloom. The bloom's layers are the ring,
+   the drop shadow, then the glow LAST (a shorter list is padded at the end, so a glow in second place would
+   morph into the drop shadow); the last stop ends at the frame's own shadow plus a clear glow. No `forwards`
+   or `both`: after the end the frame holds no transform, opacity, or stacking context, so a popover still
+   paints above the chat (#916). The bloom adds no stacking context; only the fade does, until it ends.
    Leaving: the reverse of the arrival, over --desk-motion-out. It is the only rule with a fill: the
    Desk is empty and about to be hidden, so a stacking context does no harm and the last frame holds. */
 @keyframes desk-leave {
   from { opacity: 1; transform: translateX(0); }
   to { opacity: 0; transform: translateX(calc(var(--desk-motion-distance) * var(--desk-motion-dir))); }
 }
-@keyframes desk-edge {
-  from { box-shadow: var(--desk-edge-from); }
-  to { box-shadow: var(--desk-frame-shadow); }
+@keyframes desk-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes desk-slide {
+  from { transform: translateX(calc(var(--desk-motion-distance) * var(--desk-motion-dir))); }
+  to { transform: translateX(0); }
+}
+@keyframes desk-bloom {
+  0% { box-shadow: var(--desk-bloom-ring-off), var(--desk-frame-drop), var(--desk-bloom-glow-off); }
+  30% { box-shadow: var(--desk-bloom-ring-peak), var(--desk-frame-drop), var(--desk-bloom-glow-peak); }
+  100% { box-shadow: var(--desk-frame-shadow), var(--desk-bloom-glow-off); }
 }
 .desk-frame.desk-opening {
-  animation: desk-arrive var(--desk-motion-in) var(--ease), desk-edge var(--desk-edge-in) ease-out var(--desk-edge-delay) backwards;
+  animation: desk-fade var(--desk-fade-in) ease-out, desk-slide var(--desk-motion-in) var(--ease), desk-bloom var(--desk-bloom-in) ease-out;
 }
 .desk-frame.desk-leaving {
   animation: desk-leave var(--desk-motion-out) var(--ease) forwards;

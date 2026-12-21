@@ -4510,7 +4510,9 @@ async function seekFrameMs925(page: Pg, ms: number) {
       const t = a.effect && (a.effect as KeyframeEffect).target as Element | null;
       if (!t || !t.matches('.desk-frame')) continue;
       a.currentTime = ms;
-      out[(a as any).animationName] = a.effect!.getComputedTiming().phase as string;
+      // No fill mode: an animation past its end has no progress. (`phase` is not in every engine's computed timing.)
+      const timing = a.effect!.getComputedTiming();
+      out[(a as any).animationName] = timing.progress !== null ? 'active' : ms >= (timing.endTime as number) ? 'after' : 'before';
     }
     return out;
   }, ms);
@@ -4582,14 +4584,12 @@ for (const side of SIDES) {
     expect(parseFloat(slideDone.frameCss!.opacity), `and has started: opacity ${slideDone.frameCss!.opacity}`).toBeGreaterThan(0);
     const afterFade = await seekFrameMs925(page, t0.tok.fadeMs);
     const fadeDone = await snap925(page);
-    expect(afterFade, `at ${t0.tok.fadeMs} ms the fade is over, the bloom is not: ${JSON.stringify(afterFade)}`).toEqual({ 'desk-slide': 'after', 'desk-fade': 'after', 'desk-bloom': 'active' });
+    expect(afterFade, `at ${t0.tok.fadeMs} ms the fade is over, the bloom is not: ${JSON.stringify(afterFade)}`).toEqual({ 'desk-fade': 'after', 'desk-bloom': 'active' });
+    expect(fadeDone.frameAnims.map((a) => a.name), 'the slide ended first and is gone; the bloom is the last one running').toEqual(['desk-bloom']);
     expect(fadeDone.frameCss!.opacity, 'the fade is over').toBe('1');
     expect(fadeDone.frameCss!.boxShadow, 'the bloom is still on').not.toBe(t0.tok.shadow);
 
     // The peak of the bloom (30% of its length): the ring and the glow are the peak tokens' values, read from the page.
-    await seekFrameMs925(page, 0);
-    await seek925(page, 1, 'desk-slide');
-    await seek925(page, 1, 'desk-fade');
     await seek925(page, 0.3, 'desk-bloom');
     const mid = await snap925(page);
     const peak = shadowLayers925(mid.frameCss!.boxShadow);
