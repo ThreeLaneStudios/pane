@@ -97,6 +97,10 @@ pub const VALID_STATUS_VALUES: &[&str] = &["cabinet", "todo", "in_progress", "re
 /// correct.
 pub const SHOW_VIEW_SCREENS: [&str; 3] = ["kanban", "settings", "project_config"];
 
+/// #921: the view name `show_due_today` puts in its navigation action. One
+/// source, so the frontend's parity check (#922) reads the same word.
+pub const DUE_TODAY_VIEW: &str = "due_today";
+
 /// Read/write classification for a registered tool (#3036 follow-up, Matt's
 /// ruling on the project-scoped write guard restructure — docs/audits/
 /// 2026-10-16-scope-agent-instructions.md). Marked on each tool's own
@@ -1933,7 +1937,7 @@ mod sheets_tool_schema_tests {
     // Test 1: get_pane_tools() returns 37 entries (was 31; #2970 adds
     // add_sheet_rows/add_sheet_columns, bringing the sheet tool count to 8).
     #[test]
-    fn test_get_pane_tools_returns_42_entries() {
+    fn test_get_pane_tools_returns_43_entries() {
         // #3036 PR 1: 33 (25 pre-PR-16 tools + 8 sheet tools) + 3 newly
         // registered read tools (read_note, read_project_memory,
         // read_project_chat — executors already existed, just never had a
@@ -1951,7 +1955,8 @@ mod sheets_tool_schema_tests {
         // #3161 PR 1: +1 for generate_image (§39.3), bringing the total to 44.
         // #1002 (piece 4): +1 for read_chat_context, bringing the total to 45.
         // #907: -3 for navigate_kanban, navigate_calendar, and set_filter, bringing the total to 42.
-        assert_eq!(tools.len(), 42, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context - 3 removed view tools");
+        // #921: +1 for show_due_today, bringing the total to 43.
+        assert_eq!(tools.len(), 43, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context - 3 removed view tools + 1 show_due_today");
     }
 
     // Test 2: each of the 8 sheet ToolDefs has the exact name string used in dispatch.
@@ -25097,10 +25102,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 44, "d40cf064c463c25081be3c9c331a4f0076c674ee1aaae6f3a891ad297c36dc08"),
-            ("anthropic", true, 45, "d477534e241cbdb9b171df4acf2d53e8c49e891a0c66c00ae9aa6f394a108ae9"),
-            ("openclaw", false, 41, "2c532133297ac784032090ffdb4d5db82e860c35613c64b6c1dcf88c7b8b06f6"),
-            ("openclaw", true, 42, "fbc019e91aca71329164bf7bd62bf3caaa812d6406b5fd4aa46ddb8bb90902c6"),
+            ("anthropic", false, 45, "d40cf064c463c25081be3c9c331a4f0076c674ee1aaae6f3a891ad297c36dc08"),
+            ("anthropic", true, 46, "d477534e241cbdb9b171df4acf2d53e8c49e891a0c66c00ae9aa6f394a108ae9"),
+            ("openclaw", false, 42, "2c532133297ac784032090ffdb4d5db82e860c35613c64b6c1dcf88c7b8b06f6"),
+            ("openclaw", true, 43, "fbc019e91aca71329164bf7bd62bf3caaa812d6406b5fd4aa46ddb8bb90902c6"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
@@ -25145,6 +25150,7 @@ mod tests_1030_drop_tools_section {
         "navigate_all_projects",
         "navigate_all_tasks",
         "navigate_trash",
+        "show_due_today",
         "move_note",
         "move_folder",
         "list_daily_logs",
@@ -25424,7 +25430,7 @@ mod tests_909_navigation_text {
 
     #[test]
     fn no_navigation_tool_description_says_dashboard_or_notes_browser() {
-        for name in ["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash"] {
+        for name in ["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today"] {
             let def = tool(name);
             let text = serde_json::to_string(&serde_json::json!({"d": def.description, "p": def.parameters})).unwrap().to_lowercase();
             assert!(!text.contains("dashboard"), "{} mentions the dashboard: {}", name, text);
@@ -25436,6 +25442,49 @@ mod tests_909_navigation_text {
         }
         let home = tool("navigate_home").description;
         assert!(home.contains("nothing on the Desk"), "navigate_home must say what Home is: {}", home);
+    }
+
+    /// #921: the due-today tool is one read tool with one optional text
+    /// parameter, offered on every runtime, and its view name is the one the
+    /// action carries.
+    #[test]
+    fn show_due_today_is_a_registered_read_tool_with_an_optional_date() {
+        let def = tool("show_due_today");
+        assert!(matches!(def.access, ToolAccess::Read), "show_due_today is read-only");
+        let props = def.parameters["properties"].as_object().expect("properties");
+        assert_eq!(props.keys().map(|k| k.as_str()).collect::<Vec<_>>(), vec!["date"]);
+        assert_eq!(props["date"]["type"], "string");
+        assert_eq!(def.parameters["required"], serde_json::json!([]), "date is optional");
+        assert_eq!(DUE_TODAY_VIEW, "due_today");
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw", "some-unknown-runtime"] {
+            for crew in [false, true] {
+                assert!(
+                    get_pane_tools_for_runtime(runtime, false, crew, false).iter().any(|t| t.name == "show_due_today"),
+                    "runtime={} crew={}: show_due_today must be offered",
+                    runtime,
+                    crew
+                );
+            }
+        }
+        let wire = get_pane_tools_for_runtime("anthropic", false, true, false);
+        let pos = |n: &str| wire.iter().position(|t| t.name == n).unwrap();
+        assert_eq!(pos("show_due_today"), pos("navigate_trash") + 1, "it sits with the other view tools");
+    }
+
+    /// #921: the description says what the tool shows and where, names no
+    /// agent, and says nothing for or against the board (Matt, Dec 18).
+    #[test]
+    fn show_due_today_description_names_no_agent_and_does_not_prefer_the_board() {
+        let def = tool("show_due_today");
+        let text = serde_json::to_string(&serde_json::json!({"d": def.description, "p": def.parameters})).unwrap().to_lowercase();
+        assert!(!text.contains("board") && !text.contains("kanban"), "{}", text);
+        for agent_name in ["openclaw", "claude", "anthropic", "captain"] {
+            assert!(!text.contains(agent_name), "names an agent ({}): {}", agent_name, text);
+        }
+        assert!(def.description.contains("due"), "{}", def.description);
+        assert!(def.description.contains("does not list items in chat"), "{}", def.description);
+        assert!(def.description.contains("navigate_all_tasks"), "it points all tasks elsewhere: {}", def.description);
+        assert!(def.description.chars().count() <= 330, "keep the wire small: {}", def.description.chars().count());
     }
 
     #[test]
