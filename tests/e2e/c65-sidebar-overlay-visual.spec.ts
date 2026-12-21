@@ -3140,7 +3140,7 @@ async function restingBody(page: Pg) {
     return {
       transform: cs.transform, opacity: cs.opacity, filter: cs.filter, zIndex: cs.zIndex, willChange: cs.willChange, isolation: cs.isolation,
       animations: el.getAnimations().length, cls: el.className, name: cs.animationName, duration: cs.animationDuration,
-      token: getComputedStyle(document.documentElement).getPropertyValue('--desk-motion-in').trim(),
+      token: getComputedStyle(document.documentElement).getPropertyValue('--desk-arrive-in').trim(),
       distance: getComputedStyle(document.documentElement).getPropertyValue('--desk-motion-distance').trim(),
     };
   });
@@ -4431,7 +4431,6 @@ async function snap925(page: Pg) {
       return { name: (a as any).animationName ?? (a as any).transitionProperty, kind: a.constructor.name, duration: t.duration as number, delay: t.delay as number, state: a.playState };
     });
     const matrix = fcs?.transform ?? 'none';
-    const edge = (fcs?.boxShadow ?? '').match(/rgba?\(([^)]+)\)/);
     return {
       side: app.dataset.chatSide ?? null,
       desk: app.dataset.desk ?? null,
@@ -4449,7 +4448,6 @@ async function snap925(page: Pg) {
       frameAnims: anims(frame),
       frameTx: matrix === 'none' ? 0 : parseFloat(matrix.replace(/^matrix\(/, '').split(',')[4]),
       frameCss: fcs ? { transform: fcs.transform, opacity: fcs.opacity, filter: fcs.filter, willChange: fcs.willChange, isolation: fcs.isolation, zIndex: fcs.zIndex, boxShadow: fcs.boxShadow } : null,
-      edgeAlpha: edge ? parseFloat(edge[1].split(',')[3] ?? '1') : null,
       bodyAnims: anims(body),
       bodyClass: body?.className ?? '',
       bodyText: (body?.textContent ?? '').trim(),
@@ -4457,8 +4455,8 @@ async function snap925(page: Pg) {
       dir: parseFloat(fcs?.getPropertyValue('--desk-motion-dir') ?? 'NaN'),
       tok: {
         distance: parseFloat(tok('--desk-motion-distance')), inMs: ms('--desk-motion-in'), outMs: ms('--desk-motion-out'),
-        edgeMs: ms('--desk-edge-in'), edgeDelay: ms('--desk-edge-delay'), shadow: tok('--desk-frame-shadow'),
-        shadowAlpha: parseFloat((tok('--desk-frame-shadow').match(/rgba?\(([^)]+)\)/)?.[1] ?? '').split(',')[3] ?? 'NaN'),
+        fadeMs: ms('--desk-fade-in'), bloomMs: ms('--desk-bloom-in'), arriveMs: ms('--desk-arrive-in'), shadow: tok('--desk-frame-shadow'),
+        ringPeak: tok('--desk-bloom-ring-peak'), glowPeak: tok('--desk-bloom-glow-peak'), drop: tok('--desk-frame-drop'),
         rail: parseFloat(getComputedStyle(app).getPropertyValue('--sidebar-rail-width')),
       },
     };
@@ -4482,10 +4480,58 @@ async function startAtHome925(page: Pg, side: Side925, size = { width: 1200, hei
   await settled925(page, 'closed');
 }
 
-const edgeAlphaOf = (shadow: string) => parseFloat((shadow.match(/rgba?\(([^)]+)\)/)?.[1] ?? '').split(',')[3] ?? 'NaN');
+/**
+ * A box-shadow, token text or computed, as its layers: each layer's colour alpha and its lengths in order.
+ * A token reads `0 0 28px rgba(...)` and a computed layer `rgba(...) 0px 0px 28px 0px`; both give [0, 0, 28]
+ * (a computed layer carries one more length, the spread), so a token's lengths are compared as a prefix.
+ */
+function shadowLayers925(shadow: string) {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < shadow.length; i++) {
+    if (shadow[i] === '(') depth++;
+    else if (shadow[i] === ')') depth--;
+    else if (shadow[i] === ',' && depth === 0) { parts.push(shadow.slice(start, i)); start = i + 1; }
+  }
+  parts.push(shadow.slice(start));
+  return parts.map((part) => {
+    const color = /rgba?\(([^)]+)\)/.exec(part)?.[1].split(',').map((n) => parseFloat(n)) ?? [];
+    const lengths = (part.replace(/rgba?\([^)]*\)/, '').match(/-?[\d.]+/g) ?? []).map(Number);
+    return { alpha: color.length === 4 ? color[3] : 1, lengths };
+  });
+}
+
+/** Sets every frame animation (not the chat's) to `ms` milliseconds, and reports each one's phase by name. */
+async function seekFrameMs925(page: Pg, ms: number) {
+  return page.evaluate((ms) => {
+    const out: Record<string, string> = {};
+    for (const a of document.getAnimations()) {
+      const t = a.effect && (a.effect as KeyframeEffect).target as Element | null;
+      if (!t || !t.matches('.desk-frame')) continue;
+      a.currentTime = ms;
+      out[(a as any).animationName] = a.effect!.getComputedTiming().phase as string;
+    }
+    return out;
+  }, ms);
+}
+
+/** Finishes the named frame animations and the chat's glide, and leaves the rest held (`finish()` of the API, no wait). */
+async function finishSomeMotion925(page: Pg, frameNames: string[]) {
+  await page.evaluate(async (frameNames) => {
+    const mine = document.getAnimations().filter((a) => {
+      const t = a.effect && (a.effect as KeyframeEffect).target as Element | null;
+      if (!t) return false;
+      if (t.matches('.app > .chat-panel')) return true;
+      return t.matches('.desk-frame') && frameNames.includes((a as any).animationName);
+    });
+    for (const a of mine) { try { a.finish(); } catch { /* an animation with no end */ } }
+    await Promise.all(mine.map((a) => a.finished.catch(() => undefined)));
+  }, frameNames);
+}
 
 for (const side of SIDES) {
-  test(`#925 B1 opening (chat ${side}): held at the start, the middle of the edge, and the end, the frame, the chat, and the edge line are the tokens' and the settled layout passes Piece A's checks`, async ({ page }) => {
+  test(`#925 B1 opening (chat ${side}): held at the start, the bloom's peak, and the end, the frame, the chat, and the bloom are the tokens' and the settled layout passes Piece A's checks`, async ({ page }) => {
     await startAtHome925(page, side);
     // The reference: the same navigation with reduced motion, which has no motion at all.
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -4500,15 +4546,21 @@ for (const side of SIDES) {
     expect(held, 'the frame and the chat both have motion to hold').toBeGreaterThanOrEqual(3);
     const t0 = await snap925(page);
     const names = t0.frameAnims.map((a) => a.name).sort();
-    expect(names, 'the frame plays the arrival and the edge line').toEqual(['desk-arrive', 'desk-edge']);
-    const arrive = t0.frameAnims.find((a) => a.name === 'desk-arrive')!;
-    const edge = t0.frameAnims.find((a) => a.name === 'desk-edge')!;
-    expect(arrive.duration, 'the arrival lasts --desk-motion-in').toBe(t0.tok.inMs);
-    expect(edge.duration, 'the edge lasts --desk-edge-in').toBe(t0.tok.edgeMs);
-    expect(edge.delay, 'the edge waits --desk-edge-delay').toBe(t0.tok.edgeDelay);
+    expect(names, 'the frame plays the fade, the slide, and the bloom').toEqual(['desk-bloom', 'desk-fade', 'desk-slide']);
+    const slide = t0.frameAnims.find((a) => a.name === 'desk-slide')!;
+    const fade = t0.frameAnims.find((a) => a.name === 'desk-fade')!;
+    const bloom = t0.frameAnims.find((a) => a.name === 'desk-bloom')!;
+    const timing = `slide ${slide.duration}, fade ${fade.duration}, bloom ${bloom.duration} ms`;
+    expect(slide.duration, `the slide lasts --desk-motion-in (${timing})`).toBe(t0.tok.inMs);
+    expect(fade.duration, `the fade lasts --desk-fade-in (${timing})`).toBe(t0.tok.fadeMs);
+    expect(bloom.duration, `the bloom lasts --desk-bloom-in (${timing})`).toBe(t0.tok.bloomMs);
+    expect(slide.duration, `the slide is quicker than the fade (${timing})`).toBeLessThan(fade.duration);
+    expect(fade.duration, `the fade is quicker than the bloom (${timing})`).toBeLessThan(bloom.duration);
+    expect([slide.delay, fade.delay, bloom.delay], 'no animation waits').toEqual([0, 0, 0]);
     expect(t0.desk).toBe('opening');
     expect(t0.frameCss!.opacity, 'faded out at the start').toBe('0');
     expect(t0.dir, 'the side sets the direction').toBe(side === 'left' ? 1 : -1);
+    expect(Math.sign(t0.frameTx), 'it starts toward the chat\'s side').toBe(t0.dir);
     expect(t0.frameTx, 'slid out by the token distance toward the side').toBeCloseTo(t0.dir * t0.tok.distance, 1);
     expect(t0.mainDisplay, 'the Desk is shown').not.toBe('none');
     expect(t0.chatAnims.map((a) => a.name), 'the chat glides its width').toContain('width');
@@ -4517,19 +4569,48 @@ for (const side of SIDES) {
     // The Desk keeps its final box (B14), so on either side the chat starts at the window's edge it will sit on.
     if (side === 'left') expect(t0.chat!.left, 'its left edge is the rail\'s right edge').toBeCloseTo(t0.rail!.right, 0);
     else expect(t0.chat!.right, 'its right edge is the window\'s right edge').toBeCloseTo(t0.appRect!.right, 0);
-    expect(t0.frameCss!.boxShadow, 'the edge line starts at its brightest').not.toBe(t0.tok.shadow);
+    expect(t0.frameCss!.boxShadow, 'the bloom starts with no glow, so it is not the frame token yet').not.toBe(t0.tok.shadow);
+    const start = shadowLayers925(t0.frameCss!.boxShadow);
+    expect(start.map((l) => l.alpha), `at 0 the ring and the glow are clear, the drop shadow is not: ${t0.frameCss!.boxShadow}`).toEqual([0, shadowLayers925(t0.tok.drop)[0].alpha, 0]);
 
-    // The middle of the edge line: the ring is brighter than the frame's own token.
-    await seek925(page, 1, 'desk-arrive');
-    await seek925(page, 0.5, 'desk-edge');
+    // The order the three end in: the slide, then the fade, then the bloom (every frame animation set to the same moment).
+    const afterSlide = await seekFrameMs925(page, t0.tok.inMs);
+    const slideDone = await snap925(page);
+    expect(afterSlide, `at ${t0.tok.inMs} ms only the slide is over: ${JSON.stringify(afterSlide)}`).toEqual({ 'desk-slide': 'after', 'desk-fade': 'active', 'desk-bloom': 'active' });
+    expect(slideDone.frameCss!.transform, 'the slide is over').toBe('none');
+    expect(parseFloat(slideDone.frameCss!.opacity), `the fade is not: opacity ${slideDone.frameCss!.opacity}`).toBeLessThan(1);
+    expect(parseFloat(slideDone.frameCss!.opacity), `and has started: opacity ${slideDone.frameCss!.opacity}`).toBeGreaterThan(0);
+    const afterFade = await seekFrameMs925(page, t0.tok.fadeMs);
+    const fadeDone = await snap925(page);
+    expect(afterFade, `at ${t0.tok.fadeMs} ms the fade is over, the bloom is not: ${JSON.stringify(afterFade)}`).toEqual({ 'desk-slide': 'after', 'desk-fade': 'after', 'desk-bloom': 'active' });
+    expect(fadeDone.frameCss!.opacity, 'the fade is over').toBe('1');
+    expect(fadeDone.frameCss!.boxShadow, 'the bloom is still on').not.toBe(t0.tok.shadow);
+
+    // The peak of the bloom (30% of its length): the ring and the glow are the peak tokens' values, read from the page.
+    await seekFrameMs925(page, 0);
+    await seek925(page, 1, 'desk-slide');
+    await seek925(page, 1, 'desk-fade');
+    await seek925(page, 0.3, 'desk-bloom');
     const mid = await snap925(page);
-    expect(mid.edgeAlpha!, 'the ring is above the frame token\'s').toBeGreaterThan(mid.tok.shadowAlpha + 0.01);
-    expect(mid.frameCss!.transform, 'the arrival is over').toBe('none');
+    const peak = shadowLayers925(mid.frameCss!.boxShadow);
+    const ring = shadowLayers925(mid.tok.ringPeak)[0];
+    const glow = shadowLayers925(mid.tok.glowPeak)[0];
+    const drop = shadowLayers925(mid.tok.drop)[0];
+    const at = `at the peak the box-shadow is ${mid.frameCss!.boxShadow}`;
+    expect(peak.length, `three layers: ring, drop shadow, glow; ${at}`).toBe(3);
+    expect(peak[0].alpha, `ring alpha is the peak token's; ${at}`).toBeCloseTo(ring.alpha, 2);
+    expect(peak[0].lengths.slice(0, ring.lengths.length), `ring size is the peak token's; ${at}`).toEqual(ring.lengths);
+    expect(peak[1].alpha, `the drop shadow is steady; ${at}`).toBeCloseTo(drop.alpha, 2);
+    expect(peak[1].lengths.slice(0, drop.lengths.length), `the drop shadow is steady; ${at}`).toEqual(drop.lengths);
+    expect(peak[2].alpha, `glow alpha is the peak token's; ${at}`).toBeCloseTo(glow.alpha, 2);
+    expect(peak[2].lengths.slice(0, glow.lengths.length), `glow blur is the peak token's (it is the last layer); ${at}`).toEqual(glow.lengths);
+    expect(mid.frameCss!.transform, 'the slide is over').toBe('none');
+    expect(mid.frameCss!.opacity, 'the fade is over').toBe('1');
 
     // The end, held: the layout is the settled one.
     await seek925(page, 1);
     const end = await snap925(page);
-    expect(end.frameCss!.boxShadow, 'the edge is back to the frame token').toBe(reference.frameCss!.boxShadow);
+    expect(end.frameCss!.boxShadow, 'the bloom is back to the frame token').toBe(reference.frameCss!.boxShadow);
     expect(end.frameCss!.transform).toBe('none');
     expect(end.frameCss!.opacity).toBe('1');
     for (const k of ['left', 'right', 'top', 'bottom'] as const) {
@@ -4590,6 +4671,7 @@ for (const side of SIDES) {
     await go925(page, 'board');
     const opened = await snap925(page);
     expect(opened.frameAnims.length + opened.chatAnims.length + opened.bodyAnims.length, 'nothing runs').toBe(0);
+    expect(await page.evaluate(() => document.getAnimations().filter((a) => ['desk-fade', 'desk-slide', 'desk-bloom'].includes((a as any).animationName)).map((a) => (a as any).animationName)), 'no fade, slide, or bloom exists').toEqual([]);
     expect(opened.mainDisplay, 'the Desk is shown at once').not.toBe('none');
     const layout = await shell925(page);
     expect(layout.chat!.width, 'the chat width is final in the first read').toBeLessThan(opened.appRect!.width - opened.tok.rail - 1);
@@ -4747,7 +4829,7 @@ for (const side of SIDES) {
     await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
   });
 
-  test(`#925 B7 never both (chat ${side}): Home to a project opens the frame and the body does not arrive; a change inside the open Desk arrives on the body and the frame and the edge line do not play`, async ({ page }) => {
+  test(`#925 B7 never both (chat ${side}): Home to a project opens the frame and the body does not arrive; a change inside the open Desk arrives on the body and the frame's fade, slide, and bloom do not play`, async ({ page }) => {
     await startAtHome925(page, side);
     await go925(page, 'board', { hold: true });
     const open = await snap925(page);
@@ -4761,7 +4843,7 @@ for (const side of SIDES) {
     const s = await snap925(page);
     expect(s.frameClass).not.toContain('desk-opening');
     expect(s.frameAnims, 'the frame has no animation').toEqual([]);
-    expect(await page.evaluate(() => document.getAnimations().filter((a) => (a as any).animationName === 'desk-edge').length), 'the edge line does not play').toBe(0);
+    expect(await page.evaluate(() => document.getAnimations().filter((a) => ['desk-fade', 'desk-slide', 'desk-bloom'].includes((a as any).animationName)).map((a) => (a as any).animationName)), 'the fade, the slide, and the bloom do not play').toEqual([]);
     await page.evaluate(() => (window as any).__arrival.play());
     await expect.poll(() => page.evaluate(() => (window as any).__ends)).toBe(1);
   });
@@ -4788,6 +4870,64 @@ for (const side of SIDES) {
     expect(hit.overChat, 'its centre is inside the chat\'s box').toBe(true);
     expect(hit.ok, `the Folder picker is topmost over the chat: ${JSON.stringify(hit)}`).toBe(true);
     await uncoverChat(page);
+  });
+
+  test(`#1163 no lasting shadow (chat ${side}): after the opening the frame's box-shadow is the frame token's two layers, with no third layer left, and no animation is left on the frame`, async ({ page }) => {
+    await startAtHome925(page, side);
+    await go925(page, 'board', { hold: true });
+    const during = await snap925(page);
+    expect(during.frameAnims.map((a) => a.name), 'the bloom ran (so a shadow could have been left behind)').toContain('desk-bloom');
+    await release925(page);
+    await settled925(page, 'open');
+    const s = await snap925(page);
+    const resting = shadowLayers925(s.frameCss!.boxShadow);
+    const token = shadowLayers925(s.tok.shadow);
+    expect(resting.length, `two layers, as the token has: ${s.frameCss!.boxShadow}`).toBe(token.length);
+    expect(resting.length, `no third (glow) layer is left: ${s.frameCss!.boxShadow}`).toBe(2);
+    for (let i = 0; i < token.length; i++) {
+      expect(resting[i].alpha, `layer ${i} alpha is the frame token's: ${s.frameCss!.boxShadow}`).toBeCloseTo(token[i].alpha, 2);
+      expect(resting[i].lengths.slice(0, token[i].lengths.length), `layer ${i} size is the frame token's: ${s.frameCss!.boxShadow}`).toEqual(token[i].lengths);
+    }
+    expect(await page.evaluate(() => document.getAnimations().filter((a) => (a.effect as KeyframeEffect | null)?.target?.matches('.desk-frame')).length), 'the frame has no animation left').toBe(0);
+    expect(s.frameCss).toMatchObject({ transform: 'none', opacity: '1', willChange: 'auto', zIndex: 'auto' });
+  });
+
+  test(`#1163 a popover during the bloom (chat ${side}): with the slide and the fade over and the bloom held at its peak, the Folder picker is topmost over the chat (the bloom makes no stacking context)`, async ({ page }) => {
+    await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await go925(page, 'home');
+    await settled925(page, 'closed');
+    await page.evaluate(async ({ pid, noteId }) => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      const nav = await load('/src/lib/services/navigation.ts');
+      const motion = () => document.getAnimations().filter((a) => {
+        const t = a.effect && (a.effect as KeyframeEffect).target as Element | null;
+        return !!t && (t.matches('.desk-frame') || t.matches('.app > .chat-panel'));
+      });
+      const opened = nav.navigateTo({ view: 'note_editor', projectId: pid, noteId });
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      for (const a of motion()) { a.pause(); a.currentTime = 0; }
+      await opened;
+      for (const a of motion()) { a.pause(); a.currentTime = 0; }
+    }, { pid: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID });
+    await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+    await finishSomeMotion925(page, ['desk-slide', 'desk-fade']);
+    await seek925(page, 0.3, 'desk-bloom');
+    await expect(page.locator('.app')).not.toHaveAttribute('data-desk-glide', /.+/);
+    const s = await snap925(page);
+    expect(s.desk, 'the Desk is still opening').toBe('opening');
+    expect(s.frameAnims.map((a) => a.name), `only the bloom is left: ${JSON.stringify(s.frameAnims)}`).toEqual(['desk-bloom']);
+    expect(s.frameCss, `the fade is over, so the frame holds no stacking context: ${JSON.stringify(s.frameCss)}`).toMatchObject({ transform: 'none', opacity: '1', filter: 'none', willChange: 'auto', isolation: 'auto', zIndex: 'auto' });
+    await page.locator('[data-testid="desk-note"] .metadata-pills-inline > .pill-wrapper > button.pill.folder-pill').evaluate((el) => (el as HTMLElement).click());
+    const pop = page.locator('.folder-picker-dropdown').first();
+    await expect(pop).toBeVisible();
+    await coverWithChat(page, pop);
+    const hit = await topmostAtCentre(pop);
+    expect(hit.overChat, 'its centre is inside the chat\'s box').toBe(true);
+    expect(hit.ok, `the Folder picker is topmost over the chat during the bloom: ${JSON.stringify(hit)}`).toBe(true);
+    await uncoverChat(page);
+    await release925(page);
+    await settled925(page, 'open');
   });
 
   test(`#925 B9 a round trip restores (chat ${side}): the Home chat's rectangle and the Jobs panel are the same after Home, project, Home, twice, and at 900 with the menu pinned`, async ({ page }) => {
@@ -4844,7 +4984,7 @@ for (const side of SIDES) {
         const s = await snap925(page);
         expect(s.chat!.width, `${label}: the chat never widens at ${frac}`).toBeLessThanOrEqual(EPS925);
         // At the very end a finished animation with no fill is no longer listed; before it, both are.
-        if (frac < 1) expect(s.frameAnims.map((a) => a.name).sort(), `${label}: the frame still opens`).toEqual(['desk-arrive', 'desk-edge']);
+        if (frac < 1) expect(s.frameAnims.map((a) => a.name).sort(), `${label}: the frame still opens`).toEqual(['desk-bloom', 'desk-fade', 'desk-slide']);
       }
       await expect(page.locator('.app'), `${label}: no glide is left on with no chat to glide`).not.toHaveAttribute('data-desk-glide', /.+/);
       await release925(page);
@@ -4876,7 +5016,7 @@ for (const side of SIDES) {
     await go925(page, 'settings', { hold: true });
     let s = await snap925(page);
     expect(s.desk).toBe('opening');
-    expect(s.frameAnims.map((a) => a.name).sort(), 'the frame opens').toEqual(['desk-arrive', 'desk-edge']);
+    expect(s.frameAnims.map((a) => a.name).sort(), 'the frame opens').toEqual(['desk-bloom', 'desk-fade', 'desk-slide']);
     expect(s.chat, 'there is no chat on Settings').toBeNull();
     await release925(page);
     await settled925(page, 'open');
