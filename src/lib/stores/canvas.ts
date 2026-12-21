@@ -1,4 +1,5 @@
 import { writable } from 'svelte/store';
+import deskViewsJson from './deskViews.json';
 
 export type CanvasViewType = 
   | 'welcome'        // Default blank/welcome screen
@@ -145,6 +146,17 @@ export const SHOW_VIEW_SCREENS = [
   'settings',
   'project_config',
 ] as const satisfies readonly (typeof USER_REACHABLE_VIEWS)[number][];
+
+/**
+ * #922 (Part of #799), spec §42.3: what can be on the Desk, declared ONCE in
+ * `deskViews.json` (the agent tool that opens each view, whether it carries a
+ * project, whether only the agent opens it). Rust reads the same file in
+ * tests, which pin it to the agent's tool list. Names, in the spec's order.
+ */
+export const DESK_VIEWS: readonly string[] = deskViewsJson.views.map((v) => v.view);
+
+/** The Desk views that carry a project (read by `deskStamp.ts`). */
+export const DESK_PROJECT_VIEWS: readonly string[] = deskViewsJson.views.filter((v) => v.project).map((v) => v.view);
 
 export interface CanvasState {
   view: CanvasViewType;

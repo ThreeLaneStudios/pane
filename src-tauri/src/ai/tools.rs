@@ -25951,3 +25951,225 @@ mod tests_1104_board_folder_tab {
         assert!(!nav.to_lowercase().contains("kanban"), "navigate says board, never kanban: {}", nav);
     }
 }
+
+/// #922 (Part of #799), spec §42.3: `src/lib/stores/deskViews.json` is the one
+/// list of what can be on the Desk. These tests pin it to the agent's tool
+/// list. Test code only: no production Rust reads the file.
+#[cfg(test)]
+pub(crate) mod tests_922_desk_views {
+    use super::*;
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    pub(crate) const DESK_VIEWS_JSON: &str = include_str!("../../../src/lib/stores/deskViews.json");
+
+    pub(crate) fn parsed() -> Value {
+        serde_json::from_str(DESK_VIEWS_JSON).expect("deskViews.json must parse")
+    }
+
+    fn strings(v: &Value, key: &str) -> Vec<String> {
+        v.get(key)
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    }
+
+    fn views(v: &Value) -> Vec<(String, String)> {
+        v.get("views")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|e| {
+                        let f = |k: &str| e.get(k).and_then(|s| s.as_str()).unwrap_or("").to_string();
+                        (f("view"), f("tool"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The pin. Returns every problem found, each naming its culprit; `Ok` only when none.
+    pub(crate) fn check_desk_views(
+        json: &Value,
+        registered_tools: &[String],
+        show_view_screens: &[&str],
+        nav_tools: &[&str],
+        due_today_view: &str,
+    ) -> Result<(), String> {
+        let mut errs: Vec<String> = Vec::new();
+        let vs = views(json);
+        // 1. Sanity: a parse that finds nothing must not pass.
+        if vs.len() != 4 {
+            errs.push(format!("rule 1: expected exactly 4 views, found {}", vs.len()));
+        }
+        let mut seen = BTreeSet::new();
+        for (name, _) in &vs {
+            if !seen.insert(name.clone()) {
+                errs.push(format!("rule 1: view repeated: {}", name));
+            }
+        }
+        // 2. Every view's tool is registered and is a navigation tool.
+        for (name, tool) in &vs {
+            if !registered_tools.iter().any(|t| t == tool) {
+                errs.push(format!("rule 2: view {} names tool {}, which is not registered", name, tool));
+            }
+            if !nav_tools.contains(&tool.as_str()) {
+                errs.push(format!("rule 2: view {} names tool {}, which is not in NAV_TOOLS", name, tool));
+            }
+        }
+        // 3. show_view's screens are the show_view views plus the declared pages.
+        let declared: BTreeSet<String> = vs
+            .iter()
+            .filter(|(_, t)| t == "show_view")
+            .map(|(n, _)| n.clone())
+            .chain(strings(json, "showViewPages"))
+            .collect();
+        let offered: BTreeSet<String> = show_view_screens.iter().map(|s| s.to_string()).collect();
+        for n in declared.difference(&offered) {
+            errs.push(format!("rule 3: {} is declared for show_view but SHOW_VIEW_SCREENS does not offer it", n));
+        }
+        for n in offered.difference(&declared) {
+            errs.push(format!("rule 3: {} is offered by SHOW_VIEW_SCREENS but not declared in deskViews.json", n));
+        }
+        // 4. NAV_TOOLS is exactly the view tools plus the page tools (the reverse pin).
+        let expected_nav: BTreeSet<String> =
+            vs.iter().map(|(_, t)| t.clone()).chain(strings(json, "pageTools")).collect();
+        let actual_nav: BTreeSet<String> = nav_tools.iter().map(|s| s.to_string()).collect();
+        for n in actual_nav.difference(&expected_nav) {
+            errs.push(format!("rule 4: NAV_TOOLS has {} but deskViews.json declares no view or page tool for it", n));
+        }
+        for n in expected_nav.difference(&actual_nav) {
+            errs.push(format!("rule 4: deskViews.json declares {} but NAV_TOOLS does not have it", n));
+        }
+        // 5. The due-today view is the one #921's constant names.
+        if !vs.iter().any(|(n, _)| n == due_today_view) {
+            errs.push(format!("rule 5: no view named {} (DUE_TODAY_VIEW)", due_today_view));
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs.join("\n")) }
+    }
+
+    /// Rule 6: the schemas still carry what the declared views need.
+    pub(crate) fn check_schemas(json: &Value, tools: &[ToolDef]) -> Result<(), String> {
+        let mut errs: Vec<String> = Vec::new();
+        let find = |n: &str| tools.iter().find(|t| t.name == n);
+        match find("navigate") {
+            Some(t) if t.parameters["properties"].get("note_id").is_some() => {}
+            Some(_) => errs.push("rule 6: navigate has no note_id property".to_string()),
+            None => errs.push("rule 6: navigate is not registered".to_string()),
+        }
+        let enum_vals: BTreeSet<String> = find("show_view")
+            .and_then(|t| t.parameters["properties"]["view"]["enum"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| s.as_str().map(str::to_string))
+            .collect();
+        for (name, tool) in views(json) {
+            if tool == "show_view" && !enum_vals.contains(&name) {
+                errs.push(format!("rule 6: show_view's view enum is missing {}", name));
+            }
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs.join("\n")) }
+    }
+
+    fn registered() -> Vec<String> {
+        get_pane_tools().into_iter().map(|t| t.name).collect()
+    }
+
+    const NAV: [&str; 7] = [
+        "navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today",
+    ];
+
+    fn run(json: &Value, nav: &[&str]) -> Result<(), String> {
+        check_desk_views(json, &registered(), &SHOW_VIEW_SCREENS, nav, DUE_TODAY_VIEW)
+    }
+
+    /// The real file against the real tool list (nav tools passed as the chat.rs test does with `NAV_TOOLS`).
+    #[test]
+    fn desk_views_json_agrees_with_the_tool_list() {
+        let json = parsed();
+        if let Err(e) = run(&json, &NAV) {
+            panic!("deskViews.json and the tool list disagree:\n{}", e);
+        }
+        if let Err(e) = check_schemas(&json, &get_pane_tools()) {
+            panic!("{}", e);
+        }
+    }
+
+    #[test]
+    fn desk_views_injection_a_fifth_view_fails_sanity() {
+        let mut json = parsed();
+        json["views"].as_array_mut().unwrap().push(serde_json::json!({"view":"bogus","tool":"navigate","project":false,"agentOnly":false}));
+        assert!(run(&json, &NAV).unwrap_err().contains("rule 1: expected exactly 4 views, found 5"));
+    }
+
+    #[test]
+    fn desk_views_injection_an_empty_list_fails_sanity() {
+        let mut json = parsed();
+        json["views"] = serde_json::json!([]);
+        assert!(run(&json, &NAV).unwrap_err().contains("rule 1: expected exactly 4 views, found 0"));
+    }
+
+    #[test]
+    fn desk_views_injection_a_repeated_name_fails() {
+        let mut json = parsed();
+        json["views"][1]["view"] = json["views"][0]["view"].clone();
+        assert!(run(&json, &NAV).unwrap_err().contains("rule 1: view repeated: kanban"));
+    }
+
+    #[test]
+    fn desk_views_injection_a_renamed_tool_fails_registration() {
+        let mut json = parsed();
+        json["views"][3]["tool"] = serde_json::json!("show_due_todayx");
+        let e = run(&json, &NAV).unwrap_err();
+        assert!(e.contains("rule 2: view due_today names tool show_due_todayx, which is not registered"), "{}", e);
+        assert!(e.contains("not in NAV_TOOLS"), "{}", e);
+    }
+
+    #[test]
+    fn desk_views_injection_a_page_entry_changes_rule_3() {
+        let mut json = parsed();
+        json["showViewPages"] = serde_json::json!(["settings", "bogus_page"]);
+        assert!(run(&json, &NAV).unwrap_err().contains("rule 3: bogus_page is declared for show_view"));
+        json["showViewPages"] = serde_json::json!([]);
+        assert!(run(&json, &NAV).unwrap_err().contains("rule 3: settings is offered by SHOW_VIEW_SCREENS but not declared"));
+    }
+
+    #[test]
+    fn desk_views_injection_a_page_tool_removed_fails_rule_4() {
+        let mut json = parsed();
+        json["pageTools"] = serde_json::json!(["navigate_home", "navigate_all_projects", "navigate_all_tasks"]);
+        assert!(run(&json, &NAV).unwrap_err().contains("rule 4: NAV_TOOLS has navigate_trash"));
+    }
+
+    #[test]
+    fn desk_views_injection_a_new_nav_tool_with_no_view_fails_rule_4() {
+        let json = parsed();
+        let mut nav = NAV.to_vec();
+        nav.push("navigate_new_thing");
+        assert!(run(&json, &nav).unwrap_err().contains("rule 4: NAV_TOOLS has navigate_new_thing"));
+    }
+
+    #[test]
+    fn desk_views_injection_a_wrong_due_today_name_fails_rule_5() {
+        let json = parsed();
+        let e = check_desk_views(&json, &registered(), &SHOW_VIEW_SCREENS, &NAV, "due_todayx").unwrap_err();
+        assert!(e.contains("rule 5: no view named due_todayx"), "{}", e);
+    }
+
+    #[test]
+    fn desk_views_injection_schema_gaps_fail_rule_6() {
+        let json = parsed();
+        let mut tools = get_pane_tools();
+        for t in tools.iter_mut() {
+            if t.name == "navigate" {
+                t.parameters["properties"].as_object_mut().unwrap().remove("note_id");
+            }
+            if t.name == "show_view" {
+                t.parameters["properties"]["view"]["enum"] = serde_json::json!(["settings"]);
+            }
+        }
+        let e = check_schemas(&json, &tools).unwrap_err();
+        assert!(e.contains("navigate has no note_id"), "{}", e);
+        assert!(e.contains("show_view's view enum is missing kanban"), "{}", e);
+    }
+}

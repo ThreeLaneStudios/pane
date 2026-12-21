@@ -1,0 +1,9 @@
+{
+  "views": [
+    { "view": "kanban", "tool": "show_view", "project": true, "agentOnly": false },
+    { "view": "note_editor", "tool": "navigate", "project": true, "agentOnly": false },
+    { "view": "project_config", "tool": "show_view", "project": true, "agentOnly": false }
+  ],
+  "showViewPages": ["settings"],
+  "pageTools": ["navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash"]
+}
