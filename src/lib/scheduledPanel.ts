@@ -1,5 +1,5 @@
 /**
- * scheduledPanel.ts — Home → Scheduled panel (#3050 PR 8, §36.3.8).
+ * scheduledPanel.ts — the Jobs page (#3050 PR 8, §36.3.8; a Desk page since #927).
  *
  * Pure, side-effect-free logic for the panel: the Active/Done tab
  * partition, the Active tab's sort ("failed and missed first, then by
@@ -138,9 +138,11 @@ export function rowVisualState(row: ScheduledJobRow): RowVisualState {
 }
 
 /** §36.3.8/Notes: "Row sort is one flat list: failed and missed first,
- *  then by next run, paused last." */
+ *  then by next run, paused last." #927: a row showing "Needs your OK" comes
+ *  before all of them. */
 function activeSortRank(row: ScheduledJobRow): number {
   const state = rowVisualState(row);
+  if (state === 'needs_ok') return -1;
   if (state === 'failed' || state === 'missed') return 0;
   if (state === 'paused') return 2;
   return 1;
@@ -327,6 +329,28 @@ export async function openScheduledJobSession(
  *  deliberately excluded (that path uses `toDatetimeLocalValue` below,
  *  never this type). */
 export type Frequency = 'daily' | 'weekdays' | 'hourly' | 'weekly';
+
+/** The names the New job form's "When" picker and a job's row both use. */
+export const FREQUENCY_LABELS: Record<'once' | Frequency, string> = {
+  once: 'Once',
+  daily: 'Daily',
+  weekdays: 'Weekdays',
+  hourly: 'Every 4 hours',
+  weekly: 'Weekly (Monday)',
+};
+
+/** #927: a job's schedule in words, from its stored run time or cron. A cron
+ *  the form cannot express (or no time at all) gives no words. */
+export function scheduleWords(row: ScheduledJobRow, tz?: string): string {
+  if (row.kind === 'once') {
+    const time = toDatetimeLocalValue(row.run_at, tz).split('T')[1];
+    return time ? `${FREQUENCY_LABELS.once} at ${time}` : '';
+  }
+  const parsed = row.cron ? cronToFrequency(row.cron) : null;
+  if (!parsed) return '';
+  if (parsed.frequency === 'hourly') return FREQUENCY_LABELS.hourly;
+  return `${FREQUENCY_LABELS[parsed.frequency]} at ${parsed.time}`;
+}
 
 /** Once-job pre-fill: the stored UTC datetime string → the exact
  *  `<input type="datetime-local">` value shape (`YYYY-MM-DDTHH:MM`,

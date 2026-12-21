@@ -26,6 +26,9 @@
  *     chat by arithmetic, with no flag to fall out of step.
  */
 
+/** What the strip, the divider, and the Jobs page say when there is no room for the chat. */
+export const NO_ROOM_MESSAGE = 'Not enough room for the chat. Unpin the menu or make the window wider.';
+
 export type ChatSideValue = 'left' | 'right';
 
 export interface ChatLayoutInput {

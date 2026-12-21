@@ -6,5 +6,6 @@ export const PAGE_TITLES: Record<string, string> = {
   project_list: 'All Projects',
   all_tasks: 'All Tasks',
   trash: 'Trash',
+  jobs: 'Jobs',
   search_results: 'Search results',
 };

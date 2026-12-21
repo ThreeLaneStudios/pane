@@ -18,6 +18,9 @@ export interface JobsState {
   loadFailed: boolean;
 }
 
+/** #927: true while the window has no room for the chat beside the Desk. `+page.svelte` sets it. */
+export const chatNoRoom = writable(false);
+
 const EMPTY: JobsState = { rows: [], loaded: false, loadFailed: false };
 const EVENTS = ['pane-chip-changed', 'pane-consent-changed'];
 
@@ -56,6 +59,7 @@ export async function refreshJobs(): Promise<void> {
   const seq = ++latest;
   try {
     const rows = await api.listScheduledJobs();
+    if (!Array.isArray(rows)) throw new Error('list_scheduled_jobs did not return a list');
     if (seq !== latest) return;
     state.set({ rows, loaded: true, loadFailed: false });
   } catch (e) {

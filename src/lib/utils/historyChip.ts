@@ -35,7 +35,7 @@ export interface ChipNote {
   deleted_at?: string | null;
 }
 
-export type ChipIcon = 'board' | 'note' | 'sheet' | 'due' | 'all-projects' | 'all-tasks' | 'trash';
+export type ChipIcon = 'board' | 'note' | 'sheet' | 'due' | 'all-projects' | 'all-tasks' | 'trash' | 'jobs';
 
 interface LabelInput {
   target: ChipTarget;
@@ -90,6 +90,7 @@ export const CHIP_RULES: Record<string, ChipRule> = {
   project_list: page('project_list', 'all-projects'),
   all_tasks: page('all_tasks', 'all-tasks'),
   trash: page('trash', 'trash'),
+  jobs: page('jobs', 'jobs'),
   search_results: 'none',
   home: 'none',
   settings: 'none',

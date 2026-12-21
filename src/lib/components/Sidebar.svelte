@@ -22,6 +22,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
   import { navigateTo } from '$lib/services/navigation';
+  import { jobs, jobBadge } from '$lib/stores/jobs';
   import NotificationPanel from './NotificationPanel.svelte';
   import {
     ENTITY_FOLDER,
@@ -33,6 +34,9 @@
   } from '$lib/refreshEvent';
 
   let { sidebarWidth = 220 }: { sidebarWidth?: number } = $props();
+
+  // #928: the Jobs count and its colour, from the same reader the page draws.
+  let jobCounts = $derived(jobBadge($jobs.rows));
 
   let unreadCount = $state(0);
   let tags: TagInfo[] = $state([]);
@@ -345,6 +349,11 @@
     navigateTo({ view: 'project_list' });
   }
 
+  function openJobs() {
+    clearProjectContext();
+    navigateTo({ view: 'jobs' });
+  }
+
   function openAllTasks() {
     clearProjectContext();
     navigateTo({ view: 'all_tasks' });
@@ -633,6 +642,28 @@
         <polyline points="9 22 9 12 15 12 15 22"/>
       </svg>
       <span class="nav-label">Home</span>
+    </button>
+
+    <button
+      class="nav-item"
+      class:active={$canvasState.view === 'jobs'}
+      onclick={openJobs}
+      title="Jobs"
+    >
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="13" r="7"/>
+        <path d="M12 9.5V13l2.5 1.5M9 3h6"/>
+      </svg>
+      <span class="nav-label">Jobs</span>
+      {#if jobCounts.active > 0}
+        <span
+          class="jobs-badge"
+          class:jobs-badge--needs-ok={jobCounts.needsOk > 0}
+          data-testid="jobs-badge"
+          role="img"
+          aria-label="{jobCounts.active} active, {jobCounts.needsOk} {jobCounts.needsOk === 1 ? 'needs' : 'need'} your OK"
+        >{jobCounts.active}</span>
+      {/if}
     </button>
 
     <button 
@@ -1395,6 +1426,34 @@
   .bottom-section {
     border-top: 1px solid rgba(255,255,255,0.06);
     padding: 8px 0;
+  }
+
+  /* #928: the count sits on the icon's corner in the rail, and at the end of the row when open. */
+  .jobs-badge {
+    position: absolute;
+    top: 0;
+    left: calc(var(--jobs-badge-size) + var(--jobs-gap-xs));
+    min-width: var(--jobs-badge-size);
+    height: var(--jobs-badge-size);
+    padding: 0 var(--jobs-gap-xs);
+    border-radius: var(--radius-pill);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    font-size: var(--jobs-badge-font);
+    font-weight: 600;
+    background: var(--status-success);
+    color: var(--fg-on-accent);
+  }
+
+  .sidebar.expanded .jobs-badge {
+    position: static;
+    margin-left: auto;
+  }
+
+  .jobs-badge--needs-ok {
+    background: var(--status-warning);
   }
 
   .notification-badge {

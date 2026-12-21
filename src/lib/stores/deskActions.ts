@@ -47,8 +47,8 @@ export interface DeskActions {
 export interface PageAction {
   label: string;
   run: () => void | Promise<void>;
-  /** `primary` is the filled button, `danger` the red outline. Default `primary`. */
-  kind?: 'primary' | 'danger';
+  /** `primary` is the filled button, `danger` the red outline, `outline` the accent outline with a plus. Default `primary`. */
+  kind?: 'primary' | 'danger' | 'outline';
 }
 
 interface Registration {

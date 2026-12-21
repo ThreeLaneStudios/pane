@@ -1,20 +1,50 @@
+<script module lang="ts">
+  /**
+   * The New job window's form. Module state on purpose (#927): the page is
+   * destroyed when the Desk shows something else, and a half-filled form must
+   * reopen when the user returns. Cancel, the X, Escape, and a successful save
+   * close it (`closeModal`), and every open resets it.
+   */
+  let showModal = $state(false);
+  let selectedPresetId: string | null = $state(null);
+  let formName = $state('');
+  let formBrief = $state('');
+  let formProjectId = $state('workspace');
+  let formAgentId = $state('');
+  let formFrequency: 'once' | 'daily' | 'weekdays' | 'hourly' | 'weekly' = $state('daily');
+  let formTime = $state('09:00');
+  // #807: the Once field is two inputs, a date and a typed time (the same
+  // time input Daily uses). `formOnceDateTime` stays the one value the
+  // submit paths read, in the unchanged `YYYY-MM-DDTHH:MM` local shape.
+  let formOnceDate = $state('');
+  let formOnceTime = $state('');
+  let formError: string | null = $state(null);
+  let formSubmitting = $state(false);
+  // #3134 C26 — Edit: `null` means "New job" (the only state before this
+  // PR). Non-null is the job id being edited; `submitNewSchedule()`
+  // branches on this to call `updateScheduledJob` instead of
+  // `createScheduledJob`.
+  let editingJobId: string | null = $state(null);
+  // `null` = the normal frequency/time picker. A non-null string is a
+  // stored cron `cronToFrequency` couldn't classify into one of the 4
+  // known buckets — the raw text field replaces the picker, holding
+  // this value verbatim (Ruling 3).
+  let formRawCron: string | null = $state(null);
+</script>
+
 <script lang="ts">
   /**
-   * ScheduledPanel.svelte — Home → Scheduled panel (#3050 PR 8, §36.3.8).
+   * ScheduledPanel.svelte — the Jobs page on the Desk (#927 + #928, part of
+   * #799; spec `docs/spec/home-views.md` §42.12, §36.3.8 before it).
    *
-   * DOCK/SQUISH (design sheet README "Layout rules" + Notes #1/#2/#4):
-   * a fixed 352px column on the LEFT of Home, at every window width. No
-   * toggle, no overlay. Mounted in `+page.svelte` as the FIRST flex-row
-   * child inside `.chat-panel.home-view`, BEFORE `<ChatSidebar
-   * layoutMode="centered" />` — the exact same "fixed-width dock,
-   * flex:1 sibling absorbs the squish" mechanism `SessionsDrawer.svelte`
-   * already established for Home (its own file header, lines 5-8), just
-   * mirrored onto the left side (this panel) instead of the right
-   * (Sessions drawer, which keeps overlaying from the right, unchanged).
-   * `width: 352px; flex-shrink: 0;` below is the whole mechanism — no
-   * JS, no toggle state, no resize handle.
+   * A PAGE: `CanvasRenderer.svelte` draws it for the `jobs` view. Its title
+   * and its "New job" button are the Desk's header band (`deskActions`). The
+   * New job window sits over the Desk frame only (`position: absolute`), so
+   * the chat and the menu stay usable; because the Desk can then move while
+   * it is open, the form lives in module state and comes back on return.
    *
-   * QUERY: `api.listScheduledJobs()` — `ai::scheduler::list_scheduled_jobs`,
+   * QUERY: the `jobs` store (`stores/jobs.ts`, also the menu's count), which
+   * calls `api.listScheduledJobs()` — `ai::scheduler::list_scheduled_jobs`,
    * a bare command (not the `list_jobs` AI tool — see that command's own
    * doc comment for why). Returns every `agent_jobs` row except
    * `kind='spawn'`, across every project. Tab partition/sort/visual
@@ -55,12 +85,15 @@
    * leftover raw-cron field from a prior Edit session (not a silent
    * third edit mode — same dialog, one control conditionally swapped).
    */
-  import { onMount, onDestroy } from 'svelte';
-  import { listen } from '@tauri-apps/api/event';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { openSessionInChat } from '$lib/services/openInChat';
   import { get } from 'svelte/store';
   import { projects, activeChatThreadId } from '$lib/stores/app';
+  import { jobs as jobsStore, refreshJobs, chatNoRoom } from '$lib/stores/jobs';
+  import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
+  import { showDeskNotice } from '$lib/stores/deskNotice';
+  import { NO_ROOM_MESSAGE } from '$lib/utils/chatLayout';
   import { recordJobSessionEntry } from '$lib/services/jobSessionBack';
   import type { Session } from '$lib/types';
   import { matchesSearchQuery } from '$lib/utils/searchMatch';
@@ -79,13 +112,15 @@
     formatNextRun,
     formatLastRun,
     openScheduledJobSession,
+    scheduleWords,
+    FREQUENCY_LABELS,
     type ScheduledJobRow,
   } from '$lib/scheduledPanel';
 
   /** #3134 C26 post-merge TZ-mocking fix (Matt's ruling): a test-only
    *  injection point for `toDatetimeLocalValue`'s explicit-zone input
    *  (see that function's own doc comment in `scheduledPanel.ts`).
-   *  The one real mount (`+page.svelte`'s bare `<ScheduledPanel />`)
+   *  The one real mount (`CanvasRenderer.svelte`'s bare `<ScheduledPanel />`)
    *  never passes this, so it's `undefined` there and
    *  `openEditJobModal` below falls back to `toDatetimeLocalValue`'s
    *  original ambient-`Date`-getter behavior — a real user's Edit
@@ -98,14 +133,11 @@
   }
   let { editDatetimeTz }: Props = $props();
 
-  let jobs: ScheduledJobRow[] = $state([]);
-  // #957: `loaded` turns true on the first good read and stays true, so
-  // "Loading…" shows only before it. `loadFailed` is a flag, never text: the
-  // panel owns both lines and draws nothing from the rejection. `loadSeq`
-  // numbers each read so a read that is not the latest is ignored.
-  let loaded = $state(false);
-  let loadFailed = $state(false);
-  let loadSeq = 0;
+  // #957: the store keeps `loaded` true from the first good read, and
+  // `loadFailed` is a flag, never text: the page owns both lines.
+  const jobs = $derived($jobsStore.rows);
+  const loaded = $derived($jobsStore.loaded);
+  const loadFailed = $derived($jobsStore.loadFailed);
   let activeTab: 'active' | 'done' = $state('active');
   let confirmDeleteId: string | null = $state(null);
   let runNowInFlight: Set<string> = $state(new Set());
@@ -183,32 +215,7 @@
   // above — different command, different guard, never conflated).
   let confirmDeleteDoneId: string | null = $state(null);
 
-  let showModal = $state(false);
-  let selectedPresetId: string | null = $state(null);
-  let formName = $state('');
-  let formBrief = $state('');
-  let formProjectId = $state('workspace');
-  let formAgentId = $state('');
-  let formFrequency: 'once' | 'daily' | 'weekdays' | 'hourly' | 'weekly' = $state('daily');
-  let formTime = $state('09:00');
-  // #807: the Once field is two inputs, a date and a typed time (the same
-  // time input Daily uses). `formOnceDateTime` stays the one value the
-  // submit paths read, in the unchanged `YYYY-MM-DDTHH:MM` local shape.
-  let formOnceDate = $state('');
-  let formOnceTime = $state('');
   const formOnceDateTime = $derived(formOnceDate && formOnceTime ? `${formOnceDate}T${formOnceTime}` : '');
-  let formError: string | null = $state(null);
-  let formSubmitting = $state(false);
-  // #3134 C26 — Edit: `null` means "New job" (the only state before this
-  // PR). Non-null is the job id being edited; `submitNewSchedule()`
-  // branches on this to call `updateScheduledJob` instead of
-  // `createScheduledJob`.
-  let editingJobId: string | null = $state(null);
-  // `null` = the normal frequency/time picker. A non-null string is a
-  // stored cron `cronToFrequency` couldn't classify into one of the 4
-  // known buckets — the raw text field replaces the picker, holding
-  // this value verbatim (Ruling 3).
-  let formRawCron: string | null = $state(null);
 
   let agentsList: { id: string; name: string }[] = $state([]);
 
@@ -394,59 +401,39 @@
     },
   ];
 
-  async function loadJobs() {
-    const seq = ++loadSeq;
-    try {
-      const fresh = await api.listScheduledJobs();
-      if (seq !== loadSeq) return;
-      jobs = fresh;
-      loadFailed = false;
-      loaded = true;
-      // #808: drop "Starting…" for any job that is no longer waiting on the
-      // same run time (running, finished, rescheduled, or gone).
-      if (startingJobs.size > 0) {
-        const kept = new Map<string, string | null>();
-        for (const [id, at] of startingJobs) {
-          const r = jobs.find((j) => j.id === id);
-          if (r && isDueToStart(r) && r.next_run_at === at) kept.set(id, at);
-        }
-        if (kept.size !== startingJobs.size) startingJobs = kept;
+  // #808: drop "Starting…" for any job that is no longer waiting on the same
+  // run time (running, finished, rescheduled, or gone).
+  $effect(() => {
+    const rows = jobs;
+    untrack(() => {
+      if (startingJobs.size === 0) return;
+      const kept = new Map<string, string | null>();
+      for (const [id, at] of startingJobs) {
+        const r = rows.find((j) => j.id === id);
+        if (r && isDueToStart(r) && r.next_run_at === at) kept.set(id, at);
       }
-    } catch (e) {
-      console.error('[ScheduledPanel] listScheduledJobs failed:', e);
-      if (seq !== loadSeq) return;
-      loadFailed = true;
-    }
-  }
+      if (kept.size !== startingJobs.size) startingJobs = kept;
+    });
+  });
 
-  let unlistenChip: (() => void) | null = null;
-  let unlistenConsent: (() => void) | null = null;
+  // The band's "New job" button is this page's one action.
+  const deskOwner = {};
 
   onMount(() => {
-    loadJobs();
+    registerDeskActions(deskOwner, {
+      pageAction: { label: 'New job', kind: 'outline', run: () => openNewScheduleModal(null) },
+    });
     api.getAgents().then((a) => { agentsList = a.map((x) => ({ id: x.id, name: x.name })); }).catch((e) => {
       console.error('[ScheduledPanel] getAgents failed:', e);
     });
-    // §8a sibling-parity (Reed's PR 8 scope audit): the panel is the
-    // SECOND consumer of `pane-chip-changed` (ChatPanel.svelte is the
-    // first) — not a re-introduction of anything removed. Any status
-    // flip (pause/resume/run-now/a job finishing) refreshes the list.
-    listen('pane-chip-changed', () => {
-      void loadJobs();
-    }).then((fn) => { unlistenChip = fn; });
-    // #553 build PR 4d (spec 41.9): a request raised, allowed, dismissed, or
-    // superseded changes a row's "Needs your OK" pill; the panel re-reads.
-    listen('pane-consent-changed', () => {
-      void loadJobs();
-    }).then((fn) => { unlistenConsent = fn; });
   });
 
-  onDestroy(() => {
-    unlistenChip?.();
-    unlistenConsent?.();
-  });
+  onDestroy(() => unregisterDeskActions(deskOwner));
 
   async function openRow(row: ScheduledJobRow) {
+    // #927: with no room for the chat, opening would change nothing the user can
+    // see, so the Desk says why. The session still switches.
+    if (get(chatNoRoom)) showDeskNotice(NO_ROOM_MESSAGE, 'jobs');
     try {
       await openScheduledJobSession(row, {
         switchSession: api.switchSession,
@@ -478,8 +465,8 @@
     clearRowLines(row.id);
     try {
       await api.runJobNow(row.id);
-      await loadJobs();
-      const after = jobs.find((j) => j.id === row.id);
+      await refreshJobs();
+      const after = get(jobsStore).rows.find((j) => j.id === row.id);
       if (after && isDueToStart(after)) {
         startingJobs = new Map(startingJobs).set(row.id, after.next_run_at);
       }
@@ -489,8 +476,8 @@
       // the row's own status, not from the error text: a running job gets the
       // plain line the consent card uses; any other refusal gets one fixed
       // line (#941), never the command's own text.
-      await loadJobs();
-      const stillRunning = jobs.find((j) => j.id === row.id)?.status === 'running';
+      await refreshJobs();
+      const stillRunning = get(jobsStore).rows.find((j) => j.id === row.id)?.status === 'running';
       const next = new Map(runNowError);
       next.set(row.id, stillRunning ? STILL_RUNNING_LINE : RUN_NOW_FAILED_LINE);
       runNowError = next;
@@ -526,12 +513,12 @@
       } else {
         await api.pauseScheduledJob(row.id);
       }
-      await loadJobs();
+      await refreshJobs();
     } catch (e) {
       console.error('[ScheduledPanel] pause/resume failed:', e);
       // #941: say so, from the code only. The reload corrects a stale row.
       setRowActionError(row.id, actionLine(e, row.status === 'paused' ? RESUME_FAILED_LINE : PAUSE_FAILED_LINE));
-      await loadJobs();
+      await refreshJobs();
     }
   }
 
@@ -569,13 +556,13 @@
         await api.deleteScheduledJob(row.id);
       }
       confirmDeleteId = null;
-      await loadJobs();
+      await refreshJobs();
     } catch (e) {
       console.error('[ScheduledPanel] deleteScheduledJob failed:', e);
       // #941: say so, from the code only. The reload corrects a stale row.
       setRowActionError(row.id, actionLine(e, DELETE_FAILED_LINE));
       confirmDeleteId = null;
-      await loadJobs();
+      await refreshJobs();
     }
   }
 
@@ -589,12 +576,12 @@
     clearDoneError = null;
     try {
       await api.clearDoneJobs();
-      await loadJobs();
+      await refreshJobs();
     } catch (e) {
       console.error('[ScheduledPanel] clearDoneJobs failed:', e);
       // #941: one fixed line, from no part of the error's own text.
       clearDoneError = CLEAR_DONE_FAILED_LINE;
-      await loadJobs();
+      await refreshJobs();
     } finally {
       clearingDone = false;
     }
@@ -627,7 +614,7 @@
     try {
       await api.deleteArchivedJob(row.id);
       confirmDeleteDoneId = null;
-      await loadJobs();
+      await refreshJobs();
     } catch (err) {
       console.error('[ScheduledPanel] deleteArchivedJob failed:', err);
       // The command returns the fixed code `busy` or `failed`. The line comes
@@ -773,7 +760,7 @@
           });
         }
         closeModal();
-        await loadJobs();
+        await refreshJobs();
         return;
       }
 
@@ -803,7 +790,7 @@
         });
       }
       closeModal();
-      await loadJobs();
+      await refreshJobs();
     } catch (e) {
       formError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -812,23 +799,8 @@
   }
 </script>
 
-<aside class="sp-panel" data-testid="scheduled-panel">
-  <div class="sp-head">
-    <!-- C21 (#3120 PR 3, Matt's ruling): "Scheduled" → "Jobs", "+ New
-         schedule" → "+ New job" — the two strings the ruling names.
-         Everything else in this panel (the modal's own header and the
-         empty-state copy) is deliberately untouched — not named by the
-         ruling, left as a noted inconsistency rather than silently
-         widened. -->
-    <span class="eyb">Jobs</span>
-    <span class="n" data-testid="jobs-count">{active.length + done.length}</span>
-    <span class="sp"></span>
-    <button class="btn-o" type="button" onclick={() => openNewScheduleModal(null)}>
-      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
-      New job
-    </button>
-  </div>
-
+<div class="jobs-page" data-testid="scheduled-panel">
+  <div class="jobs-block">
   {#if loadFailed}
     <!-- #957: one fixed line, never the rejection's text. With a list already
          showing it says the list may be out of date and sits above the tabs;
@@ -837,7 +809,7 @@
       <span>{loaded
         ? "Pane couldn't refresh your jobs. What you see may be out of date. Try again in a moment."
         : "Pane couldn't load your jobs. Try again in a moment."}</span>
-      <button class="sp-load-retry" type="button" data-testid="jobs-load-retry" onclick={() => void loadJobs()}>Try again</button>
+      <button class="sp-load-retry" type="button" data-testid="jobs-load-retry" onclick={() => void refreshJobs()}>Try again</button>
     </div>
   {/if}
   {#if !loaded}
@@ -867,10 +839,10 @@
     </div>
   {:else}
     <div class="sp-tabs">
-      <span class:on={activeTab === 'active'} onclick={() => (activeTab = 'active')} role="tab" tabindex="0" onkeydown={() => {}}>
+      <span class:on={activeTab === 'active'} onclick={() => (activeTab = 'active')} role="tab" aria-selected={activeTab === 'active'} tabindex="0" onkeydown={() => {}}>
         Active<em>{active.length}</em>
       </span>
-      <span class:on={activeTab === 'done'} onclick={() => (activeTab = 'done')} role="tab" tabindex="0" onkeydown={() => {}}>
+      <span class:on={activeTab === 'done'} onclick={() => (activeTab = 'done')} role="tab" aria-selected={activeTab === 'done'} tabindex="0" onkeydown={() => {}}>
         Done<em>{done.length}</em>
       </span>
     </div>
@@ -926,11 +898,9 @@
             data-testid="scheduled-row"
             data-job-id={row.id}
           >
-            <div class="sc-top">
-              <span class="sc-t">
-                {row.title}
-                {#if row.kind === 'once'}<span class="once">Once</span>{/if}
-              </span>
+            <div class="sc-main">
+              <div class="sc-top">
+                <span class="sc-t">{row.title}</span>
               <span class="st" class:st-run={state === 'running'} class:st-miss={state === 'missed'} class:st-fail={state === 'failed'} class:st-pause={state === 'paused'} class:st-needs={state === 'needs_ok'} class:st-on={state === 'active' && !starting && !queued} class:st-starting={starting} class:st-queued={queued}>
                 {#if queued}Queued
                 {:else if starting}Starting…
@@ -938,14 +908,17 @@
                 {:else if state === 'missed'}Missed {row.missed_count}
                 {:else if state === 'failed'}Failed
                 {:else if state === 'paused'}Paused
-                {:else if state === 'needs_ok'}Needs your OK
+                {:else if state === 'needs_ok'}<i class="g"></i>Needs your OK
                 {:else}<i class="g"></i>Active{/if}
               </span>
+              </div>
+              {@render meta(row)}
             </div>
-            <div class="sc-m">
-              <span class="proj-name">{row.project}</span>
-              <span class="dt">·</span>
-              <span class="agent-name">{row.agent}</span>
+            <div class="sc-r">
+              <div><span class="k">Next</span>{formatNextRun(row)}</div>
+              <div><span class="k">Last</span>{formatLastRun(row)}</div>
+            </div>
+            <div class="sc-acts">
               <span class="acts">
                 <button class="ib" class:off={row.status === 'running' || runNowInFlight.has(row.id) || starting} title="Run now" type="button" disabled={row.status === 'running' || runNowInFlight.has(row.id) || starting} onclick={(e) => handleRunNow(e, row)}>
                   <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
@@ -1001,20 +974,11 @@
                   </button>
                 {/if}
               </span>
-            </div>
-            <!--
-              C7 (#3120 PR 3, Reed's PR 3 brief): Active rows open on a
-              row click same as Done, but had no visible affordance saying
-              so — undiscoverable. Adds the same "Open session" link Done
-              already shows; no new click handler (the row's own onclick
-              above already calls openRow for the whole row — this span is
-              purely a visual hint, same "decoration only" shape Done's
-              own link already has).
-            -->
-            <div class="sc-r linked">
-              <div><span class="k">Next</span>{formatNextRun(row)}</div>
-              <div><span class="k">Last</span>{formatLastRun(row)}</div>
-              <span class="lnk">Open session</span>
+              {#if state === 'needs_ok'}
+                {@render review(row)}
+              {:else}
+                <span class="lnk">Open session</span>
+              {/if}
             </div>
             {#if queued}
               <!-- #834: the same quiet row note shape the Run now error
@@ -1043,7 +1007,8 @@
       {/if}
     </div>
   {/if}
-</aside>
+  </div>
+</div>
 
 {#if showModal}
   <!-- #3175 C57: .modal nested inside .scrim (was a sibling) so .scrim's
@@ -1184,11 +1149,9 @@
         {:else}
           <div class="when">
             <select class="inp" bind:value={formFrequency} data-testid="frequency-select">
-              <option value="once">Once</option>
-              <option value="daily">Daily</option>
-              <option value="weekdays">Weekdays</option>
-              <option value="hourly">Every 4 hours</option>
-              <option value="weekly">Weekly (Monday)</option>
+              {#each Object.entries(FREQUENCY_LABELS) as [value, label] (value)}
+                <option {value}>{label}</option>
+              {/each}
             </select>
             {#if formFrequency === 'once'}
               <input class="inp" type="date" bind:value={formOnceDate} />
@@ -1243,6 +1206,30 @@
   </div>
 {/if}
 
+{#snippet meta(row: ScheduledJobRow)}
+  {@const words = scheduleWords(row, editDatetimeTz)}
+  <div class="sc-m">
+    <span class="proj-name">{row.project}</span>
+    <span class="dt">·</span>
+    <span class="agent-name">{row.agent}</span>
+    {#if words}
+      <span class="dt">·</span>
+      <span class="sched">{words}</span>
+    {/if}
+  </div>
+{/snippet}
+
+<!-- #927: a job waiting on the user offers "Review" where "Open session" was. It
+     opens the job's chat, where the request's card is; it answers nothing itself. -->
+{#snippet review(row: ScheduledJobRow)}
+  <button
+    class="review"
+    type="button"
+    onclick={(e) => { e.stopPropagation(); openRow(row); }}
+    onkeydown={(e) => e.stopPropagation()}
+  >Review</button>
+{/snippet}
+
 <!--
   #939: a Done-style row (Completed, Failed, Stopped, Deleted, or the
   "Needs your OK" pill) with its Open session link and the one hard
@@ -1253,18 +1240,18 @@
 {#snippet doneRow(row: ScheduledJobRow)}
           {@const doneState = rowVisualState(row)}
           <div class="sc done" class:open={isOpenSession(row)} aria-current={isOpenSession(row) ? 'true' : undefined} onclick={() => openRow(row)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openRow(row); }} data-testid="scheduled-row" data-job-id={row.id}>
-            <div class="sc-top">
-              <span class="sc-t">
-                {row.title}
-                {#if row.kind === 'once'}<span class="once">Once</span>{/if}
-              </span>
+            <div class="sc-main">
+              <div class="sc-top">
+                <span class="sc-t">{row.title}</span>
               <span class="st" class:st-needs={doneState === 'needs_ok'} class:st-done={row.status === 'done' && doneState !== 'needs_ok'} class:st-fail={row.status === 'failed' || row.status === 'stopped'} class:st-del={row.status === 'cancelled'}>
-                {#if doneState === 'needs_ok'}Needs your OK
+                {#if doneState === 'needs_ok'}<i class="g"></i>Needs your OK
                 {:else if row.status === 'done'}Completed
                 {:else if row.status === 'failed'}Failed
                 {:else if row.status === 'stopped'}Stopped
                 {:else}Deleted{/if}
               </span>
+              </div>
+              {@render meta(row)}
             </div>
             <!--
               C11 (#3120 PR 2, Matt's ruling) is SUPERSEDED here, for Done
@@ -1282,10 +1269,10 @@
               two guards (soft-cancel vs. hard-delete) can never be
               conflated by sharing a variable.
             -->
-            <div class="sc-m">
-              <span class="proj-name">{row.project}</span>
-              <span class="dt">·</span>
-              <span class="agent-name">{row.agent}</span>
+            <div class="sc-r">
+              <div><span class="k">Ended</span>{formatLastRun(row)}</div>
+            </div>
+            <div class="sc-acts">
               <span class="acts">
                 {#if confirmDeleteDoneId === row.id}
                   <button class="ib dng" title="Confirm delete" type="button" onclick={(e) => confirmDeleteDoneRow(e, row)}>Yes</button>
@@ -1302,10 +1289,11 @@
                   </button>
                 {/if}
               </span>
-            </div>
-            <div class="sc-r one">
-              <div><span class="k">Ended</span>{formatLastRun(row)}</div>
-              <span class="lnk">Open session</span>
+              {#if doneState === 'needs_ok'}
+                {@render review(row)}
+              {:else}
+                <span class="lnk">Open session</span>
+              {/if}
             </div>
             {#if deleteDoneError.has(row.id)}
               <!-- #936: a failed delete says so, in one of two fixed lines. -->
@@ -1315,60 +1303,27 @@
 {/snippet}
 
 <style>
-  /* §36.3.8 (#3050 PR 8) — the ONE mechanism for item 1's "always
-     docked, no toggle, no overlay": fixed width, flex-shrink: 0. The
-     sibling `<ChatSidebar layoutMode="centered" />` in +page.svelte is
-     flex:1 and absorbs every width change (left-nav rail expand/collapse,
-     Sessions drawer open/close) — no JS here participates in that squish
-     at all, same as `SessionsDrawer.svelte`'s own `.sd-panel` precedent. */
-  .sp-panel {
-    width: 352px;
-    flex-shrink: 0;
-    border-right: 1px solid var(--border-faint);
+  /* #927 (frame L): one centred column that scrolls with the Desk's body. No
+     position or stacking context here, so the New job window's containing
+     block is the Desk frame, band and all. */
+  .jobs-page {
+    display: flex;
+    justify-content: center;
+    padding: var(--jobs-block-pad-top) var(--jobs-block-pad-x) var(--jobs-block-pad-x);
+    box-sizing: border-box;
+  }
+  .jobs-block {
+    width: 100%;
+    max-width: var(--jobs-block-max-width);
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    min-height: 0;
-    background: var(--surface-0, #0c0c11);
-    overflow: hidden;
+    gap: var(--jobs-gap-sm);
   }
-
-  .sp-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 14px 12px 18px;
-    flex-shrink: 0;
-  }
-  .eyb {
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--fg-3);
-  }
-  .sp-head .n { font-size: 11.5px; color: var(--fg-4); font-variant-numeric: tabular-nums; }
-  .sp { flex: 1; }
-
-  .btn-o {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 11px;
-    border-radius: 7px;
-    border: 1px solid rgba(0, 228, 228, 0.55);
-    color: var(--accent);
-    font-size: 12.5px;
-    font-weight: 500;
-    background: transparent;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-  .btn-o .ic { width: 13px; height: 13px; }
 
   .sp-status {
-    padding: 14px 18px;
-    font-size: 12.5px;
+    padding: var(--jobs-gap) 0;
+    font-size: var(--jobs-font-meta);
     color: var(--fg-3);
   }
   .sp-status--error { color: var(--status-danger); }
@@ -1382,26 +1337,21 @@
     font: inherit;
     padding: 2px 8px;
   }
-  .row-err { margin-top: 6px; font-size: 11.5px; }
 
   .sp-tabs {
     display: flex;
-    gap: 4px;
-    padding: 0 18px;
+    gap: var(--jobs-row-gap);
     border-bottom: 1px solid var(--border-faint);
-    margin-bottom: 10px;
-    flex-shrink: 0;
   }
   .sp-tabs span {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 8px 4px;
-    margin-right: 14px;
-    font-size: 13px;
+    gap: var(--jobs-gap-sm);
+    min-height: var(--jobs-tab-height);
+    font-size: var(--jobs-font-tab);
     font-weight: 500;
     color: var(--fg-3);
-    border-bottom: 2px solid transparent;
+    border-bottom: var(--jobs-tab-line) solid transparent;
     margin-bottom: -1px;
     cursor: pointer;
   }
@@ -1413,9 +1363,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 0 18px 8px;
-    flex-shrink: 0;
+    gap: var(--jobs-gap);
+    padding: var(--jobs-gap-sm) 0;
   }
   .sp-show-deleted {
     display: flex;
@@ -1438,111 +1387,91 @@
   .sp-clear-done:disabled { opacity: 0.5; cursor: default; }
 
   .sp-list {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 0 12px 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
   }
 
-  /* §36.3.8/Notes: "Status stripe reuses the Kanban left edge: teal
-     running, amber missed, red failed, none when healthy. Paused rows
-     dim instead." */
+  /* Frame L: a row is a line in a list: name and status, then project, agent,
+     and schedule; Next and Last; the buttons. At the Desk's narrowest it wraps.
+     The status stripes of §36.3.8 stay: teal running, amber missed, red failed;
+     paused rows dim. */
   .sc {
-    position: relative;
-    background: var(--surface-1);
-    border: 1px solid var(--border-faint);
-    border-radius: 8px;
-    padding: 8px 10px 8px 13px;
     display: flex;
-    flex-direction: column;
-    gap: 5px;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: var(--jobs-row-gap);
+    row-gap: var(--jobs-gap);
+    padding: var(--jobs-row-pad-y) var(--jobs-gap-sm);
+    border-bottom: 1px solid var(--border-faint);
+    border-left: var(--jobs-stripe) solid transparent;
     cursor: pointer;
   }
-  .sc:hover { background: var(--surface-2); border-color: var(--border); }
-  .sc.k-run { border-left: 3px solid var(--accent); }
-  .sc.k-miss { border-left: 3px solid var(--status-warning); }
-  .sc.k-fail { border-left: 3px solid var(--status-danger); }
-  .sc.k-pause { opacity: 0.6; }
-  .sc.k-needs { border-color: rgba(245, 158, 11, 0.3); }
+  .sc:hover { background: var(--surface-1); }
+  .sc.k-run { border-left-color: var(--accent); }
+  .sc.k-miss { border-left-color: var(--status-warning); }
+  .sc.k-fail { border-left-color: var(--status-danger); }
+  .sc.k-pause { opacity: var(--jobs-paused-opacity); }
   /* #939: the row of the open session. A full outline and tint, so it never
-     reads as Running's 3px left border. Same look as the selected preset card. */
-  .sc.open { border-color: var(--accent); background: rgba(0, 228, 228, 0.06); box-shadow: 0 0 0 3px var(--accent-soft); }
+     reads as Running's left stripe. Same look as the selected preset card. */
+  .sc.open { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
 
-  .sc-top { display: flex; align-items: center; gap: 8px; min-height: 22px; }
-  .sc-t {
-    flex: 1;
+  .sc-main {
+    flex: 1 1 var(--jobs-row-main-min);
     min-width: 0;
-    font-size: 13.5px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--jobs-gap-sm);
+  }
+  .sc-top { display: flex; flex-wrap: wrap; align-items: center; gap: var(--jobs-gap); }
+  .sc-t {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-size: var(--jobs-font-title);
     font-weight: 600;
     color: var(--fg-1);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .once {
-    font-size: 9.5px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--fg-3);
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    padding: 1px 5px;
-    margin-left: 6px;
-    vertical-align: 1px;
   }
 
   .st {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.05em;
+    gap: var(--jobs-gap-sm);
+    font-size: var(--jobs-font-pill);
+    font-weight: 600;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
-    padding: 3px 7px;
-    border-radius: 6px;
+    padding: var(--jobs-pill-pad);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    color: var(--fg-3);
     white-space: nowrap;
   }
-  .st-run { background: var(--accent-soft); color: var(--accent); }
-  .st-on { background: var(--surface-2); color: var(--fg-3); border: 1px solid var(--border-faint); }
-  .st-on i.g { width: 6px; height: 6px; border-radius: 50%; background: var(--status-success); display: inline-block; }
-  .st-pause { background: var(--surface-2); color: var(--fg-3); border: 1px solid var(--border-faint); }
-  .st-starting { background: rgba(245, 158, 11, 0.14); color: var(--status-warning); }
-  .st-queued { background: rgba(245, 158, 11, 0.14); color: var(--status-warning); }
-  .st-miss { background: rgba(245, 158, 11, 0.14); color: var(--status-warning); }
-  /* #553 4d, design frame 7: the amber pill, sentence case. */
-  .st-needs {
-    background: rgba(245, 158, 11, 0.1);
-    border: 1px solid rgba(245, 158, 11, 0.35);
-    color: #fcd34d;
-    border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0;
-    text-transform: none;
-  }
-  .st-fail { background: rgba(239, 68, 68, 0.14); color: var(--status-danger); }
-  .st-done { background: rgba(34, 197, 94, 0.12); color: var(--status-success); }
-  .st-del { background: var(--surface-2); color: var(--fg-4); border: 1px solid var(--border-faint); }
+  .st i.g { width: var(--jobs-dot); height: var(--jobs-dot); border-radius: 50%; display: inline-block; }
+  .st-run { color: var(--accent); }
+  .st-on i.g { background: var(--status-success); }
+  .st-starting { color: var(--status-warning); }
+  .st-queued { color: var(--status-warning); }
+  .st-miss { color: var(--status-warning); }
+  .st-needs { color: var(--status-warning); }
+  .st-needs i.g { background: var(--status-warning); }
+  .st-fail { color: var(--status-danger); }
+  .st-done { color: var(--status-success); }
+  .st-del { color: var(--fg-4); }
 
   .sc-m {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    font-size: 12px;
+    column-gap: var(--jobs-gap-sm);
+    font-size: var(--jobs-font-meta);
     color: var(--fg-3);
-    white-space: nowrap;
-    overflow: visible;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
-  .sc-m .dt { color: var(--fg-4); opacity: 0.6; }
-  .proj-name, .agent-name { overflow: hidden; text-overflow: ellipsis; }
+  .sc-m .dt { color: var(--fg-4); }
 
-  .acts { display: flex; gap: 2px; margin-left: auto; padding-left: 8px; }
+  .acts {
+    display: flex; gap: var(--jobs-gap-xs);
+  }
   .acts .ib {
     width: 24px;
     height: 24px;
@@ -1561,29 +1490,38 @@
   .acts .ib .ic { width: 12px; height: 12px; }
 
   .sc-r {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    font-size: 11.5px;
+    display: flex;
+    gap: var(--jobs-row-gap);
+    flex: none;
+    font-size: var(--jobs-font-meta);
     color: var(--fg-2);
     font-variant-numeric: tabular-nums;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-faint);
+    white-space: nowrap;
   }
-  .sc-r.one { grid-template-columns: 1fr auto; align-items: end; }
-  /* C7 (#3120 PR 3): Active rows get a third column for the "Open
-     session" link, same end-aligned treatment as .one's single link. */
-  .sc-r.linked { grid-template-columns: 1fr 1fr auto; align-items: end; }
   .sc-r .k {
     display: block;
-    font-size: 9.5px;
+    font-size: var(--jobs-font-pill);
     font-weight: 600;
-    letter-spacing: 0.07em;
+    letter-spacing: 0.12em;
     text-transform: uppercase;
     color: var(--fg-4);
-    margin-bottom: 2px;
+    margin-bottom: var(--jobs-gap-xs);
   }
-  .lnk { font-size: 12px; font-weight: 500; color: var(--accent); white-space: nowrap; }
+  .sc-acts { display: flex; align-items: center; gap: var(--jobs-gap); flex: none; }
+  .lnk { font-size: var(--jobs-font-meta); font-weight: 500; color: var(--accent); white-space: nowrap; }
+  .review {
+    height: var(--desk-control-h);
+    padding: 0 var(--desk-btn-pad-x);
+    border-radius: var(--radius-md);
+    border: 1px solid var(--status-warning);
+    background: transparent;
+    color: var(--status-warning);
+    font: inherit;
+    font-size: var(--jobs-font-meta);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .row-err { flex-basis: 100%; padding: 0; }
 
   /* empty state + preset quick-cards */
   .emp { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 32px 18px 14px; flex-shrink: 0; }
@@ -1643,27 +1581,28 @@
      positioning for the Project/Agent pickers. Mirrors Settings.svelte's
      .modal-overlay/.modal-content pattern, which never had this problem. */
   .scrim {
-    position: fixed;
+    position: absolute;
     inset: 0;
-    background: rgba(5, 5, 7, 0.62);
-    z-index: 50;
+    background: var(--jobs-dialog-dim);
+    z-index: var(--jobs-dialog-z);
     display: flex;
     align-items: center;
     justify-content: center;
+    padding: var(--jobs-gap);
   }
   .modal {
-    position: relative;
-    z-index: 51;
-    width: 640px;
-    max-height: 86vh;
+    width: min(var(--jobs-dialog-width), 100%);
+    max-height: 100%;
+    min-width: 0;
     overflow-y: auto;
     background: var(--surface-1);
     border: 1px solid var(--border-strong);
-    border-radius: 16px;
+    border-radius: var(--desk-frame-radius);
     box-shadow: var(--shadow-pop);
     display: flex;
     flex-direction: column;
   }
+  .md-h, .md-b, .md-f { flex-shrink: 0; }
   .md-h {
     display: flex;
     align-items: center;
@@ -1681,10 +1620,11 @@
     padding: 14px 20px 16px 24px;
     border-top: 1px solid var(--border-faint);
     margin-top: 8px;
+    flex-wrap: wrap;
   }
-  .md-f .sum { flex: 1; font-size: 12px; color: var(--fg-3); }
+  .md-f .sum { flex: 1 1 var(--jobs-row-main-min); font-size: 12px; color: var(--fg-3); }
 
-  .presets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
+  .presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--jobs-gap); margin-top: var(--jobs-gap); }
   .pc {
     background: var(--surface-2);
     border: 1px solid var(--border-faint);
@@ -1742,13 +1682,14 @@
     -webkit-appearance: none;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='rgba(255,255,255,0.4)'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
-    background-position: right 12px center;
-    padding-right: 30px;
+    background-position: right var(--jobs-select-arrow-inset) center;
+    padding-right: var(--jobs-select-pad-right);
     cursor: pointer;
   }
   .g2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   .when { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .when .inp { width: auto; }
+  .when select.inp { width: var(--jobs-frequency-width); max-width: 100%; }
   /* C29 (#3128, dark-calendar half): the Once picker's native
      date/time popups rendered in the browser's LIGHT theme by
      default, clashing with this panel's dark UI — §8a sibling-parity

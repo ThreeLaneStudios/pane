@@ -15,6 +15,7 @@ import {
   toDatetimeLocalValue,
   defaultOnceDateTime,
   cronToFrequency,
+  scheduleWords,
   type ScheduledJobRow,
 } from './scheduledPanel';
 import { vi } from 'vitest';
@@ -526,5 +527,22 @@ describe('#846 - defaultOnceDateTime (next full hour for a new Once job)', () =>
   it('keeps the wall-clock hour in a half-hour zone', () => {
     // 14:20 UTC is 19:50 in Kolkata (UTC+5:30), so the next full hour is 20:00 there.
     expect(defaultOnceDateTime(new Date('2026-12-12T14:20:00Z'), 'Asia/Kolkata')).toEqual({ date: '2026-12-12', time: '20:00' });
+  });
+});
+
+describe('#927 scheduleWords: the schedule in the New job form\'s own names', () => {
+  it('reads a once job\'s run time, and each picker shape of a cron', () => {
+    const at = (over: Partial<ScheduledJobRow>) => scheduleWords(row(over), 'UTC');
+    expect(at({ kind: 'once', run_at: '2026-12-22 14:05:00' })).toBe('Once at 14:05');
+    expect(at({ kind: 'recurring', cron: '0 7 * * *' })).toBe('Daily at 07:00');
+    expect(at({ kind: 'recurring', cron: '0 7 * * 1-5' })).toBe('Weekdays at 07:00');
+    expect(at({ kind: 'recurring', cron: '0 9 * * 1' })).toBe('Weekly (Monday) at 09:00');
+    expect(at({ kind: 'heartbeat', cron: '0 */4 * * *' })).toBe('Every 4 hours');
+  });
+
+  it('says nothing for a cron it cannot read, or a missing time', () => {
+    for (const over of [{ kind: 'recurring', cron: '*/5 * * * *' }, { kind: 'recurring', cron: null }, { kind: 'once', run_at: null }]) {
+      expect(scheduleWords(row(over as Partial<ScheduledJobRow>)), JSON.stringify(over)).toBe('');
+    }
   });
 });

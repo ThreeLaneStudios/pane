@@ -14,6 +14,7 @@ const win = globalThis.window as any;
 win.addEventListener ??= globalThis.addEventListener.bind(globalThis);
 win.removeEventListener ??= globalThis.removeEventListener.bind(globalThis);
 win.dispatchEvent = globalThis.dispatchEvent.bind(globalThis);
+win.document ??= globalThis.document;
 
 const row = (over: Record<string, unknown> = {}) =>
   ({ id: 'j', status: 'pending', needs_ok: false, missed_count: 0, last_error: null, ...over }) as any;

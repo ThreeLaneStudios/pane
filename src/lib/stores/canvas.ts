@@ -31,6 +31,7 @@ export type CanvasViewType =
   | 'tag'            // Tag filter view
   | 'tags-manage'    // Tag management view
   | 'home'          // Home dashboard
+  | 'jobs'         // The Jobs page (#927)
   | 'due_today';    // Due today (agent only; #922 declares it, #923 draws it, no control opens it)
 
 /**
@@ -68,6 +69,7 @@ export const RENDERED_CANVAS_VIEWS = [
   'settings',
   'project_config',
   'due_today',
+  'jobs',
 ] as const satisfies readonly CanvasViewType[];
 
 /**
@@ -102,6 +104,7 @@ export const USER_REACHABLE_VIEWS = [
   'kanban',
   'settings',
   'project_config',
+  'jobs',
 ] as const satisfies readonly (typeof RENDERED_CANVAS_VIEWS)[number][];
 
 /**
