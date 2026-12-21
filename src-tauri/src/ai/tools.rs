@@ -26119,7 +26119,8 @@ pub(crate) mod tests_922_desk_views {
     #[test]
     fn desk_views_injection_a_renamed_tool_fails_registration() {
         let mut json = parsed();
-        json["views"][3]["tool"] = serde_json::json!("show_due_todayx");
+        let due = json["views"].as_array().unwrap().iter().position(|v| v["view"] == "due_today").expect("due_today is declared");
+        json["views"][due]["tool"] = serde_json::json!("show_due_todayx");
         let e = run(&json, &NAV).unwrap_err();
         assert!(e.contains("rule 2: view due_today names tool show_due_todayx, which is not registered"), "{}", e);
         assert!(e.contains("not in NAV_TOOLS"), "{}", e);

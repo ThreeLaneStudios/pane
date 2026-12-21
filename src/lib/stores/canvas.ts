@@ -30,7 +30,8 @@ export type CanvasViewType =
   | 'trash'          // Trash view
   | 'tag'            // Tag filter view
   | 'tags-manage'    // Tag management view
-  | 'home';          // Home dashboard
+  | 'home'          // Home dashboard
+  | 'due_today';    // Due today (agent only; #922 declares it, #923 draws it)
 
 /**
  * Views `CanvasRenderer.svelte` actually has a render branch for — NOT the
