@@ -200,14 +200,14 @@
                   <span class="due__note" use:titleWhenCut={r.parent_note_title}>{r.parent_note_title}</span>
                 {/if}
               </span>
-              <span class="due__project" use:titleWhenCut={r.project_name ?? 'No project'}>
+              <span class="due__project">
                 <span
                   class="due__dot"
                   class:due__dot--none={!r.category_color}
                   style:background-color={r.category_color ?? undefined}
                   aria-hidden="true"
                 ></span>
-                <span class="due__project-name">{r.project_name ?? 'No project'}</span>
+                <span class="due__project-name" use:titleWhenCut={r.project_name ?? 'No project'}>{r.project_name ?? 'No project'}</span>
               </span>
               <span class="due__pill">{dueDatePill(date as string)}</span>
             </li>
