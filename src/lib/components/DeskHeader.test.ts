@@ -429,10 +429,11 @@ describe('the band on the due-today page (#923)', () => {
     canvasState.set({ view: 'due_today', data: {}, context: { date: '2026-12-12' } } as any);
   });
 
-  it('is titled "Due today" with the date in words beside it', async () => {
+  it('has no title and no sub: the heading is in the page', async () => {
     await mount();
-    expect(document.querySelector('[data-testid="desk-band-title"]')!.textContent).toBe('Due today');
-    expect(document.querySelector('[data-testid="desk-band-sub"]')!.textContent).toBe('Saturday, December 12');
+    expect(q('title')).toBeNull();
+    expect(q('sub')).toBeNull();
+    expect(document.querySelector('[data-testid="desk-band"]')).not.toBeNull();
   });
 
   it('names no project: no dot, project name, New Sheet, New Note, Project settings, or Board', async () => {
@@ -442,10 +443,9 @@ describe('the band on the due-today page (#923)', () => {
     for (const id of ['new-sheet', 'new-note', 'settings', 'board', 'page-action']) expect(q(id), id).toBeNull();
   });
 
-  it('the hidden measuring row carries the same title and date', async () => {
+  it('the hidden measuring row carries no labels', async () => {
     await mount();
-    const labels = Array.from(document.querySelectorAll('.desk-band__measure .desk-band__label')).map((e) => e.getAttribute('data-label'));
-    expect(labels).toEqual(['Due today', 'Saturday, December 12']);
+    expect(document.querySelectorAll('.desk-band__measure .desk-band__label')).toHaveLength(0);
   });
 
   it('a project in the context does not give the page a project', async () => {

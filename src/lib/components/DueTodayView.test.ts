@@ -323,10 +323,110 @@ describe('ticking', () => {
 
   it('its own tick does not query again', async () => {
     await open();
-    expect(queryCount).toBe(1);
+    let release!: () => void;
+    const reads = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd: string, args: any) =>
+      cmd === 'update_note' ? new Promise<void>((res) => (release = () => res())) : reads(cmd, args),
+    );
+    const echo = () => dispatchDataChanged('t1', ENTITY_NOTE, REASON_EDITED);
+    await fireEvent.click(box('t1'));
+    await tick();
+    echo();
+    await settle();
+    expect(queryCount, 'the echo of the tick in flight').toBe(1);
+    release();
+    await settle();
+    expect(queryCount, 'the tick finished').toBe(1);
+    echo();
+    await settle();
+    expect(queryCount, 'a later event for the same id is a real change').toBe(2);
+  });
+});
+
+describe('a read that began before a tick', () => {
+  it('is thrown away and queued again: the ticked row stays in Done and exactly one more read starts', async () => {
+    await open();
+    const waiting: Array<(v: DueRow[]) => void> = [];
+    invokeMock.mockImplementation((cmd: string) =>
+      cmd === 'get_due_today_items' ? new Promise((res) => waiting.push(res)) : Promise.resolve(null),
+    );
+    dispatchDataChanged('p', ENTITY_PROJECT, REASON_EDITED);
+    await tick();
+    expect(waiting).toHaveLength(1);
     await fireEvent.click(box('t1'));
     await settle();
-    expect(queryCount).toBe(1);
+    expect(group('done')!.querySelector('[data-item-id="t1"]')).not.toBeNull();
+    waiting[0](JSON.parse(JSON.stringify(SET)));
+    await settle();
+    expect(group('done')!.querySelector('[data-item-id="t1"]'), 'the old rows did not overwrite the tick').not.toBeNull();
+    expect(waiting, 'exactly one more read').toHaveLength(2);
+    waiting[1](SET.map((r) => (r.id === 't1' ? { ...r, done: true } : r)));
+    await settle();
+    expect(waiting).toHaveLength(2);
+    expect(group('done')!.querySelector('[data-item-id="t1"]')).not.toBeNull();
+  });
+
+  it('a failed tick does not count: the read that began before it is used', async () => {
+    await open();
+    const waiting: Array<(v: DueRow[]) => void> = [];
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'get_due_today_items') return new Promise((res) => waiting.push(res));
+      return Promise.reject(new Error('locked'));
+    });
+    dispatchDataChanged('p', ENTITY_PROJECT, REASON_EDITED);
+    await tick();
+    await fireEvent.click(box('t1'));
+    await settle();
+    waiting[0]([row({ id: 'kept', title: 'From that read' })]);
+    await settle();
+    expect(q('[data-item-id="kept"]')).not.toBeNull();
+    expect(waiting).toHaveLength(1);
+  });
+});
+
+describe('the heading (another date is not "today")', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const heading = () => q('h2[data-testid="due-today-title"]');
+
+  it('is an h2 reading "Due today" when the date is today, with the date in words under it, both in the block', async () => {
+    vi.setSystemTime(new Date(2026, 11, 12, 12, 0, 0));
+    await open();
+    expect(heading()!.textContent).toBe('Due today');
+    expect(heading()!.nextElementSibling!.textContent).toBe('Saturday, December 12');
+    const block = q('[data-testid="due-today-block"]')!;
+    for (const sel of ['[data-testid="due-today-title"]', '[data-testid="due-today-summary"]', '[data-group="tasks"]']) {
+      expect(block.querySelector(sel), sel).not.toBeNull();
+    }
+  });
+
+  it('reads "Due" for another date', async () => {
+    vi.setSystemTime(new Date(2026, 11, 14, 12, 0, 0));
+    await open();
+    expect(heading()!.textContent).toBe('Due');
+    expect(heading()!.nextElementSibling!.textContent).toBe('Saturday, December 12');
+  });
+
+  it('takes the clock again at each read, with no timer', async () => {
+    vi.setSystemTime(new Date(2026, 11, 12, 23, 59, 0));
+    await open();
+    expect(heading()!.textContent).toBe('Due today');
+    vi.setSystemTime(new Date(2026, 11, 13, 0, 1, 0));
+    await settle();
+    expect(heading()!.textContent, 'nothing rolls on its own').toBe('Due today');
+    dispatchDataChanged('x', ENTITY_NOTE, REASON_EDITED);
+    await settle();
+    expect(heading()!.textContent).toBe('Due');
+  });
+
+  it('takes the clock again when the date changes', async () => {
+    vi.setSystemTime(new Date(2026, 11, 13, 12, 0, 0));
+    await open();
+    expect(heading()!.textContent).toBe('Due');
+    canvasState.set({ view: 'due_today', data: {}, context: { date: '2026-12-13' } } as any);
+    await settle();
+    expect(heading()!.textContent).toBe('Due today');
   });
 });
 

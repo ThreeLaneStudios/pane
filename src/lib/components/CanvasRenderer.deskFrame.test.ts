@@ -12,7 +12,7 @@
  *   for a page with no project.
  */
 import './_window-event-shim';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { render, cleanup } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
@@ -329,7 +329,9 @@ describe('rendered: the frame outlives the page in it', () => {
     expect(document.querySelector('[data-testid="desk-frame-body"]')).not.toBe(first);
   });
 
-  it('#923: due_today draws DueTodayView in the frame, with the one band titled "Due today" and the date beside it', async () => {
+  it('#923: due_today draws DueTodayView in the frame, under the same band left empty, with the heading and date in the view', async () => {
+    vi.setSystemTime(new Date(2026, 11, 12, 12, 0, 0));
+    onTestFinished(() => void vi.useRealTimers());
     render(CanvasRenderer, { props: {} });
     canvasState.set({ view: 'kanban', data: {}, context: { projectId: 'p-frame', projectName: 'Frame Project' } } as any);
     await flush();
@@ -341,8 +343,11 @@ describe('rendered: the frame outlives the page in it', () => {
     expect(document.querySelector('[data-testid="desk-band"]'), 'the same band element').toBe(band);
     expect(document.querySelector('[data-testid="due-today-view"]'), 'the view is drawn').not.toBeNull();
     expect(document.body.textContent).not.toContain('Unknown view');
-    expect(document.querySelector('[data-testid="desk-band-title"]')!.textContent).toBe('Due today');
-    expect(document.querySelector('[data-testid="desk-band-sub"]')!.textContent).toBe('Saturday, December 12');
+    expect(document.querySelector('[data-testid="desk-band-title"]')).toBeNull();
+    expect(document.querySelector('[data-testid="desk-band-sub"]')).toBeNull();
+    const view = document.querySelector('[data-testid="due-today-view"]')!;
+    expect(view.querySelector('h2')!.textContent).toBe('Due today');
+    expect(view.querySelector('h2')!.nextElementSibling!.textContent).toBe('Saturday, December 12');
   });
 
   it('#923: another date is a new page; the same date keeps its body', async () => {

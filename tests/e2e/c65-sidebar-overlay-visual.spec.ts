@@ -5645,12 +5645,14 @@ async function openDue(page: Pg, side: Side925, rows: DueFixtureRow[], width = 1
 }
 
 async function showDue(page: Pg, date: string = DUE_DATE) {
+  // The page's clock is noon on DUE_DATE, so the heading says whether `date` is today.
+  await page.clock.setFixedTime(new Date(`${DUE_DATE}T12:00:00`));
   await page.evaluate(async (date) => {
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
     const canvas = await load('/src/lib/stores/canvas.ts');
     canvas.canvasState.set({ view: 'due_today', data: {}, context: { date } });
   }, date);
-  await expect(page.locator('[data-testid="desk-band-title"]')).toHaveText('Due today');
+  await expect(page.locator('[data-testid="due-today-title"]')).toHaveText(date === DUE_DATE ? 'Due today' : 'Due');
   await expect(page.locator('[data-testid="due-today-view"]')).toBeVisible();
   await expect(page.locator('[data-testid="due-today-loading"]')).toHaveCount(0);
 }
@@ -5685,6 +5687,8 @@ async function dueBoxes(page: Pg) {
       body: r(body), bodyScroll: [body.scrollWidth, body.clientWidth], bodyOverflowX: getComputedStyle(body).overflowX,
       bandTitle: document.querySelector('[data-testid="desk-band-title"]')?.textContent ?? null,
       bandSub: document.querySelector('[data-testid="desk-band-sub"]')?.textContent ?? null,
+      pageTitle: document.querySelector('[data-testid="due-today-block"] h2')?.textContent ?? null,
+      pageDate: document.querySelector('[data-testid="due-today-block"] h2 + *')?.textContent ?? null,
       bandProject: ['.desk-band__dot', '[data-testid="desk-band-name"]', '[data-testid="desk-band-settings"]', '[data-testid="desk-band-new-note"]', '[data-testid="desk-band-new-sheet"]', '[data-testid="desk-band-board"]']
         .map((s) => document.querySelectorAll(s).length),
       headings: Array.from(document.querySelectorAll('[data-group] h3')).map((h) => (h.textContent ?? '').replace(/\s+/g, ' ').trim()),
@@ -5722,7 +5726,7 @@ function dueRowProblems(b: DueBoxes): string[] {
 }
 
 for (const side of SIDES) {
-  test(`#923 the page: the band and frame are All Tasks' (no project in the band), three groups in order with counts, every checkbox and title is the control under its centre, every row is inside the body, and the dot is the row's color (chat ${side})`, async ({ page }) => {
+  test(`#923 the page: the band and frame are All Tasks' (the band empty, the heading and date in the block), three groups in order with counts, every checkbox and title is the control under its centre, every row is inside the body, and the dot is the row's color (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS);
     await goToDeskPage(page, 'allTasks');
     await deskPageUp(page, 'allTasks');
@@ -5736,8 +5740,9 @@ for (const side of SIDES) {
     expect(sameBox(dueGeo.frame, tasksPage.frame), `the frame is All Tasks' frame: ${msg} vs ${JSON.stringify(tasksPage.frame)}`).toBe(true);
     expect(sameBox(dueGeo.band, tasksPage.band), `the band is All Tasks' band: ${msg} vs ${JSON.stringify(tasksPage.band)}`).toBe(true);
     expect(dueGeo.pad, `the band's padding is All Tasks' padding: ${msg}`).toEqual(tasksPage.pad);
-    expect(b.bandTitle).toBe('Due today');
-    expect(b.bandSub, 'the date is beside the title').toBe(DUE_LABEL);
+    expect([b.bandTitle, b.bandSub], 'the band draws nothing on this page').toEqual([null, null]);
+    expect(b.pageTitle, 'the heading is in the block').toBe('Due today');
+    expect(b.pageDate, 'the date is under the heading').toBe(DUE_LABEL);
     expect(b.bandProject, 'no dot, project name, Project settings, New Note, New Sheet, or Board in the band').toEqual([0, 0, 0, 0, 0, 0]);
     expect(b.headings, `three groups in order with their counts: ${b.headings.join(' | ')}`).toEqual(['Tasks 2', 'Task-list items 2', 'Done 2']);
     expect(b.summary).toBe('4 open, 2 done · every project');
@@ -5821,7 +5826,7 @@ for (const side of SIDES) {
     expect((await dueBoxes(page)).summary).toBe('3 open, 3 done · every project');
   });
 
-  test(`#923 an empty day: the view opens with its band and one message, no groups, and the same frame as every page (chat ${side})`, async ({ page }) => {
+  test(`#923 an empty day: the view opens with its heading in the block, an empty band, and one message, no groups, and the same frame as every page (chat ${side})`, async ({ page }) => {
     await openDue(page, side, []);
     await goToDeskPage(page, 'allTasks');
     await deskPageUp(page, 'allTasks');
@@ -5834,7 +5839,8 @@ for (const side of SIDES) {
     expect(b.summary).toBe('Nothing is due');
     expect(b.headings, 'no groups').toEqual([]);
     expect(b.rows, 'no rows').toEqual([]);
-    expect(b.bandTitle).toBe('Due today');
+    expect([b.bandTitle, b.bandSub], 'the band draws nothing').toEqual([null, null]);
+    expect(b.pageTitle, 'the heading is in the block').toBe('Due today');
     expect(sameBox(geo.frame, tasksPage.frame), `the same frame rectangle: ${JSON.stringify(geo.frame)} vs ${JSON.stringify(tasksPage.frame)}`).toBe(true);
     expect(sameBox(geo.band, tasksPage.band), 'the same band rectangle').toBe(true);
   });
@@ -5869,6 +5875,129 @@ for (const side of SIDES) {
     const end = await bandGeometry(page);
     expect(sameBox(end.frame, start.frame), 'the frame holds after').toBe(true);
     expect(sameBox(end.band, start.band), 'the band holds after').toBe(true);
+  });
+}
+
+/** The composed block's boxes, the body's, and its tokens, read in one round trip. */
+async function dueBlockBoxes(page: Pg) {
+  return page.evaluate(() => {
+    const body = document.querySelector('[data-testid="desk-frame-body"]') as HTMLElement;
+    const view = document.querySelector('[data-testid="due-today-view"]') as HTMLElement;
+    const block = document.querySelector('[data-testid="due-today-block"]') as HTMLElement;
+    const num = (n: string) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(n));
+    const bodyBox = body.getBoundingClientRect();
+    const blockBox = block.getBoundingClientRect();
+    const left = blockBox.left - (bodyBox.left + body.clientLeft);
+    const right = bodyBox.left + body.clientLeft + body.clientWidth - blockBox.right;
+    const tokens = { maxWidth: num('--due-block-max-width'), topGrow: num('--due-block-top-grow'), bottomGrow: num('--due-block-bottom-grow'), topMax: num('--due-block-top-max'), deskMin: num('--desk-min-width') };
+    const free = Math.max(0, body.clientHeight - blockBox.height);
+    const share = (free * tokens.topGrow) / (tokens.topGrow + tokens.bottomGrow);
+    return {
+      tokens, free, share, left, right,
+      bodyWidth: body.clientWidth, bodyHeight: body.clientHeight, width: blockBox.width, blockHeight: blockBox.height,
+      above: blockBox.top - (bodyBox.top + body.clientTop),
+      centreOffset: (left - right) / 2,
+      scroll: { top: body.scrollTop, height: body.scrollHeight, width: body.scrollWidth },
+      overflow: [view, block].map((el) => [getComputedStyle(el).overflowX, getComputedStyle(el).overflowY]),
+    };
+  });
+}
+type DueBlock = Awaited<ReturnType<typeof dueBlockBoxes>>;
+const dueBlockMsg = (b: DueBlock) =>
+  `centre offset ${b.centreOffset.toFixed(2)}, block width ${b.width.toFixed(1)}, space above ${b.above.toFixed(1)}, frame body height ${b.bodyHeight}, block height ${b.blockHeight.toFixed(1)}, body width ${b.bodyWidth}, tokens ${JSON.stringify(b.tokens)}`;
+
+/** Space above is `min(free * top / (top + bottom), cap)`. */
+function expectDueHeightRule(b: DueBlock, what: string) {
+  const want = Math.min(b.share, b.tokens.topMax);
+  expect(Math.abs(b.above - want), `${what}: space above is ${want.toFixed(1)}: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(1);
+}
+
+const DUE_MANY_ROWS: DueFixtureRow[] = Array.from({ length: 40 }, (_, i) => dueRow({ id: `due_m${String(i).padStart(2, '0')}`, title: `Task number ${String(i).padStart(2, '0')}` }));
+
+for (const side of SIDES) {
+  test(`#923 block width: at 1440 by 900 it is the token wide and centred, the heading and the checkboxes share one left edge, and every pill is inside it (chat ${side})`, async ({ page }) => {
+    await openDue(page, side, DUE_ROWS);
+    await showDue(page);
+    await settleDeskMotion(page);
+    const b = await dueBlockBoxes(page);
+    const edges = await page.evaluate(() => {
+      const block = document.querySelector('[data-testid="due-today-block"]') as HTMLElement;
+      const x = (el: Element) => el.getBoundingClientRect();
+      return {
+        block: { left: x(block).left, right: x(block).right },
+        heading: x(block.querySelector('h2')!).left,
+        checks: Array.from(block.querySelectorAll('input[type="checkbox"]')).map((c) => x(c).left),
+        pills: Array.from(block.querySelectorAll('.due__pill')).map((c) => x(c).right),
+      };
+    });
+    const msg = `${dueBlockMsg(b)}, ${JSON.stringify(edges)}`;
+    expect(Math.abs(b.width - b.tokens.maxWidth), `the block is the token wide: ${msg}`).toBeLessThanOrEqual(0.5);
+    expect(b.width, `and under the body width: ${msg}`).toBeLessThan(b.bodyWidth);
+    expect(Math.abs(b.left - b.right), `the gaps are equal: ${msg}`).toBeLessThanOrEqual(1);
+    expect(edges.checks.length, msg).toBe(DUE_ROWS.length);
+    for (const c of edges.checks) expect(Math.abs(c - edges.heading), `one left edge: ${msg}`).toBeLessThanOrEqual(0.5);
+    for (const p of edges.pills) expect(p, `the pill is inside the block: ${msg}`).toBeLessThanOrEqual(edges.block.right + 0.5);
+  });
+
+  test(`#923 block height: with two rows and on an empty day the space above is its share of the free space (chat ${side})`, async ({ page }) => {
+    await openDue(page, side, DUE_ROWS.slice(0, 2));
+    await showDue(page);
+    await settleDeskMotion(page);
+    const two = await dueBlockBoxes(page);
+    expect(two.free, `there is free space: ${dueBlockMsg(two)}`).toBeGreaterThan(0);
+    expectDueHeightRule(two, 'two rows');
+    await page.evaluate(() => { (window as any).__due.rows = []; });
+    await page.evaluate(async () => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      const events = await load('/src/lib/refreshEvent.ts');
+      events.dispatchDataChanged('any', events.ENTITY_NOTE, events.REASON_EDITED);
+    });
+    await expect(page.locator('[data-testid="due-today-empty"]')).toBeVisible();
+    const empty = await dueBlockBoxes(page);
+    expect(empty.blockHeight, `the empty block is shorter: ${dueBlockMsg(empty)}`).toBeLessThan(two.blockHeight);
+    expectDueHeightRule(empty, 'empty day');
+  });
+
+  test(`#923 block cap: on a tall window the space above stops at the token (chat ${side})`, async ({ page }) => {
+    await openDue(page, side, [], 1440, 1400);
+    await showDue(page);
+    await settleDeskMotion(page);
+    const b = await dueBlockBoxes(page);
+    expect(b.share, `the uncapped share exceeds the cap: ${dueBlockMsg(b)}`).toBeGreaterThan(b.tokens.topMax);
+    expect(Math.abs(b.above - b.tokens.topMax), `the space above is the cap: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(1);
+  });
+
+  test(`#923 block long list: 40 rows reach the top, the frame's body scrolls to the last row, and nothing inside scrolls (chat ${side})`, async ({ page }) => {
+    await openDue(page, side, DUE_MANY_ROWS);
+    await showDue(page);
+    await settleDeskMotion(page);
+    const b = await dueBlockBoxes(page);
+    expect(Math.abs(b.above), `no space above: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(0.5);
+    expect(b.scroll.height, `the body scrolls: ${dueBlockMsg(b)} ${JSON.stringify(b.scroll)}`).toBeGreaterThan(b.bodyHeight);
+    for (const axis of b.overflow.flat()) expect(['auto', 'scroll'], `no inner scroll box: ${JSON.stringify(b.overflow)}`).not.toContain(axis);
+    const last = await page.evaluate(() => {
+      const body = document.querySelector('[data-testid="desk-frame-body"]') as HTMLElement;
+      body.scrollTop = body.scrollHeight;
+      const box = document.querySelector('[data-item-id="due_m39"] input') as HTMLElement;
+      const r = box.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { hit: hit === box, scrollTop: body.scrollTop, bottom: r.bottom, bodyBottom: body.getBoundingClientRect().bottom };
+    });
+    expect(last.hit, `the last row is reachable: ${JSON.stringify(last)}; ${dueBlockMsg(b)}`).toBe(true);
+    expect(last.bottom, `and inside the body: ${JSON.stringify(last)}; ${dueBlockMsg(b)}`).toBeLessThanOrEqual(last.bodyBottom + 0.5);
+  });
+
+  test(`#923 block narrow: at --desk-min-width it is the body's width, nothing scrolls sideways, and the height rule holds (chat ${side})`, async ({ page }) => {
+    await openDue(page, side, DUE_ROWS.slice(0, 2));
+    await showDue(page);
+    await settleDeskMotion(page);
+    const t = await tokens925(page);
+    await setFrameWidth(page, t.deskMin);
+    const b = await dueBlockBoxes(page);
+    expect(b.bodyWidth, `the Desk is at its minimum: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(t.deskMin);
+    expect(Math.abs(b.width - b.bodyWidth), `the block is the body's width: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(0.5);
+    expect(b.scroll.width, `no sideways scroll: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(b.bodyWidth);
+    expectDueHeightRule(b, 'at the minimum');
   });
 }
 

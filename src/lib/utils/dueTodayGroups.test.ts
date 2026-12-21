@@ -13,6 +13,7 @@ import {
   dueDateLabel,
   dueDatePill,
   emptyDayLine,
+  dueTitle,
   type DueRow,
 } from './dueTodayGroups';
 
@@ -137,5 +138,27 @@ describe('dates', () => {
 
   it('the empty day line names the date', () => {
     expect(emptyDayLine('2026-12-12')).toBe('Nothing is due on Saturday, December 12.');
+  });
+});
+
+describe('dueTitle', () => {
+  it('is "Due today" for the local day of `now`', () => {
+    expect(dueTitle('2026-12-12', new Date(2026, 11, 12, 12, 0, 0))).toBe('Due today');
+  });
+
+  it('is "Due" for any other day', () => {
+    expect(dueTitle('2026-12-12', new Date(2026, 11, 20, 12, 0, 0))).toBe('Due');
+    expect(dueTitle('2026-12-12', new Date(2025, 11, 12, 12, 0, 0))).toBe('Due');
+  });
+
+  it('turns at local midnight, on both sides', () => {
+    expect(dueTitle('2026-12-12', new Date(2026, 11, 11, 23, 59, 59, 999))).toBe('Due');
+    expect(dueTitle('2026-12-12', new Date(2026, 11, 12, 0, 0, 0, 0))).toBe('Due today');
+    expect(dueTitle('2026-12-12', new Date(2026, 11, 12, 23, 59, 59, 999))).toBe('Due today');
+    expect(dueTitle('2026-12-12', new Date(2026, 11, 13, 0, 0, 0, 0))).toBe('Due');
+  });
+
+  it('pads the month and day', () => {
+    expect(dueTitle('2026-01-05', new Date(2026, 0, 5, 9, 0, 0))).toBe('Due today');
   });
 });
