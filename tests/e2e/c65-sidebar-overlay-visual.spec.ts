@@ -6011,3 +6011,180 @@ test('#923 the minimum widths are the real boxes\' needs: --desk-min-width is at
   expect(row.need, 'a due-today row fits at some frame width').not.toBeNull();
   expect(t.deskMin, '--desk-min-width is at least what a due-today row needs').toBeGreaterThanOrEqual(row.need! - EPS925);
 });
+
+/**
+ * #924 (Part of #799, spec home-views §42.14): the history chip under a reply. Real engine with the
+ * mocked Tauri layer: the chat's messages, the note lookup, and the categories are answered through
+ * the page's own invoke wrapper, and the session is opened with `openSessionInChat`, the app's path.
+ */
+const CHIP_SESSION = 'chip-session';
+const CHIP_LONG_TITLE = 'Quarterly planning summary for the whole crew and every follow up';
+type ChipReply = { id: string; opened: Record<string, unknown> };
+
+const chipNote = (noteId: string, extra: Record<string, unknown> = {}) => ({
+  note_id: noteId, project_id: BOARD_PROJECT_ID, project_name: 'Website Redesign', note_title: 'Saved title', ...extra,
+});
+
+async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { chatWidth?: number; home?: boolean } = {}) {
+  if (opts.chatWidth !== undefined) {
+    await page.addInitScript((w) => localStorage.setItem('pane-chat-width', String(w)), opts.chatWidth);
+  }
+  await page.clock.setFixedTime(new Date(`${DUE_DATE}T12:00:00`));
+  await openScrollBoard(page, 1440, 900);
+  await setChatSide(page, side);
+  await page.evaluate(async ({ replies, session, longTitle, home }) => {
+    const w = window as any;
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    const open = await load('/src/lib/services/openInChat.ts');
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const messages = replies.map((r, i) => ({
+      id: r.id, thread_id: session, role: 'assistant', content: 'Here it is.', created_at: `2026-12-12T10:0${i}:00Z`,
+      tool_calls: JSON.stringify([{ id: `call_${r.id}`, name: 'show_view', params: {}, opened: r.opened }]),
+    }));
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'load_chat_messages') return [...messages].reverse();
+      // The fixture's agents carry no `is_active`; an active one keeps the composer unlocked.
+      if (cmd === 'get_agents') return ((await inner(cmd, args)) as any[]).map((x) => ({ ...x, is_active: true }));
+      if (cmd === 'list_categories') return [{ category: 'Work', color: '#3366cc' }];
+      if (cmd === 'get_due_today_items') return [];
+      if (cmd === 'get_note' && args.noteId === 'note_gone') throw 'Note not found';
+      if (cmd === 'get_note' && args.noteId === 'note_long') {
+        const card = await inner(cmd, { noteId: 'card_1' });
+        return { ...card, meta: { ...card.meta, id: 'note_long', title: longTitle } };
+      }
+      return inner(cmd, args);
+    };
+    if (home) canvas.canvasState.set({ view: 'home', data: {}, context: {} });
+    await open.openSessionInChat({
+      id: session, project_id: 'workspace', title: 'Chips', origin: 'user', agent_id: 'agent-0', crew_agent_ids: null,
+      created_at: '2026-12-01T10:00:00Z', last_active_at: '2026-12-01T10:00:00Z', hidden_at: null, is_active: true,
+    });
+    app.chatSidebarOpen.set(true);
+  }, { replies, session: CHIP_SESSION, longTitle: CHIP_LONG_TITLE, home: !!opts.home });
+  await expect(page.locator('button.history-chip')).toHaveCount(replies.length);
+  if (!opts.home) await settleDeskMotion(page);
+}
+
+const chipOf = (page: Pg, replyId: string) => page.locator(`[data-message-id="${replyId}"] button.history-chip`);
+
+/** The chip's boxes and state, read in one round trip. */
+async function chipState(page: Pg, replyId: string) {
+  return page.evaluate(async (replyId) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const app = await load('/src/lib/stores/app.ts');
+    const canvas = await load('/src/lib/stores/canvas.ts');
+    let thread: unknown; app.activeChatThreadId.subscribe((x: unknown) => (thread = x))();
+    let desk: any; canvas.canvasState.subscribe((x: unknown) => (desk = x))();
+    const chip = document.querySelector(`[data-message-id="${replyId}"] button.history-chip`) as HTMLButtonElement;
+    const part = (sel: string) => chip.querySelector(sel) as HTMLElement;
+    const r = (el: Element) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+    const label = part('.history-chip__label');
+    const status = part('.history-chip__status');
+    const box = chip.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return {
+      chip: r(chip), label: r(label), status: r(status), column: r(document.querySelector('.app > .chat-panel')!),
+      area: r(chip.closest('.messages-area')!), message: r(chip.closest('.message')!),
+      labelCut: label.scrollWidth > label.clientWidth + 1, labelTitle: label.getAttribute('title'),
+      statusCut: status.scrollWidth > status.clientWidth + 1, statusText: status.textContent?.trim() ?? '',
+      hitsChip: !!hit && chip.contains(hit), focused: document.activeElement === chip,
+      opacity: parseFloat(getComputedStyle(chip).opacity), ariaDisabled: chip.getAttribute('aria-disabled'), disabled: chip.disabled,
+      thread, view: desk.view as string, context: desk.context as Record<string, unknown>,
+    };
+  }, replyId);
+}
+
+for (const side of SIDES) {
+  for (const chatWidth of [280, 600]) {
+    test(`#924 a long name in a ${chatWidth}px chat: the chips sit inside the column, the label is cut, the status is whole, and the hit test returns the chip (chat ${side})`, async ({ page }) => {
+      await openChips(page, side, [
+        { id: 'm_long', opened: chipNote('note_long') },
+        { id: 'm_gone', opened: chipNote('note_gone', { note_title: CHIP_LONG_TITLE }) },
+      ], { chatWidth });
+      await expect(chipOf(page, 'm_gone').locator('.history-chip__status')).toHaveText('No longer available');
+      await expect(chipOf(page, 'm_long').locator('.history-chip__label')).toHaveText(CHIP_LONG_TITLE);
+      for (const id of ['m_long', 'm_gone']) {
+        await chipOf(page, id).scrollIntoViewIfNeeded();
+        const s = await chipState(page, id);
+        const msg = `${id}: chip ${JSON.stringify(s.chip)}, label ${s.label.width.toFixed(1)}, status ${s.status.width.toFixed(1)}, column ${JSON.stringify(s.column)}`;
+        if (chatWidth === 280) expect(s.column.width, `the chat is at its minimum: ${msg}`).toBeCloseTo(280, 0);
+        expect(s.chip.left, `the chip is inside the column: ${msg}`).toBeGreaterThanOrEqual(s.column.left - EPS925);
+        expect(s.chip.right, `the chip is inside the column: ${msg}`).toBeLessThanOrEqual(s.column.right + EPS925);
+        expect(s.chip.height, `the chip is at least its token height: ${msg}`).toBeGreaterThanOrEqual(44 - EPS925);
+        if (chatWidth === 280) {
+          expect(s.labelCut, `the label is cut: ${msg}`).toBe(true);
+          expect(s.labelTitle, `the full name is in the title while cut: ${msg}`).toBe(CHIP_LONG_TITLE);
+        }
+        expect(s.statusCut, `the status is whole: ${msg}`).toBe(false);
+        expect(s.status.right, `the status is inside the chip: ${msg}`).toBeLessThanOrEqual(s.chip.right + EPS925);
+        expect(s.label.right, `the label is inside the chip: ${msg}`).toBeLessThanOrEqual(s.chip.right + EPS925);
+        expect(s.label.width, `the label keeps room to read: ${msg}`).toBeGreaterThanOrEqual(80);
+        expect(s.hitsChip, `the chip is what is under its centre: ${msg}`).toBe(true);
+      }
+    });
+  }
+
+  test(`#924 from Home a note chip puts the note on the Desk, keeps the session, reads Showing, and keeps focus (chat ${side})`, async ({ page }) => {
+    await openChips(page, side, [{ id: 'm_note', opened: chipNote('card_3') }], { home: true });
+    await expect(chipOf(page, 'm_note').locator('.history-chip__label')).toHaveText('Card 3');
+    await chipOf(page, 'm_note').click();
+    await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+    await expect(chipOf(page, 'm_note').locator('.history-chip__status')).toHaveText('Showing');
+    await settleDeskMotion(page);
+    const s = await chipState(page, 'm_note');
+    const msg = `view ${s.view}, context ${JSON.stringify(s.context)}, session ${s.thread}, focused ${s.focused}`;
+    expect([s.view, s.context.noteId], msg).toEqual(['note_editor', 'card_3']);
+    expect(s.thread, `the session did not change: ${msg}`).toBe(CHIP_SESSION);
+    expect(s.focused, `focus is on the chip: ${msg}`).toBe(true);
+  });
+
+  test(`#924 clicking a Showing chip starts no animation and leaves the frame where it is (chat ${side})`, async ({ page }) => {
+    await openChips(page, side, [{ id: 'm_board', opened: { view: 'kanban', project_id: BOARD_PROJECT_ID } }]);
+    await expect(chipOf(page, 'm_board').locator('.history-chip__status')).toHaveText('Showing');
+    const before = await bandGeometry(page);
+    await chipOf(page, 'm_board').click();
+    await frames2(page);
+    const running = await page.evaluate(() => document.getAnimations().filter((a) => {
+      const t = (a.effect as KeyframeEffect | null)?.target as Element | null;
+      return !!t?.closest('[data-testid="desk-frame"]') || !!t?.matches('.app > .chat-panel');
+    }).map((a) => (a as CSSAnimation).animationName ?? 'transition'));
+    const after = await bandGeometry(page);
+    expect(running, `no animation on the Desk or chat: ${running.join(', ')}`).toEqual([]);
+    expect(sameBox(after.frame, before.frame), `the frame did not move: ${JSON.stringify(before.frame)} -> ${JSON.stringify(after.frame)}`).toBe(true);
+  });
+
+  test(`#924 a board chip with a folder selects that folder's tab (chat ${side})`, async ({ page }) => {
+    await openChips(page, side, [{ id: 'm_folder', opened: { view: 'kanban', project_id: BOARD_PROJECT_ID, folder_id: 'fld_1' } }]);
+    await expect(chipOf(page, 'm_folder').locator('.history-chip__label')).toHaveText('Website Redesign › Launch');
+    await expect(page.locator('#folder-tab-all')).toHaveAttribute('aria-selected', 'true');
+    await chipOf(page, 'm_folder').click();
+    await expect(page.locator('#folder-tab-fld_1')).toHaveAttribute('aria-selected', 'true');
+    await expect(chipOf(page, 'm_folder').locator('.history-chip__status')).toHaveText('Showing');
+  });
+
+  test(`#924 a chip for a deleted note is dimmed and aria-disabled, a click changes nothing, and focus stays (chat ${side})`, async ({ page }) => {
+    await openChips(page, side, [{ id: 'm_gone', opened: chipNote('note_gone') }]);
+    await expect(chipOf(page, 'm_gone').locator('[role="status"]')).toHaveText('No longer available');
+    const before = await chipState(page, 'm_gone');
+    // A real mouse click: Playwright's own click would wait for an aria-disabled control to be enabled.
+    await page.mouse.click(before.chip.left + before.chip.width / 2, before.chip.top + before.chip.height / 2);
+    await frames2(page);
+    const s = await chipState(page, 'm_gone');
+    const msg = `opacity ${s.opacity}, aria-disabled ${s.ariaDisabled}, disabled ${s.disabled}, view ${before.view} -> ${s.view}, focused ${s.focused}`;
+    expect(s.opacity, `dimmed: ${msg}`).toBeLessThan(1);
+    expect([s.ariaDisabled, s.disabled], msg).toEqual(['true', false]);
+    expect([s.view, s.context], `the Desk did not change: ${msg}`).toEqual([before.view, before.context]);
+    expect(s.focused, `focus is on the chip: ${msg}`).toBe(true);
+  });
+
+  test(`#924 a chip for a past date opens that day's page (chat ${side})`, async ({ page }) => {
+    await openChips(page, side, [{ id: 'm_due', opened: { view: 'due_today', date: '2026-12-07' } }]);
+    await expect(chipOf(page, 'm_due').locator('.history-chip__label')).toHaveText('Due › Monday, December 7');
+    await chipOf(page, 'm_due').click();
+    await expect(page.locator('[data-testid="due-today-title"]')).toHaveText('Due');
+    await expect(page.locator('[data-testid="due-today-empty"]')).toHaveText('Nothing is due on Monday, December 7.');
+    await expect(chipOf(page, 'm_due').locator('.history-chip__status')).toHaveText('Showing');
+  });
+}

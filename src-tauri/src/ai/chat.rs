@@ -27015,6 +27015,8 @@ mod tests_909_agent_navigation {
         /// The `tool_results` lines and the `toolCalls` count of the last `done` event (#1137).
         pub(super) done_results: Vec<String>,
         pub(super) done_calls: usize,
+        /// The `toolCalls` of the last `done` event, as sent (#924).
+        pub(super) done_tool_calls: Vec<serde_json::Value>,
     }
 
     /// The content of every `tool` message in one request body, in order.
@@ -27073,7 +27075,7 @@ mod tests_909_agent_navigation {
         let endpoint = server.url();
         let navigates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let for_stream = navigates.clone();
-        let done: Arc<Mutex<(Vec<String>, usize)>> = Arc::new(Mutex::new((Vec::new(), 0)));
+        let done: Arc<Mutex<(Vec<String>, Vec<serde_json::Value>)>> = Arc::new(Mutex::new((Vec::new(), Vec::new())));
         let for_done = done.clone();
         app.listen("ai-stream-chunk", move |event| {
             let payload: serde_json::Value = serde_json::from_str(event.payload()).expect("valid JSON");
@@ -27083,7 +27085,7 @@ mod tests_909_agent_navigation {
                     .and_then(|r| r.as_array())
                     .map(|a| a.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect())
                     .unwrap_or_default();
-                let calls = payload.get("toolCalls").and_then(|c| c.as_array()).map_or(0, |a| a.len());
+                let calls = payload.get("toolCalls").and_then(|c| c.as_array()).cloned().unwrap_or_default();
                 *for_done.lock().unwrap() = (results, calls);
             }
             if let Some(n) = payload.get("navigate").filter(|v| !v.is_null()) {
@@ -27134,7 +27136,8 @@ mod tests_909_agent_navigation {
         let requests = bodies.lock().unwrap().clone();
         let last_request = requests.last().cloned().unwrap_or_default();
         let navigates = navigates.lock().unwrap().clone();
-        let (done_results, done_calls) = done.lock().unwrap().clone();
+        let (done_results, done_tool_calls) = done.lock().unwrap().clone();
+        let done_calls = done_tool_calls.len();
         Out {
             navigates,
             pane_navigate_emits: emits.load(Ordering::SeqCst),
@@ -27142,6 +27145,7 @@ mod tests_909_agent_navigation {
             requests,
             done_results,
             done_calls,
+            done_tool_calls,
         }
     }
 
@@ -28205,5 +28209,195 @@ mod tests_922_desk_views {
         let e = check_desk_views(&json, &registered, &crate::ai::tools::SHOW_VIEW_SCREENS, &nav, crate::ai::tools::DUE_TODAY_VIEW)
             .unwrap_err();
         assert!(e.contains("rule 4: NAV_TOOLS has navigate_new_thing"), "{}", e);
+    }
+}
+
+/// #924 (Part of #799, spec home-views §42.14): the saved tool call whose view the
+/// Desk opens carries that view (`opened`), and no other call does.
+#[cfg(test)]
+mod tests_924_opened {
+    use super::tests_909_agent_navigation::{calls_body, fixture, run, run_as, seed_project, Fixture, Out};
+    use super::*;
+    use serial_test::serial;
+
+    fn seeded() -> Fixture {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        f.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, project_id, file_path, status, updated_at) VALUES ('n-1', 'N One', '', 'p-1', '', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        f
+    }
+
+    /// `(index, name, opened)` for every saved call that carries a target.
+    fn stamps(out: &Out) -> Vec<(usize, String, serde_json::Value)> {
+        out.done_tool_calls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                c.get("opened").map(|o| (i, c["name"].as_str().unwrap_or_default().to_string(), o.clone()))
+            })
+            .collect()
+    }
+
+    /// Exactly the call at `index` is stamped, with the view the stream carried.
+    fn assert_stamped(out: &Out, index: usize, name: &str) {
+        assert_eq!(out.navigates.len(), 1, "one view is streamed: {:?}", out.navigates);
+        assert_eq!(
+            stamps(out),
+            vec![(index, name.to_string(), out.navigates[0].clone())],
+            "calls: {:?}",
+            out.done_tool_calls
+        );
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn the_stamp_is_on_the_opening_call_only_among_refused_calls() {
+        let f = seeded();
+        let out = run(
+            vec![calls_body(&[
+                ("show_view", r#"{"view":"kanban"}"#),
+                ("show_view", r#"{"view":"kanban","project_id":"p-1"}"#),
+                ("navigate_trash", "{}"),
+                ("show_view", r#"{"view":"kanban","project_id":"p-2"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_eq!(out.done_tool_calls.len(), 4);
+        assert_stamped(&out, 1, "show_view");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn the_stamp_equals_the_streamed_navigate_for_every_opening_tool() {
+        let cases: &[(&str, &str)] = &[
+            ("show_view", r#"{"view":"kanban","project_id":"p-1"}"#),
+            ("show_view", r#"{"view":"project_config","project_id":"p-1"}"#),
+            ("show_due_today", r#"{"date":"2026-12-12"}"#),
+            ("navigate_home", "{}"),
+            ("navigate_all_projects", "{}"),
+            ("navigate_all_tasks", "{}"),
+            ("navigate_trash", "{}"),
+            ("navigate", r#"{"note_id":"N One"}"#),
+            ("navigate", r#"{"project_id":"p-1"}"#),
+            ("create_note", r#"{"title":"Fresh","project_id":"p-1"}"#),
+            ("create_sheet", r#"{"title":"Grid","project_id":"p-1","columns":[{"name":"A","type":"text"}]}"#),
+        ];
+        for (name, args) in cases {
+            let f = seeded();
+            let out = run(vec![calls_body(&[(name, args)])], None, &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{} {} opens a view: {:?}", name, args, out.done_results);
+            assert_stamped(&out, 0, name);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_create_note_that_replaces_a_pending_view_takes_the_stamp_in_one_batch() {
+        let f = seeded();
+        let out = run(
+            vec![calls_body(&[
+                ("show_view", r#"{"view":"kanban","project_id":"p-1"}"#),
+                ("create_note", r#"{"title":"Later","project_id":"p-1"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_stamped(&out, 1, "create_note");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_create_note_that_replaces_a_pending_view_takes_the_stamp_across_rounds() {
+        let f = seeded();
+        let out = run(
+            vec![
+                calls_body(&[("show_view", r#"{"view":"kanban","project_id":"p-1"}"#)]),
+                calls_body(&[("create_note", r#"{"title":"Later","project_id":"p-1"}"#)]),
+            ],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_eq!(out.done_tool_calls.len(), 2, "{:?}", out.done_tool_calls);
+        assert_stamped(&out, 1, "create_note");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn refused_errored_and_needs_a_project_calls_carry_no_stamp() {
+        let cases: &[(&str, &str)] = &[
+            ("show_view", r#"{"view":"kanban"}"#),
+            ("show_view", r#"{"view":"blursday","project_id":"p-1"}"#),
+            ("show_due_today", r#"{"date":"tomorrow"}"#),
+            ("navigate", "{}"),
+            ("navigate", r#"{"note_id":"nothing like this"}"#),
+        ];
+        for (name, args) in cases {
+            let f = seeded();
+            let out = run(vec![calls_body(&[(name, args)])], None, &f.db).await;
+            assert_eq!(out.done_tool_calls.len(), 1, "{} {}", name, args);
+            // A rejected view name still streams an `error` payload, which opens nothing.
+            assert!(out.navigates.iter().all(|n| n.get("error").is_some()), "{} {} must open nothing: {:?}", name, args, out.navigates);
+            assert_eq!(stamps(&out).len(), 0, "{} {}: {:?}", name, args, out.done_tool_calls);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_repeated_call_carries_no_second_stamp() {
+        let f = seeded();
+        let out = run(
+            vec![calls_body(&[
+                ("show_due_today", r#"{"date":"2026-12-12"}"#),
+                ("show_due_today", r#"{"date":"2026-12-12"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_stamped(&out, 0, "show_due_today");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_job_turns_refused_view_carries_no_stamp() {
+        let f = seeded();
+        let out = run_as(
+            vec![calls_body(&[("show_view", r#"{"view":"kanban","project_id":"p-1"}"#)])],
+            None,
+            &f.db,
+            TurnOrigin::Job,
+            None,
+        )
+        .await;
+        assert_eq!(out.navigates.len(), 0, "{:?}", out.navigates);
+        assert_eq!(stamps(&out).len(), 0, "{:?}", out.done_tool_calls);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn the_stamp_reaches_no_provider_request() {
+        let f = seeded();
+        let out = run(vec![calls_body(&[("navigate_trash", "{}")])], None, &f.db).await;
+        assert_stamped(&out, 0, "navigate_trash");
+        assert!(out.requests.iter().all(|r| !r.contains("\"opened\"")), "{:?}", out.requests);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn created_note_and_sheet_actions_carry_the_note_title() {
+        let f = seeded();
+        let conn = f.db.0.lock().unwrap();
+        let note = created_item_navigate_action(&conn, "create_note", "Created note 'N One' (id: n-1)").unwrap_or(serde_json::Value::Null);
+        assert_eq!(note["note_title"], "N One", "{}", note);
+        let sheet = created_item_navigate_action(&conn, "create_sheet", r#"{"note_id":"n-1","title":"N One"}"#).unwrap_or(serde_json::Value::Null);
+        assert_eq!(sheet["note_title"], "N One", "{}", sheet);
     }
 }
