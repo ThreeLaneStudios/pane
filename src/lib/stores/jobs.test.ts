@@ -78,6 +78,16 @@ describe('#927 the jobs store', () => {
     stop();
   });
 
+  it('treats an answer that is not a list as a failed read, so nothing downstream crashes', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    listMock.mockReset().mockResolvedValue(null);
+    const stop = jobs.subscribe(() => {});
+    await flush();
+    expect(get(jobs)).toEqual({ rows: [], loaded: false, loadFailed: true });
+    error.mockRestore();
+    stop();
+  });
+
   it('clears and stops listening after the last subscriber leaves', async () => {
     const stop = jobs.subscribe(() => {});
     await flush();
