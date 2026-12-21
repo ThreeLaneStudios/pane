@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The Desk now opens faster, with a slower fade and a brighter teal glow along its edge that settles back. The chat closes the Desk slightly faster too. (#1163)
 - A note's title, toolbar, and body now start at the same left edge in a wide Desk. (#1165)
 - Clicking a project on All Projects now opens its board; the gear on the row opens its settings, and shows when the row has keyboard focus. (#1161)
 - New Sheet in the Desk's header now has a visible outline. (#1164)
