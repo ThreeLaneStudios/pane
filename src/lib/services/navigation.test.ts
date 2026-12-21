@@ -585,3 +585,25 @@ describe('navigateTo: the launch writes the session store (#905a)', () => {
     expect(vi.mocked(api.switchSession)).not.toHaveBeenCalled();
   });
 });
+
+describe('navigateTo: the due-today date rides into the canvas context (#923)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getActiveSession).mockResolvedValue({ id: 'thread-test', project_id: 'workspace', title: '', origin: 'user', created_at: '', last_active_at: '', hidden_at: null, is_active: true });
+    vi.mocked(api.getChatMessages).mockResolvedValue([]);
+    seedProjects();
+  });
+
+  it('copies the date into context.date and leaves the project empty', async () => {
+    await navigateTo({ view: 'due_today', date: '2026-12-12' });
+    const state = get(canvasState);
+    expect(state.view).toBe('due_today');
+    expect(state.context.date).toBe('2026-12-12');
+    expect(state.context.projectId).toBeUndefined();
+  });
+
+  it('a destination with no date leaves context.date unset', async () => {
+    await navigateTo({ view: 'all_tasks' });
+    expect(get(canvasState).context.date).toBeUndefined();
+  });
+});

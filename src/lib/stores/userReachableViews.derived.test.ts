@@ -244,3 +244,34 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
   });
 });
 
+describe('#923 only an agent opens an agentOnly view: the derived scan finds none of them', () => {
+  const deskViews: { views: Array<{ view: string; agentOnly: boolean }> } = JSON.parse(
+    readFileSync(resolve(__dirname, 'deskViews.json'), 'utf-8'),
+  );
+  const agentOnly = deskViews.views.filter((v) => v.agentOnly).map((v) => v.view);
+
+  /** The agent-only views a scan found a user control for. */
+  const reachable = (views: ReadonlySet<string>) => agentOnly.filter((v) => views.has(v));
+
+  it('there is at least one agent-only view to check (a list that finds nothing must not pass)', () => {
+    expect(agentOnly).toContain('due_today');
+  });
+
+  it('the derived scan contains no agent-only view from deskViews.json', () => {
+    expect(reachable(scanResult.views)).toEqual([]);
+  });
+
+  it('INJECTION PROOF: a user control that calls navigateTo({ view: "due_today" }) is found, so the check fails', () => {
+    const files: ScanFile[] = collectSourceFiles(SRC_ROOT).map((full) => ({
+      path: relative(SRC_ROOT, full),
+      source: readFileSync(full, 'utf-8'),
+    }));
+    files.push({
+      path: 'lib/components/InjectedMenu.svelte',
+      source: "<script>function open() { navigateTo({ view: 'due_today' }); }</script>",
+    });
+    const injected = scanUserReachableViews(files);
+    expect(reachable(injected.views)).toEqual(['due_today']);
+  });
+});
+

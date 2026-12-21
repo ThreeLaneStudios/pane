@@ -270,3 +270,28 @@ describe('#909 GUARD (passes before and after, #899): agent navigation keeps the
     expect(open).toBe(SESSION.id);
   });
 });
+
+describe('#923 the due-today payload: the date rides through, and a bad one is a visible error', () => {
+  it('a due_today payload opens the view with its date, once', async () => {
+    await mount();
+    const callbacks = await startTurn();
+    (navigateTo as any).mockClear();
+    await callbacks.onDone(done({ view: 'due_today', date: '2026-12-12' }));
+    expect((navigateTo as any).mock.calls).toEqual([[{ view: 'due_today', date: '2026-12-12' }]]);
+  });
+
+  for (const [label, payload] of [
+    ['no date', { view: 'due_today' }],
+    ['a date that is not YYYY-MM-DD', { view: 'due_today', date: 'today' }],
+    ['a date that is not on the calendar', { view: 'due_today', date: '2026-02-30' }],
+  ] as const) {
+    it(`${label}: the Desk does not change, and the error is on the screen`, async () => {
+      await mount();
+      const callbacks = await startTurn();
+      (navigateTo as any).mockClear();
+      await callbacks.onDone(done(payload));
+      expect((navigateTo as any).mock.calls).toEqual([]);
+      expect(await screen.findByText('Navigation failed: due today needs a date.')).toBeTruthy();
+    });
+  }
+});
