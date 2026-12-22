@@ -6699,7 +6699,8 @@ async function expectSheetInColumn(page: Pg) {
   expect(inside(b.sheet, b.column), `the window is inside the chat column: ${note}`).toBe(true);
   expect(inside(b.scrim, b.column), `the dim is inside the chat column: ${note}`).toBe(true);
   expect(inside(b.column, b.scrim), `the dim covers the whole chat column: ${note}`).toBe(true);
-  expect(b.sheet.width, `the window is 620 wide, or the column if that is narrower: ${note}`).toBeCloseTo(Math.min(620, b.column.width), 0);
+  expect(b.sheet.width, `the window is 620 wide, or the column less 8 each side if that is narrower: ${note}`).toBeCloseTo(Math.min(620, b.column.width - 16), 0);
+  expect(Math.min(b.sheet.x - b.column.x, b.column.x + b.column.width - (b.sheet.x + b.sheet.width)), `the window keeps its gap from the column's edges: ${note}`).toBeGreaterThanOrEqual(8 - EPS925);
   expect(b.scrollWidth, `nothing is wider than the window: ${note}`).toBeLessThanOrEqual(b.clientWidth);
   expect(b.menuUnder, `the menu is under the pointer on the menu: ${note}`).toBe(true);
   const start = page.locator('[data-testid="ns-start-btn"]');

@@ -53,8 +53,8 @@
    * are all untouched by this flag.
    *
    * The window and its dim cover the chat column only (#1195), on whichever side
-   * the chat is; the Desk and the menu stay usable. 620px wide, or the column if
-   * that is narrower, and it scrolls inside the column's height. Layout is checked
+   * the chat is; the Desk and the menu stay usable. 620px wide, or the column less
+   * a small gap each side if that is narrower, and it scrolls inside the column's height. Layout is checked
    * in the real engine (`tests/e2e/c65-sidebar-overlay-visual.spec.ts`), not
    * by a Vitest DOM-pixel assertion.
    */
@@ -393,7 +393,7 @@
     top: var(--new-session-inset);
     transform: translateX(-50%);
     box-sizing: border-box;
-    width: min(var(--new-session-width), 100%);
+    width: min(var(--new-session-width), 100% - 2 * var(--new-session-gap));
     max-height: calc(100% - 2 * var(--new-session-inset));
     overflow-y: auto;
     background: var(--surface-1);
