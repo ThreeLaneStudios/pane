@@ -22332,6 +22332,29 @@ mod schedule_family_tests_3050_pr4 {
         ).expect("job row must exist")
     }
 
+    /// A pending consent request for `job_id`, as a refused call writes it.
+    fn seed_ok_request(db_state: &State<DbState>, job_id: &str) {
+        let conn = db_state.0.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act) \
+             VALUES ('conn-1184', 'Tracker', 'tracker', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            [],
+        )
+        .expect("seed connection");
+        crate::ai::mcp_consent::insert_consent_request(
+            &conn,
+            Some("run-1184"),
+            job_id,
+            "conn-1184",
+            None,
+            "save_issue",
+            "save_issue",
+            crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+        )
+        .expect("write the request")
+        .expect("the request must be written for the test to mean anything");
+    }
+
     fn seed_job(db_state: &State<DbState>, title: &str, agent_id: &str, project_id: &str) -> String {
         crate::ai::scheduler::create_job(
             &db_state.0.lock().unwrap(),
@@ -22711,6 +22734,42 @@ mod schedule_family_tests_3050_pr4 {
         ).unwrap();
         assert_eq!(status, "pending", "an OC-bound schedule_job's row must sit at 'pending' immediately after dispatch — nothing has run it yet");
         assert!(started_at.is_none(), "started_at must be NULL — no scheduler_tick has claimed this row, no loop has started");
+        teardown();
+    }
+
+    /// #1188: each `list_jobs` row says whether the job is waiting for the
+    /// user's OK, in both scopes, from the same definition as the Jobs page.
+    /// Driven through the real dispatcher.
+    #[test]
+    #[serial]
+    fn test_list_jobs_says_which_jobs_need_the_users_ok_1188() {
+        let (app, _fs_dir) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "captain", "api");
+        let project = make_project(&db, "Project Ok", "captain");
+        let waiting = seed_job(&db, "waiting", "captain", &project);
+        let quiet = seed_job(&db, "quiet", "captain", &project);
+        seed_ok_request(&db, &waiting);
+
+        let project_context = Some(serde_json::json!({ "projectId": project, "agentId": "captain" }));
+        let home_context = Some(serde_json::json!({ "agentId": "captain" }));
+        let flags = |context: &Option<serde_json::Value>, params: serde_json::Value| {
+            let out = execute_single_tool("list_jobs", &params, &db, context, &app.handle()).expect("list_jobs");
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&out).expect("rows");
+            let of = |id: &str| rows.iter().find(|r| r["id"] == id).expect("row")["needs_ok"].clone();
+            (of(&waiting), of(&quiet))
+        };
+        let yes = serde_json::json!(true);
+        let no = serde_json::json!(false);
+        assert_eq!(flags(&project_context, serde_json::json!({})), (yes.clone(), no.clone()), "project scope");
+        assert_eq!(flags(&home_context, serde_json::json!({ "scope": "all" })), (yes, no.clone()), "all scope");
+
+        db.0.lock()
+            .unwrap()
+            .execute("UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'allowed'", [])
+            .unwrap();
+        assert_eq!(flags(&project_context, serde_json::json!({})), (no.clone(), no.clone()), "answered, project scope");
+        assert_eq!(flags(&home_context, serde_json::json!({ "scope": "all" })), (no.clone(), no), "answered, all scope");
         teardown();
     }
 
