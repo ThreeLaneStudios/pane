@@ -14924,6 +14924,58 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         }
     }
 
+    /// #1184: a background helper (`spawn`) or wake-up (`wake`) job is on the
+    /// Jobs page only while it is waiting for the user's OK. An ordinary one
+    /// stays hidden, and an archived one stays hidden even while waiting.
+    #[test]
+    fn test_list_scheduled_jobs_shows_a_spawn_or_wake_only_while_it_needs_ok_1184() {
+        let conn = make_conn();
+        seed_blocked_run_553_4d(&conn, "job-once", "run-once", false);
+        for kind in ["spawn", "wake"] {
+            for suffix in ["waiting", "quiet", "archived"] {
+                let id = format!("{}-{}", kind, suffix);
+                let session = seed_job_session(&conn, "consent-agent-553", "spawn");
+                seed_job_row(&conn, &id, kind, "consent-agent-553", &session, None, "2020-01-01 00:00:00", 0);
+                if suffix != "quiet" {
+                    crate::ai::mcp_consent::insert_consent_request(
+                        &conn,
+                        None,
+                        &id,
+                        "conn-772",
+                        Some(&session),
+                        "save_issue",
+                        "save_issue",
+                        crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+                    )
+                    .unwrap()
+                    .expect("the request must be written");
+                }
+                if suffix == "archived" {
+                    conn.execute("UPDATE agent_jobs SET archived_at = datetime('now') WHERE id = ?1", params![id]).unwrap();
+                }
+            }
+        }
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db = app.state::<DbState>();
+        let listed = || -> Vec<String> {
+            let mut ids: Vec<String> =
+                list_scheduled_jobs(db.clone()).unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+            ids.sort();
+            ids
+        };
+
+        assert_eq!(listed(), ["job-once", "spawn-waiting", "wake-waiting"]);
+        let rows = list_scheduled_jobs(db.clone()).unwrap();
+        assert!(rows.iter().all(|r| r["needs_ok"] == serde_json::json!(true)), "{:?}", rows);
+
+        db.0.lock()
+            .unwrap()
+            .execute("UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'allowed'", [])
+            .unwrap();
+        assert_eq!(listed(), ["job-once"], "answered helpers leave the list");
+    }
+
     /// A done job with a request (#939): `done` with a request that has
     /// the given reason. Returns the request id.
     fn seed_done_job_with_request_939(conn: &Connection, job_id: &str, kind: &str, reason: &str) -> String {
