@@ -6481,3 +6481,26 @@ test('#926 chat on the right at 900 by 600: the New job window is inside the win
   expect(m.inside, `the New job window is inside the window: ${JSON.stringify(m)}`).toBe(true);
   expect(m.corners, `the New job window is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
 });
+
+test('#926 Settings, Appearance: the Chat side select is as wide as the Theme select, and neither cuts its longest choice', async ({ page }) => {
+  await openDeskNote(page, { width: 900, height: 600 }, {});
+  await page.locator('.nav-item[title="Settings"]').click();
+  await expect(page.locator('select[aria-label="Chat side"]')).toBeVisible();
+  const widths = await page.evaluate(() => {
+    const select = (label: string) => Array.from(document.querySelectorAll('.form-row'))
+      .find((r) => r.querySelector('.form-row-label')?.textContent === label)!.querySelector('select')!;
+    const measure = (el: HTMLSelectElement) => {
+      const width = el.getBoundingClientRect().width;
+      const before = el.style.width;
+      el.style.width = 'max-content';
+      const content = el.getBoundingClientRect().width;
+      el.style.width = before;
+      return { width, content };
+    };
+    return { theme: measure(select('Theme')), chatSide: measure(select('Chat side')) };
+  });
+  const note = JSON.stringify(widths);
+  expect(Math.abs(widths.theme.width - widths.chatSide.width), `the two selects are one width: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(widths.theme.width, `Theme holds its longest choice: ${note}`).toBeGreaterThanOrEqual(widths.theme.content - EPS925);
+  expect(widths.chatSide.width, `Chat side holds its longest choice: ${note}`).toBeGreaterThanOrEqual(widths.chatSide.content - EPS925);
+});

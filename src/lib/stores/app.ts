@@ -76,8 +76,11 @@ function createChatSide() {
   const set = (value: unknown) => {
     const side = toChatSide(value);
     store.set(side);
-    localStorage.setItem(CHAT_SIDE_KEY, side);
-    console.log('[CHAT-LAYOUT] Saved chat side:', side);
+    try {
+      localStorage.setItem(CHAT_SIDE_KEY, side);
+    } catch (e) {
+      console.warn('[CHAT-LAYOUT] Could not save chat side:', e);
+    }
   };
   return {
     subscribe: store.subscribe,

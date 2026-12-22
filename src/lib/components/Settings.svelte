@@ -2909,7 +2909,7 @@
                 <div class="form-row-label">Theme</div>
               </div>
               <div class="form-row-right">
-                <select class="select-input">
+                <select class="select-input appearance-select">
                   <option selected>Dark</option>
                   <option disabled>Light (coming soon)</option>
                 </select>
@@ -2921,7 +2921,7 @@
                 <div class="form-row-sublabel">The Desk takes the other side. The menu stays on the left.</div>
               </div>
               <div class="form-row-right">
-                <select class="select-input" aria-label="Chat side" bind:value={$chatSide}>
+                <select class="select-input appearance-select" aria-label="Chat side" bind:value={$chatSide}>
                   <option value="left">Left</option>
                   <option value="right">Right</option>
                 </select>
@@ -5178,6 +5178,11 @@
   
   .select-input:focus {
     border-color: #00E4E4;
+  }
+
+  /* #926: the Appearance card's selects are one width. */
+  .appearance-select {
+    width: var(--settings-appearance-select-width);
   }
   
   .password-wrapper {

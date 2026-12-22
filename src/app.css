@@ -106,6 +106,7 @@
   --note-pad-x: 32px;                             /* the note's side padding */
   --note-body-max-width: 720px;                   /* the body's reading cap */
   --chat-strip-width: 36px;                       /* the folded chat's strip */
+  --settings-appearance-select-width: 180px;      /* #926: Settings, Appearance; holds "Light (coming soon)" (165 measured) */
   --divider-width: 4px;                           /* the divider's hit area; the line in it is 1px */
   --divider-key-step: 16px;                       /* one arrow key on the divider */
   /* #923: the Desk's due-today view. Every number in DueTodayView.svelte is one of these. */
