@@ -86,7 +86,7 @@
    * leftover raw-cron field from a prior Edit session (not a silent
    * third edit mode — same dialog, one control conditionally swapped).
    */
-  import { onMount, onDestroy, untrack } from 'svelte';
+  import { onMount, onDestroy, tick, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { openSessionInChat } from '$lib/services/openInChat';
   import { get } from 'svelte/store';
@@ -286,7 +286,8 @@
 
   // #939: the panel follows the open chat session. When it is a listed job's
   // own session, by any route (Open session, the receipt, the bell, Back),
-  // switch to that job's tab once and mark the row. It switches when the
+  // switch to that job's tab once, bring its row into view, and play one light
+  // highlight on it (#1217). It switches when the
   // open session changes or the row first appears in the list, never on a
   // refresh, so the other tab can still be clicked afterwards. A row the
   // tabs do not show (not listed, or a deleted job while "Show deleted" is
@@ -301,14 +302,34 @@
       followDone = false;
     }
     if (followDone || !sid) return;
-    if (active.some((r) => r.session_id === sid)) {
-      followDone = true;
-      activeTab = 'active';
-    } else if (done.some((r) => r.session_id === sid)) {
-      followDone = true;
-      activeTab = 'done';
-    }
+    const onActive = active.find((r) => r.session_id === sid);
+    const row = onActive ?? done.find((r) => r.session_id === sid);
+    if (!row) return;
+    followDone = true;
+    activeTab = onActive ? 'active' : 'done';
+    arriveAt(row.id);
   });
+
+  // #1217: the row the page has just moved to. The highlight is a CSS animation
+  // and ends when the animation does; there is no timer.
+  let pageEl: HTMLElement | undefined = $state();
+  let arrivedJobId: string | null = $state(null);
+  function arriveAt(id: string) {
+    arrivedJobId = id;
+    // The row may be on the tab that is only now being shown.
+    void tick().then(() => {
+      const rows = Array.from(pageEl?.querySelectorAll<HTMLElement>('[data-job-id]') ?? []);
+      rows.find((el) => el.dataset.jobId === id)?.scrollIntoView?.({ block: 'nearest' });
+    });
+  }
+  function onRowAnimationEnd(e: AnimationEvent, id: string) {
+    if (e.target === e.currentTarget && arrivedJobId === id) arrivedJobId = null;
+  }
+  /** The user's own tab click. It drops a highlight still playing, so coming back does not play it again. */
+  function showTab(tab: 'active' | 'done') {
+    activeTab = tab;
+    arrivedJobId = null;
+  }
   const isOpenSession = (row: ScheduledJobRow) => !!openSessionId && row.session_id === openSessionId;
 
   /** §36.3.8 (Check-in's named heartbeat default, docs/spec/runtime.md:167). */
@@ -794,7 +815,7 @@
   }
 </script>
 
-<div class="jobs-page" data-testid="scheduled-panel">
+<div class="jobs-page" data-testid="scheduled-panel" bind:this={pageEl}>
   <div class="jobs-block">
   {#if loadFailed}
     <!-- #957: one fixed line, never the rejection's text. With a list already
@@ -834,10 +855,10 @@
     </div>
   {:else}
     <div class="sp-tabs">
-      <span class:on={activeTab === 'active'} onclick={() => (activeTab = 'active')} role="tab" aria-selected={activeTab === 'active'} tabindex="0" onkeydown={() => {}}>
+      <span class:on={activeTab === 'active'} onclick={() => showTab('active')} role="tab" aria-selected={activeTab === 'active'} tabindex="0" onkeydown={() => {}}>
         Active<em>{active.length}</em>
       </span>
-      <span class:on={activeTab === 'done'} onclick={() => (activeTab = 'done')} role="tab" aria-selected={activeTab === 'done'} tabindex="0" onkeydown={() => {}}>
+      <span class:on={activeTab === 'done'} onclick={() => showTab('done')} role="tab" aria-selected={activeTab === 'done'} tabindex="0" onkeydown={() => {}}>
         Done<em>{done.length}</em>
       </span>
     </div>
@@ -880,7 +901,8 @@
           {@const starting = !queued && isStarting(row)}
           <div
             class="sc"
-            class:open={isOpenSession(row)}
+            class:arrived={arrivedJobId === row.id}
+            onanimationend={(e) => onRowAnimationEnd(e, row.id)}
             aria-current={isOpenSession(row) ? 'true' : undefined}
             class:k-run={jobState === 'running'}
             class:k-miss={jobState === 'missed'}
@@ -1237,7 +1259,7 @@
 -->
 {#snippet doneRow(row: ScheduledJobRow)}
           {@const doneState = rowVisualState(row)}
-          <div class="sc done" class:open={isOpenSession(row)} aria-current={isOpenSession(row) ? 'true' : undefined} onclick={() => openRow(row)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openRow(row); }} data-testid="scheduled-row" data-job-id={row.id}>
+          <div class="sc done" class:arrived={arrivedJobId === row.id} onanimationend={(e) => onRowAnimationEnd(e, row.id)} aria-current={isOpenSession(row) ? 'true' : undefined} onclick={() => openRow(row)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openRow(row); }} data-testid="scheduled-row" data-job-id={row.id}>
             <div class="sc-main">
               <div class="sc-top">
                 <span class="sc-t">{row.title}</span>
@@ -1410,9 +1432,14 @@
   .sc.k-miss { border-left-color: var(--status-warning); }
   .sc.k-fail { border-left-color: var(--status-danger); }
   .sc.k-pause { opacity: var(--jobs-paused-opacity); }
-  /* #939: the row of the open session. A full outline and tint, so it never
-     reads as Running's left stripe. Same look as the selected preset card. */
-  .sc.open { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+  /* #1217: the row the page has just moved to fades from a light tint to its
+     own background, once. No fill or outline stays. */
+  @media (prefers-reduced-motion: no-preference) {
+    .sc.arrived { animation: jobs-row-arrive var(--jobs-row-arrive-time) ease-out; }
+  }
+  @keyframes jobs-row-arrive {
+    from { background-color: var(--jobs-row-arrive); }
+  }
 
   .sc-main {
     flex: 1 1 100%;
