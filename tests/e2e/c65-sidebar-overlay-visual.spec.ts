@@ -6522,6 +6522,9 @@ async function openLongChat(page: Pg, side: Side925, home: boolean) {
     w.clearTimeout = (id: number) => { w.__endScrolls.delete(id); clear(id); };
   });
   await openChips(page, side, olderReplies(), { home, content: PARAGRAPH });
+  // Chrome's own scroll anchoring is switched off, so only the panel can hold the place: WebKit, which
+  // the Mac app and CI run, is not counted on to do it.
+  await page.addStyleTag({ content: '.messages-area { overflow-anchor: none !important; }' });
   // The composer has the open session, so its row has its final height before the test scrolls.
   await expect(page.locator('.ss-name')).toHaveText('Chips');
   // Home was reached from a board: the Desk has left and the chat's own width glide has ended.
