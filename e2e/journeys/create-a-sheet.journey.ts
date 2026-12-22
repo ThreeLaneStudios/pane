@@ -151,7 +151,7 @@ const steps: JourneyStep[] = [
   {
     name: 'open-the-project',
     title: `Open the project.`,
-    caption: `Back on Home, open the left menu — click the menu icon or press ⌘⇧\\ — then click your project to open its board.`,
+    caption: `Back on Home, open the left menu — click the menu icon or press ⌘⇧\\ — then click your project to open its board. The menu stays open until you close it the same way.`,
     action: async (tauriPage) => {
       // `<Sidebar>`'s own "Home" nav button is mounted unconditionally
       // (outside the view-specific main/chat area), reachable from any
@@ -170,14 +170,10 @@ const steps: JourneyStep[] = [
       await tauriPage.waitForSelector('.project-name-link', 10000);
       await tauriPage.click('.project-name-link');
       await tauriPage.waitForSelector('[data-testid="kanban-board"]', 10000);
-      // Closes the overlay again once the board is open — the menu has
-      // no auto-close on navigate (`$sidebarMenuOpen` is a persisted,
-      // explicit signal, unaffected by `selectProject`'s own navigation —
-      // confirmed by direct read), so without this the next step's
-      // screenshot would show the open menu overlaying the board's left
-      // edge instead of the board itself. Same toggle, same selector,
-      // closing what it just opened — not a new control.
-      await tauriPage.click('[aria-label="Toggle sidebar menu"]');
+      // The menu stays open for this step's picture (#1217, the maintainer's
+      // ruling): it has no auto-close on navigate, and it is what tells this
+      // picture from the last step's, which ends on the same board. The next
+      // step closes it.
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('[data-testid="kanban-board"]')).toBe(true);
@@ -192,6 +188,8 @@ const steps: JourneyStep[] = [
     title: `Add a sheet.`,
     caption: `Click “New Sheet” at the top of the Desk. In a narrow window it shows as the small grid icon sheets use. Pane creates a blank sheet and opens it full size on the Desk, ready to fill in.`,
     action: async (tauriPage) => {
+      // Closes the menu the last step left open: the same toggle, not a new control.
+      await tauriPage.click('[aria-label="Toggle sidebar menu"]');
       await tauriPage.click('[title="New Sheet"]');
       // The new sheet's grid is a real, unmocked IPC round trip (`api.createSheet`
       // → `create_sheet`, then the grid's own `get_sheet_data`): waiting for the
