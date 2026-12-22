@@ -1390,8 +1390,9 @@
     flex-direction: column;
   }
 
-  /* Frame L: a row is a line in a list: name and status, then project, agent,
-     and schedule; Next and Last; the buttons. At the Desk's narrowest it wraps.
+  /* #927: every row is two tiers: name and status, then project, agent, and
+     schedule; below them Next and Last, and the buttons. At the Desk's narrowest
+     the buttons take a line of their own, on every row alike.
      The status stripes of §36.3.8 stay: teal running, amber missed, red failed;
      paused rows dim. */
   .sc {
@@ -1415,13 +1416,13 @@
   .sc.open { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
 
   .sc-main {
-    flex: 1 1 var(--jobs-row-main-min);
+    flex: 1 1 100%;
     min-width: 0;
     display: flex;
     flex-direction: column;
     gap: var(--jobs-gap-sm);
   }
-  .sc-top { display: flex; flex-wrap: wrap; align-items: center; gap: var(--jobs-gap); }
+  .sc-top { display: flex; align-items: baseline; gap: var(--jobs-gap); }
   .sc-t {
     min-width: 0;
     overflow-wrap: anywhere;
@@ -1443,6 +1444,7 @@
     border: 1px solid var(--border);
     color: var(--fg-3);
     white-space: nowrap;
+    flex: none;
   }
   .st i.g { width: var(--jobs-dot); height: var(--jobs-dot); border-radius: 50%; display: inline-block; }
   .st-run { color: var(--accent); }
@@ -1491,7 +1493,7 @@
   .sc-r {
     display: flex;
     gap: var(--jobs-row-gap);
-    flex: none;
+    flex: 1 1 var(--jobs-row-times-min);
     font-size: var(--jobs-font-meta);
     color: var(--fg-2);
     font-variant-numeric: tabular-nums;
@@ -1506,7 +1508,8 @@
     color: var(--fg-4);
     margin-bottom: var(--jobs-gap-xs);
   }
-  .sc-acts { display: flex; align-items: center; gap: var(--jobs-gap); flex: none; }
+  /* As tall as Review, so a row with "Open session" is no shorter. */
+  .sc-acts { display: flex; align-items: center; gap: var(--jobs-gap); flex: none; margin-left: auto; min-height: var(--desk-control-h); }
   .lnk { font-size: var(--jobs-font-meta); font-weight: 500; color: var(--accent); white-space: nowrap; }
   .review {
     height: var(--desk-control-h);

@@ -45,7 +45,8 @@
   --jobs-block-pad-x: var(--desk-band-pad-x);
   --jobs-row-gap: 20px;
   --jobs-row-pad-y: 16px;
-  --jobs-row-main-min: 200px;                     /* the name column's floor; narrower, a row wraps */
+  --jobs-row-main-min: 200px;                     /* the New job window's footer line: its floor before the buttons wrap */
+  --jobs-row-times-min: 260px;                    /* Next and Last's room; with less left beside them the buttons drop a line */
   --jobs-gap: 10px;
   --jobs-gap-sm: 6px;
   --jobs-gap-xs: 3px;
