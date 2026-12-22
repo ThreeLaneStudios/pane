@@ -87,6 +87,24 @@ describe('#926 the chat side is saved on this device', () => {
     chatSide.update(() => 'right');
     expect(localStorage.getItem(KEY)).toBe('right');
   });
+
+  it('a store that refuses the write is logged as a warning, and the side still changes', async () => {
+    const chatSide = await loadStore();
+    const full = new Error('QuotaExceededError');
+    vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw full;
+    });
+    expect(() => chatSide.set('right')).not.toThrow();
+    expect(get(chatSide)).toBe('right');
+    expect(console.warn).toHaveBeenCalledWith('[CHAT-LAYOUT] Could not save chat side:', full);
+  });
+
+  it('a set writes nothing to console.log', async () => {
+    const chatSide = await loadStore();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    chatSide.set('right');
+    expect(log).not.toHaveBeenCalled();
+  });
 });
 
 describe('#926 Settings, General, APPEARANCE: "Chat side"', () => {
