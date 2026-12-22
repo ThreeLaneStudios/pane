@@ -1300,6 +1300,7 @@ pub fn run() {
             // Note CRUD (§17.1)
             notes::create_note,
             notes::get_note,
+            notes::get_note_ref,
             notes::get_notes,
             notes::get_project_notes_for_kanban,
             notes::get_tasks,

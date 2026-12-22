@@ -36,9 +36,9 @@ beforeEach(() => {
   listed = PROJECTS;
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (cmd: string) => {
-    if (cmd === 'get_note') {
+    if (cmd === 'get_note_ref') {
       if (note instanceof Error) throw note.message;
-      return { meta: note, content: '' };
+      return note;
     }
     if (cmd === 'get_projects') return listed;
     if (cmd === 'list_categories') return [{ category: 'Work', color: '#3366cc' }];
@@ -118,6 +118,16 @@ describe('#924 the chip', () => {
     expect(c.onOpen.mock.calls[0][0]).toMatchObject({ note_id: 'n-1', project_id: 'p-2', project_name: 'Beta' });
   });
 
+  it('asks only get_note_ref, never the full note read, on draw and on click (#1183)', async () => {
+    const c = mount(NOTE);
+    await waitFor(() => expect(c.label()).toBe('Plan'));
+    await fireEvent.click(c.chip());
+    await waitFor(() => expect(c.onOpen).toHaveBeenCalledTimes(1));
+    const asked = invokeMock.mock.calls.map((x) => x[0]);
+    expect(asked).toContain('get_note_ref');
+    expect(asked).not.toContain('get_note');
+  });
+
   it('a deleted note is gone on first draw: dimmed, aria-disabled, not disabled, inert, focus kept', async () => {
     note = new Error('Note not found');
     const c = mount(NOTE);
@@ -159,17 +169,17 @@ describe('#924 the chip', () => {
   it('a change naming another note asks nothing', async () => {
     const c = mount(NOTE);
     await waitFor(() => expect(c.label()).toBe('Plan'));
-    const before = invokeMock.mock.calls.filter((x) => x[0] === 'get_note').length;
+    const before = invokeMock.mock.calls.filter((x) => x[0] === 'get_note_ref').length;
     changed('n-9', 'note', 'edited');
     await Promise.resolve();
-    expect(invokeMock.mock.calls.filter((x) => x[0] === 'get_note').length).toBe(before);
+    expect(invokeMock.mock.calls.filter((x) => x[0] === 'get_note_ref').length).toBe(before);
   });
 
   it('any other lookup failure stays Open and the click still tries', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     note = new Error('Failed to query note: database is locked');
     const c = mount(NOTE);
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('get_note', { noteId: 'n-1' }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('get_note_ref', { noteId: 'n-1' }));
     await fireEvent.click(c.chip());
     await waitFor(() => expect(c.onOpen).toHaveBeenCalledTimes(1));
     expect(c.status()).toBe('Open');

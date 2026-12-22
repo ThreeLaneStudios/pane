@@ -6041,10 +6041,11 @@ async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { 
       if (cmd === 'get_agents') return ((await inner(cmd, args)) as any[]).map((x) => ({ ...x, is_active: true }));
       if (cmd === 'list_categories') return [{ category: 'Work', color: '#3366cc' }];
       if (cmd === 'get_due_today_items') return [];
-      if (cmd === 'get_note' && args.noteId === 'note_gone') throw 'Note not found';
-      if (cmd === 'get_note' && args.noteId === 'note_long') {
-        const card = await inner(cmd, { noteId: 'card_1' });
-        return { ...card, meta: { ...card.meta, id: 'note_long', title: longTitle } };
+      if (cmd === 'get_note_ref') {
+        if (args.noteId === 'note_gone') throw 'Note not found';
+        const long = args.noteId === 'note_long';
+        const { meta } = (await inner('get_note', { noteId: long ? 'card_1' : args.noteId })) as any;
+        return long ? { ...meta, title: longTitle } : meta;
       }
       return inner(cmd, args);
     };

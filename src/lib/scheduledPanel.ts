@@ -14,7 +14,7 @@
  * data-level logic itself).
  *
  * §36.3.8 (Reed's PR 8 scope audit §1): the backend's `list_scheduled_jobs`
- * returns every non-spawn row unsorted beyond a stable `next_run_at` tie
+ * returns every job except ordinary spawns and wakes (#1184), unsorted beyond a stable `next_run_at` tie
  * break — tab membership (a pure `status` concern) and sort are THIS
  * module's job, not the backend's.
  */
@@ -22,9 +22,8 @@
 export interface ScheduledJobRow {
   id: string;
   title: string;
-  /** 'once' | 'recurring' | 'heartbeat' (never 'spawn' or 'wake' — the
-   *  backend query already excludes both; Matt's ruling, #3050 PR 8
-   *  follow-up — wake rows are chaining plumbing, not user-facing). */
+  /** 'once' | 'recurring' | 'heartbeat' | 'reminder', and 'spawn' or 'wake'
+   *  only while that job waits for the user's OK (#1184). */
   kind: string;
   agent: string;
   project: string;
@@ -63,6 +62,12 @@ export interface ScheduledJobRow {
 /** §36.3.8: "Two tabs, driven by `status`." */
 export const ACTIVE_STATUSES = ['pending', 'running', 'sent', 'paused'] as const;
 export const DONE_STATUSES = ['done', 'failed', 'stopped', 'cancelled'] as const;
+
+/** #1184 (Matt's #553 ruling): a background helper or wake-up job has no
+ *  "Run now", as it has no "Run job again" (`RUN_ONCE_MORE_KINDS`). */
+export function canRunNow(row: ScheduledJobRow): boolean {
+  return row.kind !== 'spawn' && row.kind !== 'wake';
+}
 
 export function isActiveStatus(status: string): boolean {
   return (ACTIVE_STATUSES as readonly string[]).includes(status);

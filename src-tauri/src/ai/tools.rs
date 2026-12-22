@@ -11695,12 +11695,14 @@ fn execute_list_jobs(params: &serde_json::Value, db: &DbState, context: &Option<
 
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
+    // #1188: the Jobs page's own "waiting for your OK" test, never a second one.
+    let needs_ok = crate::ai::scheduler::needs_ok_sql("j.id");
     let rows_result = if scope == "all" {
-        conn.prepare(
-            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count \
+        conn.prepare(&format!(
+            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count, {needs_ok} \
              FROM agent_jobs j JOIN ai_agents a ON a.id = j.agent_id \
-             ORDER BY j.next_run_at",
-        )
+             ORDER BY j.next_run_at"
+        ))
         .and_then(|mut stmt| {
             stmt.query_map([], list_jobs_row_mapper)?.collect::<Result<Vec<_>, _>>()
         })
@@ -11708,12 +11710,12 @@ fn execute_list_jobs(params: &serde_json::Value, db: &DbState, context: &Option<
         let target_project_id_raw = session_project_id.unwrap_or("workspace");
         let target_project_id =
             resolve_project_id(&conn, target_project_id_raw).unwrap_or_else(|_| target_project_id_raw.to_string());
-        conn.prepare(
-            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count \
+        conn.prepare(&format!(
+            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count, {needs_ok} \
              FROM agent_jobs j JOIN ai_agents a ON a.id = j.agent_id \
              WHERE j.project_id = ?1 \
-             ORDER BY j.next_run_at",
-        )
+             ORDER BY j.next_run_at"
+        ))
         .and_then(|mut stmt| {
             stmt.query_map(params![target_project_id], list_jobs_row_mapper)?.collect::<Result<Vec<_>, _>>()
         })
@@ -11732,6 +11734,7 @@ fn list_jobs_row_mapper(row: &rusqlite::Row) -> rusqlite::Result<serde_json::Val
         "next_run_at": row.get::<_, Option<String>>(4)?,
         "status": row.get::<_, String>(5)?,
         "missed_count": row.get::<_, i64>(6)?,
+        "needs_ok": row.get::<_, bool>(7)?,
     }))
 }
 
@@ -13609,19 +13612,6 @@ mod update_job_tests_3134_c26 {
     }
 }
 
-/// Dispatch tool calls to individual executors
-///
-/// #3059: generic over `R: tauri::Runtime` (same pattern/rationale as
-/// `stream_openrouter`/`stream_anthropic`/`stream_ollama` and
-/// `emit_entity_change_for_tool` above) — required so `run_agent_loop<R>`'s
-/// tool-execution call sites compile for `R = MockRuntime` in tests, not
-/// just `R = Wry` in production. Cascades mechanically into the two
-/// concrete helpers this function calls with `app` (`execute_set_status`
-/// above, and transitively `notes::update_note_internal` /
-/// `notifications::check_due_dates_for_task` / `emit_due_notification` /
-/// `process_notification`) — same one-type-parameter, zero-call-site-change
-/// substitution at each step; every existing concrete call site still infers
-/// `R = Wry` with no edits.
 /// #927: after the agent's own cancel, pause, or resume succeeds, the Jobs page and the menu count
 /// read again. A refused call changes nothing and says nothing.
 fn with_job_changed<R: tauri::Runtime>(
@@ -13646,6 +13636,19 @@ fn with_job_changed<R: tauri::Runtime>(
     result
 }
 
+/// Dispatch tool calls to individual executors
+///
+/// #3059: generic over `R: tauri::Runtime` (same pattern/rationale as
+/// `stream_openrouter`/`stream_anthropic`/`stream_ollama` and
+/// `emit_entity_change_for_tool` above) — required so `run_agent_loop<R>`'s
+/// tool-execution call sites compile for `R = MockRuntime` in tests, not
+/// just `R = Wry` in production. Cascades mechanically into the two
+/// concrete helpers this function calls with `app` (`execute_set_status`
+/// above, and transitively `notes::update_note_internal` /
+/// `notifications::check_due_dates_for_task` / `emit_due_notification` /
+/// `process_notification`) — same one-type-parameter, zero-call-site-change
+/// substitution at each step; every existing concrete call site still infers
+/// `R = Wry` with no edits.
 pub(crate) fn execute_single_tool<R: tauri::Runtime>(
     name: &str,
     params: &serde_json::Value,
@@ -22332,6 +22335,29 @@ mod schedule_family_tests_3050_pr4 {
         ).expect("job row must exist")
     }
 
+    /// A pending consent request for `job_id`, as a refused call writes it.
+    fn seed_ok_request(db_state: &State<DbState>, job_id: &str) {
+        let conn = db_state.0.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act) \
+             VALUES ('conn-1184', 'Tracker', 'tracker', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            [],
+        )
+        .expect("seed connection");
+        crate::ai::mcp_consent::insert_consent_request(
+            &conn,
+            Some("run-1184"),
+            job_id,
+            "conn-1184",
+            None,
+            "save_issue",
+            "save_issue",
+            crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+        )
+        .expect("write the request")
+        .expect("the request must be written for the test to mean anything");
+    }
+
     fn seed_job(db_state: &State<DbState>, title: &str, agent_id: &str, project_id: &str) -> String {
         crate::ai::scheduler::create_job(
             &db_state.0.lock().unwrap(),
@@ -22711,6 +22737,102 @@ mod schedule_family_tests_3050_pr4 {
         ).unwrap();
         assert_eq!(status, "pending", "an OC-bound schedule_job's row must sit at 'pending' immediately after dispatch — nothing has run it yet");
         assert!(started_at.is_none(), "started_at must be NULL — no scheduler_tick has claimed this row, no loop has started");
+        teardown();
+    }
+
+    /// #1188: each `list_jobs` row says whether the job is waiting for the
+    /// user's OK, in both scopes, from the same definition as the Jobs page.
+    /// Driven through the real dispatcher.
+    #[test]
+    #[serial]
+    fn test_list_jobs_says_which_jobs_need_the_users_ok_1188() {
+        let (app, _fs_dir) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "captain", "api");
+        let project = make_project(&db, "Project Ok", "captain");
+        let waiting = seed_job(&db, "waiting", "captain", &project);
+        let quiet = seed_job(&db, "quiet", "captain", &project);
+        seed_ok_request(&db, &waiting);
+
+        let project_context = Some(serde_json::json!({ "projectId": project, "agentId": "captain" }));
+        let home_context = Some(serde_json::json!({ "agentId": "captain" }));
+        let flags = |context: &Option<serde_json::Value>, params: serde_json::Value| {
+            let out = execute_single_tool("list_jobs", &params, &db, context, &app.handle()).expect("list_jobs");
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&out).expect("rows");
+            let of = |id: &str| rows.iter().find(|r| r["id"] == id).expect("row")["needs_ok"].clone();
+            (of(&waiting), of(&quiet))
+        };
+        let yes = serde_json::json!(true);
+        let no = serde_json::json!(false);
+        assert_eq!(flags(&project_context, serde_json::json!({})), (yes.clone(), no.clone()), "project scope");
+        assert_eq!(flags(&home_context, serde_json::json!({ "scope": "all" })), (yes, no.clone()), "all scope");
+
+        db.0.lock()
+            .unwrap()
+            .execute("UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'allowed'", [])
+            .unwrap();
+        assert_eq!(flags(&project_context, serde_json::json!({})), (no.clone(), no.clone()), "answered, project scope");
+        assert_eq!(flags(&home_context, serde_json::json!({ "scope": "all" })), (no.clone(), no), "answered, all scope");
+        teardown();
+    }
+
+    /// #1184 puts waiting `spawn` and `wake` rows on the Jobs page, so the
+    /// row's controls are tried on them through the same commands the page
+    /// calls: Review (`switch_session`), Pause, resume, Delete on an active
+    /// row, and Delete on a finished one. None of them may error.
+    #[test]
+    #[serial]
+    fn test_jobs_page_controls_work_on_a_waiting_spawn_and_wake_row_1184() {
+        let (app, _fs_dir) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "captain", "api");
+        for kind in ["spawn", "wake"] {
+            let job_id = crate::ai::scheduler::create_job(
+                &db.0.lock().unwrap(),
+                crate::ai::scheduler::NewJobParams {
+                    kind,
+                    title: "helper",
+                    brief: "brief",
+                    agent_id: "captain",
+                    project_id: "workspace",
+                    cron: None,
+                    run_at: None,
+                    next_run_at: "2999-01-01 09:00:00",
+                    origin_session_id: None,
+                    origin_message_id: None,
+                    parent_job_id: None,
+                    root_job_id: None,
+                    chain_depth: 0,
+                    wake_origin: false,
+                },
+            )
+            .expect("seed job");
+            seed_ok_request(&db, &job_id);
+            let session_id: String = db
+                .0
+                .lock()
+                .unwrap()
+                .query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", [&job_id], |r| r.get(0))
+                .unwrap();
+
+            crate::ai::chat::switch_session(session_id, db.clone()).unwrap_or_else(|e| panic!("{kind} Review: {e}"));
+            crate::ai::tools::pause_job_command(job_id.clone(), db.clone()).unwrap_or_else(|e| panic!("{kind} Pause: {e}"));
+            assert_eq!(job_status(&db, &job_id), "paused");
+            crate::ai::tools::resume_job_command(job_id.clone(), db.clone()).unwrap_or_else(|e| panic!("{kind} Resume: {e}"));
+            crate::ai::tools::cancel_job_command(job_id.clone(), db.clone()).unwrap_or_else(|e| panic!("{kind} Delete: {e}"));
+            assert_eq!(job_status(&db, &job_id), "cancelled");
+
+            db.0.lock().unwrap().execute("UPDATE agent_jobs SET status = 'done' WHERE id = ?1", [&job_id]).unwrap();
+            crate::ai::tools::delete_archived_job_command(job_id.clone(), db.clone())
+                .unwrap_or_else(|e| panic!("{kind} Delete on a finished row: {e}"));
+            let left: i64 = db
+                .0
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM agent_jobs WHERE id = ?1", [&job_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "{kind}");
+        }
         teardown();
     }
 

@@ -28370,6 +28370,25 @@ mod tests_924_opened {
         assert_stamped(&out, 1, "create_note");
     }
 
+    /// #1185 (Matt, Dec 21): a created note or sheet replaces a pending view, so
+    /// the Desk shows the new item (spec home-views §42.7).
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_create_sheet_that_replaces_a_pending_view_takes_the_stamp_in_one_batch_1185() {
+        let f = seeded();
+        let out = run(
+            vec![calls_body(&[
+                ("show_view", r#"{"view":"kanban","project_id":"p-1"}"#),
+                ("create_sheet", r#"{"title":"Later","project_id":"p-1","columns":[{"name":"A","type":"text"}]}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_stamped(&out, 1, "create_sheet");
+        assert!(out.navigates[0].get("note_id").is_some(), "the Desk opens the new sheet: {:?}", out.navigates);
+    }
+
     #[tokio::test]
     #[serial(pane_test_root)]
     async fn refused_errored_and_needs_a_project_calls_carry_no_stamp() {

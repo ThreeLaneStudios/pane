@@ -275,3 +275,26 @@ describe('ScheduledPanel: a finished one-time job waiting on the user (#939)', (
     await waitFor(() => expect(tabLabels(container)).toEqual(['Active0', 'Done1']));
   });
 });
+
+/// #1184: a background helper or wake-up job is listed only while it waits for the user's OK. It
+/// reads "Needs your OK" with Review, and has no Run now (there is nothing to run again).
+describe('ScheduledPanel: a waiting helper or wake-up job (#1184)', () => {
+  for (const kind of ['spawn', 'wake']) {
+    it(`a ${kind} row shows "Needs your OK" and Review, and no Run now`, async () => {
+      listScheduledJobsMock.mockResolvedValue([row({ kind, status: 'running' }), row({ id: 'job-2', kind, session_id: 'session-2' })]);
+      const { container } = render(ScheduledPanel, {});
+      await waitFor(() => expect(container.querySelectorAll('.sc:not(.done)')).toHaveLength(2));
+      const pending = container.querySelector('[data-job-id="job-2"]') as HTMLElement;
+      expect(pending.querySelector('.st')?.textContent?.trim()).toBe('Needs your OK');
+      expect(pending.querySelector('button.review')).not.toBeNull();
+      expect(container.querySelectorAll('[title="Run now"]')).toHaveLength(0);
+      expect(pending.querySelector('[data-testid="pause-resume-btn"]')).not.toBeNull();
+      expect(pending.querySelector('[data-testid="delete-btn"]')).not.toBeNull();
+    });
+  }
+
+  it('an ordinary job waiting for the OK keeps Run now', async () => {
+    const { container } = render(ScheduledPanel, {});
+    await waitFor(() => expect(container.querySelector('[title="Run now"]')).not.toBeNull());
+  });
+});

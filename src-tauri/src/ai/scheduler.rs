@@ -4925,15 +4925,15 @@ pub(crate) fn create_wake_job(
 }
 
 /// #553 build PR 4d (§41.9): the SQL for "a consent request for this job is
-/// pending", one definition for the two reads that show it (the Jobs
-/// panel's pill, `list_scheduled_jobs`, and the receipt in the chat where
-/// the job was created, `get_job_status`). `job_id_expr` is the job's id
+/// pending", one definition for every read that shows it (the Jobs page,
+/// `list_scheduled_jobs`, the receipt in the chat where the job was created,
+/// `get_job_status`, and the agent's `list_jobs`, #1188). `job_id_expr` is the job's id
 /// column as that query spells it, qualified by its table or alias (an
 /// unqualified `id` would bind to the request's own `id`). Any pending request for the job counts,
 /// from any run; Allow, Not now, and a supersede each close one, so the
 /// state clears when the user answers (Matt's rulings 3 and 9). A literal
 /// column name only, never user input.
-fn needs_ok_sql(job_id_expr: &str) -> String {
+pub(crate) fn needs_ok_sql(job_id_expr: &str) -> String {
     format!(
         "EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.job_id = {} AND cr.resolved_at IS NULL)",
         job_id_expr
@@ -5185,8 +5185,8 @@ pub fn get_wake_brief_rows(thread_id: String, db: State<DbState>) -> Result<Vec<
     })
 }
 
-/// §36.3.8 (#3050 PR 8): the Home Scheduled panel's one query — every job
-/// except spawns, across every project, for a Svelte component to
+/// §36.3.8 (#3050 PR 8): the Jobs page's one query — every job except
+/// ordinary spawns and wakes, across every project, for a Svelte component to
 /// `invoke()` directly. Deliberately NOT a reuse of `list_jobs`
 /// (`ai::tools::execute_list_jobs`): that query is dispatched through
 /// `execute_single_tool`'s AI tool-calling match (session-context-scoped,
@@ -5196,15 +5196,18 @@ pub fn get_wake_brief_rows(thread_id: String, db: State<DbState>) -> Result<Vec<
 /// precedent: a bare `#[tauri::command]`, no tool-call machinery, no
 /// session context (Reed's PR 8 scope audit §3).
 ///
-/// `WHERE kind NOT IN ('spawn', 'wake')` is the ONLY filter (Matt's ruling,
+/// `kind NOT IN ('spawn', 'wake')` is the ONLY kind filter, with one exception
+/// (#1184, Matt's ruling of 2026-12-21): a spawn or wake row IS listed while it
+/// is waiting for the user's OK (`needs_ok_sql`), so the bell and the Jobs count
+/// agree; it leaves the list once answered. The rest of the old ruling (Matt,
 /// #3050 PR 8 follow-up — recorded so it isn't relitigated): "wake rows
 /// are plumbing — the user sees the spawn chip and the captain's reaction
 /// in chat; a 'wake' row in the panel means nothing to them. 'Every job
 /// except spawns' was written before `wake` existed as a kind." Originally
 /// `WHERE kind != 'spawn'` only (Reed's scope audit §3a raised the `wake`
 /// question; the task text at the time said "except spawns" literally,
-/// read as excluding only spawns) — superseded by this ruling. Still the
-/// ONLY kind filter in the codebase: `ai/tools.rs`'s `execute_list_jobs`
+/// read as excluding only spawns) — superseded by this ruling.
+/// This is the only kind filter in the codebase: `ai/tools.rs`'s `execute_list_jobs`
 /// (the `list_jobs` AI tool) has no kind filter at all (Reed's audit §2
 /// confirmed this directly), so there's no second, differently-worded
 /// exclusion predicate to drift against.
@@ -5218,7 +5221,7 @@ pub fn get_wake_brief_rows(thread_id: String, db: State<DbState>) -> Result<Vec<
 /// Sorting/tab partition (failed+missed first, then next run, paused last;
 /// Active vs. Done by `status`) is a pure frontend concern
 /// (`scheduledPanel.ts`'s `partitionAndSortScheduledJobs`) — this query
-/// returns every non-spawn row, unsorted beyond a stable `next_run_at` tie
+/// returns those rows, unsorted beyond a stable `next_run_at` tie
 /// break, per Reed's scope audit §1 ("this can be a pure frontend unit
 /// test on the partition function").
 #[tauri::command]
@@ -5297,11 +5300,12 @@ fn read_scheduled_jobs(conn: &rusqlite::Connection) -> Result<Vec<serde_json::Va
                  FROM agent_jobs j \
                  JOIN ai_agents a ON a.id = j.agent_id \
                  LEFT JOIN projects p ON p.id = j.project_id \
-                 WHERE j.kind NOT IN ('spawn', 'wake') AND j.archived_at IS NULL \
+                 WHERE (j.kind NOT IN ('spawn', 'wake') OR {}) AND j.archived_at IS NULL \
                  ORDER BY j.next_run_at",
                 needs_ok_sql("j.id"),
                 RUNNING_JOBS_COUNT_SQL,
-                waiting_on_you_sql("j.id", "j.status")
+                waiting_on_you_sql("j.id", "j.status"),
+                needs_ok_sql("j.id")
             ),
         )?;
     // #834 (§36.3.8): `queued` is a due job waiting while the limit is
@@ -14922,6 +14926,58 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             db.0.lock().unwrap().execute(close_sql, params![request_id]).unwrap();
             assert_eq!(needs_ok("job-needs-ok"), (no.clone(), no.clone()), "{} clears it", label);
         }
+    }
+
+    /// #1184: a background helper (`spawn`) or wake-up (`wake`) job is on the
+    /// Jobs page only while it is waiting for the user's OK. An ordinary one
+    /// stays hidden, and an archived one stays hidden even while waiting.
+    #[test]
+    fn test_list_scheduled_jobs_shows_a_spawn_or_wake_only_while_it_needs_ok_1184() {
+        let conn = make_conn();
+        seed_blocked_run_553_4d(&conn, "job-once", "run-once", false);
+        for kind in ["spawn", "wake"] {
+            for suffix in ["waiting", "quiet", "archived"] {
+                let id = format!("{}-{}", kind, suffix);
+                let session = seed_job_session(&conn, "consent-agent-553", "spawn");
+                seed_job_row(&conn, &id, kind, "consent-agent-553", &session, None, "2020-01-01 00:00:00", 0);
+                if suffix != "quiet" {
+                    crate::ai::mcp_consent::insert_consent_request(
+                        &conn,
+                        None,
+                        &id,
+                        "conn-772",
+                        Some(&session),
+                        "save_issue",
+                        "save_issue",
+                        crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF,
+                    )
+                    .unwrap()
+                    .expect("the request must be written");
+                }
+                if suffix == "archived" {
+                    conn.execute("UPDATE agent_jobs SET archived_at = datetime('now') WHERE id = ?1", params![id]).unwrap();
+                }
+            }
+        }
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db = app.state::<DbState>();
+        let listed = || -> Vec<String> {
+            let mut ids: Vec<String> =
+                list_scheduled_jobs(db.clone()).unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+            ids.sort();
+            ids
+        };
+
+        assert_eq!(listed(), ["job-once", "spawn-waiting", "wake-waiting"]);
+        let rows = list_scheduled_jobs(db.clone()).unwrap();
+        assert!(rows.iter().all(|r| r["needs_ok"] == serde_json::json!(true)), "{:?}", rows);
+
+        db.0.lock()
+            .unwrap()
+            .execute("UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'allowed'", [])
+            .unwrap();
+        assert_eq!(listed(), ["job-once"], "answered helpers leave the list");
     }
 
     /// A done job with a request (#939): `done` with a request that has

@@ -26,7 +26,7 @@ export interface ChipTarget {
   saved: OpenedPayload;
 }
 
-/** The fields of a note (`get_note`'s `meta`) a chip reads. */
+/** The fields of a note (`get_note_ref`) a chip reads. */
 export interface ChipNote {
   title?: string;
   project_id?: string;
@@ -196,7 +196,7 @@ export function chipNavigation(target: ChipTarget, projects: Project[], note: Ch
 
 // === The note and category reads, shared by every chip ===
 
-/** What `get_note` says when the note's row is gone (`get_note_meta`, pinned by a test). */
+/** What `get_note_ref` says when the note's row is gone, the same words as `get_note_meta` (pinned by a test). */
 export const NOTE_NOT_FOUND = 'Note not found';
 
 export type NoteLookup = { state: 'found'; note: ChipNote } | { state: 'gone' } | { state: 'unknown' };
@@ -220,8 +220,8 @@ export function forgetOnDataChange(): void {
 
 async function readNote(noteId: string): Promise<NoteLookup> {
   try {
-    const { meta } = (await api.getNoteRaw(noteId)) as { meta: ChipNote };
-    return meta.deleted_at ? { state: 'gone' } : { state: 'found', note: meta };
+    const note: ChipNote = await api.getNoteRef(noteId);
+    return note.deleted_at ? { state: 'gone' } : { state: 'found', note };
   } catch (e) {
     if ((e instanceof Error ? e.message : String(e)) === NOTE_NOT_FOUND) return { state: 'gone' };
     console.warn('[HISTORY-CHIP] Could not check the note:', noteId, e);
