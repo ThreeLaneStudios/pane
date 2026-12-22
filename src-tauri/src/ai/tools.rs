@@ -13612,19 +13612,6 @@ mod update_job_tests_3134_c26 {
     }
 }
 
-/// Dispatch tool calls to individual executors
-///
-/// #3059: generic over `R: tauri::Runtime` (same pattern/rationale as
-/// `stream_openrouter`/`stream_anthropic`/`stream_ollama` and
-/// `emit_entity_change_for_tool` above) — required so `run_agent_loop<R>`'s
-/// tool-execution call sites compile for `R = MockRuntime` in tests, not
-/// just `R = Wry` in production. Cascades mechanically into the two
-/// concrete helpers this function calls with `app` (`execute_set_status`
-/// above, and transitively `notes::update_note_internal` /
-/// `notifications::check_due_dates_for_task` / `emit_due_notification` /
-/// `process_notification`) — same one-type-parameter, zero-call-site-change
-/// substitution at each step; every existing concrete call site still infers
-/// `R = Wry` with no edits.
 /// #927: after the agent's own cancel, pause, or resume succeeds, the Jobs page and the menu count
 /// read again. A refused call changes nothing and says nothing.
 fn with_job_changed<R: tauri::Runtime>(
@@ -13649,6 +13636,19 @@ fn with_job_changed<R: tauri::Runtime>(
     result
 }
 
+/// Dispatch tool calls to individual executors
+///
+/// #3059: generic over `R: tauri::Runtime` (same pattern/rationale as
+/// `stream_openrouter`/`stream_anthropic`/`stream_ollama` and
+/// `emit_entity_change_for_tool` above) — required so `run_agent_loop<R>`'s
+/// tool-execution call sites compile for `R = MockRuntime` in tests, not
+/// just `R = Wry` in production. Cascades mechanically into the two
+/// concrete helpers this function calls with `app` (`execute_set_status`
+/// above, and transitively `notes::update_note_internal` /
+/// `notifications::check_due_dates_for_task` / `emit_due_notification` /
+/// `process_notification`) — same one-type-parameter, zero-call-site-change
+/// substitution at each step; every existing concrete call site still infers
+/// `R = Wry` with no edits.
 pub(crate) fn execute_single_tool<R: tauri::Runtime>(
     name: &str,
     params: &serde_json::Value,
