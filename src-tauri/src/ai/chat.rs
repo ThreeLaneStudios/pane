@@ -2159,7 +2159,7 @@ pub(crate) fn created_item_navigate_action(
     };
     eprintln!("[AI-STREAM] Auto-navigate to created {}: {}", tool_name, note_id);
     let nav_ctx = conn.query_row(
-        "SELECT COALESCE(n.project_id, ''), COALESCE(p.name, ''), n.folder_id, COALESCE(f.name, '') \
+        "SELECT COALESCE(n.project_id, ''), COALESCE(p.name, ''), n.folder_id, COALESCE(f.name, ''), n.title \
          FROM notes n LEFT JOIN projects p ON p.id = n.project_id \
          LEFT JOIN projects f ON f.id = n.folder_id \
          WHERE n.id = ?1",
@@ -2170,12 +2170,14 @@ pub(crate) fn created_item_navigate_action(
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         },
     );
     Some(match nav_ctx {
-        Ok((pid, pname, fid, fname)) => serde_json::json!({
+        Ok((pid, pname, fid, fname, title)) => serde_json::json!({
             "note_id": note_id,
+            "note_title": title,
             "project_id": pid,
             "project_name": pname,
             "folder_id": fid,
@@ -2240,6 +2242,27 @@ pub(crate) fn show_view_pending_reply(
 /// shorter results list; every call that ran left exactly one result.
 pub(crate) fn concluded_calls<T: Clone>(calls: &[T], results_len: usize) -> Vec<T> {
     calls[..results_len.min(calls.len())].to_vec()
+}
+
+/// #924 (spec home-views §42.14): puts `opened`, the view the Desk opens for
+/// this reply, on the saved call at `index`, and takes it off every other one,
+/// so a reply holds at most one. An `error` action opens nothing and is never
+/// put on a call. Only the saved calls are touched, never what a provider is sent.
+fn stamp_opened_call(calls: &mut [serde_json::Value], index: usize, action: &serde_json::Value) {
+    if action.get("error").is_some() {
+        return;
+    }
+    for call in calls.iter_mut() {
+        if let Some(fields) = call.as_object_mut() {
+            fields.remove("opened");
+        }
+    }
+    match calls.get_mut(index).and_then(|c| c.as_object_mut()) {
+        Some(fields) => {
+            fields.insert("opened".to_string(), action.clone());
+        }
+        None => eprintln!("[AI-STREAM] No saved call at {} to hold the opened view", index),
+    }
 }
 
 /// Finds the note a `navigate` call names: a UUID (dashed or plain hex), an
@@ -4720,7 +4743,7 @@ mod auto_continue_tests_3050_pr3 {
     /// Mutation check (actually run, not claimed — this is the exact gap
     /// Reed's audit named): disabling ONLY the inner per-call check
     /// (`if cancel.load(Ordering::Relaxed) { ... break; }` inside the
-    /// `for (_tool_call_idx, tool_call) in tool_calls.iter().enumerate()`
+    /// `for (tool_call_idx, tool_call) in tool_calls.iter().enumerate()`
     /// loop — mutated to `if false && cancel.load(Ordering::Relaxed)`),
     /// leaving the outer top-of-loop check at the top of `loop { .. }`
     /// untouched, turns this red:
@@ -12419,7 +12442,10 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                     // (the old `tool_call_idx > 0` exemption is removed
                     // below); `enumerate()` kept only so a future need for
                     // positional logging doesn't require re-adding it.
-                    for (_tool_call_idx, tool_call) in tool_calls.iter().enumerate() {
+                    // #924: the call of this batch whose view is the pending one.
+                    let mut opened_at: Option<usize> = None;
+
+                    for (tool_call_idx, tool_call) in tool_calls.iter().enumerate() {
                         eprintln!(
                             "[AI-STREAM] Executing: {} with params: {:?}",
                             tool_call.name, tool_call.params
@@ -13063,6 +13089,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                                 tool_results_for_provider.push(decision.reply);
                                                 if decision.action.is_some() {
                                                     navigate_action = decision.action;
+                                                    opened_at = Some(tool_call_idx);
                                                 }
                                             }
                                         }
@@ -13103,6 +13130,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                     tool_results_for_provider.push(decision.reply);
                                     if decision.action.is_some() {
                                         navigate_action = decision.action;
+                                        opened_at = Some(tool_call_idx);
                                     }
                                 }
                             }
@@ -13132,6 +13160,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             let (sets, reply, log) = decide_page_tool(navigate_action.as_ref(), view, label);
                             if sets {
                                 navigate_action = Some(serde_json::json!({ "view": view }));
+                                opened_at = Some(tool_call_idx);
                             }
                             tool_results_log.push(log);
                             tool_results_for_provider.push(reply);
@@ -13224,6 +13253,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
 
                                     if let Ok(ctx) = nav_context {
                                         navigate_action = Some(ctx);
+                                        opened_at = Some(tool_call_idx);
                                         let title = navigate_action
                                             .as_ref()
                                             .and_then(|n| n.get("note_title"))
@@ -13277,6 +13307,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                             &pid,
                                             &project_name,
                                         ));
+                                        opened_at = Some(tool_call_idx);
                                         tool_results_log
                                             .push(format!("✅ Navigating to {}", project_name));
                                         tool_results_for_provider
@@ -13510,6 +13541,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                             created_item_navigate_action(&conn_guard2, &tool_call.name, &msg)
                                         {
                                             navigate_action = Some(action);
+                                            opened_at = Some(tool_call_idx);
                                         }
                                     }
                                     // #2972 stage 1 (§34.7): unconditional, entity-identified
@@ -13597,6 +13629,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         created_item_navigate_action(&conn_guard2, &tool_call.name, &msg)
                                     {
                                         navigate_action = Some(action);
+                                        opened_at = Some(tool_call_idx);
                                     }
                                 }
                                 // For read_project_memory: compose a conversational response if model didn't
@@ -13691,8 +13724,13 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         super::canonical_format::tool_calls_to_canonical(&tool_calls);
 
                     // Accumulate tool calls and results for final done event
+                    let batch_start = all_tool_calls.len();
                     if let serde_json::Value::Array(ref arr) = tool_calls_value {
                         all_tool_calls.extend(arr.clone());
+                    }
+                    // #924: the saved call whose view the done event carries.
+                    if let (Some(index), Some(action)) = (opened_at, &navigate_action) {
+                        stamp_opened_call(&mut all_tool_calls, batch_start + index, action);
                     }
                     all_tool_results.extend(tool_results_log.clone());
                     // #3161 PR 1 — the one extend site, same shape as
@@ -27015,6 +27053,8 @@ mod tests_909_agent_navigation {
         /// The `tool_results` lines and the `toolCalls` count of the last `done` event (#1137).
         pub(super) done_results: Vec<String>,
         pub(super) done_calls: usize,
+        /// The `toolCalls` of the last `done` event, as sent (#924).
+        pub(super) done_tool_calls: Vec<serde_json::Value>,
     }
 
     /// The content of every `tool` message in one request body, in order.
@@ -27073,7 +27113,7 @@ mod tests_909_agent_navigation {
         let endpoint = server.url();
         let navigates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let for_stream = navigates.clone();
-        let done: Arc<Mutex<(Vec<String>, usize)>> = Arc::new(Mutex::new((Vec::new(), 0)));
+        let done: Arc<Mutex<(Vec<String>, Vec<serde_json::Value>)>> = Arc::new(Mutex::new((Vec::new(), Vec::new())));
         let for_done = done.clone();
         app.listen("ai-stream-chunk", move |event| {
             let payload: serde_json::Value = serde_json::from_str(event.payload()).expect("valid JSON");
@@ -27083,7 +27123,7 @@ mod tests_909_agent_navigation {
                     .and_then(|r| r.as_array())
                     .map(|a| a.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect())
                     .unwrap_or_default();
-                let calls = payload.get("toolCalls").and_then(|c| c.as_array()).map_or(0, |a| a.len());
+                let calls = payload.get("toolCalls").and_then(|c| c.as_array()).cloned().unwrap_or_default();
                 *for_done.lock().unwrap() = (results, calls);
             }
             if let Some(n) = payload.get("navigate").filter(|v| !v.is_null()) {
@@ -27134,7 +27174,8 @@ mod tests_909_agent_navigation {
         let requests = bodies.lock().unwrap().clone();
         let last_request = requests.last().cloned().unwrap_or_default();
         let navigates = navigates.lock().unwrap().clone();
-        let (done_results, done_calls) = done.lock().unwrap().clone();
+        let (done_results, done_tool_calls) = done.lock().unwrap().clone();
+        let done_calls = done_tool_calls.len();
         Out {
             navigates,
             pane_navigate_emits: emits.load(Ordering::SeqCst),
@@ -27142,6 +27183,7 @@ mod tests_909_agent_navigation {
             requests,
             done_results,
             done_calls,
+            done_tool_calls,
         }
     }
 
@@ -28205,5 +28247,195 @@ mod tests_922_desk_views {
         let e = check_desk_views(&json, &registered, &crate::ai::tools::SHOW_VIEW_SCREENS, &nav, crate::ai::tools::DUE_TODAY_VIEW)
             .unwrap_err();
         assert!(e.contains("rule 4: NAV_TOOLS has navigate_new_thing"), "{}", e);
+    }
+}
+
+/// #924 (Part of #799, spec home-views §42.14): the saved tool call whose view the
+/// Desk opens carries that view (`opened`), and no other call does.
+#[cfg(test)]
+mod tests_924_opened {
+    use super::tests_909_agent_navigation::{calls_body, fixture, run, run_as, seed_project, Fixture, Out};
+    use super::*;
+    use serial_test::serial;
+
+    fn seeded() -> Fixture {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        f.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, project_id, file_path, status, updated_at) VALUES ('n-1', 'N One', '', 'p-1', '', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        f
+    }
+
+    /// `(index, name, opened)` for every saved call that carries a target.
+    fn stamps(out: &Out) -> Vec<(usize, String, serde_json::Value)> {
+        out.done_tool_calls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                c.get("opened").map(|o| (i, c["name"].as_str().unwrap_or_default().to_string(), o.clone()))
+            })
+            .collect()
+    }
+
+    /// Exactly the call at `index` is stamped, with the view the stream carried.
+    fn assert_stamped(out: &Out, index: usize, name: &str) {
+        assert_eq!(out.navigates.len(), 1, "one view is streamed: {:?}", out.navigates);
+        assert_eq!(
+            stamps(out),
+            vec![(index, name.to_string(), out.navigates[0].clone())],
+            "calls: {:?}",
+            out.done_tool_calls
+        );
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn the_stamp_is_on_the_opening_call_only_among_refused_calls() {
+        let f = seeded();
+        let out = run(
+            vec![calls_body(&[
+                ("show_view", r#"{"view":"kanban"}"#),
+                ("show_view", r#"{"view":"kanban","project_id":"p-1"}"#),
+                ("navigate_trash", "{}"),
+                ("show_view", r#"{"view":"kanban","project_id":"p-2"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_eq!(out.done_tool_calls.len(), 4);
+        assert_stamped(&out, 1, "show_view");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn the_stamp_equals_the_streamed_navigate_for_every_opening_tool() {
+        let cases: &[(&str, &str)] = &[
+            ("show_view", r#"{"view":"kanban","project_id":"p-1"}"#),
+            ("show_view", r#"{"view":"project_config","project_id":"p-1"}"#),
+            ("show_due_today", r#"{"date":"2026-12-12"}"#),
+            ("navigate_home", "{}"),
+            ("navigate_all_projects", "{}"),
+            ("navigate_all_tasks", "{}"),
+            ("navigate_trash", "{}"),
+            ("navigate", r#"{"note_id":"N One"}"#),
+            ("navigate", r#"{"project_id":"p-1"}"#),
+            ("create_note", r#"{"title":"Fresh","project_id":"p-1"}"#),
+            ("create_sheet", r#"{"title":"Grid","project_id":"p-1","columns":[{"name":"A","type":"text"}]}"#),
+        ];
+        for (name, args) in cases {
+            let f = seeded();
+            let out = run(vec![calls_body(&[(name, args)])], None, &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{} {} opens a view: {:?}", name, args, out.done_results);
+            assert_stamped(&out, 0, name);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_create_note_that_replaces_a_pending_view_takes_the_stamp_in_one_batch() {
+        let f = seeded();
+        let out = run(
+            vec![calls_body(&[
+                ("show_view", r#"{"view":"kanban","project_id":"p-1"}"#),
+                ("create_note", r#"{"title":"Later","project_id":"p-1"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_stamped(&out, 1, "create_note");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_create_note_that_replaces_a_pending_view_takes_the_stamp_across_rounds() {
+        let f = seeded();
+        let out = run(
+            vec![
+                calls_body(&[("show_view", r#"{"view":"kanban","project_id":"p-1"}"#)]),
+                calls_body(&[("create_note", r#"{"title":"Later","project_id":"p-1"}"#)]),
+            ],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_eq!(out.done_tool_calls.len(), 2, "{:?}", out.done_tool_calls);
+        assert_stamped(&out, 1, "create_note");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn refused_errored_and_needs_a_project_calls_carry_no_stamp() {
+        let cases: &[(&str, &str)] = &[
+            ("show_view", r#"{"view":"kanban"}"#),
+            ("show_view", r#"{"view":"blursday","project_id":"p-1"}"#),
+            ("show_due_today", r#"{"date":"tomorrow"}"#),
+            ("navigate", "{}"),
+            ("navigate", r#"{"note_id":"nothing like this"}"#),
+        ];
+        for (name, args) in cases {
+            let f = seeded();
+            let out = run(vec![calls_body(&[(name, args)])], None, &f.db).await;
+            assert_eq!(out.done_tool_calls.len(), 1, "{} {}", name, args);
+            // A rejected view name still streams an `error` payload, which opens nothing.
+            assert!(out.navigates.iter().all(|n| n.get("error").is_some()), "{} {} must open nothing: {:?}", name, args, out.navigates);
+            assert_eq!(stamps(&out).len(), 0, "{} {}: {:?}", name, args, out.done_tool_calls);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_repeated_call_carries_no_second_stamp() {
+        let f = seeded();
+        let out = run(
+            vec![calls_body(&[
+                ("show_due_today", r#"{"date":"2026-12-12"}"#),
+                ("show_due_today", r#"{"date":"2026-12-12"}"#),
+            ])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_stamped(&out, 0, "show_due_today");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_job_turns_refused_view_carries_no_stamp() {
+        let f = seeded();
+        let out = run_as(
+            vec![calls_body(&[("show_view", r#"{"view":"kanban","project_id":"p-1"}"#)])],
+            None,
+            &f.db,
+            TurnOrigin::Job,
+            None,
+        )
+        .await;
+        assert_eq!(out.navigates.len(), 0, "{:?}", out.navigates);
+        assert_eq!(stamps(&out).len(), 0, "{:?}", out.done_tool_calls);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn the_stamp_reaches_no_provider_request() {
+        let f = seeded();
+        let out = run(vec![calls_body(&[("navigate_trash", "{}")])], None, &f.db).await;
+        assert_stamped(&out, 0, "navigate_trash");
+        assert!(out.requests.iter().all(|r| !r.contains("\"opened\"")), "{:?}", out.requests);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn created_note_and_sheet_actions_carry_the_note_title() {
+        let f = seeded();
+        let conn = f.db.0.lock().unwrap();
+        let note = created_item_navigate_action(&conn, "create_note", "Created note 'N One' (id: n-1)").unwrap_or(serde_json::Value::Null);
+        assert_eq!(note["note_title"], "N One", "{}", note);
+        let sheet = created_item_navigate_action(&conn, "create_sheet", r#"{"note_id":"n-1","title":"N One"}"#).unwrap_or(serde_json::Value::Null);
+        assert_eq!(sheet["note_title"], "N One", "{}", sheet);
     }
 }

@@ -1662,6 +1662,7 @@
       activeThreadId={$activeChatThreadId}
       onChipInserted={(jobId, sessionId) => { void loadMessages(sessionId); }}
       onNoteLinkClick={navigateToNoteById}
+      onOpenChip={handleNavigateFromStream}
       showBackButton={isActiveSessionAJobSession}
       onBackClick={() => { void goToJobSessionBackTarget(); }}
       onLoadOlder={loadOlderMessages}

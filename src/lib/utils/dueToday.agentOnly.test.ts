@@ -28,6 +28,8 @@ export const ALLOWED: Record<string, string> = {
   // Not the Desk view: the id of the Due Today note block, in the highlight hand-off (#919).
   'lib/stores/pendingSubtaskHighlight.ts': 'the highlight block id of the in-note block',
   'lib/components/DueTodayNodeView.svelte': 'the in-note block claims its own highlight',
+  // #924: the chip reopens what an agent opened; it is not a user entry.
+  'lib/utils/historyChip.ts': 'the chip reopens what an agent opened; it is not a user entry',
 };
 
 /** The name on its own: not part of a longer name such as `get_due_today_items`. */

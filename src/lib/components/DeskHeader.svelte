@@ -43,13 +43,7 @@
   import { ENTITY_CATEGORY, subscribeDataChanged } from '$lib/refreshEvent';
   import { resolveBandLayout, type BandBoxes, type BandLayout } from '$lib/utils/newSheetButtonLayout';
   import { titleWhenCut } from '$lib/utils/titleWhenCut';
-
-  const PAGE_TITLES: Record<string, string> = {
-    project_list: 'All Projects',
-    all_tasks: 'All Tasks',
-    trash: 'Trash',
-    search_results: 'Search results',
-  };
+  import { PAGE_TITLES } from '$lib/utils/deskPageTitles';
 
   const FULL_LAYOUT: BandLayout = { settings: 'full', newSheet: 'full', board: 'full', newNote: 'full', step: 0 };
 

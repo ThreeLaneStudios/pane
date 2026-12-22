@@ -16,6 +16,8 @@
   import JobReceipt from '$lib/components/JobReceipt.svelte';
   import { receiptAnchor } from '$lib/jobReceipt';
   import { ONE_VIEW_NOTICE, hasOneViewNotice } from '$lib/utils/oneViewNotice';
+  import HistoryChip from '$lib/components/HistoryChip.svelte';
+  import { readOpened, type OpenedPayload } from '$lib/utils/historyChip';
   import { formatModelName } from '$lib/utils/modelNames';
   import { FRESH_SESSION_HINT, FRESH_SESSION_HINT_HOME } from '$lib/stores/sessionStore';
   import { isSystemNoiseMessage } from '$lib/services/messageVisibility';
@@ -222,6 +224,12 @@
      * (`+page.svelte`) also calls, so there is exactly one implementation
      * of what going back does. */
     onBackClick?: () => void;
+    /**
+     * #924: a history chip's click, handed to the caller's own navigation path
+     * (`ChatSidebar.svelte`'s `handleNavigateFromStream`). Without it (the
+     * onboarding workshop chat) no chip is drawn.
+     */
+    onOpenChip?: (nav: OpenedPayload) => void;
   }
 
   let {
@@ -266,6 +274,7 @@
     onNoteLinkClick,
     showBackButton = false,
     onBackClick,
+    onOpenChip,
   }: Props = $props();
 
   let messageInput = $state('');
@@ -1286,6 +1295,12 @@
                   {/each}
                 </div>
               </div>
+            {/if}
+          {/if}
+          {#if message.role === 'assistant' && onOpenChip}
+            {@const chipTarget = readOpened(message.tool_calls)}
+            {#if chipTarget}
+              <HistoryChip chip={chipTarget} onOpen={onOpenChip} />
             {/if}
           {/if}
           {#if message.role === 'assistant' && hasOneViewNotice(message.tool_results)}

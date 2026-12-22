@@ -98,6 +98,29 @@
   --due-block-bottom-grow: 2;
   --due-block-top-max: 240px;                     /* and never more above than this */
   --due-font-heading: 20px;                       /* "Due today", or "Due" */
+  /* #924: the history chip under a reply. Every number in HistoryChip.svelte is one of these. */
+  --history-chip-height: 44px;
+  --history-chip-pad-x: 14px;
+  --history-chip-pad-y: 4px;                      /* only felt when the status drops under the label */
+  --history-chip-gap: 10px;
+  --history-chip-radius: 10px;
+  --history-chip-margin-top: 6px;                 /* under the reply, as "Tools used" sits */
+  --history-chip-icon-size: 16px;
+  --history-chip-dot-size: 8px;                   /* the project's category dot */
+  --history-chip-font: 13px;
+  --history-chip-status-font: 11px;
+  --history-chip-weight: 500;
+  --history-chip-line-height: 1.35;
+  --history-chip-label-min: 96px;                 /* the label's room before the status drops under it */
+  --history-chip-min-width: 0px;                  /* lets the label shrink to its ellipsis */
+  --history-chip-max-width: 100%;
+  --history-chip-fg: var(--fg-2);
+  --history-chip-border: var(--border-strong);
+  --history-chip-showing-fg: var(--accent);
+  --history-chip-showing-border: rgba(0, 228, 228, 0.55);
+  --history-chip-showing-bg: rgba(0, 228, 228, 0.1);
+  --history-chip-status-opacity: 0.8;
+  --history-chip-gone-opacity: 0.5;
   --due-font-date: 14px;                          /* the day in words under it */
 }
 
