@@ -6418,6 +6418,49 @@ for (const side of SIDES) {
     await setFrameWidth(page, t.deskMin);
     await check(`the Desk's narrowest (${t.deskMin}), Active`, false);
   });
+
+  test(`#1200 a job waiting for your OK says so in the warning colour: running, with its accent edge kept, and failed on Done (chat ${side})`, async ({ page }) => {
+    const waiting = { ...JOB_ROWS_927[1], needs_ok: true };
+    const rows = [
+      { ...waiting, id: 'ok_running', status: 'running' },
+      { ...waiting, id: 'ok_failed', status: 'failed', kind: 'once', cron: null, next_run_at: null },
+    ];
+    await startJobs927(page, side, { width: 1440, height: 900 }, rows);
+    await openJobs927(page, 1);
+    const read = (id: string) => page.evaluate((id) => {
+      const row = document.querySelector(`[data-job-id="${id}"]`) as HTMLElement;
+      const token = (name: string) => {
+        const t = document.createElement('i');
+        t.style.color = `var(${name})`;
+        row.appendChild(t);
+        const c = getComputedStyle(t).color;
+        t.remove();
+        return c;
+      };
+      const pill = row.querySelector('.st') as HTMLElement;
+      return {
+        words: (pill.textContent ?? '').replace(/\s+/g, ' ').trim(), pill: getComputedStyle(pill).color,
+        edge: getComputedStyle(row).borderLeftColor, edgeWidth: parseFloat(getComputedStyle(row).borderLeftWidth),
+        accent: token('--accent'), warning: token('--status-warning'), review: !!row.querySelector('button.review'),
+      };
+    }, id);
+
+    const running = await read('ok_running');
+    const runNote = `running row ${JSON.stringify(running)}`;
+    expect(running.words, runNote).toBe('Needs your OK');
+    expect(running.pill, `the pill is the warning colour: ${runNote}`).toBe(running.warning);
+    expect(running.edgeWidth, `there is a left edge: ${runNote}`).toBeGreaterThan(0);
+    expect(running.edge, `the left edge stays the accent colour: ${runNote}`).toBe(running.accent);
+    expect(running.review, runNote).toBe(true);
+
+    await page.getByRole('tab', { name: /Done/ }).click();
+    await expect(page.locator('[data-job-id="ok_failed"]')).toBeVisible();
+    const failed = await read('ok_failed');
+    const failNote = `failed Done row ${JSON.stringify(failed)}`;
+    expect(failed.words, failNote).toBe('Needs your OK');
+    expect(failed.pill, `the pill is the warning colour: ${failNote}`).toBe(failed.warning);
+    expect(failed.review, failNote).toBe(true);
+  });
 }
 
 /**
