@@ -15,6 +15,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - internal: a history chip checks its note with a light lookup (`get_note_ref`) instead of reading the whole note. (#1183)
 - Opening something on the Desk no longer jumps the chat to its newest message: you stay on the reply you were reading, including from Home, where the chat narrows. (#1187)
 - "New session" now opens over the chat only, so the Desk and the menu stay usable. (#1195)
+- In the "New session" window, agent rows can now grow taller, and the "Default captain" badge can wrap onto a second line when the chat is narrow. (#1195)
 - A "Due today" chip left open past midnight now reads "Due". (#924)
 - internal: the pane-driver proof now reruns when the menu, the Desk's header, the session switcher, or the New session window changes, with a test that keeps its list of files complete. (#1192)
 - In Settings, the "Chat side" menu is now the same width as the "Theme" menu above it. (#926)
