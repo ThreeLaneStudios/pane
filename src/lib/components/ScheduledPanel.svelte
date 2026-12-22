@@ -103,7 +103,7 @@
     sortActiveRows,
     sortDoneRows,
     visibleDoneRows,
-    toDatetimeLocalValue,
+    runAtFields,
     defaultOnceDateTime,
     cronToFrequency,
     rowJobState,
@@ -119,17 +119,10 @@
     type ScheduledJobRow,
   } from '$lib/scheduledPanel';
 
-  /** #3134 C26 post-merge TZ-mocking fix (Matt's ruling): a test-only
-   *  injection point for `toDatetimeLocalValue`'s explicit-zone input
-   *  (see that function's own doc comment in `scheduledPanel.ts`).
-   *  The one real mount (`CanvasRenderer.svelte`'s bare `<ScheduledPanel />`)
-   *  never passes this, so it's `undefined` there and
-   *  `openEditJobModal` below falls back to `toDatetimeLocalValue`'s
-   *  original ambient-`Date`-getter behavior — a real user's Edit
-   *  pre-fill is byte-for-byte unchanged by this prop's existence.
-   *  Exists ONLY so `ScheduledPanel.editJob.test.ts`'s once-job
-   *  pre-fill test can pin a zone explicitly instead of mutating
-   *  `process.env.TZ` mid-test. */
+  /** A test-only zone for `defaultOnceDateTime` (the New job form's default
+   *  date and time). The one real mount (`CanvasRenderer.svelte`'s bare
+   *  `<ScheduledPanel />`) never passes it, so the app uses the local zone. A
+   *  stored `run_at` never reads it (#1218). */
   interface Props {
     editDatetimeTz?: string;
   }
@@ -669,7 +662,7 @@
     formError = null;
     if (row.kind === 'once') {
       formFrequency = 'once';
-      [formOnceDate = '', formOnceTime = ''] = toDatetimeLocalValue(row.run_at, editDatetimeTz).split('T');
+      ({ date: formOnceDate, time: formOnceTime } = runAtFields(row.run_at));
       formRawCron = null;
       // #822: a once edit must not leave a stale recurring time behind.
       formTime = '09:00';
@@ -1212,7 +1205,7 @@
 {/if}
 
 {#snippet meta(row: ScheduledJobRow)}
-  {@const words = scheduleWords(row, editDatetimeTz)}
+  {@const words = scheduleWords(row)}
   <div class="sc-m">
     <span class="proj-name">{row.project}</span>
     <span class="dt">·</span>
