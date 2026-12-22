@@ -6324,7 +6324,7 @@ for (const side of SIDES) {
       return {
         frame: r(document.querySelector('[data-testid="desk-frame"]')!), scrim: r(m.parentElement!), modal: r(m),
         sideways: m.scrollWidth - m.clientWidth, hitsChat: !!hit && chat.contains(hit),
-        fields: Array.from(m.querySelectorAll('.inp, .pc')).map((el) => ({ ...r(el), tag: el.tagName, padRight: parseFloat(getComputedStyle(el).paddingRight), arrow: getComputedStyle(el).backgroundPositionX })),
+        fields: Array.from(m.querySelectorAll('.inp, .pc')).map((el) => ({ ...r(el), tag: el.tagName, padRight: parseFloat(getComputedStyle(el).paddingRight), padLeft: parseFloat(getComputedStyle(el).paddingLeft), arrow: getComputedStyle(el).backgroundPositionX })),
       };
     });
     const note = `frame ${JSON.stringify(b.frame)}, scrim ${JSON.stringify(b.scrim)}, window ${JSON.stringify(b.modal)}`;
@@ -6337,10 +6337,41 @@ for (const side of SIDES) {
     for (const f of b.fields) {
       expect(f.left >= b.modal.left - EPS925 && f.right <= b.modal.right + EPS925, `a field is inside the window: ${JSON.stringify(f)}, ${note}`).toBe(true);
       if (f.tag === 'SELECT') {
-        expect(f.arrow, `the arrow is inset from the edge: ${JSON.stringify(f)}`).not.toBe('100%');
+        // Computed `right <inset>` reads "calc(100% - <inset>px)". The arrow sits at least as far in as the field's text does.
+        const inset = Number(/^calc\(100% - ([\d.]+)px\)$/.exec(f.arrow)?.[1] ?? 0);
+        expect(inset, `the arrow is inset from the edge: ${inset}px, ${JSON.stringify(f)}`).toBeGreaterThanOrEqual(f.padLeft);
         expect(f.padRight, `the text stops before the arrow: ${JSON.stringify(f)}`).toBeGreaterThanOrEqual(30);
       }
     }
     expect(b.fields.filter((f) => f.tag === 'SELECT').length, 'the window has selects to check').toBeGreaterThan(0);
+  });
+
+  test(`#927 When draws the same chevron as Project and Agent, inset inside its field (chat ${side})`, async ({ page }) => {
+    await startJobs927(page, side, { width: 1200, height: 800 });
+    await openJobs927(page);
+    await page.getByRole('button', { name: 'New job' }).click();
+    await expect(page.locator('[data-testid="new-schedule-modal"]')).toBeVisible();
+    const b = await page.evaluate(() => {
+      const m = document.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
+      const shape = (svg: Element) => {
+        const p = svg.querySelector('path')!;
+        return ['width', 'height'].map((a) => `${a}=${svg.getAttribute(a)}`)
+          .concat(['d', 'fill', 'stroke-width', 'stroke-linecap', 'stroke-linejoin'].map((a) => `${a}=${p.getAttribute(a) ?? svg.getAttribute(a)}`))
+          .join(' | ');
+      };
+      const select = m.querySelector('[data-testid="frequency-select"]') as HTMLElement;
+      const uri = /url\("data:image\/svg\+xml,(.*)"\)/.exec(getComputedStyle(select).backgroundImage)?.[1] ?? '';
+      const drawn = new DOMParser().parseFromString(decodeURIComponent(uri), 'image/svg+xml').documentElement;
+      const others = Array.from(m.querySelectorAll('.dropdown-arrow svg'));
+      return {
+        when: shape(drawn),
+        whenStroke: drawn.querySelector('path')?.getAttribute('stroke') ?? null,
+        others: others.map(shape),
+        otherColors: others.map((el) => getComputedStyle(el.parentElement!).color),
+      };
+    });
+    expect(b.others.length, 'Project and Agent each draw a chevron').toBe(2);
+    for (const other of b.others) expect(b.when, "When's arrow is the chevron the other two fields draw").toBe(other);
+    for (const color of b.otherColors) expect(b.whenStroke?.replace(/\s/g, ''), "in the other chevrons' color").toBe(color.replace(/\s/g, ''));
   });
 }
