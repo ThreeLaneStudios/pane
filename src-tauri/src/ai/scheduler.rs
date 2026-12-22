@@ -5185,8 +5185,8 @@ pub fn get_wake_brief_rows(thread_id: String, db: State<DbState>) -> Result<Vec<
     })
 }
 
-/// §36.3.8 (#3050 PR 8): the Home Scheduled panel's one query — every job
-/// except spawns, across every project, for a Svelte component to
+/// §36.3.8 (#3050 PR 8): the Jobs page's one query — every job except
+/// ordinary spawns and wakes, across every project, for a Svelte component to
 /// `invoke()` directly. Deliberately NOT a reuse of `list_jobs`
 /// (`ai::tools::execute_list_jobs`): that query is dispatched through
 /// `execute_single_tool`'s AI tool-calling match (session-context-scoped,
@@ -5196,15 +5196,18 @@ pub fn get_wake_brief_rows(thread_id: String, db: State<DbState>) -> Result<Vec<
 /// precedent: a bare `#[tauri::command]`, no tool-call machinery, no
 /// session context (Reed's PR 8 scope audit §3).
 ///
-/// `WHERE kind NOT IN ('spawn', 'wake')` is the ONLY filter (Matt's ruling,
+/// `kind NOT IN ('spawn', 'wake')` is the ONLY kind filter, with one exception
+/// (#1184, Matt's ruling of 2026-12-21): a spawn or wake row IS listed while it
+/// is waiting for the user's OK (`needs_ok_sql`), so the bell and the Jobs count
+/// agree; it leaves the list once answered. The rest of the old ruling (Matt,
 /// #3050 PR 8 follow-up — recorded so it isn't relitigated): "wake rows
 /// are plumbing — the user sees the spawn chip and the captain's reaction
 /// in chat; a 'wake' row in the panel means nothing to them. 'Every job
 /// except spawns' was written before `wake` existed as a kind." Originally
 /// `WHERE kind != 'spawn'` only (Reed's scope audit §3a raised the `wake`
 /// question; the task text at the time said "except spawns" literally,
-/// read as excluding only spawns) — superseded by this ruling. Still the
-/// ONLY kind filter in the codebase: `ai/tools.rs`'s `execute_list_jobs`
+/// read as excluding only spawns) — superseded by this ruling.
+/// This is the only kind filter in the codebase: `ai/tools.rs`'s `execute_list_jobs`
 /// (the `list_jobs` AI tool) has no kind filter at all (Reed's audit §2
 /// confirmed this directly), so there's no second, differently-worded
 /// exclusion predicate to drift against.
@@ -5218,7 +5221,7 @@ pub fn get_wake_brief_rows(thread_id: String, db: State<DbState>) -> Result<Vec<
 /// Sorting/tab partition (failed+missed first, then next run, paused last;
 /// Active vs. Done by `status`) is a pure frontend concern
 /// (`scheduledPanel.ts`'s `partitionAndSortScheduledJobs`) — this query
-/// returns every non-spawn row, unsorted beyond a stable `next_run_at` tie
+/// returns those rows, unsorted beyond a stable `next_run_at` tie
 /// break, per Reed's scope audit §1 ("this can be a pure frontend unit
 /// test on the partition function").
 #[tauri::command]
@@ -5297,11 +5300,12 @@ fn read_scheduled_jobs(conn: &rusqlite::Connection) -> Result<Vec<serde_json::Va
                  FROM agent_jobs j \
                  JOIN ai_agents a ON a.id = j.agent_id \
                  LEFT JOIN projects p ON p.id = j.project_id \
-                 WHERE j.kind NOT IN ('spawn', 'wake') AND j.archived_at IS NULL \
+                 WHERE (j.kind NOT IN ('spawn', 'wake') OR {}) AND j.archived_at IS NULL \
                  ORDER BY j.next_run_at",
                 needs_ok_sql("j.id"),
                 RUNNING_JOBS_COUNT_SQL,
-                waiting_on_you_sql("j.id", "j.status")
+                waiting_on_you_sql("j.id", "j.status"),
+                needs_ok_sql("j.id")
             ),
         )?;
     // #834 (§36.3.8): `queued` is a due job waiting while the limit is

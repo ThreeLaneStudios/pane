@@ -46,8 +46,9 @@
    * QUERY: the `jobs` store (`stores/jobs.ts`, also the menu's count), which
    * calls `api.listScheduledJobs()` — `ai::scheduler::list_scheduled_jobs`,
    * a bare command (not the `list_jobs` AI tool — see that command's own
-   * doc comment for why). Returns every `agent_jobs` row except
-   * `kind='spawn'`, across every project. Tab partition/sort/visual
+   * doc comment for why). Returns every `agent_jobs` row, across
+   * every project, except spawn and wake rows that are not waiting for the
+   * user's OK (#1184). Tab partition/sort/visual
    * state are `scheduledPanel.ts`'s pure functions (own Vitest coverage).
    *
    * ROW CLICK: `switch_session` (PR 6's origin-guarded
@@ -108,6 +109,7 @@
     rowVisualState,
     isDueToStart,
     isQueued,
+    canRunNow,
     formatNextRun,
     formatLastRun,
     openScheduledJobSession,
@@ -919,9 +921,11 @@
             </div>
             <div class="sc-acts">
               <span class="acts">
-                <button class="ib" class:off={row.status === 'running' || runNowInFlight.has(row.id) || starting} title="Run now" type="button" disabled={row.status === 'running' || runNowInFlight.has(row.id) || starting} onclick={(e) => handleRunNow(e, row)}>
-                  <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
-                </button>
+                {#if canRunNow(row)}
+                  <button class="ib" class:off={row.status === 'running' || runNowInFlight.has(row.id) || starting} title="Run now" type="button" disabled={row.status === 'running' || runNowInFlight.has(row.id) || starting} onclick={(e) => handleRunNow(e, row)}>
+                    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
+                  </button>
+                {/if}
                 <!-- #3134 C26: Edit — kind IN ('once','recurring') only
                      (heartbeat/reminder are unscoped, out of this PR),
                      flat-disabled while running (refuse, not a

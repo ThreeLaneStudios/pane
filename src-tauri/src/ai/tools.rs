@@ -22776,6 +22776,66 @@ mod schedule_family_tests_3050_pr4 {
         teardown();
     }
 
+    /// #1184 puts waiting `spawn` and `wake` rows on the Jobs page, so the
+    /// row's controls are tried on them through the same commands the page
+    /// calls: Review (`switch_session`), Pause, resume, Delete on an active
+    /// row, and Delete on a finished one. None of them may error.
+    #[test]
+    #[serial]
+    fn test_jobs_page_controls_work_on_a_waiting_spawn_and_wake_row_1184() {
+        let (app, _fs_dir) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "captain", "api");
+        for kind in ["spawn", "wake"] {
+            let job_id = crate::ai::scheduler::create_job(
+                &db.0.lock().unwrap(),
+                crate::ai::scheduler::NewJobParams {
+                    kind,
+                    title: "helper",
+                    brief: "brief",
+                    agent_id: "captain",
+                    project_id: "workspace",
+                    cron: None,
+                    run_at: None,
+                    next_run_at: "2999-01-01 09:00:00",
+                    origin_session_id: None,
+                    origin_message_id: None,
+                    parent_job_id: None,
+                    root_job_id: None,
+                    chain_depth: 0,
+                    wake_origin: false,
+                },
+            )
+            .expect("seed job");
+            seed_ok_request(&db, &job_id);
+            let session_id: String = db
+                .0
+                .lock()
+                .unwrap()
+                .query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", [&job_id], |r| r.get(0))
+                .unwrap();
+
+            crate::ai::chat::switch_session(session_id, db.clone()).unwrap_or_else(|e| panic!("{kind} Review: {e}"));
+            crate::ai::tools::pause_job_command(job_id.clone(), db.clone()).unwrap_or_else(|e| panic!("{kind} Pause: {e}"));
+            assert_eq!(job_status(&db, &job_id), "paused");
+            crate::ai::tools::resume_job_command(job_id.clone(), db.clone()).unwrap_or_else(|e| panic!("{kind} Resume: {e}"));
+            crate::ai::tools::cancel_job_command(job_id.clone(), db.clone()).unwrap_or_else(|e| panic!("{kind} Delete: {e}"));
+            assert_eq!(job_status(&db, &job_id), "cancelled");
+
+            db.0.lock().unwrap().execute("UPDATE agent_jobs SET status = 'done' WHERE id = ?1", [&job_id]).unwrap();
+            crate::ai::tools::delete_archived_job_command(job_id.clone(), db.clone())
+                .unwrap_or_else(|e| panic!("{kind} Delete on a finished row: {e}"));
+            let left: i64 = db
+                .0
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM agent_jobs WHERE id = ?1", [&job_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "{kind}");
+        }
+        teardown();
+    }
+
     /// Matt's new ruling: `list_jobs(scope='all')` is Home-only. **Mutation
     /// (actually run, not claimed): drop the `scope == "all" &&
     /// session_project_id.is_some()` check inside `execute_list_jobs`** and
