@@ -5191,6 +5191,43 @@ mod tests {
     }
 }
 
+/// #1183: `get_note_ref` answers only what a history chip asks, without the note's body or file.
+#[cfg(test)]
+mod note_ref_tests {
+    use super::predicate_widening_tests::setup;
+    use super::*;
+    use tauri::Manager;
+
+    #[test]
+    fn get_note_ref_answers_for_live_trashed_and_missing_notes_without_the_body() {
+        let app = setup();
+        let db = app.state::<DbState>();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO projects (id, name, is_system) VALUES ('p-1', 'p-1', 0), ('f-1', 'f-1', 0);
+                 INSERT INTO notes (id, title, body, project_id, folder_id, note_type, status, file_path)
+                   VALUES ('live', 'Plan', 'SECRET BODY', 'p-1', 'f-1', 'sheet', 'cabinet', '/nowhere/plan.md');
+                 INSERT INTO notes (id, title, body, project_id, status, deleted_at)
+                   VALUES ('trashed', 'Old', 'SECRET BODY', NULL, 'cabinet', '2026-12-01 00:00:00');",
+            )
+            .unwrap();
+
+        let live = serde_json::to_value(get_note_ref("live".to_string(), db.clone()).expect("live note")).unwrap();
+        assert_eq!(
+            live,
+            serde_json::json!({ "title": "Plan", "note_type": "sheet", "project_id": "p-1", "folder_id": "f-1", "deleted_at": null }),
+            "these five fields and no other: no body, no content, no preview"
+        );
+        let trashed = serde_json::to_value(get_note_ref("trashed".to_string(), db.clone()).expect("trashed note")).unwrap();
+        assert_eq!(
+            trashed,
+            serde_json::json!({ "title": "Old", "note_type": null, "project_id": "", "folder_id": null, "deleted_at": "2026-12-01 00:00:00" })
+        );
+        assert_eq!(get_note_ref("nope".to_string(), db.clone()).unwrap_err(), "Note not found");
+    }
+}
+
 /// #2339 PR 3: predicate widening regression tests — `note_type IS NULL` →
 /// `(note_type IS NULL OR note_type = 'sheet')`. Exercises the real
 /// `#[tauri::command]` handlers (`get_notes`, `get_tasks`) through
