@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A background helper or wake-up job that is waiting for your OK now shows on the Jobs page, with "Needs your OK" and Review, and counts in the menu until you answer. (#1184)
+- Your agent can now tell you when a job is waiting for your OK. (#1188)
+- internal: a history chip checks its note with a light lookup (`get_note_ref`) instead of reading the whole note. (#1183)
 - In Settings, the "Chat side" menu is now the same width as the "Theme" menu above it. (#926)
 - You can now put the chat on the right: Settings, General, "Chat side". The Desk takes the other side, and your choice is kept after a restart. (#926)
 - Jobs is now a page on the Desk, opened from the left menu under Home or by asking your agent. The menu shows how many jobs are active and turns amber when one needs your OK. Jobs is no longer on Home. (#927, #928)
