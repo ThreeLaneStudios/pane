@@ -12,6 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte/svelte5';
 import ChatSidebar from './ChatSidebar.svelte';
 import * as apiMod from '$lib/api';
@@ -199,13 +200,17 @@ describe('ChatSidebar: the nav-complete event resets session state on a thread c
  */
 describe('ChatSidebar: a Desk change with no new row leaves the chat where it is (#1187)', () => {
   const END = 4321;
-  const settle = () => new Promise(r => setTimeout(r, 150)); // past the panel's 50ms end scroll
+  // The panel's end scroll is a 50ms timeout, so the timers are faked and run by hand: `tick` lets
+  // the panel ask for its scroll, and advancing 50ms runs it. Nothing here waits on the clock.
+  const settle = async () => { await tick(); await vi.advanceTimersByTimeAsync(50); };
   let real: PropertyDescriptor | undefined;
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     real = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
     Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get: () => END });
   });
   afterEach(() => {
+    vi.useRealTimers();
     if (real) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', real);
     else delete (HTMLElement.prototype as any).scrollHeight;
   });
