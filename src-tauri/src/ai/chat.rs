@@ -3447,7 +3447,7 @@ const ONE_VIEW_LOG: &str = "Only one view shows at a time.";
 const ONE_VIEW_REFUSED_REPLY: &str =
     "Another view is already opening. Only one view opens per reply, so this one was not opened.";
 
-const NAV_TOOLS: [&str; 7] = [
+const NAV_TOOLS: [&str; 8] = [
     "navigate",
     "show_view",
     "navigate_home",
@@ -3455,6 +3455,7 @@ const NAV_TOOLS: [&str; 7] = [
     "navigate_all_tasks",
     "navigate_trash",
     "show_due_today",
+    "navigate_jobs",
 ];
 
 /// §36.5.1 — the dispatch-time half of the two-layer proactive-turn tool
@@ -13146,11 +13147,13 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             || tool_call.name == "navigate_all_projects"
                             || tool_call.name == "navigate_all_tasks"
                             || tool_call.name == "navigate_trash"
+                            || tool_call.name == "navigate_jobs"
                         {
                             let (view, label) = match tool_call.name.as_str() {
                                 "navigate_home" => ("home", "Home"),
                                 "navigate_all_projects" => ("project_list", "All Projects"),
                                 "navigate_all_tasks" => ("all_tasks", "All Tasks"),
+                                "navigate_jobs" => ("jobs", "Jobs"),
                                 _ => ("trash", "Trash"),
                             };
                             // The done event is the one path that moves the
@@ -26011,7 +26014,7 @@ mod tests_1030_drop_tools_section {
     #[test]
     fn openclaw_prompt_names_no_tool_but_the_wire_still_carries_them() {
         let tools = tools_for("openclaw");
-        assert_eq!(tools.len(), 43, "the OpenClaw wire list changed (with crew)");
+        assert_eq!(tools.len(), 44, "the OpenClaw wire list changed (with crew)");
         let mut hasher = Sha256::new();
         for t in &tools {
             let v = serde_json::json!({"name": t.name, "description": t.description, "parameters": t.parameters});
@@ -26020,7 +26023,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "7cf113a1913bbc54334339be0a80a1341f46a51473ceef6be31d847c70f4db06",
+            "4f8db146c53366a50c6e415a08644796684b0260369dfa39c0330a7f35e7e496",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -26971,7 +26974,7 @@ mod tests_907_nav_tools {
     fn r2_nav_tools_is_exactly_the_seven_and_each_is_registered() {
         assert_eq!(
             NAV_TOOLS.to_vec(),
-            vec!["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today"]
+            vec!["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today", "navigate_jobs"]
         );
         let registered: Vec<String> = crate::ai::tools::get_pane_tools().into_iter().map(|t| t.name).collect();
         for n in NAV_TOOLS {
@@ -28437,5 +28440,43 @@ mod tests_924_opened {
         assert_eq!(note["note_title"], "N One", "{}", note);
         let sheet = created_item_navigate_action(&conn, "create_sheet", r#"{"note_id":"n-1","title":"N One"}"#).unwrap_or(serde_json::Value::Null);
         assert_eq!(sheet["note_title"], "N One", "{}", sheet);
+    }
+}
+
+/// #927 (Part of #799): `navigate_jobs` shows the Jobs page through the same path as the other
+/// page tools.
+#[cfg(test)]
+mod tests_927_jobs {
+    use super::tests_909_agent_navigation::{calls_body, fixture, run, run_as};
+    use super::TurnOrigin;
+    use serial_test::serial;
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_jobs_streams_the_jobs_view_and_stamps_the_call() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("navigate_jobs", "{}")])], None, &f.db).await;
+        assert_eq!(out.navigates, vec![serde_json::json!({ "view": "jobs" })], "{}", out.last_request);
+        assert!(out.last_request.contains("Navigated to Jobs"), "{}", out.last_request);
+        assert_eq!(out.done_tool_calls[0]["opened"], serde_json::json!({ "view": "jobs" }), "{:?}", out.done_tool_calls);
+        assert_eq!(out.pane_navigate_emits, 0);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_jobs_does_nothing_in_a_job_turn() {
+        let f = fixture();
+        let out = run_as(vec![calls_body(&[("navigate_jobs", "{}")])], None, &f.db, TurnOrigin::Job, None).await;
+        assert!(out.navigates.is_empty(), "{:?}", out.navigates);
+        assert!(!out.last_request.contains("Navigated to Jobs"), "{}", out.last_request);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_jobs_after_another_view_is_refused() {
+        let f = fixture();
+        let out = run(vec![calls_body(&[("navigate_trash", "{}"), ("navigate_jobs", "{}")])], None, &f.db).await;
+        assert_eq!(out.navigates, vec![serde_json::json!({ "view": "trash" })]);
+        assert!(out.last_request.contains("Only one view opens per reply"), "{}", out.last_request);
     }
 }

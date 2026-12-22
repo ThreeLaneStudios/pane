@@ -4,7 +4,7 @@
   import Templates from '$lib/components/Templates.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import ChatSidebar from '$lib/components/ChatSidebar.svelte';
-  import ScheduledPanel from '$lib/components/ScheduledPanel.svelte';
+  import { chatNoRoom, NO_ROOM_MESSAGE } from '$lib/stores/jobs';
   import CanvasRenderer from '$lib/components/CanvasRenderer.svelte';
   import Onboarding from '$lib/components/Onboarding.svelte';
   import * as noteService from '$lib/services/noteService';
@@ -83,7 +83,6 @@
   // gives the chat its width back (#1108). `$chatSidebarOpen` is the user's intent; "no room" is
   // derived each pass, never stored.
   const CHAT_WIDTH_KEY = 'pane-chat-width';
-  const NO_ROOM_MESSAGE = 'Not enough room for the chat. Unpin the menu or make the window wider.';
   let appEl: HTMLElement | undefined = $state();
   let appWidth = $state(0);
   let chatTokens: ChatTokens | null = $state(null);
@@ -142,6 +141,8 @@
       defaultWidth: chatTokens.defaultWidth,
     });
   });
+  // #927: the Jobs page says why opening a job shows no chat.
+  $effect(() => { chatNoRoom.set(chatLayout.noRoom); });
   let isHome = $derived($canvasState.view === 'home');
   let chatFolded = $derived(!isHome && chatLayout.folded);
 
@@ -808,17 +809,6 @@
   {#if $canvasState.view !== 'settings'}
     <!-- The chat (always mounted except on Settings; folding hides it, #925). Home centers it. -->
     <div class="chat-panel" class:home-view={isHome} class:collapsed={chatFolded} style:width="{isHome || chatFolded ? '' : chatLayout.width + 'px'}" bind:this={chatEl} ontransitionend={onChatTransitionDone} ontransitioncancel={onChatTransitionDone}>
-      {#if $canvasState.view === 'home'}
-        <!--
-          §36.3.8 (#3050 PR 8): the Scheduled panel docks on the LEFT,
-          always — a fixed 352px flex-row sibling, mounted BEFORE
-          ChatSidebar so it sits to its left. ChatSidebar (flex:1,
-          layoutMode="centered") absorbs every width change — the panel
-          never moves or resizes. Design sheet README "Layout rules" + Notes
-          #1/#2.
-        -->
-        <ScheduledPanel />
-      {/if}
       <ChatSidebar
         layoutMode={isHome ? 'centered' : 'sidebar'}
         alwaysOpen={isHome}
@@ -940,7 +930,7 @@
      moves the page over to make room instead of covering it. The rail
      spacer reads this variable and everything else is in flow after it
      (#925 removed the narrow slide-over and its `left`), so widening it
-     pushes the Jobs panel, the chat, and every other screen by the
+     pushes the chat and every other screen by the
      menu's own width; the chat layout rule reads it as the rail's width. Deliberately not inside a media
      query: it pushes at narrow widths too. Hover-open never sets
      `menu-pinned`, so it still overlays (#3190). `.sidebar.expanded` is
@@ -999,7 +989,7 @@
     width: calc(100% - var(--sidebar-rail-width));
     min-width: 0;
     display: flex;
-    flex-direction: row; /* the Jobs panel + ChatSidebar (flex:1 centered) side-by-side */
+    flex-direction: row; /* ChatSidebar, flex:1 and centered */
   }
 
   .chat-panel.collapsed {

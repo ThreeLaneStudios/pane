@@ -359,6 +359,17 @@ describe('a page action the page registers (New Project, Empty Trash)', () => {
     expect(pageAction()!.textContent?.trim()).toBe('Empty Trash');
   });
 
+  it('#927: an outline action (New job) is the outline button with a plus, measured with it', async () => {
+    canvasState.set({ view: 'jobs', data: {}, context: {} } as any);
+    registerDeskActions({}, { pageAction: { label: 'New job', run: () => {}, kind: 'outline' } });
+    await mount();
+    expect(title()!.textContent).toBe('Jobs');
+    expect(pageAction()!.classList.contains('btn--outline')).toBe(true);
+    expect(pageAction()!.classList.contains('btn--primary')).toBe(false);
+    expect(pageAction()!.querySelector('[data-icon="plus"]')).not.toBeNull();
+    expect(document.querySelector('[data-measure="page-action"] [data-icon="plus"]')).not.toBeNull();
+  });
+
   it('its clone in the measuring row carries no title and no test id', async () => {
     canvasState.set({ view: 'project_list', data: {}, context: {} } as any);
     registerDeskActions({}, { pageAction: { label: 'New Project', run: () => {} } });

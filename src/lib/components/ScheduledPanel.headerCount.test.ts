@@ -1,8 +1,6 @@
 /**
- * ScheduledPanel.headerCount.test.ts - #773. The Jobs header number is the
- * sum of the two tab numbers (Active plus Done as shown right now), so a
- * deleted job that neither tab shows is not counted, and it is counted when
- * "Show deleted" brings it into the Done tab.
+ * ScheduledPanel.headerCount.test.ts - #773, as #927 left it: the number beside the old "Jobs"
+ * heading (Active plus Done) is gone, and each tab keeps its own count.
  */
 
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
@@ -90,38 +88,27 @@ beforeEach(() => {
 async function mountWith(rows: any[]) {
   listScheduledJobsMock.mockResolvedValue(rows);
   const utils = render(ScheduledPanel, {});
-  await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-  await waitFor(() => expect(utils.container.querySelector('.sp-head .n')).toBeTruthy());
+  await waitFor(() => expect(utils.container.querySelector('.sp-tabs')).toBeTruthy());
   return utils;
 }
 
-describe('#773 - Jobs header count equals the two tab numbers', () => {
-  it('does not count a deleted job that neither tab shows', async () => {
-    const { container } = await mountWith([
-      row({ id: 'a', status: 'pending' }),
-      row({ id: 'b', status: 'cancelled' }),
-    ]);
-    expect(container.querySelector('.sp-head .n')?.textContent?.trim()).toBe('1');
+const tabCounts = (c: HTMLElement) => Array.from(c.querySelectorAll('.sp-tabs em')).map((e) => e.textContent?.trim());
+
+describe('#773 - each tab keeps its own count, and there is no header total (#927)', () => {
+  it('draws no heading number', async () => {
+    const { container } = await mountWith([row({ id: 'a', status: 'pending' })]);
+    expect(container.querySelector('[data-testid="jobs-count"]')).toBeNull();
   });
 
-  it('counts the deleted job once "Show deleted" is on', async () => {
-    const { container, getByText } = await mountWith([
-      row({ id: 'a', status: 'pending' }),
-      row({ id: 'b', status: 'cancelled' }),
-    ]);
+  it('does not count a deleted job that neither tab shows', async () => {
+    const { container } = await mountWith([row({ id: 'a', status: 'pending' }), row({ id: 'b', status: 'cancelled' })]);
+    expect(tabCounts(container)).toEqual(['1', '0']);
+  });
+
+  it('counts the deleted job on Done once "Show deleted" is on', async () => {
+    const { container, getByText } = await mountWith([row({ id: 'a', status: 'pending' }), row({ id: 'b', status: 'cancelled' })]);
     await fireEvent.click(getByText(/^Done/));
     await fireEvent.click(container.querySelector('[data-testid="show-deleted-toggle"]') as HTMLInputElement);
-    await waitFor(() =>
-      expect(container.querySelector('.sp-head .n')?.textContent?.trim()).toBe('2'),
-    );
-  });
-
-  it('counts one active plus one done job as 2', async () => {
-    const { container } = await mountWith([
-      row({ id: 'a', status: 'pending' }),
-      row({ id: 'b', status: 'done' }),
-    ]);
-    expect(container.querySelector('.sp-head .n')?.textContent?.trim()).toBe('2');
-    expect(container.querySelector('.sp-head .n')?.getAttribute('data-testid')).toBe('jobs-count');
+    await waitFor(() => expect(tabCounts(container)).toEqual(['1', '1']));
   });
 });

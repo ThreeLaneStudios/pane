@@ -39,6 +39,41 @@
   --desk-band-h: calc(var(--desk-control-h) + 2 * var(--desk-band-pad-y));
   --desk-btn-pad-x: 14px;
   --desk-btn-radius: 4px;
+  /* #927: the Jobs page (frame L) and its New job window (frame M). */
+  --jobs-block-max-width: 760px;
+  --jobs-block-pad-top: 56px;
+  --jobs-block-pad-x: var(--desk-band-pad-x);
+  --jobs-row-gap: 20px;
+  --jobs-row-pad-y: 16px;
+  --jobs-row-main-min: 200px;                     /* the New job window's footer line: its floor before the buttons wrap */
+  --jobs-row-times-min: 260px;                    /* Next and Last's room; with less left beside them the buttons drop a line */
+  --jobs-gap: 10px;
+  --jobs-gap-sm: 6px;
+  --jobs-gap-xs: 3px;
+  --jobs-stripe: 3px;
+  --jobs-tab-height: 44px;
+  --jobs-tab-line: 2px;
+  --jobs-font-title: 15px;
+  --jobs-font-tab: 14px;
+  --jobs-font-meta: 12.5px;
+  --jobs-font-pill: 10px;
+  --jobs-pill-pad: 3px 7px;
+  --jobs-dot: 6px;
+  --jobs-paused-opacity: 0.6;
+  --jobs-dialog-width: 640px;
+  --jobs-dialog-dim: rgba(5, 5, 10, 0.62);
+  --jobs-dialog-z: 20;                            /* above the Desk's notice; inside the Desk frame only */
+  --jobs-frequency-width: 220px;
+  --jobs-select-arrow-inset: 14px;
+  --jobs-select-pad-right: 40px;
+  --jobs-close-icon: 16px;                        /* the New job window's X */
+  --jobs-badge-size: 16px;
+  --jobs-badge-font: 10px;
+  --jobs-badge-rail-size: 12px;                   /* in the icon rail the count is small, on the icon's corner */
+  --jobs-badge-rail-font: 9px;
+  --jobs-badge-rail-left: 24px;
+  --jobs-badge-rail-top: 1px;
+  --jobs-badge-rail-pad-x: 2px;
   /* #1139 PR 4: the Desk's arrival motion (spec home-views §42.3, the Softer level Matt chose). */
   --desk-motion-distance: 56px;                   /* how far new content slides in */
   --desk-arrive-in: 0.22s;                        /* how long a change of content inside the open Desk takes to slide and fade in */

@@ -115,7 +115,7 @@ describe('#924 labels and icons', () => {
     expect(label(SETTINGS)).toBe('Alpha › Project settings');
     expect(label(DUE)).toBe('Due today › Saturday, December 12');
     expect(label(DUE, null, PROJECTS, new Date(2026, 11, 13, 1, 0, 0))).toBe('Due › Saturday, December 12');
-    for (const view of ['project_list', 'all_tasks', 'trash']) expect(label({ view })).toBe(PAGE_TITLES[view]);
+    for (const view of ['project_list', 'all_tasks', 'trash', 'jobs']) expect(label({ view })).toBe(PAGE_TITLES[view]);
     expect(PAGE_TITLES.trash).toBe('Trash');
   });
 
@@ -128,6 +128,8 @@ describe('#924 labels and icons', () => {
     expect(chipIcon(read({ view: 'project_list' })!, null)).toBe('all-projects');
     expect(chipIcon(read({ view: 'all_tasks' })!, null)).toBe('all-tasks');
     expect(chipIcon(read({ view: 'trash' })!, null)).toBe('trash');
+    expect(PAGE_TITLES.jobs).toBe('Jobs');
+    expect(chipIcon(read({ view: 'jobs' })!, null)).toBe('jobs');
   });
 });
 
@@ -138,6 +140,7 @@ describe('#924 every view the Desk can show has a chip rule', () => {
     navigate_all_projects: 'project_list',
     navigate_all_tasks: 'all_tasks',
     navigate_trash: 'trash',
+    navigate_jobs: 'jobs',
   };
   const allViews = () => [
     ...deskViews.views.map((v) => v.view),

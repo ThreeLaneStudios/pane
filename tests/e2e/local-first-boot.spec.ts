@@ -15,6 +15,9 @@ import { setupHomeView, assertLocalFirstBoot } from './home-fixtures';
  * instead of Home — `app-loaded` never appeared, `.auth-screen` was
  * present, and `assertLocalFirstBoot`'s wait for `app-loaded` timed out.
  *
+ * Since #927 Jobs is no longer on Home: it is a page on the Desk. What this test asserts (Home on
+ * boot, no sign-in, no account call) is unchanged.
+ *
  * Red output (captured against the pre-PR-B gate, pasted verbatim in the
  * PR body — not narrated in a commit message):
  *

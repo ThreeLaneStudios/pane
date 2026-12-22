@@ -22,6 +22,10 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, waitFor } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
+import { get } from 'svelte/store';
+import { deskActions } from '$lib/stores/deskActions';
+import { PAGE_TITLES } from '$lib/utils/deskPageTitles';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -98,12 +102,13 @@ beforeEach(() => {
 describe('ScheduledPanel — panel rename (C21)', () => {
   /// Mutation: revert either string back to "Scheduled"/"New schedule" —
   /// reddens (the old literal reappears, the new one is absent).
-  it('panel header reads "Jobs", button reads "New job" — not "Scheduled"/"New schedule"', async () => {
-    const { container, getByText, queryByText } = render(ScheduledPanel, {});
+  /// #927: the heading and the button are the Desk's band now: its title and the page's action.
+  it('the page title reads "Jobs", its action "New job", not "Scheduled"/"New schedule"', async () => {
+    const { container, queryByText } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
 
-    expect(getByText('Jobs')).toBeTruthy();
-    expect(getByText('New job', { exact: false })).toBeTruthy();
+    expect(PAGE_TITLES.jobs).toBe('Jobs');
+    expect(get(deskActions)?.handlers.pageAction?.label).toBe('New job');
     expect(queryByText('Scheduled')).toBeNull();
     expect(container.textContent).not.toContain('New schedule');
   });
@@ -121,7 +126,7 @@ describe('ScheduledPanel — panel rename (C21)', () => {
     const { container, getByText } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
 
-    getByText('New job', { exact: false }).click();
+    await openNewJob();
 
     await waitFor(() => {
       expect(container.querySelector('[data-testid="new-schedule-modal"]')).toBeTruthy();

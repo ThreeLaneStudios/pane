@@ -31,6 +31,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -136,7 +137,7 @@ describe('#477 — every PRESETS entry renders its required icon at both render 
   it('New job modal "Start from" cards (data-testid="modal-preset-{id}") show every preset with its own real icon, not the old placeholder dot', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     expect(modal).toBeTruthy();

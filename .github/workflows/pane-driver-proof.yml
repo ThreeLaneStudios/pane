@@ -50,11 +50,11 @@ name: pane-driver proof (#585 PR 2 of 4)
 #     decoded pixels fails this job -- a click that cannot be shown to
 #     have done anything is unproven, not merely unremarkable.
 #   STATE 4 -- an ambiguous query is refused, not guessed on (#632):
-#     runs right after STATE 1, while the app is still on the Home
-#     screen (before STATE 2 navigates away to Settings, below) -- the
-#     Home screen's own "+ New job" button is clicked once (unambiguous:
-#     before the dialog it opens exists, "New job" matches only the
-#     button). With the dialog now open, its own `<h3>` header ALSO
+#     runs right after STATE 1, before STATE 2 navigates away to
+#     Settings, below -- the Jobs page is opened from the left menu
+#     (`title=Jobs`, #927) and its "New job" button in the Desk band is
+#     clicked once (`testid=desk-band-page-action`, so the click waits for
+#     the button to exist). With the dialog now open, its own `<h3>` header ALSO
 #     reads "New job" -- the exact first-match-wins shape #632 reports
 #     (`text=Send` hitting a task card instead of the chat Send button):
 #     the SAME query now resolves to two real, visible elements.
@@ -363,19 +363,29 @@ jobs:
             console.log('✅ STATE 1: elements listed (' + n + ' clickable element(s), ' + d.result.elementCountTotal + ' total on screen)');
           "
 
-          echo "=== Open the New job dialog (unambiguous click -- the sidebar's own '+ New job' button is the only real match before the dialog it opens exists) ==="
-          if ! node e2e/pane-driver/cli.ts click "text=New job" > /tmp/pane-driver-open-modal.json; then
-            echo "❌ pane-driver click \"text=New job\" (open) failed:"; cat /tmp/pane-driver-open-modal.json; exit 1
+          echo "=== Open the Jobs page from the left menu (title=Jobs) ==="
+          if ! node e2e/pane-driver/cli.ts click "title=Jobs" > /tmp/pane-driver-open-jobs.json; then
+            echo "❌ pane-driver click \"title=Jobs\" failed:"; cat /tmp/pane-driver-open-jobs.json; exit 1
+          fi
+          cat /tmp/pane-driver-open-jobs.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-open-jobs.json', 'utf8'));
+            if (!d.ok) { console.error('❌ click \"title=Jobs\" returned ok:false -- ' + d.error); process.exit(1); }
+          "
+
+          echo "=== Open the New job dialog (the Jobs page's own button in the Desk band) ==="
+          if ! node e2e/pane-driver/cli.ts click "testid=desk-band-page-action" > /tmp/pane-driver-open-modal.json; then
+            echo "❌ pane-driver click \"testid=desk-band-page-action\" (open) failed:"; cat /tmp/pane-driver-open-modal.json; exit 1
           fi
           cat /tmp/pane-driver-open-modal.json
           node -e "
             const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-open-modal.json', 'utf8'));
-            if (!d.ok) { console.error('❌ click \"text=New job\" (open) returned ok:false -- ' + d.error); process.exit(1); }
+            if (!d.ok) { console.error('❌ click \"testid=desk-band-page-action\" (open) returned ok:false -- ' + d.error); process.exit(1); }
           "
 
           echo "=== STATE 4: an ambiguous click is REFUSED, not guessed on (the dialog's own <h3> header now ALSO reads 'New job', so the SAME query matches two real elements) ==="
           if node e2e/pane-driver/cli.ts click "text=New job" > /tmp/pane-driver-ambiguous-click.json; then
-            echo "❌ pane-driver-proof: click \"text=New job\" SUCCEEDED while ambiguous (both the sidebar button and the dialog's own <h3> header read 'New job') -- it should have refused instead of guessing which one to click:" >&2
+            echo "❌ pane-driver-proof: click \"text=New job\" SUCCEEDED while ambiguous (both the Desk band's button and the dialog's own <h3> header read 'New job') -- it should have refused instead of guessing which one to click:" >&2
             cat /tmp/pane-driver-ambiguous-click.json >&2
             exit 1
           fi
@@ -458,6 +468,18 @@ jobs:
             cat /tmp/pane-driver-press-compare.err
             echo "✅ STATE 6: press verifiably changed the screen (before/after screenshots decode to different pixels, the dialog closed)"
           fi
+
+          echo "=== Back to Home from the left menu, where STATE 7 and STATES 2 and 3 run ==="
+          # Not "title=Home": a title query matches part of a title, and the
+          # session switcher's own title names the open project ("... · Home").
+          if ! node e2e/pane-driver/cli.ts click 'css=.nav-item[title="Home"]' > /tmp/pane-driver-back-home.json; then
+            echo "❌ pane-driver click on the menu's Home item failed:"; cat /tmp/pane-driver-back-home.json; exit 1
+          fi
+          cat /tmp/pane-driver-back-home.json
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/pane-driver-back-home.json', 'utf8'));
+            if (!d.ok) { console.error('❌ click on the menu\'s Home item returned ok:false -- ' + d.error); process.exit(1); }
+          "
 
           echo "=== Open the New Session sheet (Home composer row > + New session) -- the real role=radio control STATE 7 below exercises ==="
           # One click: the session switcher's "+ New session" button in the

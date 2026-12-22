@@ -54,11 +54,11 @@ describe('rowVisualState: needs_ok (#553 4d)', () => {
     expect(rowVisualState(row({ status: 'cancelled' }))).toBe('done');
   });
 
-  /// A needs_ok row sorts like an Active row (next run order), not first.
-  it('sorts with the Active rows', () => {
+  /// #927: a row showing "Needs your OK" comes first, ahead of an earlier next run.
+  it('sorts first', () => {
     const later = row({ id: 'later', next_run_at: '2026-12-12 07:00:00', needs_ok: true });
     const sooner = row({ id: 'sooner', next_run_at: '2026-12-11 07:00:00', needs_ok: false });
-    expect(sortActiveRows([later, sooner]).map((r) => r.id)).toEqual(['sooner', 'later']);
+    expect(sortActiveRows([sooner, later]).map((r) => r.id)).toEqual(['later', 'sooner']);
   });
 });
 

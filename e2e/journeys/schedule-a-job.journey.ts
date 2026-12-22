@@ -4,14 +4,10 @@
 // `create-an-agent.journey.ts`'s voice (§25.13 rule 3) — read that file
 // first if you haven't; this one doesn't re-explain the convention.
 //
-// Entry point traced directly against `src/routes/+page.svelte`:
-// `<ScheduledPanel>` is mounted unconditionally whenever
-// `$canvasState.view === 'home'` — the default landing view on boot
-// (`canvas.ts`'s initial `view: 'home'`) — docked on the left of Home,
-// always, no toggle (`ScheduledPanel.svelte`'s own header comment, §36.3.8).
-// There is nothing to click to "open" it; this journey's first step shows
-// that it's already there, same as every other journey's opening step
-// shows a reader how to reach a feature, just without a click this time.
+// Entry point (#927): "Jobs" in the left menu, right under Home, opens the
+// Jobs page on the Desk (`CanvasRenderer.svelte`'s `jobs` view renders
+// `<ScheduledPanel>`). This journey's first step clicks it; the chat stays
+// beside the Desk for the rest of the journey.
 //
 // Fake provider endpoint: none. Scheduling a job is a local form
 // submission (`api.createScheduledJob` → the real `create_scheduled_job`
@@ -35,7 +31,7 @@
 // cards this journey's second step clicks), `"frequency-select"`, and
 // more — confirmed by direct read, `ScheduledPanel.svelte:626-1000`.
 // Neither `Settings.svelte` nor `Onboarding.svelte` is touched by this
-// journey at all (it never leaves Home), so there is no
+// journey at all (it stays on the Jobs page), so there is no
 // `check-spec-first.sh` `CORE_BEHAVIORAL_PATTERN` match and no rule-4
 // spec-touch obligation.
 //
@@ -75,13 +71,10 @@ const PREREQUISITE = `**Before you start:** connect a provider in Settings › A
 const steps: JourneyStep[] = [
   {
     name: 'see-the-jobs-panel',
-    title: `See the Jobs panel.`,
-    caption: `The Jobs panel sits on the left of Home. Give an agent a recurring job — pick a preset below to start quickly, or build one from scratch.`,
+    title: `Open Jobs.`,
+    caption: `Click “Jobs” in the left menu. Jobs opens on the Desk, beside your chat. Give an agent a recurring job: pick a preset to start quickly, or build one from scratch.`,
     action: async (tauriPage) => {
-      // Nothing to click — the panel is already docked on Home, the
-      // default landing view. This step shows a reader it's already
-      // there, the same way every other journey's opening step shows how
-      // to reach a feature, just without a click this time.
+      await tauriPage.click('.nav-item[title="Jobs"]');
       await tauriPage.waitForSelector('[data-testid="scheduled-panel"]', 10000);
     },
     check: async (tauriPage) => {

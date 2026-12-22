@@ -26,6 +26,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -100,7 +101,7 @@ describe('#3178 (C57, third attempt) — Project field: typed match ranks ahead 
   it('typing "ha" shows Harbor and Hazel Notes (the typed matches) before Home, not Home first', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = within(modal).getByTestId('project-search') as HTMLInputElement;
@@ -132,7 +133,7 @@ describe('#3178 (C57, third attempt) — Project field: typed match ranks ahead 
   it('an empty query still shows Home first, unaffected (C56 intent preserved)', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = within(modal).getByTestId('project-search') as HTMLInputElement;
@@ -146,7 +147,7 @@ describe('#3178 (C57, third attempt) — Project field: typed match ranks ahead 
   it('typing "home" still finds Home among the matches (the pin is not what ordering is testing — relevance is)', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = within(modal).getByTestId('project-search') as HTMLInputElement;

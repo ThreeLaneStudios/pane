@@ -6,6 +6,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -154,7 +155,7 @@ describe('#822 - Once date and time reset', () => {
     expect(onceInputs(utils.container).date.value).toBe('2026-06-15');
     await closeAndWait(utils);
 
-    await fireEvent.click(utils.getByText('New job'));
+    await openNewJob();
     await waitFor(() => expect(modal(utils.container)).toBeTruthy());
     await pickFrequency(utils.container, 'once');
     const { date, time } = onceInputs(utils.container);
@@ -200,7 +201,7 @@ describe('#822 - Once date and time reset', () => {
 
   it('New job set to Once creates a job at the next full hour without touching the fields', async () => {
     const utils = await setup([]);
-    await fireEvent.click(utils.getByText('New job'));
+    await openNewJob();
     await waitFor(() => expect(modal(utils.container)).toBeTruthy());
     await pickFrequency(utils.container, 'once');
     await fireEvent.input(utils.container.querySelector('textarea') as HTMLTextAreaElement, { target: { value: 'Do the thing' } });

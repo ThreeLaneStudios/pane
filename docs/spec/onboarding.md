@@ -50,7 +50,7 @@ The fields below drive every routing decision in this section. Full state-machin
 ### 6.0 Launch (local-first)
 > **Status:** SPEC LOCKED 2026-11-09 (ADR-0070, #3195). Build scope follows.
 
-Every launch opens to Home — Home chat plus the Jobs panel — with no sign-in and no network call in the launch path. On first launch, when `onboarding_completed` is unset, the provider picker (§6.2) is shown over Home; it is the only screen between launch and chat. There is no `AuthScreen`, no S7, no S8, no entitlement check at launch or on focus, and no grace-period toast. `auth_check_entitlement`, `auth_take_over_machine` and `auth_email_check` do not exist.
+Every launch opens to Home (the Home chat; Jobs is a page on the Desk since #927) with no sign-in and no network call in the launch path. On first launch, when `onboarding_completed` is unset, the provider picker (§6.2) is shown over Home; it is the only screen between launch and chat. There is no `AuthScreen`, no S7, no S8, no entitlement check at launch or on focus, and no grace-period toast. `auth_check_entitlement`, `auth_take_over_machine` and `auth_email_check` do not exist.
 
 **`account_enabled` flag.** The account surface (§6.1 sign-in, §6.1.5 session storage, Supabase CRDT sync, Settings → Account) is compiled, tested in CI, and reachable only when the `ai_settings` row `account_enabled` is `'true'`. Absent, any other value, or a failed read is off. Nothing in the UI writes the row. One reader per side:
 

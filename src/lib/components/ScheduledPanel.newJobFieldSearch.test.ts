@@ -12,6 +12,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -96,7 +97,7 @@ describe('#3171 PR 2 (C51/C57) — New job dialog Project/Agent fields are searc
   it('typing in the Project field narrows its dropdown to matching projects, "Home" always pinned', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = projectSearchIn(modal);
@@ -118,7 +119,7 @@ describe('#3171 PR 2 (C51/C57) — New job dialog Project/Agent fields are searc
   it('a Project search matching nothing still pins "Home", never shows a dangling empty dropdown', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = projectSearchIn(modal);
@@ -133,7 +134,7 @@ describe('#3171 PR 2 (C51/C57) — New job dialog Project/Agent fields are searc
   it('typing in the Agent field narrows its dropdown to matching agents only', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
     await waitFor(() => expect(getAgentsMock).toHaveBeenCalled());
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
@@ -158,7 +159,7 @@ describe('#3171 PR 2 (C51/C57) — New job dialog Project/Agent fields are searc
   it('clearing the Project search restores the full project list', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = projectSearchIn(modal);
@@ -176,7 +177,7 @@ describe('#3171 PR 2 (C51/C57) — New job dialog Project/Agent fields are searc
   it('selecting a project from the dropdown sets formProjectId and closes the dropdown', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = projectSearchIn(modal);

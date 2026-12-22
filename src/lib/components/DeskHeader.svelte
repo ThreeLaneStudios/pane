@@ -155,7 +155,7 @@
 
   // What the band names or draws changed: measure again, after the DOM is updated.
   $effect(() => {
-    void [projectName, folderName, showBoard, !!namedProjectId, pageTitle, pageSub, boardLabel, pageAction?.label];
+    void [projectName, folderName, showBoard, !!namedProjectId, pageTitle, pageSub, boardLabel, pageAction?.label, pageAction?.kind];
     measure();
   });
 
@@ -256,11 +256,12 @@
       <button
         type="button"
         class="desk-btn"
-        class:btn--primary={pageAction.kind !== 'danger'}
+        class:btn--primary={!pageAction.kind || pageAction.kind === 'primary'}
+        class:btn--outline={pageAction.kind === 'outline'}
         class:desk-btn--danger={pageAction.kind === 'danger'}
         data-testid="desk-band-page-action"
         onclick={() => run('pageAction')}
-      >{pageAction.label}</button>
+      >{#if pageAction.kind === 'outline'}{@render plusGlyph()}{/if}{pageAction.label}</button>
     {/if}
     {#if projectId}
       {#if layout.newSheet !== 'menu'}
@@ -361,7 +362,7 @@
       <span class="desk-btn desk-btn--icon btn--quiet" data-measure="board-icon">{@render boardGlyph()}</span>
     {/if}
     {#if pageAction}
-      <span class="desk-btn" data-measure="page-action"><span class="desk-band__label" data-label={pageAction.label}></span></span>
+      <span class="desk-btn" data-measure="page-action">{#if pageAction.kind === 'outline'}{@render plusGlyph()}{/if}<span class="desk-band__label" data-label={pageAction.label}></span></span>
     {/if}
     {#if projectId}
       <span class="desk-btn btn--outline" data-measure="new-sheet-full">{@render sheetGlyph()}<span class="desk-band__label" data-label="New Sheet"></span></span>

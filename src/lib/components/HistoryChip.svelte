@@ -148,6 +148,8 @@
       <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
     {:else if icon === 'due'}
       <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 12l3 3 5-6"/>
+    {:else if icon === 'jobs'}
+      <circle cx="12" cy="13" r="7"/><path d="M12 9.5V13l2.5 1.5M9 3h6"/>
     {:else if icon === 'all-tasks'}
       <polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/>
     {:else}

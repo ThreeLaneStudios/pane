@@ -23,6 +23,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ScheduledPanel from './ScheduledPanel.svelte';
+import { openNewJob } from './scheduledPanel.testHelpers';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -87,7 +88,7 @@ describe('#3178 (C57, rewrite) — New job dialog Project/Agent fields render in
   it('Project field: dropdown has no data-position / fixed-position styling, carries .dropdown-list-inline', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = within(modal).getByTestId('project-search') as HTMLInputElement;
@@ -103,7 +104,7 @@ describe('#3178 (C57, rewrite) — New job dialog Project/Agent fields render in
   it('Agent field: dropdown has no data-position / fixed-position styling, carries .dropdown-list-inline', async () => {
     const { getByText, container } = render(ScheduledPanel, {});
     await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-    await fireEvent.click(getByText('New job'));
+    await openNewJob();
 
     const modal = container.querySelector('[data-testid="new-schedule-modal"]') as HTMLElement;
     const searchInput = within(modal).getByTestId('agent-search') as HTMLInputElement;

@@ -654,6 +654,16 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
             access: ToolAccess::Read,
         },
         ToolDef {
+            name: "navigate_jobs".to_string(),
+            description: "Show the Jobs page on the Desk. Use when the user asks to see their jobs or schedules. It does not list jobs in chat; use list_jobs for that.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+            access: ToolAccess::Read,
+        },
+        ToolDef {
             name: "move_note".to_string(),
             description: "Move a note to a different project and/or folder".to_string(),
             parameters: json!({
@@ -1971,7 +1981,8 @@ mod sheets_tool_schema_tests {
         // #1002 (piece 4): +1 for read_chat_context, bringing the total to 45.
         // #907: -3 for navigate_kanban, navigate_calendar, and set_filter, bringing the total to 42.
         // #921: +1 for show_due_today, bringing the total to 43.
-        assert_eq!(tools.len(), 43, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context - 3 removed view tools + 1 show_due_today");
+        // #927: +1 for navigate_jobs, bringing the total to 44.
+        assert_eq!(tools.len(), 44, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context - 3 removed view tools + 1 show_due_today + 1 navigate_jobs");
     }
 
     // Test 2: each of the 8 sheet ToolDefs has the exact name string used in dispatch.
@@ -13611,6 +13622,30 @@ mod update_job_tests_3134_c26 {
 /// `process_notification`) — same one-type-parameter, zero-call-site-change
 /// substitution at each step; every existing concrete call site still infers
 /// `R = Wry` with no edits.
+/// #927: after the agent's own cancel, pause, or resume succeeds, the Jobs page and the menu count
+/// read again. A refused call changes nothing and says nothing.
+fn with_job_changed<R: tauri::Runtime>(
+    params: &serde_json::Value,
+    db: &DbState,
+    app: &tauri::AppHandle<R>,
+    status: &str,
+    result: Result<String, String>,
+) -> Result<String, String> {
+    if result.is_ok() {
+        let job_id = params.get("job_id").and_then(|v| v.as_str()).unwrap_or_default();
+        let session: rusqlite::Result<String> = db
+            .0
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)
+            .and_then(|conn| conn.query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", [job_id], |r| r.get(0)));
+        match session {
+            Ok(session_id) => crate::ai::scheduler::emit_chip_changed(app, job_id, &session_id, status),
+            Err(e) => eprintln!("[JOBS] Changed job {} but could not read its session to say so: {}", job_id, e),
+        }
+    }
+    result
+}
+
 pub(crate) fn execute_single_tool<R: tauri::Runtime>(
     name: &str,
     params: &serde_json::Value,
@@ -13749,6 +13784,7 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
         "navigate_all_tasks" => Ok("Navigation handled separately".to_string()),
         "navigate_trash" => Ok("Navigation handled separately".to_string()),
         "show_due_today" => Ok("View navigation handled separately".to_string()),
+        "navigate_jobs" => Ok("Navigation handled separately".to_string()),
         "move_note" => execute_move_note(params, db),
         "move_folder" => execute_move_folder(params, db),
         "list_daily_logs" => execute_list_daily_logs(params, db),
@@ -13764,9 +13800,9 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
         "schedule_job" => execute_schedule_job(params, db, context, app),
         "spawn_job" => execute_spawn_job(params, db, context, app),
         "list_jobs" => execute_list_jobs(params, db, context),
-        "cancel_job" => execute_cancel_job(params, db),
-        "pause_job" => execute_pause_job(params, db),
-        "resume_job" => execute_resume_job(params, db),
+        "cancel_job" => with_job_changed(params, db, app, "cancelled", execute_cancel_job(params, db)),
+        "pause_job" => with_job_changed(params, db, app, "paused", execute_pause_job(params, db)),
+        "resume_job" => with_job_changed(params, db, app, "pending", execute_resume_job(params, db)),
         _ => Err(format!("Unknown tool: {}", name)),
     }
 }
@@ -25118,10 +25154,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 45, "e997a5bc8453b2a897c19ec424bbdb6e6c21f53890d725555af72c72055c79e2"),
-            ("anthropic", true, 46, "3f4058327b66cd8ebe561b55a59bb1c0efd1b0b7eae712c3e56d51be573eebe2"),
-            ("openclaw", false, 42, "35f1394f0737d2a3660d808bfc6b839a94d34d71948b186deac2cb817c8e5ccf"),
-            ("openclaw", true, 43, "7cf113a1913bbc54334339be0a80a1341f46a51473ceef6be31d847c70f4db06"),
+            ("anthropic", false, 46, "2c8c869da8120dd8b711d827995dba48675a538a6e3dcff80fdd638308296577"),
+            ("anthropic", true, 47, "fd05224c5ef58d66a07d79a97cacca1daac09b91079649e766315d47efb810bb"),
+            ("openclaw", false, 43, "d489614a2082490960da0e4910272fc41d18de89fcaf0d33af03e98dfc03f8de"),
+            ("openclaw", true, 44, "4f8db146c53366a50c6e415a08644796684b0260369dfa39c0330a7f35e7e496"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
@@ -25167,6 +25203,7 @@ mod tests_1030_drop_tools_section {
         "navigate_all_tasks",
         "navigate_trash",
         "show_due_today",
+        "navigate_jobs",
         "move_note",
         "move_folder",
         "list_daily_logs",
@@ -25446,7 +25483,7 @@ mod tests_909_navigation_text {
 
     #[test]
     fn no_navigation_tool_description_says_dashboard_or_notes_browser() {
-        for name in ["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today"] {
+        for name in ["navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today", "navigate_jobs"] {
             let def = tool(name);
             let text = serde_json::to_string(&serde_json::json!({"d": def.description, "p": def.parameters})).unwrap().to_lowercase();
             assert!(!text.contains("dashboard"), "{} mentions the dashboard: {}", name, text);
@@ -26079,8 +26116,8 @@ pub(crate) mod tests_922_desk_views {
     /// below a clean baseline for the checker. It is not the real `NAV_TOOLS`
     /// and pins nothing: the pin of the real tool list is the `chat.rs` test
     /// that passes the actual private `NAV_TOOLS` to `check_desk_views`.
-    const NAV: [&str; 7] = [
-        "navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today",
+    const NAV: [&str; 8] = [
+        "navigate", "show_view", "navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "show_due_today", "navigate_jobs",
     ];
 
     fn run(json: &Value, nav: &[&str]) -> Result<(), String> {
@@ -26174,5 +26211,92 @@ pub(crate) mod tests_922_desk_views {
         let e = check_schemas(&json, &tools).unwrap_err();
         assert!(e.contains("navigate has no note_id"), "{}", e);
         assert!(e.contains("show_view's view enum is missing kanban"), "{}", e);
+    }
+}
+
+/// #927 (Part of #799), spec home-views §42.12: the Jobs page and the menu count follow the agent's
+/// own `cancel_job`, `pause_job`, and `resume_job`, and `navigate_jobs` is a registered view tool.
+#[cfg(test)]
+mod tests_927_jobs {
+    use super::*;
+    use serial_test::serial;
+    use std::sync::{Arc, Mutex};
+    use tauri::{Listener, Manager};
+
+    fn setup() -> (tauri::App<tauri::test::MockRuntime>, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("migrations");
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path, runtime_type, model) \
+             VALUES ('a-1', 'a-1', 'a-1', 'main', 0, 1, 'a-1', 'anthropic', 'test-model')",
+            [],
+        )
+        .expect("seed agent");
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, agent_id, origin, is_active, created_at, last_active_at) \
+             VALUES ('sess-job', 'workspace', 'a-1', 'job', 0, datetime('now'), datetime('now'))",
+            [],
+        )
+        .expect("seed session");
+        conn.execute(
+            "INSERT INTO agent_jobs (id, kind, title, brief, agent_id, project_id, session_id, status, created_at, updated_at) \
+             VALUES ('job-1', 'once', 'Brief', 'b', 'a-1', 'workspace', 'sess-job', 'pending', datetime('now'), datetime('now'))",
+            [],
+        )
+        .expect("seed job");
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        app.listen(crate::ai::scheduler::CHIP_CHANGED_EVENT, move |e| {
+            seen.lock().unwrap().push(serde_json::from_str(e.payload()).expect("JSON payload"));
+        });
+        (app, events)
+    }
+
+    fn call(app: &tauri::App<tauri::test::MockRuntime>, name: &str, job: &str) -> Result<String, String> {
+        let db = app.state::<DbState>();
+        execute_single_tool(name, &serde_json::json!({ "job_id": job }), &db, &None, app.handle())
+    }
+
+    #[test]
+    #[serial]
+    fn agent_pause_resume_and_cancel_emit_the_jobs_own_session() {
+        let (app, events) = setup();
+        for (name, status) in [("pause_job", "paused"), ("resume_job", "pending"), ("cancel_job", "cancelled")] {
+            events.lock().unwrap().clear();
+            call(&app, name, "job-1").unwrap_or_else(|e| panic!("{}: {}", name, e));
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![serde_json::json!({ "job_id": "job-1", "session_id": "sess-job", "status": status })],
+                "{}",
+                name
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_refused_call_emits_nothing() {
+        let (app, events) = setup();
+        assert!(call(&app, "resume_job", "job-1").is_err(), "a pending job cannot be resumed");
+        for name in ["pause_job", "resume_job", "cancel_job"] {
+            assert!(call(&app, name, "no-such-job").is_err(), "{}", name);
+        }
+        assert!(events.lock().unwrap().is_empty(), "{:?}", events.lock().unwrap());
+    }
+
+    #[test]
+    fn navigate_jobs_is_a_read_tool_with_no_parameters_beside_the_other_view_tools() {
+        let tools = get_pane_tools();
+        let pos = |n: &str| tools.iter().position(|t| t.name == n).unwrap_or_else(|| panic!("{} is registered", n));
+        let def = &tools[pos("navigate_jobs")];
+        assert!(matches!(def.access, ToolAccess::Read));
+        assert_eq!(def.parameters["properties"], serde_json::json!({}));
+        assert_eq!(pos("navigate_jobs"), pos("show_due_today") + 1);
+        assert!(def.description.contains("list_jobs"), "it points listing elsewhere: {}", def.description);
+        for name in ["Captain", "Brit", "Stia", "Reed", "Len", "Kitteh"] {
+            assert!(!def.description.contains(name), "no agent is named: {}", def.description);
+        }
     }
 }
