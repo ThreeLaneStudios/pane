@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.106] - 2026-12-22
+
 - A job waiting for your OK now says "Needs your OK" and offers Review, even while it is running, paused, or after it failed. (#1200)
 - The due-today page no longer has an empty strip across the top, and an empty day says "Nothing is due" once. (#1201)
 - A background helper or wake-up job that is waiting for your OK now shows on the Jobs page, with "Needs your OK" and Review, and counts in the menu until you answer. (#1184)
