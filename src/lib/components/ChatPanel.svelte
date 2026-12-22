@@ -501,6 +501,55 @@
     }
   }
 
+  // #1187: the reading place is held across a resize of the message list (from Home the chat narrows
+  // as the Desk opens, and widens as it closes). At the newest message, it stays there; otherwise the
+  // thing being read stays where it was: the focused control if it is showing (the history chip just
+  // clicked), else the first message showing. The position is set here; the engine's own scroll
+  // anchoring is not relied on. No timers.
+  const AT_END_SLACK = 2;
+  let atEnd = true;
+  let readingPlace: { el: Element; top: number } | null = null;
+  let listWidth = 0;
+  let listHeight = 0;
+
+  const topInList = (list: Element, el: Element) => el.getBoundingClientRect().top - list.getBoundingClientRect().top;
+
+  function saveReadingPlace(list: HTMLElement) {
+    // A resize the observer has not handled yet moved the text: the saved place still stands.
+    if (list.clientWidth !== listWidth || list.clientHeight !== listHeight) return;
+    atEnd = list.scrollHeight - list.scrollTop - list.clientHeight <= AT_END_SLACK;
+    const box = list.getBoundingClientRect();
+    const shows = (el: Element) => { const b = el.getBoundingClientRect(); return b.bottom > box.top && b.top < box.bottom; };
+    const focused = document.activeElement;
+    const el = focused && focused !== list && list.contains(focused) && shows(focused) ? focused : Array.from(list.children).find(shows);
+    readingPlace = el ? { el, top: topInList(list, el) } : null;
+  }
+
+  function keepReadingPlace(list: HTMLElement) {
+    if (typeof ResizeObserver !== 'function') return;
+    const observer = new ResizeObserver(() => {
+      const { clientWidth: width, clientHeight: height } = list;
+      // A folded chat has no size. The place is put back when it shows again.
+      if (width === listWidth && height === listHeight) return;
+      listWidth = width;
+      listHeight = height;
+      if (!width || !height) return;
+      if (atEnd) list.scrollTop = list.scrollHeight;
+      else if (readingPlace?.el.isConnected) list.scrollTop += topInList(list, readingPlace.el) - readingPlace.top;
+    });
+    const save = () => saveReadingPlace(list);
+    observer.observe(list);
+    list.addEventListener('scroll', save);
+    list.addEventListener('focusin', save);
+    return {
+      destroy() {
+        observer.disconnect();
+        list.removeEventListener('scroll', save);
+        list.removeEventListener('focusin', save);
+      },
+    };
+  }
+
   async function handleScroll() {
     if (!messagesContainer || !onLoadOlder || !hasMoreMessages || loadingOlder) return;
 
@@ -1108,7 +1157,7 @@
     </div>
   {/if}
 
-  <div class="messages-area" bind:this={messagesContainer} onscroll={handleScroll}>
+  <div class="messages-area" bind:this={messagesContainer} onscroll={handleScroll} use:keepReadingPlace>
     {#if messages.length === 0}
       <div class="empty-state">
         {#if isFreshSession}

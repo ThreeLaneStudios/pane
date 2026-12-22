@@ -6522,6 +6522,13 @@ async function openLongChat(page: Pg, side: Side925, home: boolean) {
     w.clearTimeout = (id: number) => { w.__endScrolls.delete(id); clear(id); };
   });
   await openChips(page, side, olderReplies(), { home, content: PARAGRAPH });
+  // The composer has the open session, so its row has its final height before the test scrolls.
+  await expect(page.locator('.ss-name')).toHaveText('Chips');
+  // Home was reached from a board: the Desk has left and the chat's own width glide has ended.
+  if (home) await expect.poll(() => page.evaluate(() => {
+    const app = document.querySelector('.app') as HTMLElement;
+    return app.dataset.desk === 'closed' && !app.dataset.deskGlide && document.querySelector('.app > .chat-panel')!.getAnimations().length === 0;
+  }), { message: 'Home is at rest' }).toBe(true);
   await chatAtRest(page);
   await page.evaluate(() => {
     const w = window as any;
@@ -6592,7 +6599,10 @@ for (const side of SIDES) {
   test(`#1187 from Home, a chip low on an older reply stays where it was while the chat narrows (chat ${side})`, async ({ page }) => {
     await openLongChat(page, side, true);
     const height = (await readingPlace(page)).height;
-    await readOlder(page, height - 60);
+    await readOlder(page, height - 80);
+    // Any scroll a click makes of its own happens now, not between the two measurements.
+    await chipOf(page, OLD).hover();
+    await chatAtRest(page);
     const before = await readingPlace(page);
     await chipOf(page, OLD).click();
     await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();

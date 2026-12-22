@@ -10,6 +10,7 @@
   import * as api from '$lib/api';
   import { projects } from '$lib/stores/app';
   import { canvasState } from '$lib/stores/canvas';
+  import { today } from '$lib/stores/today';
   import { ENTITY_CATEGORY, ENTITY_NOTE, ENTITY_PROJECT, ENTITY_SHEET, subscribeDataChanged } from '$lib/refreshEvent';
   import { titleWhenCut } from '$lib/utils/titleWhenCut';
   import {
@@ -52,7 +53,7 @@
   let gone = $derived(noteGone || projectGone);
   let showing = $derived(!gone && isShowing(target, $canvasState, $projects));
   let status = $derived(gone ? 'No longer available' : showing ? 'Showing' : 'Open');
-  let label = $derived(chipLabel(target, $projects, note, new Date()));
+  let label = $derived(chipLabel(target, $projects, note, $today));
   let icon = $derived(chipIcon(target, note));
 
   let dotProject = $derived(

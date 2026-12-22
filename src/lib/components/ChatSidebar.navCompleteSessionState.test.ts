@@ -121,6 +121,7 @@ beforeEach(() => {
   );
   sm.isStreamingThread.mockReset().mockReturnValue(false);
   sm.reattachCallbacks.mockReset();
+  for (const name of Object.keys(heard.tauri)) delete heard.tauri[name];
   sm.getBuffer.mockReset().mockReturnValue('');
   activeProject.set(null);
   activeChatThreadId.set(null);

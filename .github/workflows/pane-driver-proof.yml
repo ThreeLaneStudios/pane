@@ -57,7 +57,7 @@ name: pane-driver proof (#585 PR 2 of 4)
 #     the button to exist). With the dialog now open, its own `<h3>` header ALSO
 #     reads "New job" -- the exact first-match-wins shape #632 reports
 #     (`text=Send` hitting a task card instead of the chat Send button):
-#     the SAME query now resolves to two real, visible elements.
+#     the SAME query now resolves to more than one real, visible element.
 #     `pane-driver click "text=New job"` run again must return
 #     `ok:false`, naming the ambiguity and listing both matches -- not
 #     silently click whichever one the library's own first-match
@@ -83,7 +83,7 @@ name: pane-driver proof (#585 PR 2 of 4)
 #     SELECTED afterward -- not merely that the click returned (#641).
 #     Opens the New Session sheet from Home's composer row (the
 #     switcher's "+ New session" button, `testid=ss-new-line`;
-#     `AgentPickerRows.svelte`'s
+#     `NewSessionSheet.svelte`'s
 #     captain radiogroup -- a `<button role="radio">` whose visible text
 #     is split across sibling `<span>` children with no text node
 #     directly under the button itself, the exact shape four testers hit
@@ -134,6 +134,10 @@ on:
       - 'e2e/journeys/_image.ts'
       - 'e2e/helpers/screenshot.ts'
       - 'src/lib/components/ScheduledPanel.svelte'
+      - 'src/lib/components/Sidebar.svelte'
+      - 'src/lib/components/DeskHeader.svelte'
+      - 'src/lib/components/SessionSwitcher.svelte'
+      - 'src/lib/components/NewSessionSheet.svelte'
       - 'e2e/docs-template/compare-images.ts'
       - 'e2e/fixtures.ts'
       - 'scripts/ci/apt-install.sh'
@@ -383,7 +387,7 @@ jobs:
             if (!d.ok) { console.error('❌ click \"testid=desk-band-page-action\" (open) returned ok:false -- ' + d.error); process.exit(1); }
           "
 
-          echo "=== STATE 4: an ambiguous click is REFUSED, not guessed on (the dialog's own <h3> header now ALSO reads 'New job', so the SAME query matches two real elements) ==="
+          echo "=== STATE 4: an ambiguous click is REFUSED, not guessed on (the dialog's own <h3> header now ALSO reads 'New job', so the SAME query matches more than one real element) ==="
           if node e2e/pane-driver/cli.ts click "text=New job" > /tmp/pane-driver-ambiguous-click.json; then
             echo "❌ pane-driver-proof: click \"text=New job\" SUCCEEDED while ambiguous (both the Desk band's button and the dialog's own <h3> header read 'New job') -- it should have refused instead of guessing which one to click:" >&2
             cat /tmp/pane-driver-ambiguous-click.json >&2
@@ -518,7 +522,7 @@ jobs:
           fi
 
           echo "=== STATE 7 setup: find a real, currently-UNSELECTED captain radio, by the EXACT query read reports for it (#641) ==="
-          # AgentPickerRows.svelte's captain radios (base fixture: Scout
+          # NewSessionSheet.svelte's captain radios (base fixture: Scout
           # default/pre-selected, Juno not) render a <button role="radio">
           # whose visible text is split across sibling <span> children
           # with no text node directly under the button itself -- the
