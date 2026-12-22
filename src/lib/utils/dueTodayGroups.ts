@@ -110,8 +110,3 @@ export function dueTitle(date: string, now: Date): string {
 export function dueDatePill(date: string): string {
   return localDay(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
-
-/** The one line an empty day shows. */
-export function emptyDayLine(date: string): string {
-  return `Nothing is due on ${dueDateLabel(date)}.`;
-}

@@ -106,6 +106,7 @@
     toDatetimeLocalValue,
     defaultOnceDateTime,
     cronToFrequency,
+    rowJobState,
     rowVisualState,
     isDueToStart,
     isQueued,
@@ -881,16 +882,17 @@
             {@render doneRow(row)}
           {:else}
           {@const state = rowVisualState(row)}
+          {@const jobState = rowJobState(row)}
           {@const queued = isQueued(row)}
           {@const starting = !queued && isStarting(row)}
           <div
             class="sc"
             class:open={isOpenSession(row)}
             aria-current={isOpenSession(row) ? 'true' : undefined}
-            class:k-run={state === 'running'}
-            class:k-miss={state === 'missed'}
-            class:k-fail={state === 'failed'}
-            class:k-pause={state === 'paused'}
+            class:k-run={jobState === 'running'}
+            class:k-miss={jobState === 'missed'}
+            class:k-fail={jobState === 'failed'}
+            class:k-pause={jobState === 'paused'}
             class:k-needs={state === 'needs_ok'}
             onclick={() => openRow(row)}
             role="button"
@@ -1246,7 +1248,7 @@
             <div class="sc-main">
               <div class="sc-top">
                 <span class="sc-t">{row.title}</span>
-              <span class="st" class:st-needs={doneState === 'needs_ok'} class:st-done={row.status === 'done' && doneState !== 'needs_ok'} class:st-fail={row.status === 'failed' || row.status === 'stopped'} class:st-del={row.status === 'cancelled'}>
+              <span class="st" class:st-needs={doneState === 'needs_ok'} class:st-done={row.status === 'done' && doneState !== 'needs_ok'} class:st-fail={(row.status === 'failed' || row.status === 'stopped') && doneState !== 'needs_ok'} class:st-del={row.status === 'cancelled' && doneState !== 'needs_ok'}>
                 {#if doneState === 'needs_ok'}<i class="g"></i>Needs your OK
                 {:else if row.status === 'done'}Completed
                 {:else if row.status === 'failed'}Failed

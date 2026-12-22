@@ -126,20 +126,21 @@ export function partitionScheduledJobs(
  */
 export type RowVisualState = 'running' | 'missed' | 'failed' | 'paused' | 'needs_ok' | 'active' | 'done';
 
-export function rowVisualState(row: ScheduledJobRow): RowVisualState {
+/** The job's own state, whatever it is asking for. The Active row's stripe
+ *  and dim read this, so a running job keeps its edge while it waits. */
+export function rowJobState(row: ScheduledJobRow): Exclude<RowVisualState, 'needs_ok'> {
   if (row.status === 'running') return 'running';
   if (row.status === 'paused') return 'paused';
   if (isActiveStatus(row.status) && row.last_error) return 'failed';
   if (isActiveStatus(row.status) && row.missed_count > 0) return 'missed';
-  // #553 build PR 4d (spec 41.9, Matt's ruling 9): "Needs your OK" takes the
-  // place of "Active", and of "Completed" for a job that ended `done` (a
-  // one-time job that was refused still ends `done` and sits in the Done
-  // tab). Running, Missed, Failed, and Paused above win over it, and so do a
-  // failed, stopped, or deleted Done row.
-  if (row.status === 'done' && row.needs_ok) return 'needs_ok';
   if (isDoneStatus(row.status)) return 'done';
-  if (row.needs_ok) return 'needs_ok';
   return 'active';
+}
+
+/** #1200 (spec 41.9): an open request wins over every job state, on either
+ *  tab. The pill, Review, the sort, Queued, and Starting read this. */
+export function rowVisualState(row: ScheduledJobRow): RowVisualState {
+  return row.needs_ok ? 'needs_ok' : rowJobState(row);
 }
 
 /** §36.3.8/Notes: "Row sort is one flat list: failed and missed first,

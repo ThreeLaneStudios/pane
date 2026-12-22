@@ -8,11 +8,14 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A job waiting for your OK now says "Needs your OK" and offers Review, even while it is running, paused, or after it failed. (#1200)
+- The due-today page no longer has an empty strip across the top, and an empty day says "Nothing is due" once. (#1201)
 - A background helper or wake-up job that is waiting for your OK now shows on the Jobs page, with "Needs your OK" and Review, and counts in the menu until you answer. (#1184)
 - Your agent can now tell you when a job is waiting for your OK. (#1188)
 - internal: a history chip checks its note with a light lookup (`get_note_ref`) instead of reading the whole note. (#1183)
 - Opening something on the Desk no longer jumps the chat to its newest message: you stay on the reply you were reading, including from Home, where the chat narrows. (#1187)
 - "New session" now opens over the chat only, so the Desk and the menu stay usable. (#1195)
+- In the "New session" window, agent rows can now grow taller, and the "Default captain" badge can wrap onto a second line when the chat is narrow. (#1195)
 - A "Due today" chip left open past midnight now reads "Due". (#924)
 - internal: the pane-driver proof now reruns when the menu, the Desk's header, the session switcher, or the New session window changes, with a test that keeps its list of files complete. (#1192)
 - In Settings, the "Chat side" menu is now the same width as the "Theme" menu above it. (#926)

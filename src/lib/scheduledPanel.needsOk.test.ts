@@ -3,11 +3,11 @@
  * "Needs your OK" state (spec 41.9, Matt's ruling 9).
  *
  * `needs_ok` comes from `list_scheduled_jobs` (a request for the job is
- * pending). It shows in place of "Active" only: it never replaces
- * Running, Missed, Failed, or Paused, and a Done row stays Done.
+ * pending). #1200: an open request wins over every job state. The job's own
+ * state stays readable through `rowJobState`, which the row's stripe and dim use.
  */
 import { describe, it, expect } from 'vitest';
-import { rowVisualState, sortActiveRows, type ScheduledJobRow } from './scheduledPanel';
+import { rowJobState, rowVisualState, sortActiveRows, type ScheduledJobRow } from './scheduledPanel';
 
 function row(overrides: Partial<ScheduledJobRow> = {}): ScheduledJobRow {
   return {
@@ -41,17 +41,44 @@ describe('rowVisualState: needs_ok (#553 4d)', () => {
     expect(rowVisualState(row({ needs_ok: undefined }))).toBe('active');
   });
 
-  /// Mutation: test `needs_ok` before the other states, and the Running,
-  /// Failed, Missed, Paused, and Done cases redden.
-  it('does not replace Running, Missed, Failed, Paused, or a failed, stopped, or deleted Done row', () => {
-    expect(rowVisualState(row({ status: 'running' }))).toBe('running');
-    expect(rowVisualState(row({ last_error: 'boom' }))).toBe('failed');
-    expect(rowVisualState(row({ missed_count: 2 }))).toBe('missed');
-    expect(rowVisualState(row({ status: 'paused' }))).toBe('paused');
-    expect(rowVisualState(row({ status: 'done', needs_ok: false }))).toBe('done');
-    expect(rowVisualState(row({ status: 'failed' }))).toBe('done');
-    expect(rowVisualState(row({ status: 'stopped' }))).toBe('done');
-    expect(rowVisualState(row({ status: 'cancelled' }))).toBe('done');
+  /// #1200. Mutation: put any state ahead of `needs_ok` in `rowVisualState`, and its case reddens.
+  it('#1200: replaces every state, and without it each state reads as before', () => {
+    const cases: Array<[Partial<ScheduledJobRow>, string]> = [
+      [{ status: 'running' }, 'running'],
+      [{ last_error: 'boom' }, 'failed'],
+      [{ missed_count: 2 }, 'missed'],
+      [{ status: 'paused' }, 'paused'],
+      [{ status: 'done' }, 'done'],
+      [{ status: 'failed' }, 'done'],
+      [{ status: 'stopped' }, 'done'],
+      [{ status: 'cancelled' }, 'done'],
+    ];
+    for (const [over, plain] of cases) {
+      const label = JSON.stringify(over);
+      expect(rowVisualState(row(over)), label).toBe('needs_ok');
+      expect(rowVisualState(row({ ...over, needs_ok: false })), label).toBe(plain);
+      expect(rowVisualState(row({ ...over, needs_ok: undefined })), label).toBe(plain);
+    }
+  });
+
+  /// The job's own state, whatever the request. Mutation: read `needs_ok` in `rowJobState`, and this reddens.
+  it("#1200: rowJobState is the job's own state, with or without an open request", () => {
+    expect(rowJobState(row())).toBe('active');
+    expect(rowJobState(row({ status: 'running' }))).toBe('running');
+    expect(rowJobState(row({ status: 'paused', last_error: 'boom' }))).toBe('paused');
+    expect(rowJobState(row({ last_error: 'boom', missed_count: 1 }))).toBe('failed');
+    expect(rowJobState(row({ missed_count: 1 }))).toBe('missed');
+    expect(rowJobState(row({ status: 'done' }))).toBe('done');
+  });
+
+  /// #1200: a paused, failed, or missed job that needs an OK sorts first too.
+  it('#1200: a paused, failed, or missed row with a request sorts first', () => {
+    const healthy = row({ id: 'healthy', next_run_at: '2026-12-11 07:00:00', needs_ok: false });
+    const failing = row({ id: 'failing', last_error: 'boom', needs_ok: false });
+    for (const over of [{ status: 'paused', next_run_at: null }, { last_error: 'boom' }, { missed_count: 2 }]) {
+      const asking = row({ id: 'asking', ...over, needs_ok: true });
+      expect(sortActiveRows([healthy, failing, asking])[0].id, JSON.stringify(over)).toBe('asking');
+    }
   });
 
   /// #927: a row showing "Needs your OK" comes first, ahead of an earlier next run.

@@ -112,19 +112,60 @@ describe('ScheduledPanel: the "Needs your OK" pill (#553 4d, frame 7)', () => {
     expect(pillText(container)).toBe('Active');
   });
 
-  /// Mutation: let needs_ok win over Running or Failed, and this reddens.
-  it('does not replace Running or Failed', async () => {
-    listScheduledJobsMock.mockResolvedValue([row({ status: 'running' })]);
-    const running = render(ScheduledPanel, {});
-    await waitFor(() => expect(running.container.querySelector('.sc:not(.done)')).toBeTruthy());
-    expect(pillText(running.container)).toBe('Running');
-    running.unmount();
+  const activeRowEl = async (c: HTMLElement) =>
+    waitFor(() => {
+      const el = c.querySelector('[data-job-id="job-1"]') as HTMLElement;
+      expect(el).toBeTruthy();
+      return el;
+    });
 
-    listScheduledJobsMock.mockResolvedValue([row({ last_error: 'boom' })]);
-    const failed = render(ScheduledPanel, {});
-    await waitFor(() => expect(failed.container.querySelector('.sc:not(.done)')).toBeTruthy());
-    expect(pillText(failed.container)).toBe('Failed');
+  /// #1200. Mutation: let Running or Failed win over the request, and the pill reddens; drop the
+  /// stripe's own state and `k-run` or `k-fail` reddens.
+  it('#1200: replaces Running and Failed with Review, and keeps their stripes', async () => {
+    for (const [over, stripe] of [[{ status: 'running' }, 'k-run'], [{ last_error: 'boom' }, 'k-fail']] as const) {
+      listScheduledJobsMock.mockResolvedValue([row(over)]);
+      const view = render(ScheduledPanel, {});
+      const el = await activeRowEl(view.container);
+      expect(pillText(view.container), stripe).toBe('Needs your OK');
+      expect(el.querySelector('.st')?.classList.contains('st-needs'), stripe).toBe(true);
+      expect(el.querySelector('button.review'), stripe).not.toBeNull();
+      expect(el.textContent, stripe).not.toContain('Open session');
+      expect([el.classList.contains(stripe), el.classList.contains('k-needs')], stripe).toEqual([true, true]);
+      view.unmount();
+    }
   });
+
+  for (const kind of ['once', 'recurring', 'heartbeat', 'spawn', 'wake']) {
+    it(`#1200: a running ${kind} job with a request shows "Needs your OK", Review, and its running stripe`, async () => {
+      listScheduledJobsMock.mockResolvedValue([row({ kind, status: 'running' })]);
+      const { container } = render(ScheduledPanel, {});
+      const el = await activeRowEl(container);
+      expect(pillText(container)).toBe('Needs your OK');
+      expect(el.querySelector('button.review')).not.toBeNull();
+      expect(el.classList.contains('k-run')).toBe(true);
+    });
+  }
+
+  /// #1200: the pill, the sort, and Queued follow the request; the stripe or dim follows the job.
+  for (const [name, over, mark] of [
+    ['paused', { status: 'paused' }, 'k-pause'],
+    ['missed and held by the limit', { missed_count: 2, queued: true, next_run_at: '2020-01-01 00:00:00' }, 'k-miss'],
+  ] as const) {
+    it(`#1200: a ${name} job with a request sorts first, keeps ${mark}, and is not "Queued"`, async () => {
+      listScheduledJobsMock.mockResolvedValue([
+        row({ id: 'job-2', needs_ok: false, last_error: 'boom', session_id: 'session-2' }),
+        row(over),
+      ]);
+      const { container } = render(ScheduledPanel, {});
+      const el = await activeRowEl(container);
+      expect(container.querySelector('.sc:not(.done)')).toBe(el);
+      expect(el.querySelector('.st')?.textContent?.trim()).toBe('Needs your OK');
+      expect(el.querySelector('button.review')).not.toBeNull();
+      expect(el.classList.contains(mark)).toBe(true);
+      expect(el.textContent).not.toContain('Queued');
+      expect(el.querySelector('[data-testid="queued-note"]')).toBeNull();
+    });
+  }
 
   /// The existing link still leads to the card (the row's own click opens
   /// the job's session), and the row has no Allow control.
@@ -191,13 +232,29 @@ describe('ScheduledPanel: a finished one-time job on the Done tab (#553 4d)', ()
     });
   }
 
+  /// #1200. Mutation: keep `st-fail` or `st-del` on a row with a request, and the red rule paints the pill.
+  for (const status of ['failed', 'stopped', 'cancelled'] as const) {
+    it(`#1200: a ${status} row with a request shows "Needs your OK" in the warning class only, with Review`, async () => {
+      listScheduledJobsMock.mockResolvedValue([doneRow({ status })]);
+      const { container, getByText, queryByTestId } = render(ScheduledPanel, {});
+      const tab = await waitFor(() => getByText('Done').closest('span')!);
+      await fireEvent.click(tab);
+      if (status === 'cancelled') await fireEvent.click(await waitFor(() => queryByTestId('show-deleted-toggle')!));
+      await waitFor(() => expect(container.querySelector('.sc.done')).toBeTruthy());
+      expect(donePill(container)).toBe('Needs your OK');
+      const cls = container.querySelector('.sc.done .st')!.classList;
+      expect([cls.contains('st-needs'), cls.contains('st-fail'), cls.contains('st-del'), cls.contains('st-done')]).toEqual([true, false, false, false]);
+      expect(container.querySelector('.sc.done button.review')).not.toBeNull();
+    });
+  }
+
   it('says "Completed" when no request is pending, and keeps Failed and Stopped', async () => {
     listScheduledJobsMock.mockResolvedValue([doneRow({ needs_ok: false })]);
     const a = render(ScheduledPanel, {});
     await openDoneTab(a.container, a.getByText);
     expect(donePill(a.container)).toBe('Completed');
     a.unmount();
-    listScheduledJobsMock.mockResolvedValue([doneRow({ status: 'failed' })]);
+    listScheduledJobsMock.mockResolvedValue([doneRow({ status: 'failed', needs_ok: false })]);
     const b = render(ScheduledPanel, {});
     await openDoneTab(b.container, b.getByText);
     expect(donePill(b.container)).toBe('Failed');
@@ -284,6 +341,9 @@ describe('ScheduledPanel: a waiting helper or wake-up job (#1184)', () => {
       listScheduledJobsMock.mockResolvedValue([row({ kind, status: 'running' }), row({ id: 'job-2', kind, session_id: 'session-2' })]);
       const { container } = render(ScheduledPanel, {});
       await waitFor(() => expect(container.querySelectorAll('.sc:not(.done)')).toHaveLength(2));
+      const running = container.querySelector('[data-job-id="job-1"]') as HTMLElement;
+      expect(running.querySelector('.st')?.textContent?.trim()).toBe('Needs your OK');
+      expect(running.querySelector('button.review')).not.toBeNull();
       const pending = container.querySelector('[data-job-id="job-2"]') as HTMLElement;
       expect(pending.querySelector('.st')?.textContent?.trim()).toBe('Needs your OK');
       expect(pending.querySelector('button.review')).not.toBeNull();
