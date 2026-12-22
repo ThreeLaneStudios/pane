@@ -3,8 +3,9 @@
    * DueTodayView.svelte: #923 (Part of #799), spec `docs/spec/home-views.md` §42.6.
    *
    * The Desk page the agent opens for "What is due today?". It lists every task and every
-   * task-list item due on one day, from every project, and lets you tick them. The band
-   * above it (DeskHeader) is empty on this page: the heading and the day are in the page.
+   * task-list item due on one day, from every project, and lets you tick them. The frame
+   * draws no band above it (#1201): the heading and the day are in the page. On an empty day the
+   * summary line says "Nothing is due", once.
    *
    * The composed block (§42.6): one centred column, at most `--due-block-max-width` wide,
    * with no card of its own, holding the heading, the day in words, the summary line, and
@@ -41,7 +42,6 @@
     groupDueRows,
     summaryLine,
     isDueDate,
-    emptyDayLine,
     dueDatePill,
     dueDateLabel,
     dueTitle,
@@ -49,7 +49,6 @@
   } from '$lib/utils/dueTodayGroups';
 
   let date = $derived($canvasState.context.date);
-  let dateOk = $derived(isDueDate(date));
   // The clock, taken when the day changes and at each read.
   let now = $state(new Date());
   let title = $derived(dueTitle(date ?? '', now));
@@ -209,8 +208,6 @@
       <p class="due__state due__state--error" data-testid="due-today-error" role="alert">{loadError}</p>
     {:else if !loaded}
       <p class="due__state" data-testid="due-today-loading">Loading...</p>
-    {:else if rows.length === 0 && dateOk}
-      <p class="due__state" data-testid="due-today-empty">{emptyDayLine(date as string)}</p>
     {:else}
       {#each groups as g (g.key)}
         <section class="due__group" data-group={g.key}>
