@@ -72,16 +72,9 @@ const MOCK_PROJECTS = [
   { id: 'proj_2', name: 'Personal Journal', category: 'Personal', is_favorite: true, parent_id: null, sort_order: 1, created_at: now, updated_at: now },
 ];
 
-// #1074: the six toHaveScreenshot tests below (narrow, medium, wide, each at
-// rest and on hover) are skipped for the one chat, one Desk milestone by
-// Matt's ruling of Dec 16, 2026: Home's layout changes all milestone, so new
-// screenshots are taken once, when the new UI is done. The baselines are stale
-// from PR #1073 and are left as they are on purpose. Switch these back on
-// under #1074 (regenerate on macos-latest, remove the skips).
 for (const [band, viewport] of Object.entries(VIEWPORTS)) {
   test.describe(`#3190 C65 final — sidebar overlay visual (${band}, ${viewport.width}px)`, () => {
     test(`${band} at rest`, async ({ page }) => {
-      test.skip(true, '#1074: skipped for the one chat, one Desk milestone by Matt\'s ruling of Dec 16, 2026; baselines are stale from PR #1073; switch back on under #1074');
       await page.setViewportSize(viewport);
       await setupHomeView(page, { projects: MOCK_PROJECTS });
       await page.waitForSelector('.sidebar', { timeout: 10000 });
@@ -95,7 +88,6 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
     });
 
     test(`${band} on hover`, async ({ page }) => {
-      test.skip(true, '#1074: skipped for the one chat, one Desk milestone by Matt\'s ruling of Dec 16, 2026; baselines are stale from PR #1073; switch back on under #1074');
       await page.setViewportSize(viewport);
       await setupHomeView(page, { projects: MOCK_PROJECTS });
       await page.waitForSelector('.sidebar', { timeout: 10000 });

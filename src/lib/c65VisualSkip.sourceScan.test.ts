@@ -4,46 +4,65 @@ import { resolve } from 'node:path';
 
 /**
  * #905 / #799 / #1074: the six `toHaveScreenshot` comparisons in the C65
- * sidebar-overlay spec are switched off for the one chat, one Desk
- * milestone (Matt's ruling, Dec 16, 2026). This scan makes sure the skip
- * can never be silent: IF the comparisons are skipped, the skip names
- * #1074, the issue that tracks switching them back on. It passes with no
- * skip too, so it stays green after #1074 removes the skip.
+ * sidebar-overlay spec were switched off for the one chat, one Desk
+ * milestone and are switched back on under #1074. This scan keeps them on:
+ * no `skip`, `fixme`, or `only` may turn any of the six off.
  */
 const SPEC = resolve(__dirname, '../../tests/e2e/c65-sidebar-overlay-visual.spec.ts');
 
-function screenshotSection(src: string): string {
+function screenshotSection(src: string): { before: string; section: string } {
   // Start at the comment block above the loop, so the comment is in scope.
   const marker = src.indexOf('test.describe(`#3190 C65 final');
   const start = marker < 0 ? -1 : src.lastIndexOf('\n\n', marker);
   const end = src.indexOf('#905 piece 905b');
   expect(start, 'screenshot describe block not found').toBeGreaterThan(-1);
   expect(end, '#905b marker not found').toBeGreaterThan(start);
-  return src.slice(start, end);
+  return { before: src.slice(0, start), section: src.slice(start, end) };
 }
 
-describe('c65 sidebar overlay visual spec: skip names #1074', () => {
+/** Every line that would stop one of the six from running. */
+function disablers(src: string): string[] {
+  const code = (text: string) => text.split('\n').filter((l) => !/^\s*(?:\/\/|\/?\*)/.test(l));
+  const { before, section } = screenshotSection(src);
+  return [
+    // On the six themselves, or above them where it applies to the whole file.
+    ...code(before + section).filter((l) => /\.(?:skip|fixme|only)\b/.test(l)),
+    // Below them: `only` anywhere drops the six, and so does a top-level
+    // `test.skip(...)` or `test.fixme(...)` with no test title.
+    ...code(src.slice(before.length + section.length)).filter(
+      (l) =>
+        /\b(?:test|describe)(?:\.\w+)*\.only\b/.test(l) ||
+        /^test\.(?:skip|fixme)\((?!\s*['"`])/.test(l),
+    ),
+  ].map((l) => l.trim());
+}
+
+describe('c65 sidebar overlay visual spec: the six comparisons stay on (#1074)', () => {
   const src = readFileSync(SPEC, 'utf8');
-  const section = screenshotSection(src);
+  const fixture = (above: string, inside: string, below: string) =>
+    `${above}\n\nfor (;;) {\n  test.describe(\`#3190 C65 final\`, () => {\n${inside}\n  });\n}\n// #905 piece 905b\n${below}\n`;
 
   it('still holds the screenshot comparisons (not deleted)', () => {
+    const { section } = screenshotSection(src);
     expect(section).toContain('toHaveScreenshot(`c65-${band}-rest.png`');
     expect(section).toContain('toHaveScreenshot(`c65-${band}-hover.png`');
   });
 
-  it('every skip of the screenshot comparisons names #1074', () => {
-    const skipLines = section
-      .split('\n')
-      .filter((l) => /\b(?:test|test\.describe)\.(?:skip|fixme)\b/.test(l) && !l.trim().startsWith('//'));
-    for (const line of skipLines) {
-      expect(line, `skip without #1074: ${line.trim()}`).toContain('#1074');
+  it('has no skip, fixme, or only on the six', () => {
+    expect(disablers(src)).toEqual([]);
+  });
+
+  it('the scan catches every way of turning the six off', () => {
+    for (const line of ["test.skip(true, '#1074');", 'test.fixme();', "test.only('x', f);", "test.describe.skip('x', f);"]) {
+      expect(disablers(fixture('', line, '')), `inside: ${line}`).toEqual([line]);
+      expect(disablers(fixture(line, '', '')), `above: ${line}`).toEqual([line]);
+    }
+    for (const line of ['test.skip(true);', 'test.fixme();', "test.only('x', f);"]) {
+      expect(disablers(fixture('', '', line)), `below: ${line}`).toEqual([line]);
     }
   });
 
-  it('a skipped section carries the comment naming #1074', () => {
-    const skipped = /\b(?:test|test\.describe)\.(?:skip|fixme)\b/.test(section);
-    if (skipped) {
-      expect(section).toMatch(/\/\/[^\n]*#1074/);
-    }
+  it('the scan ignores comments and a skip on another test below', () => {
+    expect(disablers(fixture('// test.skip(true)', '    // test.only(', "  test.skip(isLinux, 'x');"))).toEqual([]);
   });
 });
