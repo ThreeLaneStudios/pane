@@ -5717,25 +5717,40 @@ function dueRowProblems(b: DueBoxes): string[] {
   return out;
 }
 
+/** The Desk body's own box. */
+async function deskBody(page: Pg) {
+  return page.evaluate(() => {
+    const b = document.querySelector('[data-testid="desk-frame-body"]')!.getBoundingClientRect();
+    return { left: b.left, top: b.top, width: b.width, height: b.height };
+  });
+}
+type DeskBody = Awaited<ReturnType<typeof deskBody>>;
+
+/** #1201: no band, and the body has the band's room too, against a page `under` the band. */
+function expectNoBand(geo: BandGeometry, body: DeskBody, under: BandGeometry, underBody: DeskBody) {
+  const note = `bands ${geo.bands}, frame ${JSON.stringify(geo.frame)}, body ${JSON.stringify(body)}; under the band: frame ${JSON.stringify(under.frame)}, band ${JSON.stringify(under.band)}, body ${JSON.stringify(underBody)}`;
+  expect(geo.bands, `no band: ${note}`).toBe(0);
+  expect(sameBox(geo.frame, under.frame), `the same frame rectangle: ${note}`).toBe(true);
+  const want = { left: underBody.left, top: under.band!.top, width: underBody.width, height: underBody.height + under.band!.height };
+  expect(sameBox(body, want), `the body takes the band's room, ${JSON.stringify(want)}: ${note}`).toBe(true);
+}
+
 for (const side of SIDES) {
-  test(`#923 the page: the band and frame are All Tasks' (the band empty, the heading and date in the block), three groups in order with counts, every checkbox and title is the control under its centre, every row is inside the body, and the dot is the row's color (chat ${side})`, async ({ page }) => {
+  test(`#923 the page: no band and All Tasks' frame (the heading and date in the block), three groups in order with counts, every checkbox and title is the control under its centre, every row is inside the body, and the dot is the row's color (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS);
     await goToDeskPage(page, 'allTasks');
     await deskPageUp(page, 'allTasks');
+    await settleDeskMotion(page);
     const tasksPage = await bandGeometry(page);
+    const tasksBody = await deskBody(page);
     await showDue(page);
     await settleDeskMotion(page);
     const dueGeo = await bandGeometry(page);
+    expectNoBand(dueGeo, await deskBody(page), tasksPage, tasksBody);
     const b = await dueBoxes(page);
-    const msg = `frame ${JSON.stringify(dueGeo.frame)}, band ${JSON.stringify(dueGeo.band)}, pad ${dueGeo.pad}`;
-    expect(dueGeo.bands, 'one band').toBe(1);
-    expect(sameBox(dueGeo.frame, tasksPage.frame), `the frame is All Tasks' frame: ${msg} vs ${JSON.stringify(tasksPage.frame)}`).toBe(true);
-    expect(sameBox(dueGeo.band, tasksPage.band), `the band is All Tasks' band: ${msg} vs ${JSON.stringify(tasksPage.band)}`).toBe(true);
-    expect(dueGeo.pad, `the band's padding is All Tasks' padding: ${msg}`).toEqual(tasksPage.pad);
-    expect([b.bandTitle, b.bandSub], 'the band draws nothing on this page').toEqual([null, null]);
     expect(b.pageTitle, 'the heading is in the block').toBe('Due today');
     expect(b.pageDate, 'the date is under the heading').toBe(DUE_LABEL);
-    expect(b.bandProject, 'no dot, project name, Project settings, New Note, New Sheet, or Board in the band').toEqual([0, 0, 0, 0, 0, 0]);
+    expect(b.bandProject, 'no dot, project name, Project settings, New Note, New Sheet, or Board').toEqual([0, 0, 0, 0, 0, 0]);
     expect(b.headings, `three groups in order with their counts: ${b.headings.join(' | ')}`).toEqual(['Tasks 2', 'Task-list items 2', 'Done 2']);
     expect(b.summary).toBe('4 open, 2 done · every project');
     expect(b.bodyOverflowX, 'the body is the one scroll').not.toBe('scroll');
@@ -5763,6 +5778,12 @@ for (const side of SIDES) {
       const expected = want ? 'rgb(51, 102, 204)' : await page.evaluate(() => { const t = document.createElement('i'); t.style.background = 'var(--fg-4)'; document.body.appendChild(t); const c = getComputedStyle(t).backgroundColor; t.remove(); return c; });
       expect(r.dotBg, `${r.id}: the dot is ${want ?? 'the muted token'}`).toBe(expected);
     }
+    // #1201: leaving brings the band back at All Tasks' usual rectangle.
+    await goToDeskPage(page, 'allTasks');
+    await deskPageUp(page, 'allTasks');
+    const back = await bandGeometry(page);
+    expect(sameBox(back.band, tasksPage.band), `All Tasks' band is back: ${JSON.stringify(back.band)} vs ${JSON.stringify(tasksPage.band)}`).toBe(true);
+    expect(back.pad, `with its padding: ${back.pad} vs ${tasksPage.pad}`).toEqual(tasksPage.pad);
   });
 
   test(`#923 narrow: at --desk-min-width a long project name and a long title end in an ellipsis, the checkbox, dot, and pill keep their size and sit whole inside, and nothing scrolls sideways or leaves the window (chat ${side})`, async ({ page }) => {
@@ -5797,11 +5818,13 @@ for (const side of SIDES) {
     }
   });
 
-  test(`#923 a tick: the checkbox calls update_note, the row moves to Done, focus is on that item's checkbox inside Done, and the frame and band do not move (chat ${side})`, async ({ page }) => {
+  test(`#923 a tick: the checkbox calls update_note, the row moves to Done, focus is on that item's checkbox inside Done, and the frame and body do not move, with no band (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS);
     await showDue(page);
     await settleDeskMotion(page);
     const before = await bandGeometry(page);
+    const bodyBefore = await deskBody(page);
+    expect(before.bands, `no band: ${JSON.stringify(before.band)}`).toBe(0);
     await page.locator('[data-item-id="due_t1"] input[type="checkbox"]').click();
     await expect(page.locator('[data-group="done"] [data-item-id="due_t1"]')).toBeVisible();
     const calls = await page.evaluate(() => (window as any).__due.calls);
@@ -5814,38 +5837,42 @@ for (const side of SIDES) {
     expect(active, 'the active element is the item\'s checkbox, inside Done').toEqual({ tag: 'INPUT', type: 'checkbox', item: 'due_t1', group: 'done' });
     const after = await bandGeometry(page);
     expect(sameBox(after.frame, before.frame), `the frame did not move: ${JSON.stringify(before.frame)} -> ${JSON.stringify(after.frame)}`).toBe(true);
-    expect(sameBox(after.band, before.band), `the band did not move: ${JSON.stringify(before.band)} -> ${JSON.stringify(after.band)}`).toBe(true);
+    const bodyAfter = await deskBody(page);
+    expect(sameBox(bodyAfter, bodyBefore), `the body did not move: ${JSON.stringify(bodyBefore)} -> ${JSON.stringify(bodyAfter)}`).toBe(true);
+    expect(after.bands, `still no band: ${JSON.stringify(after.band)}`).toBe(0);
     expect((await dueBoxes(page)).summary).toBe('3 open, 3 done · every project');
   });
 
-  test(`#923 an empty day: the view opens with its heading in the block, an empty band, and one message, no groups, and the same frame as every page (chat ${side})`, async ({ page }) => {
+  test(`#923 an empty day: the view opens with its heading in the block, no band, "Nothing is due" once, no groups, and the same frame as every page (chat ${side})`, async ({ page }) => {
     await openDue(page, side, []);
     await goToDeskPage(page, 'allTasks');
     await deskPageUp(page, 'allTasks');
+    await settleDeskMotion(page);
     const tasksPage = await bandGeometry(page);
+    const tasksBody = await deskBody(page);
     await showDue(page);
     await settleDeskMotion(page);
     const geo = await bandGeometry(page);
+    expectNoBand(geo, await deskBody(page), tasksPage, tasksBody);
     const b = await dueBoxes(page);
-    await expect(page.locator('[data-testid="due-today-empty"]')).toHaveText(`Nothing is due on ${DUE_LABEL}.`);
-    expect(b.summary).toBe('Nothing is due');
+    await expect(page.locator('[data-testid="due-today-summary"]')).toHaveText('Nothing is due');
+    const words = (await page.locator('[data-testid="due-today-view"]').textContent()) ?? '';
+    expect(words.match(/Nothing is due/g)?.length, `said once: ${words.replace(/\s+/g, ' ').trim()}`).toBe(1);
     expect(b.headings, 'no groups').toEqual([]);
     expect(b.rows, 'no rows').toEqual([]);
-    expect([b.bandTitle, b.bandSub], 'the band draws nothing').toEqual([null, null]);
     expect(b.pageTitle, 'the heading is in the block').toBe('Due today');
-    expect(sameBox(geo.frame, tasksPage.frame), `the same frame rectangle: ${JSON.stringify(geo.frame)} vs ${JSON.stringify(tasksPage.frame)}`).toBe(true);
-    expect(sameBox(geo.band, tasksPage.band), 'the same band rectangle').toBe(true);
   });
 
-  test(`#923 the arrival: from the board the new body arrives with desk-arrive for the token duration, the frame and band do not move, and the same date again does not replay it (chat ${side})`, async ({ page }) => {
+  test(`#923 the arrival: from the board the new body arrives with desk-arrive for the token duration, the frame does not move, no band is drawn, the body takes its room, and the same date again does not replay it (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS);
     const start = await bandGeometry(page);
+    const startBody = await deskBody(page);
     const { before, held } = await arriveOn(page, 'dueToday', { holdAt: 110 });
     expect(held, 'the new body had an animation to hold').not.toBeNull();
     expect(held!.cs.animationName, 'the arrival keyframe').toBe('desk-arrive');
     expect(held!.bodies, 'one body: the old page is gone').toBe(1);
     expect(sameBox(held!.rects.frame, before.frame), 'the frame holds during').toBe(true);
-    expect(sameBox(held!.rects.band, before.band), 'the band holds during').toBe(true);
+    expect(held!.rects.band, `no band during: ${JSON.stringify(held!.rects.band)}`).toBeNull();
     const tokens = await restingBody(page);
     expect(tokens.cls).toContain('desk-arrive');
     expect(tokens.duration, `the computed duration (${tokens.duration}) is the token (${tokens.token})`).toBe(tokens.token);
@@ -5865,8 +5892,7 @@ for (const side of SIDES) {
     });
     expect(bodyMark, 'the same date again keeps its body and plays nothing').toEqual({ same: true, animations: 0 });
     const end = await bandGeometry(page);
-    expect(sameBox(end.frame, start.frame), 'the frame holds after').toBe(true);
-    expect(sameBox(end.band, start.band), 'the band holds after').toBe(true);
+    expectNoBand(end, await deskBody(page), start, startBody);
   });
 }
 
@@ -5944,7 +5970,7 @@ for (const side of SIDES) {
       const events = await load('/src/lib/refreshEvent.ts');
       events.dispatchDataChanged('any', events.ENTITY_NOTE, events.REASON_EDITED);
     });
-    await expect(page.locator('[data-testid="due-today-empty"]')).toBeVisible();
+    await expect(page.locator('[data-testid="due-today-summary"]')).toHaveText('Nothing is due');
     const empty = await dueBlockBoxes(page);
     expect(empty.blockHeight, `the empty block is shorter: ${dueBlockMsg(empty)}`).toBeLessThan(two.blockHeight);
     expectDueHeightRule(empty, 'empty day');
@@ -6177,7 +6203,7 @@ for (const side of SIDES) {
     await expect(chipOf(page, 'm_due').locator('.history-chip__label')).toHaveText('Due › Monday, December 7');
     await chipOf(page, 'm_due').click();
     await expect(page.locator('[data-testid="due-today-title"]')).toHaveText('Due');
-    await expect(page.locator('[data-testid="due-today-empty"]')).toHaveText('Nothing is due on Monday, December 7.');
+    await expect(page.locator('[data-testid="due-today-summary"]')).toHaveText('Nothing is due');
     await expect(chipOf(page, 'm_due').locator('.history-chip__status')).toHaveText('Showing');
   });
 }

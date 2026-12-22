@@ -168,11 +168,12 @@ describe('what it draws', () => {
 });
 
 describe('an empty day, loading, and errors', () => {
-  it('an empty day still opens: the summary and one line, and no groups', async () => {
+  it('#1201: an empty day still opens and says "Nothing is due" once, with no groups', async () => {
     rowsNow = [];
     await open();
     expect(q('[data-testid="due-today-summary"]')!.textContent).toBe('Nothing is due');
-    expect(q('[data-testid="due-today-empty"]')!.textContent).toBe('Nothing is due on Saturday, December 12.');
+    expect(q('[data-testid="due-today-view"]')!.textContent!.match(/Nothing is due/g)).toHaveLength(1);
+    expect(q('[data-testid="due-today-empty"]')).toBeNull();
     expect(qa('[data-group]')).toHaveLength(0);
   });
 

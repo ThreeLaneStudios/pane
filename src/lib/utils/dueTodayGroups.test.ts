@@ -12,7 +12,6 @@ import {
   isDueDate,
   dueDateLabel,
   dueDatePill,
-  emptyDayLine,
   dueTitle,
   type DueRow,
 } from './dueTodayGroups';
@@ -134,10 +133,6 @@ describe('dates', () => {
   it('the pill is absolute and short', () => {
     expect(dueDatePill('2026-07-20')).toBe('Jul 20');
     expect(dueDatePill('2026-12-01')).toBe('Dec 1');
-  });
-
-  it('the empty day line names the date', () => {
-    expect(emptyDayLine('2026-12-12')).toBe('Nothing is due on Saturday, December 12.');
   });
 });
 
