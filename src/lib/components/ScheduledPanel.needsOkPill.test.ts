@@ -254,7 +254,7 @@ describe('ScheduledPanel: a finished one-time job on the Done tab (#553 4d)', ()
     await openDoneTab(a.container, a.getByText);
     expect(donePill(a.container)).toBe('Completed');
     a.unmount();
-    listScheduledJobsMock.mockResolvedValue([doneRow({ status: 'failed' })]);
+    listScheduledJobsMock.mockResolvedValue([doneRow({ status: 'failed', needs_ok: false })]);
     const b = render(ScheduledPanel, {});
     await openDoneTab(b.container, b.getByText);
     expect(donePill(b.container)).toBe('Failed');
