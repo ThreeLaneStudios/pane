@@ -474,6 +474,40 @@ describe('#1218 a once job reads its stored local time, with no zone conversion'
   });
 });
 
+describe('#3134 C26 — cronToFrequency (the recurring-job inverse formatter, Ruling 3)', () => {
+  /** Named test: all 4 of `buildCron()`'s own literal shapes classify
+   *  correctly, inverse-round-tripping the exact strings that function
+   *  produces. Mutation (run for this PR, see report): widen the DAILY
+   *  dow check to also accept the weekdays dow value — the weekdays
+   *  case then misclassifies as daily, and the "weekdays" assertion
+   *  below reddens (observes daily's shape instead). */
+  it('classifies all 4 known buckets', () => {
+    expect(cronToFrequency('0 9 * * *')).toEqual({ frequency: 'daily', time: '09:00' });
+    expect(cronToFrequency('30 9 * * 1-5')).toEqual({ frequency: 'weekdays', time: '09:30' });
+    expect(cronToFrequency('15 14 * * 1')).toEqual({ frequency: 'weekly', time: '14:15' });
+    expect(cronToFrequency('45 */4 * * *')).toEqual({ frequency: 'hourly', time: '00:45' });
+  });
+
+  // Named test (Ruling 3's own detection rule, the required "no
+  // fidelity loss" trigger): a cron the picker cannot express returns
+  // null. Mutation: loosen the hourly check to match any step value in
+  // the hour field (not literally "every 4 hours") -- the every-2-hours
+  // case below would misclassify as hourly instead of null, reddening
+  // that assertion.
+  it('returns null for an unmapped cron (the raw-field trigger)', () => {
+    expect(cronToFrequency('7 3 * * 2,4')).toBeNull();
+    expect(cronToFrequency('7 */2 * * *')).toBeNull();
+    expect(cronToFrequency('0 9 1 * *')).toBeNull(); // day-of-month set — none of the 4 buckets ever set this
+    expect(cronToFrequency('not a cron')).toBeNull();
+  });
+
+  it('rejects out-of-range minute/hour values rather than misclassifying them', () => {
+    expect(cronToFrequency('99 9 * * *')).toBeNull();
+    expect(cronToFrequency('0 99 * * *')).toBeNull();
+  });
+});
+
+
 describe('#846 - defaultOnceDateTime (next full hour for a new Once job)', () => {
   it('gives the next full hour the same day', () => {
     expect(defaultOnceDateTime(new Date('2026-12-12T14:20:00Z'), 'UTC')).toEqual({ date: '2026-12-12', time: '15:00' });
