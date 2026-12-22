@@ -108,7 +108,19 @@
       ? preMenuFocusEl
       : sidebarEl?.querySelector<HTMLButtonElement>('.nav-item[aria-label="Toggle sidebar menu"]');
     preMenuFocusEl = null;
-    target?.focus();
+    // After the menu has closed (#1225): a rail button has no box while the
+    // menu is open, and an element with no box cannot take focus.
+    tick().then(() => target?.focus());
+  }
+
+  /** #1217: the box closes from a click on a notification or outside it, and
+   *  the menu closes with it. The box is inside the menu, so when it goes away
+   *  under the pointer no `mouseleave` need arrive to clear `isHovering`. A
+   *  pinned menu stays open, and `hoverSuppressed` is not set, so the next
+   *  hover opens the menu as usual. The bell button itself does not use this. */
+  function closeNotifications() {
+    panelOpen = false;
+    isHovering = false;
   }
 
   // Bound on .sidebar's own onkeydown (not svelte:window) because these
@@ -722,7 +734,7 @@
         {@const catCollapsed = isCatCollapsed(group.name)}
         <button
           class="ps-rail__dotbtn"
-          onclick={() => { $sidebarCollapsed = false; }}
+          onclick={openMenuFromKeyboard}
           title={group.isUncategorized ? 'Uncategorized' : group.name}
           aria-label={group.isUncategorized ? 'Uncategorized projects' : group.name}
         >
@@ -735,7 +747,7 @@
           {#each group.projects as { project, color } (project.id)}
             <button
               class="ps-rail__dotbtn"
-              onclick={() => { $sidebarCollapsed = false; }}
+              onclick={openMenuFromKeyboard}
               title={project.name}
               aria-label={project.name}
             >
@@ -853,11 +865,11 @@
         class="panel-overlay"
         role="button"
         tabindex="-1"
-        onclick={() => { panelOpen = false; }}
+        onclick={closeNotifications}
         onkeydown={(e) => { if (e.key === 'Escape') panelOpen = false; }}
       ></div>
       <NotificationPanel
-        bind:panelOpen
+        bind:panelOpen={() => panelOpen, (open) => { if (open) panelOpen = true; else closeNotifications(); }}
         onRefreshBadge={refreshBadge}
       />
     {/if}
@@ -1061,35 +1073,15 @@
      hover-expand (`.sidebar:hover`/`.sidebar.expanded` above) now
      applies unconditionally in both. */
 
-  .sidebar.collapsed .projects-section {
+  /* #1225: the menu shows one of two things at every width: the project list
+     when `.expanded` (pinned, hovered, or with a menu or the notification box
+     open), else the rail's dots and arrows. Never both (#2875). `.collapsed`
+     is the window's width band and does not decide this. */
+  .sidebar:not(.expanded) .projects-section {
     display: none;
   }
 
-  /* #3190 (C65 final): the rule above hid .projects-section whenever
-     .collapsed was set, which includes the entire hover-expanded window
-     (hover never clears .collapsed - see the note above). That is the
-     medium-width bug: the box widened to 220px but this rule still fired,
-     so only .ps-rail's dots/chevrons were ever visible, never labels.
-     Same dual-selector escape every other reveal rule in this file already
-     uses (.nav-label, .ps-cat__label, etc.) - on hover or .expanded, show
-     the real label list again, same as the >=1200 state. */
-  /* #502: dropped the `:hover` half — hover no longer has an
-     independent CSS existence here, it's folded into `.expanded` via
-     `isHovering` (see sidebarExpanded above). */
-  .sidebar.collapsed.expanded .projects-section {
-    display: block;
-  }
-
-  /* #3190 (C65 final): inverse of the rule above, and the other half of
-     keeping #2875/#2879's invariant intact - .ps-rail and .projects-section
-     must never both be visible at once (61cb6d30 added the base
-     .projects-section hide rule for exactly that reason). .ps-rail's own
-     {#if} guard (see the template above) no longer depends on
-     $sidebarCollapsed, so it stays mounted through hover/expanded - this
-     CSS rule is what hides it there, the mirror image of revealing
-     .projects-section in the same two states. */
-  /* #502: dropped the `:hover` half, same reasoning as above. */
-  .sidebar.collapsed.expanded .ps-rail {
+  .sidebar.expanded .ps-rail {
     display: none;
   }
 
@@ -1185,27 +1177,24 @@
   }
 
   /* ── C2 (#2141): Collapsed rail dots ──────────────────────────────── */
-  /* #3190 (C65 final): hidden by default now that the mount `{#if}` no
-     longer gates on `$sidebarCollapsed` (it mounts at every width once
-     grouped). Shown only inside `.sidebar.collapsed` below, and the
-     hover/expanded hide rules above (higher specificity: 4 class-level
-     selectors vs. this rule's 1) win back out of that during hover-expand
-     regardless of source order. */
+  /* #1225: shown whenever the menu is closed (see the `.expanded` rule above).
+     A rail longer than the window scrolls, with no scrollbar to move the dots,
+     so Notifications and Settings below it stay in the window. */
   .ps-rail {
-    display: none;
+    display: flex;
     flex-direction: column;
     align-items: center;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: none;
     padding: 4px 0;
     padding-left: 2px; /* Fix 2141-svg: shift dot center from 20.5px to 21px (content box = 38px, center = 2 + 19 = 21px) */
-  }
-
-  .sidebar.collapsed .ps-rail {
-    display: flex;
   }
 
   .ps-rail__dotbtn {
     width: 100%;
     height: 30px;
+    flex-shrink: 0;
     border-radius: 8px;
     display: flex;
     align-items: center;
