@@ -6703,6 +6703,13 @@ async function expectSheetInColumn(page: Pg) {
   expect(Math.min(b.sheet.x - b.column.x, b.column.x + b.column.width - (b.sheet.x + b.sheet.width)), `the window keeps its gap from the column's edges: ${note}`).toBeGreaterThanOrEqual(8 - EPS925);
   expect(b.scrollWidth, `nothing is wider than the window: ${note}`).toBeLessThanOrEqual(b.clientWidth);
   expect(b.menuUnder, `the menu is under the pointer on the menu: ${note}`).toBe(true);
+  // Each captain's row holds its own name, badge, and model: nothing spills out of it.
+  const spill = await page.evaluate(() => Array.from(document.querySelectorAll('.ns-ag')).map((row) => {
+    const r = row.getBoundingClientRect();
+    const t = row.querySelector('.ns-ag-t')!.getBoundingClientRect();
+    return { row: Math.round(r.height), text: Math.round(t.height), over: Math.max(r.top - t.top, t.bottom - r.bottom) };
+  }));
+  expect(Math.max(...spill.map((x) => x.over)), `every captain row holds its text: ${JSON.stringify(spill)}`).toBeLessThanOrEqual(0);
   const start = page.locator('[data-testid="ns-start-btn"]');
   await start.scrollIntoViewIfNeeded();
   expect((await topmostAtCentre(start)).ok, `Start session can be scrolled to and clicked: ${note}`).toBe(true);
