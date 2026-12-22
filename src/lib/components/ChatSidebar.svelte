@@ -463,7 +463,9 @@
         // Add new messages (filter out duplicates)
         const existingIds = new Set(allMessages.map((m: ChatMessage) => m.id));
         const newMessages = messages.filter((m: ChatMessage) => !existingIds.has(m.id));
-        allMessages = [...allMessages, ...newMessages];
+        // #1187: a Desk change sends the page the chat already shows. With no new row the list is
+        // not reassigned, so the panel does not scroll to the end.
+        if (newMessages.length > 0) allMessages = [...allMessages, ...newMessages];
         previousThreadId = threadId;
         // #905a: a reply still being written for this thread is re-attached,
         // as `loadMessages` does (one shared function).
@@ -789,6 +791,8 @@
         ...allMessages.filter(m => m.thread_id !== threadId),
         ...filteredMessages
       ];
+      // #1187: this thread is the one on screen, so the next Desk change is not a thread change.
+      if (get(activeChatThreadId) === threadId) previousThreadId = threadId;
 
       // Preserve streaming message if active — guard at the source
       if (isStreaming && streamingMessageId) {

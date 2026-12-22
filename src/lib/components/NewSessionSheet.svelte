@@ -52,7 +52,9 @@
    * `onConfirm` call. No other behavior changes: cancel, Escape, and focus
    * are all untouched by this flag.
    *
-   * 620px wide, centred over the whole window with a scrim. Layout is checked
+   * The window and its dim cover the chat column only (#1195), on whichever side
+   * the chat is; the Desk and the menu stay usable. 620px wide, or the column less
+   * a small gap each side if that is narrower, and it scrolls inside the column's height. Layout is checked
    * in the real engine (`tests/e2e/c65-sidebar-overlay-visual.spec.ts`), not
    * by a Vitest DOM-pixel assertion.
    */
@@ -369,21 +371,30 @@
 </div>
 
 <style>
+  /* #1195: the window is mounted inside the composer, so while it is open the boxes between it and the
+     chat column stop being its containing block. It stays where it is in the DOM, so Tab order, focus,
+     and keys are what they were. `.app` is there to outrank those boxes' own `position`. */
+  :global(.app .composer-box:has(.ns-sheet)),
+  :global(.app .chat-sidebar:has(.ns-sheet)) {
+    position: static;
+  }
+
   .ns-scrim {
-    position: fixed;
+    position: absolute;
     inset: 0;
     z-index: 199;
     background: rgba(5, 5, 7, 0.6);
   }
 
   .ns-sheet {
-    position: fixed;
+    position: absolute;
     z-index: 200;
     left: 50%;
-    top: 44px;
+    top: var(--new-session-inset);
     transform: translateX(-50%);
-    width: 620px;
-    max-height: calc(100vh - 88px);
+    box-sizing: border-box;
+    width: min(var(--new-session-width), 100% - 2 * var(--new-session-gap));
+    max-height: calc(100% - 2 * var(--new-session-inset));
     overflow-y: auto;
     background: var(--surface-1);
     border: 1px solid var(--border-strong);
@@ -421,7 +432,7 @@
     gap: 10px;
   }
 
-  .ns-cap-h { display: flex; align-items: baseline; gap: 10px; }
+  .ns-cap-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
   .ns-eyb {
     font-size: 10.5px;
     font-weight: 600;
@@ -493,8 +504,8 @@
     align-items: center;
     gap: 11px;
     width: 100%;
-    height: 42px;
-    padding: 0 10px;
+    min-height: 42px;
+    padding: 4px 10px;
     border-radius: 7px;
     background: transparent;
     border: none;
@@ -551,10 +562,11 @@
   .ns-av--sm { width: 18px; height: 18px; font-size: 8px; }
 
   .ns-ag-t { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-  .ns-ag-t b { font-size: 13.5px; font-weight: 500; color: var(--fg-1); display: flex; align-items: center; gap: 8px; }
+  .ns-ag-t b { font-size: 13.5px; font-weight: 500; color: var(--fg-1); display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; }
   .ns-ag-t code { font-family: var(--font-mono); font-size: 11px; color: var(--fg-4); }
 
   .ns-dflt {
+    white-space: nowrap;
     font-size: 9.5px;
     font-weight: 700;
     letter-spacing: 0.06em;
@@ -621,6 +633,8 @@
 
   .ns-f {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     align-items: center;
     gap: 10px;
     padding: 14px 18px 16px 22px;

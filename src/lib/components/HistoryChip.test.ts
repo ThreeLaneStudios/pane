@@ -225,3 +225,23 @@ describe('#924 the chip', () => {
     }
   });
 });
+
+describe('#924 "Due today" follows the calendar day', () => {
+  it('a chip drawn before midnight stops saying "today" after it, and still opens its own date', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      vi.setSystemTime(new Date(2026, 11, 12, 23, 59, 59));
+      const c = mount({ view: 'due_today', date: '2026-12-12' });
+      expect(c.label()).toBe('Due today › Saturday, December 12');
+
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(c.label()).toBe('Due › Saturday, December 12');
+      await fireEvent.click(c.chip());
+      expect(c.onOpen.mock.calls[0][0]).toMatchObject({ date: '2026-12-12' });
+      c.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

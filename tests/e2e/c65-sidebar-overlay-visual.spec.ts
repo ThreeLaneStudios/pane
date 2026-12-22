@@ -6017,14 +6017,14 @@ const chipNote = (noteId: string, extra: Record<string, unknown> = {}) => ({
   note_id: noteId, project_id: BOARD_PROJECT_ID, project_name: 'Website Redesign', note_title: 'Saved title', ...extra,
 });
 
-async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { chatWidth?: number; home?: boolean } = {}) {
+async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { chatWidth?: number; home?: boolean; content?: string } = {}) {
   if (opts.chatWidth !== undefined) {
     await page.addInitScript((w) => localStorage.setItem('pane-chat-width', String(w)), opts.chatWidth);
   }
   await page.clock.setFixedTime(new Date(`${DUE_DATE}T12:00:00`));
   await openScrollBoard(page, 1440, 900);
   await setChatSide(page, side);
-  await page.evaluate(async ({ replies, session, longTitle, home }) => {
+  await page.evaluate(async ({ replies, session, longTitle, home, content }) => {
     const w = window as any;
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
     const app = await load('/src/lib/stores/app.ts');
@@ -6032,7 +6032,7 @@ async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { 
     const open = await load('/src/lib/services/openInChat.ts');
     const inner = w.__TAURI_INTERNALS__.invoke;
     const messages = replies.map((r, i) => ({
-      id: r.id, thread_id: session, role: 'assistant', content: 'Here it is.', created_at: `2026-12-12T10:0${i}:00Z`,
+      id: r.id, thread_id: session, role: 'assistant', content, created_at: `2026-12-12T10:${String(i).padStart(2, '0')}:00Z`,
       tool_calls: JSON.stringify([{ id: `call_${r.id}`, name: 'show_view', params: {}, opened: r.opened }]),
     }));
     w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
@@ -6055,7 +6055,7 @@ async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { 
       created_at: '2026-12-01T10:00:00Z', last_active_at: '2026-12-01T10:00:00Z', hidden_at: null, is_active: true,
     });
     app.chatSidebarOpen.set(true);
-  }, { replies, session: CHIP_SESSION, longTitle: CHIP_LONG_TITLE, home: !!opts.home });
+  }, { replies, session: CHIP_SESSION, longTitle: CHIP_LONG_TITLE, home: !!opts.home, content: opts.content ?? 'Here it is.' });
   await expect(page.locator('button.history-chip')).toHaveCount(replies.length);
   if (!opts.home) await settleDeskMotion(page);
 }
@@ -6496,4 +6496,268 @@ test('#926 Settings, Appearance: the Chat side select is as wide as the Theme se
   expect(Math.abs(widths.theme.width - widths.chatSide.width), `the two selects are one width: ${note}`).toBeLessThanOrEqual(EPS925);
   expect(widths.theme.width, `Theme holds its longest choice: ${note}`).toBeGreaterThanOrEqual(widths.theme.content - EPS925);
   expect(widths.chatSide.width, `Chat side holds its longest choice: ${note}`).toBeGreaterThanOrEqual(widths.chatSide.content - EPS925);
+});
+
+/**
+ * #1187 (part of #799): a Desk change leaves the chat where the user was reading. Real engine. The
+ * end scroll of the panel is a 50ms timeout, so what is waited for is the app's own event and then
+ * that timeout having run (counted through a wrapper on `setTimeout`), never a delay of the test's.
+ */
+const PARAGRAPH = 'The plan has a few parts, and each one depends on the last, so it is worth reading them in order before anything changes. '.repeat(3).trim();
+const OLD = 'm_4';
+const olderReplies = () => Array.from({ length: 16 }, (_, i) => ({ id: `m_${i}`, opened: chipNote('card_3') }));
+
+async function openLongChat(page: Pg, side: Side925, home: boolean) {
+  await page.addInitScript(() => {
+    const w = window as any;
+    const set = window.setTimeout.bind(window);
+    const clear = window.clearTimeout.bind(window);
+    w.__endScrolls = new Set();
+    w.setTimeout = (fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      if (ms !== 50) return set(fn, ms, ...rest);
+      const id: number = set(() => { w.__endScrolls.delete(id); fn(...rest); }, ms);
+      w.__endScrolls.add(id);
+      return id;
+    };
+    w.clearTimeout = (id: number) => { w.__endScrolls.delete(id); clear(id); };
+  });
+  await openChips(page, side, olderReplies(), { home, content: PARAGRAPH });
+  // Chrome's own scroll anchoring is switched off, so only the panel can hold the place: WebKit, which
+  // the Mac app and CI run, is not counted on to do it.
+  await page.addStyleTag({ content: '.messages-area { overflow-anchor: none !important; }' });
+  // The composer has the open session, so its row has its final height before the test scrolls.
+  await expect(page.locator('.ss-name')).toHaveText('Chips');
+  // Home was reached from a board: the Desk has left and the chat's own width glide has ended.
+  if (home) await expect.poll(() => page.evaluate(() => {
+    const app = document.querySelector('.app') as HTMLElement;
+    return app.dataset.desk === 'closed' && !app.dataset.deskGlide && document.querySelector('.app > .chat-panel')!.getAnimations().length === 0;
+  }), { message: 'Home is at rest' }).toBe(true);
+  await chatAtRest(page);
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__navs = 0;
+    window.addEventListener('pane-navigation-complete', () => { w.__navs++; });
+  });
+}
+
+/** No end scroll is pending, and the frame's layout and observers have run. */
+async function chatAtRest(page: Pg) {
+  await expect.poll(() => page.evaluate(() => (window as any).__endScrolls.size), { message: 'the end scroll has run' }).toBe(0);
+  await frames2(page);
+}
+
+/** After a click that changes the Desk: the chat has had the new page of messages, and everything has settled. */
+async function deskChanged(page: Pg) {
+  await expect.poll(() => page.evaluate(() => (window as any).__navs), { message: 'the chat got the Desk change' }).toBeGreaterThan(0);
+  await settleDeskMotion(page);
+  await chatAtRest(page);
+  await page.evaluate(() => { (window as any).__navs = 0; });
+}
+
+/** The list, one reply's chip, and the first message showing, all against the top of the list. */
+async function readingPlace(page: Pg, replyId = OLD, firstId: string | null = null) {
+  return page.evaluate(([replyId, firstId]) => {
+    const area = document.querySelector('.messages-area') as HTMLElement;
+    const box = area.getBoundingClientRect();
+    const rows = Array.from(area.children) as HTMLElement[];
+    const first = firstId ? area.querySelector(`[data-message-id="${firstId}"]`) as HTMLElement : rows.find((r) => r.getBoundingClientRect().bottom > box.top)!;
+    const chip = area.querySelector(`[data-message-id="${replyId}"] button.history-chip`)!.getBoundingClientRect();
+    return {
+      scrollTop: area.scrollTop, fromEnd: area.scrollHeight - area.scrollTop - area.clientHeight, width: area.clientWidth, height: area.clientHeight,
+      chipTop: chip.top - box.top, chipBottom: chip.bottom - box.top,
+      firstId: first.dataset.messageId!, firstTop: first.getBoundingClientRect().top - box.top,
+    };
+  }, [replyId, firstId] as const);
+}
+
+/** Scroll the list, as the wheel would, so the older reply's chip sits `below` px under the top. */
+async function readOlder(page: Pg, below: number) {
+  await page.evaluate(([id, below]) => {
+    const area = document.querySelector('.messages-area') as HTMLElement;
+    const chip = area.querySelector(`[data-message-id="${id}"] button.history-chip`)!;
+    area.scrollTop += chip.getBoundingClientRect().top - area.getBoundingClientRect().top - (below as number);
+  }, [OLD, below] as const);
+  await frames2(page);
+}
+
+const menuItem = (page: Pg, title: string) => page.locator(`.nav-item[title="${title}"]`);
+
+for (const side of SIDES) {
+  test(`#1187 on a page, a history chip and a menu item leave the chat scrolled where it was (chat ${side})`, async ({ page }) => {
+    await openLongChat(page, side, false);
+    await readOlder(page, 200);
+    const before = await readingPlace(page);
+    await chipOf(page, OLD).click();
+    await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+    await deskChanged(page);
+    const chip = await readingPlace(page);
+    expect(Math.abs(chip.scrollTop - before.scrollTop), `chip click: scrollTop ${before.scrollTop} -> ${chip.scrollTop}, ${chip.fromEnd} from the end`).toBeLessThanOrEqual(1);
+    await menuItem(page, 'All Tasks').click();
+    await page.mouse.move(700, 450);
+    await deskChanged(page);
+    const menu = await readingPlace(page);
+    expect(Math.abs(menu.scrollTop - before.scrollTop), `menu click: scrollTop ${before.scrollTop} -> ${menu.scrollTop}, ${menu.fromEnd} from the end`).toBeLessThanOrEqual(1);
+  });
+
+  test(`#1187 from Home, a chip low on an older reply stays where it was while the chat narrows (chat ${side})`, async ({ page }) => {
+    await openLongChat(page, side, true);
+    const height = (await readingPlace(page)).height;
+    await readOlder(page, height - 80);
+    // Any scroll a click makes of its own happens now, not between the two measurements.
+    await chipOf(page, OLD).hover();
+    await chatAtRest(page);
+    const before = await readingPlace(page);
+    await chipOf(page, OLD).click();
+    await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+    await deskChanged(page);
+    const after = await readingPlace(page);
+    const note = `list ${before.width} -> ${after.width} wide, chip ${before.chipTop.toFixed(1)} -> ${after.chipTop.toFixed(1)} of ${after.height}, scrollTop ${before.scrollTop} -> ${after.scrollTop}`;
+    expect(after.width, `the chat narrowed: ${note}`).toBeLessThan(before.width - 100);
+    expect(after.chipTop, `the chip is in view: ${note}`).toBeGreaterThanOrEqual(-EPS925);
+    expect(after.chipBottom, `the chip is in view: ${note}`).toBeLessThanOrEqual(after.height + EPS925);
+    expect(Math.abs(after.chipTop - before.chipTop), `the chip did not move: ${note}`).toBeLessThanOrEqual(2);
+  });
+
+  test(`#1187 from Home at the newest message, opening a view keeps the chat at the newest message (chat ${side})`, async ({ page }) => {
+    await openLongChat(page, side, true);
+    const before = await readingPlace(page);
+    expect(before.fromEnd, 'the chat starts at the end').toBeLessThanOrEqual(2);
+    await menuItem(page, 'All Tasks').click();
+    await page.mouse.move(700, 450);
+    await deskChanged(page);
+    const after = await readingPlace(page);
+    const note = `list ${before.width} -> ${after.width} wide, ${after.fromEnd} from the end`;
+    expect(after.width, `the chat narrowed: ${note}`).toBeLessThan(before.width - 100);
+    expect(after.fromEnd, `still at the end: ${note}`).toBeLessThanOrEqual(2);
+  });
+
+  test(`#1187 from Home, scrolled up, the first message showing stays put as the chat narrows and as it widens again (chat ${side})`, async ({ page }) => {
+    await openLongChat(page, side, true);
+    await readOlder(page, 150);
+    const before = await readingPlace(page);
+    await menuItem(page, 'All Tasks').click();
+    await page.mouse.move(700, 450);
+    await deskChanged(page);
+    const narrow = await readingPlace(page, OLD, before.firstId);
+    const note = `${before.firstId} at ${before.firstTop.toFixed(1)} -> ${narrow.firstTop.toFixed(1)}, list ${before.width} -> ${narrow.width}`;
+    expect(narrow.width, `the chat narrowed: ${note}`).toBeLessThan(before.width - 100);
+    expect(Math.abs(narrow.firstTop - before.firstTop), `the first message held its place: ${note}`).toBeLessThanOrEqual(2);
+    await menuItem(page, 'Home').click();
+    await page.mouse.move(700, 450);
+    await expect.poll(async () => (await readingPlace(page)).width, { message: 'the chat widened again' }).toBe(before.width);
+    await chatAtRest(page);
+    const wide = await readingPlace(page, OLD, before.firstId);
+    expect(Math.abs(wide.firstTop - before.firstTop), `back on Home: ${before.firstTop.toFixed(1)} -> ${wide.firstTop.toFixed(1)}`).toBeLessThanOrEqual(2);
+  });
+}
+
+/**
+ * #1195 (part of #799): the New session window and its dim cover the chat column only; the Desk and
+ * the menu stay usable.
+ */
+async function connectAgents(page: Pg) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_agents') {
+        return Array.from({ length: 4 }, (_, i) => ({
+          id: 'agent-' + i, name: 'Agent ' + (i + 1), slug: 'agent-' + i, role: 'main', is_default: i === 0,
+          is_active: true, runtime_type: 'mock', runtime_ref: null, model: 'mock/model-' + i,
+          workspace_path: '', config_json: '{}', source: 'local', created_at: '', updated_at: '',
+        }));
+      }
+      if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] }];
+      return inner(cmd, args);
+    };
+  });
+}
+
+/** The window, its dim, the chat column, and what is under a point on the Desk and on the menu. */
+async function sheetBoxes(page: Pg) {
+  return page.evaluate(() => {
+    const one = (sel: string) => document.querySelector(sel) as HTMLElement | null;
+    const r = (el: Element) => { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, width: b.width, height: b.height }; };
+    const under = (el: Element | null, owner: string) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return !!document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)?.closest(owner);
+    };
+    const sheet = one('[data-testid="ns-sheet"]')!;
+    return {
+      column: r(one('.app > .chat-panel')!), sheet: r(sheet), scrim: r(one('[data-testid="ns-scrim"]')!),
+      scrollWidth: sheet.scrollWidth, clientWidth: sheet.clientWidth,
+      deskUnder: under(one('[data-testid="desk-frame"]'), '[data-testid="desk-frame"]'),
+      menuUnder: under(one('.nav-item[title="Jobs"]'), '.sidebar'),
+    };
+  });
+}
+
+async function expectSheetInColumn(page: Pg) {
+  const b = await sheetBoxes(page);
+  const note = JSON.stringify(b);
+  expect(inside(b.sheet, b.column), `the window is inside the chat column: ${note}`).toBe(true);
+  expect(inside(b.scrim, b.column), `the dim is inside the chat column: ${note}`).toBe(true);
+  expect(inside(b.column, b.scrim), `the dim covers the whole chat column: ${note}`).toBe(true);
+  expect(b.sheet.width, `the window is 620 wide, or the column less 8 each side if that is narrower: ${note}`).toBeCloseTo(Math.min(620, b.column.width - 16), 0);
+  expect(Math.min(b.sheet.x - b.column.x, b.column.x + b.column.width - (b.sheet.x + b.sheet.width)), `the window keeps its gap from the column's edges: ${note}`).toBeGreaterThanOrEqual(8 - EPS925);
+  expect(b.scrollWidth, `nothing is wider than the window: ${note}`).toBeLessThanOrEqual(b.clientWidth);
+  expect(b.menuUnder, `the menu is under the pointer on the menu: ${note}`).toBe(true);
+  // Each captain's row holds its own name, badge, and model: nothing spills out of it.
+  const spill = await page.evaluate(() => Array.from(document.querySelectorAll('.ns-ag')).map((row) => {
+    const r = row.getBoundingClientRect();
+    const t = row.querySelector('.ns-ag-t')!.getBoundingClientRect();
+    return { row: Math.round(r.height), text: Math.round(t.height), over: Math.max(r.top - t.top, t.bottom - r.bottom) };
+  }));
+  expect(Math.max(...spill.map((x) => x.over)), `every captain row holds its text: ${JSON.stringify(spill)}`).toBeLessThanOrEqual(0);
+  const start = page.locator('[data-testid="ns-start-btn"]');
+  await start.scrollIntoViewIfNeeded();
+  expect((await topmostAtCentre(start)).ok, `Start session can be scrolled to and clicked: ${note}`).toBe(true);
+  return b;
+}
+
+for (const side of SIDES) {
+  for (const [label, chatWidth] of [['its narrowest', 280], ['its widest', 2000]] as const) {
+    test(`#1195 the New session window covers the chat column only, the chat at ${label}, 900 by 600 (chat ${side})`, async ({ page }) => {
+      await page.addInitScript((w) => localStorage.setItem('pane-chat-width', String(w)), chatWidth);
+      await openScrollBoard(page, 900, 600);
+      await setChatSide(page, side);
+      await settleDeskMotion(page);
+      await connectAgents(page);
+      await page.locator('[data-testid="ss-new-line"]').click();
+      await expect(page.locator('[data-testid="ns-sheet"]')).toBeVisible();
+      const b = await expectSheetInColumn(page);
+      expect(b.deskUnder, `the Desk is under the pointer on the Desk: ${JSON.stringify(b)}`).toBe(true);
+    });
+  }
+
+  test(`#1195 on Home the New session window stays in the chat column and the menu stays usable (chat ${side})`, async ({ page }) => {
+    await startAtHome925(page, side, { width: 1400, height: 800 });
+    await connectAgents(page);
+    await page.locator('[data-testid="ss-new-line"]').click();
+    await expect(page.locator('[data-testid="ns-sheet"]')).toBeVisible();
+    await expectSheetInColumn(page);
+  });
+}
+
+test('#927 the Jobs count stays whole, in view, and off the word "Jobs" with the menu hovered and pinned', async ({ page }) => {
+  await startJobs927(page, 'left');
+  const badge = page.locator('[data-testid="jobs-badge"]');
+  await expect(badge).toHaveText('3');
+  const check = async (label: string) => {
+    await expect.poll(async () => (await page.locator('.sidebar').boundingBox())!.width, { message: `the menu is open, ${label}` }).toBeGreaterThan(150);
+    await expect(badge).toBeVisible();
+    const b = (await badge.boundingBox())!;
+    const menu = (await page.locator('.sidebar').boundingBox())!;
+    const word = (await jobsMenu927(page).locator('.nav-label').boundingBox())!;
+    const note = `${label}: count ${JSON.stringify(b)}, menu ${JSON.stringify(menu)}, word ${JSON.stringify(word)}`;
+    expect(inside(b, menu), `the count is inside the menu: ${note}`).toBe(true);
+    expect(b.x >= word.x + word.width || word.x >= b.x + b.width || b.y >= word.y + word.height || word.y >= b.y + b.height, `the count does not cover the word: ${note}`).toBe(true);
+    expect((await topmostAtCentre(badge)).ok, `the count is what shows at its centre: ${note}`).toBe(true);
+  };
+  await jobsMenu927(page).hover();
+  await check('hovered');
+  await page.mouse.move(700, 450);
+  await setMenuPinned(page, true);
+  await check('pinned');
 });

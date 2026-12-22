@@ -12,6 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte/svelte5';
 import ChatSidebar from './ChatSidebar.svelte';
 import * as apiMod from '$lib/api';
@@ -37,7 +38,10 @@ beforeAll(() => {
 });
 
 vi.mock('@tauri-apps/plugin-shell', () => ({ open: vi.fn() }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
+const heard = vi.hoisted(() => ({ tauri: {} as Record<string, (e: { payload: any }) => unknown> }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (name: string, fn: (e: { payload: any }) => unknown) => { heard.tauri[name] = fn; return () => {}; }),
+}));
 vi.mock('$lib/utils/markdown', () => ({ renderMarkdown: (html: string) => html }));
 
 vi.mock('$lib/api', async (importOriginal) => {
@@ -91,8 +95,12 @@ function open(threadId: string) {
 }
 
 function navComplete(threadId: string) {
+  navCompleteWith(threadId, page(threadId, 'newest'));
+}
+
+function navCompleteWith(threadId: string, messages: unknown[]) {
   const event = new CustomEvent('pane-navigation-complete', {
-    detail: { threadId, messages: page(threadId, 'newest'), shouldClearMessages: true, shouldLoadMessages: true },
+    detail: { threadId, messages, shouldClearMessages: true, shouldLoadMessages: true },
   });
   for (const fn of [...(captured.window['pane-navigation-complete'] ?? [])]) fn(event);
 }
@@ -114,6 +122,7 @@ beforeEach(() => {
   );
   sm.isStreamingThread.mockReset().mockReturnValue(false);
   sm.reattachCallbacks.mockReset();
+  for (const name of Object.keys(heard.tauri)) delete heard.tauri[name];
   sm.getBuffer.mockReset().mockReturnValue('');
   activeProject.set(null);
   activeChatThreadId.set(null);
@@ -180,5 +189,73 @@ describe('ChatSidebar: the nav-complete event resets session state on a thread c
     await flush();
 
     expect(await loadOlder(container)).toEqual([['sess-a', 50, 100]]);
+  });
+});
+
+/**
+ * #1187: a Desk change sends the chat the newest page of the session it already
+ * shows. With no new row the list is left as it is, so the chat does not scroll.
+ * jsdom has no layout: `scrollHeight` is a fixed number, and the end scroll
+ * writes it to `scrollTop`, so a jump reads as END.
+ */
+describe('ChatSidebar: a Desk change with no new row leaves the chat where it is (#1187)', () => {
+  const END = 4321;
+  // The panel's end scroll is a 50ms timeout, so the timers are faked and run by hand: `tick` lets
+  // the panel ask for its scroll, and advancing 50ms runs it. Nothing here waits on the clock.
+  const settle = async () => { await tick(); await vi.advanceTimersByTimeAsync(50); };
+  let real: PropertyDescriptor | undefined;
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    real = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get: () => END });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    if (real) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', real);
+    else delete (HTMLElement.prototype as any).scrollHeight;
+  });
+
+  it('a same-thread event with no new row does not scroll', async () => {
+    const { container } = await mount();
+    open('sess-a');
+    await settle();
+    expect(area(container).scrollTop, 'a session opens at the end').toBe(END);
+    area(container).scrollTop = 200;
+
+    navComplete('sess-a');
+    await settle();
+
+    expect(area(container).scrollTop, 'the chat stayed where the user left it').toBe(200);
+  });
+
+  it('a same-thread event with a new row adds it once and goes to the end', async () => {
+    const { container } = await mount();
+    open('sess-a');
+    await settle();
+    area(container).scrollTop = 200;
+
+    const messages = [...page('sess-a', 'newest'), { ...page('sess-a', 'newest')[0], id: 'late-1', content: 'A late row' }];
+    navCompleteWith('sess-a', messages);
+    await settle();
+
+    expect(container.textContent!.split('A late row').length - 1, 'the new row is on screen once').toBe(1);
+    expect(area(container).scrollTop).toBe(END);
+  });
+
+  it('after the thread was loaded by a reload, the first Desk change does not scroll', async () => {
+    const { container } = await mount();
+    await waitFor(() => expect(heard.tauri['pane-oc-message-ingested']).toBeTruthy());
+    api.getChatMessages.mockImplementation(async (threadId: string) => page(threadId, 'newest'));
+    activeSessionOrigin.set('schedule');
+    activeSessionProjectId.set('workspace');
+    activeChatThreadId.set('sess-c');
+    await heard.tauri['pane-oc-message-ingested']({ payload: { session_id: 'sess-c' } });
+    await settle();
+    area(container).scrollTop = 200;
+
+    navComplete('sess-c');
+    await settle();
+
+    expect(area(container).scrollTop, 'the chat stayed where the user left it').toBe(200);
   });
 });
