@@ -13,7 +13,7 @@
   import { isAuthenticated, userEmail, signIn, signUp, signOut, isAccountEnabled } from '$lib/stores/authStore';
   import { autoSyncEnabled, startAutoSync, stopAutoSync, lastSyncTime } from '$lib/stores/syncStore';
   import { subscribeSyncStatus, getSyncHistory, syncWithPeer } from '$lib/sync';
-  import { projects, activeProject, activeFolder, activeNote, activeTaskId } from '$lib/stores/app';
+  import { projects, activeProject, activeFolder, activeNote, activeTaskId, chatSide } from '$lib/stores/app';
   import { renderMarkdown } from '$lib/utils/markdown';
   import SearchableModelSelect from './SearchableModelSelect.svelte';
   import { normalizeOllamaEndpoint, notOllamaBody } from '$lib/utils/ollama';
@@ -2912,6 +2912,18 @@
                 <select class="select-input">
                   <option selected>Dark</option>
                   <option disabled>Light (coming soon)</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-row-left">
+                <div class="form-row-label">Chat side</div>
+                <div class="form-row-sublabel">The Desk takes the other side. The menu stays on the left.</div>
+              </div>
+              <div class="form-row-right">
+                <select class="select-input" aria-label="Chat side" bind:value={$chatSide}>
+                  <option value="left">Left</option>
+                  <option value="right">Right</option>
                 </select>
               </div>
             </div>
