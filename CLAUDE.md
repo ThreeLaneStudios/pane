@@ -40,7 +40,7 @@ The chat session coordinates. It does no dev work itself.
 4. **Kitteh** audits the pull request and posts the result as a comment. Fixes loop between Len and Kitteh until it passes.
 5. The maintainer adds the `kitteh-reviewed` label after Kitteh approves, and merges.
 
-Len and Kitteh run on Sonnet 5.5. Opus 5.5 only when the scope marks the work big or sensitive.
+Len and Kitteh run on Sonnet. Opus only when the scope marks the work big or sensitive.
 
 The agents and the full rules live in the private `pane-tester-panel` repository. Load it in every maintainer session and follow its `CLAUDE.md`.
 

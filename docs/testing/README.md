@@ -132,7 +132,7 @@ The tester repo is private. Its `CLAUDE.md` is the source of truth, and pane's o
 4. **Kitteh audits** the pull request and posts the result on it. If changes are needed, Len fixes and Kitteh re-checks, without going back to the maintainer. When a passing audit says a human test is needed, it also adds the advisory label `test-copy-suggested`. Otherwise it removes that label.
 5. **The maintainer adds the `kitteh-reviewed` label and merges**, once Kitteh approves and every check is green.
 
-The coordinator does no dev work. Len and Kitteh run on Sonnet 5.5, with Opus 5.5 only for big or sensitive work.
+The coordinator does no dev work. Len and Kitteh run on Sonnet, with Opus only for big or sensitive work.
 
 ## What is automatic, and what is the maintainer's
 
