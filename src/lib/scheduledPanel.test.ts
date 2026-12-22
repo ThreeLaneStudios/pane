@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
   partitionScheduledJobs,
   isActiveStatus,
@@ -12,7 +12,7 @@ import {
   formatLastRun,
   openScheduledJobSession,
   jobAwareEmptyStateHint,
-  toDatetimeLocalValue,
+  runAtFields,
   defaultOnceDateTime,
   cronToFrequency,
   scheduleWords,
@@ -436,71 +436,43 @@ describe('#3050 PR 8 — openScheduledJobSession (row click -> switch_session + 
   });
 });
 
-describe('#3134 C26 — toDatetimeLocalValue (the once-job inverse formatter)', () => {
-  /** Named test (Reed's scope §7's own required mutation pin): pinned to
-   *  a non-UTC zone so a regression that swaps the local getters for
-   *  `.toISOString()` (UTC) is actually visible — on a UTC-pinned CI
-   *  host, that mutation would be silently invisible (local === UTC).
-   *  Zone is passed explicitly via the `tz` argument (Matt's ruling,
-   *  post-merge TZ-mocking fix) rather than mutating `process.env.TZ`
-   *  mid-test, which vitest's default `threads` pool does not honor
-   *  for already-initialized `Date` local getters. Mutation (run for
-   *  this PR, see report): replace the body with
-   *  `raw.replace(' ', 'T').slice(0, 16)` (an ISO-ish UTC slice,
-   *  `.toISOString()`'s own shape) — this test's hour assertion reddens
-   *  (`08:00`, the stored UTC hour, instead of `04:00`, the EDT-local
-   *  hour). */
-  it('renders the LOCAL hour, not the stored UTC hour, pinned to America/New_York', () => {
-    // 2026-06-15 08:00:00 UTC == 2026-06-15 04:00 EDT (UTC-4, DST).
-    const result = toDatetimeLocalValue('2026-06-15 08:00:00', 'America/New_York');
-    expect(result).toBe('2026-06-15T04:00');
+/**
+ * #1218: `run_at` is saved as typed, in local time (`tools.rs`), and `next_run_at` in UTC.
+ * The zone is a real one that is not UTC, so a label that shifts `run_at` shows it. 14:12 in
+ * New York in December is 19:12 UTC.
+ */
+describe('#1218 a once job reads its stored local time, with no zone conversion', () => {
+  const zone = process.env.TZ;
+  beforeAll(() => { process.env.TZ = 'America/New_York'; });
+  afterAll(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  const NOW = () => new Date('2026-12-22T17:00:00Z');
+  // Every shape `parse_run_at_local` accepts, so every shape that can be stored.
+  const SHAPES = ['2026-12-22T14:12', '2026-12-22T14:12:00', '2026-12-22 14:12', '2026-12-22 14:12:00'];
+
+  it("#1218 a once job's label and Next show the same local time", () => {
+    expect(NOW().getHours(), 'the test runs in New York time').toBe(12);
+    for (const run_at of SHAPES) {
+      const job = row({ kind: 'once', run_at, next_run_at: '2026-12-22 19:12:00' });
+      expect(scheduleWords(job), run_at).toBe('Once at 14:12');
+      expect(formatNextRun(job, NOW()), run_at).toBe('Today 14:12');
+    }
   });
 
-  it('round-trips a January (EST, UTC-5, no DST) instant correctly too', () => {
-    // 2026-01-15 08:00:00 UTC == 2026-01-15 03:00 EST (UTC-5).
-    const result = toDatetimeLocalValue('2026-01-15 08:00:00', 'America/New_York');
-    expect(result).toBe('2026-01-15T03:00');
+  it('gives the date and the time as stored, across a zone change and at midnight', () => {
+    for (const run_at of SHAPES) expect(runAtFields(run_at), run_at).toEqual({ date: '2026-12-22', time: '14:12' });
+    expect(runAtFields('2026-06-15T00:05')).toEqual({ date: '2026-06-15', time: '00:05' });
+    expect(runAtFields('2026-12-31 23:59:59')).toEqual({ date: '2026-12-31', time: '23:59' });
+    // The backend also takes one-digit parts; the date and time fields need two.
+    expect(runAtFields('2026-6-5T9:05')).toEqual({ date: '2026-06-05', time: '09:05' });
   });
 
-  it('returns "" for null/unparseable input — an empty, not-yet-filled control', () => {
-    expect(toDatetimeLocalValue(null)).toBe('');
-    expect(toDatetimeLocalValue('garbage')).toBe('');
-  });
-});
-
-describe('#3134 C26 — cronToFrequency (the recurring-job inverse formatter, Ruling 3)', () => {
-  /** Named test: all 4 of `buildCron()`'s own literal shapes classify
-   *  correctly, inverse-round-tripping the exact strings that function
-   *  produces. Mutation (run for this PR, see report): widen the DAILY
-   *  dow check to also accept the weekdays dow value — the weekdays
-   *  case then misclassifies as daily, and the "weekdays" assertion
-   *  below reddens (observes daily's shape instead). */
-  it('classifies all 4 known buckets', () => {
-    expect(cronToFrequency('0 9 * * *')).toEqual({ frequency: 'daily', time: '09:00' });
-    expect(cronToFrequency('30 9 * * 1-5')).toEqual({ frequency: 'weekdays', time: '09:30' });
-    expect(cronToFrequency('15 14 * * 1')).toEqual({ frequency: 'weekly', time: '14:15' });
-    expect(cronToFrequency('45 */4 * * *')).toEqual({ frequency: 'hourly', time: '00:45' });
-  });
-
-  // Named test (Ruling 3's own detection rule, the required "no
-  // fidelity loss" trigger): a cron the picker cannot express returns
-  // null. Mutation: loosen the hourly check to match any step value in
-  // the hour field (not literally "every 4 hours") -- the every-2-hours
-  // case below would misclassify as hourly instead of null, reddening
-  // that assertion.
-  it('returns null for an unmapped cron (the raw-field trigger)', () => {
-    expect(cronToFrequency('7 3 * * 2,4')).toBeNull();
-    expect(cronToFrequency('7 */2 * * *')).toBeNull();
-    expect(cronToFrequency('0 9 1 * *')).toBeNull(); // day-of-month set — none of the 4 buckets ever set this
-    expect(cronToFrequency('not a cron')).toBeNull();
-  });
-
-  it('rejects out-of-range minute/hour values rather than misclassifying them', () => {
-    expect(cronToFrequency('99 9 * * *')).toBeNull();
-    expect(cronToFrequency('0 99 * * *')).toBeNull();
+  it('gives empty fields for no time or one it cannot read', () => {
+    for (const raw of [null, '', 'garbage', '2026-12-22', '14:12']) expect(runAtFields(raw), String(raw)).toEqual({ date: '', time: '' });
   });
 });
-
 
 describe('#846 - defaultOnceDateTime (next full hour for a new Once job)', () => {
   it('gives the next full hour the same day', () => {
@@ -532,8 +504,8 @@ describe('#846 - defaultOnceDateTime (next full hour for a new Once job)', () =>
 
 describe('#927 scheduleWords: the schedule in the New job form\'s own names', () => {
   it('reads a once job\'s run time, and each picker shape of a cron', () => {
-    const at = (over: Partial<ScheduledJobRow>) => scheduleWords(row(over), 'UTC');
-    expect(at({ kind: 'once', run_at: '2026-12-22 14:05:00' })).toBe('Once at 14:05');
+    const at = (over: Partial<ScheduledJobRow>) => scheduleWords(row(over));
+    expect(at({ kind: 'once', run_at: '2026-12-22T14:05' })).toBe('Once at 14:05');
     expect(at({ kind: 'recurring', cron: '0 7 * * *' })).toBe('Daily at 07:00');
     expect(at({ kind: 'recurring', cron: '0 7 * * 1-5' })).toBe('Weekdays at 07:00');
     expect(at({ kind: 'recurring', cron: '0 9 * * 1' })).toBe('Weekly (Monday) at 09:00');

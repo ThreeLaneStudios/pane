@@ -196,40 +196,28 @@ describe('#3151 PR1 Commit G / #3171 PR 2 — Agent field is locked while editin
 });
 
 describe('#3134 C26 — openEditJobModal pre-fill', () => {
-  /// Named test: a once job's Edit pre-fill uses the LOCAL hour, not
-  /// the stored UTC hour — catches a regression at the call site (not
-  /// just `toDatetimeLocalValue`'s own unit test). Zone is pinned via
-  /// the `editDatetimeTz` prop (Matt's ruling, post-merge TZ-mocking
-  /// fix) — an explicit injection into the formatter under test
-  /// through the one call site that invokes it, rather than mutating
-  /// `process.env.TZ` mid-test (which vitest's default `threads` pool
-  /// does not honor for already-initialized `Date` local getters). The
-  /// prop defaults to `undefined` and the real `+page.svelte` mount
-  /// never passes it, so production behavior is unchanged. Mutation:
-  /// have `openEditJobModal` pass `row.next_run_at` through
-  /// `.slice(0, 16).replace(' ', 'T')` (a UTC-literal slice) instead of
-  /// `toDatetimeLocalValue(row.run_at, editDatetimeTz)` — reddens (the
-  /// time input would show the UTC hour, "14:00", not the
-  /// local one).
-  it('prefills the once-job date and time inputs with the LOCAL time, not UTC', async () => {
+  /// #1218: `run_at` is stored as typed, in local time. The zone is one that is not UTC, so a
+  /// pre-fill that converts `run_at` shows 09:12 here, and Save moves the job to it.
+  /// Mutation: read `run_at` as UTC in `runAtFields` and this reddens.
+  it('#1218 Edit pre-fills the stored local time, and Save sends it back unchanged', async () => {
     listScheduledJobsMock.mockResolvedValue([
-      activeRow({ id: 'job-once', kind: 'once', status: 'pending', run_at: '2026-06-15 18:00:00' }),
+      activeRow({ id: 'job-once', kind: 'once', status: 'pending', run_at: '2026-12-22T14:12', next_run_at: '2026-12-22 19:12:00' }),
     ]);
-    const { container, getByTitle } = render(ScheduledPanel, { props: { editDatetimeTz: 'America/New_York' } });
-    await waitFor(() => expect(listScheduledJobsMock).toHaveBeenCalled());
-
+    const { container, getByTitle, getByText } = render(ScheduledPanel, { props: { editDatetimeTz: 'America/New_York' } });
     const editBtn = await waitFor(() => getByTitle('Edit'));
+    expect(container.querySelector('[data-job-id="job-once"]')!.textContent).toContain('Once at 14:12');
     await fireEvent.click(editBtn);
     await waitFor(() => expect(container.querySelector('[data-testid="new-schedule-modal"]')).toBeTruthy());
 
     expect(container.querySelector('input[type="datetime-local"]')).toBeNull();
-    const dateInput = container.querySelector('.when input[type="date"]') as HTMLInputElement;
-    const timeInput = container.querySelector('.when input[type="time"]') as HTMLInputElement;
-    expect(dateInput).toBeTruthy();
-    expect(timeInput).toBeTruthy();
-    // 2026-06-15 18:00:00 UTC == 2026-06-15 14:00 EDT (UTC-4, DST).
-    expect(dateInput.value).toBe('2026-06-15');
-    expect(timeInput.value).toBe('14:00');
+    expect((container.querySelector('.when input[type="date"]') as HTMLInputElement).value).toBe('2026-12-22');
+    expect((container.querySelector('.when input[type="time"]') as HTMLInputElement).value).toBe('14:12');
+
+    // Only the name is changed, so the time must go back as it was stored.
+    const name = Array.from(container.querySelectorAll<HTMLInputElement>('[data-testid="new-schedule-modal"] input')).find((i) => i.value === 'Morning brief')!;
+    await fireEvent.input(name, { target: { value: 'Evening brief' } });
+    await fireEvent.click(getByText('Save changes'));
+    await waitFor(() => expect(updateScheduledJobMock).toHaveBeenCalledWith('job-once', expect.objectContaining({ title: 'Evening brief', runAt: '2026-12-22T14:12' })));
   });
 
   /// Named test: a recurring job whose cron matches `buildCron()`'s
