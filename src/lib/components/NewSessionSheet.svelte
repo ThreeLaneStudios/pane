@@ -504,8 +504,8 @@
     align-items: center;
     gap: 11px;
     width: 100%;
-    height: 42px;
-    padding: 0 10px;
+    min-height: 42px;
+    padding: 4px 10px;
     border-radius: 7px;
     background: transparent;
     border: none;
@@ -562,10 +562,11 @@
   .ns-av--sm { width: 18px; height: 18px; font-size: 8px; }
 
   .ns-ag-t { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-  .ns-ag-t b { font-size: 13.5px; font-weight: 500; color: var(--fg-1); display: flex; align-items: center; gap: 8px; }
+  .ns-ag-t b { font-size: 13.5px; font-weight: 500; color: var(--fg-1); display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; }
   .ns-ag-t code { font-family: var(--font-mono); font-size: 11px; color: var(--fg-4); }
 
   .ns-dflt {
+    white-space: nowrap;
     font-size: 9.5px;
     font-weight: 700;
     letter-spacing: 0.06em;
