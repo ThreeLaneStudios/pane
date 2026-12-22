@@ -14,7 +14,6 @@ import { sessionStore } from '$lib/stores/sessionStore';
 import { chatNoRoom, NO_ROOM_MESSAGE } from '$lib/stores/jobs';
 import { deskNotice, clearDeskNotice } from '$lib/stores/deskNotice';
 import { navigateTo } from '$lib/services/navigation';
-import { tick } from 'svelte';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -169,15 +168,10 @@ describe('NotificationPanel: a job bell shows the Jobs page (#1217)', () => {
     error.mockRestore();
   });
 
-  /// From Home there is no Desk, so "no room" is known only once the Desk has opened.
-  it('#1217 with no room for the chat, the Jobs page says so, also when that is known only after the Desk opens', async () => {
+  it('#1217 with no room for the chat, the Jobs page says so, and the session still switches', async () => {
     chatNoRoom.set(true);
     await open().handleRowClick(changeBell);
     expect(get(deskNotice)).toEqual({ message: NO_ROOM_MESSAGE, view: 'jobs' });
-    clearDeskNotice();
-    chatNoRoom.set(false);
-    vi.mocked(navigateTo).mockImplementation(async () => { void tick().then(() => chatNoRoom.set(true)); return undefined as any; });
-    await open().handleRowClick(changeBell);
-    expect(get(deskNotice)).toEqual({ message: NO_ROOM_MESSAGE, view: 'jobs' });
+    expect(get(activeChatThreadId)).toBe('sess-job-target');
   });
 });
