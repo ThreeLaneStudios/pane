@@ -6206,7 +6206,7 @@ const JOB_ROWS_927 = [
 const jobsMenu927 = (page: Pg) => page.locator('.nav-item[title="Jobs"]');
 
 /** Home, settled, with three jobs read into the one jobs store. */
-async function startJobs927(page: Pg, side: Side925, size = { width: 1400, height: 800 }) {
+async function startJobs927(page: Pg, side: Side925, size = { width: 1400, height: 800 }, jobRows: object[] = JOB_ROWS_927) {
   await startAtHome925(page, side, size);
   await page.evaluate(async (rows) => {
     const w = window as any;
@@ -6220,15 +6220,15 @@ async function startJobs927(page: Pg, side: Side925, size = { width: 1400, heigh
     };
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
     await (await load('/src/lib/stores/jobs.ts')).refreshJobs();
-  }, JOB_ROWS_927);
+  }, jobRows as any);
 }
 
-async function openJobs927(page: Pg) {
+async function openJobs927(page: Pg, count = JOB_ROWS_927.length) {
   await jobsMenu927(page).click();
   // The pointer goes on into the page, as a user's does: the hovered menu overlays the Desk's left edge.
   await page.mouse.move(600, 400);
   await settled925(page, 'open');
-  await expect(page.locator('[data-testid="scheduled-row"]')).toHaveCount(JOB_ROWS_927.length);
+  await expect(page.locator('[data-testid="scheduled-row"]')).toHaveCount(count);
 }
 
 /** Boxes of the Jobs page: the frame, the body, the column, and each row with its parts. */
@@ -6373,5 +6373,56 @@ for (const side of SIDES) {
     expect(b.others.length, 'Project and Agent each draw a chevron').toBe(2);
     for (const other of b.others) expect(b.when, "When's arrow is the chevron the other two fields draw").toBe(other);
     for (const color of b.otherColors) expect(b.whenStroke?.replace(/\s/g, ''), "in the other chevrons' color").toBe(color.replace(/\s/g, ''));
+  });
+
+  test(`#927 every row is two tiers: the pill on the name's line, the times and buttons below, rows of one height (chat ${side})`, async ({ page }) => {
+    // Same words on every row, so only the status and the times differ.
+    const same = { ...JOB_ROWS_927[1], needs_ok: false, status: 'pending' };
+    const rows = [
+      { ...same, id: 'two_ok', needs_ok: true },
+      { ...same, id: 'two_run', status: 'running', next_run_at: null, finished_at: null },
+      { ...same, id: 'two_pause', status: 'paused' },
+      { ...same, id: 'two_on' },
+      { ...same, id: 'two_done', status: 'done', kind: 'once', cron: null, next_run_at: null },
+      { ...same, id: 'two_failed', status: 'failed', kind: 'once', cron: null, next_run_at: null, finished_at: null },
+    ];
+    await startJobs927(page, side, { width: 1440, height: 900 }, rows);
+    await setMenuPinned(page, true);
+    await openJobs927(page, 4);
+
+    const measure = () => page.evaluate(() => Array.from(document.querySelectorAll('[data-testid="scheduled-row"]')).map((row) => {
+      const box = (sel: string) => { const b = row.querySelector(sel)!.getBoundingClientRect(); return { top: Math.round(b.top * 10) / 10, bottom: Math.round(b.bottom * 10) / 10 }; };
+      const range = document.createRange();
+      range.selectNodeContents(row.querySelector('.sc-t')!);
+      const line = range.getClientRects()[0];
+      return {
+        id: (row as HTMLElement).dataset.jobId!, height: Math.round(row.getBoundingClientRect().height * 10) / 10,
+        nameLine: { top: line.top, bottom: line.bottom }, pill: box('.st'), main: box('.sc-main'), times: box('.sc-r'), acts: box('.sc-acts'),
+      };
+    }));
+
+    const check = async (where: string, sideBySide: boolean) => {
+      const measured = await measure();
+      for (const r of measured) {
+        const note = `${where}, ${r.id}: ${JSON.stringify(r)}`;
+        const pillMiddle = (r.pill.top + r.pill.bottom) / 2;
+        expect(pillMiddle > r.nameLine.top && pillMiddle < r.nameLine.bottom, `the pill is on the name's line: ${note}`).toBe(true);
+        expect(r.times.top, `Next and Last are on the second tier: ${note}`).toBeGreaterThanOrEqual(r.main.bottom - EPS925);
+        expect(r.acts.top, `the buttons are on the second tier: ${note}`).toBeGreaterThanOrEqual(r.main.bottom - EPS925);
+        if (sideBySide) expect(r.acts.top < r.times.bottom && r.times.top < r.acts.bottom, `times and buttons share the second tier: ${note}`).toBe(true);
+      }
+      const heights = measured.map((r) => r.height);
+      expect(Math.max(...heights) - Math.min(...heights), `rows are one height, ${where}: ${JSON.stringify(measured.map((r) => [r.id, r.height]))}`).toBeLessThanOrEqual(1);
+    };
+
+    await check('1440 wide, menu pinned, Active', true);
+    await page.getByRole('tab', { name: /Done/ }).click();
+    await expect(page.locator('[data-testid="scheduled-row"]')).toHaveCount(2);
+    await check('1440 wide, menu pinned, Done', true);
+    await page.getByRole('tab', { name: /Active/ }).click();
+    await setMenuPinned(page, false);
+    const t = await tokens925(page);
+    await setFrameWidth(page, t.deskMin);
+    await check(`the Desk's narrowest (${t.deskMin}), Active`, false);
   });
 }
