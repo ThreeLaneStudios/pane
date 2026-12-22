@@ -11695,12 +11695,14 @@ fn execute_list_jobs(params: &serde_json::Value, db: &DbState, context: &Option<
 
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
+    // #1188: the Jobs page's own "waiting for your OK" test, never a second one.
+    let needs_ok = crate::ai::scheduler::needs_ok_sql("j.id");
     let rows_result = if scope == "all" {
-        conn.prepare(
-            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count \
+        conn.prepare(&format!(
+            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count, {needs_ok} \
              FROM agent_jobs j JOIN ai_agents a ON a.id = j.agent_id \
-             ORDER BY j.next_run_at",
-        )
+             ORDER BY j.next_run_at"
+        ))
         .and_then(|mut stmt| {
             stmt.query_map([], list_jobs_row_mapper)?.collect::<Result<Vec<_>, _>>()
         })
@@ -11708,12 +11710,12 @@ fn execute_list_jobs(params: &serde_json::Value, db: &DbState, context: &Option<
         let target_project_id_raw = session_project_id.unwrap_or("workspace");
         let target_project_id =
             resolve_project_id(&conn, target_project_id_raw).unwrap_or_else(|_| target_project_id_raw.to_string());
-        conn.prepare(
-            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count \
+        conn.prepare(&format!(
+            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count, {needs_ok} \
              FROM agent_jobs j JOIN ai_agents a ON a.id = j.agent_id \
              WHERE j.project_id = ?1 \
-             ORDER BY j.next_run_at",
-        )
+             ORDER BY j.next_run_at"
+        ))
         .and_then(|mut stmt| {
             stmt.query_map(params![target_project_id], list_jobs_row_mapper)?.collect::<Result<Vec<_>, _>>()
         })
@@ -11732,6 +11734,7 @@ fn list_jobs_row_mapper(row: &rusqlite::Row) -> rusqlite::Result<serde_json::Val
         "next_run_at": row.get::<_, Option<String>>(4)?,
         "status": row.get::<_, String>(5)?,
         "missed_count": row.get::<_, i64>(6)?,
+        "needs_ok": row.get::<_, bool>(7)?,
     }))
 }
 

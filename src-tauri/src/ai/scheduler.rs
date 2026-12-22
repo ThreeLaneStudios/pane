@@ -4925,15 +4925,15 @@ pub(crate) fn create_wake_job(
 }
 
 /// #553 build PR 4d (§41.9): the SQL for "a consent request for this job is
-/// pending", one definition for the two reads that show it (the Jobs
-/// panel's pill, `list_scheduled_jobs`, and the receipt in the chat where
-/// the job was created, `get_job_status`). `job_id_expr` is the job's id
+/// pending", one definition for every read that shows it (the Jobs page,
+/// `list_scheduled_jobs`, the receipt in the chat where the job was created,
+/// `get_job_status`, and the agent's `list_jobs`, #1188). `job_id_expr` is the job's id
 /// column as that query spells it, qualified by its table or alias (an
 /// unqualified `id` would bind to the request's own `id`). Any pending request for the job counts,
 /// from any run; Allow, Not now, and a supersede each close one, so the
 /// state clears when the user answers (Matt's rulings 3 and 9). A literal
 /// column name only, never user input.
-fn needs_ok_sql(job_id_expr: &str) -> String {
+pub(crate) fn needs_ok_sql(job_id_expr: &str) -> String {
     format!(
         "EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.job_id = {} AND cr.resolved_at IS NULL)",
         job_id_expr
