@@ -6426,3 +6426,58 @@ for (const side of SIDES) {
     await check(`the Desk's narrowest (${t.deskMin}), Active`, false);
   });
 }
+
+/**
+ * #926 (part of #799): the "Chat side" setting is the first way a user reaches the chat on the right,
+ * so what the chat opens must fit there at the window's real minimum (900 by 600): the session list and
+ * the New session window, and the Jobs page's New job window beside it. Each is whole inside the window
+ * and on top at its four corners (`popupFit`).
+ */
+test('#926 chat on the right at 900 by 600: the session list and the New session window are inside the window and on top', async ({ page }) => {
+  await openDeskNote(page, { width: 900, height: 600 }, {});
+  await setChatSide(page, 'right');
+  await frames2(page);
+  // The shared fixture's agents are not connected, so the New session window would refuse to open.
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_agents') {
+        return [{ id: 'agent-0', name: 'Agent 1', slug: 'agent-0', role: 'main', is_default: true, is_active: true,
+          runtime_type: 'mock', runtime_ref: null, model: 'mock/model-0', workspace_path: '', config_json: '{}', source: 'local', created_at: '', updated_at: '' }];
+      }
+      if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] }];
+      return inner(cmd, args);
+    };
+  });
+  const s = await shell925(page);
+  expect(s.folded, `the chat is open: ${JSON.stringify(s.chat)}`).toBe(false);
+  expect(s.frame!.right, `the chat is right of the Desk: ${JSON.stringify({ frame: s.frame, chat: s.chat })}`).toBeLessThanOrEqual(s.chat!.left + EPS925);
+
+  await page.locator('[data-testid="ss-trigger"]').click();
+  const list = page.locator('[data-testid="ss-panel"]');
+  await expect(list).toBeVisible();
+  const l = await popupFit(list);
+  expect(l.inside, `the session list is inside the window: ${JSON.stringify(l)}`).toBe(true);
+  expect(l.corners, `the session list is on top at its four corners: ${JSON.stringify(l)}`).toEqual([true, true, true, true]);
+  await page.keyboard.press('Escape');
+  await expect(list).toHaveCount(0);
+
+  await page.locator('[data-testid="ss-new-line"]').click();
+  const sheet = page.locator('[data-testid="ns-sheet"]');
+  await expect(sheet).toBeVisible();
+  const n = await popupFit(sheet);
+  expect(n.inside, `the New session window is inside the window: ${JSON.stringify(n)}`).toBe(true);
+  expect(n.corners, `the New session window is on top at its four corners: ${JSON.stringify(n)}`).toEqual([true, true, true, true]);
+});
+
+test('#926 chat on the right at 900 by 600: the New job window is inside the window and on top', async ({ page }) => {
+  await startJobs927(page, 'right', { width: 900, height: 600 });
+  await openJobs927(page);
+  await page.getByRole('button', { name: 'New job' }).click();
+  const modal = page.locator('[data-testid="new-schedule-modal"]');
+  await expect(modal).toBeVisible();
+  const m = await popupFit(modal);
+  expect(m.inside, `the New job window is inside the window: ${JSON.stringify(m)}`).toBe(true);
+  expect(m.corners, `the New job window is on top at its four corners: ${JSON.stringify(m)}`).toEqual([true, true, true, true]);
+});

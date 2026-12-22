@@ -1,4 +1,4 @@
-import { writable, derived } from 'svelte/store';
+import { writable, derived, get } from 'svelte/store';
 import type { NoteMeta, NoteContent, Project, Folder, Task } from '$lib/types';
 
 // Projects and Folders
@@ -60,19 +60,29 @@ export const chatSidebarOpen = writable<boolean>(false);
  * #925 (spec home-views §42.11): which side of the window the chat sits on.
  * The one side property: `+page.svelte` writes it as `data-chat-side` on
  * `.app`, and the shell's order, the strip's chevron, and the divider's drag
- * sign key off that. Defaults to the left. #926 adds the setting and its saved
- * key and sets this store; nothing else changes. Anything but 'right' is 'left'.
+ * sign key off that. Settings sets it (#926), and it is saved per device under
+ * `pane-chat-side`, like `pane-chat-width`. Defaults to the left; anything but
+ * 'right' is 'left'.
  */
 export type ChatSide = 'left' | 'right';
 export function toChatSide(value: unknown): ChatSide {
   return value === 'right' ? 'right' : 'left';
 }
+const CHAT_SIDE_KEY = 'pane-chat-side';
 function createChatSide() {
-  const store = writable<ChatSide>('left');
+  const store = writable<ChatSide>(
+    toChatSide(typeof window !== 'undefined' ? localStorage.getItem(CHAT_SIDE_KEY) : null)
+  );
+  const set = (value: unknown) => {
+    const side = toChatSide(value);
+    store.set(side);
+    localStorage.setItem(CHAT_SIDE_KEY, side);
+    console.log('[CHAT-LAYOUT] Saved chat side:', side);
+  };
   return {
     subscribe: store.subscribe,
-    set: (value: unknown) => store.set(toChatSide(value)),
-    update: (fn: (side: ChatSide) => unknown) => store.update((side) => toChatSide(fn(side))),
+    set,
+    update: (fn: (side: ChatSide) => unknown) => set(fn(get(store))),
   };
 }
 export const chatSide = createChatSide();
