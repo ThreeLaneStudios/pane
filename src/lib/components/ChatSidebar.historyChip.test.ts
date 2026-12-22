@@ -76,7 +76,7 @@ beforeAll(() => {
 beforeEach(() => {
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (cmd: string, args: any) =>
-    cmd === 'get_note' ? { meta: { id: args.noteId, project_id: 'proj-a', folder_id: null, title: 'Plan' }, content: '' } : null,
+    cmd === 'get_note_ref' ? { project_id: 'proj-a', folder_id: null, title: 'Plan', note_type: null, deleted_at: null } : null,
   );
   appStoreMod.projects.set([{ id: 'proj-a', name: 'Alpha', parent_id: null } as any]);
 });

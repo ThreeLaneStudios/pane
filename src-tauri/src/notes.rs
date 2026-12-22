@@ -603,6 +603,40 @@ pub fn get_note(note_id: String, db: State<DbState>) -> Result<NoteContent, Stri
     Ok(NoteContent { meta, content })
 }
 
+/// What a history chip asks about a note (#1183, spec home-views §42.14): does it exist, is it in
+/// Trash, and what and where to open. No body, and no file is read.
+#[derive(Debug, Serialize)]
+pub struct NoteRef {
+    pub title: String,
+    pub note_type: Option<String>,
+    pub project_id: String,
+    pub folder_id: Option<String>,
+    pub deleted_at: Option<String>,
+}
+
+/// A missing row gives the same "Note not found" text as `get_note_meta`.
+#[tauri::command]
+pub fn get_note_ref(note_id: String, db: State<DbState>) -> Result<NoteRef, String> {
+    eprintln!("[get_note_ref] called with note_id={}", note_id);
+    let conn = db.0.lock().map_err(|e| format!("Failed to check note: {}", e))?;
+    conn.query_row(
+        "SELECT title, note_type, COALESCE(project_id, ''), folder_id, deleted_at FROM notes WHERE id = ?1",
+        params![note_id],
+        |row| {
+            Ok(NoteRef {
+                title: row.get(0)?,
+                note_type: row.get(1)?,
+                project_id: row.get(2)?,
+                folder_id: row.get(3)?,
+                deleted_at: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("Failed to query note: {}", e))?
+    .ok_or_else(|| "Note not found".to_string())
+}
+
 #[tauri::command]
 pub fn get_notes(
     project_id: String,

@@ -332,6 +332,17 @@ export async function getNoteRaw(noteId: string): Promise<{ meta: { project_id: 
   return invoke('get_note', { noteId });
 }
 
+/** #1183: what a history chip asks about a note. No body; a missing note throws "Note not found". */
+export async function getNoteRef(noteId: string): Promise<{
+  title: string;
+  note_type: string | null;
+  project_id: string;
+  folder_id: string | null;
+  deleted_at: string | null;
+}> {
+  return invoke('get_note_ref', { noteId });
+}
+
 export async function uploadAttachment(filename: string, data: string, projectId?: string): Promise<Attachment> {
   const result: any = await invoke('save_attachment', {
     projectId: projectId || '__global__',

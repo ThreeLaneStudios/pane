@@ -232,6 +232,7 @@ BUILT (#924).
 - **The dot.** Board, settings, and note chips show the project's category color dot, grey when it has none.
 - **Clicking a chip** opens it again, live, through the same path as the agent's own navigation. A chip is never a snapshot, and the session does not change. A moved note opens where it is now. Clicking a "Showing" chip does nothing. Focus stays on the chip.
 - **If the target is gone** (a note deleted or in the Trash, or a project that no longer exists), the chip is dimmed, keeps its label, reads "No longer available", is `aria-disabled`, and does nothing. It is checked when first drawn, when a data change names it, and again on every click. A check that fails for any other reason leaves it "Open". A deleted folder is not gone: the board shows All cards. The due view and the pages are never gone.
+- **The note check is light (BUILT, #1183).** A note chip asks `get_note_ref`: the title, note type, project, folder, and whether it is in the Trash. It reads no body and no file.
 - **Narrow chat.** Only the label is cut. If the status cannot fit beside it, it drops under the label.
 - **A reply that errors partway** saves its calls but shows its chip only after a reload.
 - **OpenClaw sessions.** Chips work there: an OpenClaw agent's Pane tool calls are dispatched in Pane and saved with the reply by the same code as every provider. Read from the code, not run. The build's live test includes one OpenClaw session.

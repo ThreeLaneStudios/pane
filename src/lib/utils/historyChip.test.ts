@@ -219,12 +219,15 @@ describe('#924 looking a note up', () => {
     const meta = rust.slice(rust.indexOf('pub(crate) fn get_note_meta'));
     expect(NOTE_NOT_FOUND).toBe('Note not found');
     expect(meta.slice(0, meta.indexOf('\nfn '))).toContain(`.ok_or_else(|| "${NOTE_NOT_FOUND}".to_string())?`);
+    // #1183: the command the chip calls says the same words.
+    const ref = rust.slice(rust.indexOf('pub fn get_note_ref('));
+    expect(ref.slice(0, ref.indexOf('\n}\n'))).toContain(`.ok_or_else(|| "${NOTE_NOT_FOUND}".to_string())`);
   });
 
   it('found, trashed, missing, and any other failure', async () => {
-    invokeMock.mockResolvedValueOnce({ meta: { id: 'a', title: 'A', deleted_at: null }, content: '' });
+    invokeMock.mockResolvedValueOnce({ title: 'A', deleted_at: null });
     expect(await lookupNote('a')).toMatchObject({ state: 'found', note: { title: 'A' } });
-    invokeMock.mockResolvedValueOnce({ meta: { id: 'b', title: 'B', deleted_at: '2026-01-01' }, content: '' });
+    invokeMock.mockResolvedValueOnce({ title: 'B', deleted_at: '2026-01-01' });
     expect((await lookupNote('b')).state).toBe('gone');
     invokeMock.mockRejectedValueOnce(NOTE_NOT_FOUND);
     expect((await lookupNote('c')).state).toBe('gone');
@@ -236,7 +239,7 @@ describe('#924 looking a note up', () => {
   });
 
   it('one lookup per note, a fresh one when asked, and an unknown result is not kept', async () => {
-    invokeMock.mockResolvedValue({ meta: { id: 'a', title: 'A' }, content: '' });
+    invokeMock.mockResolvedValue({ title: 'A' });
     await Promise.all([lookupNote('a'), lookupNote('a')]);
     await lookupNote('a');
     expect(invokeMock.mock.calls.length).toBe(1);
@@ -251,7 +254,7 @@ describe('#924 looking a note up', () => {
   });
 
   it('a data change for the note drops the cached answer', async () => {
-    invokeMock.mockResolvedValue({ meta: { id: 'a', title: 'A' }, content: '' });
+    invokeMock.mockResolvedValue({ title: 'A' });
     await lookupNote('a');
     globalThis.dispatchEvent(new CustomEvent('pane-data-changed', { detail: { entity_id: 'a', entity_type: 'note', reason: 'deleted', origin_tag: 't' } }));
     await lookupNote('a');
