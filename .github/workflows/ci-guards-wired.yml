@@ -41,3 +41,9 @@ jobs:
       # pull request's own code. Needs git and PyYAML (installed above).
       - name: Run the dev auto-tag tests
         run: bash scripts/tests/auto-tag/run-tests.sh
+
+      # pane #1074. regen-home-screenshots.yml is started by hand only, so its
+      # report check, commit rules, and workflow shape are tested here, on the
+      # pull request's own code. Needs git and PyYAML (installed above).
+      - name: Run the Home screenshot workflow tests
+        run: bash scripts/tests/c65-baselines/run-tests.sh

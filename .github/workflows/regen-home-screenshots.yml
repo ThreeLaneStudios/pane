@@ -1,0 +1,122 @@
+name: Regenerate Home screenshots
+
+# pane #1074. Remakes the six Home baselines of
+# tests/e2e/c65-sidebar-overlay-visual.spec.ts on the same runner type that
+# compares them (macos-latest, WebKit), and commits them to the branch picked
+# in "Use workflow from". Started by hand only. There is no branch input on
+# purpose: a typed branch would run its code against main's Actions cache.
+#
+# Two jobs:
+#   render  runs the branch's code and its dependencies. Read-only token, not
+#           kept on disk, no secret, no cache. Fails unless all six tests ran
+#           and passed, then uploads exactly the six PNGs.
+#   commit  the only job that can write. Installs nothing and runs no app or
+#           dependency code: it runs scripts/ci/c65-baselines.sh, which takes
+#           the six PNGs and nothing else, refuses main, and never forces.
+#
+# It cannot switch a skipped test on: with the #1074 skips in place the run
+# fails. Tests: scripts/tests/c65-baselines/run-tests.sh (ci-guards-wired.yml).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regen-home-screenshots-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    name: Render the six screenshots
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse main, prod, Dependabot branches, and non-branches
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          case "$REF" in
+            refs/heads/main | refs/heads/prod | refs/heads/dependabot/*) echo "error: refusing to run on $REF. Pick a work branch in 'Use workflow from'."; exit 1 ;;
+            refs/heads/?*) ;;
+            *) echo "error: $REF is not a branch"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The same setup and versions as visual-smoke-check.yml's WebKit job.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: "Install pnpm (for webServer: pnpm dev)"
+        run: npm install -g pnpm@10.29.2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright WebKit
+        run: npx playwright install --with-deps webkit
+
+      - name: Regenerate the six screenshots
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_NAME: ${{ runner.temp }}/c65-report.json
+        run: npx playwright test c65-sidebar-overlay-visual.spec.ts --project=webkit --grep "sidebar overlay visual" --update-snapshots=all --reporter=list,json
+
+      - name: Require 6 passed, 0 skipped, 0 failed, 0 flaky
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_NAME: ${{ runner.temp }}/c65-report.json
+        run: bash scripts/ci/c65-baselines.sh check-report "$PLAYWRIGHT_JSON_OUTPUT_NAME"
+
+      - name: Upload the six screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: home-screenshots
+          path: |
+            tests/e2e/c65-sidebar-overlay-visual.spec.ts-snapshots/c65-narrow-rest-webkit-darwin.png
+            tests/e2e/c65-sidebar-overlay-visual.spec.ts-snapshots/c65-narrow-hover-webkit-darwin.png
+            tests/e2e/c65-sidebar-overlay-visual.spec.ts-snapshots/c65-medium-rest-webkit-darwin.png
+            tests/e2e/c65-sidebar-overlay-visual.spec.ts-snapshots/c65-medium-hover-webkit-darwin.png
+            tests/e2e/c65-sidebar-overlay-visual.spec.ts-snapshots/c65-wide-rest-webkit-darwin.png
+            tests/e2e/c65-sidebar-overlay-visual.spec.ts-snapshots/c65-wide-hover-webkit-darwin.png
+          if-no-files-found: error
+          retention-days: 14
+
+  commit:
+    name: Commit the six screenshots
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Refuse main, prod, Dependabot branches, and non-branches
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          case "$REF" in
+            refs/heads/main | refs/heads/prod | refs/heads/dependabot/*) echo "error: refusing to run on $REF"; exit 1 ;;
+            refs/heads/?*) ;;
+            *) echo "error: $REF is not a branch"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+
+      # Outside the checkout, so nothing downloaded can land in the tree.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: home-screenshots
+          path: ${{ runner.temp }}/baselines
+
+      - name: Commit and push
+        env:
+          REF: ${{ github.ref }}
+        run: bash scripts/ci/c65-baselines.sh commit "$RUNNER_TEMP/baselines" "$REF"
