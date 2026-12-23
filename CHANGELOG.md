@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A message you send now keeps its line breaks and blank lines in the chat, instead of running together on one line. (#767)
 - The chat has a header with the project, the session, Crew, and New session. The message box keeps only attach and Send. (#1215, #1202)
 - The chat starts at 500 wide and can widen to half the window. (#1215, #1223)
 - The divider lines up with the Desk. (#1224)
