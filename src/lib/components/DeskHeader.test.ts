@@ -278,8 +278,14 @@ describe('the band on the pages with no project', () => {
     expect(document.querySelector('[data-testid="desk-band-sub"]')!.textContent).toBe('plan');
   });
 
-  it.each(['settings', 'home'])('%s: the band has no title of its own (the frame does not draw one there)', async (view) => {
-    canvasState.set({ view, data: {}, context: {} } as any);
+  it('#1203 settings: the band is titled "Settings"', async () => {
+    canvasState.set({ view: 'settings', data: {}, context: {} } as any);
+    await mount();
+    expect(title()!.textContent).toBe('Settings');
+  });
+
+  it('home: the band has no title of its own (the frame does not draw one there)', async () => {
+    canvasState.set({ view: 'home', data: {}, context: {} } as any);
     await mount();
     expect(title()).toBeNull();
   });
@@ -440,9 +446,10 @@ describe('the band on the due-today page (#923)', () => {
     canvasState.set({ view: 'due_today', data: {}, context: { date: '2026-12-12' } } as any);
   });
 
-  it('has no title and no sub: the heading is in the page', async () => {
+  it('#1203 draws the title the page registered, and no sub', async () => {
+    registerDeskActions({}, { pageTitle: 'Due today' });
     await mount();
-    expect(q('title')).toBeNull();
+    expect(q('title')!.textContent).toBe('Due today');
     expect(q('sub')).toBeNull();
     expect(document.querySelector('[data-testid="desk-band"]')).not.toBeNull();
   });

@@ -13,6 +13,8 @@ import { get } from 'svelte/store';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import DueTodayView from './DueTodayView.svelte';
+import { mountBand } from './_mountBand';
+import { deskActions } from '$lib/stores/deskActions';
 import { canvasState } from '$lib/stores/canvas';
 import { pendingSubtaskHighlight } from '$lib/stores/pendingSubtaskHighlight';
 import { dispatchDataChanged, ENTITY_NOTE, ENTITY_PROJECT, ENTITY_CATEGORY, ENTITY_FOLDER, REASON_EDITED } from '$lib/refreshEvent';
@@ -389,15 +391,16 @@ describe('the heading (another date is not "today")', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
-  const heading = () => q('h2[data-testid="due-today-title"]');
+  // #1203: the title is the band's, registered by the page.
+  const heading = () => get(deskActions)?.handlers.pageTitle;
 
-  it('is an h2 reading "Due today" when the date is today, with the date in words under it, both in the block', async () => {
+  it('registers "Due today" when the date is today; the block holds the date in words, the summary, and the groups', async () => {
     vi.setSystemTime(new Date(2026, 11, 12, 12, 0, 0));
     await open();
-    expect(heading()!.textContent).toBe('Due today');
-    expect(heading()!.nextElementSibling!.textContent).toBe('Saturday, December 12');
+    expect(heading()).toBe('Due today');
     const block = q('[data-testid="due-today-block"]')!;
-    for (const sel of ['[data-testid="due-today-title"]', '[data-testid="due-today-summary"]', '[data-group="tasks"]']) {
+    expect(block.firstElementChild!.textContent).toBe('Saturday, December 12');
+    for (const sel of ['[data-testid="due-today-summary"]', '[data-group="tasks"]']) {
       expect(block.querySelector(sel), sel).not.toBeNull();
     }
   });
@@ -405,29 +408,55 @@ describe('the heading (another date is not "today")', () => {
   it('reads "Due" for another date', async () => {
     vi.setSystemTime(new Date(2026, 11, 14, 12, 0, 0));
     await open();
-    expect(heading()!.textContent).toBe('Due');
-    expect(heading()!.nextElementSibling!.textContent).toBe('Saturday, December 12');
+    expect(heading()).toBe('Due');
+    expect(q('[data-testid="due-today-block"]')!.firstElementChild!.textContent).toBe('Saturday, December 12');
   });
 
   it('takes the clock again at each read, with no timer', async () => {
     vi.setSystemTime(new Date(2026, 11, 12, 23, 59, 0));
     await open();
-    expect(heading()!.textContent).toBe('Due today');
+    expect(heading()).toBe('Due today');
     vi.setSystemTime(new Date(2026, 11, 13, 0, 1, 0));
     await settle();
-    expect(heading()!.textContent, 'nothing rolls on its own').toBe('Due today');
+    expect(heading(), 'nothing rolls on its own').toBe('Due today');
     dispatchDataChanged('x', ENTITY_NOTE, REASON_EDITED);
     await settle();
-    expect(heading()!.textContent).toBe('Due');
+    expect(heading()).toBe('Due');
   });
 
   it('takes the clock again when the date changes', async () => {
     vi.setSystemTime(new Date(2026, 11, 13, 12, 0, 0));
     await open();
-    expect(heading()!.textContent).toBe('Due');
+    expect(heading()).toBe('Due');
     canvasState.set({ view: 'due_today', data: {}, context: { date: '2026-12-13' } } as any);
     await settle();
-    expect(heading()!.textContent).toBe('Due today');
+    expect(heading()).toBe('Due today');
+  });
+});
+
+describe('#1203 the title is the band\'s', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('#1203 the due list draws the band with its title, and the page repeats no title', async () => {
+    vi.setSystemTime(new Date(2026, 11, 12, 12, 0, 0));
+    const band = mountBand();
+    const view = await open();
+    const titles = band.band.querySelectorAll('[data-testid="desk-band-title"]');
+    expect(titles).toHaveLength(1);
+    expect(titles[0].textContent).toBe('Due today');
+    expect(view.container.querySelector('h1, h2'), 'no heading in the page').toBeNull();
+    expect(view.container.textContent).not.toContain('Due today');
+    // Another day: the same band says "Due".
+    canvasState.set({ view: 'due_today', data: {}, context: { date: '2026-12-14' } } as any);
+    await settle();
+    expect(band.band.querySelector('[data-testid="desk-band-title"]')!.textContent).toBe('Due');
+    // The page gives the band back when it goes.
+    view.unmount();
+    await settle();
+    expect(get(deskActions)).toBeNull();
+    band.unmount();
   });
 });
 

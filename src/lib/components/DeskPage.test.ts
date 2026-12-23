@@ -70,6 +70,15 @@ function typedSizes(files: Record<string, string>): string[] {
   return out;
 }
 
+/** Every colour Trash types for itself, and every Jobs token it reads, in its style. */
+function trashProblems(source: string): string[] {
+  const style = source.slice(source.indexOf('<style')).replace(/\/\*[\s\S]*?\*\//g, '');
+  return [
+    ...Array.from(style.matchAll(/#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)/g), (m) => `a typed colour: ${m[0]}`),
+    ...Array.from(new Set(Array.from(style.matchAll(/--jobs-[a-z-]+/g), (m) => m[0])), (t) => `a Jobs token: ${t}`),
+  ];
+}
+
 afterEach(cleanup);
 
 describe('#1221 one page size', () => {
@@ -93,6 +102,15 @@ describe('#1221 one page size', () => {
       for (const s of selectors) expect(have.has(s), `${file} has a rule for ${s}`).toBe(true);
     }
     expect(typedSizes(sources)).toEqual([]);
+  });
+
+  it('#1203 Trash types no colour and reads no Jobs token', () => {
+    expect(trashProblems(sources.Trash)).toEqual([]);
+  });
+
+  it('the Trash scan reports a typed colour and a Jobs token (injection proof)', () => {
+    const injected = sources.Trash.replace('</style>', '.item-title { color: #123456; padding: var(--jobs-gap); }\n</style>');
+    expect(trashProblems(injected)).toEqual(['a typed colour: #123456', 'a Jobs token: --jobs-gap']);
   });
 
   it('the scan reports a typed size put into a page (injection proof)', () => {
