@@ -3311,7 +3311,8 @@ async function tokens925(page: Pg) {
     const cs = getComputedStyle(document.querySelector('.app') as HTMLElement);
     const px = (n: string) => parseFloat(cs.getPropertyValue(n));
     return {
-      chatMin: px('--chat-min-width'), chatMax: px('--chat-max-width'), chatDefault: px('--chat-default-width'),
+      // #1223: the chat's widest is a share of the app's width.
+      chatMin: px('--chat-min-width'), chatMax: Math.floor(px('--chat-max-share') * (document.querySelector('.app') as HTMLElement).clientWidth), chatDefault: px('--chat-default-width'),
       deskMin: px('--desk-min-width'), gap: px('--desk-frame-gap'), divider: px('--divider-width'),
       step: px('--divider-key-step'), strip: px('--chat-strip-width'), rail: px('--sidebar-rail-width'),
     };
@@ -7097,5 +7098,58 @@ for (const width of RAIL_WIDTHS_1225) {
     const dock = (await page.locator('.player-dock').boundingBox())!;
     expect(b.height, 'a rail button keeps its height').toBeCloseTo(30, 0);
     expect(b.y + b.height, `the last arrow can be reached: ${JSON.stringify(b)}, dock ${JSON.stringify(dock)}`).toBeLessThanOrEqual(dock.y + EPS925);
+  });
+}
+
+/**
+ * #1215, #1223, #1224 (part of #799): the frame around the chat. Real engine, both sides where the side
+ * matters. The sizes the maintainer ruled (500, and half the window) are literals here on purpose.
+ */
+test('#1215 a new install opens at 500, and at 432 in a 900 window', async ({ page }) => {
+  await openDeskNote(page, { width: 1440, height: 900 });
+  const s = await shell925(page);
+  expect(s.saved, 'nothing is saved').toBeNull();
+  expect(s.chat!.width).toBeCloseTo(500, 0);
+  await page.setViewportSize({ width: 900, height: 900 });
+  await expect.poll(async () => (await shell925(page)).chat!.width).toBeCloseTo(432, 0);
+  const narrow = await shell925(page);
+  expect(narrow.frame!.width, 'the Desk keeps its minimum').toBeGreaterThanOrEqual((await tokens925(page)).deskMin - EPS925);
+  expect(narrow.saved, 'the clamp saves nothing').toBeNull();
+});
+
+for (const side of SIDES) {
+  test(`#1223 the divider drags to half of a 1,920 window and stops (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 1920, height: 900 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    const start = await shell925(page);
+    const y = await pointerOnDivider(page);
+    for (const raw of [940, 960, 1100, 1500]) {
+      await page.mouse.move(xForRaw(start, side, raw), y);
+      await expect.poll(async () => (await shell925(page)).chat!.width, { message: `raw ${raw}` }).toBeCloseTo(Math.min(raw, 960), 0);
+    }
+    await page.mouse.up();
+    const end = await shell925(page);
+    expect(end.saved).toBe('960');
+    expect(end.frame!.width, 'the Desk keeps its minimum').toBeGreaterThanOrEqual((await tokens925(page)).deskMin - EPS925);
+    await expect(page.locator('.app > .chat-resize-handle')).toHaveAttribute('aria-valuemax', '960');
+  });
+
+  test(`#1224 the divider's top and bottom match the Desk frame's, open and folded (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 1200, height: 800 }, { chatWidth: 420 });
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    const gap = (await tokens925(page)).gap;
+    const check = async (state: string) => {
+      const s = await shell925(page);
+      const note = `${state}: divider ${JSON.stringify(s.divider)}, frame ${JSON.stringify(s.frame)}`;
+      expect(Math.abs(s.divider!.top - s.frame!.top), note).toBeLessThanOrEqual(EPS925);
+      expect(Math.abs(s.divider!.bottom - s.frame!.bottom), note).toBeLessThanOrEqual(EPS925);
+      expect(s.frame!.top, `the Desk did not move: ${note}`).toBeCloseTo(gap, 0);
+    };
+    await check('open');
+    await page.keyboard.press('ControlOrMeta+Backslash');
+    await expect.poll(async () => (await shell925(page)).folded).toBe(true);
+    await check('folded');
   });
 }
