@@ -38,7 +38,7 @@
   let { chip: target, offered = false, onOpen }: { chip: ChipTarget; offered?: boolean; onOpen: (nav: OpenedPayload) => void } = $props();
 
   let button: HTMLButtonElement;
-  let note: ChipNote | null = $state(null);
+  let note = $state<ChipNote | null>(null);
   let noteGone = $state(false);
   // Set by a click that read the project list fresh and did not find the project.
   let projectGoneOnClick = $state(false);
