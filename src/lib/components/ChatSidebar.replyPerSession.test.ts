@@ -65,9 +65,8 @@ async function send(text: string): Promise<string> {
   await fireEvent.input(box, { target: { value: text } });
   await fireEvent.keyDown(box, { key: 'Enter' });
   await waitFor(() => expect(streams().length).toBe(before + 1));
-  const id = `stream-${before + 1}`;
   await waitFor(() => expect(streamManager.isStreamingThread(get(activeChatThreadId)!)).toBe(true));
-  return id;
+  return be.streamIds.at(-1)!;
 }
 const sendButton = () => screen.queryByLabelText('Send message');
 const stopButton = () => screen.queryByLabelText('Stop this turn');
@@ -121,7 +120,7 @@ describe('each session keeps its own reply state', () => {
     expect(stopButton(), 'B is not replying').toBeNull();
 
     await waitFor(() => expect(streamManager.isStreamingThread(A.id)).toBe(true));
-    emit({ id: 'stream-2', done: true, error: 'gateway down' });
+    emit({ id: be.streamIds.at(-1), done: true, error: 'gateway down' });
     await open(A);
     await waitFor(() => expect(document.querySelector('.chat-panel')!.textContent).toContain('Check your connection'));
     await open(B);

@@ -1,7 +1,17 @@
+<script module lang="ts">
+  interface PendingAttachment { id: string; filename: string; mime_type: string; size: number; path: string; previewUrl?: string }
+
+  /**
+   * #1215 (§42.8): what was typed and attached but not sent, by session. Kept while Pane is open, and
+   * outside the component, because Settings takes the chat away and mounts it again.
+   */
+  const drafts = new Map<string, { text: string; files: PendingAttachment[] }>();
+</script>
+
 <script lang="ts">
   import { marked } from 'marked';
   import { invoke } from '@tauri-apps/api/core';
-  import { untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { open } from '@tauri-apps/plugin-shell';
   import * as api from '$lib/api';
@@ -281,7 +291,7 @@
   let messagesContainer: HTMLElement;
   let textareaEl: HTMLTextAreaElement;
   let isDragOver = $state(false);
-  let pendingAttachments: Array<{id: string; filename: string; mime_type: string; size: number; path: string; previewUrl?: string}> = $state([]);
+  let pendingAttachments: PendingAttachment[] = $state([]);
   let mainAgentName = $state('Pane'); // Default fallback
   // #2604 RC-B / #2643: the OPEN SESSION's own bound agent name, resolved by
   // ChatSidebar for every page (`resolveBoundAgent()`). This is what the
@@ -341,15 +351,48 @@
     errorToastTimer = setTimeout(() => { errorToastMsg = null; }, 5000);
   }
 
-  // FIX #421: Reset input when switching projects
-  let previousProjectId = $state(projectId);
-  $effect(() => {
-    if (projectId !== previousProjectId && previousProjectId !== undefined) {
-      messageInput = '';
-      pendingAttachments = [];
-    }
-    previousProjectId = projectId;
+  // #1215: the draft belongs to its session. On a change of session the old one's is kept and the new
+  // one's comes back. Text typed before any session was open goes to the first one that opens.
+  let draftSession: string | null = null;
+  function keepDraft() {
+    if (!draftSession) return;
+    if (messageInput || pendingAttachments.length > 0) drafts.set(draftSession, { text: messageInput, files: pendingAttachments });
+    else drafts.delete(draftSession);
+  }
+  $effect.pre(() => {
+    const session = activeThreadId ?? null;
+    if (session === draftSession) return;
+    untrack(() => {
+      keepDraft();
+      const draft = session ? drafts.get(session) : undefined;
+      if (draft || draftSession) {
+        messageInput = draft?.text ?? '';
+        pendingAttachments = draft?.files ?? [];
+      }
+      draftSession = session;
+      // A chip or a link pressed in the chat leaves with the old session: the message box takes the focus.
+      const focusLeaves = !!messagesContainer?.contains(document.activeElement);
+      void tick().then(() => {
+        if (textareaEl) textareaEl.style.height = 'auto';
+        if (messageInput) autoResize();
+        if (focusLeaves) textareaEl?.focus();
+      });
+    });
   });
+  onDestroy(() => {
+    keepDraft();
+    draftSession = null;
+  });
+
+  /** A file can finish uploading after the chat has moved: it goes to the session it was attached in. */
+  function addPending(session: string | null, file: PendingAttachment) {
+    if (session === draftSession) {
+      pendingAttachments = [...pendingAttachments, file];
+    } else if (session) {
+      const draft = drafts.get(session);
+      drafts.set(session, { text: draft?.text ?? '', files: [...(draft?.files ?? []), file] });
+    }
+  }
 
   // Load main agent name on mount and when renamed.
   // #2604 RC-B: no longer listens for `pane-agent-switched` (the app-wide
@@ -600,21 +643,23 @@
       showErrorToast('Files over 50 MB aren\'t supported in chat.');
       return;
     }
+    const session = draftSession;
+    const uploadProject = projectId;
     const reader = new FileReader();
     reader.onload = async () => {
       const base64Full = reader.result as string;
       const base64Data = base64Full.split(',')[1];
       try {
-        const result = await api.uploadAttachment(file.name, base64Data, projectId);
+        const result = await api.uploadAttachment(file.name, base64Data, uploadProject);
         const previewUrl = file.type.startsWith('image/') ? base64Full : undefined;
-        pendingAttachments = [...pendingAttachments, {
+        addPending(session, {
           id: result.id,
           filename: result.filename || file.name,
           mime_type: result.mime_type || file.type,
           size: result.size || file.size,
           path: result.path,
           previewUrl,
-        }];
+        });
       } catch (err) {
         console.error('Failed to upload attachment:', err);
       }
@@ -640,6 +685,8 @@
    * a deliberate no-op, not an error path.
    */
   async function handleAttachFilePicker() {
+    const session = draftSession;
+    const uploadProject = projectId;
     const { open } = await import('@tauri-apps/plugin-dialog');
     const sel = await open({ multiple: true });
     if (!sel) return;
@@ -647,14 +694,14 @@
     for (const filePath of paths) {
       const filename = filePath.split('/').pop() || filePath;
       try {
-        const result = await api.copyAttachmentFromPath(filename, filePath, projectId);
-        pendingAttachments = [...pendingAttachments, {
+        const result = await api.copyAttachmentFromPath(filename, filePath, uploadProject);
+        addPending(session, {
           id: result.id,
           filename: result.filename || filename,
           mime_type: result.mime_type,
           size: result.size,
           path: result.path,
-        }];
+        });
       } catch (err) {
         console.error('Failed to attach file via picker:', err);
         showErrorToast(err instanceof Error ? err.message : 'Failed to attach file.');

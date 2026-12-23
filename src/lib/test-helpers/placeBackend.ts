@@ -19,6 +19,9 @@ export const mkSession = (id: string, project_id: string, over: Partial<Session>
 
 type Row = { id: string; thread_id: string; role: string; content: string; created_at: string };
 
+/** Never reused: the stream manager drops the events of an id it has seen end. */
+let streamCount = 0;
+
 export function makePlaceBackend() {
   const calls: Array<{ cmd: string; args: any }> = [];
   const holds: Array<{ cmd: string; match: (args: any) => boolean; gate: Promise<void> }> = [];
@@ -31,6 +34,7 @@ export function makePlaceBackend() {
     notes: {} as Record<string, string>,
     messages: {} as Record<string, Row[]>,
     failing: new Set<string>(),
+    streamIds: [] as string[],
     calls,
     count: (cmd: string, match: (args: any) => boolean = () => true) => calls.filter((c) => c.cmd === cmd && match(c.args)).length,
     /** Holds the answers of `cmd` until the returned function is called. */
@@ -72,7 +76,7 @@ export function makePlaceBackend() {
         }
         case 'get_note':
           return { meta: { id: args.noteId, title: args.noteId, slug: args.noteId, project_id: be.notes[args.noteId] ?? null, notebook: '' }, content: '' };
-        case 'ai_chat_stream': return `stream-${calls.filter((c) => c.cmd === 'ai_chat_stream').length}`;
+        case 'ai_chat_stream': be.streamIds.push(`stream-${++streamCount}`); return be.streamIds.at(-1);
         case 'get_agents': return [{ id: 'ag1', name: 'Zed', is_default: true, is_active: true, runtime_type: 'openrouter', role: 'main' }];
         case 'list_scheduled_jobs':
         case 'list_categories':
