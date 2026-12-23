@@ -7776,7 +7776,8 @@ async function backBand1222(page: Pg) {
     const spare = inner.right - inner.left - group - natural - gap - band.querySelector('.desk-band__actions')!.getBoundingClientRect().width;
     const divider = band.querySelector(':scope > .desk-band__back .desk-band__back-line');
     return {
-      problems, spare, room: inner.right - inner.left, ellipsis,
+      problems, spare, room: inner.right - inner.left, ellipsis, gap,
+      afterBack: back ? band.querySelector(':scope > .desk-band__left')!.getBoundingClientRect().left - (back.closest('.desk-band__back') as HTMLElement).lastElementChild!.getBoundingClientRect().right : null,
       back: back && { label: back.getAttribute('aria-label'), title: back.getAttribute('title'), words: words ? words.textContent : null, wordsCut: words ? cut(words) : false, wordsOverflow: words ? getComputedStyle(words).textOverflow : '', arrow: box(back.querySelector('svg'))!.left - inner.left, divider: !!divider },
       name: { text: name.textContent, width: name.getBoundingClientRect().width, cut: cut(name), overflow: getComputedStyle(name).textOverflow },
       folder: folder?.textContent ?? null,
@@ -7870,6 +7871,7 @@ test('#1222 at 400 Back is the arrow on the 32 line, nothing overlaps, a note\'s
     expect(b.problems, note).toEqual([]);
     expect(Math.abs(b.back!.arrow), `the arrow is on the side room's line: ${note}`).toBeLessThanOrEqual(0.5);
     expect(b.back!.divider, `no divider beside a bare arrow: ${note}`).toBe(false);
+    expect(Math.abs(b.afterBack! - b.gap), `the arrow's box keeps its size, and the band's gap is after it: ${note}`).toBeLessThanOrEqual(0.5);
     expect(b.back!.label, `it still says where: ${note}`).toBe(view === 'note' ? 'Back to All Tasks' : 'Back to Launch checklist');
     expect(b.folder, note).toBeNull();
     expect(b.name.width, note).toBeGreaterThanOrEqual(b.ellipsis + 10);
@@ -7903,6 +7905,7 @@ test('#1222 Back\'s words are cut with an ellipsis before the name is, and never
     const b = await backBand1222(page);
     const note = `at ${width}: ${JSON.stringify(b)}`;
     expect(b.problems, note).toEqual([]);
+    expect(Math.abs(b.afterBack! - b.gap), `the band's gap is after Back: ${note}`).toBeLessThanOrEqual(0.5);
     if (b.back!.words !== null) {
       const w = await page.locator('[data-testid="desk-band-back"] span').evaluate((el) => el.getBoundingClientRect().width);
       expect(b.name.cut, `the name is whole while Back has words: ${note}`).toBe(false);

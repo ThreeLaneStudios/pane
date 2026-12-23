@@ -384,7 +384,7 @@
   <div class="desk-band__measure" aria-hidden="true" inert bind:this={measureEl}>
     {#if backTo !== null}
       {#each ['words', 'floor', 'arrow'] as form (form)}
-        <span class="desk-band__back desk-band__back--natural" data-measure="back-{form}">
+        <span class="desk-band__back" data-measure="back-{form}">
           <span class="desk-btn desk-band__back-btn" class:desk-btn--icon={form === 'arrow'}>
             {@render backGlyph()}
             {#if form !== 'arrow'}<span class="desk-band__back-words desk-band__label" class:desk-band__back-words--floor={form === 'floor'} data-label={backTo}></span>{/if}
@@ -449,15 +449,11 @@
 
   /* #1222: Back. Its arrow starts on the band's side room, so the button is pulled out by its own inset. */
   .desk-band__back {
-    flex: 0 1 auto;
+    flex: none;
     display: flex;
     align-items: center;
     gap: var(--desk-band-gap);
     min-width: 0;
-  }
-
-  .desk-band__back--natural {
-    flex: none;
   }
 
   .desk-band__back-btn {
@@ -510,6 +506,10 @@
   }
 
   /* While Back has words they are what is cut, never the name (the layout rule keeps them over their floor). */
+  .desk-band--back-words > .desk-band__back {
+    flex-shrink: 1;
+  }
+
   .desk-band--back-words > .desk-band__left {
     flex-shrink: 0;
   }
