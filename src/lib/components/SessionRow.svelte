@@ -48,6 +48,8 @@
      * session). Defaults to the only-visible-session text.
      */
     hideDisabledReason?: string;
+    /** A job's session (#1215): it wears a "Job" tag, and cannot be renamed, hidden, or unhidden here. */
+    isJob?: boolean;
     onSwitch?: (session: Session) => void;
     onHide?: (sessionId: string) => void;
     onUnhide?: (sessionId: string) => void;
@@ -60,6 +62,7 @@
     compact = false,
     isLastVisible = false,
     hideDisabledReason = 'Cannot hide the only visible session',
+    isJob = false,
     onSwitch,
     onHide,
     onUnhide,
@@ -68,7 +71,7 @@
 
   // ─── Derived display values ──────────────────────────────────────────────
 
-  const isHidden = $derived(session.hidden_at !== null);
+  const isHidden = $derived(!isJob && session.hidden_at !== null);
   const displayTitle = $derived(getSessionDisplayTitle(session));
 
   // ─── Crew chip cluster (§36.17.4, #3050 PR 10) ─────────────────────────
@@ -138,6 +141,7 @@
   let nameHovered = $state(false);
 
   function startEdit() {
+    if (isJob) return;
     editValue = session.title; // raw title, not auto-title fallback
     editing = true;
     // Focus happens after Svelte renders the input
@@ -275,11 +279,11 @@
           onmouseenter={() => { nameHovered = true; }}
           onmouseleave={() => { nameHovered = false; }}
           ondblclick={(e) => { e.stopPropagation(); startEdit(); }}
-          title="Double-click to rename"
+          title={isJob ? undefined : 'Double-click to rename'}
           role="presentation"
         >
           {displayTitle}
-          {#if nameHovered && !isHidden}
+          {#if nameHovered && !isHidden && !isJob}
             <button
               class="pencil-btn"
               onclick={(e) => { e.stopPropagation(); startEdit(); }}
@@ -291,9 +295,15 @@
         </span>
       {/if}
 
+      {#if isJob}
+        <span class="job-tag" data-testid="session-row-job">Job</span>
+      {/if}
+
       <!-- Trailing actions -->
       <div class="row-actions">
-        {#if isHidden}
+        {#if isJob}
+          <!-- Its name and its life are the job's, on the Jobs page. -->
+        {:else if isHidden}
           <!-- Unhide variant: eye icon + "Unhide" text button -->
           <button
             class="unhide-btn"
@@ -521,6 +531,18 @@
   }
 
   /* ─── Row actions (⋯ / unhide) ───────────────────────────────────────── */
+
+  /* The band's own Job tag (SessionSwitcher.svelte, .ss-job-cue). */
+  .job-tag {
+    flex: none;
+    font-size: var(--jobs-font-pill);
+    letter-spacing: var(--chat-band-tag-spacing);
+    text-transform: uppercase;
+    color: var(--accent);
+    border: 1px solid var(--accent-light-border);
+    border-radius: var(--radius-pill);
+    padding: var(--jobs-pill-pad);
+  }
 
   .row-actions {
     position: relative;

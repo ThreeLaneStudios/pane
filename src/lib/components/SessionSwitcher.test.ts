@@ -36,7 +36,7 @@ vi.mock('$lib/services/openInChat', () => ({
 
 import * as api from '$lib/api';
 import { openSessionInChat } from '$lib/services/openInChat';
-import { projects, activeChatThreadId, jobSessionBackTarget, activeSessionOrigin } from '$lib/stores/app';
+import { projects, activeChatThreadId, jobSessionBackTarget, activeSessionOrigin, activeSessionProjectId } from '$lib/stores/app';
 import { openSessionRecord } from '$lib/stores/openSessionRecord';
 import { sessionStore } from '$lib/stores/sessionStore';
 import { resetSessionGroups, sessionGroupsFailed } from '$lib/stores/sessionGroups';
@@ -99,6 +99,7 @@ beforeEach(() => {
   jobSessionBackTarget.set(null);
   activeChatThreadId.set(null);
   activeSessionOrigin.set(null);
+  activeSessionProjectId.set(null);
   openSessionRecord.set(null);
   projects.set([proj('p1', 'Pane Marketing'), proj('p2', 'Pane App')]);
   items = [];
@@ -153,7 +154,7 @@ describe('closed state', () => {
   it('a job session open shows the job cue and its name, and the list does not hold it', async () => {
     const job = item({ id: 'J', title: 'Daily digest', origin: 'schedule', project_id: 'p1' });
     const normal = item({ id: 'N', title: 'Normal chat' });
-    items = [normal]; // the backend leaves job sessions out
+    items = [normal]; // the backend leaves out a job that is not on the Jobs page
     openIt(job);
     await mount();
     expect(screen.getByTestId('ss-job-cue').textContent).toBe('Job');
@@ -174,17 +175,42 @@ describe('closed state', () => {
 });
 
 describe('the open list', () => {
-  it('lists Home first, then projects in the projects-store order, each with its sessions', async () => {
+  it('#1215 in a project the picker lists it and Home; on Home, only Home', async () => {
     items = [
       item({ id: 'a', title: 'In app', project_id: 'p2' }),
       item({ id: 'b', title: 'In marketing', project_id: 'p1' }),
       item({ id: 'c', title: 'In home', project_id: 'workspace' }),
     ];
+    const names = () => screen.getAllByRole('group').map((g) => g.getAttribute('aria-label'));
+    openIt(items[0]);
+    const { unmount } = await mount();
+    await openPanel();
+    expect(names(), 'the current place first, then Home').toEqual(['Pane App', 'Home']);
+    expect(screen.queryByText('In marketing')).toBeNull();
+    unmount();
     openIt(items[2]);
     await mount();
     await openPanel();
-    const groups = screen.getAllByRole('group').map((g) => g.getAttribute('aria-label'));
-    expect(groups).toEqual(['Home', 'Pane Marketing', 'Pane App']);
+    expect(names()).toEqual(['Home']);
+    expect(within(screen.getByTestId('ss-panel')).queryByText('In app')).toBeNull();
+  });
+
+  it('#1215 a job\'s session is tagged Job and has no Rename or Hide', async () => {
+    const chat = item({ id: 'c', title: 'Only chat', project_id: 'p1' });
+    items = [chat, item({ id: 'J', title: 'Weekly report', project_id: 'p1', origin: 'schedule' })];
+    openIt(item({ id: 'h', title: 'Elsewhere', project_id: 'p1', hidden_at: '2026-12-02T00:00:00Z' }));
+    await mount();
+    await openPanel();
+    const row = screen.getByText('Weekly report').closest('.session-row') as HTMLElement;
+    expect(within(row).getByTestId('session-row-job').textContent).toBe('Job');
+    expect(within(row).queryByLabelText('Session options')).toBeNull();
+    await fireEvent.dblClick(within(row).getByText('Weekly report'));
+    expect(within(row).queryByLabelText('Rename session')).toBeNull();
+    // The job does not count as another session to fall back to: the only chat still cannot be hidden.
+    const chatRow = screen.getByText('Only chat').closest('.session-row') as HTMLElement;
+    expect(within(chatRow).queryByTestId('session-row-job')).toBeNull();
+    await fireEvent.click(within(chatRow).getByLabelText('Session options'));
+    expect((within(chatRow).getByRole('menuitem', { name: /Hide/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('lists the open empty session, and leaves out another empty one', async () => {
@@ -200,7 +226,7 @@ describe('the open list', () => {
   });
 
   it('puts hidden sessions in each group\'s Hidden list, and recovered ones in Home\'s', async () => {
-    const open = item({ id: 'o', title: 'Open' });
+    const open = item({ id: 'o', title: 'Open', project_id: 'p1' });
     items = [
       open,
       item({ id: 'h1', title: 'Hidden in project', project_id: 'p1', hidden_at: '2026-12-02T00:00:00Z' }),
@@ -216,15 +242,14 @@ describe('the open list', () => {
     await fireEvent.click(within(home).getByRole('button', { name: /Hidden \(1\)/ }));
     expect(within(home).getByText('Recovered one')).toBeTruthy();
     const proj1 = within(panel).getByRole('group', { name: 'Pane Marketing' });
-    await fireEvent.click(within(proj1).getByRole('button', { name: /Pane Marketing/ }));
     expect(within(proj1).queryByText('Recovered one')).toBeNull();
     await fireEvent.click(within(proj1).getByRole('button', { name: /Hidden \(1\)/ }));
     expect(within(proj1).getByText('Hidden in project')).toBeTruthy();
   });
 
   it('search narrows the rows by title and drops groups with no match', async () => {
-    const open = item({ id: 'o', title: 'Weekly planning' });
-    items = [open, item({ id: 'b', title: 'Brand ideas', project_id: 'p1' }), item({ id: 'c', title: 'Taxes' })];
+    const open = item({ id: 'o', title: 'Brand ideas', project_id: 'p1' });
+    items = [item({ id: 'a', title: 'Weekly planning' }), open, item({ id: 'c', title: 'Taxes' })];
     openIt(open);
     await mount();
     await openPanel();
@@ -307,15 +332,14 @@ describe('row menu', () => {
   });
 
   it('a group\'s only visible session that is not open keeps the only-visible reason (#905c)', async () => {
-    const open = item({ id: 'o', title: 'Open' });
-    const lone = item({ id: 'l', title: 'Lone project row', project_id: 'p1' });
+    const open = item({ id: 'o', title: 'Open', project_id: 'p1' });
+    const lone = item({ id: 'l', title: 'Lone Home row' });
     items = [open, lone];
     openIt(open);
     await mount();
     await openPanel();
     const panel = screen.getByTestId('ss-panel');
-    await fireEvent.click(within(panel).getByRole('button', { name: /Pane Marketing/ }));
-    const row = within(panel).getByText('Lone project row').closest('.session-row') as HTMLElement;
+    const row = within(panel).getByText('Lone Home row').closest('.session-row') as HTMLElement;
     await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
     const hide = within(row).getByRole('menuitem', { name: /Hide/ }) as HTMLButtonElement;
     expect(hide.title).toBe('Cannot hide the only visible session');
@@ -339,15 +363,14 @@ describe('row menu', () => {
   });
 
   it('Hide is disabled for the only visible session of a group', async () => {
-    const open = item({ id: 'o', title: 'Open' });
-    const lone = item({ id: 'l', title: 'Lone project row', project_id: 'p1' });
+    const open = item({ id: 'o', title: 'Open', project_id: 'p1' });
+    const lone = item({ id: 'l', title: 'Lone Home row' });
     items = [open, lone];
     openIt(open);
     await mount();
     await openPanel();
     const panel = screen.getByTestId('ss-panel');
-    await fireEvent.click(within(panel).getByRole('button', { name: /Pane Marketing/ }));
-    const row = within(panel).getByText('Lone project row').closest('.session-row') as HTMLElement;
+    const row = within(panel).getByText('Lone Home row').closest('.session-row') as HTMLElement;
     await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
     expect((within(row).getByRole('menuitem', { name: /Hide/ }) as HTMLButtonElement).disabled).toBe(true);
   });
@@ -418,19 +441,18 @@ describe('row menu', () => {
   });
 
   it('after a row action in another project, the open session is still the one in the header store', async () => {
-    const open = item({ id: 'o', title: 'Open home' });
-    const other = item({ id: 'x', title: 'Project row', project_id: 'p1' });
-    const other2 = item({ id: 'y', title: 'Second project row', project_id: 'p1' });
+    const open = item({ id: 'o', title: 'Open in a project', project_id: 'p1' });
+    const other = item({ id: 'x', title: 'Home row' });
+    const other2 = item({ id: 'y', title: 'Second Home row' });
     items = [open, other, other2];
     openIt(open);
     sessionStore.setActiveSessionFromSwitch(open as unknown as Session);
-    // The store reload for project p1 would make its own active session the header's session.
+    // The store reload for Home would make its own active session the header's session.
     vi.mocked(api.listSessions).mockResolvedValue([{ ...other, is_active: true } as unknown as Session]);
     await mount();
     await openPanel();
     const panel = screen.getByTestId('ss-panel');
-    await fireEvent.click(within(panel).getByRole('button', { name: /Pane Marketing/ }));
-    const row = within(panel).getByText('Project row').closest('.session-row') as HTMLElement;
+    const row = within(panel).getByText('Home row').closest('.session-row') as HTMLElement;
     await fireEvent.click(within(row).getByRole('button', { name: 'Session options' }));
     await fireEvent.click(within(row).getByRole('menuitem', { name: /Hide/ }));
     await waitFor(() => expect(api.hideSession).toHaveBeenCalledWith('x'));
@@ -443,7 +465,7 @@ describe('row menu', () => {
 describe('switching', () => {
   it('sends switch_session first, then clears the back target, then opens the session', async () => {
     const open = item({ id: 'o', title: 'Open' });
-    const target = item({ id: 't', title: 'Target row', project_id: 'p1' });
+    const target = item({ id: 't', title: 'Target row' });
     items = [open, target];
     openIt(open);
     jobSessionBackTarget.set('prev');
@@ -453,7 +475,6 @@ describe('switching', () => {
     await mount();
     await openPanel();
     const panel = screen.getByTestId('ss-panel');
-    await fireEvent.click(within(panel).getByRole('button', { name: /Pane Marketing/ }));
     await fireEvent.click(within(panel).getByText('Target row'));
     await waitFor(() => expect(calls.length).toBe(2));
     expect(calls).toEqual(['switch:t', 'open:t;back=null']);
@@ -493,6 +514,17 @@ describe('switching', () => {
     err.mockRestore();
   });
 
+  it('#1215 picking a job\'s session is a visit: Back returns to the session you were in', async () => {
+    const open = item({ id: 'o', title: 'Open' });
+    items = [open, item({ id: 'J', title: 'A job', origin: 'schedule' })];
+    openIt(open);
+    await mount();
+    await openPanel();
+    await fireEvent.click(within(screen.getByTestId('ss-panel')).getByText('A job'));
+    await waitFor(() => expect(calls).toEqual(['switch:J', 'open:J']));
+    expect(get(jobSessionBackTarget)).toBe('o');
+  });
+
   it('works when the open session is a job session', async () => {
     const job = item({ id: 'J', title: 'A job', origin: 'spawn' });
     const target = item({ id: 't', title: 'Back to chat' });
@@ -528,15 +560,41 @@ describe('new session', () => {
     expect(call[0]).toBe('workspace');
   });
 
-  it('from a project session the window still opens on Home and creates in Home (#906)', async () => {
-    vi.mocked(api.createSessionWithCrew).mockResolvedValue(item({ id: 'new2' }) as unknown as Session);
-    vi.mocked(api.createSession).mockResolvedValue(item({ id: 'new2' }) as unknown as Session);
+  it('#1215 from a project session the window opens on that project and creates there', async () => {
+    vi.mocked(api.createSessionWithCrew).mockResolvedValue(item({ id: 'new2', project_id: 'p2' }) as unknown as Session);
+    activeSessionProjectId.set('p2');
     await startNew(item({ id: 'o', title: 'Open', project_id: 'p2' }));
-    expect((screen.getByRole('combobox') as HTMLInputElement).value).toBe('Home');
+    expect((screen.getByRole('combobox') as HTMLInputElement).value).toBe('Pane App');
     await fireEvent.click(screen.getByTestId('ns-start-btn'));
     await waitFor(() => expect(openSessionInChat).toHaveBeenCalled());
-    const call = (vi.mocked(api.createSessionWithCrew).mock.calls[0] ?? vi.mocked(api.createSession).mock.calls[0]) as unknown[];
-    expect(call[0]).toBe('workspace');
+    expect(vi.mocked(api.createSessionWithCrew).mock.calls[0][0]).toBe('p2');
+  });
+
+  it('#1215 the New session window stays open, with its choices, when the chat moves', async () => {
+    await startNew(item({ id: 'o', title: 'Open' }));
+    await fireEvent.input(screen.getByTestId('ns-name'), { target: { value: 'Launch' } });
+    await fireEvent.click(screen.getByRole('combobox'));
+    await fireEvent.click(screen.getByRole('option', { name: /Pane App/ }));
+    openIt(item({ id: 'm', title: 'Moved', project_id: 'p1' }));
+    await tick();
+    expect((screen.getByTestId('ns-name') as HTMLInputElement).value).toBe('Launch');
+    expect((screen.getByRole('combobox') as HTMLInputElement).value).toBe('Pane App');
+  });
+
+  it('#1215 the list and the crew box close when the chat moves', async () => {
+    const o = item({ id: 'o', title: 'Open' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await openPanel();
+    openIt(item({ id: 'm', title: 'Moved', project_id: 'p1' }));
+    await tick();
+    expect(screen.queryByTestId('ss-panel')).toBeNull();
+    await fireEvent.click(screen.getByTestId('ss-crew-add-btn'));
+    await waitFor(() => expect(document.querySelector('.ecp-pop')).not.toBeNull());
+    openIt(o);
+    await tick();
+    expect(document.querySelector('.ecp-pop')).toBeNull();
   });
 
   it('a chosen project and a typed name reach the create call (#906)', async () => {
@@ -597,7 +655,21 @@ describe('new session', () => {
     expect(src).toMatch(/\.ss-name \{[^}]*text-overflow: ellipsis/);
   });
 
-  it('the list has no second + New session button (#1079); the band has the one', async () => {
+  it('#1215 the list\'s last row starts a session in the current place', async () => {
+    const o = item({ id: 'o', title: 'Open', project_id: 'p1' });
+    items = [o];
+    openIt(o);
+    await mount();
+    await openPanel();
+    const last = screen.getByTestId('ss-new-here');
+    expect(last.textContent?.trim()).toBe('New session in Pane Marketing');
+    expect(Array.from(screen.getByTestId('ss-panel').querySelectorAll('button')).at(-1)).toBe(last);
+    await fireEvent.click(last);
+    await waitFor(() => expect((screen.getByRole('combobox') as HTMLInputElement).value).toBe('Pane Marketing'));
+    expect(screen.queryByTestId('ss-panel')).toBeNull();
+  });
+
+  it('the band\'s button works with the list open (#1079)', async () => {
     const o = item({ id: 'o', title: 'Open' });
     items = [o];
     openIt(o);
@@ -966,15 +1038,15 @@ describe('the label is the session name (#1078, #1215)', () => {
   });
 });
 
-describe('the list has one New session button (#1079)', () => {
-  it('with the list open, ss-new-panel is absent and exactly one New session button exists', async () => {
+describe('New session with the list open (#1079, #1215)', () => {
+  it('with the list open, there is the band\'s button and the list\'s last row, and no other', async () => {
     const o = item({ id: 'o', title: 'Open' });
     items = [o];
     openIt(o);
     await mount();
     await openPanel();
     expect(screen.queryByTestId('ss-new-panel')).toBeNull();
-    expect(screen.getAllByRole('button', { name: /New session/ }).length).toBe(1);
+    expect(screen.getAllByRole('button', { name: /New session/ }).map((b) => b.getAttribute('data-testid'))).toEqual(['ss-new-line', 'ss-new-here']);
     expect(screen.getByText('SESSIONS')).toBeTruthy();
   });
 

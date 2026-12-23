@@ -1008,16 +1008,17 @@ async function headerBoxes(page: import('@playwright/test').Page) {
     const byId = (id: string) => header.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
     const actions = header.querySelector('.desk-band__actions')!;
     const cs = getComputedStyle(header);
-    const h2 = header.querySelector('h2') as HTMLElement;
+    // The box the name is drawn and cut in: a project's name is a button inside the h2 (#1215), a page's title is the h2.
+    const name = header.querySelector('[data-testid="desk-band-name"], [data-testid="desk-band-title"]') as HTMLElement;
     const settings = byId('desk-band-settings');
     const cutButtons = Array.from(actions.querySelectorAll<HTMLElement>('button')).filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.dataset.testid);
     return {
       header: r(header)!,
       padLeft: parseFloat(cs.paddingLeft) || 0,
       padRight: parseFloat(cs.paddingRight) || 0,
-      name: r(h2),
-      nameCut: h2 ? h2.scrollWidth > h2.clientWidth + 1 : false,
-      nameOverflow: h2 ? getComputedStyle(h2).textOverflow : '',
+      name: r(name),
+      nameCut: name ? name.scrollWidth > name.clientWidth + 1 : false,
+      nameOverflow: name ? getComputedStyle(name).textOverflow : '',
       gear: r(settings),
       gearText: settings ? settings.innerText.trim() : null,
       gearHasSvg: !!settings?.querySelector('svg'),
@@ -1185,7 +1186,7 @@ async function dotBoxes(page: import('@playwright/test').Page) {
     };
     const left = header.querySelector('.desk-band__left')!;
     const dot = header.querySelector('.desk-band__left .desk-band__dot') as HTMLElement | null;
-    const h2 = header.querySelector('h2') as HTMLElement;
+    const name = header.querySelector('[data-testid="desk-band-name"]') as HTMLElement;
     const probe = document.createElement('span');
     probe.style.background = 'var(--fg-4)';
     document.body.appendChild(probe);
@@ -1193,7 +1194,7 @@ async function dotBoxes(page: import('@playwright/test').Page) {
     probe.remove();
     // #925 amendment 3: the width of an ellipsis in the name's own font, measured (the floor a cut name must keep).
     const ell = document.createElement('span');
-    ell.style.cssText = `position:absolute;visibility:hidden;white-space:nowrap;font:${getComputedStyle(h2).font}`;
+    ell.style.cssText = `position:absolute;visibility:hidden;white-space:nowrap;font:${getComputedStyle(name).font}`;
     ell.textContent = '\u2026';
     document.body.appendChild(ell);
     const ellipsisWidth = ell.getBoundingClientRect().width;
@@ -1205,7 +1206,7 @@ async function dotBoxes(page: import('@playwright/test').Page) {
     const room = header.clientWidth - (parseFloat(hcs.paddingLeft) || 0) - (parseFloat(hcs.paddingRight) || 0);
     const actionsWidth = header.querySelector('.desk-band__actions')!.getBoundingClientRect().width;
     return {
-      nameText: h2.textContent ?? '',
+      nameText: name.textContent ?? '',
       ellipsisWidth,
       naturalLeft,
       naturalFits: naturalLeft + (parseFloat(hcs.columnGap) || 0) + actionsWidth <= room + 0.5,
@@ -1213,7 +1214,8 @@ async function dotBoxes(page: import('@playwright/test').Page) {
       padLeft: parseFloat(getComputedStyle(header).paddingLeft) || 0,
       gap: parseFloat(getComputedStyle(left).columnGap) || 0,
       backBtns: header.querySelectorAll('.back-btn').length,
-      buttonsInLeft: left.querySelectorAll('button').length,
+      // #1215: the project's name is itself a button (it names a place). Nothing else on the left is.
+      buttonsInLeft: left.querySelectorAll('button:not([data-testid="desk-band-name"])').length,
       dot: rect(dot),
       dotBg: dot ? getComputedStyle(dot).backgroundColor : null,
       dotVisibility: dot ? getComputedStyle(dot).visibility : null,
@@ -1221,9 +1223,9 @@ async function dotBoxes(page: import('@playwright/test').Page) {
       dotLabel: dot?.getAttribute('aria-label') ?? null,
       dotTitle: dot?.getAttribute('title') ?? null,
       grey,
-      name: rect(h2)!,
-      nameCut: h2.scrollWidth > h2.clientWidth + 1,
-      nameOverflow: getComputedStyle(h2).textOverflow,
+      name: rect(name)!,
+      nameCut: name.scrollWidth > name.clientWidth + 1,
+      nameOverflow: getComputedStyle(name).textOverflow,
       actions: rect(header.querySelector('.desk-band__actions'))!,
     };
   });
@@ -1245,7 +1247,7 @@ function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: nu
   const EPS = 0.5;
   const problems: string[] = [];
   if (b.backBtns !== 0) problems.push(`${b.backBtns} .back-btn left in the header`);
-  if (b.buttonsInLeft !== 0) problems.push(`${b.buttonsInLeft} button(s) inside .header-left`);
+  if (b.buttonsInLeft !== 0) problems.push(`${b.buttonsInLeft} button(s) besides the name on the band's left`);
   const d = b.dot;
   if (!d) return [...problems, 'there is no .desk-band__dot'];
   if (b.dotRole !== 'img' || b.dotVisibility !== 'visible') problems.push(`the dot is not drawn (role ${b.dotRole}, visibility ${b.dotVisibility})`);
@@ -7409,5 +7411,111 @@ for (const side of SIDES) {
     const tasks = await edges('.kanban-columns');
     expect(tasks.left, `All Tasks' left edge room: ${JSON.stringify(tasks)}`).toBeGreaterThanOrEqual(31.5);
     expect(tasks.right, `All Tasks' right edge room: ${JSON.stringify(tasks)}`).toBeGreaterThanOrEqual(31.5);
+  });
+}
+
+/**
+ * #1215 PR 2 (part of #799): sessions belong to a place. Real engine, both sides. Each place has one
+ * session with one message, so what the band, the messages, and the Desk show can be read together.
+ */
+const PLACE_SESSIONS_1215: Record<string, { project: string; title: string; text: string; origin: string }> = {
+  home: { project: 'workspace', title: 'Home chat', text: 'Said in Home', origin: 'user' },
+  website: { project: 'proj_1', title: 'Launch plan', text: 'Said in Website', origin: 'user' },
+  journal: { project: 'proj_2', title: 'Evening notes', text: 'Said in Journal', origin: 'user' },
+  job: { project: 'proj_2', title: 'Weekly digest', text: 'Said by the job', origin: 'schedule' },
+};
+
+/** Home, with its session open, two projects in the menu, a note in the second, and one job of the second. */
+async function startPlaces1215(page: Pg, side: Side925) {
+  await page.addInitScript((s) => localStorage.setItem('pane-chat-side', s), side);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupHomeView(page, { projects: MOCK_PROJECTS });
+  await page.evaluate(async (data) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = '2026-12-01T10:00:00Z';
+    const record = (id: string) => {
+      const s = data.sessions[id];
+      return { id, project_id: s.project, title: s.title, origin: s.origin, agent_id: 'agent-0', crew_agent_ids: null, created_at: stamp, last_active_at: stamp, hidden_at: null, is_active: s.origin === 'user' };
+    };
+    const inPlace = (project: string) => Object.keys(data.sessions).find((id) => data.sessions[id].project === project && data.sessions[id].origin === 'user')!;
+    const meta = { id: 'note_j', slug: 'note_j', title: 'Garden plan', project_id: 'proj_2', folder_id: null, note_type: null, status: 'todo', tags: [], created_at: stamp, updated_at: stamp };
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_active_session') return record(inPlace(args.projectId));
+      if (cmd === 'switch_session') return record(args.sessionId);
+      if (cmd === 'load_chat_messages') {
+        const s = data.sessions[args.sessionId];
+        return s ? [{ id: `m_${args.sessionId}`, thread_id: args.sessionId, role: 'assistant', content: s.text, created_at: stamp }] : [];
+      }
+      if (cmd === 'list_all_sessions') return Object.keys(data.sessions).map((id) => ({ ...record(id), has_messages: true }));
+      if (cmd === 'search_notes') return [{ ...meta, note_id: 'note_j', notebook: 'Personal Journal', content_preview: '' }];
+      if (cmd === 'get_note') return { meta, content: 'Tomatoes' };
+      if (cmd === 'list_scheduled_jobs') return [data.job];
+      return inner(cmd, args);
+    };
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    await (await load('/src/lib/stores/jobs.ts')).refreshJobs();
+    await (await load('/src/lib/services/openPlace.ts')).openPlace('workspace');
+  }, { sessions: PLACE_SESSIONS_1215, job: { ...JOB_ROWS_927[1], project: 'Personal Journal', project_id: 'proj_2', session_id: 'job' } });
+  await expect(page.getByText('Said in Home')).toBeVisible();
+}
+
+/** What the three parts show, read in one frame. */
+const parts1215 = (page: Pg) => page.evaluate(() => {
+  const text = (sel: string) => { const el = document.querySelector(sel) as HTMLElement | null; return el && el.getClientRects().length > 0 ? (el.textContent ?? '').trim() : null; };
+  return {
+    place: text('[data-testid="chat-band-place"]'), session: text('.ss-name'),
+    said: Array.from(document.querySelectorAll('.chat-sidebar [data-message-id]')).map((e) => /Said (in|by) \w+( \w+)?/.exec(e.textContent ?? '')?.[0]),
+    desk: text('[data-testid="desk-band-name"]') ?? text('[data-testid="desk-band-title"]'), board: !!document.querySelector('[data-testid="kanban-board"]'),
+  };
+});
+async function clickInMenu1215(page: Pg, name: string) {
+  await page.hover('.sidebar');
+  await page.locator('.sidebar .project-name-link', { hasText: name }).first().click();
+  await page.mouse.move(720, 880);
+}
+
+for (const side of SIDES) {
+  test(`#1215 clicking a project switches the band, the messages, and the board together (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await clickInMenu1215(page, 'Website Redesign');
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Website Redesign', session: 'Launch plan', said: ['Said in Website'], desk: 'Website Redesign', board: true });
+    await clickInMenu1215(page, 'Personal Journal');
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Personal Journal', session: 'Evening notes', said: ['Said in Journal'], desk: 'Personal Journal', board: true });
+    await page.keyboard.press('ControlOrMeta+1');
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: null, board: false });
+  });
+
+  test(`#1215 from Project A, a Project B note opened from the quick switcher changes the band, the messages, and the Desk together (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await clickInMenu1215(page, 'Website Redesign');
+    await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Website']);
+    const openGarden = async () => {
+      await page.keyboard.press('ControlOrMeta+Shift+f');
+      await page.locator('.quick-switcher-modal .search-input').fill('Garden');
+      await page.locator('.quick-switcher-modal .result-item', { hasText: 'Garden plan' }).click();
+      await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+    };
+    await openGarden();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Personal Journal', session: 'Evening notes', said: ['Said in Journal'], desk: 'Personal Journal', board: false });
+    // From Home the same note moves nothing.
+    await page.keyboard.press('ControlOrMeta+1');
+    await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Home']);
+    await openGarden();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: 'Personal Journal', board: false });
+  });
+
+  test(`#1215 a job visit keeps Jobs on the Desk, and Back returns (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await clickInMenu1215(page, 'Website Redesign');
+    await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Website']);
+    await page.hover('.sidebar');
+    await jobsMenu927(page).click();
+    await page.mouse.move(720, 880);
+    await page.locator('[data-testid="scheduled-row"] .lnk', { hasText: 'Open session' }).click();
+    await expect(page.locator('[data-testid="ss-job-cue"]')).toHaveText('Job');
+    await expect.poll(() => parts1215(page)).toEqual({ place: null, session: 'Weekly digest', said: ['Said by the job'], desk: 'Jobs', board: false });
+    await page.locator('[data-testid="chat-band-back"]').click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Website Redesign', session: 'Launch plan', said: ['Said in Website'], desk: 'Jobs', board: false });
   });
 }

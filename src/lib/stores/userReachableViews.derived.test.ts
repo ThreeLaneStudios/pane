@@ -183,14 +183,18 @@ describe('derived USER_REACHABLE_VIEWS (#3043 item 2 — scanned from real sourc
   // #917 (part of #799): back to TWO. A search-result task click no longer opens
   // the board with the card beside it; `CanvasRenderer.handleTaskClick` goes to
   // the note on the Desk (`note_editor`), so its `kanban` site is gone.
-  it("'kanban' is reached through exactly three real call sites: Sidebar.svelte's selectProject(), boardReturn.ts's returnToBoard (#913, back from project settings), and ProjectSettings.svelte's handleCreate (#1140, after Create Project); the job-open paths no longer open a board (#904) and a search-result task click opens its note on the Desk (#917); confirmed by citation count and path, not asserted", () => {
+  // #1215 (part of #799): still THREE, in other files. A project's name is a place, so the left menu,
+  // All Projects, and Create Project all go through `openPlace` (services/openPlace.ts), which holds
+  // their one `kanban` site. `openSessionInChat` (services/openInChat.ts) holds the other direction:
+  // a project's session opened beside another project's item shows its own board.
+  it("'kanban' is reached through exactly three real call sites: openPlace.ts's one Desk move (#1215: a project's name, wherever it is clicked), boardReturn.ts's returnToBoard (#913, back from project settings), and openInChat.ts's own-board rule (#1215); the job-open paths no longer open a board (#904) and a search-result task click opens its note on the Desk (#917); confirmed by citation count and path, not asserted", () => {
     const kanbanCitations = scanResult.citations.get('kanban') ?? [];
     expect(kanbanCitations.length).toBe(3);
     expect(kanbanCitations.map((c) => c.path)).toEqual(
       expect.arrayContaining([
-        expect.stringMatching(/Sidebar\.svelte$/),
+        expect.stringMatching(/services[\\/]openPlace\.ts$/),
         expect.stringMatching(/stores[\\/]boardReturn\.ts$/),
-        expect.stringMatching(/ProjectSettings\.svelte$/),
+        expect.stringMatching(/services[\\/]openInChat\.ts$/),
       ]),
     );
   });

@@ -12,10 +12,15 @@
  * `switch_session` is needed before it opens. The job back target is cleared
  * once the create has succeeded, and before the session opens, as every
  * other manual switch does (#3155 C49b).
+ *
+ * #1215 (§42.8): a session made in another place moves the user there, so the
+ * Desk shows that place too. In the place the chat is in, the Desk stays.
  */
 import { sessionStore } from '$lib/stores/sessionStore';
 import { jobSessionBackTarget } from '$lib/stores/app';
 import { openSessionInChat } from '$lib/services/openInChat';
+import { currentPlace, moveToSession } from '$lib/services/openPlace';
+import { placeOf } from '$lib/stores/sessionGroups';
 import type { Session } from '$lib/types';
 
 /**
@@ -30,7 +35,8 @@ export async function createSessionInGroup(projectId: string, agentId: string, c
   console.log('[CREATE-SESSION] Creating in group:', projectId, 'crew:', crew?.length ?? 0);
   const session = await sessionStore.createSession(projectId, agentId, crew, title || undefined);
   jobSessionBackTarget.set(null);
-  await openSessionInChat(session);
+  if (placeOf(projectId) === currentPlace()) await openSessionInChat(session);
+  else await moveToSession(session);
   console.log('[CREATE-SESSION] Created and opened:', session.id);
   return session;
 }

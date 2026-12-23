@@ -5,7 +5,7 @@
   import * as api from '$lib/api';
   import type { Project, CategoryWithColor } from '$lib/types';
   import { navigateTo } from '$lib/services/navigation';
-  import { goToBoard } from '$lib/stores/boardReturn';
+  import { openPlace } from '$lib/services/openPlace';
   import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import { formatRelativeTime } from '$lib/utils/time';
   import {
@@ -177,10 +177,10 @@
     });
   }
 
-  // #1161: a row opens the project's board, as the left menu does. `goToBoard` is the one board opener
-  // (boardReturn.ts); `navigateTo` sets the active project. The gear is the way to the settings.
+  // #1161: a row opens the project's board, as the left menu does. #1215: it names a place, so the chat
+  // goes there too. The gear is the way to the settings.
   function openProject(project: Project) {
-    goToBoard(project.id);
+    void openPlace(project.id);
   }
 
   // The row is a tab stop. Enter or Space opens the board only when the row itself has focus, so a key on

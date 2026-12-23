@@ -22,6 +22,8 @@
   import { listen } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
   import { navigateTo } from '$lib/services/navigation';
+  import { openPlace } from '$lib/services/openPlace';
+  import { HOME_PROJECT_ID } from '$lib/stores/sessionGroups';
   import { jobs, jobBadge } from '$lib/stores/jobs';
   import NotificationPanel from './NotificationPanel.svelte';
   import {
@@ -331,11 +333,8 @@
     logAnSet('Sidebar.selectProject', null);
     $activeNote = null;
     // Only root projects are listed (folders are tabs on the board, #912), so
-    // a project is always opened as its board.
-    navigateTo({
-      view: 'kanban',
-      projectId: project.id
-    });
+    // a project is always opened as its board. #1215: its name is a place, so the chat goes there too.
+    void openPlace(project.id);
   }
 
   function clearProjectContext() {
@@ -348,7 +347,7 @@
 
   function openHome() {
     clearProjectContext();
-    navigateTo({ view: 'home' });
+    void openPlace(HOME_PROJECT_ID);
   }
 
   function openArchived() {

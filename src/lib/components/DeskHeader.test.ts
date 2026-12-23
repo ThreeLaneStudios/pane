@@ -16,6 +16,7 @@ import DeskHeader from './DeskHeader.svelte';
 import { canvasState } from '$lib/stores/canvas';
 import { activeNote, projects } from '$lib/stores/app';
 import { deskActions, registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
+import * as place from '$lib/services/openPlace';
 import type { NoteContent, Project } from '$lib/types';
 
 const stamp = '2026-12-18T00:00:00Z';
@@ -51,6 +52,21 @@ async function mount() {
   await tick();
   return r;
 }
+
+describe('the project name moves you to the project (#1215)', () => {
+  it('is a button on the board, a note, and the settings; the dot is not, and a page\'s own title is not', async () => {
+    const go = vi.spyOn(place, 'openPlace').mockResolvedValue(undefined);
+    await mount();
+    const name = document.querySelector('[data-testid="desk-band-name"]') as HTMLElement;
+    expect([name.tagName, name.parentElement!.tagName, document.querySelector('.desk-band__dot')!.tagName]).toEqual(['BUTTON', 'H2', 'SPAN']);
+    await fireEvent.click(name);
+    expect(go.mock.calls).toEqual([['p-one']]);
+    canvasState.set({ view: 'all_tasks', data: {}, context: {} } as any);
+    await tick();
+    expect(document.querySelector('[data-testid="desk-band-title"]')!.tagName).toBe('H2');
+    go.mockRestore();
+  });
+});
 
 describe('the band on the board', () => {
   it('names the project and has New Sheet, New Note, and Project settings, with no Board button', async () => {

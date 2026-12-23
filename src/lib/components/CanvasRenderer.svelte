@@ -7,6 +7,8 @@
   import * as api from '$lib/api';
   import * as noteService from '$lib/services/noteService';
   import { navigateTo } from '$lib/services/navigation';
+  import { openPlace } from '$lib/services/openPlace';
+  import { HOME_PROJECT_ID } from '$lib/stores/sessionGroups';
   import Editor from './Editor.svelte';
   import AllTasksView from './AllTasksView.svelte';
   import Settings from './Settings.svelte';
@@ -439,9 +441,7 @@
       <AllTasksView />
     
     {:else if currentCanvasState.view === 'trash'}
-      <Trash onClose={() => {
-        navigateTo({ view: 'home' });
-      }} />
+      <Trash onClose={() => { void openPlace(HOME_PROJECT_ID); }} />
     
     {:else if currentCanvasState.view === 'kanban' && currentCanvasState.context.projectId}
       <KanbanBoard />

@@ -1,4 +1,4 @@
-# ADR-0072: One chat and one Desk; the main region is the Desk, and the chat keeps its session while the Desk changes
+# ADR-0072: One chat and one Desk; the main region is the Desk, and a session belongs to a place
 
 **Status:** Proposed (Matt, 2026-12-12)
 **Date:** 2026-12-12
@@ -20,12 +20,12 @@ If we did not decide: Home would stay a chat that sends the user away, each proj
 
 ## Decision
 
-1. **One chat, in one place, on every page except Settings.** It keeps its session while what is beside it changes.
+1. **One chat, in one place, on every page except Settings.** It keeps its session while what is beside it changes. *Amended by #1215 (Dec 22 and 23, 2026):* every session belongs to Home or one project. A project's session only ever sits beside its own project's things, and Home's can sit beside anything, so opening another project's item by hand from a project's session moves the chat to that project.
 2. **The Desk is the app's existing main region.** The Cabinet is where things are kept; the Desk is where the thing being worked on sits. No second panel is built, so the board, notes, sheets, and project settings are not re-hosted.
-3. **Clicking and asking do the same thing.** Clicking a project in the left menu opens it on the Desk, exactly as asking an agent does. Neither changes the session.
+3. **Clicking and asking do the same thing.** Clicking a project in the left menu opens it on the Desk, exactly as asking an agent does. Neither changes the session. *Amended by #1215 (Dec 22, 2026):* a place's name (a project, or Home) moves the user there, and the chat opens the last session used in it. An agent opening something never moves the chat.
 4. **A project on the Desk is its board, and folders are tabs that narrow it.** The old two-column folder view is retired in the same sprint. Folders also leave the left menu, which lists categories and projects only; folders are added, renamed, and deleted on the tab row (#912).
 5. **A note or sheet fills the Desk by itself**, however it was opened. Its Board control always returns to the note's own project board.
-6. **Sessions are one list grouped by project, plus Home.** The group and the captain are chosen at creation and fixed. Hide is the only tidy-up action. Job sessions stay out of the list and are opened from Jobs.
+6. **Sessions are one list grouped by project, plus Home.** The group and the captain are chosen at creation and fixed. Hide is the only tidy-up action. Job sessions stay out of the list and are opened from Jobs. *Amended by #1215 (Dec 22, 2026):* the list shows the current project's sessions and Home's (on Home, only Home's), and the sessions of jobs on the Jobs page are in it with a "Job" tag.
 7. **Write limits stay, and follow the session.** Any session reads and shows anything. An agent changes things only in its session's project. A Home session changes things anywhere and can create projects. The user can always edit by hand.
 8. **Context follows the session, with the Desk as a second input.** A project session gets its own project's brief, pinned notes, and memory. A Home session gets those for the project on the Desk, for that message.
 9. **There is no Home memory.** A Home session's facts are stamped with the project on the Desk when the message is sent, and otherwise go to the agent's own memory. The router is unchanged.

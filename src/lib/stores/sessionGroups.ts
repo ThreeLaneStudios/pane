@@ -16,12 +16,18 @@
 import { derived, get, writable, type Readable } from 'svelte/store';
 import { listAllSessions } from '$lib/api';
 import { projects, activeChatThreadId } from '$lib/stores/app';
+import { isJobSessionOrigin } from '$lib/services/openSession';
 import type { Project, SessionListItem } from '$lib/types';
 
 /** Home's project id. */
 export const HOME_PROJECT_ID = 'workspace';
 /** Recovered sessions live under this id; they go in Home's Hidden list. */
 export const RECOVERED_PROJECT_ID = '__recovered__';
+
+/** The place a session's project id names (#1215): Home for the home and recovered scopes, else the project. */
+export function placeOf(projectId: string | null | undefined): string {
+  return !projectId || projectId === RECOVERED_PROJECT_ID ? HOME_PROJECT_ID : projectId;
+}
 
 export interface SessionGroup {
   /** `'workspace'` for Home, otherwise a project id. */
@@ -44,7 +50,8 @@ function sortRows(rows: SessionListItem[], openSessionId: string | null): Sessio
  * Pure grouping. Home first, then `projects` in order. A session with an
  * unknown project is dropped. A session with `has_messages === false` is
  * dropped unless it is the open one. Recovered sessions go in Home's hidden
- * list. Dropped means "not in the list", never deleted or hidden.
+ * list. A job's session (#1215) cannot be hidden, so it is always with the
+ * visible ones. Dropped means "not in the list", never deleted or hidden.
  */
 export function groupSessions(
   items: SessionListItem[],
@@ -67,7 +74,7 @@ export function groupSessions(
     }
     const bucket = buckets.get(item.project_id);
     if (!bucket) continue;
-    (item.hidden_at === null ? bucket.visible : bucket.hidden).push(item);
+    (item.hidden_at === null || isJobSessionOrigin(item.origin) ? bucket.visible : bucket.hidden).push(item);
   }
 
   return order.map((projectId) => {
@@ -78,6 +85,12 @@ export function groupSessions(
       hidden: sortRows(b.hidden, openSessionId),
     };
   });
+}
+
+/** What the switcher lists in `place` (#1215): that project's sessions and then Home's; on Home, only Home's. */
+export function groupsForPlace(groups: SessionGroup[], place: string): SessionGroup[] {
+  const at = (id: string) => groups.filter((g) => g.projectId === id);
+  return place === HOME_PROJECT_ID ? at(HOME_PROJECT_ID) : [...at(place), ...at(HOME_PROJECT_ID)];
 }
 
 // ─── Store ───────────────────────────────────────────────────────────────────

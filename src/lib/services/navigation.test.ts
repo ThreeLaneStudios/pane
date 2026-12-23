@@ -29,7 +29,7 @@ vi.mock('$lib/api', () => ({
 }));
 
 // ── Import navigateTo AFTER mock is set up ────────────────────────────────────
-import { navigateTo, navigateToSafe } from './navigation';
+import { beginChatChange, navigateTo, navigateToSafe } from './navigation';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 const TEST_PROJECT_ID = 'proj-abc-123';
@@ -605,5 +605,60 @@ describe('navigateTo: the due-today date rides into the canvas context (#923)', 
   it('a destination with no date leaves context.date unset', async () => {
     await navigateTo({ view: 'all_tasks' });
     expect(get(canvasState).context.date).toBeUndefined();
+  });
+});
+
+describe('#1215 a slow note lookup', () => {
+  const note = (noteId: string) => ({ view: 'note_editor' as const, noteId });
+  function slowLookup() {
+    let answer!: (v: any) => void;
+    vi.mocked(api.getNoteRaw).mockImplementationOnce(() => new Promise((r) => { answer = r; }) as any);
+    return () => answer({ meta: { project_id: TEST_PROJECT_ID } });
+  }
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getChatMessages).mockResolvedValue([]);
+    seedProjects();
+    activeChatThreadId.set('thread-test');
+    canvasState.set({ view: 'home', data: {}, context: {} });
+  });
+
+  it('#1215 a slow note lookup does not undo a newer click', async () => {
+    const answer = slowLookup();
+    const old = navigateTo(note('note-old'));
+    await navigateTo({ view: 'kanban', projectId: TEST_PROJECT_ID });
+    answer();
+    expect((await old).threadId).toBe('');
+    expect(get(canvasState).view).toBe('kanban');
+  });
+
+  it('nor a note opened by a direct write to the Desk (a link in a note, Cmd+N)', async () => {
+    const answer = slowLookup();
+    const old = navigateTo(note('note-old'));
+    canvasState.update((s) => ({ ...s, view: 'note_editor', context: { projectId: 'p2', noteId: 'note-new' } }));
+    answer();
+    await old;
+    expect(get(canvasState).context.noteId).toBe('note-new');
+  });
+
+  it('of two slow lookups the newer click wins, whichever answers first', async () => {
+    const answerOld = slowLookup();
+    const old = navigateTo(note('note-old'));
+    const answerNew = slowLookup();
+    const next = navigateTo(note('note-new'));
+    answerOld();
+    await old;
+    answerNew();
+    await next;
+    expect(get(canvasState).context.noteId).toBe('note-new');
+  });
+
+  it('a session opened meanwhile does not stop the note from opening', async () => {
+    const answer = slowLookup();
+    const opening = navigateTo(note('note-old'));
+    beginChatChange();
+    answer();
+    await opening;
+    expect(get(canvasState).context.noteId).toBe('note-old');
   });
 });

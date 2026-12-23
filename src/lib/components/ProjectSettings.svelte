@@ -4,6 +4,7 @@
   import { activeProject, projects } from '$lib/stores/app';
   import * as api from '$lib/api';
   import { navigateTo } from '$lib/services/navigation';
+  import { openPlace } from '$lib/services/openPlace';
   import { boardReturn, returnToBoard, clearBoardReturn } from '$lib/stores/boardReturn';
   import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import { updateProject, getFolders, type Project as FolderRow } from '$lib/services/projectService';
@@ -347,7 +348,8 @@
       } catch (e) {
         console.error('Failed to refresh projects after create:', e);
       }
-      navigateTo({ view: 'kanban', projectId: project.id });
+      // #1215: and the chat opens the project's session.
+      void openPlace(project.id);
     } catch (e) {
       console.error('Failed to create project:', e);
       alert('Failed to create project: ' + e);
