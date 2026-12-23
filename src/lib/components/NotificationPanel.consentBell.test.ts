@@ -11,6 +11,9 @@ import NotificationPanel from './NotificationPanel.svelte';
 import { get } from 'svelte/store';
 import { activeChatThreadId, activeSessionOrigin, jobSessionBackTarget } from '$lib/stores/app';
 import { sessionStore } from '$lib/stores/sessionStore';
+import { chatNoRoom, NO_ROOM_MESSAGE } from '$lib/stores/jobs';
+import { deskNotice, clearDeskNotice } from '$lib/stores/deskNotice';
+import { navigateTo } from '$lib/services/navigation';
 
 beforeAll(() => {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -99,17 +102,76 @@ describe('NotificationPanel: the consent bell (#553 4d)', () => {
   });
 
   /// #938: the bell reads the session itself and opens it in the chat,
-  /// which must not send `switch_session` again. #904 (§42.12): the Desk
-  /// does not move, so `navigateTo` is not called at all.
+  /// which must not send `switch_session` again.
   it('sends switch_session once and opens the session it read in the chat', async () => {
-    const { navigateTo } = await import('$lib/services/navigation');
-    vi.mocked(navigateTo).mockClear();
     const { component } = render(NotificationPanel, { panelOpen: true, onRefreshBadge: vi.fn() });
     await (component as any).handleRowClick(changeBell);
     expect(invokeMock.mock.calls.filter((c) => c[0] === 'switch_session')).toHaveLength(1);
     expect(get(activeChatThreadId)).toBe('sess-job-target');
     expect(get(activeSessionOrigin)).toBe('schedule');
     expect(invokeMock).toHaveBeenCalledWith('set_viewing_session', { sessionId: 'sess-job-target' });
+  });
+});
+
+/** #1217 (Matt's ruling, Dec 22): a job's bell opens its session and shows the Jobs page. */
+describe('NotificationPanel: a job bell shows the Jobs page (#1217)', () => {
+  beforeEach(() => {
+    vi.mocked(navigateTo).mockReset().mockResolvedValue(undefined as any);
+    chatNoRoom.set(false);
+    clearDeskNotice();
+  });
+  const open = () => render(NotificationPanel, { panelOpen: true, onRefreshBadge: vi.fn() }).component as any;
+
+  /// Mutation: drop a type from the list, or open the session before the Desk moves (the
+  /// Desk's own chat change would then win), and this reddens.
+  it.each(['job_done', 'connection_consent', 'job_failed'])('#1217 each job bell shows the Jobs page and opens its session: %s', async (type) => {
+    let openWhenDeskMoved: string | null = null;
+    vi.mocked(navigateTo).mockImplementation(async () => { openWhenDeskMoved = get(activeChatThreadId); return undefined as any; });
+    await open().handleRowClick({ ...changeBell, type });
+    expect(vi.mocked(navigateTo).mock.calls).toEqual([[{ view: 'jobs' }]]);
+    expect(openWhenDeskMoved, 'the Desk moves first, then the chat').toBe('sess-was-here');
+    expect(invokeMock.mock.calls.filter((c) => c[0] === 'switch_session')).toEqual([['switch_session', { sessionId: 'sess-job-target' }]]);
+    expect(get(activeChatThreadId)).toBe('sess-job-target');
+    expect(get(jobSessionBackTarget), 'Back returns to the chat that was open').toBe('sess-was-here');
+  });
+
+  it('#1217 an agent_message bell opens its session and leaves the Desk alone', async () => {
+    chatNoRoom.set(true);
+    await open().handleRowClick({ ...changeBell, type: 'agent_message' });
+    expect(get(activeChatThreadId)).toBe('sess-job-target');
     expect(navigateTo).not.toHaveBeenCalled();
+    expect(get(deskNotice)).toBeNull();
+  });
+
+  it('#1217 the session opens without waiting for the Desk, and a Desk failure does not stop it', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(navigateTo).mockRejectedValue(new Error('no Desk'));
+    await open().handleRowClick(changeBell);
+    expect(get(activeChatThreadId)).toBe('sess-job-target');
+    expect(error.mock.calls.some((c) => String(c[0]).includes('Jobs page'))).toBe(true);
+    vi.mocked(navigateTo).mockReturnValue(new Promise(() => {}));
+    activeChatThreadId.set('sess-was-here');
+    await open().handleRowClick(changeBell);
+    expect(get(activeChatThreadId)).toBe('sess-job-target');
+    error.mockRestore();
+  });
+
+  it('#1217 when switch_session fails, the Desk stays and the chat stays', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'switch_session') throw new Error('gone');
+      return cmd === 'get_notifications' ? [] : null;
+    });
+    await open().handleRowClick(changeBell);
+    expect(navigateTo).not.toHaveBeenCalled();
+    expect(get(activeChatThreadId)).toBe('sess-was-here');
+    error.mockRestore();
+  });
+
+  it('#1217 with no room for the chat, the Jobs page says so, and the session still switches', async () => {
+    chatNoRoom.set(true);
+    await open().handleRowClick(changeBell);
+    expect(get(deskNotice)).toEqual({ message: NO_ROOM_MESSAGE, view: 'jobs' });
+    expect(get(activeChatThreadId)).toBe('sess-job-target');
   });
 });

@@ -372,14 +372,13 @@ describe('⋯ menu — Formatting group items at narrow width', () => {
     'Undo',
     'Redo',
     'Version history',
-    'Pin / Unpin',
     'Checklist',
     'Due today',
     'Attach file',
   ];
 
-  it('Formatting group has 10 items matching overflow toolbar items', () => {
-    expect(FORMATTING_MENU_ITEMS).toHaveLength(10);
+  it('Formatting group has 9 items: the overflow toolbar items without Pin, which the menu always has (#1225)', () => {
+    expect(FORMATTING_MENU_ITEMS).toHaveLength(9);
   });
 
   it('all items have non-empty labels', () => {

@@ -130,14 +130,16 @@ Grouping activates when at least one favorited project has a category assigned.
 
 ## 5. Collapsed Rail (C2)
 
-When `$sidebarCollapsed` is true and grouping is active:
+When the menu is closed (`.sidebar` without `.expanded`) and grouping is active, at every window width (#1225):
 
 - One dot per category group rendered in the `.ps-rail` container.
 - Dot order: named groups (alpha), then uncategorized.
 - Dot: 9×9px circle; color = category color (uncategorized → grey/`var(--fg-4)`).
 - Container button: 38×30px, border-radius 8px.
-- Clicking any dot expands the sidebar (`$sidebarCollapsed = false`).
-- No per-project targets in rail.
+- Under each dot, one small arrow per project in that group, in the category color, unless the group is folded.
+- Pressing any dot or arrow opens the menu (`openMenuFromKeyboard()`, which sets `$sidebarMenuOpen`) and puts the focus on its first project. It does not open that project, and it does not write `$sidebarCollapsed`.
+- When the menu is open, the project list shows in place of the rail. The two never show together.
+- A rail longer than the window scrolls.
 
 ---
 

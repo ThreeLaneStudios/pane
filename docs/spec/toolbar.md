@@ -101,7 +101,6 @@ be clipped or pushed off-screen — overflow items collapse before that happens.
   ├ Undo
   ├ Redo
   ├ Version history
-  ├ Pin / Unpin
   ├ Checklist
   ├ Due today
   └ Attach file
@@ -126,7 +125,7 @@ required before it can be wired. See issue labeled `post-launch`: "Copy link in 
 
 Pin note appears in **two places**:
 1. **Toolbar button** (`toolbar-btn--overflow`) — visible only at wide width
-2. **⋯ menu item** — always present, regardless of width
+2. **⋯ menu item** — always present, once, regardless of width. It is the one overflow item that does not move to the Formatting group, so the menu never lists it twice (#1225)
 
 Both paths share `handlePinToggle()` and respect:
 - `disabled={!noteId || loadingPin}` — button disabled when no note or pin in-flight

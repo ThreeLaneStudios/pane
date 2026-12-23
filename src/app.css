@@ -60,6 +60,8 @@
   --jobs-pill-pad: 3px 7px;
   --jobs-dot: 6px;
   --jobs-paused-opacity: 0.6;
+  --jobs-row-arrive: rgba(0, 228, 228, 0.1);      /* the brief highlight on the row a notification points to */
+  --jobs-row-arrive-time: 1.6s;
   --jobs-dialog-width: 640px;
   --jobs-dialog-dim: rgba(5, 5, 10, 0.62);
   --jobs-dialog-z: 20;                            /* above the Desk's notice; inside the Desk frame only */

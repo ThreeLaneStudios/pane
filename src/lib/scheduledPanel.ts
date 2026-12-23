@@ -332,7 +332,7 @@ export async function openScheduledJobSession(
  */
 
 /** The simplified frequency picker's recurring subset — `'once'` is
- *  deliberately excluded (that path uses `toDatetimeLocalValue` below,
+ *  deliberately excluded (that path uses `runAtFields` below,
  *  never this type). */
 export type Frequency = 'daily' | 'weekdays' | 'hourly' | 'weekly';
 
@@ -347,9 +347,9 @@ export const FREQUENCY_LABELS: Record<'once' | Frequency, string> = {
 
 /** #927: a job's schedule in words, from its stored run time or cron. A cron
  *  the form cannot express (or no time at all) gives no words. */
-export function scheduleWords(row: ScheduledJobRow, tz?: string): string {
+export function scheduleWords(row: ScheduledJobRow): string {
   if (row.kind === 'once') {
-    const time = toDatetimeLocalValue(row.run_at, tz).split('T')[1];
+    const { time } = runAtFields(row.run_at);
     return time ? `${FREQUENCY_LABELS.once} at ${time}` : '';
   }
   const parsed = row.cron ? cronToFrequency(row.cron) : null;
@@ -358,59 +358,23 @@ export function scheduleWords(row: ScheduledJobRow, tz?: string): string {
   return `${FREQUENCY_LABELS[parsed.frequency]} at ${parsed.time}`;
 }
 
-/** Once-job pre-fill: the stored UTC datetime string → the exact
- *  `<input type="datetime-local">` value shape (`YYYY-MM-DDTHH:MM`,
- *  local, no seconds). **Never `.toISOString()`** — that's UTC and
- *  would silently shift the pre-filled time by the local offset
- *  (Ruling 1's "inverse formatters" item). `''` for `null`/unparseable
- *  input (an empty, not-yet-filled control, same as a fresh "New job"
- *  open with no `formOnceDateTime` set).
- *
- *  `tz` (Matt's ruling, #3134 C26 post-merge TZ-mocking fix): an
- *  optional explicit IANA zone name. Omitted (the only way any real
- *  caller ever invokes this — `ScheduledPanel.svelte`'s
- *  `openEditJobModal` passes its own `editDatetimeTz` prop through
- *  unchanged, which is `undefined` for the one real mount in
- *  `+page.svelte`) → **identical to the original behavior**: LOCAL
- *  `Date` getters, same ones `formatClock24` above uses, i.e. whatever
- *  zone the process/browser is actually running in. A real user's
- *  pre-filled time is byte-for-byte unchanged by this parameter's
- *  existence. Supplied → resolved via `Intl.DateTimeFormat`'s
- *  `timeZone` option instead of the ambient getters, so a test can
- *  state the exact zone it means without mutating `process.env.TZ`
- *  (vitest's default `threads` pool does not honor a mid-test
- *  reassignment of that for already-initialized `Date` local getters —
- *  see `scheduledPanel.test.ts`'s and
- *  `ScheduledPanel.editJob.test.ts`'s own call sites). */
-export function toDatetimeLocalValue(raw: string | null, tz?: string): string {
-  const d = parseStored(raw);
-  if (!d) return '';
-  if (tz) {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).formatToParts(d);
-    const part = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
-    return `${part('year')}-${part('month')}-${part('day')}T${part('hour')}:${part('minute')}`;
-  }
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}T${hh}:${mi}`;
+/** #1218: a once job's stored `run_at` as the form's date and time fields,
+ *  `YYYY-MM-DD` and `HH:MM`. `run_at` is saved as typed, in local wall-clock
+ *  time, so it is read as text and never goes through `Date` or a time zone
+ *  (`next_run_at` is the UTC one). Takes the shapes the backend's
+ *  `parse_run_at_local` takes: `T` or a space, with or without seconds. Both
+ *  fields are empty for no time or one it cannot read. */
+export function runAtFields(runAt: string | null): { date: string; time: string } {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[T ](\d{1,2}):(\d{1,2})(?::\d{1,2})?$/.exec(runAt ?? '');
+  if (!m) return { date: '', time: '' };
+  const [year, month, day, hour, minute] = m.slice(1).map((part) => part.padStart(2, '0'));
+  return { date: `${year}-${month}-${day}`, time: `${hour}:${minute}` };
 }
 
 /** #846: the default date and time for a new Once job: the next full hour
  *  strictly after `now` (exactly on the hour still moves to the next one),
  *  as wall-clock `YYYY-MM-DD` and `HH:MM` in `tz` (an IANA zone name) or,
- *  when `tz` is omitted, the local zone, the same rule as
- *  `toDatetimeLocalValue`. Pure: the caller passes `now`, nothing here reads
+ *  when `tz` is omitted, the local zone. Pure: the caller passes `now`, nothing here reads
  *  the clock. The hour is added on the wall-clock fields, so the date rolls
  *  over midnight (23:30 gives 00:00 the next day). */
 export function defaultOnceDateTime(now: Date, tz?: string): { date: string; time: string } {

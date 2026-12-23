@@ -9,6 +9,8 @@
   import { requestSubtaskHighlight, clearSubtaskHighlight } from '$lib/stores/pendingSubtaskHighlight';
   import { recordJobSessionEntry } from '$lib/services/jobSessionBack';
   import { openSessionInChat } from '$lib/services/openInChat';
+  import { chatNoRoom, NO_ROOM_MESSAGE } from '$lib/stores/jobs';
+  import { showDeskNotice } from '$lib/stores/deskNotice';
   import { parseStoredTimestamp } from '$lib/utils/time';
   import { get } from 'svelte/store';
   import type { Session } from '$lib/types';
@@ -40,6 +42,10 @@
     target_kind: string | null;
     target_id: string | null;
   }
+
+  // #1217 (Matt's ruling, Dec 22): the bells about a job. Their click opens the
+  // job's session and shows the Jobs page. The names are `notifications.rs`'s.
+  const JOB_BELL_TYPES = ['job_done', 'connection_consent', 'job_failed'];
 
   // ── State ──────────────────────────────────────────────────────────────────
   let notifications = $state<NotificationRow[]>([]);
@@ -119,8 +125,8 @@
         // spawn/schedule) session: `switchSession`'s own backend guard
         // (Ruling 2) resolves and returns it WITHOUT promoting it or
         // demoting the project's real active interactive session — no dead
-        // click, no destructive click. #904 (§42.12): only the chat
-        // switches; the Desk stays where it is.
+        // click, no destructive click. A job's bell also shows the Jobs page
+        // (#1217); any other session bell leaves the Desk where it is (#904).
         try {
           // #3151 PR1 Commit F: the bell is the SECOND job-session entry
           // point — read the current session BEFORE switching, same as
@@ -128,6 +134,14 @@
           const previousSessionId = get(activeChatThreadId);
           const session = await invoke<Session>('switch_session', { sessionId: notif.target_id });
           panelOpen = false;
+          if (JOB_BELL_TYPES.includes(notif.type)) {
+            // Not awaited, and called before the session opens: the later of two
+            // chat changes wins, so the chat loads this session, and only once.
+            navigateTo({ view: 'jobs' }).catch((e) => {
+              console.error('[NOTIF] Failed to show the Jobs page:', e);
+            });
+            if (get(chatNoRoom)) showDeskNotice(NO_ROOM_MESSAGE, 'jobs');
+          }
           // Reuses the response `switch_session` ALREADY returned — no
           // second round trip (#938). `openSessionInChat` also sets the
           // header's session (#3166 C58).

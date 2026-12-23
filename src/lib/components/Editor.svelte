@@ -2563,13 +2563,6 @@
                 </svg>
                 Version history
               </button>
-              <button class="tpl-mi" onclick={() => { moreMenuOpen = false; handlePinToggle(); }} role="menuitem" disabled={!noteId || loadingPin}>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill={isPinned ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 17v5"/>
-                  <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>
-                </svg>
-                {isPinned ? 'Unpin note' : 'Pin note'}
-              </button>
               <button class="tpl-mi" onclick={handleToolbarChecklist} role="menuitem">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
                   <path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>
@@ -2606,7 +2599,7 @@
               Save as template…
             </button>
             <hr class="tpl-sep" />
-            <!-- Pin note: always in ⋯ at all widths; at wide width, ALSO shown in toolbar -->
+            <!-- Pin note: the menu's only one, at every width (#1225); at wide width, ALSO shown in toolbar -->
             <button
               class="tpl-mi"
               onclick={() => { moreMenuOpen = false; handlePinToggle(); }}

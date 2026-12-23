@@ -8,6 +8,11 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Clicking a job's notification now opens its session and shows the Jobs page with that job, and the menu closes. (#1217)
+- The job a notification points to gets a brief, light highlight, not a lasting teal fill. (#1217)
+- A one-time job now shows the right time in "Once at" and when you edit it. Before, saving an edit could move the job to the wrong time. (#1218)
+- "Pin note" appears once in a note's menu, and the closed left menu shows its project arrows at every window width. (#1225)
+
 ## [1.0.106] - 2026-12-22
 
 - A job waiting for your OK now says "Needs your OK" and offers Review, even while it is running, paused, or after it failed. (#1200)

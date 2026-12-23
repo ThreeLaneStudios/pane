@@ -78,7 +78,7 @@ Four channels exist or are planned. Each notification can travel through one or 
 Three surfaces, same data:
 
 - **Badge** (built — `Sidebar.svelte`): unread count next to the bell icon. Counts unread, undismissed notifications.
-- **Panel** (built, `NotificationPanel.svelte`; the "See all" link is a disabled placeholder): clickable bell opens a floating panel that overlays from the sidebar and dismisses on outside-click. Lists notifications newest-first. Each row: type icon, title, body preview, timestamp, dismiss action. Click a row → navigate to the linked target (note, subtask, or chat session; a job's bell opens the job's own session at its latest message) and mark read. Empty state: "No notifications. You'll see things here when something needs your attention." A "See all" link inside the panel opens a future page-mode view (post-launch affordance).
+- **Panel** (built, `NotificationPanel.svelte`; the "See all" link is a disabled placeholder): clickable bell opens a floating panel that overlays from the sidebar and dismisses on outside-click. Lists notifications newest-first. Each row: type icon, title, body preview, timestamp, dismiss action. Click a row → navigate to the linked target (note, subtask, or chat session; a job's bell opens its session at the latest message and shows the Jobs page, #1217, §42.12) and mark read. The left menu closes with the panel after a click on a row or outside, unless it is pinned. Empty state: "No notifications. You'll see things here when something needs your attention." A "See all" link inside the panel opens a future page-mode view (post-launch affordance).
 - **Toast** (NOT BUILT, post-launch): brief in-app overlay when a notification arrives while the window is focused. Auto-dismisses. Click → opens the panel scrolled to that item.
 
 The `pane-notification` Tauri event is already emitted on every new notification (`process_notification` in `notifications.rs`). The panel and toast subscribe to that event for live updates without re-querying.
@@ -283,7 +283,7 @@ Each row in the panel:
 └──────────────────────────────────────────────┘
 ```
 
-- **Click row** → navigate to `target` (task, note, agent, project) AND mark the row read. When `target_kind` is `note` and the caller does not supply `projectId`, the navigation layer auto-resolves the note's project via `get_note` before setting the canvas state — ensuring the note opens in its correct project context regardless of the user's current view.
+- **Click row** → navigate to `target` (task, note, agent, project, session) AND mark the row read. A `job_done`, `connection_consent`, or `job_failed` row opens its session in the chat and shows the Jobs page on the Desk (#1217, §42.12); an `agent_message` row opens its session and leaves the Desk alone. When `target_kind` is `note` and the caller does not supply `projectId`, the navigation layer auto-resolves the note's project via `get_note` before setting the canvas state — ensuring the note opens in its correct project context regardless of the user's current view.
 - **× button** → dismiss (terminal). Click is a single action, no confirmation.
 - **Long press / right click** → context menu: "Mark unread", "Snooze 1h" (post-launch), "Mute this source" (post-launch).
 - **Empty state** → short message + an empty-list illustration; NOT an exclamation point about "no notifications" being wrong.

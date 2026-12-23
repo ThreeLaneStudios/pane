@@ -33,6 +33,11 @@ import { setupHomeView } from './home-fixtures';
  * they live here because this is the one spec the real-engine CI job runs; a
  * new spec file would need a workflow change.
  *
+ * Note, Dec 22, 2026 (#1225, Kitteh's scope for the Jobs batch): the one
+ * sidebar exception is the "#1225" tests at the end of this file. They compare
+ * the closed rail's own dots and arrows with themselves at three widths, which
+ * is the ruling itself ("the rail looks the same at every width").
+ *
  * WebKit specifically, not Chromium — Tauri on macOS is WKWebView,
  * same reasoning as this directory's other WebKit-only specs.
  *
@@ -6830,3 +6835,187 @@ test('#927 the Jobs count stays whole, in view, and off the word "Jobs" with the
   await setMenuPinned(page, true);
   await check('pinned');
 });
+
+/**
+ * #1217 (Part of #799; Matt's ruling, Dec 22): a job's notification opens the job's session AND the
+ * Jobs page. Real engine: the box closes under the pointer, which jsdom cannot show, and the row's
+ * highlight is a CSS animation that the engine ends. The browser runs in New York time, so a one-time
+ * job's stored local time (#1218) and its UTC next run would differ if either were read wrong.
+ */
+test.describe('#1217 a job bell', () => {
+  test.use({ timezoneId: 'America/New_York' });
+
+  const TARGET_1217 = 'job_bell';
+  // All wait for an OK, so the target, with the latest run, sorts last and starts below the fold.
+  const ROWS_1217 = Array.from({ length: 16 }, (_, i) => ({
+    ...JOB_ROWS_927[0], id: `job_${i}`, title: `Job ${i}`, session_id: `session_job_${i}`, next_run_at: `2026-12-23 ${String(i).padStart(2, '0')}:00:00`,
+  })).concat([{
+    ...JOB_ROWS_927[0], id: TARGET_1217, title: 'Water the plants', session_id: 'session_bell', kind: 'once', cron: null as any,
+    run_at: '2026-12-29T14:12' as any, next_run_at: '2026-12-29 19:12:00',
+  }]);
+
+  /** A project board on the Desk, one bell for the target job, and a record of what the rows' animations and the message loads do. */
+  async function boardWithBell(page: Pg, side: Side925) {
+    await startJobs927(page, side, { width: 1400, height: 800 }, ROWS_1217);
+    await go925(page, 'board');
+    await settled925(page, 'open');
+    await page.evaluate((target) => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__loads = [];
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        if (cmd === 'get_notifications') return [{ id: 'n1', type: 'connection_consent', title: 'Water the plants needs your OK', body: 'Allow background actions on Linear', source: 'system', read: 0, created_at: '2026-12-22 12:00:00', target_kind: 'session', target_id: target }];
+        if (cmd === 'load_chat_messages') w.__loads.push(args?.sessionId ?? null);
+        return inner(cmd, args);
+      };
+      w.__rowAnims = [];
+      for (const type of ['animationstart', 'animationend']) {
+        document.addEventListener(type, (e) => {
+          const el = e.target as HTMLElement;
+          if (el.matches?.('[data-testid="scheduled-row"]')) w.__rowAnims.push(`${type} ${el.dataset.jobId}`);
+        }, true);
+      }
+    }, 'session_bell');
+  }
+
+  async function clickBell(page: Pg) {
+    await page.hover('.sidebar');
+    await page.locator('.nav-item[title="Notifications"]').click();
+    await page.locator('.nt-row').first().click();
+  }
+
+  const targetRow = (page: Pg) => page.locator(`[data-job-id="${TARGET_1217}"]`);
+
+  /** The target row's paint against a plain row's, and its place in the Desk's body. */
+  const readRow = (page: Pg) => page.evaluate((id) => {
+    const el = document.querySelector(`[data-job-id="${id}"]`) as HTMLElement;
+    const paint = (r: HTMLElement) => { const cs = getComputedStyle(r); return `${cs.backgroundColor} ${cs.boxShadow} ${cs.outlineStyle}`; };
+    const r = el.getBoundingClientRect();
+    const b = document.querySelector('[data-testid="desk-frame-body"]')!.getBoundingClientRect();
+    return { row: paint(el), plain: paint(document.querySelector('[data-job-id="job_0"]') as HTMLElement), top: r.top, bottom: r.bottom, bodyTop: b.top, bodyBottom: b.bottom, running: el.getAnimations().length };
+  }, TARGET_1217);
+
+  const menuWidth = async (page: Pg) => (await page.locator('.sidebar').boundingBox())!.width;
+
+  for (const side of SIDES) {
+    test(`#1217 a needs-OK bell from a board: Jobs on the Desk, the session in the chat, the row in view, its highlight gone after animationend, the menu back to the rail (chat ${side})`, async ({ page }) => {
+      await boardWithBell(page, side);
+      const rail = await menuWidth(page);
+      await clickBell(page);
+
+      await expect(targetRow(page)).toHaveAttribute('aria-current', 'true');
+      await expect(page.locator('.nt-panel')).toHaveCount(0);
+      await expect(page.locator('[data-testid="ss-trigger"]')).toContainText('Job session');
+      // The pointer has not moved since the click, so nothing but the click closed the menu.
+      await expect(page.locator('.sidebar')).not.toHaveClass(/expanded/);
+      await expect.poll(() => menuWidth(page), { message: 'the menu is the rail again' }).toBeCloseTo(rail, 0);
+
+      // #1218: "Once at" and Next are the same local time.
+      await expect(targetRow(page)).toContainText('Once at 14:12');
+      await expect(targetRow(page)).toContainText('Tue Dec 29, 14:12');
+
+      // The highlight played once, on this row only, and the engine ended it.
+      await expect.poll(() => page.evaluate(() => (window as any).__rowAnims)).toEqual([`animationstart ${TARGET_1217}`, `animationend ${TARGET_1217}`]);
+      await page.mouse.move(700, 4);
+      await settled925(page, 'open');
+      await expect(targetRow(page)).not.toHaveClass(/arrived/);
+      const r = await readRow(page);
+      const note = JSON.stringify(r);
+      expect(r.row, `no fill and no outline are left on the row: ${note}`).toBe(r.plain);
+      expect(r.running, note).toBe(0);
+      expect(r.top, `the row is in view: ${note}`).toBeGreaterThanOrEqual(r.bodyTop - EPS925);
+      expect(r.bottom, `the row is in view: ${note}`).toBeLessThanOrEqual(r.bodyBottom + EPS925);
+      await expect(targetRow(page)).toHaveAttribute('aria-current', 'true');
+      expect((await page.evaluate(() => (window as any).__loads)).filter((id: string) => id === 'session_bell'), 'the session loaded once').toHaveLength(1);
+
+      await page.hover('.sidebar');
+      await expect(page.locator('.sidebar'), 'the next hover opens the menu').toHaveClass(/expanded/);
+    });
+  }
+
+  test('#1217 under Reduce Motion the row is in view and marked, with no highlight at all', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await boardWithBell(page, 'left');
+    await clickBell(page);
+    await expect(targetRow(page)).toHaveAttribute('aria-current', 'true');
+    await page.mouse.move(700, 4);
+    await settled925(page, 'open');
+    const r = await readRow(page);
+    const note = JSON.stringify(r);
+    expect(r.row, note).toBe(r.plain);
+    expect(r.running, note).toBe(0);
+    expect(r.top, `the row is in view: ${note}`).toBeGreaterThanOrEqual(r.bodyTop - EPS925);
+    expect(r.bottom, `the row is in view: ${note}`).toBeLessThanOrEqual(r.bodyBottom + EPS925);
+    expect(await page.evaluate(() => (window as any).__rowAnims)).toEqual([]);
+  });
+});
+
+/**
+ * #1225 (Part of #799): the closed left menu is one rail at every width: a dot for each group and an
+ * arrow for each project. See the note at the top of this file on why these sidebar tests measure.
+ */
+const RAIL_WIDTHS_1225 = [800, 1000, 1400];
+
+/** The rail's showing dots and arrows, in order, with their boxes; and whether the project list shows. */
+const readRail1225 = (page: Pg) => page.evaluate(() => {
+  const box = (el: Element) => { const b = el.getBoundingClientRect(); return [b.left, b.top, b.width, b.height].map((n) => Math.round(n * 10) / 10); };
+  return {
+    marks: Array.from(document.querySelectorAll('.ps-rail .ps-rail__dot, .ps-rail svg')).filter((el) => el.getClientRects().length > 0)
+      .map((el) => ({ kind: el.matches('svg') ? 'arrow' : 'dot', name: el.closest('button')!.getAttribute('aria-label'), box: box(el) })),
+    listShows: document.querySelector('.projects-section')!.getClientRects().length > 0,
+  };
+});
+
+test('#1225 the closed rail has the same dots and arrows, in the same places, at 800, 1000, and 1400', async ({ page }) => {
+  await page.setViewportSize({ width: RAIL_WIDTHS_1225[0], height: 900 });
+  await setupHomeView(page, { projects: MOCK_PROJECTS });
+  await page.mouse.move(700, 850);
+  const seen: Record<number, Awaited<ReturnType<typeof readRail1225>>> = {};
+  for (const width of RAIL_WIDTHS_1225) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(page.locator('.sidebar')).not.toHaveClass(/expanded/);
+    await frames2(page);
+    seen[width] = await readRail1225(page);
+    console.log(`#1225 rail at ${width}: ${JSON.stringify(seen[width])}`);
+  }
+  for (const width of RAIL_WIDTHS_1225) {
+    expect(seen[width].marks.map((m) => `${m.kind} ${m.name}`), `at ${width}`).toEqual(['dot Personal', 'arrow Personal Journal', 'dot Work', 'arrow Website Redesign']);
+    expect(seen[width], `the rail at ${width} is the rail at ${RAIL_WIDTHS_1225[0]}`).toEqual(seen[RAIL_WIDTHS_1225[0]]);
+    expect(seen[width].listShows, `the project list is not under it at ${width}`).toBe(false);
+  }
+});
+
+for (const width of RAIL_WIDTHS_1225) {
+  test(`#1225 from the keyboard a rail arrow opens the menu on its first project, and Escape goes back to the arrow (${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await setupHomeView(page, { projects: MOCK_PROJECTS });
+    await page.mouse.move(700, 850);
+    const arrow = page.locator('.ps-rail button[aria-label="Website Redesign"]');
+    await arrow.focus();
+    await expect(arrow).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.projects-section .project-name-link').first()).toBeFocused();
+    await expect(page.locator('.ps-rail'), 'the rail gives way to the list').toBeHidden();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.projects-section')).toBeHidden();
+    await expect(arrow).toBeFocused();
+  });
+
+  test(`#1225 a long rail scrolls, and Notifications and Settings stay in the window (${width}px)`, async ({ page }) => {
+    const many = Array.from({ length: 40 }, (_, i) => ({ ...MOCK_PROJECTS[0], id: `proj_${i}`, name: `Project ${String(i).padStart(2, '0')}` }));
+    await page.setViewportSize({ width, height: 700 });
+    await setupHomeView(page, { projects: many });
+    await page.mouse.move(700, 650);
+    await expect(page.locator('.ps-rail button')).toHaveCount(41);
+    for (const title of ['Notifications', 'Settings']) {
+      const b = (await page.locator(`.nav-item[title="${title}"]`).boundingBox())!;
+      expect(b.y + b.height, `${title} is in the window: ${JSON.stringify(b)}`).toBeLessThanOrEqual(700);
+    }
+    const last = page.locator('.ps-rail button').last();
+    await last.scrollIntoViewIfNeeded();
+    const b = (await last.boundingBox())!;
+    const dock = (await page.locator('.player-dock').boundingBox())!;
+    expect(b.height, 'a rail button keeps its height').toBeCloseTo(30, 0);
+    expect(b.y + b.height, `the last arrow can be reached: ${JSON.stringify(b)}, dock ${JSON.stringify(dock)}`).toBeLessThanOrEqual(dock.y + EPS925);
+  });
+}
