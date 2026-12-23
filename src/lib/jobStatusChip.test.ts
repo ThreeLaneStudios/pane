@@ -222,6 +222,16 @@ describe('chipStatusSuffix: needs_ok (#553 4d)', () => {
     expect(chipStatusSuffix({ status: 'pending', started_at: null, finished_at: null, last_error: 'boom', needs_ok: true })).toBe(' · last run failed');
   });
 
+  /// #1219. Mutation: ignore `blocked`, or let it win over needs_ok or a job's own state, and this reddens.
+  it('says "blocked" for a finished or waiting blocked job, after needs your OK', () => {
+    const at = { started_at: '2026-10-28 09:00:00', finished_at: '2026-10-28 09:00:48' };
+    expect(chipStatusSuffix({ status: 'done', ...at, blocked: true })).toBe(' · blocked');
+    expect(chipStatusSuffix({ status: 'pending', started_at: null, finished_at: null, blocked: true })).toBe(' · blocked');
+    expect(chipStatusSuffix({ status: 'done', ...at, blocked: true, needs_ok: true })).toBe(' · needs your OK');
+    expect(chipStatusSuffix({ status: 'running', started_at: null, finished_at: null, blocked: true })).toBe(' · running');
+    expect(chipStatusSuffix({ status: 'done', ...at, blocked: true }, true), 'the receipt says it').toBe('');
+  });
+
   it('is unchanged when no request is pending', () => {
     expect(chipStatusSuffix({ status: 'done', started_at: '2026-10-28 09:00:00', finished_at: '2026-10-28 09:00:48', needs_ok: false })).toBe(' · done in 48s');
     expect(chipStatusSuffix({ status: 'pending', started_at: null, finished_at: null, needs_ok: false })).toBe('');

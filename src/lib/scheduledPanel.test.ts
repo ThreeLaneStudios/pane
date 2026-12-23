@@ -17,6 +17,7 @@ import {
   cronToFrequency,
   scheduleWords,
   type ScheduledJobRow,
+  editOnceFields,
 } from './scheduledPanel';
 import { vi } from 'vitest';
 
@@ -86,22 +87,25 @@ describe('#939 — partitionScheduledJobs lists a job waiting on the user under 
     expect(done).toEqual([]);
   });
 
-  /// Mutation: key the rule on `needs_ok` instead (a delete-only request
-  /// also sets it) and the delete-only row leaves Done, so this reddens.
-  it('keeps a done job without waiting_on_you in Done, including a delete-only request', () => {
+  /// The backend decides it. Mutation: key the rule on `needs_ok` or `blocked`
+  /// instead and the second row (a repeating job that stopped after three
+  /// failures) leaves Done, so this reddens.
+  it('keeps a finished job without waiting_on_you in Done, whatever request it has', () => {
     const plain = row({ id: 'p', status: 'done' });
-    const deleteOnly = row({ id: 'd', status: 'done', needs_ok: true, waiting_on_you: false });
-    const { active, done } = partitionScheduledJobs([plain, deleteOnly]);
+    const stopped = row({ id: 'r', status: 'failed', kind: 'recurring', needs_ok: true, blocked: true, waiting_on_you: false });
+    const { active, done } = partitionScheduledJobs([plain, stopped]);
     expect(active).toEqual([]);
-    expect(done.map((r) => r.id).sort()).toEqual(['d', 'p']);
+    expect(done.map((r) => r.id).sort()).toEqual(['p', 'r']);
   });
 
-  /// A failed job never waits, whatever the flag says.
-  it('does not move a failed job to Active', () => {
-    const failed = row({ id: 'f', status: 'failed', waiting_on_you: true });
-    const { active, done } = partitionScheduledJobs([failed]);
-    expect(active).toEqual([]);
-    expect(done.map((r) => r.id)).toEqual(['f']);
+  /// #1216, #1219: a blocked job and a job whose run failed wait too.
+  /// Mutation: accept `done` only and the failed row stays in Done.
+  it('puts a blocked job, and a failed job with an open request, in Active', () => {
+    const blocked = row({ id: 'b', status: 'done', blocked: true, waiting_on_you: true });
+    const failed = row({ id: 'f', status: 'failed', needs_ok: true, waiting_on_you: true });
+    const { active, done } = partitionScheduledJobs([blocked, failed]);
+    expect(active.map((r) => r.id)).toEqual(['b', 'f']);
+    expect(done).toEqual([]);
   });
 });
 
@@ -550,5 +554,31 @@ describe('#927 scheduleWords: the schedule in the New job form\'s own names', ()
     for (const over of [{ kind: 'recurring', cron: '*/5 * * * *' }, { kind: 'recurring', cron: null }, { kind: 'once', run_at: null }]) {
       expect(scheduleWords(row(over as Partial<ScheduledJobRow>)), JSON.stringify(over)).toBe('');
     }
+  });
+});
+
+/// #1219: Save on a finished job that waits on the user makes it pending, so a time that has passed
+/// would start it at once. Mutation: always pre-fill the stored time and the first case reddens.
+describe('#1219 editOnceFields: the time Edit pre-fills for a one-time job', () => {
+  const NY = 'America/New_York';
+  // 16:20 on Dec 22 in New York.
+  const now = new Date('2026-12-22T21:20:00Z');
+  const waiting = (run_at: string | null) => row({ kind: 'once', status: 'done', next_run_at: '2026-12-22 19:12:00', run_at, waiting_on_you: true });
+
+  it('is the next full hour when the stored time has passed, and the stored time when it has not', () => {
+    expect(editOnceFields(waiting('2026-12-22T14:12'), now, NY)).toEqual({ date: '2026-12-22', time: '17:00' });
+    expect(editOnceFields(waiting('2026-12-22T16:20'), now, NY), 'this minute counts as passed').toEqual({ date: '2026-12-22', time: '17:00' });
+    expect(editOnceFields(waiting('2026-12-22T16:21'), now, NY)).toEqual({ date: '2026-12-22', time: '16:21' });
+    expect(editOnceFields(waiting('2027-01-05 09:00:00'), now, NY)).toEqual({ date: '2027-01-05', time: '09:00' });
+  });
+
+  it('also moves a paused job off a time that has passed, and leaves a job that is already due to start alone', () => {
+    const paused = { ...waiting('2026-12-22T14:12'), status: 'paused', waiting_on_you: false };
+    expect(editOnceFields(paused, now, NY)).toEqual({ date: '2026-12-22', time: '17:00' });
+    expect(editOnceFields({ ...paused, status: 'pending' }, now, NY)).toEqual({ date: '2026-12-22', time: '14:12' });
+  });
+
+  it('leaves both fields empty when no time can be read', () => {
+    for (const bad of [null, '', 'soon']) expect(editOnceFields(waiting(bad), now, NY), String(bad)).toEqual({ date: '', time: '' });
   });
 });

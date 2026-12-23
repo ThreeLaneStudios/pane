@@ -42,4 +42,14 @@ describe('receipt_line_is_first_sentence_cut_to_120_plain', () => {
     expect(receiptStatusWord('could_not_start', true)).toBe('Could not start');
     expect(receiptLine('could_not_start', true, 'x')).toBe(RECEIPT_COULD_NOT_START_LINE);
   });
+
+  /// #1219. Mutation: ignore `blocked`, or let it win over needs_ok, and this reddens.
+  it('says Blocked for a blocked run, after Needs your OK and before how it ended', () => {
+    for (const outcome of ['finished', 'failed', 'stopped'] as const) {
+      expect(receiptStatusWord(outcome, false, true), outcome).toBe('Blocked');
+      expect(receiptStatusWord(outcome, true, true), outcome).toBe('Needs your OK');
+    }
+    expect(receiptStatusWord('could_not_start', false, true)).toBe('Could not start');
+    expect(receiptStatusWord('finished', false, false)).toBe('Finished');
+  });
 });

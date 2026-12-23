@@ -112,15 +112,20 @@ describe('#927 the jobs store', () => {
 });
 
 describe('#928 the badge counts what the Active tab counts', () => {
-  it('active is the Active tab (waiting done jobs included), needsOk those asking', () => {
+  it('active is the Active tab (waiting finished jobs included), needsOk those asking, blocked those blocked', () => {
     const rows = [
       row(),
       row({ id: 'p', status: 'paused' }),
       row({ id: 'w', status: 'done', waiting_on_you: true, needs_ok: true }),
       row({ id: 'd', status: 'done' }),
       row({ id: 'x', status: 'done', needs_ok: true }),
+      row({ id: 'b', status: 'failed', waiting_on_you: true, blocked: true }),
+      row({ id: 'r', blocked: true }),
+      row({ id: 'y', status: 'done', blocked: true }),
+      // Both: its pill says "Needs your OK", so it is counted once, there.
+      row({ id: 'both', blocked: true, needs_ok: true }),
     ];
-    expect(jobBadge(rows)).toEqual({ active: 3, needsOk: 1 });
-    expect(jobBadge([])).toEqual({ active: 0, needsOk: 0 });
+    expect(jobBadge(rows)).toEqual({ active: 6, needsOk: 2, blocked: 2 });
+    expect(jobBadge([])).toEqual({ active: 0, needsOk: 0, blocked: 0 });
   });
 });

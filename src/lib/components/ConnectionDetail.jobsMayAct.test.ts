@@ -70,14 +70,14 @@ describe('ConnectionDetail, Background jobs may act here switch', () => {
     const row = sw.closest('.enabled-row') as HTMLElement;
     expect(row.textContent).toContain('Background jobs may act here');
     expect(row.textContent).toContain(
-      'Off by default. When on, scheduled and other background jobs can make changes on Linear. Deleting always needs your OK.',
+      'Off by default. When on, scheduled and other background jobs can make changes on Linear. Background jobs can never use tools labelled Deletes.',
     );
   });
 
   it('uses the connection\'s own name in the line', async () => {
     const view = await renderDetail(summary({ name: 'Notion' }));
     const row = view.getByTestId('connection-jobs-switch').closest('.enabled-row') as HTMLElement;
-    expect(row.textContent).toContain('can make changes on Notion. Deleting always needs your OK.');
+    expect(row.textContent).toContain('can make changes on Notion. Background jobs can never use tools labelled Deletes.');
   });
 
   it('sits directly under "Agents can use this connection", in the same row style', async () => {
