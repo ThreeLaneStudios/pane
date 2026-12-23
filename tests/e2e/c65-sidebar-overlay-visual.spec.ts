@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { setupHomeView } from './home-fixtures';
+import { readFileSync } from 'node:fs';
 
 /**
  * #3190 C65 final — hover-expand is the wide state, overlaid.
@@ -1549,8 +1550,10 @@ test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with th
 // The tab used is a short, second folder name (not the default folder, whose delete is off): with the frame's own gap and border the Desk is a little narrower at 900 with the chat open, and a longer name sits under More there.
 for (const width of [900, 1000, 1400]) {
   test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px)`, async ({ page }) => {
-    // A saved 420, the default before #1215: at 900 the new default takes 12 more from the Desk, and "Art" went under More on the Mac.
-    await page.addInitScript(() => localStorage.setItem('pane-chat-width', '420'));
+    // The chat at its minimum, read from app.css: the Desk has the most room an open chat leaves it, so "Art" is in the row
+    // whatever the engine's text widths are. At a saved 420 the row had under 1px to spare in Chrome after #1221, and none on the Mac.
+    const chatMin = /--chat-min-width:\s*(\d+)px/.exec(readFileSync(new URL('../../src/app.css', import.meta.url), 'utf-8'))![1];
+    await page.addInitScript((w) => localStorage.setItem('pane-chat-width', w), chatMin);
     await openFolderBoard(page, width, ['Ads', 'Art', ...MANY_FOLDERS.slice(1)]);
     await page.evaluate(() => {
       const w = window as any;
@@ -1559,6 +1562,7 @@ for (const width of [900, 1000, 1400]) {
         cmd === 'get_folder_delete_preview' ? { note_count: 1, sheet_count: 0, default_folder_name: 'Ads' } : inner(cmd, args);
     });
     const chat = await openChatPanel(page);
+    expect(chat.width, 'the chat is open at its minimum').toBeCloseTo(Number(chatMin), 0);
     const chatCentre = { x: chat.x + chat.width / 2, y: chat.y + chat.height / 2 };
     const topmost = (locator: import('@playwright/test').Locator) => locator.evaluate((el) => {
       const b = el.getBoundingClientRect();
