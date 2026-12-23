@@ -1548,6 +1548,8 @@ test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with th
 // The tab used is a short, second folder name (not the default folder, whose delete is off): with the frame's own gap and border the Desk is a little narrower at 900 with the chat open, and a longer name sits under More there.
 for (const width of [900, 1000, 1400]) {
   test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px)`, async ({ page }) => {
+    // A saved 420, the default before #1215: at 900 the new default takes 12 more from the Desk, and "Art" went under More on the Mac.
+    await page.addInitScript(() => localStorage.setItem('pane-chat-width', '420'));
     await openFolderBoard(page, width, ['Ads', 'Art', ...MANY_FOLDERS.slice(1)]);
     await page.evaluate(() => {
       const w = window as any;
