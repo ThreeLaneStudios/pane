@@ -18982,6 +18982,73 @@ mod workshop_sentinel_scope_tests {
             "no pending_ai_edit version should exist — edit must be direct, not approval-gated");
     }
 
+    /// A Soul or Rules doc row, DB-only, with `body` as its text.
+    fn tagged_doc(conn: &rusqlite::Connection, id: &str, note_type: &str, body: &str) {
+        conn.execute(
+            "INSERT INTO notes (id, title, body, project_id, file_path, status, note_type, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, '', 'cabinet', ?2, datetime('now'))",
+            rusqlite::params![id, note_type, body, WORKSHOP_SCOPE_ID],
+        )
+        .unwrap();
+    }
+
+    fn body_and_versions(db: &DbState, id: &str) -> (String, Vec<(String, String)>) {
+        let conn = db.0.lock().unwrap();
+        let body = conn
+            .query_row("SELECT body FROM notes WHERE id = ?1", [id], |row| row.get(0))
+            .unwrap();
+        let mut stmt = conn
+            .prepare("SELECT source, content FROM note_versions WHERE note_id = ?1")
+            .unwrap();
+        let versions = stmt
+            .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        (body, versions)
+    }
+
+    /// #1238: Soul and Rules docs are edited like every other system doc. No approval step.
+    #[test]
+    fn test_1238_soul_and_rules_edit_directly() {
+        for note_type in ["soul", "rules"] {
+            let conn = setup_db();
+            tagged_doc(&conn, "doc-1", note_type, "the old text");
+            let db = DbState::new(conn);
+            let params = serde_json::json!({ "note_id": "doc-1", "content": "the new text" });
+
+            let result = execute_edit_note(&params, &db).expect("edit_note must succeed");
+
+            assert_eq!(result, "Note updated successfully.", "{note_type}");
+            let (body, versions) = body_and_versions(&db, "doc-1");
+            assert_eq!(body, "the new text", "{note_type}");
+            assert_eq!(
+                versions,
+                vec![("ai_edit".to_string(), "the old text".to_string())],
+                "{note_type}: the old text is kept, and nothing waits for approval"
+            );
+        }
+    }
+
+    /// #1238: with the approval branch gone, the content-loss guard covers Soul and Rules too.
+    #[test]
+    fn test_1238_soul_edit_removing_over_half_is_rejected() {
+        for note_type in ["soul", "rules"] {
+            let conn = setup_db();
+            let old = "a line worth keeping. ".repeat(10);
+            tagged_doc(&conn, "doc-1", note_type, &old);
+            let db = DbState::new(conn);
+            let params = serde_json::json!({ "note_id": "doc-1", "content": "short" });
+
+            let result = execute_edit_note(&params, &db).expect("a rejection is a tool result");
+
+            assert!(result.starts_with("Edit rejected:"), "{note_type}: got {result}");
+            let (body, versions) = body_and_versions(&db, "doc-1");
+            assert_eq!(body, old, "{note_type}: nothing was written");
+            assert!(versions.is_empty(), "{note_type}: got {versions:?}");
+        }
+    }
+
     /// Test 2 (required by #2302): a sentinel-scope note (file_path = "")
     /// run through the real `execute_append_to_note` production function
     /// must succeed — DB body updated with the appended text, and no
