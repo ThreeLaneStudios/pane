@@ -171,3 +171,15 @@ describe('a message with no text shows no empty bubble (#1083)', () => {
     expect(bubbles(container).length).toBe(1);
   });
 });
+
+describe('a sent message keeps its line breaks (#767)', () => {
+  const TEXT = 'line1\nline2\n\nline4 after blank\n- bullet';
+
+  it('the user bubble holds the text as typed and renders its line breaks', async () => {
+    const { container } = render(ChatPanel, baseProps({ messages: [msg({ content: TEXT })] }));
+    await waitFor(() => expect(bubbles(container).length).toBe(1));
+    const bubble = bubbles(container)[0] as HTMLElement;
+    expect(bubble.textContent).toBe(TEXT);
+    expect(getComputedStyle(bubble).whiteSpace).toBe('pre-wrap');
+  });
+});
