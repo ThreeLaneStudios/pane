@@ -131,13 +131,14 @@
       return { width: chatWidth, folded: !$chatSidebarOpen, noRoom: false, room: chatWidth };
     }
     return resolveChatLayout({
+      appWidth,
       available: appWidth - chatTokens.rail,
       desired: dragWidth ?? chatWidth,
       open: $chatSidebarOpen,
       chatMin: chatTokens.chatMin,
       deskMin: chatTokens.deskMin,
       divider: chatTokens.divider,
-      max: chatTokens.max,
+      maxShare: chatTokens.maxShare,
       defaultWidth: chatTokens.defaultWidth,
     });
   });
@@ -225,8 +226,8 @@
     $chatSidebarOpen = next.open;
     if (!next.open) return;
     const r = resolveChatLayout({
-      available: appWidth - chatTokens.rail, desired: next.desired, open: true, chatMin: chatTokens.chatMin,
-      deskMin: chatTokens.deskMin, divider: chatTokens.divider, max: chatTokens.max, defaultWidth: chatTokens.defaultWidth,
+      appWidth, available: appWidth - chatTokens.rail, desired: next.desired, open: true, chatMin: chatTokens.chatMin,
+      deskMin: chatTokens.deskMin, divider: chatTokens.divider, maxShare: chatTokens.maxShare, defaultWidth: chatTokens.defaultWidth,
     });
     // Save only a real change: a key that the clamp turns back into the same width never rewrites the saved width (#1108).
     if (!r.folded && !chatFolded && r.width !== chatLayout.width) saveChatWidth(r.width);
@@ -1013,6 +1014,8 @@
   /* The one divider: a hit area of `--divider-width` with a hairline in it, teal on hover (design B and D). */
   .resize-handle {
     width: var(--divider-width);
+    /* #1224: it starts and ends where the Desk frame does. */
+    margin-block: var(--desk-frame-gap);
     cursor: col-resize;
     background: transparent;
     transition: background 0.15s ease;

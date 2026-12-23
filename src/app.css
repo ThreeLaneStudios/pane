@@ -96,8 +96,8 @@
      measured needs of the real boxes, and the real-engine test "#925 the minimum widths ..." in
      tests/e2e/c65-sidebar-overlay-visual.spec.ts fails if either is set below what they need. */
   --chat-min-width: 280px;                        /* the composer row at its last compaction level (measured 275) */
-  --chat-max-width: 900px;
-  --chat-default-width: 420px;                    /* a new install and the divider's double-click */
+  --chat-max-share: 0.5;                          /* #1223: the widest chat, as a share of the app's width */
+  --chat-default-width: 500px;                    /* a new install and the divider's double-click */
   --desk-min-width: 400px;                        /* the Desk frame: a note's title row and pills (measured 396), the band, the tab row */
   /* #1154: a note's title row. The title keeps at least --note-title-min-width; below that the pills wrap under it. */
   --note-title-min-width: 160px;

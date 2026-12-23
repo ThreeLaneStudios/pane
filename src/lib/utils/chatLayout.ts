@@ -17,7 +17,7 @@
  * The rule:
  *  1. A desired width that is not a finite number, or is below the chat's
  *     minimum, is the default width. It is never written back.
- *  2. width = min(desired, max, available - divider - deskMin).
+ *  2. width = min(desired, half the app (`maxShare`, #1223), available - divider - deskMin).
  *  3. The chat is folded when the user's intent is closed (`open` false) or
  *     when that width is below the chat's minimum (no room; `noRoom`).
  *  4. The saved width is never rewritten by this rule. The page writes it only
@@ -29,6 +29,8 @@
 export type ChatSideValue = 'left' | 'right';
 
 export interface ChatLayoutInput {
+  /** The app's whole width. The chat's widest is a share of it. */
+  appWidth: number;
   /** The app's width less the menu rail's target width. */
   available: number;
   /** The width the user asked for (the saved width, or the width being dragged). */
@@ -39,7 +41,8 @@ export interface ChatLayoutInput {
   /** The Desk column's minimum: the frame's minimum plus its gap on both sides. */
   deskMin: number;
   divider: number;
-  max: number;
+  /** The widest the chat may be, as a share of `appWidth` (0.5 is half). */
+  maxShare: number;
   defaultWidth: number;
 }
 
@@ -57,13 +60,14 @@ export function resolveChatLayout(i: ChatLayoutInput): ChatLayout {
   const usable = typeof i.desired === 'number' && Number.isFinite(i.desired) && i.desired >= i.chatMin;
   const want = usable ? (i.desired as number) : i.defaultWidth;
   const space = i.available - i.divider - i.deskMin;
-  const width = Math.min(want, i.max, space);
+  const max = Math.floor(i.appWidth * i.maxShare);
+  const width = Math.min(want, max, space);
   const noRoom = width < i.chatMin;
   return {
     width: Math.max(0, width),
     folded: !i.open || noRoom,
     noRoom,
-    room: Math.max(0, Math.min(i.max, space)),
+    room: Math.max(0, Math.min(max, space)),
   };
 }
 
@@ -105,7 +109,8 @@ export function keyIntent(k: {
 
 export interface ChatTokens {
   chatMin: number;
-  max: number;
+  /** A share of the app's width, not a length. */
+  maxShare: number;
   defaultWidth: number;
   /** The Desk column's minimum: `--desk-min-width` (the frame) plus `--desk-frame-gap` on both sides. */
   deskMin: number;
@@ -121,12 +126,12 @@ export function readChatTokens(el: Element): ChatTokens {
   const cs = getComputedStyle(el);
   const px = (name: string) => {
     const v = parseFloat(cs.getPropertyValue(name));
-    if (!Number.isFinite(v)) throw new Error(`[CHAT-LAYOUT] The CSS token ${name} is missing or not a length`);
+    if (!Number.isFinite(v)) throw new Error(`[CHAT-LAYOUT] The CSS token ${name} is missing or not a number`);
     return v;
   };
   return {
     chatMin: px('--chat-min-width'),
-    max: px('--chat-max-width'),
+    maxShare: px('--chat-max-share'),
     defaultWidth: px('--chat-default-width'),
     deskMin: px('--desk-min-width') + 2 * px('--desk-frame-gap'),
     divider: px('--divider-width'),
