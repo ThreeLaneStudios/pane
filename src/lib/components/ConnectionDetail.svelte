@@ -459,7 +459,7 @@
     <div class="enabled-row">
       <div class="min0">
         <div class="enabled-title">Background jobs may act here</div>
-        <div class="enabled-desc">Off by default. When on, scheduled and other background jobs can make changes on {detail.summary.name}. Deleting always needs your OK.</div>
+        <div class="enabled-desc">Off by default. When on, scheduled and other background jobs can make changes on {detail.summary.name}. Background jobs can never use tools labelled Deletes.</div>
         {#if jobsError}<div class="field-error" role="alert" data-testid="connection-jobs-error">{jobsError}</div>{/if}
       </div>
       <button

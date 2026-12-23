@@ -120,8 +120,8 @@ describe('ConsentCard: the five approved states', () => {
   it('frame 2b: a delete request, waiting, has no buttons at all', async () => {
     const { el } = await mount(card({ reason: 'deletes_in_job', tool_name: 'delete_issue' }));
     expect(parts(el)).toEqual({
-      title: 'Morning brief needs your OK',
-      pill: 'Waiting for you',
+      title: 'Morning brief was blocked',
+      pill: 'Blocked',
       body: "delete_issue can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If delete_issue only adds or changes things, you can change its label in Settings › Connections.",
       buttons: [],
     });
@@ -138,11 +138,26 @@ describe('ConsentCard: the five approved states', () => {
   it("frame 2c: a delete request after the job's next run reads Earlier run, no buttons", async () => {
     const { el } = await mount(card({ reason: 'deletes_in_job', tool_name: 'delete_issue', state: 'superseded' }));
     expect(parts(el)).toEqual({
-      title: 'Morning brief needs your OK',
+      title: 'Morning brief was blocked',
       pill: 'Earlier run',
       body: "delete_issue can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If delete_issue only adds or changes things, you can change its label in Settings › Connections.",
       buttons: [],
     });
+  });
+
+  /// #1219. Mutation: let the Not now lines or words win for a delete card, and this reddens.
+  it('#1219 a delete request after Dismiss reads Dismissed, keeps its lines, and has no buttons', async () => {
+    for (const repeats of [false, true]) {
+      const { el } = await mount(card({ reason: 'deletes_in_job', tool_name: 'delete_issue', state: 'dismissed', repeats }));
+      expect(parts(el)).toEqual({
+        title: 'Morning brief was blocked',
+        pill: 'Dismissed',
+        body: "delete_issue can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If delete_issue only adds or changes things, you can change its label in Settings › Connections.",
+        buttons: [],
+      });
+      expect(el.textContent).not.toMatch(/your OK|Not now/);
+      cleanup();
+    }
   });
 
   it('frame 3a: after Allow, one button, Run job again', async () => {

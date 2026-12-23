@@ -3531,7 +3531,7 @@ pub(crate) fn check_connection_job_gate(
             Err((
                 "deletes_in_job",
                 format!(
-                    "Needs your OK: {} can remove or overwrite things on {}, so background jobs can't use it.",
+                    "Blocked: {} can remove or overwrite things on {}, so background jobs can't use it.",
                     tool_name, connection_name
                 ),
             ))
@@ -9148,7 +9148,7 @@ mod connection_job_gate_tests_553_4a {
     const ACTS_REFUSAL: &str = "Needs your OK: background jobs are not allowed to act on Linear yet.";
     // 4c-1 (#553, Matt's ruling 6): the tool's own name, not the prefixed pane name.
     const DELETES_REFUSAL: &str =
-        "Needs your OK: save_issue can remove or overwrite things on Linear, so background jobs can't use it.";
+        "Blocked: save_issue can remove or overwrite things on Linear, so background jobs can't use it.";
 
     fn jg_test_message(text: &str) -> ChatMessage {
         ChatMessage {
@@ -9767,7 +9767,7 @@ mod connection_job_gate_tests_553_4a {
         )
         .await;
         let expected = format!(
-            "Needs your OK: saveb_issue{} can remove or overwrite things on Linear, so background jobs can't use it.",
+            "Blocked: saveb_issue{} can remove or overwrite things on Linear, so background jobs can't use it.",
             "z".repeat(53)
         );
         assert_refused_before_network(&out, &expected);
@@ -9775,7 +9775,7 @@ mod connection_job_gate_tests_553_4a {
 
     /// #782 item 5: a service can name a tool with no allowed character, so
     /// the stored name is empty. The refusal then calls it "a tool" (the
-    /// card does too), not "Needs your OK:  can remove ..." with a double
+    /// card does too), not "Blocked:  can remove ..." with a double
     /// space. Through the real agent loop. Mutation: drop the fallback from
     /// `check_connection_job_gate`, this reddens.
     #[tokio::test]
@@ -9800,7 +9800,7 @@ mod connection_job_gate_tests_553_4a {
         .await;
         assert_refused_before_network(
             &out,
-            "Needs your OK: a tool can remove or overwrite things on Linear, so background jobs can't use it.",
+            "Blocked: a tool can remove or overwrite things on Linear, so background jobs can't use it.",
         );
     }
 
@@ -9825,6 +9825,10 @@ mod connection_job_gate_tests_553_4a {
             assert!(!lower.contains("deletes on") && !lower.contains("wants to delete"), "old wording in {:?}", text);
         }
         assert!(!refusal.to_lowercase().contains("label"), "the model is not told to relabel: {:?}", refusal);
+        // #1219: there is no OK to give, so nothing says there is one.
+        for text in [&refusal, &bell_title, &bell_body] {
+            assert!(!text.to_lowercase().contains("your ok"), "a blocked call has no OK to give: {:?}", text);
+        }
     }
 
     #[test]
@@ -9980,8 +9984,8 @@ mod connection_job_gate_tests_553_4a {
     async fn jg_blocked_delete_call_rings_the_delete_bell() {
         let out = jg_run_with(jg_setup("deletes", 1, Some("run-4d-1")), jg_seed_job_and_sessions).await;
         assert_eq!(out.bells.len(), 1, "{:?}", out.bells);
-        assert_eq!(out.bells[0].1, "Morning brief needs your OK");
-        assert_eq!(out.bells[0].2, "Open the session to ask your agent for it");
+        assert_eq!(out.bells[0].1, "Morning brief was blocked");
+        assert_eq!(out.bells[0].2, "Open the session to see why");
         assert_eq!(out.bells[0].4.as_deref(), Some(JG_SESSION));
         assert!(!out.bells[0].2.contains(JG_TOOL_NAME));
     }

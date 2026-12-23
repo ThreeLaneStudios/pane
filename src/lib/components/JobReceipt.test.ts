@@ -27,7 +27,7 @@ vi.mock('$lib/stores/sessionStore', () => ({ sessionStore: { setActiveSessionFro
 
 const base: JobReceiptFields = {
   message_id: 'm1', job_run_id: 'run-1', job_run_outcome: 'finished', job_id: 'job-1', job_exists: true,
-  job_name: 'Morning brief', job_session_id: 'sess-job', anchor_message_id: 'own-1', anchor_exists: true, needs_ok: false,
+  job_name: 'Morning brief', job_session_id: 'sess-job', anchor_message_id: 'own-1', anchor_exists: true, needs_ok: false, blocked: false,
 };
 const HEADER = '**Agent** (job job-1) reported:\n\n';
 const draw = (fields: Partial<JobReceiptFields>, content = HEADER + 'Found three notes. Extra.') =>
@@ -90,6 +90,17 @@ describe('JobReceipt', () => {
     expect(container.textContent).toContain('Needs your OK');
     expect(container.textContent).not.toContain('Finished');
     expect(container.textContent).not.toContain('Found three notes');
+  });
+
+  /// #1219. Mutation: pass only `needs_ok` on, and this reddens.
+  it('shows "Blocked" in place of the outcome, with no line, and keeps Open session', () => {
+    for (const job_run_outcome of ['finished', 'failed'] as const) {
+      const { container, queryByRole, unmount } = draw({ blocked: true, job_run_outcome });
+      expect(container.querySelector('.job-receipt-status')?.textContent, job_run_outcome).toBe('Blocked');
+      expect(container.querySelector('.job-receipt-line'), job_run_outcome).toBeNull();
+      expect(queryByRole('button', { name: 'Open session' }), job_run_outcome).not.toBeNull();
+      unmount();
+    }
   });
 
   it('Open session switches to the job session and records the anchor; an unsettled run opens at the end', async () => {

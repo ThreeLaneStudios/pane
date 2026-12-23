@@ -7,7 +7,7 @@
  * state stays readable through `rowJobState`, which the row's stripe and dim use.
  */
 import { describe, it, expect } from 'vitest';
-import { rowJobState, rowVisualState, sortActiveRows, type ScheduledJobRow } from './scheduledPanel';
+import { isQueued, rowJobState, rowVisualState, sortActiveRows, type ScheduledJobRow } from './scheduledPanel';
 
 function row(overrides: Partial<ScheduledJobRow> = {}): ScheduledJobRow {
   return {
@@ -97,5 +97,36 @@ describe('rowVisualState: a finished one-time job that needs an OK (#553 4d)', (
     expect(rowVisualState(row({ kind: 'once', status: 'done', needs_ok: true }))).toBe('needs_ok');
     expect(rowVisualState(row({ kind: 'once', status: 'done', needs_ok: false }))).toBe('done');
     expect(rowVisualState(row({ kind: 'once', status: 'done', needs_ok: undefined }))).toBe('done');
+  });
+});
+
+/// #1219: a job blocked at a tool labelled Deletes. The pill order is Needs your OK, then Blocked,
+/// then the job's own state, and the sort follows the pill.
+describe('rowVisualState: blocked (#1219)', () => {
+  const blocked = (over: Partial<ScheduledJobRow> = {}) => row({ needs_ok: false, blocked: true, ...over });
+
+  /// Mutation: put any state ahead of `blocked`, or `blocked` ahead of `needs_ok`, and this reddens.
+  it('replaces every state of the job, and an open OK request comes before it', () => {
+    for (const over of [{}, { status: 'running' }, { last_error: 'boom' }, { missed_count: 2 }, { status: 'paused' }, { status: 'done' }, { status: 'failed' }]) {
+      const label = JSON.stringify(over);
+      expect(rowVisualState(blocked(over)), label).toBe('blocked');
+      expect(rowVisualState(blocked({ ...over, needs_ok: true })), label).toBe('needs_ok');
+      expect(rowJobState(blocked(over)), label).toBe(rowJobState(row({ ...over, needs_ok: false })));
+    }
+  });
+
+  it('sorts after a row that needs an OK and before every other row', () => {
+    const rows = [
+      row({ id: 'healthy', needs_ok: false }),
+      row({ id: 'failing', needs_ok: false, last_error: 'boom' }),
+      blocked({ id: 'blocked', status: 'done', next_run_at: null }),
+      row({ id: 'asking', next_run_at: '2026-12-31 07:00:00' }),
+    ];
+    expect(sortActiveRows(rows).map((r) => r.id)).toEqual(['asking', 'blocked', 'failing', 'healthy']);
+  });
+
+  it('is never "Queued"', () => {
+    expect(isQueued(blocked({ queued: true }))).toBe(false);
+    expect(isQueued(row({ needs_ok: false, queued: true }))).toBe(true);
   });
 });

@@ -60,6 +60,17 @@ describe('#928 Jobs in the left menu', () => {
     expect(badge(container)!.classList.contains('jobs-badge--needs-ok')).toBe(true);
   });
 
+  /// #1219. Mutation: leave blocked jobs out of the amber number or its label, and this reddens.
+  it('turns amber for a blocked job too, and says how many are blocked', async () => {
+    const blocked = row({ id: 'b', status: 'done', waiting_on_you: true, blocked: true });
+    const only = await mount([row(), blocked]);
+    expect(badge(only.container)!.getAttribute('aria-label')).toBe('2 active, 0 need your OK, 1 blocked');
+    expect(badge(only.container)!.classList.contains('jobs-badge--needs-ok')).toBe(true);
+    only.unmount();
+    const both = await mount([row(), row({ id: 'n', needs_ok: true }), blocked]);
+    expect(badge(both.container)!.getAttribute('aria-label')).toBe('3 active, 1 needs your OK, 1 blocked');
+  });
+
   it('shows no number at zero', async () => {
     const { container } = await mount([row({ status: 'done' })]);
     expect(badge(container)).toBeNull();

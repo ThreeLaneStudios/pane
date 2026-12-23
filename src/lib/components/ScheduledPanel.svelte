@@ -103,11 +103,12 @@
     sortActiveRows,
     sortDoneRows,
     visibleDoneRows,
-    runAtFields,
     defaultOnceDateTime,
+    editOnceFields,
     cronToFrequency,
     rowJobState,
     rowVisualState,
+    waitsOnUser,
     isDueToStart,
     isQueued,
     canRunNow,
@@ -144,7 +145,7 @@
   let startingJobs: Map<string, string | null> = $state(new Map());
 
   function isStarting(row: ScheduledJobRow): boolean {
-    return isDueToStart(row) && rowVisualState(row) !== 'needs_ok' && startingJobs.has(row.id) && startingJobs.get(row.id) === row.next_run_at;
+    return isDueToStart(row) && !waitsOnUser(rowVisualState(row)) && startingJobs.has(row.id) && startingJobs.get(row.id) === row.next_run_at;
   }
   // C31 (#3128, UI half): a refused Run now (e.g. "Run now is disabled
   // while a run is already in flight") previously only reached
@@ -169,8 +170,9 @@
   const DELETE_FAILED_LINE = "Pane couldn't delete this job. Try again in a moment.";
   const CLEAR_DONE_FAILED_LINE = "Pane couldn't clear the finished jobs. Try again in a moment.";
   const RUN_NOW_FAILED_LINE = "Pane couldn't start this job. Try again in a moment.";
+  const DISMISS_FAILED_LINE = "Pane couldn't dismiss this job. Try again in a moment.";
   const STILL_RUNNING_LINE = 'This job is still running.';
-  // One line per row for Pause, Resume, and Delete. The next attempt of any
+  // One line per row for Pause, Resume, Delete, and Dismiss. The next attempt of any
   // row action clears it (see clearRowLines).
   let rowActionError: Map<string, string> = $state(new Map());
   let clearDoneError: string | null = $state(null);
@@ -538,6 +540,28 @@
     }
   }
 
+  // #1219: a second click while the first is on its way does nothing.
+  let dismissInFlight: Set<string> = $state(new Set());
+
+  /** Dismiss on a blocked job: one click, no question. It closes the job's
+   *  blocked requests, so a finished job moves to Done. */
+  async function handleDismiss(e: MouseEvent, row: ScheduledJobRow) {
+    e.stopPropagation();
+    if (dismissInFlight.has(row.id)) return;
+    dismissInFlight = new Set([...dismissInFlight, row.id]);
+    clearRowLines(row.id);
+    try {
+      await api.consentDismissBlocked(row.id);
+    } catch (err) {
+      console.error('[ScheduledPanel] consentDismissBlocked failed:', err);
+      setRowActionError(row.id, DISMISS_FAILED_LINE);
+    }
+    await refreshJobs();
+    const next = new Set(dismissInFlight);
+    next.delete(row.id);
+    dismissInFlight = next;
+  }
+
   function requestDelete(e: MouseEvent, row: ScheduledJobRow) {
     e.stopPropagation();
     if (stoppingInFlight.has(row.id)) return;
@@ -670,7 +694,8 @@
    *  `openNewScheduleModal` above (same form-state variables, same
    *  modal). `kind = 'once'` pre-fills from `row.run_at` (the stable,
    *  user-authored value — `next_run_at` can drift via Run now without
-   *  that being an edit the user made). `kind = 'recurring'` checks
+   *  that being an edit the user made), or the next full hour when that
+   *  has passed (#1219, `editOnceFields`). `kind = 'recurring'` checks
    *  `cronToFrequency` ONCE, here, to decide picker vs. raw field
    *  (Ruling 3) — never re-checked while the dialog stays open. */
   function openEditJobModal(row: ScheduledJobRow) {
@@ -683,7 +708,7 @@
     formError = null;
     if (row.kind === 'once') {
       formFrequency = 'once';
-      ({ date: formOnceDate, time: formOnceTime } = runAtFields(row.run_at));
+      ({ date: formOnceDate, time: formOnceTime } = editOnceFields(row, new Date(), editDatetimeTz));
       formRawCron = null;
       // #822: a once edit must not leave a stale recurring time behind.
       formTime = '09:00';
@@ -908,7 +933,7 @@
             class:k-miss={jobState === 'missed'}
             class:k-fail={jobState === 'failed'}
             class:k-pause={jobState === 'paused'}
-            class:k-needs={state === 'needs_ok'}
+            class:k-needs={waitsOnUser(state)}
             onclick={() => openRow(row)}
             role="button"
             tabindex="0"
@@ -919,7 +944,7 @@
             <div class="sc-main">
               <div class="sc-top">
                 <span class="sc-t">{row.title}</span>
-              <span class="st" class:st-run={state === 'running'} class:st-miss={state === 'missed'} class:st-fail={state === 'failed'} class:st-pause={state === 'paused'} class:st-needs={state === 'needs_ok'} class:st-on={state === 'active' && !starting && !queued} class:st-starting={starting} class:st-queued={queued}>
+              <span class="st" class:st-run={state === 'running'} class:st-miss={state === 'missed'} class:st-fail={state === 'failed'} class:st-pause={state === 'paused'} class:st-needs={waitsOnUser(state)} class:st-on={state === 'active' && !starting && !queued} class:st-starting={starting} class:st-queued={queued}>
                 {#if queued}Queued
                 {:else if starting}Starting…
                 {:else if state === 'running'}Running
@@ -927,6 +952,7 @@
                 {:else if state === 'failed'}Failed
                 {:else if state === 'paused'}Paused
                 {:else if state === 'needs_ok'}<i class="g"></i>Needs your OK
+                {:else if state === 'blocked'}<i class="g"></i>Blocked
                 {:else}<i class="g"></i>Active{/if}
               </span>
               </div>
@@ -938,30 +964,8 @@
             </div>
             <div class="sc-acts">
               <span class="acts">
-                {#if canRunNow(row)}
-                  <button class="ib" class:off={row.status === 'running' || runNowInFlight.has(row.id) || starting} title="Run now" type="button" disabled={row.status === 'running' || runNowInFlight.has(row.id) || starting} onclick={(e) => handleRunNow(e, row)}>
-                    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
-                  </button>
-                {/if}
-                <!-- #3134 C26: Edit — kind IN ('once','recurring') only
-                     (heartbeat/reminder are unscoped, out of this PR),
-                     flat-disabled while running (refuse, not a
-                     wait-then-edit dance — same shape as the backend's
-                     own guard, deliberately NOT the same code as the
-                     Delete button's wait-then-act path). -->
-                {#if row.kind === 'once' || row.kind === 'recurring'}
-                  <button
-                    class="ib"
-                    class:off={row.status === 'running'}
-                    disabled={row.status === 'running'}
-                    title="Edit"
-                    type="button"
-                    data-testid="edit-btn"
-                    onclick={(e) => { e.stopPropagation(); openEditJobModal(row); }}
-                  >
-                    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
-                  </button>
-                {/if}
+                {#if canRunNow(row)}{@render runNow(row, starting)}{/if}
+                {@render edit(row)}
                 <button
                   class="ib"
                   class:off={stoppingInFlight.has(row.id)}
@@ -977,6 +981,7 @@
                     <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>
                   {/if}
                 </button>
+                {#if state === 'blocked'}{@render dismiss(row)}{/if}
                 {#if confirmDeleteId === row.id}
                   <button class="ib dng" disabled={stoppingInFlight.has(row.id)} title="Confirm delete" type="button" onclick={(e) => confirmDelete(e, row)}>Yes</button>
                   <button class="ib" disabled={stoppingInFlight.has(row.id)} title="Cancel" type="button" onclick={cancelDelete}>No</button>
@@ -1005,18 +1010,8 @@
                    uses, in the normal text colour. -->
               <div class="sp-status row-err" data-testid="queued-note">Starts when another job finishes.</div>
             {/if}
-            {#if rowActionError.has(row.id)}
-              <!-- #941: a failed Pause, Resume, or Delete says so, in one of
-                   the fixed lines. Same place and look as the Run now line. -->
-              <div class="sp-status sp-status--error row-err" data-testid="row-action-error" data-job-id={row.id}>{rowActionError.get(row.id)}</div>
-            {/if}
-            {#if runNowError.has(row.id)}
-              <!-- C31 (#3128, UI half): reuses the modal's own
-                   sp-status--error visual language rather than inventing
-                   new UI — a transient row-level error instead of the
-                   console.error-only swallow this replaces. -->
-              <div class="sp-status sp-status--error row-err" data-testid="run-now-error" data-job-id={row.id}>{runNowError.get(row.id)}</div>
-            {/if}
+            {#if state === 'blocked'}{@render blockedNote()}{/if}
+            {@render actionLines(row)}
           </div>
           {/if}
         {/each}
@@ -1250,21 +1245,79 @@
   >Review</button>
 {/snippet}
 
+{#snippet runNow(row: ScheduledJobRow, starting = false)}
+  {@const off = row.status === 'running' || runNowInFlight.has(row.id) || starting}
+  <button class="ib" class:off title="Run now" type="button" disabled={off} onclick={(e) => handleRunNow(e, row)}>
+    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
+  </button>
+{/snippet}
+
+<!-- #3134 C26: Edit, for kind IN ('once','recurring') only (heartbeat/reminder are
+     unscoped), flat-disabled while running (refuse, not a wait-then-edit dance:
+     same shape as the backend's own guard, deliberately NOT the same code as the
+     Delete button's wait-then-act path). -->
+{#snippet edit(row: ScheduledJobRow)}
+  {#if row.kind === 'once' || row.kind === 'recurring'}
+    <button
+      class="ib"
+      class:off={row.status === 'running'}
+      disabled={row.status === 'running'}
+      title="Edit"
+      type="button"
+      data-testid="edit-btn"
+      onclick={(e) => { e.stopPropagation(); openEditJobModal(row); }}
+    >
+      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+    </button>
+  {/if}
+{/snippet}
+
+<!-- #1219: on blocked jobs only. A job that needs an OK has Not now on its card. -->
+{#snippet dismiss(row: ScheduledJobRow)}
+  <button
+    class="dismiss"
+    type="button"
+    data-testid="dismiss-btn"
+    disabled={dismissInFlight.has(row.id)}
+    onclick={(e) => handleDismiss(e, row)}
+    onkeydown={(e) => e.stopPropagation()}
+  >Dismiss</button>
+{/snippet}
+
+{#snippet blockedNote()}
+  <div class="sp-status row-err" data-testid="blocked-note">Background jobs can't use tools labelled Deletes. Open the session to see which tool and change its label.</div>
+{/snippet}
+
+<!-- #941, C31 (#3128): a failed Pause, Resume, Delete, Dismiss, or Run now says so
+     on its row, in one of the fixed lines. -->
+{#snippet actionLines(row: ScheduledJobRow)}
+  {#if rowActionError.has(row.id)}
+    <div class="sp-status sp-status--error row-err" data-testid="row-action-error" data-job-id={row.id}>{rowActionError.get(row.id)}</div>
+  {/if}
+  {#if runNowError.has(row.id)}
+    <div class="sp-status sp-status--error row-err" data-testid="run-now-error" data-job-id={row.id}>{runNowError.get(row.id)}</div>
+  {/if}
+{/snippet}
+
 <!--
   #939: a Done-style row (Completed, Failed, Stopped, Deleted, or the
-  "Needs your OK" pill) with its Open session link and the one hard
-  Delete. The Done tab draws every row with it, and so does the Active tab
-  for a finished job waiting on the user (`waiting_on_you`), so a waiting
-  row has Open session and Delete only: no Run now, Pause, or Edit.
+  "Needs your OK" or "Blocked" pill) with its Open session link and the one
+  hard Delete. The Done tab draws every row with it, and so does the Active
+  tab for a finished job waiting on the user (`waiting_on_you`). A waiting row
+  also has Edit, and a blocked one Run now and Dismiss (#1216, #1219); a job
+  that needs an OK has no Run now, because it would only be refused again.
 -->
 {#snippet doneRow(row: ScheduledJobRow)}
           {@const doneState = rowVisualState(row)}
+          {@const asks = waitsOnUser(doneState)}
+          {@const blockedAndWaiting = row.waiting_on_you === true && doneState === 'blocked'}
           <div class="sc done" class:arrived={arrivedJobId === row.id} onanimationend={(e) => onRowAnimationEnd(e, row.id)} aria-current={isOpenSession(row) ? 'true' : undefined} onclick={() => openRow(row)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openRow(row); }} data-testid="scheduled-row" data-job-id={row.id}>
             <div class="sc-main">
               <div class="sc-top">
                 <span class="sc-t">{row.title}</span>
-              <span class="st" class:st-needs={doneState === 'needs_ok'} class:st-done={row.status === 'done' && doneState !== 'needs_ok'} class:st-fail={(row.status === 'failed' || row.status === 'stopped') && doneState !== 'needs_ok'} class:st-del={row.status === 'cancelled' && doneState !== 'needs_ok'}>
+              <span class="st" class:st-needs={asks} class:st-done={row.status === 'done' && !asks} class:st-fail={(row.status === 'failed' || row.status === 'stopped') && !asks} class:st-del={row.status === 'cancelled' && !asks}>
                 {#if doneState === 'needs_ok'}<i class="g"></i>Needs your OK
+                {:else if doneState === 'blocked'}<i class="g"></i>Blocked
                 {:else if row.status === 'done'}Completed
                 {:else if row.status === 'failed'}Failed
                 {:else if row.status === 'stopped'}Stopped
@@ -1294,6 +1347,9 @@
             </div>
             <div class="sc-acts">
               <span class="acts">
+                {#if blockedAndWaiting}{@render runNow(row)}{/if}
+                {#if row.waiting_on_you}{@render edit(row)}{/if}
+                {#if blockedAndWaiting}{@render dismiss(row)}{/if}
                 {#if confirmDeleteDoneId === row.id}
                   <button class="ib dng" title="Confirm delete" type="button" onclick={(e) => confirmDeleteDoneRow(e, row)}>Yes</button>
                   <button class="ib" title="Cancel" type="button" onclick={cancelDeleteDone}>No</button>
@@ -1315,6 +1371,8 @@
                 <span class="lnk">Open session</span>
               {/if}
             </div>
+            {#if blockedAndWaiting}{@render blockedNote()}{/if}
+            {@render actionLines(row)}
             {#if deleteDoneError.has(row.id)}
               <!-- #936: a failed delete says so, in one of two fixed lines. -->
               <div class="sp-status sp-status--error row-err" data-testid="delete-done-error" data-job-id={row.id}>{deleteDoneError.get(row.id)}</div>
@@ -1537,7 +1595,7 @@
   /* As tall as Review, so a row with "Open session" is no shorter. */
   .sc-acts { display: flex; align-items: center; gap: var(--jobs-gap); flex: none; margin-left: auto; min-height: var(--desk-control-h); }
   .lnk { font-size: var(--jobs-font-meta); font-weight: 500; color: var(--accent); white-space: nowrap; }
-  .review {
+  .review, .dismiss {
     height: var(--desk-control-h);
     padding: 0 var(--desk-btn-pad-x);
     border-radius: var(--radius-md);
@@ -1549,6 +1607,10 @@
     font-weight: 500;
     cursor: pointer;
   }
+  /* #1219: quieter than Review, and as tall as the icon buttons it sits between. */
+  .dismiss { height: 24px; padding: 0 var(--jobs-gap); border-color: var(--border); color: var(--fg-2); }
+  .dismiss:hover:not(:disabled) { background: var(--surface-3); color: var(--fg-1); }
+  .dismiss:disabled { opacity: 0.5; cursor: default; }
   .row-err { flex-basis: 100%; padding: 0; }
 
   /* empty state + preset quick-cards */

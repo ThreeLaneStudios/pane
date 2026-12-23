@@ -32,11 +32,12 @@ export function firstSentence(content: string): string {
 }
 
 /** The one line under a receipt, or null for none. `failed` and
- *  `could_not_start` show Pane's fixed words, never the reply or an error. */
-export function receiptLine(outcome: JobReceiptFields['job_run_outcome'], needsOk: boolean, content: string): string | null {
-  // Where the status word is "Needs your OK" (receiptStatusWord), no line.
+ *  `could_not_start` show Pane's fixed words, never the reply or an error.
+ *  `waiting` is true for a run that needs an OK or was blocked. */
+export function receiptLine(outcome: JobReceiptFields['job_run_outcome'], waiting: boolean, content: string): string | null {
+  // Where the status word is "Needs your OK" or "Blocked" (receiptStatusWord), no line.
   // A could_not_start run never ran, so no consent request can name it.
-  if (needsOk && outcome !== 'could_not_start') return null;
+  if (waiting && outcome !== 'could_not_start') return null;
   if (outcome === 'could_not_start') return RECEIPT_COULD_NOT_START_LINE;
   if (outcome === 'failed') return RECEIPT_FAILED_LINE;
   if (outcome === 'finished') return firstSentence(content) || null;
@@ -50,8 +51,11 @@ const OUTCOME_WORDS: Record<JobReceiptFields['job_run_outcome'], string> = {
   could_not_start: 'Could not start',
 };
 
-export function receiptStatusWord(outcome: JobReceiptFields['job_run_outcome'], needsOk: boolean): string {
-  return needsOk && outcome !== 'could_not_start' ? 'Needs your OK' : OUTCOME_WORDS[outcome];
+/** Needs your OK, then Blocked (#1219), then how the run ended. */
+export function receiptStatusWord(outcome: JobReceiptFields['job_run_outcome'], needsOk: boolean, blocked = false): string {
+  if (outcome === 'could_not_start') return OUTCOME_WORDS[outcome];
+  if (needsOk) return 'Needs your OK';
+  return blocked ? 'Blocked' : OUTCOME_WORDS[outcome];
 }
 
 export function receiptJobName(f: JobReceiptFields): string {

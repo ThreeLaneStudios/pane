@@ -8,7 +8,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { get, writable } from 'svelte/store';
 import * as api from '$lib/api';
-import { partitionScheduledJobs, type ScheduledJobRow } from '$lib/scheduledPanel';
+import { partitionScheduledJobs, rowVisualState, type ScheduledJobRow } from '$lib/scheduledPanel';
 
 export interface JobsState {
   rows: ScheduledJobRow[];
@@ -72,8 +72,13 @@ export async function refreshJobs(): Promise<void> {
   }
 }
 
-/** The menu's numbers: the Active tab's rows, and those among them that need the user's OK. */
-export function jobBadge(rows: ScheduledJobRow[]): { active: number; needsOk: number } {
-  const { active } = partitionScheduledJobs(rows);
-  return { active: active.length, needsOk: active.filter((r) => r.needs_ok).length };
+/** The menu's numbers: the Active tab's rows, and those among them whose pill says "Needs your OK"
+ *  or "Blocked" (#1219). */
+export function jobBadge(rows: ScheduledJobRow[]): { active: number; needsOk: number; blocked: number } {
+  const states = partitionScheduledJobs(rows).active.map(rowVisualState);
+  return {
+    active: states.length,
+    needsOk: states.filter((s) => s === 'needs_ok').length,
+    blocked: states.filter((s) => s === 'blocked').length,
+  };
 }

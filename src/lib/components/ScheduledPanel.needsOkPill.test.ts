@@ -45,9 +45,11 @@ vi.mock('$lib/stores/app', () => {
   return { projects: writable([]), activeChatThreadId: writable(null) };
 });
 
-const { listScheduledJobsMock, getAgentsMock } = vi.hoisted(() => ({
+const { listScheduledJobsMock, getAgentsMock, runJobNowMock, dismissMock } = vi.hoisted(() => ({
   listScheduledJobsMock: vi.fn(),
   getAgentsMock: vi.fn(),
+  runJobNowMock: vi.fn(),
+  dismissMock: vi.fn(),
 }));
 
 vi.mock('$lib/api', () => ({
@@ -58,7 +60,8 @@ vi.mock('$lib/api', () => ({
   deleteScheduledJob: vi.fn().mockResolvedValue(undefined),
   getAgents: getAgentsMock,
   createScheduledJob: vi.fn(),
-  runJobNow: vi.fn(),
+  runJobNow: runJobNowMock,
+  consentDismissBlocked: dismissMock,
 }));
 
 function row(overrides: Partial<any> = {}) {
@@ -94,6 +97,8 @@ beforeEach(() => {
   });
   listScheduledJobsMock.mockReset().mockResolvedValue([row()]);
   getAgentsMock.mockReset().mockResolvedValue([]);
+  runJobNowMock.mockReset().mockResolvedValue(undefined);
+  dismissMock.mockReset().mockResolvedValue(undefined);
 });
 
 describe('ScheduledPanel: the "Needs your OK" pill (#553 4d, frame 7)', () => {
@@ -300,22 +305,30 @@ describe('ScheduledPanel: a finished one-time job waiting on the user (#939)', (
     expect(text).not.toContain('Last');
   });
 
-  /// Mutation: draw the Active row's buttons on a waiting row and Run now,
-  /// Pause, or Edit appears, so this reddens. Delete stays.
-  it('has Delete and no Run now, Pause, or Edit button', async () => {
+  /// What the row offers, in order. #1216: Edit is new; Run now would only be refused again.
+  /// Mutation: draw the Active row's buttons, or drop Edit, and this reddens.
+  it('has Edit, Delete, and Review, and no Run now, Pause, or Dismiss', async () => {
     listScheduledJobsMock.mockResolvedValue([waitingRow()]);
     const { container } = render(ScheduledPanel, {});
     await waitFor(() => expect(rowEl(container)).toBeTruthy());
-    const titles = Array.from(rowEl(container)!.querySelectorAll('button')).map((b) => b.getAttribute('title') ?? '');
-    expect(titles.some((t) => /^Delete/.test(t))).toBe(true);
-    expect(titles.some((t) => /Run now|Pause|Resume|Edit|Stop/.test(t))).toBe(false);
-    expect(rowEl(container)!.querySelector('[data-testid="edit-btn"]')).toBeNull();
-    expect(rowEl(container)!.querySelector('[data-testid="pause-resume-btn"]')).toBeNull();
+    expect(buttonsOf(rowEl(container)!)).toEqual(['Edit', 'Delete (removes job and session)', 'Review']);
   });
 
-  /// A delete-only request never makes a job wait: the row stays on Done.
-  it('keeps a delete-only one-time job on the Done tab', async () => {
-    listScheduledJobsMock.mockResolvedValue([waitingRow({ waiting_on_you: false })]);
+  /// A finished helper or wake-up job has no form to edit it with.
+  it('has no Edit on a finished helper or wake-up job', async () => {
+    for (const kind of ['spawn', 'wake']) {
+      listScheduledJobsMock.mockResolvedValue([waitingRow({ kind })]);
+      const view = render(ScheduledPanel, {});
+      await waitFor(() => expect(rowEl(view.container)).toBeTruthy());
+      expect(buttonsOf(rowEl(view.container)!), kind).toEqual(['Delete (removes job and session)', 'Review']);
+      view.unmount();
+    }
+  });
+
+  /// A finished job Pane does not call waiting (a repeating job that stopped
+  /// after three failures) stays on Done, even with an open request.
+  it('keeps a finished job that is not waiting on the Done tab', async () => {
+    listScheduledJobsMock.mockResolvedValue([waitingRow({ kind: 'recurring', status: 'failed', waiting_on_you: false })]);
     const { container } = render(ScheduledPanel, {});
     await waitFor(() => expect(tabLabels(container)).toEqual(['Active0', 'Done1']));
     expect(container.querySelector('.sp-list [data-testid="scheduled-row"]')).toBeNull();
@@ -330,6 +343,114 @@ describe('ScheduledPanel: a finished one-time job waiting on the user (#939)', (
     listScheduledJobsMock.mockResolvedValue([waitingRow({ needs_ok: false, waiting_on_you: false })]);
     listenersByEvent.get('pane-consent-changed')!();
     await waitFor(() => expect(tabLabels(container)).toEqual(['Active0', 'Done1']));
+  });
+});
+
+/** A row's buttons, by title or by words, in the order they are drawn. */
+const buttonsOf = (el: HTMLElement) => Array.from(el.querySelectorAll('button')).map((b) => b.getAttribute('title') ?? b.textContent?.trim() ?? '');
+
+/// #1219: a job that called a tool labelled Deletes is "Blocked", not "Needs your OK".
+describe('ScheduledPanel: a blocked job (#1219)', () => {
+  const NOTE = "Background jobs can't use tools labelled Deletes. Open the session to see which tool and change its label.";
+  const FAILED = "Pane couldn't dismiss this job. Try again in a moment.";
+  const finished = (overrides: Partial<any> = {}) =>
+    row({ kind: 'once', status: 'done', finished_at: '2026-12-10 07:00:00', next_run_at: null, needs_ok: false, blocked: true, waiting_on_you: true, ...overrides });
+  const tabs = (c: HTMLElement) => Array.from(c.querySelectorAll('.sp-tabs span')).map((t) => (t.textContent ?? '').replace(/\s+/g, ' ').trim());
+  const one = async (c: HTMLElement) =>
+    waitFor(() => {
+      const el = c.querySelector('[data-job-id="job-1"]') as HTMLElement;
+      expect(el).toBeTruthy();
+      return el;
+    });
+  const pill = (el: HTMLElement) => el.querySelector('.st')!;
+  const dismissButton = (el: HTMLElement) => el.querySelector<HTMLButtonElement>('[data-testid="dismiss-btn"]')!;
+
+  for (const status of ['done', 'failed']) {
+    it(`a finished (${status}) one is in Active, amber, with the note, and has Run now, Edit, Dismiss, Delete, and Open session`, async () => {
+      listScheduledJobsMock.mockResolvedValue([finished({ status })]);
+      const { container } = render(ScheduledPanel, {});
+      const el = await one(container);
+      expect(tabs(container)).toEqual(['Active1', 'Done0']);
+      expect(pill(el).textContent?.trim()).toBe('Blocked');
+      const cls = pill(el).classList;
+      expect([cls.contains('st-needs'), cls.contains('st-fail'), cls.contains('st-done')]).toEqual([true, false, false]);
+      expect(el.querySelector('[data-testid="blocked-note"]')?.textContent?.trim()).toBe(NOTE);
+      expect(buttonsOf(el)).toEqual(['Run now', 'Edit', 'Dismiss', 'Delete (removes job and session)']);
+      expect(el.textContent).toContain('Open session');
+      expect(el.textContent).not.toMatch(/your OK|Review/);
+    });
+  }
+
+  it('a repeating one keeps its own buttons and gets Dismiss', async () => {
+    listScheduledJobsMock.mockResolvedValue([row({ needs_ok: false, blocked: true })]);
+    const { container } = render(ScheduledPanel, {});
+    const el = await one(container);
+    expect(pill(el).textContent?.trim()).toBe('Blocked');
+    expect(pill(el).classList.contains('st-needs')).toBe(true);
+    expect(el.querySelector('[data-testid="blocked-note"]')?.textContent?.trim()).toBe(NOTE);
+    expect(buttonsOf(el)).toEqual(['Run now', 'Edit', 'Pause', 'Dismiss', 'Delete']);
+    expect(el.textContent).toContain('Open session');
+  });
+
+  it('one that also needs an OK reads "Needs your OK" first, with no Dismiss, Run now, or note', async () => {
+    listScheduledJobsMock.mockResolvedValue([finished({ needs_ok: true })]);
+    const { container } = render(ScheduledPanel, {});
+    const el = await one(container);
+    expect(pill(el).textContent?.trim()).toBe('Needs your OK');
+    expect(buttonsOf(el)).toEqual(['Edit', 'Delete (removes job and session)', 'Review']);
+    expect(el.querySelector('[data-testid="blocked-note"]')).toBeNull();
+  });
+
+  it('a job that is not blocked has no Dismiss and no note', async () => {
+    listScheduledJobsMock.mockResolvedValue([row({ needs_ok: false })]);
+    const { container } = render(ScheduledPanel, {});
+    const el = await one(container);
+    expect(dismissButton(el)).toBeNull();
+    expect(el.querySelector('[data-testid="blocked-note"]')).toBeNull();
+  });
+
+  /// One click, no question. Mutation: call it with anything but the job's id, or do not read the
+  /// list again, and this reddens.
+  it('Dismiss sends the job once and the row moves to Done, without opening the session', async () => {
+    listScheduledJobsMock.mockResolvedValue([finished()]);
+    const { container } = render(ScheduledPanel, {});
+    const el = await one(container);
+    let release!: () => void;
+    dismissMock.mockReturnValue(new Promise<void>((r) => (release = r)));
+    await fireEvent.click(dismissButton(el));
+    expect(dismissButton(el).disabled).toBe(true);
+    await fireEvent.click(dismissButton(el));
+    expect(dismissMock.mock.calls).toEqual([['job-1']]);
+    listScheduledJobsMock.mockResolvedValue([finished({ blocked: false, waiting_on_you: false })]);
+    release();
+    await waitFor(() => expect(tabs(container)).toEqual(['Active0', 'Done1']));
+  });
+
+  it('a Dismiss that fails says so in the fixed words, never the error, and can be tried again', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    listScheduledJobsMock.mockResolvedValue([finished()]);
+    const { container } = render(ScheduledPanel, {});
+    const el = await one(container);
+    dismissMock.mockRejectedValueOnce('raw database text');
+    await fireEvent.click(dismissButton(el));
+    await waitFor(() => expect(container.querySelector('[data-testid="row-action-error"]')?.textContent).toBe(FAILED));
+    expect(container.textContent).not.toContain('raw database text');
+    await fireEvent.click(dismissButton(await one(container)));
+    await waitFor(() => expect(container.querySelector('[data-testid="row-action-error"]')).toBeNull());
+    expect(dismissMock).toHaveBeenCalledTimes(2);
+    error.mockRestore();
+  });
+
+  it('Run now on a finished one starts it, and a refusal says so on the row', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    listScheduledJobsMock.mockResolvedValue([finished()]);
+    const { container } = render(ScheduledPanel, {});
+    const el = await one(container);
+    runJobNowMock.mockRejectedValueOnce('failed');
+    await fireEvent.click(el.querySelector('[title="Run now"]')!);
+    expect(runJobNowMock).toHaveBeenCalledWith('job-1');
+    await waitFor(() => expect(container.querySelector('[data-testid="run-now-error"]')?.textContent).toBe("Pane couldn't start this job. Try again in a moment."));
+    error.mockRestore();
   });
 });
 

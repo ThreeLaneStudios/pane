@@ -15,6 +15,8 @@
     2c  delete request after the job's next run ("Earlier run"): no buttons
     3a  after Allow: "Run job again" (once, recurring, heartbeat jobs only)
     3b  after Not now: no buttons
+  #1219: a delete request is titled "<Job> was blocked" and its pill reads "Blocked"; after Dismiss
+  on the Jobs page the pill reads "Dismissed", with the same lines and no buttons.
 
   Pane's own words never name a specific agent; they say "your agent".
 
@@ -53,15 +55,18 @@
   let tool = $derived(card?.tool_name?.trim() || FALLBACK_TOOL);
   let isDelete = $derived(card?.reason === 'deletes_in_job');
 
-  let title = $derived(`${job} needs your OK`);
+  // #1219: a delete request has no OK to give, so it never says that it needs one.
+  let title = $derived(isDelete ? `${job} was blocked` : `${job} needs your OK`);
   let pill = $derived(
     card?.state === 'allowed'
       ? 'Allowed'
       : card?.state === 'dismissed'
-        ? 'Not now'
+        ? (isDelete ? 'Dismissed' : 'Not now')
         : card?.state === 'superseded'
           ? 'Earlier run'
-          : 'Waiting for you'
+          : isDelete
+            ? 'Blocked'
+            : 'Waiting for you'
   );
   let showAllow = $derived(card?.state === 'pending' && card?.reason === 'jobs_may_act_off');
   let showRunAgain = $derived(card?.state === 'allowed' && card?.can_run_again === true);
@@ -157,7 +162,7 @@
     <div class="cc-body" data-testid="consent-card-body">
       {#if card.state === 'allowed'}
         Background jobs can now act on {name}.
-      {:else if card.state === 'dismissed'}
+      {:else if card.state === 'dismissed' && !isDelete}
         {#if card.repeats}
           Not now. {job} will ask again the next time it runs.
         {:else}

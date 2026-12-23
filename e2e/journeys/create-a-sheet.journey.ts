@@ -33,19 +33,15 @@
 // state write (`$sidebarMenuOpen = !$sidebarMenuOpen`) happens on the
 // real-click branch unconditionally. No hover anywhere in this file.
 //
-// One correction to how "hover-only" reads at first glance: the
-// width-band store (`$sidebarCollapsed`, narrow/medium/wide) only
-// controls whether `.projects-section` is `display: none` vs `block` —
-// it does NOT control `.sidebar`'s own rendered width. `--sidebar-rail-
-// width` is a flat `40px` at every width band (`+page.svelte`); `.sidebar`
-// only grows to 220px via `.expanded` (hover, the toggle, or an open
-// context menu), at every band, including the wide 1200×800 window this
-// journey's own CI run launches at. So even at wide, `.projects-section`
-// is technically `display: block` but visually clipped to 40px wide by
-// `.sidebar`'s own `overflow: hidden` until something sets `.expanded` —
-// the toggle is the only non-hover way to do that, at any width. Confirmed
-// by direct read of every relevant rule in `Sidebar.svelte`'s `<style>`
-// block, not assumed from the width-band store alone.
+// One correction to how "hover-only" reads at first glance: the window's
+// width does not matter. `--sidebar-rail-width` is a flat `40px` at every
+// width (`+page.svelte`); `.sidebar` only grows to 220px via `.expanded`
+// (hover, the toggle, or an open context menu), including at the wide
+// 1200×800 window this journey's own CI run launches at. Since #1225 the
+// closed menu is the same icon rail at every width, and `.projects-section`
+// is hidden (`display: none`) until something sets `.expanded`; the toggle
+// is the only non-hover way to do that, at any width. Confirmed by direct
+// read of every relevant rule in `Sidebar.svelte`'s `<style>` block.
 //
 // Seeded data — a correction to Reed's own scope doc, found while writing
 // this, not guessed: the scope doc says "none beyond the existing

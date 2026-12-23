@@ -220,6 +220,26 @@ describe('#3134 C26 — openEditJobModal pre-fill', () => {
     await waitFor(() => expect(updateScheduledJobMock).toHaveBeenCalledWith('job-once', expect.objectContaining({ title: 'Evening brief', runAt: '2026-12-22T14:12' })));
   });
 
+  /// #1219: a finished job that waits on the user becomes pending when an edit is saved, so a time
+  /// that has passed would start it at once. Mutation: pre-fill the stored time and this reddens.
+  it('#1219 Edit on a finished waiting job pre-fills the next full hour when its time has passed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-22T21:20:00Z') });
+    try {
+      listScheduledJobsMock.mockResolvedValue([
+        activeRow({ id: 'job-waiting', status: 'done', blocked: true, waiting_on_you: true, run_at: '2026-12-22T14:12', next_run_at: '2026-12-22 19:12:00' }),
+      ]);
+      const { container, getByTitle, getByText } = render(ScheduledPanel, { props: { editDatetimeTz: 'America/New_York' } });
+      await fireEvent.click(await waitFor(() => getByTitle('Edit')));
+      await waitFor(() => expect(container.querySelector('[data-testid="new-schedule-modal"]')).toBeTruthy());
+      expect((container.querySelector('.when input[type="date"]') as HTMLInputElement).value).toBe('2026-12-22');
+      expect((container.querySelector('.when input[type="time"]') as HTMLInputElement).value).toBe('17:00');
+      await fireEvent.click(getByText('Save changes'));
+      await waitFor(() => expect(updateScheduledJobMock).toHaveBeenCalledWith('job-waiting', expect.objectContaining({ runAt: '2026-12-22T17:00' })));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   /// Named test: a recurring job whose cron matches `buildCron()`'s
   /// "daily" shape pre-fills the frequency picker (not the raw field)
   /// with the right frequency/time. Mutation: skip calling

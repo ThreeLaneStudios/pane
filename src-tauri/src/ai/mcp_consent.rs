@@ -13,15 +13,16 @@
 //! starts, and deleting requests and cards with their connection or job.
 //! Build PR 4d adds the request's one bell (rung by `raise_consent_request`)
 //! and `run_rang_consent_bell`, the read the scheduler uses to give a
-//! blocked run that bell instead of "finished".
+//! blocked run that bell instead of "finished". #1219 adds Dismiss
+//! (`consent_dismiss_blocked`), a fifth command, for a blocked job's row.
 //!
 //! Not a tool-dispatch file: no agent tool names anything here, and the
 //! switch writer (`set_jobs_may_act`) stays in `mcp_connections.rs`. The
-//! four commands are Tauri commands the frontend invokes; a source-derived
+//! commands are Tauri commands the frontend invokes; a source-derived
 //! test in `mcp_connections.rs` pins that no tool-dispatch file names them
 //! or the functions behind them.
 
-use crate::ai::scheduler::{RunOnceMoreOutcome, SchedulerWake, RUN_ONCE_MORE_KINDS};
+use crate::ai::scheduler::{RunOnceMoreOutcome, SchedulerWake, REPEATING_KINDS, RUN_ONCE_MORE_KINDS};
 use crate::database::DbState;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -37,7 +38,7 @@ pub const VALID_REASONS: [&str; 2] = [REASON_JOBS_MAY_ACT_OFF, REASON_DELETES_IN
 
 /// The user clicked Allow (or turned the switch on in Settings).
 pub const RESOLUTION_ALLOWED: &str = "allowed";
-/// The user clicked Not now.
+/// The user clicked Not now, or Dismiss on a blocked job (#1219).
 pub const RESOLUTION_DISMISSED: &str = "dismissed";
 /// A delete request closed by Pane when its job's next run starts or the
 /// job is deleted (Matt's ruling 1 on Kitteh's scope, #553).
@@ -46,8 +47,9 @@ pub const RESOLUTION_SUPERSEDED: &str = "superseded";
 /// pending request has `resolved_at` and `resolution` both NULL.
 pub const VALID_RESOLUTIONS: [&str; 3] = [RESOLUTION_ALLOWED, RESOLUTION_DISMISSED, RESOLUTION_SUPERSEDED];
 
-/// At most this many requests per connection can be pending at once
-/// (§41.7, Matt's ruling 5). Past it, the job is still refused and the
+/// At most this many requests of one reason can be pending at once on a
+/// connection (§41.7, Matt's ruling 5). Each reason is counted on its own, so
+/// 20 blocked jobs cannot hide a real request for an OK (#1219). Past it, the job is still refused and the
 /// refusal is still logged, but no new row is written.
 pub const MAX_PENDING_REQUESTS_PER_CONNECTION: i64 = 20;
 
@@ -92,7 +94,8 @@ pub fn validate_resolution(resolution: &str) -> Result<(), String> {
 /// Returns `Ok(Some(id))` only when a row was newly written. Returns
 /// `Ok(None)` when nothing was written because this run already has a
 /// request for this connection and reason, or because the connection
-/// already has `MAX_PENDING_REQUESTS_PER_CONNECTION` pending requests. The
+/// already has `MAX_PENDING_REQUESTS_PER_CONNECTION` pending requests with
+/// this reason. The
 /// caller (4c-3) writes the card and the bell only for `Some`.
 ///
 /// `run_id` is the run's own id (`ownRunId` in the job context). When it
@@ -138,7 +141,7 @@ pub fn insert_consent_request(
                  (id, connection_id, job_id, run_id, session_id, pane_name, tool_name, reason)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
              WHERE (SELECT COUNT(*) FROM connection_consent_requests
-                    WHERE connection_id = ?2 AND resolved_at IS NULL) < ?9
+                    WHERE connection_id = ?2 AND reason = ?8 AND resolved_at IS NULL) < ?9
              ON CONFLICT (run_id, connection_id, reason) DO NOTHING",
             params![
                 id,
@@ -177,7 +180,7 @@ pub fn insert_consent_request(
             run_key, existing, connection_id, reason
         ),
         None => eprintln!(
-            "[CONSENT] Request not written: connection={} already has {} pending requests (job={} run={} reason={})",
+            "[CONSENT] Request not written: connection={} already has {} pending requests of this reason (job={} run={} reason={})",
             connection_id, MAX_PENDING_REQUESTS_PER_CONNECTION, job_id, run_key, reason
         ),
     }
@@ -386,9 +389,12 @@ pub fn supersede_pending_delete_requests(conn: &Connection, job_id: &str) -> Res
 }
 
 /// #948 (§41.7, Matt's Dec 13 ruling 1): a job has ended, so its pending
-/// delete requests close as `superseded`. A delete request has no button and
-/// nothing will answer it once the job is finished, so it must not stay
-/// pending. Only `deletes_in_job` requests of jobs whose status is one of
+/// delete requests close as `superseded`, when nothing is left that could
+/// clear them: a deleted job, a repeating job's third failure, and a helper or
+/// wake-up job, which is on the Jobs page only while it needs an OK. #1219: a
+/// one-time job that ended `done` or `failed` keeps its own. It stays in
+/// Active, blocked, until the user dismisses it, runs it again, or edits it.
+/// Only `deletes_in_job` requests of jobs whose status is one of
 /// `TERMINAL_JOB_STATUSES` are closed; change requests, other jobs' requests,
 /// and a job that can still run (including `stopped`, which can resume) are
 /// never touched. `job_id` of `None` is the startup sweep over every job.
@@ -405,7 +411,9 @@ pub fn close_delete_requests_of_ended_jobs(conn: &Connection, job_id: Option<&st
     let sql = format!(
         "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
          WHERE reason = ?2 AND resolved_at IS NULL
-           AND job_id IN (SELECT id FROM agent_jobs WHERE status IN ({}) AND (?3 IS NULL OR id = ?3))",
+           AND job_id IN (SELECT id FROM agent_jobs WHERE status IN ({})
+                              AND NOT (kind = 'once' AND status IN ('done', 'failed'))
+                              AND (?3 IS NULL OR id = ?3))",
         statuses
     );
     let closed = conn
@@ -494,8 +502,9 @@ pub fn delete_consent_for_job(conn: &Connection, job_id: &str) -> Result<(usize,
 }
 
 /// The event every card listens for. Emitted when a request is raised,
-/// after Allow, Not now, and Run job again, when the Settings switch closes
-/// requests, and when a job's next run supersedes its delete requests, so
+/// after Allow, Not now, Dismiss, and Run job again, when the Settings switch
+/// closes requests, and when a job's next run or an edit supersedes its delete
+/// requests, so
 /// each card on screen re-reads its own request (one change can close
 /// several at once).
 pub const CONSENT_CHANGED_EVENT: &str = "pane-consent-changed";
@@ -575,10 +584,6 @@ fn request_gone() -> String {
 fn job_not_rerunnable_line(status: &str) -> String {
     format!("{}{}{}", JOB_NOT_RERUNNABLE_LINE_START, status, JOB_NOT_RERUNNABLE_LINE_END)
 }
-
-/// The job kinds that run again on their own, so "Not now" can say the job
-/// will ask again (#939 Part 3).
-pub(crate) const REPEATING_KINDS: [&str; 2] = ["recurring", "heartbeat"];
 
 /// Read one request as the card draws it.
 pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCard, String> {
@@ -732,6 +737,24 @@ pub fn dismiss_consent_request(conn: &Connection, request_id: &str) -> Result<St
     Ok(connection_id)
 }
 
+/// Dismiss on a blocked job (#1219, §41.7): closes that job's open delete
+/// requests as `dismissed` and nothing else. It never answers a request for an
+/// OK and never touches the switch or the job's own row. Returns how many were
+/// closed; none open (the page was out of date) is not an error, because the
+/// job is already as the user asked.
+pub fn dismiss_blocked_requests(conn: &Connection, job_id: &str) -> Result<usize, String> {
+    validate_resolution(RESOLUTION_DISMISSED).map_err(|_| action_failed("resolution_value"))?;
+    let closed = conn
+        .execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+             WHERE job_id = ?2 AND reason = ?3 AND resolved_at IS NULL",
+            params![RESOLUTION_DISMISSED, job_id, REASON_DELETES_IN_JOB],
+        )
+        .map_err(|_| action_failed("dismiss_blocked_update"))?;
+    eprintln!("[CONSENT] Dismissed {} blocked request(s) for job={}", closed, job_id);
+    Ok(closed)
+}
+
 /// Run job again (§41.7, §41.9): only for an `allowed` request, and only
 /// for a job that still exists and is a once, recurring, or heartbeat job.
 /// A running job is left alone (`StillRunning`).
@@ -779,7 +802,8 @@ pub(crate) fn emit_consent_changed_for_connection<R: tauri::Runtime>(app: &tauri
     emit_consent_payload(app, serde_json::json!({ "connection_id": connection_id }));
 }
 
-/// A job's next run superseded its delete requests (4c-3).
+/// A job's delete requests were closed: its next run superseded them (4c-3),
+/// or the user dismissed or edited the job (#1219).
 pub(crate) fn emit_consent_changed_for_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: &str) {
     emit_consent_payload(app, serde_json::json!({ "job_id": job_id }));
 }
@@ -828,6 +852,22 @@ pub fn consent_request_dismiss<R: tauri::Runtime>(
         dismiss_consent_request(&conn, &request_id)?
     };
     emit_consent_changed(&app, &request_id, &connection_id);
+    Ok(())
+}
+
+/// "Dismiss" on a blocked job's row (#1219, §41.9). Frontend-invoked only.
+#[tauri::command]
+pub fn consent_dismiss_blocked<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    job_id: String,
+    db: State<'_, DbState>,
+) -> Result<(), String> {
+    eprintln!("[CONSENT] consent_dismiss_blocked: job={}", job_id);
+    {
+        let conn = db.0.lock().map_err(|_| action_failed("lock"))?;
+        dismiss_blocked_requests(&conn, &job_id)?;
+    }
+    emit_consent_changed_for_job(&app, &job_id);
     Ok(())
 }
 
@@ -991,8 +1031,11 @@ mod tests {
             );
         }
         assert_eq!(write(&conn, Some("run-20"), "job-1", "conn-linear", REASON_JOBS_MAY_ACT_OFF), None, "the 21st pending request writes nothing");
-        assert_eq!(write(&conn, Some("run-20"), "job-2", "conn-linear", REASON_DELETES_IN_JOB), None, "the cap counts every pending request on the connection");
         assert_eq!(count(&conn, "connection_id = 'conn-linear'"), MAX_PENDING_REQUESTS_PER_CONNECTION);
+        assert!(
+            write(&conn, Some("run-20"), "job-2", "conn-linear", REASON_DELETES_IN_JOB).is_some(),
+            "#1219: a blocked call has a count of its own"
+        );
 
         // Another connection has its own count.
         assert!(write(&conn, Some("run-20"), "job-1", "conn-github", REASON_JOBS_MAY_ACT_OFF).is_some());
@@ -1801,8 +1844,8 @@ mod tests {
         with_conn(&app, |c| {
             let bells = consent_bells(c);
             assert_eq!(bells.len(), 1);
-            assert_eq!(bells[0].1, "Morning brief needs your OK");
-            assert_eq!(bells[0].2, "Open the session to ask your agent for it");
+            assert_eq!(bells[0].1, "Morning brief was blocked");
+            assert_eq!(bells[0].2, "Open the session to see why");
             assert!(!bells[0].1.contains("delete_issue") && !bells[0].2.contains("delete_issue"));
         });
     }
@@ -1877,19 +1920,19 @@ mod tests {
         with_conn(&app, |c| assert_eq!((count(c, "1 = 1"), cards(c).len()), (0, 0)));
     }
 
-    /// The job-spam bound: however many jobs are blocked on one connection,
-    /// at most 20 requests, and so 20 cards, wait at once (ruling 5, as
-    /// amended Dec 9: every waiting request counts).
+    /// The job-spam bound: however many jobs are refused on one connection,
+    /// at most 20 requests of each reason, and so 20 cards, wait at once
+    /// (ruling 5, as amended Dec 9; #1219: each reason on its own).
     #[test]
-    fn at_most_twenty_cards_wait_on_a_connection_however_many_jobs_are_blocked() {
+    fn at_most_twenty_cards_of_each_reason_wait_on_a_connection_however_many_jobs_are_refused() {
         let conn = setup_db();
-        for i in 0..25 {
+        for i in 0..50 {
             seed_job_from_chat(&conn, &format!("job-{}", i), "spawn", "running");
         }
         let app = app_with(conn);
         let db = app.state::<DbState>();
         let mut raised = 0;
-        for i in 0..25 {
+        for i in 0..50 {
             let job = format!("job-{}", i);
             let session = format!("sess-{}", job);
             let run = format!("run-{}", i);
@@ -1898,10 +1941,12 @@ mod tests {
                 raised += 1;
             }
         }
-        assert_eq!(raised, MAX_PENDING_REQUESTS_PER_CONNECTION);
+        assert_eq!(raised, 2 * MAX_PENDING_REQUESTS_PER_CONNECTION);
         with_conn(&app, |c| {
-            assert_eq!(count(c, "resolved_at IS NULL"), MAX_PENDING_REQUESTS_PER_CONNECTION);
-            assert_eq!(cards(c).len() as i64, MAX_PENDING_REQUESTS_PER_CONNECTION, "no card past the cap");
+            for reason in VALID_REASONS {
+                assert_eq!(count(c, &format!("resolved_at IS NULL AND reason = '{}'", reason)), MAX_PENDING_REQUESTS_PER_CONNECTION, "{}", reason);
+            }
+            assert_eq!(cards(c).len() as i64, 2 * MAX_PENDING_REQUESTS_PER_CONNECTION, "no card past the cap");
         });
     }
 
@@ -1940,21 +1985,26 @@ mod tests {
         at.is_some() && resolution.as_deref() == Some(RESOLUTION_SUPERSEDED)
     }
 
-    /// Test 1 and 2: a once job ending `done` or `failed` closes its delete
-    /// request; a `stopped` one (it can resume) does not.
+    /// Test 1 and 2: a helper job ending `done` or `failed` closes its delete
+    /// request; a `stopped` one (it can resume) does not. #1219: a one-time job
+    /// keeps it however it ends, because the user can clear it (Dismiss, Run
+    /// now, or Edit).
     /// Mutations: remove the call from `write_job_terminal_status_with_reason`
-    /// (done and failed redden); put `stopped` in the list (the stopped half reddens).
+    /// (done and failed redden); put `stopped` in the list (the stopped half
+    /// reddens); drop the one-time exception (the `once` rows redden).
     #[test]
-    fn a_once_job_ending_closes_its_delete_request_but_a_stopped_job_keeps_it_948() {
+    fn a_helper_job_ending_closes_its_delete_request_but_a_stopped_or_once_job_keeps_it_948() {
         use crate::ai::chat::JobOutcome;
         use crate::ai::scheduler::write_job_terminal_status;
         let conn = setup_db();
-        for (job, outcome, closed) in [
-            ("job-done", JobOutcome::Done, true),
-            ("job-failed", JobOutcome::Failed, true),
-            ("job-stopped", JobOutcome::Stopped, false),
+        for (job, kind, outcome, closed) in [
+            ("spawn-done", "spawn", JobOutcome::Done, true),
+            ("wake-failed", "wake", JobOutcome::Failed, true),
+            ("spawn-stopped", "spawn", JobOutcome::Stopped, false),
+            ("once-done", "once", JobOutcome::Done, false),
+            ("once-failed", "once", JobOutcome::Failed, false),
         ] {
-            seed_job(&conn, job, "once", "running", "Morning brief");
+            seed_job(&conn, job, kind, "running", "Morning brief");
             let id = delete_request_of(&conn, &format!("run-{}", job), job);
             write_job_terminal_status(&conn, job, outcome);
             assert_eq!(is_closed_superseded(&conn, &id), closed, "{}", job);
@@ -1973,9 +2023,10 @@ mod tests {
         use crate::ai::chat::JobOutcome;
         use crate::ai::scheduler::write_job_terminal_status;
         let conn = setup_db();
-        seed_job(&conn, "job-1", "once", "running", "One");
+        // Helper jobs: a one-time job keeps its request (#1219).
+        seed_job(&conn, "job-1", "spawn", "running", "One");
         // Another job that has itself ended, so only the job-id filter spares it.
-        seed_job(&conn, "job-2", "once", "done", "Two");
+        seed_job(&conn, "job-2", "spawn", "done", "Two");
         let delete = delete_request_of(&conn, "run-1", "job-1");
         let change = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
         let other = delete_request_of(&conn, "run-2", "job-2");
@@ -1985,27 +2036,27 @@ mod tests {
         assert_eq!(state_of(&conn, &other), (None, None), "another job's request is not closed");
     }
 
-    /// Test 5: the panel's pill and the receipt clear, and the receipt shows
-    /// the run's real outcome.
+    /// Test 5: the panel's pill and the chip clear, and both show the job's
+    /// real state. #1219: through the user's Delete, because a one-time job
+    /// that only ended keeps its request.
     #[test]
-    fn after_the_close_the_panel_and_the_receipt_no_longer_need_an_ok_948() {
-        use crate::ai::chat::JobOutcome;
-        use crate::ai::scheduler::{get_job_status, list_scheduled_jobs, write_job_terminal_status};
+    fn after_the_close_the_panel_and_the_receipt_are_no_longer_blocked_948() {
+        use crate::ai::scheduler::{get_job_status, list_scheduled_jobs};
         let conn = setup_db();
-        seed_job_from_chat(&conn, "job-1", "once", "running");
+        seed_job_from_chat(&conn, "job-1", "once", "done");
         delete_request_of(&conn, "run-1", "job-1");
-        write_job_terminal_status(&conn, "job-1", JobOutcome::Failed);
         let app = app_with(conn);
         let db = app.state::<DbState>();
+        crate::ai::tools::execute_cancel_job(&serde_json::json!({ "job_id": "job-1" }), &db).expect("cancel");
         let rows = list_scheduled_jobs(db.clone()).unwrap();
         let row = rows.iter().find(|r| r["id"] == "job-1").expect("row");
-        assert_eq!(row["needs_ok"], serde_json::json!(false), "the pill clears");
+        assert_eq!((&row["blocked"], &row["needs_ok"]), (&serde_json::json!(false), &serde_json::json!(false)), "the pill clears");
         let receipt = get_job_status("job-1".to_string(), db.clone()).unwrap().expect("status");
-        assert_eq!(receipt["needs_ok"], serde_json::json!(false));
-        assert_eq!(receipt["status"], serde_json::json!("failed"), "the receipt reads the real outcome");
+        assert_eq!((&receipt["blocked"], &receipt["needs_ok"]), (&serde_json::json!(false), &serde_json::json!(false)));
+        assert_eq!(receipt["status"], serde_json::json!("cancelled"), "the real state is read");
     }
 
-    /// Test 6: the cap. Twenty one-time jobs each ended with a delete request
+    /// Test 6: the cap. Twenty helper jobs each ended with a delete request
     /// on one connection leave nothing counting toward the cap, so the next
     /// refusal writes a request.
     #[test]
@@ -2015,7 +2066,7 @@ mod tests {
         let conn = setup_db();
         for n in 0..MAX_PENDING_REQUESTS_PER_CONNECTION {
             let job = format!("job-{}", n);
-            seed_job(&conn, &job, "once", "running", "Brief");
+            seed_job(&conn, &job, "spawn", "running", "Brief");
             delete_request_of(&conn, &format!("run-{}", n), &job);
             write_job_terminal_status(&conn, &job, JobOutcome::Done);
         }
@@ -2066,9 +2117,10 @@ mod tests {
     /// Test 9: the startup sweep closes requests of ended jobs and leaves the
     /// rest, and a second call closes none. Mutations: remove the sweep call
     /// (the ended half reddens); close for every status (the can-still-run
-    /// half reddens). A running one-time job is failed by the recovery first,
+    /// half reddens). A running helper job is failed by the recovery first,
     /// so its request closes; a running repeating job returns to pending and
-    /// its request stays.
+    /// its request stays. #1219: a one-time job that ended `done` or `failed`
+    /// keeps its request; a deleted one does not.
     #[test]
     fn the_startup_sweep_closes_requests_of_ended_jobs_only_948() {
         use crate::ai::scheduler::recover_jobs_left_running;
@@ -2084,10 +2136,13 @@ mod tests {
             ("j-paused", "once", "paused"),
             ("j-stopped", "once", "stopped"),
             ("j-run-rec", "recurring", "running"),
+            ("s-done", "spawn", "done"),
+            ("s-failed", "spawn", "failed"),
+            ("s-run", "spawn", "running"),
         ] {
             seed_job(&conn, job, kind, status, "Brief");
             let id = delete_request_of(&conn, &format!("run-{}", job), job);
-            if ["j-done", "j-failed", "j-cancelled", "j-run-once"].contains(&job) {
+            if ["j-cancelled", "s-done", "s-failed", "s-run"].contains(&job) {
                 ended.push(id);
             } else {
                 open.push(id);
@@ -2099,7 +2154,7 @@ mod tests {
             assert!(is_closed_superseded(&conn, id), "ended job's request closes");
         }
         for id in &open {
-            assert_eq!(state_of(&conn, id), (None, None), "a job that can still run keeps its request");
+            assert_eq!(state_of(&conn, id), (None, None), "a job that can still run, or waits on the user, keeps its request");
         }
         assert_eq!(state_of(&conn, &change), (None, None), "a change request stays");
         assert_eq!(close_delete_requests_of_ended_jobs(&conn, None), Ok(0), "idempotent");
@@ -2133,6 +2188,77 @@ mod tests {
         assert_eq!(line, "[CONSENT] Could not close delete requests of an ended job (class=other)");
         assert!(!line.contains("job-secret-id"));
         assert_eq!(close_delete_requests_of_ended_jobs_logged(&conn, Some("job-secret-id")), 0, "the logged form reports zero");
+    }
+
+    // ── #1219: Dismiss, and a limit for each reason ──────────
+
+    /// Dismiss, through the command the page calls: it closes this job's open
+    /// blocked requests, on every connection, and nothing else. The job's OK
+    /// request, another job's requests, the job's own row, and the switch stay
+    /// as they are. A second click finds nothing open and changes nothing.
+    /// Mutations: drop the `reason` or the `job_id` filter and it reddens.
+    #[test]
+    fn dismiss_closes_only_this_jobs_blocked_requests_1219() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "done", "One");
+        seed_job(&conn, "job-2", "once", "done", "Two");
+        let blocked = delete_request_of(&conn, "run-1", "job-1");
+        let blocked_elsewhere = request(&conn, "run-1", "job-1", "conn-github", "delete_repo", REASON_DELETES_IN_JOB);
+        let earlier = delete_request_of(&conn, "run-0", "job-1");
+        conn.execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = 'superseded' WHERE id = ?1",
+            params![earlier],
+        )
+        .unwrap();
+        let needs_ok = request(&conn, "run-1", "job-1", "conn-linear", "save_issue", REASON_JOBS_MAY_ACT_OFF);
+        let other = delete_request_of(&conn, "run-2", "job-2");
+        let app = app_with(conn);
+        let events = event_counter(&app);
+        let before = with_conn(&app, |c| job_row(c, "job-1"));
+
+        for click in 1..=2 {
+            consent_dismiss_blocked(app.handle().clone(), "job-1".to_string(), app.state::<DbState>()).expect("dismiss");
+            with_conn(&app, |c| {
+                for id in [&blocked, &blocked_elsewhere] {
+                    assert_eq!(state_of(c, id).1.as_deref(), Some(RESOLUTION_DISMISSED), "click {}", click);
+                }
+                assert_eq!(state_of(c, &earlier).1.as_deref(), Some(RESOLUTION_SUPERSEDED), "a closed request stays as it was");
+                assert_eq!(state_of(c, &needs_ok), (None, None), "Dismiss never answers an OK request");
+                assert_eq!(state_of(c, &other), (None, None), "another job's request stays");
+                assert_eq!((switch(c, "conn-linear"), switch(c, "conn-github")), (0, 0), "the switch is never changed");
+                assert_eq!(job_row(c, "job-1"), before, "the job's own row is not touched");
+                assert_eq!(consent_card_for(c, &blocked).unwrap().state, "dismissed", "the card reads it");
+            });
+        }
+        assert!(events.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the page and the cards are told");
+    }
+
+    /// A failed Dismiss returns the fixed line, never lock or database text.
+    #[test]
+    fn a_failed_dismiss_returns_only_the_fixed_line_1219() {
+        let conn = setup_db();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE connection_consent_requests;").expect("drop the table to force a failure");
+        let app = app_with(conn);
+        let err = consent_dismiss_blocked(app.handle().clone(), "job-1".to_string(), app.state::<DbState>()).expect_err("no table");
+        assert_only(&err, LINE_ACTION_FAILED);
+        poison(&app);
+        let err = consent_dismiss_blocked(app.handle().clone(), "job-1".to_string(), app.state::<DbState>()).expect_err("poisoned");
+        assert_only(&err, LINE_ACTION_FAILED);
+    }
+
+    /// 20 one-time jobs blocked on a connection and left there do not hide a
+    /// real request for an OK, and the other way round. Each reason still
+    /// stops at 20. Mutation: count every reason together and this reddens.
+    #[test]
+    fn blocked_requests_do_not_use_up_the_ok_limit_1219() {
+        for (full, free) in [(REASON_DELETES_IN_JOB, REASON_JOBS_MAY_ACT_OFF), (REASON_JOBS_MAY_ACT_OFF, REASON_DELETES_IN_JOB)] {
+            let conn = setup_db();
+            for i in 0..MAX_PENDING_REQUESTS_PER_CONNECTION {
+                assert!(write(&conn, Some(&format!("run-{}", i)), "job-1", "conn-linear", full).is_some());
+            }
+            assert_eq!(write(&conn, Some("run-over"), "job-1", "conn-linear", full), None, "{} stops at the limit", full);
+            assert!(write(&conn, Some("run-over"), "job-1", "conn-linear", free).is_some(), "{} still gets through", free);
+        }
     }
 
     /// A request and its card row in `session`, written directly, so this
