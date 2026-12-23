@@ -259,8 +259,9 @@
   let workshopSessionId = $state('');
 
   // ── Derived ──────────────────────────────────────────────────────────────
+  // Same rule as generate_slug in src-tauri/src/agents.rs, so the preview is what gets saved.
   const slugPreview = $derived(
-    agentName.trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '')
+    agentName.trim().toLowerCase().replace(/ /g, '-').replace(/[^\p{Alphabetic}\p{N}-]/gu, '')
   );
   const hasCollision = $derived(nameError === 'collision');
   const ctaLabel = $derived((): string => {
