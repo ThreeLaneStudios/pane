@@ -7510,7 +7510,7 @@ for (const side of SIDES) {
     await page.hover('.sidebar');
     await jobsMenu927(page).click();
     await page.mouse.move(720, 880);
-    await page.locator('[data-testid="scheduled-row"]').getByRole('button', { name: 'Open session' }).click();
+    await page.locator('[data-testid="scheduled-row"] .lnk', { hasText: 'Open session' }).click();
     await expect(page.locator('[data-testid="ss-job-cue"]')).toHaveText('Job');
     await expect.poll(() => parts1215(page)).toEqual({ place: null, session: 'Weekly digest', said: ['Said by the job'], desk: 'Jobs', board: false });
     await page.locator('[data-testid="chat-band-back"]').click();
