@@ -2,7 +2,7 @@
  * SessionSwitcher.test.ts: #905 piece 905b (part of #799), spec
  * `docs/spec/home-views.md` §42.8.
  *
- * The one session switcher, in the composer. Assertions are on rendered rows
+ * The one session switcher, in the chat's band (#1215). Assertions are on rendered rows
  * and attributes, not on `groupSessions`. The old header and drawer are not
  * mounted here.
  */
@@ -117,15 +117,13 @@ beforeEach(() => {
 afterEach(() => { cleanup(); resetSessionGroups(); });
 
 describe('closed state', () => {
-  it('shows the open session name, its group, and the captain initials from the open record', async () => {
+  it('shows the open session name from the open record, and nothing else (#1215: the band names the place)', async () => {
     const a = item({ id: 'A', title: 'Week 50 planning' });
     items = [a];
     openIt(a);
     await mount();
-    const t = screen.getByTestId('ss-trigger');
-    await waitFor(() => expect(t.textContent).toContain('ZP'));
-    expect(t.textContent).toContain('Home');
-    expect(t.textContent).toContain('Week 50 planning');
+    await screen.findByTestId('ss-crew-add-btn'); // the captain has loaded: its initials would show by now
+    expect(screen.getByTestId('ss-trigger').textContent?.trim()).toBe('Week 50 planning');
   });
 
   it('reads the open record, not sessionStore.activeSession', async () => {
@@ -144,7 +142,7 @@ describe('closed state', () => {
     items = [a];
     openIt(a);
     await mount();
-    expect(screen.getByTestId('ss-trigger').textContent).toContain('Pane Marketing');
+    expect(screen.getByTestId('ss-trigger').getAttribute('aria-label')).toContain('Pane Marketing');
   });
 
   it('shows a neutral line when no session is open', async () => {
@@ -158,7 +156,7 @@ describe('closed state', () => {
     items = [normal]; // the backend leaves job sessions out
     openIt(job);
     await mount();
-    expect(screen.getByTestId('ss-job-cue').textContent).toContain('Job session');
+    expect(screen.getByTestId('ss-job-cue').textContent).toBe('Job');
     expect(screen.getByTestId('ss-trigger').textContent).toContain('Daily digest');
     await openPanel();
     const panel = screen.getByTestId('ss-panel');
@@ -578,28 +576,28 @@ describe('new session', () => {
     err.mockRestore();
   });
 
-  it('the line button keeps its full text for screen readers when it compacts to a plus', async () => {
+  it('New session keeps its words for screen readers when the band draws it as a plus', async () => {
     const o = item({ id: 'o', title: 'Open' });
     items = [o];
     openIt(o);
     await mount();
     const btn = screen.getByTestId('ss-new-line');
-    expect(btn.textContent).toBe('+ New session');
-    expect(screen.getByRole('button', { name: '+ New session' })).toBe(btn);
-    // The compact "+" hides the words by clipping them, never by removing them.
+    expect(btn.textContent?.trim()).toBe('New session');
+    expect(screen.getByRole('button', { name: 'New session' })).toBe(btn);
+    expect(btn.getAttribute('title')).toBe('New session');
+    // The icon form hides the words by clipping them, never by removing them.
     const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
-    expect(src).toMatch(/data-compact[^{]*\.ss-new--line \.ss-new-text[\s\S]*?clip-path: inset\(50%\)/);
-    expect(src).not.toMatch(/@container composer/);
-    expect(src).not.toMatch(/\.ss-new-text\s*\{[^}]*display:\s*none/);
+    expect(src).toMatch(/data-compact[^{]*\.ss-word \{[^}]*clip-path: inset\(50%\)/);
+    expect(src).not.toMatch(/\.ss-word\s*\{[^}]*display:\s*none/);
   });
 
-  it('the trigger has a minimum width so the label cannot collapse to a bare caret', () => {
+  it('the trigger has a floor so the name cannot collapse to a bare caret', () => {
     const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
-    expect(src).toMatch(/\.ss-trigger \{[^}]*min-width: var\(--ss-trigger-min, \d+px\)/);
+    expect(src).toMatch(/\.ss-trigger \{[^}]*min-width: var\(--chat-band-session-min\)/);
     expect(src).toMatch(/\.ss-name \{[^}]*text-overflow: ellipsis/);
   });
 
-  it('the list has no second + New session button (#1079); the composer line has the one', async () => {
+  it('the list has no second + New session button (#1079); the band has the one', async () => {
     const o = item({ id: 'o', title: 'Open' });
     items = [o];
     openIt(o);
@@ -627,13 +625,14 @@ describe('crew chip', () => {
     await waitFor(() => expect(get(openSessionRecord)?.crew_agent_ids).toBe('["ag2"]'));
   });
 
-  it('shows the crew members as chips when the session has a crew', async () => {
+  it('shows the number of crew, and their names on hover, when the session has a crew (#1215)', async () => {
     const o = item({ id: 'o', title: 'Open', crew_agent_ids: '["ag2"]' });
     items = [o];
     openIt(o);
     await mount();
     const btn = await screen.findByTestId('ss-crew-btn');
-    expect(btn.textContent).toContain('QS');
+    expect(btn.querySelector('.ss-crew-count')?.textContent).toBe('1');
+    expect(btn.getAttribute('title')).toBe('Quill Second');
   });
 
   it('an OpenClaw captain shows "own crew" with no button', async () => {
@@ -899,7 +898,7 @@ describe('the New session picker lists only agents that can start a session (por
 });
 
 describe('crew chip states beyond one member (ported from the header\'s crew-state tests, #905c)', () => {
-  it('four crew members: three chips and "+1", and the tooltip names all four', async () => {
+  it('four crew members: the number 4, and the tooltip names all four', async () => {
     const names = ['Quill Second', 'Rune Third', 'Sage Fourth', 'Tern Fifth'];
     vi.mocked(api.getAgents).mockResolvedValue([
       agent(),
@@ -910,62 +909,37 @@ describe('crew chip states beyond one member (ported from the header\'s crew-sta
     openIt(o);
     await mount();
     const btn = await screen.findByTestId('ss-crew-btn');
-    expect(btn.querySelectorAll('.ss-av')).toHaveLength(4);
-    expect(btn.textContent).toContain('+1');
+    expect(btn.querySelector('.ss-crew-count')?.textContent).toBe('4');
     for (const name of names) expect(btn.getAttribute('title')).toContain(name);
   });
 
-  it('no crew: the "Crew" add chip shows and no member chips', async () => {
+  it('no crew: the "Crew" button shows with no number', async () => {
     const o = item({ id: 'o', title: 'Open', crew_agent_ids: null });
     items = [o];
     openIt(o);
     await mount();
     const add = await screen.findByTestId('ss-crew-add-btn');
     expect(add.textContent).toContain('Crew');
+    expect(add.querySelector('.ss-crew-count')).toBeNull();
     expect(screen.queryByTestId('ss-crew-btn')).toBeNull();
   });
 });
 
-describe('the label leads with the session name (#1078)', () => {
-  it('.ss-name holds the title only and .ss-group follows it, in that order', async () => {
-    const a = item({ id: 'A', title: 'Week 50 planning' });
-    items = [a];
-    openIt(a);
-    await mount();
-    const t = screen.getByTestId('ss-trigger');
-    const name = t.querySelector('.ss-name') as HTMLElement;
-    const group = t.querySelector('.ss-group') as HTMLElement;
-    expect(name.textContent?.trim()).toBe('Week 50 planning');
-    expect(group.textContent).toContain('Home');
-    expect(name.textContent).not.toContain('Home');
-    expect(name.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
-
-  it('a project session shows the project name as the group', async () => {
-    const a = item({ id: 'A', title: 'Launch notes', project_id: 'p1' });
-    items = [a];
-    openIt(a);
-    await mount();
-    const t = screen.getByTestId('ss-trigger');
-    expect(t.querySelector('.ss-name')?.textContent?.trim()).toBe('Launch notes');
-    expect(t.querySelector('.ss-group')?.textContent).toContain('Pane Marketing');
-  });
-
-  it('with no session open the label is still "Choose a session" and has no group', async () => {
+describe('the label is the session name (#1078, #1215)', () => {
+  it('with no session open the label is still "Choose a session"', async () => {
     await mount();
     const t = screen.getByTestId('ss-trigger');
     expect(t.querySelector('.ss-name')?.textContent?.trim()).toBe('Choose a session');
-    expect(t.querySelector('.ss-group')).toBeNull();
   });
 
-  it('the accessible name and the tooltip carry the name and the group', async () => {
+  it('the accessible name carries the name and the place, and no title does (#1215: the pane-driver matches titles by part)', async () => {
     const a = item({ id: 'A', title: 'Week 50 planning' });
     items = [a];
     openIt(a);
     await mount();
     const t = screen.getByTestId('ss-trigger');
     expect(t.getAttribute('aria-label')).toBe('Switch session. Open: Week 50 planning \u00b7 Home');
-    expect(t.getAttribute('title')).toBe('Week 50 planning \u00b7 Home');
+    expect(t.getAttribute('title')).toBeNull();
   });
 
   it('a job session adds "Job session" to the accessible name', async () => {
@@ -975,7 +949,6 @@ describe('the label leads with the session name (#1078)', () => {
     await mount();
     const t = screen.getByTestId('ss-trigger');
     expect(t.getAttribute('aria-label')).toBe('Switch session. Open: Daily digest \u00b7 Pane Marketing. Job session');
-    expect(t.getAttribute('title')).toBe('Daily digest \u00b7 Pane Marketing');
   });
 
   it('an ordinary session does not say "Job session" in its accessible name', async () => {
@@ -1005,7 +978,7 @@ describe('the list has one New session button (#1079)', () => {
     expect(screen.getByText('SESSIONS')).toBeTruthy();
   });
 
-  it('the button left in the composer line closes the list and opens the New session window', async () => {
+  it('the button in the band closes the list and opens the New session window', async () => {
     const o = item({ id: 'o', title: 'Open' });
     items = [o];
     openIt(o);
@@ -1017,46 +990,37 @@ describe('the list has one New session button (#1079)', () => {
   });
 });
 
-describe('every shrink level is a live rule in the compiled stylesheet (#1078)', () => {
-  it('SessionSwitcher.svelte keeps a live data-compact rule for levels 1 to 7 where it owns them', async () => {
+describe('every shrink step is a live rule in the compiled stylesheet (#1078, #1215)', () => {
+  it('SessionSwitcher.svelte keeps a live data-compact rule for the steps it owns', async () => {
     const { compile } = await import('svelte/compiler');
     const src = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
     const css = compile(src, { filename: 'SessionSwitcher.svelte', css: 'external' }).css?.code ?? '';
     const live = css.replace(/\/\*[\s\S]*?\*\//g, '');
-    for (const level of [1, 2, 3, 5, 6, 7]) {
+    for (const level of [1, 2, 3, 4]) {
       expect(live, `level ${level} has a live rule`).toMatch(new RegExp(`data-compact=["']${level}["']`));
     }
     expect(css).not.toMatch(/\(unused\)[^\n]*data-compact/);
   });
 });
 
-describe('the panel shares no class with the row compaction rules (#1162)', () => {
-  const src = () => readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
-
-  it('no class named after a :global(.composer-row ...) selector appears in the panel markup', () => {
-    const s = src();
+describe('the panel shares no class with the band\'s shrink rules (#1162)', () => {
+  it('no class named after a :global(.chat-band ...) selector appears in the panel markup', () => {
+    const s = readFileSync(resolve(__dirname, 'SessionSwitcher.svelte'), 'utf8');
     const styleAt = s.indexOf('<style');
-    const css = s.slice(styleAt);
-    const rowClasses = new Set<string>();
-    for (const line of css.split('\n')) {
-      if (!line.includes(':global(.composer-row')) continue;
-      const after = line.slice(line.lastIndexOf('))') + 2);
-      for (const m of after.matchAll(/\.([a-z][\w-]*)/g)) rowClasses.add(m[1]);
+    const bandClasses = new Set<string>();
+    for (const line of s.slice(styleAt).split('\n')) {
+      if (!line.includes(':global(.chat-band')) continue;
+      const after = line.slice(line.lastIndexOf(')') + 1);
+      for (const m of after.matchAll(/\.([a-z][\w-]*)/g)) bandClasses.add(m[1]);
     }
-    expect(rowClasses.size, 'the scan found the compaction rules').toBeGreaterThan(3);
+    expect(bandClasses.size, 'the scan found the shrink rules').toBeGreaterThan(3);
     const panelAt = s.indexOf('data-testid="ss-panel"');
     expect(panelAt, 'the panel marker is in the file').toBeGreaterThan(0);
     const panel = s.slice(panelAt, styleAt);
     const used = new Set<string>();
     for (const m of panel.matchAll(/class="([^"]*)"/g)) for (const c of m[1].split(/\s+/)) used.add(c);
     for (const m of panel.matchAll(/class:([\w-]+)/g)) used.add(m[1]);
-    const clash = [...rowClasses].filter((c) => used.has(c));
-    expect(clash, `panel classes also named by the row rules: ${clash.join(', ')}`).toEqual([]);
-  });
-
-  it('the trigger still renders .ss-group (the label the row rule is for)', () => {
-    const s = src();
-    const trigger = s.slice(0, s.indexOf('data-testid="ss-panel"'));
-    expect(trigger).toContain('<span class="ss-group">');
+    const clash = [...bandClasses].filter((c) => used.has(c));
+    expect(clash, `panel classes also named by the band's rules: ${clash.join(', ')}`).toEqual([]);
   });
 });

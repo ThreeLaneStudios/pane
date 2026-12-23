@@ -4,10 +4,9 @@
  * `docs/design/home/home-views-design.html`.
  *
  * The composer is ONE box. The message box is on top. Under it is one row:
- * attach, the session switcher line, "+ New session", and Send at the right
- * end. The switcher is never above the message box. The sending, stop,
- * attach, and read-only behaviours are pinned here so the layout move cannot
- * change them.
+ * attach, and Send at the right end. The session controls are in the chat's
+ * band above the messages (#1215). The sending, stop, attach, and read-only
+ * behaviours are pinned here so the layout move cannot change them.
  */
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -41,18 +40,10 @@ function baseProps(o: Record<string, any> = {}) {
 const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
 
 describe('one composer box, message box on top, one row under it', () => {
-  it('the row holds attach, the switcher line, + New session, and Send, in that order', async () => {
+  it('the row holds attach and Send, in that order, and nothing else (#1215)', async () => {
     render(ChatPanel, baseProps());
-    await waitFor(() => expect(screen.getByTestId('ss-trigger')).toBeTruthy());
     const row = screen.getByTestId('composer-row');
-    const attach = screen.getByTestId('attach-file-picker-btn');
-    const trigger = screen.getByTestId('ss-trigger');
-    const newBtn = screen.getByTestId('ss-new-line');
-    const send = screen.getByRole('button', { name: 'Send message' });
-    for (const el of [attach, trigger, newBtn, send]) expect(row.contains(el)).toBe(true);
-    expect(attach.compareDocumentPosition(trigger) & FOLLOWING).toBeTruthy();
-    expect(trigger.compareDocumentPosition(newBtn) & FOLLOWING).toBeTruthy();
-    expect(newBtn.compareDocumentPosition(send) & FOLLOWING).toBeTruthy();
+    expect(Array.from(row.querySelectorAll('button')).map((b) => b.getAttribute('aria-label'))).toEqual(['Attach a file', 'Send message']);
   });
 
   it('the message box is in the same composer box and comes before the row', async () => {
@@ -66,25 +57,24 @@ describe('one composer box, message box on top, one row under it', () => {
     expect(ta.compareDocumentPosition(row) & FOLLOWING).toBeTruthy();
   });
 
-  it('the switcher is not rendered above the message box', async () => {
+  it('the switcher and New session are above the messages, outside the composer box (#1215)', async () => {
     const { container } = render(ChatPanel, baseProps());
-    await waitFor(() => expect(screen.getByTestId('ss-trigger')).toBeTruthy());
-    const ta = container.querySelector('textarea.message-input') as HTMLElement;
-    const sw = container.querySelector('.session-switcher') as HTMLElement;
-    expect(sw.compareDocumentPosition(ta) & FOLLOWING).toBeFalsy();
-    expect(ta.compareDocumentPosition(sw) & FOLLOWING).toBeTruthy();
+    const box = screen.getByTestId('composer-box');
+    const messages = container.querySelector('.messages-area') as HTMLElement;
+    for (const id of ['ss-trigger', 'ss-new-line']) {
+      const el = screen.getByTestId(id);
+      expect(box.contains(el), id).toBe(false);
+      expect(el.compareDocumentPosition(messages) & FOLLOWING, id).toBeTruthy();
+    }
   });
 
-  it('read-only: the same row holds the switcher line and + New session, after the disabled strip', async () => {
+  it('read-only: the disabled strip alone, with no empty row under it (#1215)', async () => {
     const { container } = render(ChatPanel, baseProps({ readOnlyState: { reason: 'agent', agent } }));
     const box = container.querySelector('[data-testid="composer-box"]') as HTMLElement;
-    const off = container.querySelector('.input-area--off') as HTMLElement;
-    const row = screen.getByTestId('composer-row');
-    expect(box.contains(off) && box.contains(row)).toBe(true);
-    expect(off.compareDocumentPosition(row) & FOLLOWING).toBeTruthy();
-    expect(row.contains(screen.getByTestId('ss-trigger'))).toBe(true);
-    expect(row.contains(screen.getByTestId('ss-new-line'))).toBe(true);
+    expect(box.contains(container.querySelector('.input-area--off'))).toBe(true);
+    expect(screen.queryByTestId('composer-row')).toBeNull();
     expect(container.querySelector('textarea.message-input')).toBeNull();
+    expect(screen.getByTestId('ss-new-line')).toBeTruthy();
   });
 
   it('without a session list (the onboarding chat) the row is attach and Send only', () => {
@@ -95,16 +85,12 @@ describe('one composer box, message box on top, one row under it', () => {
     expect(screen.queryByTestId('ss-trigger')).toBeNull();
   });
 
-  it('the list opens from the row and is a sibling-level panel, not inside the message box flow', async () => {
-    const { container } = render(ChatPanel, baseProps());
+  it('the list is in the band, not in the message box or its box (#1215)', async () => {
+    render(ChatPanel, baseProps());
     await fireEvent.click(screen.getByTestId('ss-trigger'));
     const panel = await screen.findByTestId('ss-panel');
-    const ta = container.querySelector('textarea.message-input') as HTMLElement;
-    const box = screen.getByTestId('composer-box');
-    expect(ta.contains(panel)).toBe(false);
-    expect(panel.contains(ta)).toBe(false);
-    expect(box.contains(panel)).toBe(true); // anchored by the composer box
-    expect(ta.compareDocumentPosition(panel) & FOLLOWING).toBeTruthy(); // after the message box, not above it
+    expect(screen.getByTestId('chat-band').contains(panel)).toBe(true);
+    expect(screen.getByTestId('composer-box').contains(panel)).toBe(false);
   });
 });
 
@@ -167,42 +153,31 @@ describe('kept as it works today', () => {
   });
 });
 
-describe('narrow composer rules (real layout is checked in the Playwright spec)', () => {
-  it('the row rules key off the measured level, not a container or window width', () => {
-    const src = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
-    expect(src).not.toMatch(/container-type: inline-size/);
-    expect(src).not.toMatch(/@media/);
-    expect(src).toMatch(/\.composer-row:is\(\[data-compact/);
-    expect(src).not.toMatch(/@container composer/);
+describe('narrow rules (real layout is checked in the Playwright spec)', () => {
+  it('the composer has no shrink rule left, and the band\'s key off the measured level, not a container or window width (#1215)', () => {
+    const panel = readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
+    const header = readFileSync(resolve(__dirname, 'ChatHeader.svelte'), 'utf8');
+    expect(panel).not.toMatch(/data-compact|fitComposerRow/);
+    expect(header).toMatch(/\.chat-band:is\(\[data-compact|\.chat-band\[data-compact/);
+    for (const src of [panel, header]) expect(src).not.toMatch(/container-type|@container|@media/);
   });
 
-  it('the compiled stylesheets keep a live rule for every level 1 to 7, across the row and the switcher (Svelte drops a scoped selector on an attribute the template never writes)', async () => {
+  it('the compiled band keeps a live rule for the steps it owns (Svelte drops a scoped selector on an attribute the template never writes)', async () => {
     const { compile } = await import('svelte/compiler');
-    const live = (file: string) => {
-      const src = readFileSync(resolve(__dirname, file), 'utf8');
-      const css = compile(src, { filename: file, css: 'external' }).css?.code ?? '';
-      // Svelte keeps a dropped rule as a comment, so look only at live rules.
-      expect(css, `${file} has no dropped data-compact rule`).not.toMatch(/\(unused\)[^\n]*data-compact/);
-      return css.replace(/\/\*[\s\S]*?\*\//g, '');
-    };
-    const chat = live('ChatPanel.svelte');
-    const switcher = live('SessionSwitcher.svelte');
-    // Send and Stop (level 4) are in ChatPanel; the rest are the switcher's.
-    expect(chat).toMatch(/data-compact=["']4["']/);
-    expect(chat).toMatch(/composer-btn-label/);
-    for (const level of [1, 2, 3, 5, 6, 7]) {
-      expect(switcher, `level ${level} is live in SessionSwitcher`).toMatch(new RegExp(`data-compact=["']${level}["']`));
-    }
+    const src = readFileSync(resolve(__dirname, 'ChatHeader.svelte'), 'utf8');
+    const css = compile(src, { filename: 'ChatHeader.svelte', css: 'external' }).css?.code ?? '';
+    expect(css).not.toMatch(/\(unused\)/);
+    const live = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const level of [3, 4]) expect(live, `level ${level}`).toMatch(new RegExp(`data-compact=["']${level}["']`));
   });
 
-  it('Send keeps its accessible name and its click when the label is clipped', async () => {
+  it('Send keeps its accessible name and shows its word', async () => {
     const onSendMessage = vi.fn();
     render(ChatPanel, baseProps({ onSendMessage }));
-    await waitFor(() => expect(screen.getByTestId('ss-trigger')).toBeTruthy());
     const ta = document.querySelector('textarea.message-input') as HTMLTextAreaElement;
     await fireEvent.input(ta, { target: { value: 'hello' } });
     const send = screen.getByRole('button', { name: 'Send message' });
-    expect(send.querySelector('.composer-btn-label')?.textContent).toBe('Send');
+    expect(send.textContent?.trim()).toBe('Send');
     await fireEvent.click(send);
     expect(onSendMessage).toHaveBeenCalled();
   });

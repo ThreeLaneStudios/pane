@@ -27,9 +27,9 @@ import { setupHomeView } from './home-fixtures';
  * purpose, to prove a menu or dialog is painted above the chat panel.)
  *
  * Note, Dec 16, 2026 (#905, Kitteh's finding on PR #1073): the sidebar rule
- * above stands for every SIDEBAR test. The "#905b composer row" tests lower
- * in this file are bounding-box tests of the composer box only, not the
- * sidebar. They were added in #905 because jsdom has no layout engine, and
+ * above stands for every SIDEBAR test. The "#905b" and "#1078" tests lower
+ * in this file are bounding-box tests of the composer box and the chat's band
+ * (#1215 moved the session controls there), not the sidebar. They were added in #905 because jsdom has no layout engine, and
  * they live here because this is the one spec the real-engine CI job runs; a
  * new spec file would need a workflow change.
  *
@@ -112,9 +112,9 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
  * screenshot compare only says "different"; these assertions say what must
  * hold, with bounding boxes in the real engine, at the same three widths:
  *  (a) Send is inside the composer box, (b) attach is inside it,
- *  (c) the switcher label has a rendered width and text, (d) no two controls
- *  in the row overlap horizontally.
- * They are about the composer box only, not the sidebar, so the rule at the
+ *  (c) the switcher label, in the band since #1215, has a rendered width and
+ *  text, (d) no two controls in the row overlap horizontally.
+ * They are about the composer box and the band only, not the sidebar, so the rule at the
  * top of this file (no sidebar width or position assertion) is not touched.
  */
 for (const [band, viewport] of Object.entries(VIEWPORTS)) {
@@ -160,7 +160,7 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
           .filter((c) => c.w > 0)
           .sort((p, q) => p.x - q.x),
       );
-    expect(controls.length).toBeGreaterThanOrEqual(4);
+    expect(controls.map((c) => c.id), 'attach and Send, and nothing else (#1215)').toHaveLength(2);
     for (let i = 0; i < controls.length; i++) {
       expect(controls[i].x + controls[i].w, `${controls[i].id} inside the box`).toBeLessThanOrEqual(boxRight + EPS);
       if (i > 0) {
@@ -172,12 +172,13 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
 }
 
 /**
- * #905b: the shrink rule is "only when the row does not fit". The row measures
- * its own content (ComposerRow's `data-compact`, set by `fitComposerRow`), so
- * the words stay spelled out whenever they fit and the order holds at any
- * width: label ellipsis, then "+ New session" to "+", then the crew chip, then
- * Send and Stop to the icon alone.
+ * #905b, #1215: the shrink rule is "only when it does not fit". The chat's band measures its own content
+ * (`data-compact`, set by `fitChatBand`), so the words stay spelled out whenever they fit and the order
+ * holds at any width: Crew and New session become icons (1), the session name shortens (2), the place's
+ * name shortens (3), then the place is its dot and the session name leads (4). The message box's row holds
+ * only attach and Send, and never shrinks.
  */
+const CHAT_BAND = '[data-testid="chat-band"]';
 async function openComposer(page: import('@playwright/test').Page, width: number) {
   await page.setViewportSize({ width, height: 900 });
   await setupHomeView(page, { projects: MOCK_PROJECTS });
@@ -197,70 +198,60 @@ async function textFits(page: import('@playwright/test').Page, selector: string)
 for (const width of [1000, 1400]) {
   test(`#905b words stay spelled out when they fit (${width}px)`, async ({ page }) => {
     await openComposer(page, width);
-    const newText = await textFits(page, '[data-testid="ss-new-line"] .ss-new-text');
+    const newText = await textFits(page, '[data-testid="ss-new-line"] .ss-word');
     expect(newText.clipped, '"New session" is not clipped away').toBe(false);
     expect(newText.rendered, '"New session" is fully visible').toBeGreaterThanOrEqual(newText.natural - 0.5);
     const sendText = await textFits(page, '.composer-row .send-btn .composer-btn-label');
     expect(sendText.clipped, 'Send word is not clipped away').toBe(false);
     expect(sendText.rendered, 'Send word is fully visible').toBeGreaterThanOrEqual(sendText.natural - 0.5);
-    await expect(page.locator('[data-testid="composer-row"]')).toHaveAttribute('data-compact', '0');
+    await expect(page.locator(CHAT_BAND)).toHaveAttribute('data-compact', '0');
   });
 }
 
-// 800px used to give the composer box about 284px. #905c removed the Sessions
-// drawer's 44px strip from Home, so the same window now gives the box more
-// room and nothing needs to shrink there. The box is set to the old width
-// directly, as the narrower-box test below does, so the compact state is still
-// checked.
-test('#905b in a 284px box (800px before #905c) "+ New session" is compact and Send is icon-only, names kept', async ({ page }) => {
+test('#905b in a 284px band New session is a plus with its name kept, the trigger keeps its floor, and Send keeps its word', async ({ page }) => {
   await openComposer(page, 800);
-  await page.locator('[data-testid="composer-box"]').evaluate((el) => { (el as HTMLElement).style.width = '284px'; });
-  await expect(page.locator('[data-testid="composer-row"]')).not.toHaveAttribute('data-compact', '0');
+  await setBandWidth(page, 284);
+  await expect(page.locator(CHAT_BAND)).not.toHaveAttribute('data-compact', '0');
   const newBtn = page.locator('[data-testid="ss-new-line"]');
-  const newBox = await newBtn.boundingBox();
-  const newText = await page.locator('[data-testid="ss-new-line"] .ss-new-text').boundingBox();
-  expect(newText!.width, '"New session" words are hidden').toBeLessThanOrEqual(1.5);
-  expect(newBox!.width, 'the "+" control is compact').toBeLessThanOrEqual(40);
-  expect(await newBtn.textContent()).toContain('New session'); // still in the page for screen readers
-
-  const sendBox = await page.locator('.composer-row .send-btn').boundingBox();
-  const sendWord = await page.locator('.composer-row .send-btn .composer-btn-label').boundingBox();
-  expect(sendWord!.width, 'Send word is hidden').toBeLessThanOrEqual(1.5);
-  expect(sendBox!.width, 'Send is icon-sized').toBeLessThanOrEqual(48);
+  expect((await newBtn.locator('.ss-word').boundingBox())!.width, '"New session" words are hidden').toBeLessThanOrEqual(1.5);
+  const control = await page.locator(CHAT_BAND).evaluate((el) => parseFloat(getComputedStyle(el).getPropertyValue('--desk-control-h')));
+  expect((await newBtn.boundingBox())!.width, 'the plus is square').toBeCloseTo(control, 0);
+  await expect(page.getByRole('button', { name: 'New session' })).toBeVisible(); // still named for screen readers
+  const sendText = await textFits(page, '.composer-row .send-btn .composer-btn-label');
+  expect(sendText.rendered, 'Send keeps its word').toBeGreaterThanOrEqual(sendText.natural - 0.5);
   await expect(page.getByRole('button', { name: 'Send message' })).toBeVisible();
-  await expect(page.getByRole('button', { name: /New session/ })).toBeVisible();
-
-  const label = await page.locator('[data-testid="ss-trigger"] .ss-name').boundingBox();
-  expect(label!.width, 'switcher label keeps its minimum').toBeGreaterThanOrEqual(3 * 7);
-  const trigger = await page.locator('[data-testid="ss-trigger"]').boundingBox();
-  expect(trigger!.width, 'trigger keeps its minimum').toBeGreaterThanOrEqual(80 - 0.5);
+  const trigger = (await page.locator('[data-testid="ss-trigger"]').boundingBox())!;
+  expect(trigger.width, 'the trigger keeps its floor').toBeGreaterThanOrEqual((await bandTokens(page)).sessionMinLast - 0.5);
 });
+
+/** Sets the band's own width (not the window's), to push its content past it. */
+async function setBandWidth(page: import('@playwright/test').Page, w: number | null) {
+  await page.locator(CHAT_BAND).evaluate((el, v) => { (el as HTMLElement).style.width = v === null ? '' : `${v}px`; }, w);
+}
+/** The band's floors and type size, as the page resolves them. */
+async function bandTokens(page: import('@playwright/test').Page) {
+  return page.locator(CHAT_BAND).evaluate((el) => {
+    const px = (n: string) => parseFloat(getComputedStyle(el).getPropertyValue(n));
+    return { sessionMin: px('--chat-band-session-min'), sessionMinLast: px('--chat-band-session-min-last'), placeMin: px('--chat-band-place-min'), name: px('--chat-band-name-size') };
+  });
+}
 
 /**
  * The fixture cannot open a named session, so a long label is set by replacing
  * the label span's text, which is what the app does when it opens a session
- * whose title is long. The box is then narrowed by styling the composer box
- * itself (not the window) to push the content past the row.
+ * whose title is long. The band is then narrowed by styling the band itself (not
+ * the window) to push the content past it.
  */
 async function setLongLabel(page: import('@playwright/test').Page) {
   await page.locator('[data-testid="ss-trigger"] .ss-name').evaluate((el) => {
     el.textContent = 'Week 50 planning with the whole crew and every follow-up from the review';
   });
 }
-async function rowFits(page: import('@playwright/test').Page) {
-  return page.locator('[data-testid="composer-row"]').evaluate((el) => {
-    const e = el as HTMLElement;
-    return { scroll: e.scrollWidth, client: e.clientWidth };
-  });
-}
-
 test('#905b a long label at 1400px is cut at its 32ch cap and the words stay', async ({ page }) => {
   await openComposer(page, 1400);
   await setLongLabel(page);
-  const row = page.locator('[data-testid="composer-row"]');
-  await expect(row).toHaveAttribute('data-compact', '0');
-  const fit = await rowFits(page);
-  expect(fit.scroll, 'row content fits its box').toBeLessThanOrEqual(fit.client + 0.5);
+  await expect(page.locator(CHAT_BAND)).toHaveAttribute('data-compact', '0');
+  expect((await collectOverlaps(page)).problems, 'the band fits').toEqual([]);
   const name = await textFits(page, '[data-testid="ss-trigger"] .ss-name');
   expect(name.natural, 'label is truncated (ellipsis)').toBeGreaterThan(name.rendered + 1);
   expect(name.rendered, 'label keeps its minimum').toBeGreaterThanOrEqual(3 * 7);
@@ -273,37 +264,24 @@ test('#905b a long label at 1400px is cut at its 32ch cap and the words stay', a
     return w;
   });
   expect(Math.abs(name.rendered - capPx), 'label is cut at the 32ch cap').toBeLessThanOrEqual(1);
-  const newText = await textFits(page, '[data-testid="ss-new-line"] .ss-new-text');
+  const newText = await textFits(page, '[data-testid="ss-new-line"] .ss-word');
   expect(newText.rendered, '"New session" still fully visible').toBeGreaterThanOrEqual(newText.natural - 0.5);
 });
 
-test('#905b a long label in a narrower box compacts "+ New session" first, then Send', async ({ page }) => {
+test('#905b a long label in a narrower band: New session is a plus before the name shortens, and Send is untouched', async ({ page }) => {
   await openComposer(page, 1000);
   await setLongLabel(page);
-  const row = page.locator('[data-testid="composer-row"]');
-  const levels: string[] = [];
-  for (const boxWidth of [400, 340, 300]) {
-    await page.locator('[data-testid="composer-box"]').evaluate((el, w) => { (el as HTMLElement).style.width = `${w}px`; }, boxWidth);
-    await expect.poll(async () => {
-      const f = await rowFits(page);
-      return f.scroll <= f.client + 0.5;
-    }, { message: `row fits at box ${boxWidth}px` }).toBe(true);
-    // What the user sees, not scrollWidth: Send is inside the box's right edge.
-    const sendRight = (await page.locator('.composer-row .send-btn').boundingBox())!;
-    const boxNow = (await page.locator('[data-testid="composer-box"]').boundingBox())!;
-    expect(sendRight.x + sendRight.width, `Send inside the box at ${boxWidth}px`).toBeLessThanOrEqual(boxNow.x + boxNow.width + 0.5);
-    levels.push((await row.getAttribute('data-compact')) ?? '');
+  const levels: number[] = [];
+  for (const width of [640, 420, 340, 300]) {
+    await setBandWidth(page, width);
+    await expect.poll(async () => (await collectOverlaps(page)).problems, { message: `the band fits at ${width}px` }).toEqual([]);
+    levels.push((await settledState(page, `settled at ${width}`)).level);
   }
-  // Never shallower as the box narrows, and the order is respected: "+ New
-  // session" compacts before Send loses its word.
-  const nums = levels.map(Number);
-  expect(nums[1]).toBeGreaterThanOrEqual(nums[0]);
-  expect(nums[2]).toBeGreaterThanOrEqual(nums[1]);
-  expect(nums[2], 'the narrowest box needed at least the first step').toBeGreaterThanOrEqual(1);
-  const sendWord = await page.locator('.composer-row .send-btn .composer-btn-label').boundingBox();
-  const newText = await page.locator('[data-testid="ss-new-line"] .ss-new-text').boundingBox();
-  if (nums[2] < 4) expect(sendWord!.width, 'Send keeps its word until the row needs the last step').toBeGreaterThan(1.5);
-  expect(newText!.width, '"New session" is the "+" by then').toBeLessThanOrEqual(1.5);
+  expect(levels[0], 'all in words at 640').toBe(0);
+  expect(levels[1], 'the name shortens once the buttons are icons').toBe(2);
+  for (let i = 1; i < levels.length; i++) expect(levels[i], `never shallower as the band narrows: ${levels}`).toBeGreaterThanOrEqual(levels[i - 1]);
+  const sendWord = await textFits(page, '.composer-row .send-btn .composer-btn-label');
+  expect(sendWord.rendered, 'Send keeps its word').toBeGreaterThanOrEqual(sendWord.natural - 0.5);
 });
 
 /**
@@ -429,12 +407,11 @@ test('#906 Escape closes the list first and the window second, in the real engin
 });
 
 /**
- * #1078 (part of #799): a job session open in the composer, in the real
- * engine. The old row measurement looked only at the row's children, so the
- * job tag and chevron could paint past the trigger's box onto the crew chip
- * while the row still "fit". These tests read real boxes: no two children of
- * the row overlap, and every inner part of the trigger lies inside the
- * trigger, at wide and narrow widths.
+ * #1078, #1215 (part of #799): a session open in the chat's band, in the real
+ * engine. The old measurement looked only at the row's children, so a part
+ * could paint past the trigger's box while the row still "fit". These tests
+ * read real boxes: no two items of the band overlap, and every inner part of
+ * the trigger lies inside the trigger, at wide and narrow widths.
  *
  * Seeding: the roster is answered with active agents (the fixture's carry no
  * `is_active`, which would lock the composer). The page's own store modules
@@ -448,7 +425,7 @@ const LONG_TITLE = 'Week 50 planning with the whole crew and every follow-up fro
 
 async function seedOpenSession(
   page: import('@playwright/test').Page,
-  opts: { title: string; origin: string; projectId?: string },
+  opts: { title: string; origin: string; projectId?: string; crew?: number; back?: boolean },
 ) {
   await page.evaluate(async (o) => {
     // The fixture's agents carry no `is_active`, so the app would lock the
@@ -464,10 +441,12 @@ async function seedOpenSession(
     const app = await load('/src/lib/stores/app.ts');
     const rec = await load('/src/lib/stores/openSessionRecord.ts');
     app.activeChatThreadId.set('seeded-session');
+    app.activeSessionOrigin.set(o.origin);
+    app.jobSessionBackTarget.set(o.back ? 'the-session-before' : null);
     rec.openSessionRecord.set({
       id: 'seeded-session', project_id: o.projectId ?? 'workspace', title: o.title, origin: o.origin,
-      agent_id: 'agent-0', crew_agent_ids: null, created_at: '2026-12-01T10:00:00Z', last_active_at: '2026-12-01T10:00:00Z',
-      hidden_at: null, is_active: true,
+      agent_id: 'agent-0', crew_agent_ids: o.crew ? JSON.stringify(Array.from({ length: o.crew }, (_, i) => `agent-${i + 1}`)) : null,
+      created_at: '2026-12-01T10:00:00Z', last_active_at: '2026-12-01T10:00:00Z', hidden_at: null, is_active: true,
     });
   }, opts);
   await expect(page.locator('[data-testid="ss-trigger"]')).toContainText(opts.title);
@@ -485,15 +464,9 @@ async function openOrdinarySession(page: import('@playwright/test').Page, width:
   await expect(page.locator('[data-testid="ss-job-cue"]')).toHaveCount(0);
 }
 
-async function setBoxWidth(page: import('@playwright/test').Page, w: number | null) {
-  await page.locator('[data-testid="composer-box"]').evaluate((el, v) => {
-    (el as HTMLElement).style.width = v === null ? '' : `${v}px`;
-  }, w);
-}
-
-/** Overlaps among the row's children and the trigger's inner parts, from real boxes. */
+/** Overlaps among the band's items and the trigger's inner parts, from real boxes. */
 async function collectOverlaps(page: import('@playwright/test').Page) {
-  return page.locator('[data-testid="composer-row"]').evaluate((row) => {
+  return page.locator(CHAT_BAND).evaluate((row) => {
     const EPS = 0.5;
     const items: { id: string; el: Element }[] = [];
     const walk = (parent: Element) => {
@@ -512,8 +485,9 @@ async function collectOverlaps(page: import('@playwright/test').Page) {
       .map((i) => ({ id: i.id, r: i.el.getBoundingClientRect() }))
       .sort((a, b) => a.r.left - b.r.left);
     const rowBox = row.getBoundingClientRect();
+    if (sorted[0].r.left < rowBox.left - EPS) problems.push(`${sorted[0].id} past the band's left edge`);
     for (let i = 0; i < sorted.length; i++) {
-      if (sorted[i].r.right > rowBox.right + EPS) problems.push(`${sorted[i].id} past the row's right edge by ${(sorted[i].r.right - rowBox.right).toFixed(1)}`);
+      if (sorted[i].r.right > rowBox.right + EPS) problems.push(`${sorted[i].id} past the band's right edge by ${(sorted[i].r.right - rowBox.right).toFixed(1)}`);
       if (i > 0 && sorted[i - 1].r.right > sorted[i].r.left + EPS) {
         problems.push(`${sorted[i - 1].id} overlaps ${sorted[i].id} by ${(sorted[i - 1].r.right - sorted[i].r.left).toFixed(1)}`);
       }
@@ -521,7 +495,7 @@ async function collectOverlaps(page: import('@playwright/test').Page) {
     const trigger = row.querySelector('[data-testid="ss-trigger"]')!;
     const tb = trigger.getBoundingClientRect();
     const parts: Record<string, number> = {};
-    for (const part of Array.from(trigger.querySelectorAll('.ss-ring, .ss-name, .ss-group, .ss-job-cue, .ss-chev'))) {
+    for (const part of Array.from(trigger.querySelectorAll('.ss-name, .ss-chev'))) {
       const st = getComputedStyle(part);
       const pr = part.getBoundingClientRect();
       if (st.display === 'none' || (pr.width <= 0 && pr.height <= 0)) continue;
@@ -535,9 +509,9 @@ async function collectOverlaps(page: import('@playwright/test').Page) {
   });
 }
 
-/** What the user can see in the row right now. */
+/** What the user can see in the band right now. */
 async function visibleState(page: import('@playwright/test').Page) {
-  return page.locator('[data-testid="composer-row"]').evaluate((row) => {
+  return page.locator(CHAT_BAND).evaluate((row) => {
     const shown = (sel: string) => {
       const el = row.querySelector(sel) as HTMLElement | null;
       if (!el) return false;
@@ -545,21 +519,31 @@ async function visibleState(page: import('@playwright/test').Page) {
       return getComputedStyle(el).display !== 'none' && r.width > 1.5 && r.height > 1.5;
     };
     const name = row.querySelector('[data-testid="ss-trigger"] .ss-name') as HTMLElement;
+    const place = row.querySelector('[data-testid="chat-band-place"]') as HTMLElement | null;
+    const trigger = row.querySelector('[data-testid="ss-trigger"]') as HTMLElement;
+    const px = (n: number) => Math.round(n * 10) / 10;
     return {
       level: Number((row as HTMLElement).dataset.compact),
-      group: shown('.ss-group'),
-      tag: shown('.ss-job-cue'),
-      ring: shown('.ss-ring'),
-      newWords: shown('[data-testid="ss-new-line"] .ss-new-text'),
-      crewWords: shown('.ss-crew-label'),
-      sendWord: shown('.send-btn .composer-btn-label'),
+      dot: shown('[data-testid="chat-band-dot"]'),
+      place: shown('[data-testid="chat-band-place"]'),
+      placeCut: !!place && place.scrollWidth > place.clientWidth + 1,
+      placeWidth: place ? px(place.getBoundingClientRect().width) : 0,
+      tag: shown('[data-testid="ss-job-cue"]'),
+      back: shown('[data-testid="chat-band-back"]'),
+      newButton: shown('[data-testid="ss-new-line"]'),
+      newWords: shown('[data-testid="ss-new-line"] .ss-word'),
+      crewButton: shown('[data-testid="ss-crew-btn"]') || shown('[data-testid="ss-crew-add-btn"]'),
+      crewWords: shown('.ss-crew .ss-word'),
+      crewCount: row.querySelector('.ss-crew-count')?.textContent ?? null,
       nameTruncated: name.scrollWidth > name.clientWidth + 1,
-      nameWidth: Math.round(name.getBoundingClientRect().width * 10) / 10,
+      nameWidth: px(name.getBoundingClientRect().width),
+      nameSize: parseFloat(getComputedStyle(name).fontSize),
+      triggerWidth: px(trigger.getBoundingClientRect().width),
     };
   });
 }
 
-/** The visible state once two reads in a row agree (the row has re-measured). */
+/** The visible state once two reads in a row agree (the band has re-measured). */
 async function settledState(page: import('@playwright/test').Page, message: string) {
   let prev = '';
   let cur = '';
@@ -567,7 +551,7 @@ async function settledState(page: import('@playwright/test').Page, message: stri
   return JSON.parse(cur) as Awaited<ReturnType<typeof visibleState>>;
 }
 
-test('#1078 a job session open: no two controls overlap and the tag stays inside the trigger (800 to 1400 wide, box narrowed to 284)', async ({ page }) => {
+test('#1078 a job session open: no two controls overlap and the name stays inside the trigger (800 to 1400 wide, band narrowed to 256)', async ({ page }) => {
   await openJobSession(page, 1400);
   await expect(page.locator('[data-testid="ss-job-cue"]'), 'the job tag is visible at the wide width').toBeVisible();
   const report: string[] = [];
@@ -575,63 +559,64 @@ test('#1078 a job session open: no two controls overlap and the tag stays inside
     let last = await collectOverlaps(page);
     await expect.poll(async () => { last = await collectOverlaps(page); return last.problems; }, { message: label }).toEqual([]);
     report.push(`${label}: level ${last.level}, ${last.count} items, parts ${JSON.stringify(last.parts)}`);
-    expect(last.count, 'the row has its controls').toBeGreaterThanOrEqual(4);
+    expect(last.count, 'the band has its items: the dot, the picker, the tag, and Crew').toBe(4);
   };
   for (const width of [1400, 1000, 800]) {
     await page.setViewportSize({ width, height: 900 });
     await check(`window ${width}`);
   }
   await page.setViewportSize({ width: 1400, height: 900 });
-  for (const box of [400, 340, 300, 284]) {
-    await setBoxWidth(page, box);
-    await check(`box ${box}`);
+  for (const band of [400, 340, 300, 256]) {
+    await setBandWidth(page, band);
+    await check(`band ${band}`);
   }
   console.log(report.join('\n'));
 });
 
-test('#1078 at 1400 with a job session open nothing is dropped: level 0, the group shows, the words stay', async ({ page }) => {
+test('#1078 at 1400 with a job session open nothing is dropped: level 0, the dot, the tag, and the words', async ({ page }) => {
   await openJobSession(page, 1400);
-  await expect(page.locator('[data-testid="composer-row"]')).toHaveAttribute('data-compact', '0');
+  await expect(page.locator(CHAT_BAND)).toHaveAttribute('data-compact', '0');
   const v = await visibleState(page);
-  expect(v.group, 'the group shows').toBe(true);
+  expect(v.dot, 'the dot shows').toBe(true);
+  expect(v.place, 'a job visit shows the place as its dot only (#1215)').toBe(false);
   expect(v.tag, 'the job tag shows').toBe(true);
-  expect(v.newWords, '"New session" keeps its words').toBe(true);
-  expect(v.sendWord, 'Send keeps its word').toBe(true);
-  const trigger = page.locator('[data-testid="ss-trigger"]');
-  await expect(trigger).toHaveAttribute('title', `${JOB_TITLE} \u00b7 Home`);
-  await expect(trigger).toHaveAttribute('aria-label', `Switch session. Open: ${JOB_TITLE} \u00b7 Home. Job session`);
+  expect(v.crewWords, 'Crew keeps its word').toBe(true);
+  expect(v.newButton, 'no New session on a job visit (#1215)').toBe(false);
+  await expect(page.locator('[data-testid="ss-trigger"]')).toHaveAttribute('aria-label', `Switch session. Open: ${JOB_TITLE} \u00b7 Home. Job session`);
 });
 
-test('#1078 stepping the box down: the group goes first, the name truncates only at the last level, the name leads', async ({ page }) => {
-  await openJobSession(page, 1400);
+test('#1078 stepping the band down: icons first, then the session name, then the place name, then the dot with the name leading', async ({ page }) => {
+  await openComposer(page, 1400);
+  await seedOpenSession(page, { title: LONG_TITLE, origin: 'user', projectId: 'proj_1' });
+  const t = await bandTokens(page);
   const seen: Awaited<ReturnType<typeof visibleState>>[] = [];
-  for (let box = 760; box >= 284; box -= 8) {
-    await setBoxWidth(page, box);
-    const v = await settledState(page, `settled at ${box}`);
+  for (let band = 740; band >= 256; band -= 12) {
+    await setBandWidth(page, band);
+    const v = await settledState(page, `settled at ${band}`);
+    const note = `band ${band}: ${JSON.stringify(v)}`;
     seen.push(v);
-    if (!v.newWords) expect(v.group, `the group is gone before "New session" loses its words (box ${box})`).toBe(false);
-    if (!v.sendWord) expect(v.newWords, `"New session" is the plus before Send is icon-only (box ${box})`).toBe(false);
-    if (!v.tag) expect(v.sendWord, `Send is icon-only before the tag hides (box ${box})`).toBe(false);
-    if (v.nameTruncated) expect(v.level, `a short name truncates only at level 7 (box ${box})`).toBe(7);
+    expect(v.dot, `the dot always shows: ${note}`).toBe(true);
+    expect(v.newWords, `the buttons keep or lose their words together: ${note}`).toBe(v.crewWords);
+    if (v.level >= 1) expect(v.newWords, `icons come first: ${note}`).toBe(false);
+    if (v.placeCut) expect(v.level, `the place name shortens only at step 3: ${note}`).toBe(3);
+    if (!v.place) expect(v.level, `the place is its dot only at the last step: ${note}`).toBe(4);
+    expect(v.nameSize === t.name, `the session name leads in the place's size only at the last step: ${note}`).toBe(v.level === 4);
+    if (v.level < 4) expect(v.triggerWidth, `the session name keeps its floor: ${note}`).toBeGreaterThanOrEqual(t.sessionMin - 0.5);
+    if (v.place) expect(v.placeWidth, `the place name keeps its floor: ${note}`).toBeGreaterThanOrEqual(t.placeMin - 0.5);
   }
-  const firstGroupGone = seen.findIndex((v) => !v.group);
-  expect(firstGroupGone, 'the group drops at some width').toBeGreaterThan(0);
-  expect(seen[firstGroupGone].newWords, 'at the first step without the group, "New session" still has its words').toBe(true);
-  expect(seen[firstGroupGone].level).toBe(1);
   const levels = seen.map((v) => v.level);
-  for (let i = 1; i < levels.length; i++) expect(levels[i], 'never shallower as the box narrows').toBeGreaterThanOrEqual(levels[i - 1]);
-  console.log('levels by box step: ' + levels.join(''));
+  expect([...new Set(levels)], `every step is used, in order: ${levels.join('')}`).toEqual([0, 1, 2, 3, 4]);
+  console.log('levels by band step: ' + levels.join(''));
 });
 
-test('#1078 a title past the 32ch cap truncates at the cap and costs only the group; the other controls keep their words', async ({ page }) => {
+test('#1078 a title past the 32ch cap truncates at the cap and costs nothing else', async ({ page }) => {
   await openOrdinarySession(page, 1400, LONG_TITLE);
   const v = await settledState(page, 'settled at 1400');
   expect(v.nameTruncated, 'the long title is cut by an ellipsis').toBe(true);
-  expect(v.level, 'only the group gave way').toBe(1);
-  expect(v.group).toBe(false);
+  expect(v.level, 'nothing gave way').toBe(0);
+  expect(v.place, 'the place keeps its name').toBe(true);
   expect(v.newWords, '"New session" keeps its words').toBe(true);
-  expect(v.sendWord, 'Send keeps its word').toBe(true);
-  expect(v.crewWords, '"+ Crew" keeps its word').toBe(true);
+  expect(v.crewWords, 'Crew keeps its word').toBe(true);
   const capPx = await page.locator('[data-testid="ss-trigger"] .ss-name').evaluate((el) => {
     const probe = el.cloneNode(false) as HTMLElement;
     probe.textContent = '';
@@ -936,7 +921,7 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
  * gear is there on both sides of each header tier edge; a long name is cut
  * with an ellipsis; the card menu and the move list stay inside the window at
  * every corner. The Desk is narrowed by CSS on the board's own box, as
- * `setBoxWidth` does for the chat box.
+ * `setBandWidth` does for the chat's band.
  */
 const GEAR_LONG_NAME = 'Quarterly planning and launch review for the whole team'.padEnd(60, 'x');
 const MENU_OTHER_FOLDERS = Array.from({ length: 40 }, (_, i) => `Other folder ${String(i).padStart(2, '0')}`);
@@ -3577,28 +3562,26 @@ test('#925 the minimum widths are the real boxes\' needs: --desk-min-width is at
   expect(t.deskMin, '--desk-min-width is at least the Desk\'s need (the note)').toBeGreaterThanOrEqual(note.need! - EPS925);
 });
 
-test('#925 the minimum widths are the real boxes\' needs: --chat-min-width is at least what the composer row measures at its last compaction level', async ({ page }) => {
-  // The chat: the composer row at its last compaction level, with a long session name (cut to its floor).
+test('#925 the minimum widths are the real boxes\' needs: --chat-min-width is at least what the band and the composer row measure, with an agent, crew, and a job session open (#1202)', async ({ page }) => {
+  // #1202: this test once measured a chat with no agent, so the Crew button was never drawn. The widest
+  // case is a job visit: Back, the dot, a long name at its floor, the tag, and Crew with its number.
   await openDeskNote(page, { width: 1400, height: 900 }, { chatWidth: 420 });
-  await setLongLabel(page);
+  await seedOpenSession(page, { title: LONG_TITLE, origin: 'schedule', projectId: BOARD_PROJECT_ID, crew: 3, back: true });
+  await expect(page.locator('[data-testid="ss-crew-btn"]')).toBeVisible();
   const t = await tokens925(page);
+  const floor = (await bandTokens(page)).sessionMinLast;
   const chatEl = page.locator('.app > .chat-panel');
-  const chat = await narrowestWidth(500, Math.floor(t.chatMin), async (w) => {
+  const chat = await narrowestWidth(500, Math.floor(t.chatMin) - 40, async (w) => {
     await chatEl.evaluate((el, w) => { (el as HTMLElement).style.setProperty('width', `${w}px`, 'important'); }, w);
     await frames2(page);
-    const p = await composerProblems(page);
+    const v = await visibleState(page);
+    const p = [...(await composerProblems(page)), ...(await collectOverlaps(page)).problems, ...(v.triggerWidth < floor - EPS925 ? [`the name is under its floor (${v.triggerWidth})`] : [])];
     return { problems: p, width: p.length ? w : (await chatEl.boundingBox())!.width };
   });
-  // The level at the narrowest passing width, the one the need is read at.
-  if (chat.need !== null) {
-    await chatEl.evaluate((el, w) => { (el as HTMLElement).style.setProperty('width', `${w}px`, 'important'); }, chat.need);
-    await frames2(page);
-  }
-  const level = await page.locator('[data-testid="composer-row"]').getAttribute('data-compact');
   await chatEl.evaluate((el) => { (el as HTMLElement).style.removeProperty('width'); });
-  console.log(`#925 measured: chat ${chat.need} (composer level ${level}; first problem below it: ${chat.firstProblem.join('; ')}); token chat ${t.chatMin}`);
-  expect(chat.need, 'the composer fits at some chat width').not.toBeNull();
-  expect(t.chatMin, '--chat-min-width is at least the composer\'s need').toBeGreaterThanOrEqual(chat.need! - EPS925);
+  console.log(`#925 measured: chat ${chat.need} (first problem below it: ${chat.firstProblem.join('; ')}); token chat ${t.chatMin}`);
+  expect(chat.need, 'the chat fits at some width').not.toBeNull();
+  expect(t.chatMin, '--chat-min-width is at least the chat\'s need').toBeGreaterThanOrEqual(chat.need! - EPS925);
 });
 
 test('#925 the minimum widths are the real boxes\' needs: --desk-min-width is at least what the board\'s band and folder tab row measure', async ({ page }) => {
@@ -5232,8 +5215,8 @@ test('#925 B15 a routed checklist row opened from Home: the row is in view and n
 
 /**
  * #1162 (part of #799): the session list shows at every chat width. The panel's group wrappers once
- * shared the class `ss-group` with the trigger's "· Home" label, which the row hides from compaction
- * level 1, so a narrow chat showed SESSIONS and the search box and no list. Real engine; the chat
+ * shared a class with the closed line's label, which the row hid when it was narrow, so a narrow chat
+ * showed SESSIONS and the search box and no list. The closed line is in the chat's band since #1215. Real engine; the chat
  * width comes from `pane-chat-width` (as `openDeskNote` sets it), the tokens are read from the page,
  * and every box and level is in the message.
  */
@@ -5287,7 +5270,7 @@ async function sessionListState1162(page: Pg) {
     const hb = head?.getBoundingClientRect();
     const hit = hb ? document.elementFromPoint(hb.left + hb.width / 2, hb.top + hb.height / 2) : null;
     return {
-      level: (document.querySelector('[data-testid="composer-row"]') as HTMLElement).dataset.compact ?? null,
+      level: (document.querySelector('[data-testid="chat-band"]') as HTMLElement).dataset.compact ?? null,
       groupDisplay: group ? getComputedStyle(group).display : null,
       panel: r(panel), scroll: r(panel.querySelector('.ss-scroll')), head: r(head), row: r(panel.querySelector('.ss-row')),
       headHit: !!head && !!hit && (hit === head || head.contains(hit)),
@@ -5324,7 +5307,6 @@ async function expectSessionListShown1162(page: Pg, label: string) {
 }
 
 for (const side of SIDES) {
-  // `--chat-default-width` is 420 on this tree, so the scope's 420 and the default are one width.
   for (const chat of ['min', 'default'] as const) {
     test(`#1162 the session list shows with a long session name at chat ${chat} (chat ${side})`, async ({ page }) => {
       const o = await openSessionList1162(page, { win: { width: 1440, height: 900 }, chat, side, title: LONG_TITLE });
@@ -5341,7 +5323,7 @@ for (const side of SIDES) {
 test('#1162 control: the session list shows at level 0 (a short name, the chat at its maximum)', async ({ page }) => {
   const o = await openSessionList1162(page, { win: { width: 1440, height: 900 }, chat: 'max', side: 'left', title: 'Plan' });
   const s = await expectSessionListShown1162(page, `chat ${o.chatWidth}, short name`);
-  expect(s.level, 'the control row is at level 0').toBe('0');
+  expect(s.level, 'the control band is at level 0').toBe('0');
 });
 
 /**
@@ -6049,14 +6031,14 @@ const chipNote = (noteId: string, extra: Record<string, unknown> = {}) => ({
   note_id: noteId, project_id: BOARD_PROJECT_ID, project_name: 'Website Redesign', note_title: 'Saved title', ...extra,
 });
 
-async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { chatWidth?: number; home?: boolean; content?: string } = {}) {
+async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { chatWidth?: number; home?: boolean; content?: string; brief?: boolean } = {}) {
   if (opts.chatWidth !== undefined) {
     await page.addInitScript((w) => localStorage.setItem('pane-chat-width', String(w)), opts.chatWidth);
   }
   await page.clock.setFixedTime(new Date(`${DUE_DATE}T12:00:00`));
   await openScrollBoard(page, 1440, 900);
   await setChatSide(page, side);
-  await page.evaluate(async ({ replies, session, longTitle, home, content }) => {
+  await page.evaluate(async ({ replies, session, longTitle, home, content, brief }) => {
     const w = window as any;
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
     const app = await load('/src/lib/stores/app.ts');
@@ -6067,8 +6049,9 @@ async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { 
       id: r.id, thread_id: session, role: 'assistant', content, created_at: `2026-12-12T10:${String(i).padStart(2, '0')}:00Z`,
       tool_calls: JSON.stringify([{ id: `call_${r.id}`, name: 'show_view', params: {}, opened: r.opened }]),
     }));
+    const briefRow = { id: 'brief', thread_id: session, role: 'user', content: 'Pull the numbers', created_at: '2026-12-12T09:00:00Z', job_id: 'job_brief', synthetic: true };
     w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
-      if (cmd === 'load_chat_messages') return [...messages].reverse();
+      if (cmd === 'load_chat_messages') return [...(brief ? [briefRow] : []), ...messages].reverse();
       // The fixture's agents carry no `is_active`; an active one keeps the composer unlocked.
       if (cmd === 'get_agents') return ((await inner(cmd, args)) as any[]).map((x) => ({ ...x, is_active: true }));
       if (cmd === 'list_categories') return [{ category: 'Work', color: '#3366cc' }];
@@ -6087,7 +6070,7 @@ async function openChips(page: Pg, side: Side925, replies: ChipReply[], opts: { 
       created_at: '2026-12-01T10:00:00Z', last_active_at: '2026-12-01T10:00:00Z', hidden_at: null, is_active: true,
     });
     app.chatSidebarOpen.set(true);
-  }, { replies, session: CHIP_SESSION, longTitle: CHIP_LONG_TITLE, home: !!opts.home, content: opts.content ?? 'Here it is.' });
+  }, { replies, session: CHIP_SESSION, longTitle: CHIP_LONG_TITLE, home: !!opts.home, content: opts.content ?? 'Here it is.', brief: !!opts.brief });
   await expect(page.locator('button.history-chip')).toHaveCount(replies.length);
   if (!opts.home) await settleDeskMotion(page);
 }
@@ -7153,3 +7136,148 @@ for (const side of SIDES) {
     await check('folded');
   });
 }
+
+/**
+ * #1215, #1202 (part of #799): the chat's band. Real engine, both sides where the side matters.
+ */
+const PM_1215 = 'Pane Marketing';
+type Band1215 = { chat: number; side?: Side925; title?: string; job?: boolean; crew?: number; projectName?: string; win?: { width: number; height: number } };
+
+/** A project's session (or a job's, with somewhere to go back to) in the chat at `chat` wide, a note of the project on the Desk. */
+async function openBand1215(page: Pg, o: Band1215) {
+  await openDeskNote(page, o.win ?? { width: 1440, height: 900 }, { chatWidth: o.chat, projectName: o.projectName ?? PM_1215 });
+  await setChatSide(page, o.side ?? 'left');
+  await settleDeskMotion(page);
+  await seedOpenSession(page, { title: o.title ?? 'Launch plan', origin: o.job ? 'schedule' : 'user', projectId: BOARD_PROJECT_ID, crew: o.crew, back: o.job });
+  await frames2(page);
+  return settledState(page, 'the band has settled');
+}
+
+for (const side of SIDES) {
+  test(`#1202 at 280, with an agent and three crew, attach and Send are inside the box with their words (chat ${side})`, async ({ page }) => {
+    await openDeskNote(page, { width: 1440, height: 900 }, { chatWidth: 280 });
+    await setChatSide(page, side);
+    await seedOpenSession(page, { title: 'Launch plan', origin: 'user', projectId: BOARD_PROJECT_ID, crew: 3 });
+    await expect(page.locator('[data-testid="ss-crew-btn"]'), 'the crew is drawn').toBeVisible();
+    await frames2(page);
+    expect((await shell925(page)).chat!.width, 'the chat is at its narrowest').toBeCloseTo(280, 0);
+    expect(await composerProblems(page)).toEqual([]);
+    const box = (await page.locator('[data-testid="composer-box"]').boundingBox())!;
+    for (const sel of ['[data-testid="attach-file-picker-btn"]', '.composer-row .send-btn']) {
+      expect(inside((await page.locator(sel).boundingBox())!, box), `${sel} is inside the box`).toBe(true);
+    }
+    const word = await textFits(page, '.composer-row .send-btn .composer-btn-label');
+    expect(word.clipped, 'Send shows its word').toBe(false);
+    expect(word.rendered).toBeGreaterThanOrEqual(word.natural - EPS925);
+  });
+
+  test(`#1215 the chat band and the Desk band share one top edge and one grey line (chat ${side})`, async ({ page }) => {
+    await openBand1215(page, { chat: 500, side });
+    const b = await page.evaluate(() => {
+      const chat = document.querySelector('[data-testid="chat-band"]') as HTMLElement;
+      const frame = document.querySelector('[data-testid="desk-frame"]') as HTMLElement;
+      const desk = document.querySelector('[data-testid="desk-band"]') as HTMLElement;
+      const [c, f, d] = [chat, frame, desk].map((e) => getComputedStyle(e));
+      const name = (sel: string) => { const s = getComputedStyle(document.querySelector(sel)!); return `${s.fontSize} ${s.fontWeight} ${s.color}`; };
+      const middle = (sel: string) => { const r = document.querySelector(sel)!.getBoundingClientRect(); return r.top + r.height / 2; };
+      return {
+        chatTop: chat.getBoundingClientRect().top, deskTop: frame.getBoundingClientRect().top,
+        chatLine: chat.getBoundingClientRect().bottom, deskLine: desk.getBoundingClientRect().bottom,
+        chatLook: [c.backgroundColor, c.borderTopColor, c.borderTopWidth, c.borderTopLeftRadius, c.borderTopRightRadius, c.borderBottomColor, c.borderBottomWidth],
+        deskLook: [f.backgroundColor, f.borderTopColor, f.borderTopWidth, f.borderTopLeftRadius, f.borderTopRightRadius, d.borderBottomColor, d.borderBottomWidth],
+        chatName: name('[data-testid="chat-band-place"]'), deskName: name('[data-testid="desk-band-name"]'),
+        middles: [middle('[data-testid="chat-band-place"]'), middle('[data-testid="desk-band-name"]')],
+      };
+    });
+    const note = JSON.stringify(b);
+    expect(Math.abs(b.chatTop - b.deskTop), `one top edge: ${note}`).toBeLessThanOrEqual(EPS925);
+    expect(Math.abs(b.chatLine - b.deskLine), `one grey line: ${note}`).toBeLessThanOrEqual(EPS925);
+    expect(b.chatLook, 'the same ground, teal edge, corners, and grey line').toEqual(b.deskLook);
+    expect(b.chatName, 'the place reads as the Desk\'s project name does').toBe(b.deskName);
+    expect(Math.abs(b.middles[0] - b.middles[1]), `the two names are level: ${note}`).toBeLessThanOrEqual(EPS925);
+  });
+
+  test(`#1215 the picker and the crew box open under the band, inside the window, at 900 by 600 (chat ${side})`, async ({ page }) => {
+    for (const chat of [280, 420]) {
+      await openBand1215(page, { chat, side, crew: 3, win: { width: 900, height: 600 } });
+      const band = (await page.locator(CHAT_BAND).boundingBox())!;
+      const check = async (sel: string, what: string) => {
+        const box = page.locator(sel);
+        await expect(box).toBeVisible();
+        const f = await popupFit(box);
+        const note = `${what} at chat ${chat}: ${JSON.stringify(f)}, band ${JSON.stringify(band)}`;
+        expect(f.inside, `inside the window: ${note}`).toBe(true);
+        expect(f.corners, `on top at its four corners: ${note}`).toEqual([true, true, true, true]);
+        expect(f.box[1], `under the band: ${note}`).toBeGreaterThanOrEqual(Math.floor(band.y + band.height));
+        expect(f.box[1], `and right under it: ${note}`).toBeLessThanOrEqual(band.y + band.height + 12);
+      };
+      await page.locator('[data-testid="ss-trigger"]').click();
+      await check('[data-testid="ss-panel"]', 'the picker');
+      await page.keyboard.press('Escape');
+      await expect(page.locator('[data-testid="ss-panel"]')).toHaveCount(0);
+      await page.locator('[data-testid="ss-crew-btn"]').click();
+      await check('.ecp-pop', 'the crew box');
+    }
+  });
+}
+
+test('#1215 no border on the chat\'s sides or bottom', async ({ page }) => {
+  await openBand1215(page, { chat: 500 });
+  const borders = await page.evaluate(() => ['.app > .chat-panel', '.chat-sidebar', '.chat-sidebar > .chat-panel', '[data-testid="chat-band"]', '.messages-area', '.input-area'].map((sel) => {
+    const s = getComputedStyle(document.querySelector(sel)!);
+    return `${sel} ${s.borderTopWidth} ${s.borderRightWidth} ${s.borderBottomWidth} ${s.borderLeftWidth} ${s.outlineStyle} ${s.boxShadow}`;
+  }));
+  expect(borders).toEqual([
+    '.app > .chat-panel 0px 0px 0px 0px none none', '.chat-sidebar 0px 0px 0px 0px none none', '.chat-sidebar > .chat-panel 0px 0px 0px 0px none none',
+    '[data-testid="chat-band"] 1px 0px 1px 0px none none', '.messages-area 0px 0px 0px 0px none none', '.input-area 0px 0px 0px 0px none none',
+  ]);
+});
+
+const LONG_PROJECT_1215 = 'Website redesign and everything that comes after the launch';
+for (const chat of [280, 500, 620]) {
+  test(`#1215 the band at ${chat}: what shows, nothing cut or overlapped, a long name, a job visit`, async ({ page }) => {
+    let v = await openBand1215(page, { chat });
+    const nameSize = (await bandTokens(page)).name;
+    const fits = async (what: string) => expect((await collectOverlaps(page)).problems, `${what}: ${JSON.stringify(v)}`).toEqual([]);
+    await fits('a normal session');
+    expect([v.dot, v.crewButton, v.newButton, v.tag, v.back], 'the dot, Crew, and New session; no tag and no Back').toEqual([true, true, true, false, false]);
+    expect(v.place, 'the place is its dot at the narrowest chat, its name otherwise').toBe(chat > 280);
+    expect(v.nameSize === nameSize, 'the session name leads at the narrowest').toBe(chat === 280);
+    expect([v.crewWords, v.newWords], 'words only on the wider chat').toEqual([chat === 620, chat === 620]);
+    if (chat > 280) expect([v.placeCut, v.nameTruncated], 'neither name is cut').toEqual([false, false]);
+
+    await seedOpenSession(page, { title: LONG_TITLE, origin: 'user', projectId: BOARD_PROJECT_ID, crew: 3 });
+    v = await settledState(page, 'a long session name');
+    await fits('a long session name with crew');
+    expect(v.nameTruncated, 'it ends in an ellipsis').toBe(true);
+
+    await seedOpenSession(page, { title: 'Weekly funnel report', origin: 'schedule', projectId: BOARD_PROJECT_ID, crew: 3, back: true });
+    v = await settledState(page, 'a job visit');
+    await fits('a job visit');
+    expect([v.back, v.dot, v.place, v.tag, v.crewButton, v.newButton], 'Back, the dot alone, the tag, Crew, and no New session').toEqual([true, true, false, true, true, false]);
+    expect(v.nameSize, 'the job\'s name leads').toBe(nameSize);
+    if (chat > 280) expect(v.nameTruncated, 'and is whole').toBe(false);
+  });
+}
+
+test('#1215 a long project name and a long session name share the 500 band, each at or over its floor', async ({ page }) => {
+  const v = await openBand1215(page, { chat: 500, title: LONG_TITLE, projectName: LONG_PROJECT_1215, crew: 3 });
+  const t = await bandTokens(page);
+  expect((await collectOverlaps(page)).problems).toEqual([]);
+  expect([v.level, v.placeCut, v.nameTruncated], JSON.stringify(v)).toEqual([3, true, true]);
+  expect(v.placeWidth).toBeGreaterThanOrEqual(t.placeMin - EPS925);
+  expect(v.triggerWidth).toBeGreaterThanOrEqual(t.sessionMin - EPS925);
+});
+
+test('#1215 the chat\'s side room: the messages, the brief line, and the message box share one left edge, about 30 at 500 and 16 at 280', async ({ page }) => {
+  await openChips(page, 'left', [{ id: 'r1', opened: { view: 'note_editor', ...chipNote('card_1') } }], { chatWidth: 500, brief: true });
+  await expect(page.locator('.job-brief')).toBeVisible();
+  const read = () => page.evaluate(() => {
+    const chat = document.querySelector('.app > .chat-panel')!.getBoundingClientRect();
+    return ['.message', '.job-brief', '[data-testid="composer-box"]'].map((sel) => document.querySelector(sel)!.getBoundingClientRect().left - chat.left);
+  });
+  expect((await read()).map(Math.round)).toEqual([30, 30, 30]);
+  await page.locator('.app > .chat-panel').evaluate((el) => (el as HTMLElement).style.setProperty('width', '280px', 'important'));
+  await frames2(page);
+  for (const left of await read()) expect(Math.abs(left - 16), `${left}`).toBeLessThanOrEqual(1);
+});
