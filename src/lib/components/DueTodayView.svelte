@@ -3,12 +3,12 @@
    * DueTodayView.svelte: #923 (Part of #799), spec `docs/spec/home-views.md` §42.6.
    *
    * The Desk page the agent opens for "What is due today?". It lists every task and every
-   * task-list item due on one day, from every project, and lets you tick them. The frame
-   * draws no band above it (#1201): the heading and the day are in the page. On an empty day the
-   * summary line says "Nothing is due", once.
+   * task-list item due on one day, from every project, and lets you tick them. The title is in
+   * the Desk's header band (#1203), which the page hands it through `deskActions`; the day and the
+   * summary are in the page. On an empty day the summary line says "Nothing is due", once.
    *
    * The page is one column (`DeskPage`, #1221): it starts at the top and grows with the Desk up to
-   * the limit, and the frame's body scrolls. The heading says "Due today" only when the day is
+   * the limit, and the frame's body scrolls. The title says "Due today" only when the day is
    * today (`dueTitle`); the clock is read when the day changes and at each read, never by a timer.
    *
    * It reads the day from `$canvasState.context.date` (YYYY-MM-DD, set by the agent's action;
@@ -35,6 +35,7 @@
   import { requestSubtaskHighlight, clearSubtaskHighlight } from '$lib/stores/pendingSubtaskHighlight';
   import { ENTITY_NOTE, ENTITY_PROJECT, ENTITY_CATEGORY, REASON_EDITED, subscribeDataChanged } from '$lib/refreshEvent';
   import { titleWhenCut } from '$lib/utils/titleWhenCut';
+  import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import DeskPage from './DeskPage.svelte';
   import {
     groupDueRows,
@@ -50,6 +51,14 @@
   // The clock, taken when the day changes and at each read.
   let now = $state(new Date());
   let title = $derived(dueTitle(date ?? '', now));
+
+  // #1203: the band draws the title; the page keeps the day and its one clock.
+  const deskOwner = {};
+  registerDeskActions(deskOwner, {
+    get pageTitle() {
+      return title;
+    },
+  });
 
   let rows: DueRow[] = $state([]);
   let loaded = $state(false);
@@ -139,6 +148,7 @@
     });
   });
   onDestroy(() => {
+    unregisterDeskActions(deskOwner);
     unlisten?.then((fn) => fn());
   });
 
@@ -191,10 +201,7 @@
 <div class="due" data-due-today data-testid="due-today-view">
   <DeskPage>
     <div class="due__block" data-testid="due-today-block">
-      <div class="due__head">
-        <h2 class="due__page-title" data-testid="due-today-title">{title}</h2>
-        <p class="due__date">{dueDateLabel(date)}</p>
-      </div>
+      <p class="due__date">{dueDateLabel(date)}</p>
 
       <p class="due__summary" data-testid="due-today-summary" role="status" aria-live="polite">{loaded && !loadError ? summaryLine(rows) : ''}</p>
 
@@ -259,14 +266,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--page-gap);
-  }
-
-  .due__page-title {
-    margin: 0;
-    font-size: var(--due-font-heading);
-    font-weight: 600;
-    line-height: var(--due-line-height);
-    color: var(--fg-1);
   }
 
   .due__date {

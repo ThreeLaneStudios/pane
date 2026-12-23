@@ -16,9 +16,10 @@
    *
    * #1139 PR 3: every other page the frame holds adopts the same band. A page with
    * no project names itself in the band's title (All Projects, All Tasks, Trash,
-   * Search results with the query beside it, New Project) and draws no project
-   * name, dot, or project button. The project's settings page shows the dot, the
-   * project name, and the page's own way out (Board, or All Projects) only. The one
+   * Search results with the query beside it, New Project, Settings, and the title
+   * the due list registers, #1203) and draws no project name, dot, or project
+   * button. The project's settings page shows the dot, the project name, and the
+   * page's own way out (Board, or All Projects) only. The one
    * action such a page used to carry in its own header (New Project, Empty Trash)
    * is registered by the page and drawn here (`pageAction`).
    *
@@ -62,8 +63,11 @@
     if (ctx.projectId === namedProjectId && ctx.projectName) return ctx.projectName;
     return view === 'kanban' ? 'Tasks' : '';
   });
-  // A page with no project names itself. Settings and Home are not in the frame's band.
-  let pageTitle = $derived(namedProjectId ? '' : view === 'project_config' ? 'New Project' : (PAGE_TITLES[view] ?? ''));
+  // A page with no project names itself: the title it registered (#1203, the due list's follows its
+  // day), else the view's name. Home has no band.
+  let pageTitle = $derived(
+    namedProjectId ? '' : ($deskActions?.handlers.pageTitle ?? (view === 'project_config' ? 'New Project' : (PAGE_TITLES[view] ?? ''))),
+  );
   let pageSub = $derived(view === 'search_results' ? ($canvasState.context.searchQuery ?? '') : '');
   // The item's own folder, on a note or sheet only (on the board the tab row is the folder).
   let folderId = $derived(

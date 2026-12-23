@@ -31,7 +31,7 @@
   --desk-frame-radius: 16px;
   --desk-frame-drop: 0 18px 60px rgba(0, 0, 0, 0.55);     /* the frame's drop shadow, typed once (the resting shadow and the bloom both use it) */
   --desk-frame-shadow: 0 0 0 1px rgba(0, 228, 228, 0.04), var(--desk-frame-drop);
-  --desk-band-pad-x: 20px;
+  --desk-band-pad-x: var(--board-pad-x);          /* #1203: the boards' side room, so a board's header, tabs, and columns start on one line */
   --desk-band-pad-y: 12px;
   --desk-band-gap: 12px;                          /* between the band's left side and its buttons, and between buttons */
   --desk-band-border: rgba(255, 255, 255, 0.07);
@@ -40,9 +40,11 @@
   --desk-btn-pad-x: 14px;
   --desk-btn-radius: 4px;
   /* #1215: the chat's band (ChatHeader.svelte, and the band block of SessionSwitcher.svelte). Its ground, teal
-     edge, corners, grey line, and buttons are the Desk's tokens above; these are the chat's own numbers. */
+     edge, corners, grey line, and buttons are the Desk's tokens above; these are the chat's own numbers,
+     its side room too (#1203). */
   --chat-band-h: calc(var(--desk-band-h) + 1px);  /* the Desk's band, plus the frame's own top line, so the two grey lines are level */
-  --chat-band-pad-x: clamp(14px, 4%, var(--desk-band-pad-x)); /* the Desk's at the default width, less on a narrow chat */
+  --chat-band-pad-max: 20px;                      /* the chat band's side room at the default width */
+  --chat-band-pad-x: clamp(14px, 4%, var(--chat-band-pad-max)); /* less on a narrow chat */
   --chat-band-gap-tight: 6px;                     /* between the band's parts at its last shrink step */
   --chat-band-dot-size: 8px;                      /* the Desk band's dot */
   --chat-band-name-size: 20px;                    /* the Desk band's name (a real-engine test pins the two equal) */
@@ -73,6 +75,9 @@
   --page-row-pad-y: clamp(10px, 6.7px + 0.37cqi, 14px);
   --board-pad-x: 32px;                            /* #1221: the board's, its folder tabs', and All Tasks' side room */
   --folder-tab-pad-x: 14px;                       /* a folder tab's own side; the row takes it off, so the words line up with the columns */
+  /* #1203: Trash's stripe on a row about to expire, in the page's side room, left of the title. */
+  --trash-stripe: 3px;
+  --trash-stripe-gap: 6px;
   /* #927: the Jobs page (frame L) and its New job window (frame M). */
   --jobs-row-gap: 20px;
   --jobs-row-pad-y: 16px;
@@ -155,7 +160,6 @@
   --due-project-min-width: 48px;                  /* and its narrowest */
   --due-font-meta: 12px;                          /* the chat's session list (SessionSwitcher.svelte); the page uses --page-text-meta */
   --due-line-height: 1.35;
-  --due-font-heading: 20px;                       /* "Due today", or "Due" */
   /* #924: the history chip under a reply. Every number in HistoryChip.svelte is one of these. */
   --history-chip-height: 44px;
   --history-chip-pad-x: 14px;
