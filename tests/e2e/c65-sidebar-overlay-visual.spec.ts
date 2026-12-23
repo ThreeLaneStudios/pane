@@ -6535,7 +6535,7 @@ for (const side of SIDES) {
         count: getComputedStyle(document.querySelector('[data-testid="jobs-badge"]')!).backgroundColor, amber: token('--status-warning', 'backgroundColor'),
         note: !!row.querySelector('[data-testid="blocked-note"]'),
         buttons: Array.from(row.querySelectorAll('button')).map((b) => b.getAttribute('title') ?? b.textContent!.trim()),
-        controls: Array.from(row.querySelectorAll('.sc-acts button, .sc-acts .lnk')).map((el) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; }),
+        controls: Array.from(row.querySelectorAll('.sc-acts button, .sc-acts .lnk')).map((el) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; }),
       };
     });
     const check = async (where: string) => {
