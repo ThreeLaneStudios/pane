@@ -1549,11 +1549,17 @@ test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with th
 // beside the Desk at every width (#925 removed the narrow slide-over); below the two minimums it
 // folds to its strip by the layout rule (`chatLayout.ts`).
 // The tab used is a short, second folder name (not the default folder, whose delete is off): with the frame's own gap and border the Desk is a little narrower at 900 with the chat open, and a longer name sits under More there.
-for (const width of [900, 1000, 1400]) {
-  test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px)`, async ({ page }) => {
-    // The chat at its minimum (--chat-min-width, checked against the token below): the Desk has the most room an open chat leaves it, so "Art" is in the row
-    // whatever the engine's text widths are. At a saved 420 the row had under 1px to spare in Chrome after #1221, and none on the Mac.
-    await page.addInitScript(() => localStorage.setItem('pane-chat-width', '280'));
+// The chat at its minimum at every width, and at its usual (default) width at the wider windows (Matt, Dec 23).
+const TOPMOST_RUNS: Array<{ width: number; chat: 'minimum' | 'usual' }> = [
+  { width: 900, chat: 'minimum' }, { width: 1000, chat: 'minimum' }, { width: 1400, chat: 'minimum' },
+  { width: 1000, chat: 'usual' }, { width: 1400, chat: 'usual' },
+];
+for (const { width, chat: chatWidth } of TOPMOST_RUNS) {
+  test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px${chatWidth === 'usual' ? ', the usual chat width' : ''})`, async ({ page }) => {
+    // At its minimum (--chat-min-width, checked against the token below) the chat leaves the Desk the most room an open chat can, so "Art" is in the row
+    // whatever the engine's text widths are. At a saved 420 the row had under 1px to spare in Chrome after #1221, and none on the Mac. The usual width
+    // is what a new install has (no saved width), and it is run only where the row has room to spare.
+    if (chatWidth === 'minimum') await page.addInitScript(() => localStorage.setItem('pane-chat-width', '280'));
     await openFolderBoard(page, width, ['Ads', 'Art', ...MANY_FOLDERS.slice(1)]);
     await page.evaluate(() => {
       const w = window as any;
@@ -1562,7 +1568,15 @@ for (const width of [900, 1000, 1400]) {
         cmd === 'get_folder_delete_preview' ? { note_count: 1, sheet_count: 0, default_folder_name: 'Ads' } : inner(cmd, args);
     });
     const chat = await openChatPanel(page);
-    expect(chat.width, 'the chat is open at its minimum').toBeCloseTo((await tokens925(page)).chatMin, 0);
+    const widths = await page.evaluate(() => {
+      const num = (n: string) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(n));
+      return { min: num('--chat-min-width'), usual: num('--chat-default-width') };
+    });
+    expect(chat.width, `the chat is open at its ${chatWidth} width`).toBeCloseTo(chatWidth === 'minimum' ? widths.min : widths.usual, 0);
+    // What "Art" has to spare: the room, less the three tabs up to it, More, and their gaps.
+    const t = await folderTabBoxes(page);
+    const spare = t.row.width - t.padLeft - t.padRight - (t.measure[0] + t.measure[1] + t.measure[2] + t.moreMeasure + 3 * t.gap);
+    console.log(`#912 ${width}, ${chatWidth} chat ${chat.width.toFixed(0)}: "Art" has ${spare.toFixed(1)} to spare in the row`);
     const chatCentre = { x: chat.x + chat.width / 2, y: chat.y + chat.height / 2 };
     const topmost = (locator: import('@playwright/test').Locator) => locator.evaluate((el) => {
       const b = el.getBoundingClientRect();
@@ -1615,7 +1629,7 @@ for (const width of [900, 1000, 1400]) {
     const hit = await topmostAtCentre(list);
     expect(hit.overChat, 'the More list centre is inside the chat\'s box').toBe(true);
     expect(hit.ok, `the More list is topmost over the chat: ${JSON.stringify(hit)}`).toBe(true);
-    console.log(`#912 ${width}: chat ${chat.x.toFixed(0)}..${(chat.x + chat.width).toFixed(0)}, More list ${listBox.x.toFixed(0)}..${(listBox.x + listBox.width).toFixed(0)}`);
+    console.log(`#912 ${width} ${chatWidth}: chat ${chat.x.toFixed(0)}..${(chat.x + chat.width).toFixed(0)}, More list ${listBox.x.toFixed(0)}..${(listBox.x + listBox.width).toFixed(0)}`);
   });
 }
 
@@ -2518,11 +2532,14 @@ test('#1130 a different page opens at the top, and the same page keeps its place
  * the page. The pages: the board, a note, the project's settings, the new-project
  * form, All Projects, All Tasks, Trash, and search results.
  */
-type DeskPageKey = 'board' | 'note' | 'settings' | 'newProject' | 'allProjects' | 'allTasks' | 'trash' | 'search';
-const DESK_PAGES: DeskPageKey[] = ['board', 'note', 'settings', 'newProject', 'allProjects', 'allTasks', 'trash', 'search'];
+// `settings` is the project's settings; `appSettings` is the app's. The app's has no chat, so its frame is not the
+// board's box and it is not in DESK_PAGES: the "#1203 due today and Settings" test measures it.
+type DeskPageKey = 'board' | 'note' | 'settings' | 'newProject' | 'allProjects' | 'allTasks' | 'trash' | 'search' | 'dueToday' | 'appSettings';
+const DESK_PAGES: DeskPageKey[] = ['board', 'note', 'settings', 'newProject', 'allProjects', 'allTasks', 'trash', 'search', 'dueToday'];
 const PAGE_BAND_TEXT: Record<DeskPageKey, string> = {
   board: 'Website Redesign', note: 'Website Redesign', settings: 'Website Redesign',
   newProject: 'New Project', allProjects: 'All Projects', allTasks: 'All Tasks', trash: 'Trash', search: 'Search results',
+  dueToday: 'Due', appSettings: 'Settings',
 };
 
 /** The board, with the mock answering every page the Desk can show, tall enough that the pages without a scroll of their own overflow. */
@@ -2558,6 +2575,7 @@ async function openDeskPages(
       if (cmd === 'search_notes') return hits;
       if (cmd === 'get_tasks') return tasks;
       if (cmd === 'get_trash') return trashed;
+      if (cmd === 'get_due_today_items') return [];
       return inner(cmd, args);
     };
   }, seed);
@@ -2577,6 +2595,9 @@ async function goToDeskPage(page: Pg, key: DeskPageKey) {
     else if (key === 'allProjects') canvas.canvasState.set({ view: 'project_list', data: {}, context: {} });
     else if (key === 'allTasks') canvas.canvasState.set({ view: 'all_tasks', data: {}, context: {} });
     else if (key === 'trash') canvas.canvasState.set({ view: 'trash', data: {}, context: {} });
+    // A day in the past, so the title is "Due" whatever today is.
+    else if (key === 'dueToday') canvas.canvasState.set({ view: 'due_today', data: {}, context: { date: '2020-01-01' } });
+    else if (key === 'appSettings') canvas.canvasState.set({ view: 'settings', data: {}, context: {} });
     else canvas.canvasState.set({ view: 'search_results', data: {}, context: { searchQuery: 'plan' } });
   }, { key, pid: BOARD_PROJECT_ID });
 }
@@ -2900,7 +2921,19 @@ test('#1148 search results with many hits: the frame body is the one scroll, the
   expect(hit, 'the point at the last hit\'s centre lands on that hit').toBe(true);
 });
 
-test('#1139 at 1200 by 800 with the chat docked at its default: New Sheet and New Note keep their words (no icon, no caret) and Project settings keeps its words', async ({ page }) => {
+/** What the band has for its contents, and what they need with "Settings" and with "Project settings", from the measuring row. */
+async function bandRoom(page: Pg) {
+  return page.locator(BAND).evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const w = (k: string) => el.querySelector(`[data-measure="${k}"]`)!.getBoundingClientRect().width;
+    const gap = parseFloat(cs.columnGap);
+    const room = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    const rest = w('left') + gap + w('new-sheet-full') + gap + w('new-note-full') + gap;
+    return { room, short: rest + w('settings-short'), full: rest + w('settings-full') };
+  });
+}
+
+test('#1139 at 1200 by 800 with the chat docked at its default: New Sheet and New Note keep their words (no icon, no caret), the settings button reads "Settings", and at 1280 it has its full words', async ({ page }) => {
   await openMenuBoard(page, { width: 1200, height: 800 }, { projectName: 'Marketing Launch' });
   await openChatPanel(page);
   let b = await headerBoxes(page);
@@ -2910,7 +2943,16 @@ test('#1139 at 1200 by 800 with the chat docked at its default: New Sheet and Ne
   expect(b.caret, 'no caret').toBeNull();
   expect(await page.locator('[data-testid="desk-band-new-sheet"]').innerText()).toContain('New Sheet');
   expect(await page.locator('[data-testid="desk-band-new-note"]').innerText()).toContain('New Note');
-  expect(b.gearText).toBe('Project settings');
+  expect(b.gearText).toBe('Settings');
+  expect(b.gearTitle, 'the name stays "Project settings"').toBe('Project settings');
+  const at1200 = await bandRoom(page);
+  console.log(`#1139 1200: room ${at1200.room.toFixed(1)}, needs ${at1200.short.toFixed(1)} with "Settings" (${(at1200.room - at1200.short).toFixed(1)} to spare), ${at1200.full.toFixed(1)} with "Project settings"`);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect.poll(async () => (await headerBoxes(page)).gearText, { message: 'the full words at 1280' }).toBe('Project settings');
+  const at1280 = await bandRoom(page);
+  console.log(`#1139 1280: room ${at1280.room.toFixed(1)}, needs ${at1280.full.toFixed(1)} with "Project settings" (${(at1280.room - at1280.full).toFixed(1)} to spare)`);
+  b = await headerBoxes(page);
+  expect(gearHeaderProblems(b), 'and nothing is cut or overlapped').toEqual([]);
 });
 
 test('#1139 at 900 wide with the chat open the band steps down and nothing is cut or overlapped; Project settings keeps its words', async ({ page }) => {
@@ -5642,7 +5684,7 @@ async function showDue(page: Pg, date: string = DUE_DATE) {
     const canvas = await load('/src/lib/stores/canvas.ts');
     canvas.canvasState.set({ view: 'due_today', data: {}, context: { date } });
   }, date);
-  await expect(page.locator('[data-testid="due-today-title"]')).toHaveText(date === DUE_DATE ? 'Due today' : 'Due');
+  await expect(page.locator('[data-testid="desk-band-title"]')).toHaveText(date === DUE_DATE ? 'Due today' : 'Due');
   await expect(page.locator('[data-testid="due-today-view"]')).toBeVisible();
   await expect(page.locator('[data-testid="due-today-loading"]')).toHaveCount(0);
 }
@@ -5678,7 +5720,7 @@ async function dueBoxes(page: Pg) {
       bandTitle: document.querySelector('[data-testid="desk-band-title"]')?.textContent ?? null,
       bandSub: document.querySelector('[data-testid="desk-band-sub"]')?.textContent ?? null,
       pageTitle: document.querySelector('[data-testid="due-today-block"] h2')?.textContent ?? null,
-      pageDate: document.querySelector('[data-testid="due-today-block"] h2 + *')?.textContent ?? null,
+      pageDate: document.querySelector('[data-testid="due-today-block"]')?.firstElementChild?.textContent ?? null,
       bandProject: ['.desk-band__dot', '[data-testid="desk-band-name"]', '[data-testid="desk-band-settings"]', '[data-testid="desk-band-new-note"]', '[data-testid="desk-band-new-sheet"]', '[data-testid="desk-band-board"]']
         .map((s) => document.querySelectorAll(s).length),
       headings: Array.from(document.querySelectorAll('[data-group] h3')).map((h) => (h.textContent ?? '').replace(/\s+/g, ' ').trim()),
@@ -5724,17 +5766,17 @@ async function deskBody(page: Pg) {
 }
 type DeskBody = Awaited<ReturnType<typeof deskBody>>;
 
-/** #1201: no band, and the body has the band's room too, against a page `under` the band. */
-function expectNoBand(geo: BandGeometry, body: DeskBody, under: BandGeometry, underBody: DeskBody) {
-  const note = `bands ${geo.bands}, frame ${JSON.stringify(geo.frame)}, body ${JSON.stringify(body)}; under the band: frame ${JSON.stringify(under.frame)}, band ${JSON.stringify(under.band)}, body ${JSON.stringify(underBody)}`;
-  expect(geo.bands, `no band: ${note}`).toBe(0);
+/** #1203: one band, and the frame, the band, and the body are the boxes of a page `under` the same band. */
+function expectSameBand(geo: BandGeometry, body: DeskBody, under: BandGeometry, underBody: DeskBody) {
+  const note = `bands ${geo.bands}, frame ${JSON.stringify(geo.frame)}, band ${JSON.stringify(geo.band)}, body ${JSON.stringify(body)}; the other page: frame ${JSON.stringify(under.frame)}, band ${JSON.stringify(under.band)}, body ${JSON.stringify(underBody)}`;
+  expect(geo.bands, `one band: ${note}`).toBe(1);
   expect(sameBox(geo.frame, under.frame), `the same frame rectangle: ${note}`).toBe(true);
-  const want = { left: underBody.left, top: under.band!.top, width: underBody.width, height: underBody.height + under.band!.height };
-  expect(sameBox(body, want), `the body takes the band's room, ${JSON.stringify(want)}: ${note}`).toBe(true);
+  expect(sameBox(geo.band, under.band), `the same band rectangle: ${note}`).toBe(true);
+  expect(sameBox(body, underBody), `the same body rectangle: ${note}`).toBe(true);
 }
 
 for (const side of SIDES) {
-  test(`#923 the page: no band and All Tasks' frame (the heading and date in the block), three groups in order with counts, every checkbox and title is the control under its centre, every row is inside the body, and the dot is the row's color (chat ${side})`, async ({ page }) => {
+  test(`#923 the page: All Tasks' frame and band (the title in the band, the date in the block), three groups in order with counts, every checkbox and title is the control under its centre, every row is inside the body, and the dot is the row's color (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS);
     await goToDeskPage(page, 'allTasks');
     await deskPageUp(page, 'allTasks');
@@ -5744,10 +5786,11 @@ for (const side of SIDES) {
     await showDue(page);
     await settleDeskMotion(page);
     const dueGeo = await bandGeometry(page);
-    expectNoBand(dueGeo, await deskBody(page), tasksPage, tasksBody);
+    expectSameBand(dueGeo, await deskBody(page), tasksPage, tasksBody);
     const b = await dueBoxes(page);
-    expect(b.pageTitle, 'the heading is in the block').toBe('Due today');
-    expect(b.pageDate, 'the date is under the heading').toBe(DUE_LABEL);
+    expect(b.bandTitle, 'the title is the band\'s').toBe('Due today');
+    expect(b.pageTitle, 'and the page repeats none').toBeNull();
+    expect(b.pageDate, 'the date heads the block').toBe(DUE_LABEL);
     expect(b.bandProject, 'no dot, project name, Project settings, New Note, New Sheet, or Board').toEqual([0, 0, 0, 0, 0, 0]);
     expect(b.headings, `three groups in order with their counts: ${b.headings.join(' | ')}`).toEqual(['Tasks 2', 'Task-list items 2', 'Done 2']);
     expect(b.summary).toBe('4 open, 2 done · every project');
@@ -5776,7 +5819,7 @@ for (const side of SIDES) {
       const expected = want ? 'rgb(51, 102, 204)' : await page.evaluate(() => { const t = document.createElement('i'); t.style.background = 'var(--fg-4)'; document.body.appendChild(t); const c = getComputedStyle(t).backgroundColor; t.remove(); return c; });
       expect(r.dotBg, `${r.id}: the dot is ${want ?? 'the muted token'}`).toBe(expected);
     }
-    // #1201: leaving brings the band back at All Tasks' usual rectangle.
+    // Leaving: All Tasks' band is at its usual rectangle.
     await goToDeskPage(page, 'allTasks');
     await deskPageUp(page, 'allTasks');
     const back = await bandGeometry(page);
@@ -5816,13 +5859,13 @@ for (const side of SIDES) {
     }
   });
 
-  test(`#923 a tick: the checkbox calls update_note, the row moves to Done, focus is on that item's checkbox inside Done, and the frame and body do not move, with no band (chat ${side})`, async ({ page }) => {
+  test(`#923 a tick: the checkbox calls update_note, the row moves to Done, focus is on that item's checkbox inside Done, and the frame, band, and body do not move (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS);
     await showDue(page);
     await settleDeskMotion(page);
     const before = await bandGeometry(page);
     const bodyBefore = await deskBody(page);
-    expect(before.bands, `no band: ${JSON.stringify(before.band)}`).toBe(0);
+    expect(before.bands, `one band: ${JSON.stringify(before.band)}`).toBe(1);
     await page.locator('[data-item-id="due_t1"] input[type="checkbox"]').click();
     await expect(page.locator('[data-group="done"] [data-item-id="due_t1"]')).toBeVisible();
     const calls = await page.evaluate(() => (window as any).__due.calls);
@@ -5837,11 +5880,11 @@ for (const side of SIDES) {
     expect(sameBox(after.frame, before.frame), `the frame did not move: ${JSON.stringify(before.frame)} -> ${JSON.stringify(after.frame)}`).toBe(true);
     const bodyAfter = await deskBody(page);
     expect(sameBox(bodyAfter, bodyBefore), `the body did not move: ${JSON.stringify(bodyBefore)} -> ${JSON.stringify(bodyAfter)}`).toBe(true);
-    expect(after.bands, `still no band: ${JSON.stringify(after.band)}`).toBe(0);
+    expect(sameBox(after.band, before.band), `the band did not move: ${JSON.stringify(before.band)} -> ${JSON.stringify(after.band)}`).toBe(true);
     expect((await dueBoxes(page)).summary).toBe('3 open, 3 done · every project');
   });
 
-  test(`#923 an empty day: the view opens with its heading in the block, no band, "Nothing is due" once, no groups, and the same frame as every page (chat ${side})`, async ({ page }) => {
+  test(`#923 an empty day: the view opens under the band titled "Due today", "Nothing is due" once, no groups, and the same frame as every page (chat ${side})`, async ({ page }) => {
     await openDue(page, side, []);
     await goToDeskPage(page, 'allTasks');
     await deskPageUp(page, 'allTasks');
@@ -5851,17 +5894,17 @@ for (const side of SIDES) {
     await showDue(page);
     await settleDeskMotion(page);
     const geo = await bandGeometry(page);
-    expectNoBand(geo, await deskBody(page), tasksPage, tasksBody);
+    expectSameBand(geo, await deskBody(page), tasksPage, tasksBody);
     const b = await dueBoxes(page);
     await expect(page.locator('[data-testid="due-today-summary"]')).toHaveText('Nothing is due');
     const words = (await page.locator('[data-testid="due-today-view"]').textContent()) ?? '';
     expect(words.match(/Nothing is due/g)?.length, `said once: ${words.replace(/\s+/g, ' ').trim()}`).toBe(1);
     expect(b.headings, 'no groups').toEqual([]);
     expect(b.rows, 'no rows').toEqual([]);
-    expect(b.pageTitle, 'the heading is in the block').toBe('Due today');
+    expect(b.bandTitle, 'the title is the band\'s').toBe('Due today');
   });
 
-  test(`#923 the arrival: from the board the new body arrives with desk-arrive for the token duration, the frame does not move, no band is drawn, the body takes its room, and the same date again does not replay it (chat ${side})`, async ({ page }) => {
+  test(`#923 the arrival: from the board the new body arrives with desk-arrive for the token duration, the frame and band do not move, and the same date again does not replay it (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS);
     const start = await bandGeometry(page);
     const startBody = await deskBody(page);
@@ -5870,7 +5913,7 @@ for (const side of SIDES) {
     expect(held!.cs.animationName, 'the arrival keyframe').toBe('desk-arrive');
     expect(held!.bodies, 'one body: the old page is gone').toBe(1);
     expect(sameBox(held!.rects.frame, before.frame), 'the frame holds during').toBe(true);
-    expect(held!.rects.band, `no band during: ${JSON.stringify(held!.rects.band)}`).toBeNull();
+    expect(sameBox(held!.rects.band, before.band), `the band holds during: ${JSON.stringify(held!.rects.band)}`).toBe(true);
     const tokens = await restingBody(page);
     expect(tokens.cls).toContain('desk-arrive');
     expect(tokens.duration, `the computed duration (${tokens.duration}) is the token (${tokens.token})`).toBe(tokens.token);
@@ -5890,7 +5933,7 @@ for (const side of SIDES) {
     });
     expect(bodyMark, 'the same date again keeps its body and plays nothing').toEqual({ same: true, animations: 0 });
     const end = await bandGeometry(page);
-    expectNoBand(end, await deskBody(page), start, startBody);
+    expectSameBand(end, await deskBody(page), start, startBody);
   });
 }
 
@@ -5924,7 +5967,7 @@ const dueBlockMsg = (b: DueBlock) =>
 const DUE_MANY_ROWS: DueFixtureRow[] = Array.from({ length: 40 }, (_, i) => dueRow({ id: `due_m${String(i).padStart(2, '0')}`, title: `Task number ${String(i).padStart(2, '0')}` }));
 
 for (const side of SIDES) {
-  test(`#923 block width: at 1440 by 900 it is the page rule's width and centred, the heading and the checkboxes share one left edge, and every pill is inside it (chat ${side})`, async ({ page }) => {
+  test(`#923 block width: at 1440 by 900 it is the page rule's width and centred, the date and the checkboxes share one left edge, and every pill is inside it (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS);
     await showDue(page);
     await settleDeskMotion(page);
@@ -5934,7 +5977,7 @@ for (const side of SIDES) {
       const x = (el: Element) => el.getBoundingClientRect();
       return {
         block: { left: x(block).left, right: x(block).right },
-        heading: x(block.querySelector('h2')!).left,
+        date: x(block.firstElementChild!).left,
         checks: Array.from(block.querySelectorAll('input[type="checkbox"]')).map((c) => x(c).left),
         pills: Array.from(block.querySelectorAll('.due__pill')).map((c) => x(c).right),
       };
@@ -5944,7 +5987,7 @@ for (const side of SIDES) {
     expect(b.width, `and under the body width: ${msg}`).toBeLessThan(b.bodyWidth);
     expect(Math.abs(b.left - b.right), `the gaps are equal: ${msg}`).toBeLessThanOrEqual(1);
     expect(edges.checks.length, msg).toBe(DUE_ROWS.length);
-    for (const c of edges.checks) expect(Math.abs(c - edges.heading), `one left edge: ${msg}`).toBeLessThanOrEqual(0.5);
+    for (const c of edges.checks) expect(Math.abs(c - edges.date), `one left edge: ${msg}`).toBeLessThanOrEqual(0.5);
     for (const p of edges.pills) expect(p, `the pill is inside the block: ${msg}`).toBeLessThanOrEqual(edges.block.right + 0.5);
   });
 
@@ -6166,7 +6209,7 @@ for (const side of SIDES) {
     await openChips(page, side, [{ id: 'm_due', opened: { view: 'due_today', date: '2026-12-07' } }]);
     await expect(chipOf(page, 'm_due').locator('.history-chip__label')).toHaveText('Due › Monday, December 7');
     await chipOf(page, 'm_due').click();
-    await expect(page.locator('[data-testid="due-today-title"]')).toHaveText('Due');
+    await expect(page.locator('[data-testid="desk-band-title"]')).toHaveText('Due');
     await expect(page.locator('[data-testid="due-today-summary"]')).toHaveText('Nothing is due');
     await expect(chipOf(page, 'm_due').locator('.history-chip__status')).toHaveText('Showing');
   });
@@ -7411,6 +7454,136 @@ for (const side of SIDES) {
     const tasks = await edges('.kanban-columns');
     expect(tasks.left, `All Tasks' left edge room: ${JSON.stringify(tasks)}`).toBeGreaterThanOrEqual(31.5);
     expect(tasks.right, `All Tasks' right edge room: ${JSON.stringify(tasks)}`).toBeGreaterThanOrEqual(31.5);
+  });
+}
+
+/**
+ * #1203 (Part of #799, spec home-views §42.3): the header on every Desk screen. The band's side room is the boards',
+ * so a board's dot, folder tabs, and columns start on one line; Trash draws on the Desk's own ground; and the
+ * chat's band keeps its own side room. Every number is measured in the real engine or read from a token.
+ */
+for (const side of SIDES) {
+  test(`#1203 due today and Settings have the same band rectangle as the board (chat ${side})`, async ({ page }) => {
+    await openDeskPages(page, 1440, 900);
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    const board = await bandGeometry(page);
+    await goToDeskPage(page, 'dueToday');
+    await deskPageUp(page, 'dueToday');
+    await settleDeskMotion(page);
+    const due = await bandGeometry(page);
+    expect(due.bands, 'due today: one band').toBe(1);
+    expect(sameBox(due.frame, board.frame), `due today: the frame is the board's: ${JSON.stringify(due.frame)} vs ${JSON.stringify(board.frame)}`).toBe(true);
+    expect(sameBox(due.band, board.band), `due today: the band is the board's: ${JSON.stringify(due.band)} vs ${JSON.stringify(board.band)}`).toBe(true);
+    expect(due.pad, 'due today: the padding').toEqual(board.pad);
+    // Settings has no chat, so its frame is wider; the band is the same band in it.
+    await goToDeskPage(page, 'appSettings');
+    await deskPageUp(page, 'appSettings');
+    await settleDeskMotion(page);
+    const app = await bandGeometry(page);
+    const note = `Settings ${JSON.stringify({ frame: app.frame, band: app.band })} vs board ${JSON.stringify({ frame: board.frame, band: board.band })}`;
+    expect(app.bands, `one band: ${note}`).toBe(1);
+    const inFrame = (g: BandGeometry) => [g.band!.top - g.frame!.top, g.band!.left - g.frame!.left, g.frame!.right - g.band!.right, g.band!.height, g.frame!.top, g.frame!.height];
+    inFrame(app).forEach((v, i) => expect(Math.abs(v - inFrame(board)[i]), note).toBeLessThanOrEqual(0.5));
+    expect(app.pad, `the padding: ${note}`).toEqual(board.pad);
+  });
+
+  test(`#1203 the band's dot, the first tab's words, and the first column start on one line (400, 900, and 2,000, chat ${side})`, async ({ page }) => {
+    await openScrollBoard(page, 2560, 900);
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    const room = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--board-pad-x')));
+    for (const width of PAGE_WIDTHS) {
+      await setFrameWidth(page, width);
+      const x = await page.evaluate(() => {
+        const left = (sel: string) => document.querySelector(sel)!.getBoundingClientRect().left;
+        const body = left('[data-testid="desk-frame-body"]');
+        return {
+          dot: left('[data-testid="desk-band"] > .desk-band__left > .desk-band__dot') - body,
+          tab: left('[data-testid="folder-tabs"] [role="tab"] .folder-tab-name') - body,
+          column: left('.kanban-columns .kanban-column') - body,
+          name: document.querySelector('[data-testid="desk-band-name"]')!.getBoundingClientRect().width,
+        };
+      });
+      const note = `at ${width}: ${JSON.stringify(x)}`;
+      console.log(`#1203 line ${side} ${note}`);
+      expect(Math.abs(x.dot - room), `the dot is the boards' side room in: ${note}`).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(x.tab - x.dot), `the first tab's words: ${note}`).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(x.column - x.dot), `the first column: ${note}`).toBeLessThanOrEqual(0.5);
+      expect(x.name, `the project's name keeps some of its width: ${note}`).toBeGreaterThan(0);
+    }
+  });
+
+  test(`#1203 Trash draws no ground of its own, its titles start on the column's edge, and the expiring stripe is in the side room (chat ${side})`, async ({ page }) => {
+    await openDeskPages(page, 1440, 900);
+    await setChatSide(page, side);
+    await page.evaluate(() => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      const ago = (days: number) => new Date(Date.now() - days * 86400000).toISOString();
+      const items = [
+        { id: 'trash_soon', title: 'Goes soon', notebook: 'Ads', original_path: 'Website Redesign/Ads/a.md', deleted_at: ago(27) },
+        { id: 'trash_new', title: 'Just gone', notebook: 'Ads', original_path: 'Website Redesign/Ads/b.md', deleted_at: ago(1) },
+      ];
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => (cmd === 'get_trash' ? items : inner(cmd, args));
+    });
+    await goToDeskPage(page, 'trash');
+    await expect(page.locator('.trash-item')).toHaveCount(2);
+    await settleDeskMotion(page);
+    for (const width of [400, 900]) {
+      await setFrameWidth(page, width);
+      const t = await page.evaluate(() => {
+        const box = (el: Element) => el.getBoundingClientRect();
+        const rows = Array.from(document.querySelectorAll<HTMLElement>('.trash-item'));
+        const column = box(rows[0].closest('[data-testid="desk-page-column"]')!);
+        const probe = document.createElement('i');
+        probe.style.background = 'var(--status-danger)';
+        document.body.appendChild(probe);
+        const danger = getComputedStyle(probe).backgroundColor;
+        probe.remove();
+        return {
+          ground: getComputedStyle(document.querySelector('.trash-view')!).backgroundColor,
+          column: column.left,
+          scroller: box(document.querySelector('.trash-content')!).left,
+          line: box(document.querySelector('.trash-view .subtitle')!).left,
+          danger,
+          rows: rows.map((r) => {
+            const s = getComputedStyle(r, '::before');
+            return {
+              title: box(r.querySelector('.item-title')!).left,
+              stripe: s.content === 'none' ? null : { left: box(r).left + parseFloat(s.left), width: parseFloat(s.width), height: parseFloat(s.height), color: s.backgroundColor },
+              rowHeight: box(r).height,
+            };
+          }),
+        };
+      });
+      const note = `at ${width}: ${JSON.stringify(t)}`;
+      expect(t.ground, `no ground of its own: ${note}`).toBe('rgba(0, 0, 0, 0)');
+      expect(Math.abs(t.line - t.column), `the retention line is on the column's edge: ${note}`).toBeLessThanOrEqual(0.5);
+      for (const r of t.rows) expect(Math.abs(r.title - t.column), `a title is on the column's edge: ${note}`).toBeLessThanOrEqual(0.5);
+      const [soon, fresh] = t.rows;
+      expect(fresh.stripe, `only the expiring row has a stripe: ${note}`).toBeNull();
+      expect(soon.stripe, `the expiring row has one: ${note}`).not.toBeNull();
+      expect(soon.stripe!.width, `it has a width: ${note}`).toBeGreaterThan(0);
+      expect(Math.abs(soon.stripe!.height - (soon.rowHeight - 1)), `it is the row's height (less the line under it): ${note}`).toBeLessThanOrEqual(1);
+      expect(soon.stripe!.color, `it is the danger colour: ${note}`).toBe(t.danger);
+      expect(soon.stripe!.left + soon.stripe!.width, `it is left of the title: ${note}`).toBeLessThan(soon.title);
+      expect(soon.stripe!.left, `and inside the scroll box, so not clipped: ${note}`).toBeGreaterThanOrEqual(t.scroller);
+    }
+  });
+
+  // A guard: it passes on the old code. Matt ruled on the Desk's header, so the chat's keeps its side room.
+  test(`#1203 the chat band's side room is still 20 at a 500 chat (chat ${side})`, async ({ page }) => {
+    await openDeskPages(page, 1440, 900);
+    await setChatSide(page, side);
+    await openChatPanel(page);
+    await settleDeskMotion(page);
+    const band = await page.locator(CHAT_BAND).evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { left: cs.paddingLeft, right: cs.paddingRight, chat: document.querySelector('.app > .chat-panel')!.getBoundingClientRect().width };
+    });
+    expect(band.chat, `the chat is at its default: ${JSON.stringify(band)}`).toBeCloseTo(500, 0);
+    expect([band.left, band.right], JSON.stringify(band)).toEqual(['20px', '20px']);
   });
 }
 

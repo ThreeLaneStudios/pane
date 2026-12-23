@@ -42,6 +42,12 @@ export interface DeskActions {
    * registered object lets a page offer it only while it applies (#1139 PR 3).
    */
   readonly pageAction?: PageAction;
+  /**
+   * The title of a page with no project, when only the page knows it (#1203:
+   * the due list's reads "Due today" or "Due"). A getter on the registered
+   * object, so the band reads the page's live value.
+   */
+  readonly pageTitle?: string;
 }
 
 export interface PageAction {
