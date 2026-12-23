@@ -16,16 +16,24 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 
 const PAGE_SOURCE = readFileSync(resolve(__dirname, '+page.svelte'), 'utf-8');
+// #1222: the branch calls the one key function, which calls goToJobSessionBackTarget for a visit.
+const HISTORY_SOURCE = readFileSync(resolve(__dirname, '../lib/stores/deskHistory.ts'), 'utf-8');
 
 describe('#3151 PR1 Commit F — Cmd+[ calls the shared back-target action', () => {
   it("the Cmd+[ branch exists, calls goToJobSessionBackTarget(), and preventDefaults", () => {
     const branchSrc = PAGE_SOURCE.match(/if \(meta && e\.key === '\[\'\) \{[\s\S]*?\n    \}/);
     expect(branchSrc, "a `meta && e.key === '['` branch must exist in handleKeydown").toBeTruthy();
-    expect(branchSrc![0]).toMatch(/goToJobSessionBackTarget\(\)/);
+    expect(branchSrc![0]).toMatch(/pressBackKey\(\)/);
     expect(branchSrc![0]).toMatch(/e\.preventDefault\(\)/);
+    // #1222: one press is one Back, and which one is the function's to say.
+    expect(branchSrc![0]).not.toMatch(/goToJobSessionBackTarget|goBackOnDesk/);
   });
 
   it('goToJobSessionBackTarget is imported from the one shared module, not reimplemented inline', () => {
-    expect(PAGE_SOURCE).toMatch(/import\s*\{\s*goToJobSessionBackTarget\s*\}\s*from\s*'\$lib\/services\/jobSessionBack'/);
+    const fn = HISTORY_SOURCE.match(/export async function pressBackKey\(\)[\s\S]*?\n\}/);
+    expect(fn, 'pressBackKey is in deskHistory.ts').toBeTruthy();
+    expect(fn![0]).toMatch(/'job'\) (?:return |await )goToJobSessionBackTarget\(\)/);
+    expect(HISTORY_SOURCE).toMatch(/import\s*\{[^}]*\bgoToJobSessionBackTarget\b[^}]*\}\s*from\s*'\$lib\/services\/jobSessionBack'/);
+    expect(PAGE_SOURCE).toMatch(/import\s*\{[^}]*\bpressBackKey\b[^}]*\}\s*from\s*'\$lib\/stores\/deskHistory'/);
   });
 });

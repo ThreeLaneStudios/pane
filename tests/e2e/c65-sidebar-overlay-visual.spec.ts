@@ -7741,3 +7741,184 @@ test('#1222 Trash\'s small text is --fg-2 and at least 4.5 to 1 on the frame', a
   await expect(page.locator('.empty-state p')).toBeVisible();
   await check(['.trash-view .subtitle', '.empty-state p']);
 });
+
+/** Back, the band's other parts, and the room left over, read in one frame. */
+async function backBand1222(page: Pg) {
+  return page.locator(BAND).evaluate((band) => {
+    const box = (el: Element | null | undefined) => { if (!el) return null; const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }; };
+    const back = band.querySelector('[data-testid="desk-band-back"]') as HTMLElement | null;
+    const words = back?.querySelector('span') as HTMLElement | null | undefined;
+    const name = band.querySelector('[data-testid="desk-band-name"], [data-testid="desk-band-title"]') as HTMLElement;
+    const folder = band.querySelector('[data-testid="desk-band-folder"]') as HTMLElement | null;
+    const cs = getComputedStyle(band);
+    const gap = parseFloat(cs.columnGap) || 0;
+    const inner = { left: band.getBoundingClientRect().left + parseFloat(cs.paddingLeft), right: band.getBoundingClientRect().right - parseFloat(cs.paddingRight) };
+    const cut = (el: HTMLElement) => el.scrollWidth > el.clientWidth + 1;
+    const parts = ([['Back', back], ['the name', name], ['the folder', folder], ...Array.from(band.querySelectorAll('.desk-band__actions button'), (b) => [b.getAttribute('title') ?? 'button', b])] as Array<[string, Element | null]>)
+      .filter(([, el]) => el).map(([label, el]) => ({ label, ...box(el)! }));
+    const problems: string[] = [];
+    parts.forEach((p, i) => {
+      if (p.width <= 0) problems.push(`${p.label} has no width`);
+      if (p.right > inner.right + 0.5) problems.push(`${p.label} runs past the band's side room`);
+      if (i > 0 && p.left < parts[i - 1].right - 0.5) problems.push(`${p.label} is over ${parts[i - 1].label}`);
+    });
+    const ell = document.createElement('span');
+    ell.style.cssText = `position:absolute;visibility:hidden;white-space:nowrap;font:${getComputedStyle(name).font}`;
+    ell.textContent = '\u2026';
+    document.body.appendChild(ell);
+    const ellipsis = ell.getBoundingClientRect().width;
+    ell.remove();
+    // The room the uncut left side does not need.
+    const natural = band.querySelector('[data-measure="left"]')!.getBoundingClientRect().width;
+    const group = back ? (back.closest('.desk-band__back') as HTMLElement).getBoundingClientRect().width + gap : 0;
+    const spare = inner.right - inner.left - group - natural - gap - band.querySelector('.desk-band__actions')!.getBoundingClientRect().width;
+    const divider = band.querySelector('.desk-band__back .desk-band__back-line');
+    return {
+      problems, spare, room: inner.right - inner.left, ellipsis,
+      back: back && { label: back.getAttribute('aria-label'), title: back.getAttribute('title'), words: words ? words.textContent : null, wordsCut: words ? cut(words) : false, wordsOverflow: words ? getComputedStyle(words).textOverflow : '', arrow: box(back.querySelector('svg'))!.left - inner.left, divider: !!divider },
+      name: { text: name.textContent, width: name.getBoundingClientRect().width, cut: cut(name), overflow: getComputedStyle(name).textOverflow },
+      folder: folder?.textContent ?? null,
+      icons: ['desk-band-new-sheet', 'desk-band-new-note', 'desk-band-board'].filter((id) => band.querySelector(`[data-testid="${id}"]`)?.classList.contains('desk-btn--icon')),
+      settings: band.querySelector('[data-testid="desk-band-settings"]')?.textContent?.trim() ?? null,
+    };
+  });
+}
+/** The Desk shows the board, then the page or note, through the app's own navigation. */
+async function go1222(page: Pg, to: Record<string, string>) {
+  await page.evaluate(async (to) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    await (await load('/src/lib/services/navigation.ts')).navigateTo(to);
+  }, to);
+}
+
+for (const side of SIDES) {
+  test(`#1222 Back does not reload or scroll the chat (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await page.evaluate(() => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__loads = 0;
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        if (cmd !== 'load_chat_messages') return inner(cmd, args);
+        w.__loads++;
+        // Newest first, as the backend answers.
+        return Array.from({ length: 40 }, (_, i) => ({ id: `long_${args.sessionId}_${40 - i}`, thread_id: args.sessionId, role: 'assistant', content: `Line ${40 - i} of a long talk`, created_at: '2026-12-01T10:00:00Z' }));
+      };
+    });
+    await clickInMenu1215(page, 'Website Redesign');
+    await expect(page.getByText('Line 40 of a long talk')).toBeVisible();
+    await page.hover('.sidebar');
+    await jobsMenu927(page).click();
+    await page.mouse.move(720, 880);
+    await expect(page.locator('[data-testid="desk-band-title"]')).toHaveText('Jobs');
+    await settleDeskMotion(page);
+    const area = page.locator('.app > .chat-panel .messages-area');
+    await area.evaluate((el) => { el.scrollTop = Math.round((el.scrollHeight - el.clientHeight) / 2); (el.querySelector('[data-message-id]') as any).__same = true; });
+    await frames2(page);
+    const read = () => area.evaluate((el) => ({ top: el.scrollTop, same: !!(el.querySelector('[data-message-id]') as any).__same, loads: (window as any).__loads }));
+    const before = await read();
+    expect(before.top, 'the chat is scrolled up').toBeGreaterThan(0);
+    await page.locator('[data-testid="desk-band-back"]').click();
+    await expect(page.locator('[data-testid="desk-band-name"]')).toHaveText('Website Redesign');
+    await expect(page.locator('[data-testid="desk-band-back"]')).toHaveCount(0);
+    await settleDeskMotion(page);
+    expect(await read()).toEqual(before);
+  });
+
+  test(`#1222 at the opening window a board's Back reads the whole place, the name is whole, and nothing overlaps (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await go1222(page, { view: 'kanban', projectId: 'proj_2' });
+    await settleDeskMotion(page);
+    let b = await backBand1222(page);
+    expect([b.back, b.icons], 'nothing to go back to: the buttons keep their words').toEqual([null, []]);
+    await go1222(page, { view: 'kanban', projectId: 'proj_1' });
+    await expect(page.locator('[data-testid="desk-band-name"]')).toHaveText('Website Redesign');
+    await settleDeskMotion(page);
+    b = await backBand1222(page);
+    const note = JSON.stringify(b);
+    console.log(`#1222 opening window, board, chat ${side}: ${note}`);
+    expect(b.problems, note).toEqual([]);
+    expect(b.back, note).toMatchObject({ label: 'Back to Personal Journal', words: 'Personal Journal', wordsCut: false, divider: true });
+    expect(Math.abs(b.back!.arrow), `the arrow is on the side room's line: ${note}`).toBeLessThanOrEqual(0.5);
+    expect(b.name.cut, `the name is whole: ${note}`).toBe(false);
+    expect([b.icons, b.settings], note).toEqual([['desk-band-new-sheet', 'desk-band-new-note'], 'Settings']);
+  });
+}
+
+/** A note in a folder, with a page before it. */
+async function openNoteWithBack1222(page: Pg, size: { width: number; height: number }) {
+  await openDeskNote(page, size);
+  await go1222(page, { view: 'all_tasks' });
+  await go1222(page, { view: 'note_editor', projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID });
+  await expect(page.locator('[data-testid="desk-band-back"]')).toHaveAttribute('aria-label', 'Back to All Tasks');
+  await settleDeskMotion(page);
+}
+
+test('#1222 at 400 Back is the arrow on the 32 line, nothing overlaps, a note\'s folder leaves the header, and the name box is at least 10 wider than its ellipsis', async ({ page }) => {
+  await openNoteWithBack1222(page, { width: 1440, height: 900 });
+  for (const view of ['note', 'board'] as const) {
+    if (view === 'board') await go1222(page, { view: 'kanban', projectId: BOARD_PROJECT_ID });
+    const min = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--desk-min-width')));
+    await setFrameWidth(page, min);
+    await expect(page.locator('[data-testid="desk-band-back"] span')).toHaveCount(0);
+    const b = await backBand1222(page);
+    const note = `${view}: ${JSON.stringify(b)}`;
+    console.log(`#1222 at ${min}, ${note}`);
+    expect(b.problems, note).toEqual([]);
+    expect(Math.abs(b.back!.arrow), `the arrow is on the side room's line: ${note}`).toBeLessThanOrEqual(0.5);
+    expect(b.back!.divider, `no divider beside a bare arrow: ${note}`).toBe(false);
+    expect(b.back!.label, `it still says where: ${note}`).toBe(view === 'note' ? 'Back to All Tasks' : 'Back to Launch checklist');
+    expect(b.folder, note).toBeNull();
+    expect(b.name.width, note).toBeGreaterThanOrEqual(b.ellipsis + 10);
+    if (b.name.cut) expect(b.name.overflow, note).toBe('ellipsis');
+  }
+  // Wider, the folder is back: it left only for want of room.
+  await go1222(page, { view: 'note_editor', projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID });
+  await setFrameWidth(page, 900);
+  await expect(page.locator('[data-testid="desk-band-folder"]')).toHaveText('Design');
+});
+
+test('#1222 Back\'s words are cut with an ellipsis before the name is, and never under their floor', async ({ page }) => {
+  await openNoteWithBack1222(page, { width: 1920, height: 900 });
+  await page.evaluate(async (pid) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    const { projects } = await load('/src/lib/stores/app.ts');
+    projects.update((l: any[]) => [...l, { ...l.find((p) => p.id === pid), id: 'proj_long', name: 'A project with quite a long name to go back to' }]);
+  }, BOARD_PROJECT_ID);
+  await go1222(page, { view: 'kanban', projectId: 'proj_long' });
+  await go1222(page, { view: 'note_editor', projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID });
+  await expect(page.locator('[data-testid="desk-band-back"]')).toHaveAttribute('aria-label', /quite a long name/);
+  const [cap, floor] = await page.evaluate(() => ['--desk-back-max-width', '--desk-back-words-min'].map((t) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(t))));
+  const seen = new Set<string>();
+  for (let width = 1100; width >= 400; width -= 20) {
+    await setFrameWidth(page, width);
+    const b = await backBand1222(page);
+    const note = `at ${width}: ${JSON.stringify(b)}`;
+    expect(b.problems, note).toEqual([]);
+    if (b.back!.words !== null) {
+      const w = await page.locator('[data-testid="desk-band-back"] span').evaluate((el) => el.getBoundingClientRect().width);
+      expect(b.name.cut, `the name is whole while Back has words: ${note}`).toBe(false);
+      expect([b.back!.wordsCut, b.back!.wordsOverflow], `cut with an ellipsis: ${note}`).toEqual([true, 'ellipsis']);
+      expect(w, note).toBeLessThanOrEqual(cap + 0.5);
+      expect(w, note).toBeGreaterThanOrEqual(floor - 0.5);
+      if (w < cap - 1) seen.add('shrunk'); else seen.add('capped');
+    } else seen.add('arrow');
+  }
+  expect([...seen], 'capped, then shrunk, then the arrow').toEqual(['capped', 'shrunk', 'arrow']);
+});
+
+test('#1222 board, note, Back: the same folder tab and scroll', async ({ page }) => {
+  await openScrollBoard(page, 900);
+  await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
+  const tab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
+  const tabBefore = await tab();
+  expect(tabBefore).not.toMatch(/^All/i);
+  await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
+  const before = await scrollTheBoard(page);
+  await clickAVisibleCard(page);
+  await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  await page.locator('[data-testid="desk-band-back"]').click();
+  await expectBoardAt(page, before, 'Back trip');
+  expect(await tab()).toBe(tabBefore);
+});
