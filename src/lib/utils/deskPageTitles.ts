@@ -8,4 +8,5 @@ export const PAGE_TITLES: Record<string, string> = {
   trash: 'Trash',
   jobs: 'Jobs',
   search_results: 'Search results',
+  settings: 'Settings',
 };

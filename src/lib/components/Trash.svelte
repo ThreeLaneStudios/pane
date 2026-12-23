@@ -288,15 +288,14 @@
     flex: 1;
     display: flex;
     flex-direction: column;
-    background: #0a0a0f;
-    color: #e0e0e0;
+    color: var(--fg-1);
     height: 100%;
   }
 
   .subtitle {
     flex-shrink: 0;
     font-size: var(--page-text-lead);
-    color: #888888;
+    color: var(--fg-3);
     margin: 0;
     line-height: 1.4;
   }
@@ -314,14 +313,14 @@
     justify-content: center;
     padding: 80px 20px;
     gap: 16px;
-    color: #888888;
+    color: var(--fg-3);
   }
 
   .loading-spinner {
     width: 24px;
     height: 24px;
-    border: 2px solid rgba(0, 228, 228, 0.2);
-    border-top: 2px solid #00E4E4;
+    border: 2px solid color-mix(in srgb, var(--accent) 20%, transparent);
+    border-top: 2px solid var(--accent);
     border-radius: 50%;
     animation: spin 1s linear infinite;
   }
@@ -349,12 +348,12 @@
   .empty-state h3 {
     margin: 0 0 8px;
     font-size: var(--page-text-lead);
-    color: #e0e0e0;
+    color: var(--fg-1);
   }
 
   .empty-state p {
     margin: 0;
-    color: #888888;
+    color: var(--fg-3);
     font-size: var(--page-text-meta);
     max-width: 400px;
     line-height: 1.5;
@@ -365,23 +364,31 @@
     flex-direction: column;
   }
 
+  /* No side padding: a row's title starts on the column's edge, under the retention line. */
   .trash-item {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: var(--page-row-pad-y) var(--jobs-gap-sm);
-    border-bottom: 1px solid rgba(255,255,255,0.06);
-    border-left: var(--jobs-stripe) solid transparent;
+    padding: var(--page-row-pad-y) 0;
+    border-bottom: 1px solid var(--border-faint);
     background: transparent;
     transition: all 0.15s ease;
   }
 
   .trash-item:hover {
-    background: rgba(255,255,255,0.05);
+    background: var(--overlay-hover);
   }
 
-  .trash-item.expiring {
-    border-left: 3px solid #EF4444;
+  /* About to expire: a red stripe in the page's side room, so the title does not move. */
+  .trash-item.expiring::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: calc(100% + var(--trash-stripe-gap));
+    width: var(--trash-stripe);
+    background: var(--status-danger);
   }
 
   .item-info {
@@ -392,7 +399,7 @@
   .item-title {
     font-size: var(--page-text-title);
     font-weight: 500;
-    color: #e0e0e0;
+    color: var(--fg-1);
     margin-bottom: 4px;
     white-space: nowrap;
     overflow: hidden;
@@ -404,13 +411,13 @@
     align-items: center;
     gap: 6px;
     font-size: var(--page-text-meta);
-    color: #888888;
+    color: var(--fg-3);
     flex-wrap: wrap;
   }
 
   .item-folder {
     font-weight: 500;
-    color: #00E4E4;
+    color: var(--accent);
   }
 
   .item-separator {
@@ -419,7 +426,7 @@
   }
 
   .days-remaining.warning {
-    color: #EF4444;
+    color: var(--status-danger);
     font-weight: 600;
   }
 
@@ -432,10 +439,10 @@
 
   .restore-btn {
     padding: 8px 16px;
-    border: 1px solid #00E4E4;
+    border: 1px solid var(--accent);
     border-radius: 6px;
     background: transparent;
-    color: #00E4E4;
+    color: var(--accent);
     font-size: var(--page-text-meta);
     font-weight: 500;
     cursor: pointer;
@@ -444,16 +451,16 @@
   }
 
   .restore-btn:hover {
-    background: #00E4E4;
-    color: #0a0a0f;
+    background: var(--accent);
+    color: var(--fg-on-accent);
   }
 
   .delete-btn {
     padding: 8px 16px;
-    border: 1px solid #666666;
+    border: 1px solid var(--border-strong);
     border-radius: 6px;
     background: transparent;
-    color: #888888;
+    color: var(--fg-3);
     font-size: var(--page-text-meta);
     font-weight: 500;
     cursor: pointer;
@@ -462,9 +469,9 @@
   }
 
   .delete-btn:hover {
-    border-color: #EF4444;
-    color: #EF4444;
-    background: rgba(239, 68, 68, 0.1);
+    border-color: var(--status-danger);
+    color: var(--status-danger);
+    background: color-mix(in srgb, var(--status-danger) 10%, transparent);
   }
 
   /* Responsive design */
