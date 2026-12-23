@@ -814,7 +814,7 @@ test('#910 stepping the window down: folders go under More from the end, one at 
   const start = Math.floor((await folderTabBoxes(page)).row.width);
   const report: string[] = [];
   let previousHidden = 0;
-  for (let width = start; width >= 260; width -= 10) {
+  for (let width = start; width >= 270; width -= 10) {
     await setTabRowWidth(page, width);
     let b = await folderTabBoxes(page);
     await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, BOARD_MANY.length); }, { message: `settled at ${width}` }).toEqual([]);
@@ -884,9 +884,10 @@ test('#910 a folder name wider than the row is cut with an ellipsis inside the r
   await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, 3); }).toEqual([]);
   expect(await cut()).toEqual({ cut: true, overflow: 'ellipsis' });
   // And in a row narrower than the cap the tab gives way inside the row.
-  // 290 not 240: the row cannot hold less than about 283px (padding 24, All cards 99,
-  // the shrunk tab 28, More 94, the 32px "+", three 2px gaps), so a narrower row is not a valid state to test.
-  for (const width of [300, 290]) {
+  // 300 not 240: the row cannot hold less than about 295px (padding 36, #1221: the columns' side
+  // less a tab's own, on both sides; All cards 99, the shrunk tab 28, More 94, the 32px "+", three
+  // 2px gaps), so a narrower row is not a valid state to test. The app's narrowest row is 398.
+  for (const width of [310, 300]) {
     await setTabRowWidth(page, width);
     await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, 3); }, { message: `settled at ${width}` }).toEqual([]);
     const selected = b.tabs.filter((t) => t.selected);
@@ -1548,8 +1549,9 @@ test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with th
 // The tab used is a short, second folder name (not the default folder, whose delete is off): with the frame's own gap and border the Desk is a little narrower at 900 with the chat open, and a longer name sits under More there.
 for (const width of [900, 1000, 1400]) {
   test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px)`, async ({ page }) => {
-    // A saved 420, the default before #1215: at 900 the new default takes 12 more from the Desk, and "Art" went under More on the Mac.
-    await page.addInitScript(() => localStorage.setItem('pane-chat-width', '420'));
+    // The chat at its minimum (--chat-min-width, checked against the token below): the Desk has the most room an open chat leaves it, so "Art" is in the row
+    // whatever the engine's text widths are. At a saved 420 the row had under 1px to spare in Chrome after #1221, and none on the Mac.
+    await page.addInitScript(() => localStorage.setItem('pane-chat-width', '280'));
     await openFolderBoard(page, width, ['Ads', 'Art', ...MANY_FOLDERS.slice(1)]);
     await page.evaluate(() => {
       const w = window as any;
@@ -1558,6 +1560,7 @@ for (const width of [900, 1000, 1400]) {
         cmd === 'get_folder_delete_preview' ? { note_count: 1, sheet_count: 0, default_folder_name: 'Ads' } : inner(cmd, args);
     });
     const chat = await openChatPanel(page);
+    expect(chat.width, 'the chat is open at its minimum').toBeCloseTo((await tokens925(page)).chatMin, 0);
     const chatCentre = { x: chat.x + chat.width / 2, y: chat.y + chat.height / 2 };
     const topmost = (locator: import('@playwright/test').Locator) => locator.evaluate((el) => {
       const b = el.getBoundingClientRect();
@@ -5889,22 +5892,21 @@ for (const side of SIDES) {
   });
 }
 
-/** The composed block's boxes, the body's, and its tokens, read in one round trip. */
+/** The due list's column (the shared page column, #1221), the body's, and its padding, read in one round trip. */
 async function dueBlockBoxes(page: Pg) {
   return page.evaluate(() => {
     const body = document.querySelector('[data-testid="desk-frame-body"]') as HTMLElement;
     const view = document.querySelector('[data-testid="due-today-view"]') as HTMLElement;
     const block = document.querySelector('[data-testid="due-today-block"]') as HTMLElement;
-    const num = (n: string) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(n));
+    const column = block.closest('[data-testid="desk-page-column"]') as HTMLElement;
     const bodyBox = body.getBoundingClientRect();
     const blockBox = block.getBoundingClientRect();
     const left = blockBox.left - (bodyBox.left + body.clientLeft);
     const right = bodyBox.left + body.clientLeft + body.clientWidth - blockBox.right;
-    const tokens = { maxWidth: num('--due-block-max-width'), topGrow: num('--due-block-top-grow'), bottomGrow: num('--due-block-bottom-grow'), topMax: num('--due-block-top-max'), deskMin: num('--desk-min-width') };
-    const free = Math.max(0, body.clientHeight - blockBox.height);
-    const share = (free * tokens.topGrow) / (tokens.topGrow + tokens.bottomGrow);
     return {
-      tokens, free, share, left, right,
+      left, right,
+      padTop: parseFloat(getComputedStyle(column).paddingTop),
+      pageWidth: (column.parentElement as HTMLElement).getBoundingClientRect().width,
       bodyWidth: body.clientWidth, bodyHeight: body.clientHeight, width: blockBox.width, blockHeight: blockBox.height,
       above: blockBox.top - (bodyBox.top + body.clientTop),
       centreOffset: (left - right) / 2,
@@ -5915,18 +5917,12 @@ async function dueBlockBoxes(page: Pg) {
 }
 type DueBlock = Awaited<ReturnType<typeof dueBlockBoxes>>;
 const dueBlockMsg = (b: DueBlock) =>
-  `centre offset ${b.centreOffset.toFixed(2)}, block width ${b.width.toFixed(1)}, space above ${b.above.toFixed(1)}, frame body height ${b.bodyHeight}, block height ${b.blockHeight.toFixed(1)}, body width ${b.bodyWidth}, tokens ${JSON.stringify(b.tokens)}`;
-
-/** Space above is `min(free * top / (top + bottom), cap)`. */
-function expectDueHeightRule(b: DueBlock, what: string) {
-  const want = Math.min(b.share, b.tokens.topMax);
-  expect(Math.abs(b.above - want), `${what}: space above is ${want.toFixed(1)}: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(1);
-}
+  `centre offset ${b.centreOffset.toFixed(2)}, block width ${b.width.toFixed(1)}, space above ${b.above.toFixed(1)}, padding top ${b.padTop.toFixed(1)}, page width ${b.pageWidth.toFixed(1)}, frame body height ${b.bodyHeight}, block height ${b.blockHeight.toFixed(1)}, body width ${b.bodyWidth}`;
 
 const DUE_MANY_ROWS: DueFixtureRow[] = Array.from({ length: 40 }, (_, i) => dueRow({ id: `due_m${String(i).padStart(2, '0')}`, title: `Task number ${String(i).padStart(2, '0')}` }));
 
 for (const side of SIDES) {
-  test(`#923 block width: at 1440 by 900 it is the token wide and centred, the heading and the checkboxes share one left edge, and every pill is inside it (chat ${side})`, async ({ page }) => {
+  test(`#923 block width: at 1440 by 900 it is the page rule's width and centred, the heading and the checkboxes share one left edge, and every pill is inside it (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS);
     await showDue(page);
     await settleDeskMotion(page);
@@ -5942,7 +5938,7 @@ for (const side of SIDES) {
       };
     });
     const msg = `${dueBlockMsg(b)}, ${JSON.stringify(edges)}`;
-    expect(Math.abs(b.width - b.tokens.maxWidth), `the block is the token wide: ${msg}`).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(b.width - pageColumnWidth(b.pageWidth)), `the block is the rule's width: ${msg}`).toBeLessThanOrEqual(0.5);
     expect(b.width, `and under the body width: ${msg}`).toBeLessThan(b.bodyWidth);
     expect(Math.abs(b.left - b.right), `the gaps are equal: ${msg}`).toBeLessThanOrEqual(1);
     expect(edges.checks.length, msg).toBe(DUE_ROWS.length);
@@ -5950,40 +5946,12 @@ for (const side of SIDES) {
     for (const p of edges.pills) expect(p, `the pill is inside the block: ${msg}`).toBeLessThanOrEqual(edges.block.right + 0.5);
   });
 
-  test(`#923 block height: with two rows and on an empty day the space above is its share of the free space (chat ${side})`, async ({ page }) => {
-    await openDue(page, side, DUE_ROWS.slice(0, 2));
-    await showDue(page);
-    await settleDeskMotion(page);
-    const two = await dueBlockBoxes(page);
-    expect(two.free, `there is free space: ${dueBlockMsg(two)}`).toBeGreaterThan(0);
-    expectDueHeightRule(two, 'two rows');
-    await page.evaluate(() => { (window as any).__due.rows = []; });
-    await page.evaluate(async () => {
-      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
-      const events = await load('/src/lib/refreshEvent.ts');
-      events.dispatchDataChanged('any', events.ENTITY_NOTE, events.REASON_EDITED);
-    });
-    await expect(page.locator('[data-testid="due-today-summary"]')).toHaveText('Nothing is due');
-    const empty = await dueBlockBoxes(page);
-    expect(empty.blockHeight, `the empty block is shorter: ${dueBlockMsg(empty)}`).toBeLessThan(two.blockHeight);
-    expectDueHeightRule(empty, 'empty day');
-  });
-
-  test(`#923 block cap: on a tall window the space above stops at the token (chat ${side})`, async ({ page }) => {
-    await openDue(page, side, [], 1440, 1400);
-    await showDue(page);
-    await settleDeskMotion(page);
-    const b = await dueBlockBoxes(page);
-    expect(b.share, `the uncapped share exceeds the cap: ${dueBlockMsg(b)}`).toBeGreaterThan(b.tokens.topMax);
-    expect(Math.abs(b.above - b.tokens.topMax), `the space above is the cap: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(1);
-  });
-
-  test(`#923 block long list: 40 rows reach the top, the frame's body scrolls to the last row, and nothing inside scrolls (chat ${side})`, async ({ page }) => {
+  test(`#923 block long list: 40 rows start at the top, the frame's body scrolls to the last row, and nothing inside scrolls (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_MANY_ROWS);
     await showDue(page);
     await settleDeskMotion(page);
     const b = await dueBlockBoxes(page);
-    expect(Math.abs(b.above), `no space above: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(b.above - b.padTop), `the list starts at the top, under the page's own space: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(0.5);
     expect(b.scroll.height, `the body scrolls: ${dueBlockMsg(b)} ${JSON.stringify(b.scroll)}`).toBeGreaterThan(b.bodyHeight);
     for (const axis of b.overflow.flat()) expect(['auto', 'scroll'], `no inner scroll box: ${JSON.stringify(b.overflow)}`).not.toContain(axis);
     const last = await page.evaluate(() => {
@@ -5998,7 +5966,7 @@ for (const side of SIDES) {
     expect(last.bottom, `and inside the body: ${JSON.stringify(last)}; ${dueBlockMsg(b)}`).toBeLessThanOrEqual(last.bodyBottom + 0.5);
   });
 
-  test(`#923 block narrow: at --desk-min-width it is the body's width, nothing scrolls sideways, and the height rule holds (chat ${side})`, async ({ page }) => {
+  test(`#923 block narrow: at --desk-min-width it is the body's width, nothing scrolls sideways, and it starts at the top (chat ${side})`, async ({ page }) => {
     await openDue(page, side, DUE_ROWS.slice(0, 2));
     await showDue(page);
     await settleDeskMotion(page);
@@ -6006,9 +5974,9 @@ for (const side of SIDES) {
     await setFrameWidth(page, t.deskMin);
     const b = await dueBlockBoxes(page);
     expect(b.bodyWidth, `the Desk is at its minimum: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(t.deskMin);
-    expect(Math.abs(b.width - b.bodyWidth), `the block is the body's width: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(0.5);
-    expect(b.scroll.width, `no sideways scroll: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(b.bodyWidth);
-    expectDueHeightRule(b, 'at the minimum');
+    expect(Math.abs(b.width - pageColumnWidth(b.pageWidth)), `the column is the rule's width at the minimum: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(0.5);
+    expect(b.scroll.width, `nothing scrolls sideways: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(b.bodyWidth);
+    expect(Math.abs(b.above - b.padTop), `the list starts at the top: ${dueBlockMsg(b)}`).toBeLessThanOrEqual(0.5);
   });
 }
 
@@ -6250,11 +6218,10 @@ async function jobsBoxes927(page: Pg) {
     const r = (el: Element) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
     const one = (sel: string) => document.querySelector(sel) as HTMLElement;
     const body = one('[data-testid="desk-frame-body"]');
-    const pageEl = one('[data-testid="scheduled-panel"]');
-    const cs = getComputedStyle(pageEl);
+    const column = one('.jobs-block').closest('[data-testid="desk-page-column"]') as HTMLElement;
     return {
       frame: r(one('[data-testid="desk-frame"]')), body: r(body), bodyScrollWidth: body.scrollWidth, bodyClientWidth: body.clientWidth,
-      pad: parseFloat(cs.paddingLeft), max: parseFloat(cs.getPropertyValue('--jobs-block-max-width')),
+      pageWidth: (column.parentElement as HTMLElement).getBoundingClientRect().width,
       column: r(one('.jobs-block')),
       rows: Array.from(document.querySelectorAll('[data-testid="scheduled-row"]')).map((row) => ({
         box: r(row), scrollWidth: row.scrollWidth, clientWidth: row.clientWidth,
@@ -6282,8 +6249,8 @@ for (const side of SIDES) {
     await openJobs927(page);
     await expect(jobsMenu927(page)).toHaveClass(/active/);
     const b = await jobsBoxes927(page);
-    const note = `body ${b.body.width.toFixed(1)}, column ${JSON.stringify(b.column)}, pad ${b.pad}, max ${b.max}`;
-    expect(b.column.width, `the column is the smaller of its cap and the room: ${note}`).toBeCloseTo(Math.min(b.max, b.bodyClientWidth - 2 * b.pad), 0);
+    const note = `body ${b.body.width.toFixed(1)}, page ${b.pageWidth.toFixed(1)}, column ${JSON.stringify(b.column)}`;
+    expect(b.column.width, `the column is the smaller of its cap and the room less two sides: ${note}`).toBeCloseTo(pageColumnWidth(b.pageWidth), 0);
     expect(Math.abs((b.column.left - b.body.left) - (b.body.left + b.bodyClientWidth - b.column.right)), `the column is centred: ${note}`).toBeLessThanOrEqual(1);
     await go925(page, 'board');
     await settled925(page, 'open');
@@ -7287,3 +7254,160 @@ test('#1215 the chat\'s side room: the messages, the brief line, and the message
   await frames2(page);
   for (const left of await read()) expect(Math.abs(left - 16), `${left}`).toBeLessThanOrEqual(1);
 });
+
+/**
+ * #1221 (Part of #799, spec home-views §42.3): one page size. The due list, Jobs, Trash, and the
+ * search results are one centred column that grows with the Desk up to a limit, starts near the
+ * top, and keeps room at its sides. Every number is measured in the real engine.
+ */
+const PAGE_WIDTHS = [400, 900, 2000] as const;
+
+/** The rule (spec §42.3): the Desk less two sides of 7% (32 to 96), and never more than 1,100. */
+function pageColumnWidth(page: number) {
+  return Math.min(1100, page - 2 * Math.min(96, Math.max(32, 0.07 * page)));
+}
+
+type OnePage = 'due' | 'jobs' | 'trash' | 'search';
+const ONE_PAGES: OnePage[] = ['due', 'jobs', 'trash', 'search'];
+
+/** A 2,560 window with the due rows and the jobs mocked, ready to show any of the four pages. */
+async function openOnePage(page: Pg, side: Side925, rows: DueFixtureRow[] = DUE_ROWS) {
+  await openDue(page, side, rows, 2560, 1300);
+  await page.evaluate(async (jobs) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => (cmd === 'list_scheduled_jobs' ? jobs : inner(cmd, args));
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    await (await load('/src/lib/stores/jobs.ts')).refreshJobs();
+  }, JOB_ROWS_927 as any);
+}
+
+async function showOnePage(page: Pg, key: OnePage) {
+  if (key === 'due') await showDue(page);
+  else if (key === 'jobs') {
+    await page.evaluate(async () => {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      (await load('/src/lib/stores/canvas.ts')).canvasState.set({ view: 'jobs', data: {}, context: {} });
+    });
+    await expect(page.locator('[data-testid="scheduled-row"]')).toHaveCount(JOB_ROWS_927.length);
+  } else {
+    await goToDeskPage(page, key);
+    await expect(page.locator(key === 'trash' ? '.trash-item' : '.note-item').first()).toBeVisible();
+  }
+  await settleDeskMotion(page);
+}
+
+/** The column or columns of the page on the Desk, the Desk body, and the sizes of the page's first row title. */
+async function onePageBoxes(page: Pg) {
+  return page.evaluate(() => {
+    const body = document.querySelector('[data-testid="desk-frame-body"]') as HTMLElement;
+    const size = (sel: string) => { const el = document.querySelector(sel); return el ? parseFloat(getComputedStyle(el).fontSize) : null; };
+    return {
+      body: { width: body.clientWidth, scroll: body.scrollWidth },
+      columns: Array.from(document.querySelectorAll<HTMLElement>('[data-testid="desk-page-column"]')).map((c) => {
+        const b = c.getBoundingClientRect();
+        return { left: b.left, right: b.right, width: b.width, pageWidth: c.parentElement!.getBoundingClientRect().width };
+      }),
+      title: size('[data-testid="due-today-view"] .due__title') ?? size('.sc-t') ?? size('.item-title') ?? size('.note-title'),
+    };
+  });
+}
+
+for (const side of SIDES) {
+  test(`#1221 the due list, Jobs, Trash, and search share one column: same left and right edge at 400, 900, and 2,000 (chat ${side})`, async ({ page }) => {
+    await openOnePage(page, side);
+    for (const width of PAGE_WIDTHS) {
+      const edges: Array<{ key: string; left: number; right: number }> = [];
+      for (const key of ONE_PAGES) {
+        await showOnePage(page, key);
+        await setFrameWidth(page, width);
+        const b = await onePageBoxes(page);
+        const note = `${key} at ${width}: ${JSON.stringify(b)}`;
+        expect(b.columns.length, `the page is drawn through the column: ${note}`).toBeGreaterThan(0);
+        expect(b.body.scroll, `nothing scrolls sideways: ${note}`).toBeLessThanOrEqual(b.body.width);
+        for (const c of b.columns) edges.push({ key, left: c.left, right: c.right });
+      }
+      for (const e of edges) {
+        const note = `at ${width}: ${JSON.stringify(edges)}`;
+        expect(Math.abs(e.left - edges[0].left), `one left edge, ${e.key} ${note}`).toBeLessThanOrEqual(1);
+        expect(Math.abs(e.right - edges[0].right), `one right edge, ${e.key} ${note}`).toBeLessThanOrEqual(1);
+      }
+    }
+  });
+
+  test(`#1221 at 2,000 the column is 1,100 and the row text is 16; at 900 it is the Desk less two sides and 14 (chat ${side})`, async ({ page }) => {
+    await openOnePage(page, side);
+    for (const [width, text] of [[2000, 16], [900, 14]] as const) {
+      for (const key of ONE_PAGES) {
+        await showOnePage(page, key);
+        await setFrameWidth(page, width);
+        const b = await onePageBoxes(page);
+        const note = `${key} at ${width}: ${JSON.stringify(b)}`;
+        expect(b.columns.length, `the page is drawn through the column: ${note}`).toBeGreaterThan(0);
+        for (const c of b.columns) {
+          expect(Math.abs(c.width - pageColumnWidth(c.pageWidth)), `the rule's width: ${note}`).toBeLessThanOrEqual(1);
+          if (width === 2000) expect(Math.abs(c.width - 1100), `the limit: ${note}`).toBeLessThanOrEqual(0.5);
+          else expect(c.width, `the Desk less two sides: ${note}`).toBeLessThan(width - 100);
+        }
+        // A job's name is the row title plus one.
+        expect(b.title!, `the row title: ${note}`).toBeCloseTo(key === 'jobs' ? text + 1 : text, 0);
+      }
+    }
+  });
+
+  test(`#1221 the due list starts at the top: the space above is --page-pad-top with two rows, with none, and with 40 (chat ${side})`, async ({ page }) => {
+    for (const rows of [DUE_ROWS.slice(0, 2), [], DUE_MANY_ROWS]) {
+      await openDue(page, side, rows);
+      await showDue(page);
+      await settleDeskMotion(page);
+      const b = await dueBlockBoxes(page);
+      const note = `${rows.length} rows: ${dueBlockMsg(b)}`;
+      const want = Math.min(44, Math.max(32, 0.022 * b.pageWidth));
+      expect(Math.abs(b.padTop - want), `the padding is --page-pad-top (${want.toFixed(1)}): ${note}`).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(b.above - b.padTop), `and nothing else is above: ${note}`).toBeLessThanOrEqual(0.5);
+    }
+  });
+
+  // A guard: it passed before #1221. A size container must not trap the window.
+  test(`#1221 the New job window still covers the whole Desk frame (chat ${side})`, async ({ page }) => {
+    await startJobs927(page, side, { width: 2560, height: 1300 });
+    await openJobs927(page);
+    await page.getByRole('button', { name: 'New job' }).click();
+    await expect(page.locator('[data-testid="new-schedule-modal"]')).toBeVisible();
+    const b = await page.evaluate(() => {
+      const r = (el: Element) => { const x = el.getBoundingClientRect(); return { left: x.left, right: x.right, top: x.top, bottom: x.bottom }; };
+      return { frame: r(document.querySelector('[data-testid="desk-frame"]')!), scrim: r(document.querySelector('[data-testid="new-schedule-modal"]')!.parentElement!) };
+    });
+    for (const k of ['left', 'right', 'top', 'bottom'] as const) expect(Math.abs(b.scrim[k] - b.frame[k]), `the dim covers the frame, ${k}: ${JSON.stringify(b)}`).toBeLessThanOrEqual(1);
+  });
+
+  test(`#1221 boards and All Tasks have at least 32 of edge room, and the folder tabs line up with the columns (chat ${side})`, async ({ page }) => {
+    await openDeskPages(page, 1440, 900);
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+    await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
+    const edges = async (scroller: string) => page.evaluate((scroller) => {
+      const body = document.querySelector('[data-testid="desk-frame-body"]')!.getBoundingClientRect();
+      const columns = Array.from(document.querySelectorAll(`${scroller} .kanban-column`)).map((c) => c.getBoundingClientRect());
+      const words = document.querySelector('[data-testid="folder-tabs"] [role="tab"] .folder-tab-name');
+      // The right edge is read with the columns scrolled to their end.
+      const first = columns[0];
+      let box = document.querySelector(scroller) as HTMLElement | null;
+      while (box && getComputedStyle(box).overflowX !== 'auto') box = box.parentElement;
+      if (box) box.scrollLeft = box.scrollWidth;
+      const last = Array.from(document.querySelectorAll(`${scroller} .kanban-column`)).pop()!.getBoundingClientRect();
+      if (box) box.scrollLeft = 0;
+      return { left: first.left - body.left, right: body.right - last.right, tab: words ? words.getBoundingClientRect().left - first.left : null };
+    }, scroller);
+    const board = await edges('.kanban-columns');
+    expect(board.left, `the board's left edge room: ${JSON.stringify(board)}`).toBeGreaterThanOrEqual(31.5);
+    expect(Math.abs(board.tab!), `the first tab's words start where the first column does: ${JSON.stringify(board)}`).toBeLessThanOrEqual(0.5);
+    expect(board.right, `the board's right edge room: ${JSON.stringify(board)}`).toBeGreaterThanOrEqual(31.5);
+    await goToDeskPage(page, 'allTasks');
+    await deskPageUp(page, 'allTasks');
+    await settleDeskMotion(page);
+    const tasks = await edges('.kanban-columns');
+    expect(tasks.left, `All Tasks' left edge room: ${JSON.stringify(tasks)}`).toBeGreaterThanOrEqual(31.5);
+    expect(tasks.right, `All Tasks' right edge room: ${JSON.stringify(tasks)}`).toBeGreaterThanOrEqual(31.5);
+  });
+}

@@ -98,6 +98,7 @@
   import type { Session } from '$lib/types';
   import { matchesSearchQuery } from '$lib/utils/searchMatch';
   import SearchableSelect from './SearchableSelect.svelte';
+  import DeskPage from './DeskPage.svelte';
   import {
     partitionScheduledJobs,
     sortActiveRows,
@@ -841,6 +842,7 @@
 </script>
 
 <div class="jobs-page" data-testid="scheduled-panel" bind:this={pageEl}>
+  <DeskPage>
   <div class="jobs-block">
   {#if loadFailed}
     <!-- #957: one fixed line, never the rejection's text. With a list already
@@ -1023,6 +1025,7 @@
     </div>
   {/if}
   </div>
+  </DeskPage>
 </div>
 
 {#if showModal}
@@ -1381,18 +1384,11 @@
 {/snippet}
 
 <style>
-  /* #927 (frame L): one centred column that scrolls with the Desk's body. No
-     position or stacking context here, so the New job window's containing
-     block is the Desk frame, band and all. */
-  .jobs-page {
-    display: flex;
-    justify-content: center;
-    padding: var(--jobs-block-pad-top) var(--jobs-block-pad-x) var(--jobs-block-pad-x);
-    box-sizing: border-box;
-  }
+  /* #927 (frame L), #1221: `DeskPage` sizes the column, which scrolls with the
+     Desk's body. The New job window is outside this page, so its containing
+     block stays the Desk frame, band and all. */
   .jobs-block {
     width: 100%;
-    max-width: var(--jobs-block-max-width);
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -1405,6 +1401,9 @@
     color: var(--fg-3);
   }
   .sp-status--error { color: var(--status-danger); }
+  /* The page's state lines and its rows' own lines. The New job window keeps its size above. */
+  .jobs-page .sp-status { font-size: var(--page-text-lead); }
+  .jobs-page .row-err { font-size: var(--page-text-meta); }
   .sp-load-error { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .sp-load-retry {
     background: none;
@@ -1426,7 +1425,7 @@
     align-items: center;
     gap: var(--jobs-gap-sm);
     min-height: var(--jobs-tab-height);
-    font-size: var(--jobs-font-tab);
+    font-size: var(--page-text-title);
     font-weight: 500;
     color: var(--fg-3);
     border-bottom: var(--jobs-tab-line) solid transparent;
@@ -1448,12 +1447,12 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: var(--page-text-meta);
     color: var(--fg-3);
     cursor: pointer;
   }
   .sp-clear-done {
-    font-size: 12px;
+    font-size: var(--page-text-meta);
     color: var(--fg-3);
     background: var(--surface-2);
     border: 1px solid var(--border-faint);
@@ -1510,7 +1509,7 @@
   .sc-t {
     min-width: 0;
     overflow-wrap: anywhere;
-    font-size: var(--jobs-font-title);
+    font-size: var(--page-text-name);
     font-weight: 600;
     color: var(--fg-1);
   }
@@ -1547,7 +1546,7 @@
     flex-wrap: wrap;
     align-items: center;
     column-gap: var(--jobs-gap-sm);
-    font-size: var(--jobs-font-meta);
+    font-size: var(--page-text-meta);
     color: var(--fg-3);
     min-width: 0;
     overflow-wrap: anywhere;
@@ -1578,7 +1577,7 @@
     display: flex;
     gap: var(--jobs-row-gap);
     flex: 1 1 var(--jobs-row-times-min);
-    font-size: var(--jobs-font-meta);
+    font-size: var(--page-text-meta);
     color: var(--fg-2);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
@@ -1594,7 +1593,7 @@
   }
   /* As tall as Review, so a row with "Open session" is no shorter. */
   .sc-acts { display: flex; align-items: center; gap: var(--jobs-gap); flex: none; margin-left: auto; min-height: var(--desk-control-h); }
-  .lnk { font-size: var(--jobs-font-meta); font-weight: 500; color: var(--accent); white-space: nowrap; }
+  .lnk { font-size: var(--page-text-meta); font-weight: 500; color: var(--accent); white-space: nowrap; }
   .review, .dismiss {
     height: var(--desk-control-h);
     padding: 0 var(--desk-btn-pad-x);
@@ -1603,7 +1602,7 @@
     background: transparent;
     color: var(--status-warning);
     font: inherit;
-    font-size: var(--jobs-font-meta);
+    font-size: var(--page-text-meta);
     font-weight: 500;
     cursor: pointer;
   }
@@ -1627,10 +1626,10 @@
     margin-bottom: 12px;
   }
   .emp .art .ic { width: 22px; height: 22px; }
-  .emp h4 { margin: 0 0 6px; font-size: 14px; font-weight: 600; color: var(--fg-1); }
-  .emp p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--fg-3); max-width: 260px; }
+  .emp h4 { margin: 0 0 6px; font-size: var(--page-text-lead); font-weight: 600; color: var(--fg-1); }
+  .emp p { margin: 0; font-size: var(--page-text-meta); line-height: 1.5; color: var(--fg-3); max-width: 260px; }
 
-  .qs { display: flex; flex-direction: column; gap: 8px; padding: 6px 12px; overflow-y: auto; }
+  .qs { display: flex; flex-direction: column; gap: 8px; padding: 6px 0; overflow-y: auto; }
   .q {
     display: flex;
     align-items: center;
@@ -1661,8 +1660,8 @@
     flex-shrink: 0;
   }
   .q-body { display: flex; flex-direction: column; }
-  .q b { font-size: 13px; font-weight: 600; color: var(--fg-1); }
-  .q span { font-size: 11.5px; color: var(--fg-3); margin-top: 1px; }
+  .q b { font-size: var(--page-text-title); font-weight: 600; color: var(--fg-1); }
+  .q span { font-size: var(--page-text-meta); color: var(--fg-3); margin-top: 1px; }
 
   /* modal */
   /* #3175 C57: flex-centering instead of transform: translate(-50%, -50%) —

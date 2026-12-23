@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The due list, Jobs, and Trash now grow with the Desk, with larger text and more room at the edges. Boards and All Tasks have more room at the edges too. (#1221, #1203)
 - A message you send now keeps its line breaks and blank lines in the chat, instead of running together on one line. (#767)
 - The slug preview in the New agent dialog now matches the slug Pane saves, including names with accented letters, non-Latin letters, or double spaces. (#1174)
 - The chat has a header with the project, the session, Crew, and New session. The message box keeps only attach and Send. (#1215, #1202)
