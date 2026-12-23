@@ -15078,6 +15078,126 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         }
     }
 
+    // ─── #1216, #1219: a blocked or waiting one-time job stays in Active ───
+
+    /// Runs a real one-time job through `scheduler_tick` to a refused
+    /// connection call: the mocked model asks for the tool, the job gate
+    /// refuses it, and the run ends. Returns the app and the job's id once the
+    /// run has written its own status.
+    async fn run_once_job_to_a_refused_call_1216(label: &str) -> (tauri::App<tauri::test::MockRuntime>, String) {
+        let conn = make_conn();
+        seed_agent(&conn, "gate-agent-1216", "ollama", None);
+        conn.execute(
+            "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act)
+             VALUES ('conn-1216', 'Linear', 'linear', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connection_tools (connection_id, remote_name, pane_name, description, input_schema, label, label_source, enabled)
+             VALUES ('conn-1216', 'save_issue', 'linear__save_issue', 'Create or update an issue', '{}', ?1, 'service', 1)",
+            params![label],
+        )
+        .unwrap();
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let calls_for_mock = calls.clone();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| {
+                if calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
+                    w.write_all(
+                        br#"{"model":"test-model","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"connection_tool_call","arguments":{"tool":"linear__save_issue","arguments":{"title":"Water the plants"}}}}]},"done":true}
+"#,
+                    )
+                } else {
+                    w.write_all(
+                        br#"{"model":"test-model","message":{"role":"assistant","content":"I could not do it."},"done":true}
+"#,
+                    )
+                }
+            })
+            .expect_at_least(2)
+            .create_async()
+            .await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+
+        let job_id = create_job(
+            &conn,
+            NewJobParams {
+                kind: "once",
+                title: "Water the plants",
+                brief: "Save the issue",
+                agent_id: "gate-agent-1216",
+                project_id: "workspace",
+                cron: None,
+                run_at: Some("2026-12-22T14:12"),
+                next_run_at: &format_stored_datetime(&Utc::now()),
+                origin_session_id: None,
+                origin_message_id: None,
+                parent_job_id: None,
+                root_job_id: None,
+                chain_depth: 0,
+                wake_origin: false,
+            },
+        )
+        .unwrap();
+
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build");
+        app.manage(crate::ai::mcp_oauth::OAuthRefreshState::default());
+        app.manage(DbState::new(conn));
+        let db = app.state::<DbState>().0.clone();
+        scheduler_tick(db.clone(), app.handle().clone()).await;
+        wait_for_job_to_settle_833(&db, &job_id).await;
+        mock.assert_async().await;
+        (app, job_id)
+    }
+
+    fn listed_row_1216(app: &tauri::App<tauri::test::MockRuntime>, job_id: &str) -> serde_json::Value {
+        list_scheduled_jobs(app.state::<DbState>())
+            .unwrap()
+            .into_iter()
+            .find(|r| r["id"] == job_id)
+            .expect("the job is on the Jobs page")
+    }
+
+    fn request_reasons_1216(app: &tauri::App<tauri::test::MockRuntime>) -> Vec<String> {
+        let db = app.state::<DbState>();
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT reason FROM connection_consent_requests ORDER BY rowid").unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<Vec<String>, _>>().unwrap();
+        rows
+    }
+
+    /// #1216, `jobs_may_act_off`: a one-time job whose run asked for an OK
+    /// ends `done` and still waits on the user, through the real run.
+    #[tokio::test]
+    async fn a_refused_once_job_stays_active_through_a_real_run_1216_needs_ok() {
+        let (app, job_id) = run_once_job_to_a_refused_call_1216("acts").await;
+        assert_eq!(request_reasons_1216(&app), ["jobs_may_act_off"], "the run really was refused");
+        let row = listed_row_1216(&app, &job_id);
+        assert_eq!(row["status"], "done");
+        assert_eq!(row["waiting_on_you"], serde_json::json!(true), "{}", row);
+        assert_eq!(row["needs_ok"], serde_json::json!(true), "{}", row);
+    }
+
+    /// #1216 and #1219, `deletes_in_job`: the same run blocked at a tool
+    /// labelled Deletes also waits on the user when it ends.
+    #[tokio::test]
+    async fn a_refused_once_job_stays_active_through_a_real_run_1216_blocked() {
+        let (app, job_id) = run_once_job_to_a_refused_call_1216("deletes").await;
+        assert_eq!(request_reasons_1216(&app), ["deletes_in_job"], "the run really was refused");
+        let row = listed_row_1216(&app, &job_id);
+        assert_eq!(row["status"], "done");
+        assert_eq!(row["waiting_on_you"], serde_json::json!(true), "{}", row);
+    }
+
     /// A heartbeat that replies "Nothing needed." raises no bell, while the
     /// next firing with something to say does. Two firings in order, so the
     /// quiet one is proven by the bell that follows it. Mutation: drop the
